@@ -112,11 +112,7 @@ fn api_tls_reject_unknown_sni() {
         std::fs::write(&cert_path, test_pem("CERTIFICATE", leaf.der().as_ref())).unwrap();
         std::fs::write(&key_path, test_pem("PRIVATE KEY", &k.serialize_der())).unwrap();
 
-        let api_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let api_port = crate::test_ports::free_v4_tcp_port();
         let secret = "tls-sni-secret-01234";
         let cfg = format!(
             r#"{{
@@ -306,10 +302,10 @@ fn grpc_stats_and_management_h2c_and_tls_and_read_only_and_stream_revocation() {
     std::fs::write(dir.join("srv.crt"), test_pem("CERTIFICATE", leaf.der().as_ref())).unwrap();
     std::fs::write(dir.join("srv.key"), test_pem("PRIVATE KEY", &k.serialize_der())).unwrap();
 
-    let h2c_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
-    let ro_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
-    let tls_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
-    let socks_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+    let h2c_port = crate::test_ports::free_v4_tcp_port();
+    let ro_port = crate::test_ports::free_v4_tcp_port();
+    let tls_port = crate::test_ports::free_v4_tcp_port();
+    let socks_port = crate::test_ports::free_v4_tcp_port();
     let secret = "grpc-api-secret-01234";
 
     let cfg = format!(

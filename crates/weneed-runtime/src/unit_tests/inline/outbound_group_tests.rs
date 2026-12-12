@@ -2130,11 +2130,7 @@ fn shutdown_drains_inflight_raw_health_probe_before_native_raw_cleanup_audit() {
             let _ = release_rx.recv_timeout(Duration::from_secs(10));
         });
 
-        let socks_port = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let socks_port = crate::test_ports::free_v4_tcp_port();
         let cfg_json = serde_json::json!({
             "general": {
                 "schema": {"major": 1, "minor": 0},

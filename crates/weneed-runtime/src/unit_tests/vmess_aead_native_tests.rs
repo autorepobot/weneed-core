@@ -80,7 +80,6 @@ fn free_v4_port() -> u16 {
     crate::test_ports::free_v4_tcp_port()
 }
 
-#[cfg(feature = "tun-tcp")]
 fn free_v4_udp_port() -> u16 {
     crate::test_ports::free_v4_udp_port()
 }
@@ -1021,14 +1020,7 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
         cli_security: tls_out(&["h2"]),
         ca_pem: Some(&pki.ca),
     });
-    #[cfg(feature = "tun-tcp")]
     let xhttp_h3_port = free_v4_udp_port();
-    #[cfg(not(feature = "tun-tcp"))]
-    let xhttp_h3_port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     run_w2w_carrier_roundtrip("xhttp-h3", &W2wCarrierCase {
         is_udp_carrier: true,
         srv_port: xhttp_h3_port,
@@ -1038,13 +1030,7 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
         cli_security: tls_out(&["h3"]),
         ca_pem: Some(&pki.ca),
     });
-    #[cfg(feature = "tun-tcp")]
     let (mkcp_port, quic_port) = (free_v4_udp_port(), free_v4_udp_port());
-    #[cfg(not(feature = "tun-tcp"))]
-    let (mkcp_port, quic_port) = (
-        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port(),
-        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port(),
-    );
     run_w2w_carrier_roundtrip("mkcp", &W2wCarrierCase {
         is_udp_carrier: true,
         srv_port: mkcp_port,

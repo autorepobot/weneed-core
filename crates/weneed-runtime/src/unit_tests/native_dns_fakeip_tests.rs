@@ -1232,8 +1232,8 @@ fn dns_doq_and_doh3_four_tuple_self_loop_aborts_at_hop_one_with_servfail() {
     std::fs::write(&key_file, &key_pem).unwrap();
 
     // Reserve free loopback ports for real DoQ and DoH3 inbounds.
-    let doq_port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let doh3_port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let doq_port = crate::test_ports::free_v4_udp_port();
+    let doh3_port = crate::test_ports::free_v4_udp_port();
 
     // Inbound backend service (hosts resolver answering `loop.quic.test -> 198.51.100.88`).
     let backend_cfg = json!({

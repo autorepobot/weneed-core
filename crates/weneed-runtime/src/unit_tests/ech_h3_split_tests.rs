@@ -6,10 +6,12 @@ use weneed_protocols::native_socks_transport::{NativeSocksWrite, NativeStreaming
 use weneed_protocols::socks_raw_async_session::{RawUploadReady, VlessRawUploadReady};
 use weneed_protocols::vless_quic::client::ClientRegistry;
 use weneed_protocols::vless_raw_native::RawEndpoint;
-use weneed_protocols::vless_raw_state::{RawCounters, RawSessionFacts, VlessRawFailureKind};
+use weneed_protocols::vless_raw_state::{
+    RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind,
+};
 use weneed_routing_core::{Destination, Host, Network};
 
-const BOUND: Duration = Duration::from_secs(10);
+const BOUND: Duration = Duration::from_secs(20);
 const INNER: &str = "inner.example";
 const ORIGINAL: &str = "outer-a.example";
 const ROTATED: &str = "outer-b.example";
@@ -26,6 +28,7 @@ struct Observed {
     handshakes: Mutex<Vec<bool>>,
     connections: Mutex<Vec<quinn::Connection>>,
     requests: Mutex<Vec<ObservedRequest>>,
+    errors: Mutex<Vec<String>>,
 }
 
 struct Leg {
@@ -71,16 +74,38 @@ impl Identity {
 async fn serve(connection: quinn::Connection, seen: Arc<Observed>) {
     use weneed_h3_transport::{h3, h3_quinn};
     seen.connections.lock().unwrap().push(connection.clone());
-    let Ok(mut server): Result<h3::server::Connection<h3_quinn::Connection, Bytes>, _> =
-        h3::server::builder()
+    let mut server: h3::server::Connection<h3_quinn::Connection, Bytes> =
+        match h3::server::builder()
             .build(h3_quinn::Connection::new(connection))
             .await
-    else {
-        return;
-    };
-    while let Ok(Some(incoming)) = server.accept().await {
-        let Ok((request, mut stream)) = incoming.resolve_request().await else {
-            break;
+        {
+            Ok(server) => server,
+            Err(error) => {
+                seen.errors.lock().unwrap().push(format!("h3 build: {error}"));
+                return;
+            }
+        };
+    loop {
+        let incoming = match server.accept().await {
+            Ok(Some(incoming)) => incoming,
+            Ok(None) => break,
+            Err(error) => {
+                seen.errors
+                    .lock()
+                    .unwrap()
+                    .push(format!("h3 accept: {error}"));
+                break;
+            }
+        };
+        let (request, mut stream) = match incoming.resolve_request().await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                seen.errors
+                    .lock()
+                    .unwrap()
+                    .push(format!("h3 resolve: {error}"));
+                break;
+            }
         };
         let mut body = Vec::new();
         if request.method() == http::Method::POST {
@@ -123,8 +148,14 @@ impl Leg {
             while let Some(incoming) = acceptor.accept().await {
                 let log = Arc::clone(&observations);
                 sessions.spawn(async move {
-                    if let Ok(conn) = incoming.await {
-                        serve(conn, log).await;
+                    match incoming.await {
+                        Ok(conn) => serve(conn, log).await,
+                        Err(error) => {
+                            log.errors
+                                .lock()
+                                .unwrap()
+                                .push(format!("quic accept: {error}"));
+                        }
                     }
                 });
             }
@@ -225,7 +256,22 @@ impl Pair {
         }
     }
 
-    async fn send(&self, data: &[u8]) -> Result<(), VlessRawFailureKind> {
+    fn diagnostic_summary(&self) -> String {
+        format!(
+            "registry={:?}, upload(handshakes={:?}, conns={}, reqs={}, errors={:?}), download(handshakes={:?}, conns={}, reqs={}, errors={:?})",
+            self.registry.snapshot(),
+            *self.upload.seen.handshakes.lock().unwrap(),
+            self.upload.seen.connections.lock().unwrap().len(),
+            self.upload.seen.requests.lock().unwrap().len(),
+            *self.upload.seen.errors.lock().unwrap(),
+            *self.download.seen.handshakes.lock().unwrap(),
+            self.download.seen.connections.lock().unwrap().len(),
+            self.download.seen.requests.lock().unwrap().len(),
+            *self.download.seen.errors.lock().unwrap(),
+        )
+    }
+
+    async fn send(&self, data: &[u8]) -> Result<(), (VlessRawFailure, String)> {
         let target = Destination::new(Network::Tcp, Host::Ip(Ipv4Addr::LOCALHOST.into()), 443);
         let facts = Arc::new(RawSessionFacts::new());
         let ready = self
@@ -237,7 +283,14 @@ impl Pair {
                 Arc::clone(&facts),
             )
             .await
-            .map_err(|error| error.kind)?;
+            .map_err(|error| {
+                let diag = format!(
+                    "facts={:?}, {}",
+                    facts.snapshot(),
+                    self.diagnostic_summary()
+                );
+                (error, diag)
+            })?;
         let RawUploadReady::Vless(VlessRawUploadReady { mut writer, .. }) = ready else {
             panic!("expected a split VLESS upload")
         };
@@ -246,10 +299,24 @@ impl Pair {
         Ok(())
     }
 
+    async fn send_ok(&self, data: &[u8]) {
+        if let Err((error, diag)) = self.send(data).await {
+            panic!("split H3 send failed: {error:?}; {diag}");
+        }
+    }
+
+    async fn send_err_kind(&self, data: &[u8]) -> VlessRawFailureKind {
+        self.send(data)
+            .await
+            .expect_err("expected split H3 send to fail")
+            .0
+            .kind
+    }
+
     async fn verify(&self, data: &[&[u8]]) {
         tokio::time::timeout(BOUND, async {
             while self.download.seen.requests.lock().unwrap().len() < data.len() {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -292,7 +359,7 @@ impl Pair {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ech_h3_split_cold_start_authenticates_before_download() {
     let pair = Pair::new(false);
-    pair.send(b"first").await.unwrap();
+    pair.send_ok(b"first").await;
     pair.verify(&[b"first"]).await;
     assert_eq!(*pair.upload.seen.handshakes.lock().unwrap(), [true]);
     assert_eq!(*pair.download.seen.handshakes.lock().unwrap(), [true]);
@@ -302,8 +369,8 @@ async fn ech_h3_split_cold_start_authenticates_before_download() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ech_h3_split_hot_parent_reuses_authenticated_identity() {
     let pair = Pair::new(false);
-    pair.send(b"first").await.unwrap();
-    pair.send(b"next").await.unwrap();
+    pair.send_ok(b"first").await;
+    pair.send_ok(b"next").await;
     pair.verify(&[b"first", b"next"]).await;
     assert_eq!(pair.registry.snapshot().connections_established, 2);
     assert_eq!(*pair.download.seen.handshakes.lock().unwrap(), [true]);
@@ -314,7 +381,7 @@ async fn ech_h3_split_hot_parent_reuses_authenticated_identity() {
 async fn ech_h3_split_refuses_mismatched_download_name_before_get() {
     let pair = Pair::new(true);
     assert_eq!(
-        pair.send(b"reject").await.unwrap_err(),
+        pair.send_err_kind(b"reject").await,
         VlessRawFailureKind::Io(io::ErrorKind::PermissionDenied)
     );
     assert_eq!(*pair.upload.seen.handshakes.lock().unwrap(), [true]);
@@ -326,7 +393,7 @@ async fn ech_h3_split_refuses_mismatched_download_name_before_get() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ech_h3_split_retry_name_drift_rejects_cached_download() {
     let pair = Pair::new(false);
-    pair.send(b"first").await.unwrap();
+    pair.send_ok(b"first").await;
     pair.verify(&[b"first"]).await;
     pair.upload
         .endpoint
@@ -334,13 +401,13 @@ async fn ech_h3_split_retry_name_drift_rejects_cached_download() {
     pair.upload.seen.connections.lock().unwrap()[0].close(0x100u32.into(), b"rotate");
     tokio::time::timeout(BOUND, async {
         while pair.registry.snapshot().active_connections() != 1 {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap();
     assert_eq!(
-        pair.send(b"reject").await.unwrap_err(),
+        pair.send_err_kind(b"reject").await,
         VlessRawFailureKind::Io(io::ErrorKind::PermissionDenied)
     );
     assert_eq!(

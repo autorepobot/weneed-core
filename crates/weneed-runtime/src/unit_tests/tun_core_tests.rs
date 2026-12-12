@@ -10,7 +10,7 @@ mod grpc;
 #[path = "tun_core_ws_tests.rs"]
 mod ws;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -493,11 +493,7 @@ async fn tun_direct_downlink_fin_retains_application_upload() {
 async fn tun_detour_routes_virtual_tun_tcp_flow_through_target_inbound() {
     tokio::time::timeout(BOUND, async {
         let (target_addr, target_task) = echo_target().await;
-        let inner_socks_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let inner_socks_port = crate::test_ports::free_v4_tcp_port();
         let cfg_json = json!({
             "general": {"schema": {"major": 1, "minor": 0}},
             "dns": {

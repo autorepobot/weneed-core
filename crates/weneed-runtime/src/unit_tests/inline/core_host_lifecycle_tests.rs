@@ -2040,9 +2040,7 @@ fn startup_timeout_secs_aborts_slow_startup() {
         }
     }
 
-    let listener_sock = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = listener_sock.local_addr().unwrap().port();
-    drop(listener_sock);
+    let port = crate::test_ports::free_v4_tcp_port();
     let config = parse_native_config_json(&format!(
         r#"{{
             "general":{{"schema":{{"major":1,"minor":0}},"lifecycle":{{"startupTimeoutSecs":1,"shutdownDrainSecs":0}}}},
