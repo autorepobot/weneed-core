@@ -107,10 +107,23 @@ async fn serve(connection: quinn::Connection, seen: Arc<Observed>) {
                 break;
             }
         };
+        // Drain the request receive half to QUIC FIN for both GET and POST so
+        // dropping the stream does not emit STOP_SENDING(0) before the client's
+        // first-request finish (which writes an HTTP/3 GREASE frame) completes.
         let mut body = Vec::new();
-        if request.method() == http::Method::POST {
-            while let Ok(Some(mut part)) = stream.recv_data().await {
-                body.extend_from_slice(&part.copy_to_bytes(part.remaining()));
+        loop {
+            match stream.recv_data().await {
+                Ok(Some(mut part)) => {
+                    body.extend_from_slice(&part.copy_to_bytes(part.remaining()));
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    seen.errors
+                        .lock()
+                        .unwrap()
+                        .push(format!("h3 recv_data: {error}"));
+                    break;
+                }
             }
         }
         let inherited = request
