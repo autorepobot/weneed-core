@@ -502,3 +502,130 @@ jobs:
           name: Weneed-Core-${{ matrix.target }}
           path: Weneed-Core-*.tar.gz
           if-no-files-found: error
+
+  openwrt:
+    name: OpenWrt 25.12 (UBI 10) / ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    container: registry.access.redhat.com/ubi10/ubi
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: arm_cortex-a7, sdk: mediatek/mt7629, machine: ARM, float: soft}
+          - {arch: arm_cortex-a7_neon-vfpv4, sdk: bcm27xx/bcm2709, machine: ARM, float: hard}
+          - {arch: arm_cortex-a15_neon-vfpv4, sdk: armsr/armv7, machine: ARM, float: hard}
+          - {arch: arm_cortex-a9_vfpv3-d16, sdk: mvebu/cortexa9, machine: ARM, float: hard}
+          - {arch: arm_cortex-a9, sdk: bcm53xx/generic, machine: ARM, float: soft}
+          - {arch: loongarch64_generic, sdk: loongarch64/generic, machine: LoongArch}
+          - {arch: riscv64_generic, sdk: sifiveu/generic, machine: RISC-V}
+          - {arch: x86_64, sdk: x86/64, machine: X86-64}
+          - {arch: i386_pentium4, sdk: x86/generic, machine: '80386'}
+          - {arch: aarch64_cortex-a53, sdk: bcm27xx/bcm2710, machine: AArch64}
+          - {arch: aarch64_cortex-a72, sdk: bcm27xx/bcm2711, machine: AArch64}
+          - {arch: aarch64_cortex-a76, sdk: bcm27xx/bcm2712, machine: AArch64}
+          - {arch: aarch64_generic, sdk: armsr/armv8, machine: AArch64}
+    env:
+      SDK_ARCH: ${{ matrix.arch }}
+      SDK_TARGET: ${{ matrix.sdk }}
+      OPENWRT_VERSION: 25.12.6
+      MACHINE: ${{ matrix.machine }}
+      FLOAT_ABI: ${{ matrix.float }}
+    steps:
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          dnf -y --setopt=install_weak_deps=False \
+            --enablerepo=codeready-builder-for-ubi-10-x86_64-rpms install \
+            gcc gcc-c++ make git-core rsync patch diffutils findutils gawk grep \
+            file which tar gzip bzip2 xz zstd unzip wget ca-certificates /usr/bin/curl \
+            ncurses-devel perl 'perl(Data::Dumper)' 'perl(FindBin)' 'perl(File::Copy)' \
+            'perl(File::Compare)' 'perl(Thread::Queue)' 'perl(IPC::Cmd)' python3 \
+            cmake ninja-build clang clang-devel pkgconf-pkg-config binutils jq \
+            shadow-utils util-linux
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build OpenWrt APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          export WENEED_SOURCE="$GITHUB_WORKSPACE"
+          mkdir -p /builder dist/openwrt
+          useradd -m buildbot
+          chown buildbot:buildbot /builder
+          runuser -u buildbot -- bash -se <<'BUILD'
+          set -euo pipefail
+          cd /builder
+          url="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$SDK_TARGET"
+          libc=musl
+          if [[ "$MACHINE" == ARM ]]; then libc=musl_eabi; fi
+          sdk="openwrt-sdk-$OPENWRT_VERSION-${SDK_TARGET//\//-}_gcc-14.3.0_$libc.Linux-x86_64.tar.zst"
+          curl -fsSL "$url/$sdk" | tar --zstd -xf - --strip-components=1
+          ./scripts/feeds update packages
+          curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
+          export WENEED_RUST_BIN="$(dirname "$("$HOME/.cargo/bin/rustup" which rustc)")"
+          export PATH="$WENEED_RUST_BIN:$HOME/.cargo/bin:$PATH"
+          cargo install --locked --version 0.73.2 bindgen-cli
+          WENEED_VERSION=$(cargo metadata --manifest-path "$WENEED_SOURCE/Cargo.toml" --locked --no-deps --format-version 1 \
+            | jq -er '.packages[] | select(.name == "weneed-runtime") | .version' \
+            | sed -E 's/\+.*//; s/-(alpha|beta|pre|rc)[.-]?/_\1/')
+          export WENEED_VERSION
+          test -n "$WENEED_VERSION"
+          mkdir -p package/weneed-core
+          cat > package/weneed-core/Makefile <<'MAKEFILE'
+          # SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+          # SPDX-License-Identifier: BSD-3-Clause
+          include $(TOPDIR)/rules.mk
+
+          PKG_NAME:=weneed-core
+          PKG_VERSION:=$(WENEED_VERSION)
+          PKG_RELEASE:=1
+          PKG_LICENSE:=BSD-3-Clause
+          PKG_LICENSE_FILES:=LICENSE THIRD_PARTY_LICENSES
+          PKG_BUILD_PARALLEL:=1
+          RUST_PKG_FEATURES:=production
+
+          include $(INCLUDE_DIR)/package.mk
+          include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
+
+          CARGO_PKG_VARS += PATH="$(WENEED_RUST_BIN):$(HOME)/.cargo/bin:$(PATH)" RUSTC="$(WENEED_RUST_BIN)/rustc"
+          CARGO_PKG_VARS += BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(TOOLCHAIN_DIR) -isystem $(TOOLCHAIN_DIR)/include"
+
+          define Package/weneed-core
+            SECTION:=net
+            CATEGORY:=Network
+            TITLE:=Weneed Core
+            URL:=https://github.com/autorepobot/weneed-core
+            DEPENDS:=$(RUST_ARCH_DEPENDS)
+          endef
+
+          define Build/Prepare
+          	$(INSTALL_DIR) $(PKG_BUILD_DIR)
+          	tar -C "$(WENEED_SOURCE)" --exclude=./.git --exclude=./target --exclude=./dist -cf - . | tar -C $(PKG_BUILD_DIR) -xf -
+          	$(Build/Patch)
+          endef
+
+          define Build/Compile
+          	$(HOME)/.cargo/bin/rustup target add --toolchain $(RUST_VERSION) $(RUSTC_TARGET_ARCH)
+          	$(call Build/Compile/Cargo,crates/weneed-runtime,--bin weneed-core)
+          endef
+
+          $(eval $(call RustBinPackage,weneed-core))
+          $(eval $(call BuildPackage,weneed-core))
+          MAKEFILE
+          echo CONFIG_PACKAGE_weneed-core=m >> .config
+          make defconfig
+          grep -qx CONFIG_USE_APK=y .config
+          make -j"$CARGO_BUILD_JOBS" package/weneed-core/compile V=s
+          BUILD
+          cd /builder
+          set -- bin/packages/"$SDK_ARCH"/*/weneed-core-[0-9]*.apk
+          test "$#" -eq 1
+          install -m644 "$1" "$WENEED_SOURCE/dist/openwrt/$(basename "$1" .apk)_${SDK_ARCH}.apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Weneed-Core-OpenWrt-${{ matrix.arch }}
+          path: dist/openwrt/*.apk
+          if-no-files-found: error
