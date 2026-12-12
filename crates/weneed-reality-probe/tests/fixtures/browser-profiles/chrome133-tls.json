@@ -1,0 +1,192 @@
+{
+  "alpn_mode": "template",
+  "clienthello_bytes": 1812,
+  "clienthello_sha256": "ccc96ac5abd4928b5c1ae6bc7801ee73d67aae2d62c6f1ab58d0e00f2ab7e914",
+  "extensions": [
+    {
+      "fields": {
+        "Body": null,
+        "Value": 64250
+      },
+      "go_type": "*tls.UtlsGREASEExtension"
+    },
+    {
+      "fields": {
+        "Versions": [
+          64250,
+          772,
+          771
+        ]
+      },
+      "go_type": "*tls.SupportedVersionsExtension"
+    },
+    {
+      "fields": {
+        "SupportedSignatureAlgorithms": [
+          1027,
+          2052,
+          1025,
+          1283,
+          2053,
+          1281,
+          2054,
+          1537
+        ]
+      },
+      "go_type": "*tls.SignatureAlgorithmsExtension"
+    },
+    {
+      "fields": {},
+      "go_type": "*tls.SCTExtension"
+    },
+    {
+      "fields": {
+        "ServerName": "example.com"
+      },
+      "go_type": "*tls.SNIExtension"
+    },
+    {
+      "fields": {
+        "CandidateCipherSuites": [
+          {
+            "AeadId": 1,
+            "KdfId": 1
+          }
+        ],
+        "CandidateConfigIds": null,
+        "CandidatePayloadLens": [
+          128,
+          160,
+          192,
+          224
+        ],
+        "EncapsulatedKey": "hjnLSqLamZPK7m0lNsczrC0M8KPWI2hZS/EjNvfYMQ0="
+      },
+      "go_type": "*tls.GREASEEncryptedClientHelloExtension"
+    },
+    {
+      "fields": {},
+      "go_type": "*tls.ExtendedMasterSecretExtension"
+    },
+    {
+      "fields": {
+        "SupportedProtocols": [
+          "h2"
+        ]
+      },
+      "go_type": "*tls.ApplicationSettingsExtensionNew"
+    },
+    {
+      "fields": {
+        "Curves": [
+          47802,
+          4588,
+          29,
+          23,
+          24
+        ]
+      },
+      "go_type": "*tls.SupportedCurvesExtension"
+    },
+    {
+      "fields": {
+        "Algorithms": [
+          2
+        ]
+      },
+      "go_type": "*tls.UtlsCompressCertExtension"
+    },
+    {
+      "fields": {
+        "AlpnProtocols": [
+          "h2",
+          "http/1.1"
+        ]
+      },
+      "go_type": "*tls.ALPNExtension"
+    },
+    {
+      "fields": {
+        "KeyShares": [
+          {
+            "group": 47802,
+            "key_exchange": "AA=="
+          },
+          {
+            "group": 4588,
+            "key_exchange": "8/ofjnUQY9pX38BskHIbLKaLPUa++8to2Hd6NCdh8XtdewXK8nYG6OZ7yHpf4DVg+/Ok3xazUvB2auYQZ3UJmFCkX/Orm0EsNfJnrkFjxmmtQeV2nXIWYHNFRFCJojmpZfInkbpLO6cy7ytw3wWBu+MJvIW9LlNuStxdSJlqNJlzP9xv3hypJjZEzmNsNwmZ7weGUtuvGGS7EFoM+wQ1Zik55LQlNJqBvnsVM8SYCrhDkGuP7EOu/LNbUMwWe3whseQ1B/SNjxUEcMEZU9EIoPt/brZuwnkyU2IfyjaXzLdmNltI/1aHIqIQmfwWfotsV6FNUoWol3m+IeGeRDircsUwt7pWeuCa+esb/iBaqBoFj5qG+EpGFcEwuXyynzNvlWouabep9bFkI1qw2fHEy/wmofQAX8dzVIctpvrMkXsQt/HKprWlDItbTNN2upI5sAdsEye94zTHZ5BaaOVIw3uuGlNEQ5ytVDd9e1CCjaZ7hSMcDro7TMUpDtBegZSVSmepjZmUTPxjVNOEXlVog1GW2LWnczUoH6YlRmHHVDdFzheMH0x/gqhc/Yob4Mmv3paHGhuJeoy3URdetZfDeUK1arG7oNmKnkmMyDK5FPVoDxVUfEZYl1a9ODy9M7I4UBhNmxhvTbxeZ6V8A4XOAzG3XlOe/VOVfCBZUKFh9KJzcEKoOygzrlqASozGJ2pkXxoLGUGtxuppaLMAH5SNN1K/s0ETZdG0jBEe7sgBKrw1WgS3IqFQCnuMWeIN5WobiVBVRhF5J8UlaXoCaGIGHMhEPjq3DPhNylOFHXE5rAGQZDy4eMrLdwav9zspgoIrjmqsqNUajaXPCRKnHky8zuMjyLufSIaeGWc1HegcHHqAwTQxCnpukZlcGKEnK9qxCsKhskpl+6Jm9UMAuGkrX5NOyUTCKZpQncylDMt2alTAnblNLbsVlCGXSqnAi/FTTzkozeksOZsabseQutpaa0Ba8lmkJrwdtFZr4KiDAZJICUmqxBgiMVYP9rlLLXebriuSLOvGDQyoCRCpxzyNS8Sgy1CRTJFhYNAbMngvvdAfTQHHI1yT+UwwRnwgtdF7TsbHu8OAPoi5AJu4uCQ9tdEbXMsWEBGWbfdP7npFCWIdouWUQXksBzKOyBQZArkN/DdqVqsiCcplkoNxQ4kGOImREMo5XFtGv4oKAkZ81pmw8qmzJOggC5oyMppQEqXM0xVjdFGMH4gCcGRHoRwqrQxd0CoAKxieXlQgAPONmIhuXQsrJYTLJyjKzHIAsqzGAyYJGlABYnie/BuhOUSnXSJjLopc0FEaVPBc62RpVvcmRBV16QuAcvKwHcwt0LZG8+lphKpUjko6NnFTkWaOcVPIBdSSK/lvVwEzqtAjzJhbjOa1R/Ns/5luPniMFKswSNWGRVqAOEmhBKhnq9MvzuRUsJNbkzYWq8TCivxiECV5RoKiyNlG/kSr7DJYXaqCQRMGF9NbuQC6zkC47GYDjPVYAeyu8twAuPVA15guqjceLfmezmqvfeNZW9AjV2oImR/iBfJCpkNySJ/S7eBnYf9CgX4Qzrt6t6OQaEoMZIMFWrIwx6ZhyiEbTLklawFkHIbi0c6gsEd5+ASi8OtLPA=="
+          },
+          {
+            "group": 29,
+            "key_exchange": "FZbOcjNAGIUSy23cVnTfyZq901SOTxFpKz3K8OpHEV0="
+          }
+        ]
+      },
+      "go_type": "*tls.KeyShareExtension"
+    },
+    {
+      "fields": {},
+      "go_type": "*tls.StatusRequestExtension"
+    },
+    {
+      "fields": {
+        "Initialized": false,
+        "Session": null,
+        "Ticket": null
+      },
+      "go_type": "*tls.SessionTicketExtension"
+    },
+    {
+      "fields": {
+        "RenegotiatedConnection": null,
+        "Renegotiation": 1
+      },
+      "go_type": "*tls.RenegotiationInfoExtension"
+    },
+    {
+      "fields": {
+        "Modes": "AQ=="
+      },
+      "go_type": "*tls.PSKKeyExchangeModesExtension"
+    },
+    {
+      "fields": {
+        "SupportedPoints": "AA=="
+      },
+      "go_type": "*tls.SupportedPointsExtension"
+    },
+    {
+      "fields": {
+        "Body": "AA==",
+        "Value": 6682
+      },
+      "go_type": "*tls.UtlsGREASEExtension"
+    }
+  ],
+  "flight_bytes": 1817,
+  "flight_sha256": "19657d06380c6218c4b5689992c84fdd1dee9c8aa80648f39618d64858f752e8",
+  "go_version": "go1.26.3",
+  "handshake_result": "expected offline EOF after emitting upstream TLS record",
+  "insecure_skip_verify": "fixture only; no peer exists",
+  "network": "none; memory net.Conn only; no listener or dialer",
+  "profile": "chrome133",
+  "random_injection": "seeded mode only: Config.Rand + crypto/rand.Reader + process GODEBUG cryptocustomrand=1; optional one-byte reads do not advance stream; no template or serializer edits",
+  "raw_handshake_error": "EOF",
+  "reality": null,
+  "reproducibility_scope": "verify repeated output hashes with the same toolchain; do not generalize across Go releases",
+  "schema": "weneed.offline-utls-reference-fixture.v1",
+  "seed_sha256": "e39cf8847ed412649da2e2694a901ff2953df29ed779a39a6cc5ce1ea6f77893",
+  "seeded_test_mode": true,
+  "server_name": "example.com",
+  "source_commit": "aa6edf4b11af82e110eea845bb2983d30138d651",
+  "upstream_id": "Chrome-133",
+  "utls_module": "v1.8.3-0.20260301010127-aa6edf4b11af",
+  "writes": [
+    {
+      "bytes": 1817,
+      "file": "write-00.bin",
+      "sha256": "19657d06380c6218c4b5689992c84fdd1dee9c8aa80648f39618d64858f752e8"
+    }
+  ],
+  "xray_tag": "v26.6.27"
+}

@@ -1,0 +1,504 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: build core
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      integration-tests:
+        description: Run runtime integration tests on native runners
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  FULL_TESTS: ${{ inputs.integration-tests && 'true' || 'false' }}
+
+jobs:
+  windows:
+    name: Windows / ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2022, target: x86_64-pc-windows-msvc, arch: x64, machine: '8664'}
+          - {runner: windows-2022, target: i686-pc-windows-msvc, arch: x86, machine: '14C'}
+          - {runner: windows-11-arm, target: aarch64-pc-windows-msvc, arch: arm64, machine: 'AA64'}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install NASM
+        if: matrix.arch != 'arm64'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            'C:\Program Files\NASM' >> $env:GITHUB_PATH
+          }
+      - name: Build and test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target $env:TARGET -- -D warnings
+          cargo test --locked --workspace --lib --features weneed-runtime/production --target $env:TARGET
+          if ($env:FULL_TESTS -eq 'true') {
+            cargo test --locked -p weneed-runtime --tests --features production --target $env:TARGET
+          }
+          cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target $env:TARGET
+          $binary = "target/$env:TARGET/release/weneed-core.exe"
+          & $binary --version
+          $headers = dumpbin /HEADERS $binary | Out-String
+          if ($headers -notmatch '(?im)^\s*${{ matrix.machine }}\s+machine\b') { throw 'Incorrect PE architecture' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $binary, LICENSE, THIRD_PARTY_LICENSES -Destination dist
+          if ($env:TARGET -eq 'x86_64-pc-windows-msvc') {
+            cargo clippy --locked -p weneed-core-ffi --target $env:TARGET -- -D warnings
+            cargo build --locked --release -p weneed-core-ffi --target $env:TARGET
+            Copy-Item "target/$env:TARGET/release/weneed_core_ffi.dll" dist/
+          }
+          Compress-Archive -Path dist/* -DestinationPath "Weneed-Core-$env:TARGET.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Weneed-Core-${{ matrix.target }}
+          path: Weneed-Core-*.zip
+          if-no-files-found: error
+
+  macos:
+    name: macOS / ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15, target: x86_64-apple-darwin, arch: x86_64}
+          - {runner: macos-15, target: aarch64-apple-darwin, arch: arm64}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build and test
+        shell: bash
+        run: |
+          # BSD loopback tests require additional local IPv4 aliases.
+          for ip in 127.0.0.2 127.0.0.3; do
+            if ! ifconfig lo0 | grep -Fq "inet $ip "; then
+              sudo ifconfig lo0 inet "$ip" netmask 255.255.255.255 alias
+            fi
+          done
+          cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
+          cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
+          if [[ $FULL_TESTS == true ]]; then
+            cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
+          fi
+          cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target "$TARGET"
+          binary="target/$TARGET/release/weneed-core"
+          lipo "$binary" -verify_arch '${{ matrix.arch }}'
+          "$binary" --version
+          tar -czf "Weneed-Core-$TARGET.tar.gz" -C "$(dirname "$binary")" weneed-core -C "$GITHUB_WORKSPACE" LICENSE THIRD_PARTY_LICENSES
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Weneed-Core-${{ matrix.target }}
+          path: Weneed-Core-*.tar.gz
+          if-no-files-found: error
+
+  linux-gnu:
+    name: Linux GNU / ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    container: debian:13
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, machine: X86-64}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, machine: AArch64}
+          - {runner: ubuntu-24.04, target: i686-unknown-linux-gnu, triple: i686-linux-gnu, arch: i386, machine: '80386'}
+          - {runner: ubuntu-24.04, target: armv7-unknown-linux-gnueabihf, triple: arm-linux-gnueabihf, arch: armhf, machine: ARM}
+          - {runner: ubuntu-24.04, target: powerpc64le-unknown-linux-gnu, triple: powerpc64le-linux-gnu, arch: ppc64el, machine: PowerPC64}
+          - {runner: ubuntu-24.04, target: riscv64gc-unknown-linux-gnu, triple: riscv64-linux-gnu, arch: riscv64, machine: RISC-V}
+          - {runner: ubuntu-24.04, target: loongarch64-unknown-linux-gnu, triple: loongarch64-linux-gnu, arch: loong64, machine: LoongArch}
+          - {runner: ubuntu-24.04, target: s390x-unknown-linux-gnu, triple: s390x-linux-gnu, arch: s390x, machine: 'S/390'}
+    env:
+      TARGET: ${{ matrix.target }}
+      TRIPLE: ${{ matrix.triple }}
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build tools
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential cmake ninja-build \
+            clang llvm pkg-config perl python3 binutils tar gzip
+          # All cross toolchains come from Debian 13 (trixie).
+          if [[ -n $TRIPLE ]]; then
+            apt-get install -y --no-install-recommends \
+              "gcc-$TRIPLE" "g++-$TRIPLE" "binutils-$TRIPLE" "libc6-dev-$ARCH-cross"
+          fi
+          apt-get install -y --no-install-recommends bindgen libclang-dev
+          bindgen --version
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+          components: clippy
+      - name: Build and test
+        shell: bash
+        run: |
+          if [[ -n $TRIPLE ]]; then
+            key=${TARGET//-/_}
+            export "CC_$key=$TRIPLE-gcc" "CXX_$key=$TRIPLE-g++" "AR_$key=$TRIPLE-ar"
+            export "CARGO_TARGET_${key^^}_LINKER=$TRIPLE-gcc"
+            export "BINDGEN_EXTRA_CLANG_ARGS_$key=--target=$TARGET -isystem /usr/$TRIPLE/include"
+            export CMAKE_TOOLCHAIN_FILE=/tmp/cross.cmake
+            cat > "$CMAKE_TOOLCHAIN_FILE" <<CMAKE
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR ${TRIPLE%%-*})
+          set(CMAKE_C_COMPILER $TRIPLE-gcc)
+          set(CMAKE_CXX_COMPILER $TRIPLE-g++)
+          set(CMAKE_FIND_ROOT_PATH /usr/$TRIPLE)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          CMAKE
+            printf 'int main(void) { return 0; }\n' | "$TRIPLE-gcc" -x c - -o /tmp/link-test
+            readelf -h /tmp/link-test | grep -iE "Machine:.*$MACHINE"
+          fi
+          cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
+          if [[ -z $TRIPLE ]]; then
+            cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
+            if [[ $FULL_TESTS == true ]]; then
+              cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
+            fi
+          fi
+          cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target "$TARGET"
+          binary="target/$TARGET/release/weneed-core"
+          readelf -h "$binary" | grep -iE "Machine:.*$MACHINE"
+          if [[ $ARCH == armhf ]]; then
+            readelf -h "$binary" | grep -i 'hard-float ABI'
+          fi
+          if [[ -z $TRIPLE ]]; then "$binary" --version; fi
+          tar -czf "Weneed-Core-$TARGET.tar.gz" -C "$(dirname "$binary")" weneed-core -C "$PWD" LICENSE THIRD_PARTY_LICENSES
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Weneed-Core-${{ matrix.target }}
+          path: Weneed-Core-*.tar.gz
+          if-no-files-found: error
+
+  linux-musl:
+    name: Linux musl / ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: x86_64, target: x86_64-unknown-linux-musl, alpine: x86_64-alpine-linux-musl, machine: X86-64}
+          - {runner: ubuntu-24.04-arm, arch: aarch64, target: aarch64-unknown-linux-musl, alpine: aarch64-alpine-linux-musl, machine: AArch64}
+          - {runner: ubuntu-24.04, arch: x86, target: i686-unknown-linux-musl, alpine: i586-alpine-linux-musl, machine: '80386'}
+          - {runner: ubuntu-24.04-arm, arch: armv7, target: armv7-unknown-linux-musleabihf, alpine: armv7-alpine-linux-musleabihf, machine: ARM}
+          - {runner: ubuntu-24.04, arch: ppc64le, target: powerpc64le-unknown-linux-musl, alpine: powerpc64le-alpine-linux-musl, machine: PowerPC64}
+          - {runner: ubuntu-24.04, arch: riscv64, target: riscv64gc-unknown-linux-musl, alpine: riscv64-alpine-linux-musl, machine: RISC-V}
+          - {runner: ubuntu-24.04, arch: loongarch64, target: loongarch64-unknown-linux-musl, alpine: loongarch64-alpine-linux-musl, machine: LoongArch}
+          - {runner: ubuntu-24.04, arch: s390x, target: s390x-unknown-linux-musl, alpine: s390x-alpine-linux-musl, machine: 'S/390'}
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      ALPINE_TARGET: ${{ matrix.alpine }}
+      MACHINE: ${{ matrix.machine }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build in Alpine 3.25 (native or cross)
+        shell: bash
+        run: |
+          docker run --rm -i -v "$PWD:/src" -w /src \
+            -e RUST_VERSION -e TARGET -e ARCH -e ALPINE_TARGET -e MACHINE \
+            -e FULL_TESTS -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
+            -e CARGO_PROFILE_TEST_DEBUG -e CARGO_TERM_COLOR \
+            alpine:3.25 sh -se <<'BUILD'
+          apk add --no-cache "rust~$RUST_VERSION" "cargo~$RUST_VERSION" \
+            build-base cmake ninja clang clang-dev llvm pkgconf perl python3 binutils linux-headers tar
+          test "$(rustc --version | awk '{print $2}')" = "$RUST_VERSION"
+          test "$(getconf LONG_BIT)" = 64
+          if ! apk add --no-cache rust-bindgen; then
+            cargo install --locked --version 0.73.2 bindgen-cli
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          bindgen --version
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          rustc --print target-list | grep -Fx "$ALPINE_TARGET"
+          apk add --no-cache "rust-clippy~$RUST_VERSION"
+          if [ "$host" = "$ALPINE_TARGET" ]; then
+            test "$(apk --print-arch)" = "$ARCH"
+          else
+            apk add --no-cache lld alpine-keys
+            sysroot=/opt/alpine-target
+            mkdir -p "$sysroot/etc/apk/keys" /opt/cross/bin
+            cp -a /etc/apk/repositories "$sysroot/etc/apk/"
+            if [ -d "/usr/share/apk/keys/$ARCH" ]; then
+              cp -Lf "/usr/share/apk/keys/$ARCH/"*.pub "$sysroot/etc/apk/keys/"
+            else
+              find /etc/apk/keys /usr/share/apk/keys -name '*.pub' -exec cp -Lf {} "$sysroot/etc/apk/keys/" \;
+            fi
+            test -n "$(find "$sysroot/etc/apk/keys" -type f -name '*.pub')"
+            apk --root "$sysroot" --arch "$ARCH" --no-scripts add --initdb --no-cache \
+              "rust~$RUST_VERSION" gcc g++ musl-dev linux-headers libatomic
+            host_rust=$(apk info -d rust | awk 'NR==1 {print $1}')
+            target_rust=$(apk --root "$sysroot" info -d rust | awk 'NR==1 {print $1}')
+            test -n "$host_rust" && test "$host_rust" = "$target_rust"
+            target_libdir=$(rustc --print target-libdir --target "$ALPINE_TARGET")
+            mkdir -p "$target_libdir"
+            cp -a "$sysroot/usr/lib/rustlib/$ALPINE_TARGET/lib/." "$target_libdir/"
+            gcc_archive=$(find "$sysroot/usr/lib/gcc/$ALPINE_TARGET" -name libgcc.a -print | head -n 1)
+            test -n "$gcc_archive"
+            gcc_dir=$(dirname "$gcc_archive")
+            cmake_proc=${ALPINE_TARGET%%-*}
+            case "$ARCH" in
+              x86) arch_flags='-march=pentium4'; cmake_proc='i686' ;;
+              armv7) arch_flags='-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -mthumb' ;;
+              riscv64) arch_flags='-march=rv64gc -mabi=lp64d' ;;
+              *) arch_flags='' ;;
+            esac
+            for driver in clang clang++; do
+              printf '#!/bin/sh\nexec /usr/bin/%s --target=%s --sysroot=%s --gcc-install-dir=%s --rtlib=libgcc -fuse-ld=lld -Qunused-arguments %s -L%s/lib -L%s/usr/lib "$@"\n' \
+                "$driver" "$ALPINE_TARGET" "$sysroot" "$gcc_dir" "$arch_flags" "$sysroot" "$sysroot" > "/opt/cross/bin/$driver"
+              chmod +x "/opt/cross/bin/$driver"
+            done
+            key=$(echo "$ALPINE_TARGET" | tr '-' '_')
+            upper=$(echo "$key" | tr '[:lower:]' '[:upper:]')
+            export "CC_$key=/opt/cross/bin/clang" "CXX_$key=/opt/cross/bin/clang++" \
+              "AR_$key=$(command -v llvm-ar)" "RANLIB_$key=$(command -v llvm-ranlib)" \
+              "CARGO_TARGET_${upper}_LINKER=/opt/cross/bin/clang" \
+              "BINDGEN_EXTRA_CLANG_ARGS_$key=--target=$ALPINE_TARGET --sysroot=$sysroot $arch_flags" \
+              "PKG_CONFIG_SYSROOT_DIR_$key=$sysroot" \
+              "PKG_CONFIG_LIBDIR_$key=$sysroot/usr/lib/pkgconfig:$sysroot/usr/share/pkgconfig" \
+              "PKG_CONFIG_ALLOW_CROSS_$key=1"
+            export CMAKE_TOOLCHAIN_FILE=/opt/cross/toolchain.cmake
+            cat > "$CMAKE_TOOLCHAIN_FILE" <<CMAKE
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR $cmake_proc)
+          set(CMAKE_SYSROOT "$sysroot")
+          set(CMAKE_C_COMPILER /opt/cross/bin/clang)
+          set(CMAKE_CXX_COMPILER /opt/cross/bin/clang++)
+          set(CMAKE_AR $(command -v llvm-ar))
+          set(CMAKE_RANLIB $(command -v llvm-ranlib))
+          set(CMAKE_FIND_ROOT_PATH "$sysroot")
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          CMAKE
+          fi
+          cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$ALPINE_TARGET" -- -D warnings
+          if [ "$host" = "$ALPINE_TARGET" ]; then
+            cargo test --locked --workspace --lib --features weneed-runtime/production --target "$ALPINE_TARGET"
+            if [ "$FULL_TESTS" = true ]; then
+              cargo test --locked -p weneed-runtime --tests --features production --target "$ALPINE_TARGET"
+            fi
+          fi
+          cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target "$ALPINE_TARGET"
+          binary="target/$ALPINE_TARGET/release/weneed-core"
+          readelf -h "$binary" | grep -iE "Machine:.*$MACHINE"
+          if [ "$ARCH" = armv7 ]; then
+            readelf -h "$binary" | grep -i 'hard-float ABI'
+          fi
+          if [ "$host" = "$ALPINE_TARGET" ]; then "$binary" --version; fi
+          tar -czf "Weneed-Core-$TARGET.tar.gz" -C "$(dirname "$binary")" weneed-core -C /src LICENSE THIRD_PARTY_LICENSES
+          BUILD
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Weneed-Core-${{ matrix.target }}
+          path: Weneed-Core-*.tar.gz
+          if-no-files-found: error
+
+  freebsd:
+    name: FreeBSD ${{ matrix.release }} / ${{ matrix.target }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: x86_64-unknown-freebsd, cpu: x86_64, layout: amd64/amd64, release: '15.1', machine: x86-64}
+          - {target: i686-unknown-freebsd, cpu: i686, layout: i386/i386, release: '14.4', machine: '80386'}
+          - {target: aarch64-unknown-freebsd, cpu: aarch64, layout: arm64/aarch64, release: '15.1', machine: AArch64}
+          - {target: powerpc64le-unknown-freebsd, cpu: powerpc64le, layout: powerpc/powerpc64le, release: '15.1', machine: PowerPC64}
+          - {target: riscv64gc-unknown-freebsd, cpu: riscv64, layout: riscv/riscv64, release: '15.1', machine: RISC-V}
+    env:
+      TARGET: ${{ matrix.target }}
+      CPU: ${{ matrix.cpu }}
+      LAYOUT: ${{ matrix.layout }}
+      RELEASE: ${{ matrix.release }}
+      MACHINE: ${{ matrix.machine }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Enable amd64v3 packages for QEMU
+        shell: bash
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          echo 'APT::Architecture-Variants "amd64v3";' | sudo tee /etc/apt/apt.conf.d/99enable-amd64v3
+          sudo apt-get update
+          sudo apt-get install -y --reinstall qemu-system-x86 qemu-utils
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          arch: x86_64
+          release: '15.1'
+          usesh: true
+          sync: scp
+          mem: 12288
+          cpu: 3
+          envs: RUST_VERSION CARGO_TERM_COLOR CARGO_BUILD_JOBS CARGO_INCREMENTAL CARGO_PROFILE_TEST_DEBUG FULL_TESTS TARGET CPU LAYOUT RELEASE MACHINE
+          prepare: pkg install -y curl cmake ninja pkgconf python3 git perl5
+          run: |
+            set -eu
+            fetch -qo /tmp/rustup.sh https://sh.rustup.rs
+            sh /tmp/rustup.sh -y --profile minimal --default-toolchain "$RUST_VERSION"
+            . "$HOME/.cargo/env"
+            if ! pkg install -y rust-bindgen-cli; then
+              pkg install -y llvm
+              cargo install --locked --version 0.73.2 bindgen-cli
+            fi
+            bindgen --version
+            host=$(rustc -vV | sed -n 's/^host: //p')
+            build_std=false
+            if rustup target list | awk '{print $1}' | grep -qx "$TARGET"; then
+              rustup target add "$TARGET"
+            else
+              rustc --print target-list | grep -qx "$TARGET"
+              rustup component add rust-src
+              build_std=true
+            fi
+            if [ "$TARGET" != "$host" ]; then
+              sdk=$(mktemp -d)
+              sysroot="$sdk/sysroot"
+              mkdir -p "$sysroot"
+              url="https://download.freebsd.org/releases/$LAYOUT/$RELEASE-RELEASE"
+              fetch -qo "$sdk/MANIFEST" "$url/MANIFEST"
+              fetch -qo "$sdk/base.txz" "$url/base.txz"
+              test "$(sha256 -q "$sdk/base.txz")" = "$(awk '$1 == "base.txz" {print $2}' "$sdk/MANIFEST")"
+              tar -xf "$sdk/base.txz" -C "$sysroot"
+              python3 - "$sysroot" <<'PY'
+            import os, sys
+            from pathlib import Path
+            root = Path(sys.argv[1])
+            for directory, dirs, files in os.walk(root):
+                for name in dirs + files:
+                    p = Path(directory) / name
+                    if p.is_symlink() and os.readlink(p).startswith('/'):
+                        dest = root / os.readlink(p).lstrip('/')
+                        p.unlink()
+                        p.symlink_to(os.path.relpath(dest, p.parent))
+            PY
+              triple="$CPU-unknown-freebsd$RELEASE"
+              flags=
+              if [ "$CPU" = riscv64 ]; then flags='-march=rv64gc -mabi=lp64d'; fi
+              for cc in clang clang++; do
+                printf '#!/bin/sh\nexec /usr/bin/%s --target=%s --sysroot="%s" -fuse-ld=lld %s "$@"\n' \
+                  "$cc" "$triple" "$sysroot" "$flags" > "$sdk/$cc"
+                chmod +x "$sdk/$cc"
+              done
+              key=$(echo "$TARGET" | tr '-' '_')
+              upper=$(echo "$key" | tr '[:lower:]' '[:upper:]')
+              export "CC_$key=$sdk/clang" "CXX_$key=$sdk/clang++" "AR_$key=/usr/bin/ar"
+              export "CARGO_TARGET_${upper}_LINKER=$sdk/clang"
+              export "BINDGEN_EXTRA_CLANG_ARGS_$key=--target=$triple --sysroot=$sysroot $flags"
+              export CMAKE_TOOLCHAIN_FILE="$sdk/cross.cmake"
+              cat > "$CMAKE_TOOLCHAIN_FILE" <<CMAKE
+            set(CMAKE_SYSTEM_NAME FreeBSD)
+            set(CMAKE_SYSTEM_PROCESSOR $CPU)
+            set(CMAKE_SYSROOT $sysroot)
+            set(CMAKE_C_COMPILER $sdk/clang)
+            set(CMAKE_CXX_COMPILER $sdk/clang++)
+            set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+            set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+            set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+            set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+            CMAKE
+            else
+              # BSD loopback tests require additional local IPv4 aliases.
+              for ip in 127.0.0.2 127.0.0.3; do
+                if ! ifconfig lo0 | grep -Fq "inet $ip "; then
+                  ifconfig lo0 inet "$ip/32" alias
+                fi
+              done
+            fi
+            # Preserve the workspace's panic=unwind profile on every target.
+            set --
+            if [ "$build_std" = true ]; then
+              export RUSTC_BOOTSTRAP=1
+              set -- -Z build-std=std,panic_unwind
+            fi
+            rustup component add clippy
+            cargo clippy "$@" --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
+            if [ "$TARGET" = "$host" ]; then
+              CARGO_BUILD_JOBS=1 cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
+              if [ "$FULL_TESTS" = true ]; then
+                CARGO_BUILD_JOBS=1 cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
+              fi
+            fi
+            cargo build "$@" --locked --release -p weneed-runtime --bin weneed-core --features production --target "$TARGET"
+            binary="target/$TARGET/release/weneed-core"
+            readelf -h "$binary" | grep -iE "Machine:.*$MACHINE"
+            readelf -n "$binary" | grep -E 'FreeBSD[[:space:]].*NT_FREEBSD_ABI_TAG'
+            if [ "$TARGET" = "$host" ]; then "$binary" --version; fi
+            tar -czf "Weneed-Core-$TARGET.tar.gz" -C "$(dirname "$binary")" weneed-core -C "$PWD" LICENSE THIRD_PARTY_LICENSES
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Weneed-Core-${{ matrix.target }}
+          path: Weneed-Core-*.tar.gz
+          if-no-files-found: error

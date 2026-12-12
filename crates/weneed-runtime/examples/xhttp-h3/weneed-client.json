@@ -1,0 +1,69 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "socks",
+      "protocol": "socks",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 18754
+      },
+      "settings": {
+        "versions": ["5"],
+        "udpRelay": false
+      }
+    }
+  ],
+  "outbound": [
+    {
+      "tag": "xhttp-h3",
+      "protocol": "vless",
+      "server": {
+        "address": "127.0.0.1",
+        "port": 18753
+      },
+      "settings": {
+        "uuid": "00000000-0000-4000-8000-000000000007"
+      },
+      "security": {
+        "type": "tls",
+        "settings": {
+          "serverName": "edge.example",
+          "alpn": ["h3"]
+        }
+      },
+      "transport": {
+        "type": "xhttp",
+        "settings": {
+          "httpVersion": "h3",
+          "host": "edge.example",
+          "path": "/xhttp/",
+          "mode": "auto"
+        }
+      }
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "when": {
+          "dstIp": ["127.0.0.1/32"]
+        },
+        "action": {
+          "type": "route",
+          "outbound": "xhttp-h3"
+        }
+      },
+      {
+        "action": {
+          "type": "reject"
+        }
+      }
+    ]
+  }
+}

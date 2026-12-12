@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
+

@@ -1,0 +1,37 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "capture",
+      "protocol": "tun",
+      "settings": {
+        "address": ["172.30.26.1/24"],
+        "mtu": 1500,
+        "stack": "weneed",
+        "route": {
+          "autoRoute": false
+        },
+        "dns": {
+          "mode": "disabled"
+        },
+        "icmp": {
+          "forwarding": false
+        }
+      }
+    }
+  ],
+  "outbound": [
+    {
+      "tag": "direct",
+      "protocol": "direct"
+    }
+  ],
+  "route": {
+    "final": "direct"
+  }
+}

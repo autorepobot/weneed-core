@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-reality-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "weneed-reality-local-server"
+path = "src/bin/local_reality_server.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+ml-dsa.workspace = true
+weneed-reality-server-flight = { path = "../weneed-reality-server-flight" }
+rcgen.workspace = true
+rustls.workspace = true
+zeroize.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+weneed-reality-wire = { path = "../weneed-reality-wire" }

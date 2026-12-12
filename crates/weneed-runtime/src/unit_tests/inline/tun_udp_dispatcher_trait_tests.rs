@@ -1,0 +1,604 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+use super::*;
+use std::collections::BTreeMap;
+
+use weneed_config_adapter::{
+    NativeBindSourceMode, NativeTunUdpNatPolicy, parse_native_config_json,
+};
+use weneed_routing_core::{FirstAddress, IpPrefix, ResolveError, ResolveQuery, Resolver};
+
+use crate::platform_network::{InboundSourceContext, OutboundDialConfig, with_inbound_source_context};
+use crate::routing_resolution::NativeRoutePlanner;
+use crate::{AllowAllSocketPolicy, PlatformNetwork, PlatformNetworkCoverage};
+
+struct NoDns;
+impl Resolver for NoDns {
+    fn lookup(
+        &self,
+        _domain: &weneed_routing_core::DomainName,
+        _query: ResolveQuery,
+    ) -> Result<Vec<IpAddr>, ResolveError> {
+        Err(ResolveError::EmptyResponse)
+    }
+}
+
+fn permissive_platform() -> PlatformNetwork {
+    PlatformNetwork::new(
+        Arc::new(AllowAllSocketPolicy),
+        PlatformNetworkCoverage::all(),
+    )
+}
+
+fn build_group_udp_dispatcher(
+    interrupt_existing: bool,
+    udp_connect: bool,
+) -> (
+    Arc<Dispatcher<NoDns, FirstAddress>>,
+    Arc<crate::OutboundGroupRegistry>,
+) {
+    build_group_udp_dispatcher_with_blackhole(interrupt_existing, udp_connect, false)
+}
+
+fn build_group_udp_dispatcher_with_blackhole(
+    interrupt_existing: bool,
+    udp_connect: bool,
+    blackhole_first: bool,
+) -> (
+    Arc<Dispatcher<NoDns, FirstAddress>>,
+    Arc<crate::OutboundGroupRegistry>,
+) {
+    let rules = if udp_connect {
+        serde_json::json!([{
+            "when": { "network": ["udp"] },
+            "action": { "type": "route", "outbound": "sel", "udpConnect": true }
+        }])
+    } else {
+        serde_json::json!([])
+    };
+    let cfg_json = serde_json::json!({
+        "general": { "schema": { "major": 1, "minor": 0 } },
+        "inbound": [{
+            "tag": "socks-in",
+            "protocol": "socks",
+            "listen": { "address": "127.0.0.1", "port": 18299 },
+            "settings": { "versions": ["5"], "udpRelay": true }
+        }],
+        "outbound": [
+            { "tag": "direct-a", "protocol": "direct" },
+            { "tag": "direct-b", "protocol": "direct" },
+            {
+                "tag": "sel",
+                "group": "selector",
+                "settings": {
+                    "members": ["direct-a", "direct-b"],
+                    "default": "direct-a",
+                    "interruptExisting": interrupt_existing
+                }
+            }
+        ],
+        "route": {
+            "rules": rules,
+            "final": "sel"
+        }
+    });
+    let config = parse_native_config_json(&cfg_json.to_string()).unwrap();
+    let reg = Arc::new(crate::OutboundGroupRegistry::from_config(&config));
+    let net = permissive_platform();
+    let (tcp_routes, _) = crate::TcpDispatcher::from_native_plans(
+        config.outbounds(),
+        config.routing(),
+        NoDns,
+        FirstAddress,
+        net.clone(),
+        Duration::from_millis(5),
+    )
+    .unwrap();
+    let routes = NativeRoutePlanner::new(
+        tcp_routes.with_groups(Some(Arc::clone(&reg))),
+        crate::server_resolution::ServerResolutionBackend::legacy(Arc::new(NoDns)),
+        net.network_authority().clone(),
+        false,
+    );
+    let mut dispatcher = Dispatcher::new(
+        routes,
+        &config,
+        net,
+        &BTreeMap::new(),
+        #[cfg(feature = "experimental-vless-raw-async")]
+        &BTreeMap::new(),
+        None,
+        &(Arc::new(FirstAddress) as Arc<dyn AddressSelector>),
+    )
+    .with_outbound_groups(&reg);
+    if blackhole_first {
+        dispatcher.endpoints[0] = Endpoint::Blackhole;
+    }
+    (Arc::new(dispatcher), reg)
+}
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies A-02 interruptExisting cancellation across per-destination, full-cone adaptive, full-cone connected, server UDP, and negative interruptExisting=false contrast"
+)]
+async fn a02_outbound_group_interrupt_existing_cancels_active_udp_sessions() {
+    let echo_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_sock.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, src)) = echo_sock.recv_from(&mut buf).await {
+            let _ = echo_sock.send_to(&buf[..n], src).await;
+        }
+    });
+    let dst = Destination::new(Network::Udp, Host::Ip(echo_addr.ip()), echo_addr.port());
+    let cancel = CancellationToken::new();
+
+    // 1. Positive (`interruptExisting: true`): per-destination, Full-Cone Direct Adaptive,
+    //    and Server UDP (`plan_server_udp_route` + `bind_server_direct_udp_socket` + `open_outbound_index_scoped`).
+    let (disp, reg) = build_group_udp_dispatcher(true, false);
+    let disp_dyn: Arc<dyn TunUdpDispatcher> = Arc::clone(&disp) as Arc<dyn TunUdpDispatcher>;
+
+    // 1a. Per-destination UDP session.
+    let open_pd = disp
+        .open(echo_addr, Instant::now() + Duration::from_secs(3), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(open_pd.outbound_index, 0);
+    let (mut pd_reader, mut pd_writer) = open_pd.connection.unwrap().split();
+    pd_writer.send(b"hello-pd").await.unwrap();
+    let got_pd = tokio::time::timeout(Duration::from_secs(2), pd_reader.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_pd, b"hello-pd");
+
+    // 1b. Full-Cone Direct Adaptive UDP session.
+    let mut fc_open = disp
+        .open_full_cone_udp(
+            Arc::clone(&disp_dyn),
+            weneed_protocols::udp_hooks::UdpFullConeOpenRequest {
+                logical: dst.clone(),
+                raw_target: Some(echo_addr),
+                mapping: NativeTunUdpNatPolicy::EndpointIndependent,
+                filtering: NativeTunUdpNatPolicy::EndpointIndependent,
+                deadline: Instant::now() + Duration::from_secs(3),
+                scope: None,
+                source: Some("127.0.0.1:45001".parse().unwrap()),
+                inbound: None,
+                wireguard_user: None,
+                dns: None,
+                initial_payload: Some(b"hello-fc"),
+                dscp: None,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fc_open.outbound_index, 0);
+    fc_open.writer.send_to(b"hello-fc", echo_addr).await.unwrap();
+    let got_fc = tokio::time::timeout(Duration::from_secs(2), fc_open.reader.recv_from())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_fc.payload, b"hello-fc");
+
+    // 1c. Server UDP route plan + DirectBucket socket + explicit proxy/scoped open.
+    let client_src: SocketAddr = "127.0.0.1:45002".parse().unwrap();
+    let srv_plan = disp
+        .plan_server_udp_route(
+            ServerUdpRouteRequest {
+                logical: dst.clone(),
+                base_mapping: NativeTunUdpNatPolicy::EndpointIndependent,
+                base_filtering: NativeTunUdpNatPolicy::EndpointIndependent,
+                deadline: Instant::now() + Duration::from_secs(3),
+                scope: None,
+                source: Some(client_src),
+                local_addr: None,
+                source_rewritten: false,
+                inbound: None,
+                user: ProtocolInboundUdpUser::None,
+                initial_payload: Some(b"hello-srv".to_vec()),
+                capture_domain: None,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(srv_plan.bucket.outbound_index, 0);
+    let bound_srv = disp
+        .bind_server_direct_udp_socket(
+            ServerDirectUdpBindRequest {
+                outbound_index: srv_plan.bucket.outbound_index,
+                real_remote: echo_addr,
+                resolved_bind_opt: None,
+                source: Some(client_src),
+                route_network_selection: None,
+                route_udp_noise: None,
+                deadline: Instant::now() + Duration::from_secs(3),
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let srv_auth = bound_srv.authority.as_ref().expect("group authority");
+    let srv_lease = bound_srv.lease.as_ref().expect("group lease");
+    assert!(
+        srv_auth.with_path_lease_admission(srv_lease, || ()).is_ok(),
+        "server direct UDP lease must be valid before member switch"
+    );
+    let open_srv_scoped = disp
+        .open_outbound_index_scoped(
+            srv_plan.bucket.outbound_index,
+            dst.clone(),
+            Instant::now() + Duration::from_secs(3),
+            &cancel,
+            None,
+            Some(client_src),
+        )
+        .await
+        .unwrap();
+    let (mut srv_scoped_r, mut srv_scoped_w) = open_srv_scoped.connection.unwrap().split();
+
+    // Spawn blocked receivers BEFORE switching member!
+    let pd_recv_task = tokio::spawn(async move { pd_reader.recv().await });
+    let fc_recv_task = tokio::spawn(async move { fc_open.reader.recv_from().await });
+    let srv_recv_task = tokio::spawn(async move { srv_scoped_r.recv().await });
+    tokio::task::yield_now().await;
+
+    // Trigger member switch `direct-a` -> `direct-b` with `interruptExisting: true`!
+    assert!(reg.select_member("sel", "direct-b").unwrap());
+
+    // ALL active readers & writers MUST terminate immediately with Cancelled!
+    let pd_res = tokio::time::timeout(Duration::from_secs(1), pd_recv_task)
+        .await
+        .expect("pd reader must wake immediately")
+        .unwrap();
+    assert!(matches!(
+        pd_res,
+        Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled))
+    ));
+    assert!(matches!(
+        pd_writer.send(b"after-switch").await,
+        Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled))
+    ));
+
+    let fc_res = tokio::time::timeout(Duration::from_secs(1), fc_recv_task)
+        .await
+        .expect("full-cone reader must wake immediately")
+        .unwrap();
+    assert!(matches!(
+        fc_res,
+        Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled))
+    ));
+    assert!(matches!(
+        fc_open.writer.send_to(b"after-switch", echo_addr).await,
+        Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled))
+    ));
+
+    let srv_res = tokio::time::timeout(Duration::from_secs(1), srv_recv_task)
+        .await
+        .expect("server scoped reader must wake immediately")
+        .unwrap();
+    assert!(matches!(
+        srv_res,
+        Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled))
+    ));
+    assert!(matches!(
+        srv_scoped_w.send(b"after-switch").await,
+        Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled))
+    ));
+
+    // Server DirectBucket lease must become revoked immediately after member switch!
+    let mut lease_revoked = false;
+    for _ in 0..40 {
+        if srv_auth.with_path_lease_admission(srv_lease, || ()).is_err() {
+            lease_revoked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        lease_revoked,
+        "server direct UDP authority lease must be revoked on interruptExisting switch"
+    );
+
+    // 2. Positive (`udpConnect: true` Full-Cone Direct Connected):
+    let (disp_conn, reg_conn) = build_group_udp_dispatcher(true, true);
+    let disp_conn_dyn: Arc<dyn TunUdpDispatcher> =
+        Arc::clone(&disp_conn) as Arc<dyn TunUdpDispatcher>;
+    let mut fc_conn = disp_conn
+        .open_full_cone_udp(
+            disp_conn_dyn,
+            weneed_protocols::udp_hooks::UdpFullConeOpenRequest {
+                logical: dst.clone(),
+                raw_target: Some(echo_addr),
+                mapping: NativeTunUdpNatPolicy::EndpointIndependent,
+                filtering: NativeTunUdpNatPolicy::EndpointIndependent,
+                deadline: Instant::now() + Duration::from_secs(3),
+                scope: None,
+                source: Some("127.0.0.1:45003".parse().unwrap()),
+                inbound: None,
+                wireguard_user: None,
+                dns: None,
+                initial_payload: Some(b"conn-fc"),
+                dscp: None,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let conn_recv_task = tokio::spawn(async move { fc_conn.reader.recv_from().await });
+    tokio::task::yield_now().await;
+    assert!(reg_conn.select_member("sel", "direct-b").unwrap());
+    let conn_res = tokio::time::timeout(Duration::from_secs(1), conn_recv_task)
+        .await
+        .expect("connected full-cone reader must wake immediately")
+        .unwrap();
+    assert!(matches!(
+        conn_res,
+        Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled))
+    ));
+    assert!(matches!(
+        fc_conn.writer.send_to(b"after", echo_addr).await,
+        Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled))
+    ));
+
+    // 3. Negative (`interruptExisting: false`): member switch MUST NOT cancel active UDP sessions!
+    let (disp_keep, reg_keep) = build_group_udp_dispatcher(false, false);
+    let open_keep = disp_keep
+        .open(echo_addr, Instant::now() + Duration::from_secs(3), &cancel)
+        .await
+        .unwrap();
+    let (mut keep_r, mut keep_w) = open_keep.connection.unwrap().split();
+    assert!(reg_keep.select_member("sel", "direct-b").unwrap());
+    keep_w.send(b"still-alive").await.unwrap();
+    let alive_reply = tokio::time::timeout(Duration::from_secs(2), keep_r.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alive_reply, b"still-alive");
+
+    echo_task.abort();
+}
+
+#[tokio::test]
+async fn a02_blackhole_full_cone_group_cancel_spawns_no_task() {
+    use super::super::connections::wrap_full_cone_open_with_group_cancel;
+    use crate::outbound_group::GroupCancellation;
+
+    let (disp, reg) = build_group_udp_dispatcher_with_blackhole(true, false, true);
+    let disp_dyn: Arc<dyn TunUdpDispatcher> = Arc::clone(&disp) as Arc<dyn TunUdpDispatcher>;
+    let dst_addr: SocketAddr = "198.51.100.77:5353".parse().unwrap();
+    let dst = Destination::new(Network::Udp, Host::Ip(dst_addr.ip()), dst_addr.port());
+    let cancel = CancellationToken::new();
+
+    let mut bh_open = disp
+        .open_full_cone_udp(
+            Arc::clone(&disp_dyn),
+            weneed_protocols::udp_hooks::UdpFullConeOpenRequest {
+                logical: dst.clone(),
+                raw_target: Some(dst_addr),
+                mapping: NativeTunUdpNatPolicy::EndpointIndependent,
+                filtering: NativeTunUdpNatPolicy::EndpointIndependent,
+                deadline: Instant::now() + Duration::from_secs(3),
+                scope: None,
+                source: Some("127.0.0.1:45101".parse().unwrap()),
+                inbound: None,
+                wireguard_user: None,
+                dns: None,
+                initial_payload: Some(b"bh-init"),
+                dscp: None,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(bh_open.reader.is_blackhole());
+    bh_open.writer.send_to(b"bh-ok", dst_addr).await.unwrap();
+
+    // Dropping or closing sibling blackhole opens must not cancel the group or leak tasks.
+    let bh_dropped = disp
+        .open_full_cone_udp(
+            Arc::clone(&disp_dyn),
+            weneed_protocols::udp_hooks::UdpFullConeOpenRequest {
+                logical: dst.clone(),
+                raw_target: Some(dst_addr),
+                mapping: NativeTunUdpNatPolicy::EndpointIndependent,
+                filtering: NativeTunUdpNatPolicy::EndpointIndependent,
+                deadline: Instant::now() + Duration::from_secs(3),
+                scope: None,
+                source: Some("127.0.0.1:45102".parse().unwrap()),
+                inbound: None,
+                wireguard_user: None,
+                dns: None,
+                initial_payload: None,
+                dscp: None,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    drop(bh_dropped);
+
+    let mut bh_closed = disp
+        .open_full_cone_udp(
+            disp_dyn,
+            weneed_protocols::udp_hooks::UdpFullConeOpenRequest {
+                logical: dst,
+                raw_target: Some(dst_addr),
+                mapping: NativeTunUdpNatPolicy::EndpointIndependent,
+                filtering: NativeTunUdpNatPolicy::EndpointIndependent,
+                deadline: Instant::now() + Duration::from_secs(3),
+                scope: None,
+                source: Some("127.0.0.1:45103".parse().unwrap()),
+                inbound: None,
+                wireguard_user: None,
+                dns: None,
+                initial_payload: None,
+                dscp: None,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    bh_closed.writer.close().await.unwrap();
+    bh_open.writer.send_to(b"still-active", dst_addr).await.unwrap();
+
+    // Calling wrap_full_cone_open_with_group_cancel outside a Tokio runtime proves zero tokio::spawn.
+    std::thread::spawn(|| {
+        let tok = CancellationToken::new();
+        let gc = GroupCancellation::from_tokens(vec![tok]).unwrap();
+        let wrapped = wrap_full_cone_open_with_group_cancel(TunUdpFullConeOpen::blackhole(0), gc);
+        assert!(wrapped.reader.is_blackhole());
+    })
+    .join()
+    .expect("blackhole group-cancel wrapper must not spawn a Tokio task");
+
+    let bh_recv_task = tokio::spawn(async move { bh_open.reader.recv_from().await });
+    tokio::task::yield_now().await;
+
+    assert!(reg.select_member("sel", "direct-b").unwrap());
+
+    let bh_res = tokio::time::timeout(Duration::from_secs(1), bh_recv_task)
+        .await
+        .expect("blackhole full-cone reader must wake immediately on group switch")
+        .unwrap();
+    assert!(matches!(
+        bh_res,
+        Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled))
+    ));
+    assert!(matches!(
+        bh_open.writer.send_to(b"after-switch", dst_addr).await,
+        Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled))
+    ));
+}
+
+#[tokio::test]
+async fn a02_wrapped_full_cone_linked_cancel_cancels_on_drop_and_close() {
+    use super::super::connections::{
+        link_group_cancellation, wrap_full_cone_open_with_cancel,
+    };
+    use crate::outbound_group::GroupCancellation;
+
+    // 1. Dropping both halves without close() cancels the linked child token.
+    let parent = CancellationToken::new();
+    let group_tok = CancellationToken::new();
+    let gc = GroupCancellation::from_tokens(vec![group_tok.clone()]);
+    let child = link_group_cancellation(&parent, gc);
+    let wrapped_drop =
+        wrap_full_cone_open_with_cancel(TunUdpFullConeOpen::blackhole(0), child.clone());
+    assert!(!child.is_cancelled());
+    drop(wrapped_drop.reader);
+    assert!(
+        !child.is_cancelled(),
+        "dropping only the reader must not cancel child while writer is still alive"
+    );
+    drop(wrapped_drop.writer);
+    assert!(
+        child.is_cancelled(),
+        "dropping both halves without close() must cancel the linked child token"
+    );
+    assert!(!parent.is_cancelled());
+    assert!(!group_tok.is_cancelled());
+
+    // 2. Calling writer.close() immediately cancels the linked child token and wakes reader.
+    let parent2 = CancellationToken::new();
+    let group_tok2 = CancellationToken::new();
+    let gc2 = GroupCancellation::from_tokens(vec![group_tok2.clone()]);
+    let child2 = link_group_cancellation(&parent2, gc2);
+    let mut wrapped_close =
+        wrap_full_cone_open_with_cancel(TunUdpFullConeOpen::blackhole(0), child2.clone());
+    let r2_task = tokio::spawn(async move { wrapped_close.reader.recv_from().await });
+    tokio::task::yield_now().await;
+    wrapped_close.writer.close().await.unwrap();
+    assert!(
+        child2.is_cancelled(),
+        "writer.close() must cancel the linked child token"
+    );
+    let r2_res = tokio::time::timeout(Duration::from_secs(1), r2_task)
+        .await
+        .expect("reader must wake immediately when writer.close() cancels child token")
+        .unwrap();
+    assert!(matches!(
+        r2_res,
+        Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled))
+    ));
+    assert!(!parent2.is_cancelled());
+    assert!(!group_tok2.is_cancelled());
+}
+
+#[tokio::test]
+async fn a34_direct_icmp_dial_params_honors_fib_mark_cidr_and_bind_source_mode() {
+    let dst_v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    let cidr_v4 = IpPrefix::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 24).unwrap();
+
+    // Positive 1: FreeBSD routing_table + routing_mark + CIDR bindAddress4 sampling.
+    let dial_cidr = OutboundDialConfig {
+        routing_table: Some(7),
+        routing_mark: 0x1234,
+        bind_v4: Some(cidr_v4),
+        ..OutboundDialConfig::default()
+    };
+    let plat_cidr = PlatformNetwork::default().with_outbound_dial(dial_cidr);
+    let params_cidr = resolve_direct_icmp_dial_params(&plat_cidr, None, None, dst_v4).unwrap();
+    assert_eq!(params_cidr.routing_table, Some(7));
+    assert_eq!(params_cidr.routing_mark, Some(0x1234));
+    let sampled = params_cidr
+        .source_ip
+        .expect("CIDR bindAddress4 must sample a source IP");
+    assert!(
+        cidr_v4.contains(sampled),
+        "sampled source IP {sampled} must lie inside {cidr_v4:?}"
+    );
+
+    // Positive 2: bindSourceMode = InboundClient honors client_peer_ip via InboundSourceContext.
+    let dial_client = OutboundDialConfig {
+        bind_source_mode: Some(NativeBindSourceMode::InboundClient),
+        ..OutboundDialConfig::default()
+    };
+    let plat_client = PlatformNetwork::default().with_outbound_dial(dial_client);
+    let client_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55));
+    let params_client = with_inbound_source_context(
+        InboundSourceContext {
+            client_peer_ip: Some(client_ip),
+            inbound_local_ip: None,
+        },
+        async { resolve_direct_icmp_dial_params(&plat_client, None, None, dst_v4) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(params_client.source_ip, Some(client_ip));
+
+    // Positive 3: bindSourceMode = InboundLocal honors inbound_local_ip.
+    let dial_local = OutboundDialConfig {
+        bind_source_mode: Some(NativeBindSourceMode::InboundLocal),
+        ..OutboundDialConfig::default()
+    };
+    let plat_local = PlatformNetwork::default().with_outbound_dial(dial_local);
+    let local_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+    let params_local = with_inbound_source_context(
+        InboundSourceContext {
+            client_peer_ip: None,
+            inbound_local_ip: Some(local_ip),
+        },
+        async { resolve_direct_icmp_dial_params(&plat_local, None, None, dst_v4) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(params_local.source_ip, Some(local_ip));
+
+    // Negative: mismatched family on InboundClient (IPv6 client for IPv4 dst) must NOT leak IPv6 source.
+    let params_mismatch = with_inbound_source_context(
+        InboundSourceContext {
+            client_peer_ip: Some("2001:db8::9".parse().unwrap()),
+            inbound_local_ip: None,
+        },
+        async { resolve_direct_icmp_dial_params(&plat_client, None, None, dst_v4) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(params_mismatch.source_ip, None);
+}

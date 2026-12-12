@@ -1,0 +1,887 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Readiness-owned Reality server handshake. The task uniquely owns both
+//! sockets; only owned pure authentication/configuration/TLS state enters the
+//! fixed CPU owner. Fallback moves the original target and complete prefix.
+
+use std::future::Future;
+use std::io::{self, Read};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use weneed_config_adapter::{RealityServerPlan, RealityTargetPlan};
+use weneed_reality_server_flight::{CancellationToken, FallbackReader, FlightError,
+    TLS13_MAX_CIPHERTEXT_PAYLOAD, UndecidedTargetFlight};
+use weneed_reality_server::{ClientHelloAccumulator, ClientHelloProgress, ParsedClientHello};
+use weneed_reality_server_runtime::{DeadlineError, FlightPhase, HandshakeFit, PhaseBudget,
+    RealityServerFallbackLimits, RealityServerRuntime, RuntimeError, TlsRecordBoundary};
+use rustls::ServerConnection;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream as TokioTcpStream;
+use weneed_routing_core::{Destination, DnsResolverId, DomainName, Host, Network, ResolveQuery};
+
+use crate::raw_server_async_observe::{ObservedAsyncIo, RawServerAsyncObserver, TlsBoundaryObserver};
+use crate::platform_network::OutboundSocket;
+use crate::reality_async::RustlsAsyncStream;
+use crate::reality_server_async_buffer::{BufferKind, BufferLease, OwnedClientWire, RealityHandshakeBufferState};
+use crate::reality_server_async_cpu::RealityCpuHandle;
+use crate::server_network::ServerNetwork;
+
+#[derive(Clone, Debug, Default)]
+pub enum RealityAsyncTargetEndpoint {
+    #[default]
+    RuntimeDefault,
+    DynamicTcp {
+        host: Box<str>,
+        port: u16,
+        domain_resolver: Option<DnsResolverId>,
+        detour_index: Option<usize>,
+    },
+    #[cfg(unix)]
+    Unix { path: Box<str> },
+    #[cfg(not(unix))]
+    UnixUnsupported,
+}
+
+impl RealityAsyncTargetEndpoint {
+    #[must_use]
+    pub fn from_plan(plan: &RealityServerPlan) -> Option<Self> {
+        match plan.target() {
+            RealityTargetPlan::Unix { path, .. } => {
+                #[cfg(unix)]
+                {
+                    Some(Self::Unix { path: path.clone() })
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    Some(Self::UnixUnsupported)
+                }
+            }
+            RealityTargetPlan::Tcp { host, port }
+                if plan.detour_index().is_some() || plan.domain_resolver().is_some() =>
+            {
+                Some(Self::DynamicTcp {
+                    host: host.as_str().into(),
+                    port: *port,
+                    domain_resolver: plan.domain_resolver(),
+                    detour_index: plan.detour_index(),
+                })
+            }
+            RealityTargetPlan::Tcp { .. } => None,
+        }
+    }
+}
+
+pub enum RealityTargetIo {
+    Tcp(OutboundSocket<TokioTcpStream>),
+    DetourTcp {
+        stream: OutboundSocket<TokioTcpStream>,
+        _lease: crate::PathLease,
+    },
+    #[cfg(unix)]
+    Unix {
+        stream: tokio::net::UnixStream,
+        _lease: crate::PathLease,
+    },
+}
+
+impl RealityTargetIo {
+    pub fn peer_socket_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Tcp(s) => s.peer_addr().ok(),
+            Self::DetourTcp { stream, .. } => stream.peer_addr().ok(),
+            #[cfg(unix)]
+            Self::Unix { .. } => None,
+        }
+    }
+}
+
+impl AsyncRead for RealityTargetIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::DetourTcp { stream, .. } => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix { stream, .. } => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RealityTargetIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::DetourTcp { stream, .. } => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix { stream, .. } => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::DetourTcp { stream, .. } => Pin::new(stream).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix { stream, .. } => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::DetourTcp { stream, .. } => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix { stream, .. } => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+pub struct RealityAsyncHandshakeContext {
+    pub runtime: Arc<RealityServerRuntime>,
+    pub network: Arc<ServerNetwork>,
+    pub cpu: RealityCpuHandle,
+    pub cancellation: CancellationToken,
+    pub observer: RawServerAsyncObserver,
+    pub buffers: Arc<RealityHandshakeBufferState>,
+    pub target_endpoint: RealityAsyncTargetEndpoint,
+    pub proxy_endpoints: Option<(Option<SocketAddr>, SocketAddr)>,
+}
+
+impl RealityAsyncHandshakeContext {
+    pub fn new(
+        runtime: Arc<RealityServerRuntime>,
+        network: Arc<ServerNetwork>,
+        cpu: RealityCpuHandle,
+        cancellation: CancellationToken,
+        observer: RawServerAsyncObserver,
+        buffers: Arc<RealityHandshakeBufferState>,
+    ) -> Self {
+        Self {
+            runtime,
+            network,
+            cpu,
+            cancellation,
+            observer,
+            buffers,
+            target_endpoint: RealityAsyncTargetEndpoint::RuntimeDefault,
+            proxy_endpoints: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_target_endpoint(mut self, target_endpoint: RealityAsyncTargetEndpoint) -> Self {
+        self.target_endpoint = target_endpoint;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_proxy_endpoints(
+        mut self,
+        proxy_endpoints: Option<(Option<SocketAddr>, SocketAddr)>,
+    ) -> Self {
+        self.proxy_endpoints = proxy_endpoints;
+        self
+    }
+}
+
+pub use weneed_xhttp::hooks::AuthenticatedRealityServerProof;
+
+pub struct RealityAuthenticatedAsyncHandoff<C = TokioTcpStream> {
+    stream: Box<RustlsAsyncStream<ServerConnection, ObservedAsyncIo<C>>>,
+    cancellation: CancellationToken,
+    proof: AuthenticatedRealityServerProof,
+    boundary: TlsBoundaryObserver,
+}
+
+impl<C> RealityAuthenticatedAsyncHandoff<C> {
+    #[must_use]
+    pub fn into_parts(self) -> (RustlsAsyncStream<ServerConnection, ObservedAsyncIo<C>>,
+        CancellationToken, AuthenticatedRealityServerProof, TlsBoundaryObserver) {
+        (*self.stream, self.cancellation, self.proof, self.boundary)
+    }
+}
+
+pub struct RealityAsyncFallbackPrefix {
+    reader: FallbackReader<io::Empty>,
+    lease: BufferLease,
+}
+
+impl RealityAsyncFallbackPrefix {
+    #[cfg(test)]
+    #[must_use]
+    pub fn replay_bytes_remaining(&self) -> usize { self.reader.replay_bytes_remaining() }
+
+    /// Builds a retained fallback prefix fixture for unit tests.
+    ///
+    /// # Panics
+    /// Panics if `wire` does not fit the fixed test `FlightLimits` or cannot transition to fallback.
+    #[cfg(test)]
+    pub fn retained_prefix_for_test(wire: &[u8], state: &Arc<RealityHandshakeBufferState>) -> Self {
+        use weneed_reality_server_flight::{FlightLifetime, FlightLimits};
+        use std::time::Duration;
+        let now = Instant::now();
+        let lifetime = FlightLifetime::new(now + Duration::from_secs(30), CancellationToken::new());
+        let mut flight = UndecidedTargetFlight::new(FlightLimits::new(1024, 4, 1024, 2).unwrap(), lifetime);
+        flight.ingest_at(now, wire).unwrap();
+        let mut lease = BufferLease::new(state, BufferKind::TargetReplay);
+        lease.set(flight.replay_bytes_retained(), 0);
+        let (reader, _) = flight.into_fallback_at(now, io::empty()).unwrap().into_parts();
+        Self { reader, lease }
+    }
+}
+
+impl Read for RealityAsyncFallbackPrefix {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let result = self.reader.read(output);
+        self.lease.set(self.reader.replay_bytes_remaining(), 0);
+        result
+    }
+}
+
+struct RealityFallbackAsyncHandoffInner<C> {
+    client: ObservedAsyncIo<C>,
+    target: ObservedAsyncIo<RealityTargetIo>,
+    prefix: RealityAsyncFallbackPrefix,
+    cancellation: CancellationToken,
+    fallback_limits: RealityServerFallbackLimits,
+}
+
+pub struct RealityFallbackAsyncHandoff<C = TokioTcpStream> {
+    inner: Box<RealityFallbackAsyncHandoffInner<C>>,
+}
+
+impl<C> RealityFallbackAsyncHandoff<C> {
+    #[must_use]
+    pub fn into_parts(self) -> (ObservedAsyncIo<C>, ObservedAsyncIo<RealityTargetIo>,
+        RealityAsyncFallbackPrefix, CancellationToken) {
+        let inner = *self.inner;
+        (inner.client, inner.target, inner.prefix, inner.cancellation)
+    }
+
+    #[must_use]
+    pub fn fallback_limits(&self) -> RealityServerFallbackLimits {
+        self.inner.fallback_limits
+    }
+}
+
+pub enum RealityAsyncHandshakeOutcome<C = TokioTcpStream> {
+    Authenticated(RealityAuthenticatedAsyncHandoff<C>),
+    Fallback(RealityFallbackAsyncHandoff<C>),
+}
+
+/// Runs one async Reality server handshake over a Tokio TCP stream.
+///
+/// # Errors
+/// Returns [`RuntimeError`] on TCP configuration, deadline/cancellation, target dial/observation, or TLS error.
+pub async fn handshake(client: TokioTcpStream, accepted_at: Instant,
+    context: RealityAsyncHandshakeContext) -> Result<RealityAsyncHandshakeOutcome<TokioTcpStream>, RuntimeError> {
+    handshake_with_prefix(client, &[], accepted_at, context).await
+}
+
+/// Runs one async Reality server handshake with pre-buffered `ClientHello` bytes.
+///
+/// # Errors
+/// Returns [`RuntimeError`] on TCP configuration, deadline/cancellation, target dial/observation, or TLS error.
+pub async fn handshake_with_prefix(client: TokioTcpStream, initial_wire: &[u8],
+    accepted_at: Instant, mut context: RealityAsyncHandshakeContext)
+    -> Result<RealityAsyncHandshakeOutcome<TokioTcpStream>, RuntimeError> {
+    client.set_nodelay(true).map_err(|source| io_error("enabling Reality TCP_NODELAY", source))?;
+    if context.proxy_endpoints.is_none() {
+        let verified_client = client.peer_addr().ok();
+        let route_local = client
+            .local_addr()
+            .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        context.proxy_endpoints = Some((verified_client, route_local));
+    }
+    Box::pin(handshake_generic_with_prefix(client, initial_wire, accepted_at, context)).await
+}
+
+async fn forward_client_hello_to_target(
+    target: &mut ObservedAsyncIo<RealityTargetIo>,
+    runtime: &RealityServerRuntime,
+    proxy_endpoints: Option<(Option<SocketAddr>, SocketAddr)>,
+    wire: &[u8],
+    observation_phase: &PhaseBudget,
+) -> Result<(), RuntimeError> {
+    with_budget(observation_phase, async {
+        if runtime.proxy_protocol() > 0 {
+            let (verified_client, route_local) = proxy_endpoints.unzip();
+            let verified_client = verified_client.flatten();
+            let dst = effective_proxy_dst(
+                route_local,
+                target.inner_ref().peer_socket_addr(),
+                verified_client,
+            );
+            let encoded = crate::proxy_protocol::encode_proxy_protocol_header(
+                runtime.proxy_protocol(),
+                verified_client,
+                dst,
+            );
+            if !encoded.bytes.is_empty() {
+                target
+                    .write_all(&encoded.bytes)
+                    .await
+                    .map_err(|source| io_error("writing PROXY protocol header to target", source))?;
+            }
+        }
+        target
+            .write_all(wire)
+            .await
+            .map_err(|source| io_error("writing ClientHello to target", source))?;
+        target
+            .flush()
+            .await
+            .map_err(|source| io_error("flushing ClientHello to target", source))
+    })
+    .await
+}
+
+fn allocate_replay_scratch() -> Result<Vec<u8>, RuntimeError> {
+    let mut scratch = Vec::new();
+    scratch
+        .try_reserve_exact(TLS13_MAX_CIPHERTEXT_PAYLOAD)
+        .map_err(|_| RuntimeError::TargetFlight(FlightError::AllocationFailed))?;
+    scratch.resize(TLS13_MAX_CIPHERTEXT_PAYLOAD, 0);
+    Ok(scratch)
+}
+
+/// Runs one async Reality server handshake over a generic async stream with optional prefix bytes.
+///
+/// # Errors
+/// Returns [`RuntimeError`] on `ClientHello` capture, authentication, target dial/observation, deadline, or TLS failure.
+pub async fn handshake_generic_with_prefix<C: AsyncRead + AsyncWrite + Unpin + 'static>(
+    client: C,
+    initial_wire: &[u8],
+    accepted_at: Instant,
+    context: RealityAsyncHandshakeContext,
+) -> Result<RealityAsyncHandshakeOutcome<C>, RuntimeError> {
+    let RealityAsyncHandshakeContext {
+        runtime,
+        network,
+        cpu,
+        cancellation,
+        observer,
+        buffers,
+        target_endpoint,
+        proxy_endpoints,
+    } = context;
+    let lifetime = runtime.connection_lifetime_at(accepted_at, cancellation.clone())?;
+    // This snapshot precedes ClientHello capture, exactly as in sync accept.
+    let unix_time = runtime.unix_time_now()?;
+    let (mut client, boundary_observer) = ObservedAsyncIo::client_tls(client, &observer);
+    let client_phase = lifetime.phase_at(FlightPhase::ClientHello, Instant::now())?;
+    let (parsed, wire) = capture_client_hello(&mut client, initial_wire, runtime.client_hello_accumulator()?,
+        &client_phase, &buffers).await?;
+
+    // No new Authentication phase and no second ClientHello 3s limit. The
+    // original next check would be TargetDial, used only as the total label.
+    let auth_budget = lifetime.total_budget(FlightPhase::TargetDial);
+    let (authenticated, wire) = cpu.authenticate(Arc::clone(&runtime), parsed, wire, unix_time, &auth_budget).await?;
+
+    let dial_phase = lifetime.phase_at(FlightPhase::TargetDial, Instant::now())?;
+    let target = with_budget(&dial_phase, async {
+        connect_reality_endpoint(
+            &network,
+            &target_endpoint,
+            runtime.target_address(),
+            dial_phase.deadline(),
+            &cancellation,
+        )
+        .await
+        .map_err(map_target_dial_error)
+    }).await?;
+    let mut target = ObservedAsyncIo::target(target, &observer);
+    let observation_phase = lifetime.phase_at(FlightPhase::TargetObservation, Instant::now())?;
+    forward_client_hello_to_target(
+        &mut target,
+        &runtime,
+        proxy_endpoints,
+        wire.as_slice(),
+        &observation_phase,
+    )
+    .await?;
+    let mut observation = runtime.observation(&lifetime);
+    let mut replay_lease = BufferLease::new(&buffers, BufferKind::TargetReplay);
+    let mut scratch = allocate_replay_scratch()?;
+
+    if let Some(authenticated) = authenticated {
+        let (prepared, wire) = cpu.prepare(Arc::clone(&runtime), authenticated, wire,
+            lifetime.clone(), &observation_phase).await?;
+        loop {
+            observation_phase.remaining_at(Instant::now())?;
+            if prepared.observation_progress(&observation)? == HandshakeFit::Ready { break; }
+            ingest_next(&mut target, &mut observation, &observation_phase, &mut scratch, &mut replay_lease).await?;
+        }
+        let shape = prepared.finish_observation(observation, Instant::now())?;
+        drop(replay_lease);
+        drop(scratch);
+        drop(target);
+        let tls_phase = lifetime.phase_at(FlightPhase::AuthenticatedHandshake, Instant::now())?;
+        let server = cpu.build(prepared, shape, wire, &tls_phase).await?;
+        // Capture leaves its record boundary complete. The new stream's
+        // default complete boundary is equivalent, with no pre-read suffix.
+        let (ktls_tx, ktls_rx) = runtime.ktls_directions();
+        let mut stream = RustlsAsyncStream::new(client, server).with_ktls_plan(
+            weneed_config_adapter::KtlsPlan {
+                tx: ktls_tx,
+                rx: ktls_rx,
+            },
+            runtime.vision_flow(),
+        );
+        with_budget(&tls_phase, async {
+            stream.complete_server_handshake().await.map_err(map_outer_tls_error)
+        }).await?;
+        if !runtime.vision_flow() {
+            stream
+                .try_activate_server_ktls()
+                .map_err(map_outer_tls_error)?;
+        }
+        Ok(RealityAsyncHandshakeOutcome::Authenticated(RealityAuthenticatedAsyncHandoff {
+            stream: Box::new(stream),
+            cancellation,
+            proof: AuthenticatedRealityServerProof::new_authenticated(),
+            boundary: boundary_observer,
+        }))
+    } else {
+        // The ClientHello has already been completely written once. It is
+        // never appended to the subsequent live fallback direction again.
+        drop(wire);
+        while observation.shape_snapshot().is_err() {
+            ingest_next(&mut target, &mut observation, &observation_phase, &mut scratch, &mut replay_lease).await?;
+        }
+        let handoff = lifetime.phase_at(FlightPhase::FallbackHandoff, Instant::now())?;
+        handoff.remaining_at(Instant::now())?;
+        let (prefix, _old_lifetime) = observation.into_fallback_at(Instant::now(), io::empty())?.into_parts();
+        drop(scratch);
+        Ok(RealityAsyncHandshakeOutcome::Fallback(RealityFallbackAsyncHandoff {
+            inner: Box::new(RealityFallbackAsyncHandoffInner {
+                client,
+                target,
+                prefix: RealityAsyncFallbackPrefix { reader: prefix, lease: replay_lease },
+                cancellation,
+                fallback_limits: runtime.fallback_limits(),
+            }),
+        }))
+    }
+}
+
+fn effective_proxy_dst(
+    route_local: Option<SocketAddr>,
+    target_peer: Option<SocketAddr>,
+    verified_client: Option<SocketAddr>,
+) -> SocketAddr {
+    if let Some(addr) = route_local
+        && !addr.ip().is_unspecified()
+        && addr.port() != 0
+    {
+        return addr;
+    }
+    if let Some(addr) = target_peer
+        && !addr.ip().is_unspecified()
+    {
+        return addr;
+    }
+    match verified_client {
+        Some(SocketAddr::V6(_)) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+        _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    }
+}
+
+async fn connect_reality_endpoint(
+    network: &ServerNetwork,
+    endpoint: &RealityAsyncTargetEndpoint,
+    runtime_fallback: SocketAddr,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> io::Result<RealityTargetIo> {
+    match endpoint {
+        RealityAsyncTargetEndpoint::RuntimeDefault => network
+            .connect_reality_tokio(runtime_fallback, deadline, cancellation)
+            .await
+            .map(RealityTargetIo::Tcp),
+        #[cfg(unix)]
+        RealityAsyncTargetEndpoint::Unix { path } => {
+            let (stream, lease) = crate::unix_outbound::connect_outbound_unix_stream(
+                network.platform(),
+                path,
+                crate::unix_outbound::UnixDialBuffers::default(),
+                deadline,
+                cancellation,
+                None,
+            )
+            .await
+            .map_err(|failure| io::Error::other(format!("REALITY Unix target dial failed: {failure:?}")))?;
+            Ok(RealityTargetIo::Unix {
+                stream,
+                _lease: lease,
+            })
+        }
+        #[cfg(not(unix))]
+        RealityAsyncTargetEndpoint::UnixUnsupported => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Unix REALITY target is unsupported on this platform",
+        )),
+        RealityAsyncTargetEndpoint::DynamicTcp {
+            host,
+            port,
+            domain_resolver,
+            detour_index,
+        } => {
+            if let Some(detour_idx) = detour_index {
+                let dest_host = if let Ok(ip) = host.parse::<IpAddr>() {
+                    Host::Ip(ip.to_canonical())
+                } else if let Some(resolver_id) = *domain_resolver {
+                    let ip = resolve_reality_domain_blocking(
+                        network,
+                        host,
+                        Some(resolver_id),
+                        deadline,
+                        cancellation,
+                    )
+                    .await?;
+                    Host::Ip(ip)
+                } else {
+                    let domain = DomainName::from_hostname(host)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid REALITY target domain"))?;
+                    Host::Domain(domain)
+                };
+                let target = Destination::new(Network::Tcp, dest_host, *port);
+                let detour_platform = network.platform().clone().with_detour_index(Some(*detour_idx));
+                let (stream, lease, permit, _member) = crate::raw_native::connect_detour_plain_tcp(
+                    &detour_platform,
+                    target,
+                    deadline,
+                    None,
+                    cancellation,
+                    &crate::vless_raw_state::RawSessionFacts::new(),
+                )
+                .await
+                .map_err(|failure| io::Error::other(format!("REALITY detour dial failed: {failure:?}")))?;
+                return Ok(RealityTargetIo::DetourTcp {
+                    stream: OutboundSocket::new(stream, permit),
+                    _lease: lease,
+                });
+            }
+            let addr = if let Ok(ip) = host.parse::<IpAddr>() {
+                SocketAddr::new(ip.to_canonical(), *port)
+            } else {
+                let ip = resolve_reality_domain_blocking(
+                    network,
+                    host,
+                    *domain_resolver,
+                    deadline,
+                    cancellation,
+                )
+                .await?;
+                SocketAddr::new(ip, *port)
+            };
+            network
+                .connect_reality_tokio(addr, deadline, cancellation)
+                .await
+                .map(RealityTargetIo::Tcp)
+        }
+    }
+}
+
+async fn resolve_reality_domain_blocking(
+    network: &ServerNetwork,
+    host: &str,
+    resolver: Option<DnsResolverId>,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> io::Result<IpAddr> {
+    let domain = DomainName::new(host.to_owned())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid REALITY target domain"))?;
+    let backend = network.resolution_backend().clone();
+    let cancel_c = cancellation.clone();
+    let addrs = crate::ws_resolution::ResolutionBlockingBridge::default()
+        .run(deadline, cancellation, move || match resolver {
+            Some(selected) => backend.lookup_with_context_selected(
+                &domain,
+                ResolveQuery::BOTH,
+                Some(selected),
+                deadline,
+                &cancel_c,
+                None,
+            ),
+            None => backend.lookup_dial_target_with_context(
+                &domain,
+                ResolveQuery::BOTH,
+                deadline,
+                &cancel_c,
+            ),
+        })
+        .await
+        .map_err(|err| io::Error::other(format!("REALITY target DNS resolution failed: {err}")))?;
+    addrs
+        .first()
+        .map(IpAddr::to_canonical)
+        .ok_or_else(|| io::Error::other("empty DNS answer for REALITY target"))
+}
+
+async fn capture_client_hello<C: AsyncRead + Unpin>(client: &mut ObservedAsyncIo<C>, initial_wire: &[u8],
+    mut accumulator: ClientHelloAccumulator, phase: &PhaseBudget,
+    buffers: &Arc<RealityHandshakeBufferState>)
+    -> Result<(ParsedClientHello, OwnedClientWire), RuntimeError> {
+    let mut scratch = vec![0; 4096];
+    let mut boundary = TlsRecordBoundary::default();
+    let mut lease = BufferLease::new(buffers, BufferKind::ClientWire);
+    if !initial_wire.is_empty() {
+        let mut cursor = io::Cursor::new(initial_wire);
+        while usize::try_from(cursor.position()).is_ok_and(|pos| pos < initial_wire.len()) {
+            let read = boundary
+                .reader(&mut cursor)
+                .read(&mut scratch)
+                .map_err(|source| io_error("reading prefixed ClientHello", source))?;
+            if read == 0 {
+                break;
+            }
+            let slice = scratch.get(..read).ok_or_else(|| {
+                io_error(
+                    "reading prefixed ClientHello",
+                    io::Error::new(io::ErrorKind::InvalidData, "read count exceeded scratch buffer"),
+                )
+            })?;
+            let progress = accumulator.push(slice);
+            lease.set(accumulator.retained_wire_bytes(), 0);
+            if progress? == ClientHelloProgress::Complete {
+                if !boundary.is_at_record_boundary()
+                    || usize::try_from(cursor.position()).is_ok_and(|pos| pos < initial_wire.len())
+                {
+                    return Err(io_error(
+                        "unexpected trailing bytes in prefixed ClientHello",
+                        io::Error::new(io::ErrorKind::InvalidData, "trailing prefixed ClientHello bytes"),
+                    ));
+                }
+                let (parsed, wire) = accumulator.into_parts()?;
+                return Ok((parsed, OwnedClientWire::new(wire, lease)));
+            }
+        }
+    }
+    loop {
+        let read = with_budget(phase, async {
+            std::future::poll_fn(|context| poll_record_read(client, &mut boundary, &mut scratch, context))
+                .await.map_err(|source| io_error("reading client ClientHello", source))
+        }).await?;
+        if read == 0 { return Err(RuntimeError::UnexpectedEof("ClientHello capture")); }
+        let slice = scratch.get(..read).ok_or_else(|| {
+            io_error(
+                "reading client ClientHello",
+                io::Error::new(io::ErrorKind::InvalidData, "read count exceeded scratch buffer"),
+            )
+        })?;
+        let progress = accumulator.push(slice);
+        // Parser capacity is private; the consumed owned Vec below supplies
+        // actual capacity. Its logical retained bytes are public throughout.
+        lease.set(accumulator.retained_wire_bytes(), 0);
+        if progress? == ClientHelloProgress::Complete {
+            debug_assert!(boundary.is_at_record_boundary());
+            let (parsed, wire) = accumulator.into_parts()?;
+            return Ok((parsed, OwnedClientWire::new(wire, lease)));
+        }
+    }
+}
+
+async fn ingest_next(target: &mut ObservedAsyncIo<RealityTargetIo>, observation: &mut UndecidedTargetFlight,
+    phase: &PhaseBudget, scratch: &mut [u8], lease: &mut BufferLease) -> Result<(), RuntimeError> {
+    let limit = observation.next_record_read_limit();
+    debug_assert!(limit <= scratch.len());
+    let prior_bytes = observation.replay_bytes_retained();
+    let read = with_budget(phase, async {
+        let target_buf = scratch
+            .get_mut(..limit)
+            .ok_or(RuntimeError::TargetFlight(FlightError::AllocationFailed))?;
+        let read = target.read(target_buf).await.map_err(|source| io_error("reading target TLS flight", source))?;
+        // Account the successful I/O before the post-read deadline check,
+        // including a final read which is rejected from later ingestion.
+        lease.state().observed_target(prior_bytes.saturating_add(read), observation.completed_records());
+        Ok(read)
+    }).await?;
+    if read == 0 {
+        observation.finish_target_eof_at(Instant::now())?;
+        return Err(RuntimeError::UnexpectedEof("target flight before routing decision"));
+    }
+    let received = scratch.get(..read).ok_or_else(|| {
+        io_error(
+            "reading target TLS flight",
+            io::Error::new(io::ErrorKind::InvalidData, "read count exceeded scratch buffer"),
+        )
+    })?;
+    let result = observation.ingest_at(Instant::now(), received);
+    lease.set(observation.replay_bytes_retained(), 0);
+    lease.state().observed_target(prior_bytes.saturating_add(read), observation.completed_records());
+    result?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "unit_tests/reality_server_async_handshake_tests.rs"]
+mod qualification_tests;
+
+async fn with_budget<T>(phase: &PhaseBudget, operation: impl Future<Output = Result<T, RuntimeError>>)
+    -> Result<T, RuntimeError> {
+    phase.remaining_at(Instant::now())?;
+    tokio::select! {
+        biased;
+        result = operation => {
+            let value = result?;
+            phase.remaining_at(Instant::now())?;
+            Ok(value)
+        },
+        () = phase.cancellation().cancelled() => Err(RuntimeError::Deadline(DeadlineError::Cancelled { phase: phase.phase() })),
+        () = tokio::time::sleep_until(phase.deadline().into()) => {
+            Err(phase.remaining_at(Instant::now()).err().unwrap_or(
+                RuntimeError::Deadline(DeadlineError::PhaseExpired { phase: phase.phase() })))
+        },
+    }
+}
+
+fn map_target_dial_error(source: io::Error) -> RuntimeError {
+    if let Some(cancelled @ DeadlineError::Cancelled { .. }) = source.get_ref()
+        .and_then(|error| error.downcast_ref::<DeadlineError>()) {
+        RuntimeError::Deadline(*cancelled)
+    } else { io_error("connecting protected observation target", source) }
+}
+
+fn io_error(operation: &'static str, source: io::Error) -> RuntimeError { RuntimeError::Io { operation, source } }
+
+fn map_outer_tls_error(source: io::Error) -> RuntimeError {
+    if let Some(error) = source.get_ref().and_then(|error| error.downcast_ref::<rustls::Error>()) {
+        RuntimeError::Rustls(error.clone())
+    } else if source.kind() == io::ErrorKind::UnexpectedEof {
+        RuntimeError::UnexpectedEof("authenticated Reality handshake")
+    } else { io_error("completing authenticated Reality handshake", source) }
+}
+
+/// Adapts one public boundary-reader call to readiness. A Pending read advances
+/// no bytes and keeps the boundary in the connection task across polls.
+fn poll_record_read<IO: AsyncRead + Unpin>(io: &mut IO, boundary: &mut TlsRecordBoundary,
+    output: &mut [u8], context: &mut Context<'_>) -> Poll<io::Result<usize>> {
+    let mut adapter = ReadyRead { io, context };
+    match boundary.reader(&mut adapter).read(output) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+            context.waker().wake_by_ref();
+            Poll::Pending
+        }
+        result => Poll::Ready(result),
+    }
+}
+
+struct ReadyRead<'a, 'b, IO> { io: &'a mut IO, context: &'a mut Context<'b> }
+impl<IO: AsyncRead + Unpin> Read for ReadyRead<'_, '_, IO> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let mut buffer = ReadBuf::new(output);
+        match Pin::new(&mut *self.io).poll_read(self.context, &mut buffer) {
+            Poll::Ready(Ok(())) => Ok(buffer.filled().len()),
+            Poll::Ready(Err(error)) => Err(error),
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weneed_reality_server_flight::{FlightLifetime, FlightLimits};
+    use std::time::Duration;
+
+    #[test]
+    fn outer_tls_error_preserves_original_rustls_and_io_categories() {
+        let rustls = rustls::Error::General("controlled TLS failure".to_owned());
+        let wrapped = io::Error::new(io::ErrorKind::InvalidData, rustls.clone());
+        assert!(matches!(map_outer_tls_error(wrapped), RuntimeError::Rustls(error) if error == rustls));
+        assert!(matches!(map_outer_tls_error(io::ErrorKind::UnexpectedEof.into()), RuntimeError::UnexpectedEof(_)));
+        assert!(matches!(map_outer_tls_error(io::ErrorKind::ConnectionReset.into()), RuntimeError::Io { source, .. } if source.kind() == io::ErrorKind::ConnectionReset));
+    }
+
+    #[tokio::test]
+    async fn record_read_keeps_next_record_in_original_io() {
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(b"\x16\x03\x03\x00\x03one\x17\x03\x03\x00\x03two").await.unwrap();
+        let mut boundary = TlsRecordBoundary::default();
+        let mut output = [0; 64];
+        let header = std::future::poll_fn(|context| poll_record_read(&mut reader, &mut boundary, &mut output, context)).await.unwrap();
+        assert_eq!(header, 5);
+        assert!(!boundary.is_at_record_boundary());
+        let body = std::future::poll_fn(|context| poll_record_read(&mut reader, &mut boundary, &mut output, context)).await.unwrap();
+        assert_eq!(&output[..body], b"one");
+        assert!(boundary.is_at_record_boundary());
+        let next = reader.read(&mut output).await.unwrap();
+        assert_eq!(&output[..next], b"\x17\x03\x03\x00\x03two");
+    }
+
+    struct FragmentedReady {
+        bytes: &'static [u8],
+        offset: usize,
+        pending: bool,
+    }
+    impl AsyncRead for FragmentedReady {
+        fn poll_read(mut self: Pin<&mut Self>, context: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            if self.pending {
+                self.pending = false;
+                context.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if self.offset < self.bytes.len() && output.remaining() > 0 {
+                let byte = self.bytes[self.offset];
+                output.put_slice(&[byte]);
+                self.offset += 1;
+            }
+            self.pending = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_single_byte_reads_keep_header_and_payload_state() {
+        let mut reader = FragmentedReady { bytes: b"\x16\x03\x03\x00\x03oneNEXT", offset: 0, pending: true };
+        let mut boundary = TlsRecordBoundary::default();
+        let mut collected = Vec::new();
+        while collected.len() < 8 {
+            let mut output = [0; 64];
+            let read = std::future::poll_fn(|context| poll_record_read(&mut reader, &mut boundary, &mut output, context)).await.unwrap();
+            assert_eq!(read, 1);
+            collected.extend_from_slice(&output[..read]);
+            assert_eq!(boundary.is_at_record_boundary(), collected.len() == 8);
+        }
+        assert_eq!(collected, b"\x16\x03\x03\x00\x03one");
+        assert_eq!(&reader.bytes[reader.offset..], b"NEXT");
+    }
+
+    #[test]
+    fn fallback_prefix_keeps_gauge_until_drain_or_drop() {
+        let state = RealityHandshakeBufferState::new();
+        let now = Instant::now();
+        let limits = FlightLimits::new(1024, 4, 1024, 8).unwrap();
+        let lifetime = FlightLifetime::new(now + Duration::from_secs(1), CancellationToken::new());
+        let mut flight = UndecidedTargetFlight::new(limits, lifetime);
+        let wire = b"\x16\x03\x03\x00\x03one";
+        flight.ingest_at(now, wire).unwrap();
+        let mut lease = BufferLease::new(&state, BufferKind::TargetReplay);
+        lease.set(flight.replay_bytes_retained(), 0);
+        let (reader, _) = flight.into_fallback_at(now, io::empty()).unwrap().into_parts();
+        let mut prefix = RealityAsyncFallbackPrefix { reader, lease };
+        assert_eq!(state.snapshot().target_replay_bytes, wire.len());
+        let mut first = [0; 2];
+        assert_eq!(prefix.read(&mut first).unwrap(), 2);
+        assert_eq!(state.snapshot().target_replay_bytes, wire.len() - 2);
+        assert_eq!(prefix.replay_bytes_remaining(), wire.len() - 2);
+        drop(prefix);
+        assert_eq!(state.snapshot().target_replay_bytes, 0);
+        assert_eq!(state.snapshot().target_replay_peak, wire.len());
+    }
+}

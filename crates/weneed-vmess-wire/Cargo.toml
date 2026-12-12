@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-vmess-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[example]]
+name = "weneed-vmess-oracle"
+path = "examples/oracle.rs"
+
+[dependencies]
+aes.workspace = true
+aws-lc-rs = { workspace = true, features = ["aws-lc-sys", "prebuilt-nasm"] }
+md-5.workspace = true
+shake.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

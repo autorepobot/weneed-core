@@ -1,0 +1,55 @@
+{
+  "wintun_dll": "D:/absolute/path/wintun/bin/amd64/wintun.dll",
+  "guid": "cfb12ea1-a0bf-41db-a391-74dbba315d68",
+  "evidence_directory": "D:/absolute/path/new-run-01",
+  "outbound_interface_index": 1,
+  "outbound_local_ipv4": "127.0.0.1",
+  "network_change_approved": false,
+  "core_config": {
+    "general": {
+      "schema": {
+        "major": 1,
+        "minor": 0
+      }
+    },
+    "inbound": [
+      {
+        "tag": "tun-in",
+        "protocol": "tun",
+        "settings": {
+          "address": ["172.30.26.1/24"],
+          "mtu": 1500,
+          "stack": "weneed",
+          "route": {
+            "autoRoute": false
+          },
+          "dns": {
+            "mode": "disabled"
+          },
+          "icmp": {
+            "forwarding": false
+          }
+        }
+      }
+    ],
+    "outbound": [
+      {
+        "tag": "direct",
+        "protocol": "direct"
+      }
+    ],
+    "route": {
+      "rules": [
+        {
+          "when": {
+            "dstIp": ["203.0.113.7/32"]
+          },
+          "action": {
+            "type": "reject"
+          }
+        }
+      ],
+      "final": "direct"
+    }
+  }
+}

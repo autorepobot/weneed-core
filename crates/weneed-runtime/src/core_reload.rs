@@ -1,0 +1,480 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Atomic configuration hot-reload host (`CoreReloadHost`) with `StateStore` handoff,
+//! `general.lifecycle.reloadDrainSecs` bounded generation retirement, and `L14-01`
+//! optimistic concurrency control (`configGen` / `hasRuntimeMutations`).
+
+use std::error::Error;
+use std::fmt;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use weneed_config_adapter::NativeLifecyclePlan;
+
+use crate::api_runtime::RuntimeGenerationState;
+use crate::config_driven_dns::state_store::enter_handoff;
+use crate::inbound_accounts::InboundAccountManager;
+use crate::{
+    CoreControl, CoreInstance, CorePrepareError, CoreRunReport, CoreStartError, CoreWaitError,
+    PreparedCorePlan, ResourceReloadSnapshot,
+};
+
+const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Optimistic concurrency and mutation policy passed to [`CoreReloadHost::reload_with`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CoreReloadOptions {
+    pub expected_config_gen: Option<u64>,
+    pub discard_runtime_mutations: bool,
+    pub is_signal_reload: bool,
+}
+
+/// Immutable reload status snapshot exposed to management and CLI callers.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CoreReloadSnapshot {
+    pub config_gen: u64,
+    pub has_runtime_mutations: bool,
+    pub draining_generations: usize,
+    pub listener_addrs: Box<[SocketAddr]>,
+    pub api_listener_addrs: Box<[SocketAddr]>,
+    pub resource_reload: ResourceReloadSnapshot,
+}
+
+/// Typed reload transaction failure preserving the active Core whenever possible.
+#[derive(Debug)]
+pub enum CoreReloadError {
+    Conflict {
+        current_config_gen: u64,
+        has_runtime_mutations: bool,
+    },
+    Prepare(CorePrepareError),
+    Start(CoreStartError),
+    ActiveStopped,
+}
+
+impl fmt::Display for CoreReloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflict {
+                current_config_gen,
+                has_runtime_mutations,
+            } => write!(
+                f,
+                "reload conflict: configGen={current_config_gen}, hasRuntimeMutations={has_runtime_mutations}"
+            ),
+            Self::Prepare(err) => write!(f, "candidate prepare failed: {err}"),
+            Self::Start(err) => write!(f, "candidate start failed: {err}"),
+            Self::ActiveStopped => f.write_str("active Core instance is no longer running"),
+        }
+    }
+}
+
+impl Error for CoreReloadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Prepare(err) => Some(err),
+            Self::Start(err) => Some(err),
+            Self::Conflict { .. } | Self::ActiveStopped => None,
+        }
+    }
+}
+
+struct DrainingGeneration {
+    cancel_grace: Arc<AtomicBool>,
+    control: CoreControl,
+    join: JoinHandle<Result<Arc<CoreRunReport>, CoreWaitError>>,
+}
+
+/// Owns the active `CoreInstance`, shared generation state (`configGen` / `hasRuntimeMutations`),
+/// and retired draining generations across atomic configuration reloads.
+pub struct CoreReloadHost {
+    active: Option<CoreInstance>,
+    active_lifecycle: NativeLifecyclePlan,
+    gen_state: Arc<RuntimeGenerationState>,
+    draining: Vec<DrainingGeneration>,
+}
+
+impl CoreReloadHost {
+    #[must_use]
+    pub fn new(active: CoreInstance, lifecycle: NativeLifecyclePlan) -> Self {
+        let gen_state = active
+            .control()
+            .api_bridge()
+            .map_or_else(|| Arc::new(RuntimeGenerationState::new()), |b| Arc::clone(b.generation_state()));
+        Self {
+            active: Some(active),
+            active_lifecycle: lifecycle,
+            gen_state,
+            draining: Vec::new(),
+        }
+    }
+
+    pub fn reap_finished_drains(&mut self) {
+        let mut idx = 0;
+        while idx < self.draining.len() {
+            let Some(entry) = self.draining.get(idx) else {
+                break;
+            };
+            if entry.join.is_finished() {
+                let entry = self.draining.swap_remove(idx);
+                let _ = entry.join.join();
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn active_control(&self) -> Option<CoreControl> {
+        self.active.as_ref().map(CoreInstance::control)
+    }
+
+    #[must_use]
+    pub fn is_active_finished(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_none_or(|inst| inst.status().terminal_report_available())
+    }
+
+    #[must_use]
+    pub fn current_config_gen(&self) -> u64 {
+        self.gen_state.config_gen()
+    }
+
+    #[must_use]
+    pub fn has_runtime_mutations(&self) -> bool {
+        self.gen_state.has_runtime_mutations()
+    }
+
+    /// Record an ephemeral runtime API/control mutation (`L14-01`), advancing `configGen`
+    /// and arming the `hasRuntimeMutations` conflict guard.
+    pub fn mark_runtime_mutation(&mut self) -> u64 {
+        self.gen_state.mark_manual_mutation()
+    }
+
+    pub fn snapshot(&mut self) -> CoreReloadSnapshot {
+        self.reap_finished_drains();
+        let (config_gen, has_runtime_mutations) = self.gen_state.snapshot();
+        let (listener_addrs, api_listener_addrs, resource_reload) = match &self.active {
+            Some(active) => (
+                active.listener_addrs().to_vec().into_boxed_slice(),
+                active.api_listener_addrs().to_vec().into_boxed_slice(),
+                active.control().resource_reload_snapshot(),
+            ),
+            None => (
+                Vec::new().into_boxed_slice(),
+                Vec::new().into_boxed_slice(),
+                ResourceReloadSnapshot::default(),
+            ),
+        };
+        CoreReloadSnapshot {
+            config_gen,
+            has_runtime_mutations,
+            draining_generations: self.draining.len(),
+            listener_addrs,
+            api_listener_addrs,
+            resource_reload,
+        }
+    }
+
+    /// Atomically validate, prepare, and cut over to a candidate configuration.
+    ///
+    /// # Errors
+    /// Returns [`CoreReloadError::Conflict`] before any candidate work if `L14-01`
+    /// optimistic concurrency checks fail, or [`CoreReloadError::Prepare`] /
+    /// [`CoreReloadError::Start`] if candidate construction fails (keeping the active
+    /// generation running whenever listeners are disjoint).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keeps transactional reload handoff scopes and overlap vs disjoint cutover in one linear auditable flow"
+    )]
+    pub fn reload_with<F>(
+        &mut self,
+        options: CoreReloadOptions,
+        prepare_candidate: F,
+    ) -> Result<CoreReloadSnapshot, CoreReloadError>
+    where
+        F: FnOnce() -> Result<(PreparedCorePlan, NativeLifecyclePlan), CorePrepareError>,
+    {
+        self.reap_finished_drains();
+
+        let had_mutations = match self.gen_state.check_reload_precondition(
+            options.expected_config_gen,
+            options.discard_runtime_mutations,
+            options.is_signal_reload,
+        ) {
+            Ok(had) => had,
+            Err((current_config_gen, has_runtime_mutations)) => {
+                return Err(CoreReloadError::Conflict {
+                    current_config_gen,
+                    has_runtime_mutations,
+                });
+            }
+        };
+
+        let Some(active_ref) = &self.active else {
+            return Err(CoreReloadError::ActiveStopped);
+        };
+        if active_ref.status().terminal_report_available() {
+            return Err(CoreReloadError::ActiveStopped);
+        }
+
+        let active_ctrl = active_ref.control();
+        let existing_state = active_ctrl.state_store();
+        let prev_ntp_clock = active_ctrl.ntp_clock();
+        let prev_bus = active_ctrl.event_bus();
+        let prev_budgets = active_ctrl.resource_budgets();
+        let prev_bridge = active_ctrl.api_bridge();
+        let prev_api_handoff = active_ctrl.api_handoff_handle();
+        let prev_accounts = prev_bridge
+            .as_ref()
+            .and_then(|pb| pb.handles().inbound_accounts);
+
+        // Prepare candidate while the active instance continues serving traffic.
+        #[cfg(feature = "experimental-vless-raw-async")]
+        let prev_reverse_handoff = active_ctrl.reverse_handoff_handle();
+        #[cfg(feature = "experimental-vless-raw-async")]
+        let mut reverse_handoff =
+            crate::vless_reverse::enter_reverse_reload_handoff(prev_reverse_handoff.as_ref());
+        let prev_netns_handoff = active_ctrl.linux_netns_handoff_handle();
+        let mut netns_handoff =
+            crate::netns_runtime::enter_linux_netns_handoff(prev_netns_handoff.as_ref());
+        let (candidate, new_lifecycle) = {
+            let _reload_prep = crate::api_runtime::enter_reload_prepare_scope(
+                Some(Arc::clone(&prev_bus)),
+                prev_bridge.clone(),
+            );
+            let _budget_scope =
+                crate::connection_budget::enter_resource_budget_scope(Arc::clone(&prev_budgets));
+            prepare_candidate().map_err(CoreReloadError::Prepare)?
+        };
+        #[cfg(feature = "experimental-vless-raw-async")]
+        reverse_handoff.configure_candidate(
+            new_lifecycle.reload_drain_secs,
+            candidate.reverse_pool_digests(),
+        );
+        candidate.inherit_ntp_from(prev_ntp_clock.as_deref());
+        let mut active_addrs: Vec<SocketAddr> = Vec::new();
+        if let Some(active) = self.active.as_ref() {
+            active_addrs.extend_from_slice(active.listener_addrs());
+            active_addrs.extend_from_slice(active.acme_challenge_addrs());
+        }
+        let mut candidate_addrs: Vec<SocketAddr> = candidate.listener_addrs().to_vec();
+        candidate_addrs.extend_from_slice(candidate.acme_challenge_addrs());
+        let overlap = addrs_overlap(&active_addrs, &candidate_addrs);
+
+        let _handoff = enter_handoff(existing_state);
+        let _fake_ip_handoff =
+            crate::config_driven_dns::fake_ip::enter_handoff(active_ctrl.fake_ip_registry());
+        let _api_handoff = crate::api_runtime::enter_api_handoff(prev_api_handoff.as_ref());
+        let prev_sysproxy_handoff = self
+            .active
+            .as_ref()
+            .and_then(|active| active.control().system_proxy_handoff_handle());
+        let mut sysproxy_handoff =
+            crate::system_proxy::enter_system_proxy_handoff(prev_sysproxy_handoff.as_ref());
+
+        let finish_reload_generation = |host: &mut Self, new_inst: &CoreInstance| {
+            let new_gen = host.gen_state.commit_reload();
+            prev_budgets.apply_limits(&new_inst.control().configured_limits());
+            let new_bridge = new_inst.control().api_bridge();
+            let new_accounts = new_bridge
+                .as_ref()
+                .and_then(|nb| nb.handles().inbound_accounts);
+            if let (Some(nb), Some(pb)) = (&new_bridge, &prev_bridge) {
+                pb.update_handles(nb.handles());
+            }
+            let warning_msg = if options.is_signal_reload && had_mutations {
+                let msg = InboundAccountManager::format_signal_reload_diff_warning(
+                    prev_accounts.as_deref(),
+                    new_accounts.as_deref(),
+                );
+                new_inst.control().emit_runtime_warning(&msg);
+                Some(msg)
+            } else {
+                None
+            };
+            let _ = prev_bus.publish_reload(
+                new_gen,
+                had_mutations
+                    && (options.discard_runtime_mutations
+                        || options.is_signal_reload
+                        || options.expected_config_gen.is_some()),
+                options.is_signal_reload,
+                warning_msg.as_deref(),
+            );
+        };
+
+        if overlap {
+            // Same or wildcard-overlapping socket address. When reloadDrainSecs > 0
+            // and live sessions exist, stop accepting on old listeners first so
+            // the new generation binds cleanly while old sessions drain gracefully.
+            let drain_active = self.active_lifecycle.reload_drain_secs > 0
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.control().has_active_sessions());
+            sysproxy_handoff.mark_old_stopped();
+            if drain_active {
+                if let Some(active) = self.active.as_ref() {
+                    active.control().stop_accepting_listeners();
+                }
+                let new_instance = match candidate.start() {
+                    Ok(instance) => instance,
+                    Err(err) => {
+                        if let Some(old) = self.active.take() {
+                            let _ = old.shutdown();
+                        }
+                        return Err(CoreReloadError::Start(err));
+                    }
+                };
+                #[cfg(feature = "experimental-vless-raw-async")]
+                reverse_handoff.mark_adopted();
+                netns_handoff.set_candidate(new_instance.control().linux_netns_handoff_handle());
+                netns_handoff.mark_adopted();
+                finish_reload_generation(self, &new_instance);
+                self.replace_and_drain_active(new_instance, new_lifecycle);
+                return Ok(self.snapshot());
+            }
+            let old = self.active.take().ok_or(CoreReloadError::ActiveStopped)?;
+            netns_handoff.mark_old_stopped();
+            old.control().skip_shutdown_drain();
+            let _ = old.shutdown();
+            let new_instance = candidate.start().map_err(CoreReloadError::Start)?;
+            #[cfg(feature = "experimental-vless-raw-async")]
+            reverse_handoff.mark_adopted();
+            netns_handoff.set_candidate(new_instance.control().linux_netns_handoff_handle());
+            netns_handoff.mark_adopted();
+            finish_reload_generation(self, &new_instance);
+            self.active = Some(new_instance);
+            self.active_lifecycle = new_lifecycle;
+            return Ok(self.snapshot());
+        }
+
+        // Disjoint listener addresses: start candidate BEFORE touching active generation.
+        let new_instance = candidate.start().map_err(CoreReloadError::Start)?;
+        #[cfg(feature = "experimental-vless-raw-async")]
+        reverse_handoff.mark_adopted();
+        sysproxy_handoff.mark_old_stopped();
+        netns_handoff.set_candidate(new_instance.control().linux_netns_handoff_handle());
+        netns_handoff.mark_adopted();
+        finish_reload_generation(self, &new_instance);
+        self.replace_and_drain_active(new_instance, new_lifecycle);
+
+        Ok(self.snapshot())
+    }
+
+    fn replace_and_drain_active(
+        &mut self,
+        new_instance: CoreInstance,
+        new_lifecycle: NativeLifecyclePlan,
+    ) {
+        let Some(old) = self.active.replace(new_instance) else {
+            self.active_lifecycle = new_lifecycle;
+            return;
+        };
+        let old_lifecycle = std::mem::replace(&mut self.active_lifecycle, new_lifecycle);
+        let cancel_grace = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel_grace);
+        let control = old.control();
+        let drain_grace = Duration::from_secs(old_lifecycle.reload_drain_secs);
+        if let Ok(join) = thread::Builder::new()
+            .name(format!(
+                "weneed-reload-drain-{}",
+                self.gen_state.config_gen().saturating_sub(1)
+            ))
+            .spawn(move || drain_retired_instance(old, drain_grace, &worker_cancel))
+        {
+            self.draining.push(DrainingGeneration {
+                cancel_grace,
+                control,
+                join,
+            });
+        }
+    }
+
+    pub fn shutdown_and_take_control(
+        mut self,
+    ) -> (Option<CoreControl>, Result<Option<Arc<CoreRunReport>>, CoreWaitError>) {
+        self.drain_all_retired(true);
+        let Some(active) = self.active.take() else {
+            return (None, Ok(None));
+        };
+        let control = active.control();
+        let res = active.shutdown();
+        (Some(control), res.map(Some))
+    }
+
+    fn drain_all_retired(&mut self, interrupt_grace: bool) {
+        if interrupt_grace {
+            for entry in &self.draining {
+                entry.cancel_grace.store(true, Ordering::Release);
+                entry.control.skip_shutdown_drain();
+                entry.control.request_shutdown();
+            }
+        }
+        while let Some(entry) = self.draining.pop() {
+            let _ = entry.join.join();
+        }
+    }
+}
+
+impl Drop for CoreReloadHost {
+    fn drop(&mut self) {
+        self.drain_all_retired(true);
+        if let Some(active) = self.active.take() {
+            let _ = active.shutdown();
+        }
+    }
+}
+
+fn drain_retired_instance(
+    old: CoreInstance,
+    grace: Duration,
+    cancel_grace: &AtomicBool,
+) -> Result<Arc<CoreRunReport>, CoreWaitError> {
+    if !grace.is_zero() {
+        let control = old.control();
+        let deadline = Instant::now() + grace;
+        while !cancel_grace.load(Ordering::Acquire)
+            && Instant::now() < deadline
+            && !control.status().terminal_report_available()
+            && control.has_active_sessions()
+        {
+            thread::sleep(DRAIN_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
+    old.control().skip_shutdown_drain();
+    old.shutdown()
+}
+
+fn addrs_overlap(a: &[SocketAddr], b: &[SocketAddr]) -> bool {
+    a.iter().any(|x| {
+        b.iter().any(|y| {
+            if x.port() != y.port() {
+                return false;
+            }
+            let x_ip = x.ip().to_canonical();
+            let y_ip = y.ip().to_canonical();
+            if x_ip == y_ip {
+                return true;
+            }
+            let x_v6_wild = x_ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+            let y_v6_wild = y_ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+            if x_v6_wild || y_v6_wild {
+                return true;
+            }
+            x_ip.is_ipv4()
+                && y_ip.is_ipv4()
+                && (x_ip.is_unspecified() || y_ip.is_unspecified())
+        })
+    })
+}
+
+#[cfg(test)]
+#[path = "unit_tests/inline/core_reload_tests.rs"]
+mod tests;

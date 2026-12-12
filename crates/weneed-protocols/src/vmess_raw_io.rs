@@ -1,0 +1,178 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Stateful `VMess` stream codecs owned by the shared raw directional IO.
+//!
+//! The response header buffer is bounded by the AEAD header format. A read may
+//! contain both header and body: exactly `consumed` bytes are removed and the
+//! remainder is decoded as body without a second socket read. Upload frames,
+//! including the one termination frame, stay in a resumable drain buffer.
+use std::io;
+
+use weneed_vmess_wire::{BodyEncoder, ClientResponse, VmessError};
+
+const MAX_RESPONSE_HEADER_PLAINTEXT: usize = 4 + 255;
+const RESPONSE_LENGTH_AEAD_BYTES: usize = 2 + 16;
+const RESPONSE_HEADER_AEAD_OVERHEAD: usize = 16;
+pub const MAX_RESPONSE_HEADER_BYTES: usize =
+    RESPONSE_LENGTH_AEAD_BYTES + MAX_RESPONSE_HEADER_PLAINTEXT + RESPONSE_HEADER_AEAD_OVERHEAD;
+
+pub struct VmessRawReader {
+    response: ClientResponse,
+    header: Vec<u8>,
+    plaintext: Vec<u8>,
+    plaintext_offset: usize,
+}
+
+impl VmessRawReader {
+    #[must_use]
+    pub fn new(response: ClientResponse) -> Self {
+        Self {
+            response,
+            header: Vec::with_capacity(MAX_RESPONSE_HEADER_BYTES),
+            plaintext: Vec::new(),
+            plaintext_offset: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn validated(&self) -> bool {
+        self.response.header().is_some()
+    }
+
+    #[must_use]
+    pub fn header_read_remaining(&self) -> usize {
+        MAX_RESPONSE_HEADER_BYTES.saturating_sub(self.header.len())
+    }
+
+    pub fn push_header(&mut self, input: &[u8]) {
+        debug_assert!(input.len() <= self.header_read_remaining());
+        self.header.extend_from_slice(input);
+    }
+
+    /// Returns the authenticated header size once, or `None` when more bytes
+    /// are required. Any bytes after `consumed` are already authenticated body
+    /// input and are decoded before this method returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`VmessError`] if response header authentication or trailing body decoding fails.
+    pub fn decode_header(&mut self) -> Result<Option<usize>, VmessError> {
+        let Some((_metadata, consumed)) = self.response.decode_header(&self.header)? else {
+            return Ok(None);
+        };
+        let body = self.header.split_off(consumed);
+        self.header.clear();
+        self.decode_body(&body)?;
+        Ok(Some(consumed))
+    }
+
+    /// Decodes authenticated `VMess` response body frames into the plaintext buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`VmessError`] if frame authentication or decryption fails.
+    pub fn decode_body(&mut self, input: &[u8]) -> Result<(), VmessError> {
+        for frame in self.response.decode_body(input)? {
+            self.plaintext.extend_from_slice(&frame);
+        }
+        Ok(())
+    }
+
+    /// Verifies that the response stream ended cleanly at a frame boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`VmessError`] if the stream was truncated before its terminal frame.
+    pub fn finish_body(&self) -> Result<(), VmessError> {
+        self.response.finish_body()
+    }
+
+    /// Returns buffered plaintext, terminal EOF, or `None` when another socket
+    /// fragment is needed to finish a body frame.
+    pub fn read(&mut self, output: &mut [u8]) -> Option<usize> {
+        if self.plaintext_offset < self.plaintext.len() {
+            let avail = self.plaintext.get(self.plaintext_offset..)?;
+            let count = output.len().min(avail.len());
+            if let (Some(dst), Some(src)) = (output.get_mut(..count), avail.get(..count)) {
+                dst.copy_from_slice(src);
+            }
+            self.plaintext_offset += count;
+            if self.plaintext_offset >= self.plaintext.len() {
+                self.plaintext.clear();
+                self.plaintext_offset = 0;
+            }
+            return Some(count);
+        }
+        self.response.is_terminated().then_some(0)
+    }
+}
+
+pub struct VmessRawWriter {
+    encoder: BodyEncoder,
+    pending: Vec<u8>,
+    pending_offset: usize,
+}
+
+impl VmessRawWriter {
+    #[must_use]
+    pub const fn new(encoder: BodyEncoder) -> Self {
+        Self {
+            encoder,
+            pending: Vec::new(),
+            pending_offset: 0,
+        }
+    }
+
+    /// Advances the wire encoder exactly once for this application fragment.
+    /// Socket cancellation never rewinds this state or the unacknowledged
+    /// ciphertext retained in `pending`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InvalidData` I/O error if body encryption fails.
+    pub fn encode(&mut self, input: &[u8]) -> io::Result<usize> {
+        let encoded = self
+            .encoder
+            .encode_stream(input)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        self.pending.extend_from_slice(&encoded);
+        Ok(input.len())
+    }
+
+    /// Generates the default empty termination frame at most once. Repeated
+    /// calls after a dropped drain/shutdown future only retain the same frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InvalidData` I/O error if terminal frame generation fails.
+    pub fn finish(&mut self) -> io::Result<()> {
+        if self.encoder.is_terminated() {
+            return Ok(());
+        }
+        let terminal = self
+            .encoder
+            .finish()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        self.pending.extend_from_slice(&terminal);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn front(&self) -> &[u8] {
+        self.pending.get(self.pending_offset..).unwrap_or(&[])
+    }
+
+    pub fn consume(&mut self, count: usize) {
+        debug_assert!(count <= self.front().len());
+        self.pending_offset += count;
+        if self.pending_offset == self.pending.len() {
+            self.pending.clear();
+            self.pending_offset = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "unit_tests/inline/vmess_raw_io_tests.rs"]
+mod tests;

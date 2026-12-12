@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-reality-probe"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[[example]]
+name = "weneed-go1268-stdio"
+path = "examples/go1268_stdio.rs"
+
+[[example]]
+name = "weneed-tls12-cbc-bench"
+path = "examples/tls12_cbc_bench.rs"
+
+[[example]]
+name = "weneed-tls12-cbc-peer"
+path = "examples/tls12_cbc_peer.rs"
+
+[[example]]
+name = "weneed-tls12-tdes-bench"
+path = "examples/tls12_tdes_bench.rs"
+
+[dependencies]
+aws-lc-rs.workspace = true
+weneed-reality-wire = { path = "../weneed-reality-wire" }
+rustls.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[lints]
+workspace = true

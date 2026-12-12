@@ -1,0 +1,72 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "grpc-server",
+      "protocol": "vless",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 50051
+      },
+      "settings": {
+        "users": [
+          {
+            "uuid": "00000000-0000-0000-0000-000000000001"
+          }
+        ]
+      },
+      "transport": {
+        "type": "grpc",
+        "settings": {
+          "serviceName": "local-demo"
+        }
+      }
+    }
+  ],
+  "dns": {
+    "resolvers": [
+      {
+        "tag": "hosts",
+        "type": "hosts",
+        "settings": {
+          "entries": {
+            "grpc-demo.invalid": "127.0.0.1"
+          }
+        }
+      }
+    ],
+    "final": "hosts"
+  },
+  "outbound": [
+    {
+      "tag": "direct",
+      "protocol": "direct",
+      "dial": {
+        "domainResolver": "hosts"
+      }
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "when": {
+          "domain": ["grpc-demo.invalid"]
+        },
+        "action": {
+          "type": "route",
+          "outbound": "direct"
+        }
+      },
+      {
+        "action": {
+          "type": "reject"
+        }
+      }
+    ]
+  }
+}

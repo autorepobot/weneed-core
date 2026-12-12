@@ -1,0 +1,157 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "local-socks",
+      "protocol": "socks",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 10890
+      },
+      "settings": {
+        "versions": ["5"],
+        "udpRelay": false
+      }
+    }
+  ],
+  "dns": {
+    "ipStrategy": "ipv4Only",
+    "resolvers": [
+      {
+        "tag": "hosts",
+        "type": "hosts",
+        "settings": {
+          "entries": {
+            "raw-node.mixed.invalid": "127.0.0.1",
+            "grpc-node.mixed.invalid": "127.0.0.1",
+            "direct.mixed.invalid": "127.0.0.1",
+            "resolved.mixed.invalid": "127.0.0.1"
+          }
+        }
+      }
+    ],
+    "final": "hosts"
+  },
+  "outbound": [
+    {
+      "tag": "direct",
+      "protocol": "direct",
+      "dial": {
+        "domainResolver": "hosts",
+        "ipStrategy": "ipv4Only"
+      }
+    },
+    {
+      "tag": "raw",
+      "protocol": "vless",
+      "server": {
+        "address": "raw-node.mixed.invalid",
+        "port": 19091
+      },
+      "dial": {
+        "domainResolver": "hosts"
+      },
+      "settings": {
+        "uuid": "00000000-0000-0000-0000-000000000001"
+      },
+      "transport": {
+        "type": "tcp"
+      }
+    },
+    {
+      "tag": "grpc",
+      "protocol": "vless",
+      "server": {
+        "address": "grpc-node.mixed.invalid",
+        "port": 19092
+      },
+      "dial": {
+        "domainResolver": "hosts"
+      },
+      "settings": {
+        "uuid": "00000000-0000-0000-0000-000000000001"
+      },
+      "transport": {
+        "type": "grpc",
+        "settings": {
+          "serviceName": "mixed-demo",
+          "multiMode": false
+        }
+      }
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "when": {
+          "domain": ["blocked.mixed.invalid"]
+        },
+        "action": {
+          "type": "reject"
+        }
+      },
+      {
+        "when": {
+          "domain": ["grpc-target.mixed.invalid"]
+        },
+        "action": {
+          "type": "route",
+          "outbound": "grpc"
+        }
+      },
+      {
+        "when": {
+          "domain": ["raw-target.mixed.invalid"]
+        },
+        "action": {
+          "type": "route",
+          "outbound": "raw"
+        }
+      },
+      {
+        "when": {
+          "domain": ["direct.mixed.invalid"]
+        },
+        "action": {
+          "type": "route",
+          "outbound": "direct"
+        }
+      },
+      {
+        "when": {
+          "dstIp": ["127.0.0.1/32"]
+        },
+        "action": {
+          "type": "route",
+          "outbound": "direct"
+        }
+      },
+      {
+        "action": {
+          "type": "resolve",
+          "resolver": "hosts",
+          "ipStrategy": "ipv4Only"
+        }
+      },
+      {
+        "when": {
+          "dstIp": ["127.0.0.1/32"]
+        },
+        "action": {
+          "type": "route",
+          "outbound": "direct"
+        }
+      },
+      {
+        "action": {
+          "type": "reject"
+        }
+      }
+    ]
+  }
+}

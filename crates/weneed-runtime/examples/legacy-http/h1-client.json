@@ -1,0 +1,47 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "local-socks",
+      "protocol": "socks",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 26290
+      },
+      "settings": {
+        "versions": ["5"],
+        "udpRelay": false
+      }
+    }
+  ],
+  "outbound": [
+    {
+      "tag": "legacy-http",
+      "protocol": "vless",
+      "server": {
+        "address": "127.0.0.1",
+        "port": 26291
+      },
+      "settings": {
+        "uuid": "00000000-0000-4000-8000-000000002620"
+      },
+      "transport": {
+        "type": "http",
+        "settings": {
+          "httpVersion": "h1",
+          "host": "stream.legacy-http.test",
+          "path": "/vless-channel",
+          "method": "PUT"
+        }
+      }
+    }
+  ],
+  "route": {
+    "final": "legacy-http"
+  }
+}

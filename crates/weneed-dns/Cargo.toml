@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-dns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+tun-tcp = ["dep:weneed-tun-tcp", "weneed-platform-net/tun-tcp"]
+transport-quic = ["dep:quinn", "weneed-platform-net/transport-quic"]
+transport-xhttp-h3 = [
+    "dep:quinn",
+    "dep:weneed-h3-transport",
+    "weneed-config-adapter/transport-xhttp-h3",
+    "weneed-platform-net/transport-xhttp-h3",
+]
+test-support = ["weneed-platform-net/test-support"]
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64ct = { version = "=1.8.3", features = ["alloc"] }
+bytes.workspace = true
+h2.workspace = true
+http.workspace = true
+quinn = { path = "../../vendor/quinn/quinn", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-aws-lc-rs",
+], optional = true }
+rustls.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+weneed-config-adapter = { path = "../weneed-config-adapter" }
+weneed-h3-transport = { path = "../weneed-h3-transport", optional = true, features = [
+    "experimental-h3",
+] }
+weneed-network-source = { path = "../weneed-network-source" }
+weneed-platform-net = { path = "../weneed-platform-net" }
+weneed-reality-server-flight = { path = "../weneed-reality-server-flight" }
+weneed-routing-core = { path = "../weneed-routing-core" }
+weneed-tls-certs = { path = "../weneed-tls-certs" }
+weneed-tun-tcp = { path = "../weneed-tun-tcp", optional = true }
+
+[dev-dependencies]
+rcgen.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+weneed-platform-net = { path = "../weneed-platform-net", features = ["test-support"] }
+weneed-tun-tcp = { path = "../weneed-tun-tcp", features = ["test-support"] }
+
+[lints]
+workspace = true

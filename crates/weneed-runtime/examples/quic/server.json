@@ -1,0 +1,55 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "vless-quic",
+      "protocol": "vless",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 26411
+      },
+      "settings": {
+        "users": [
+          {
+            "uuid": "00000000-0000-4000-8000-000000000621"
+          }
+        ]
+      },
+      "security": {
+        "type": "tls",
+        "settings": {
+          "alpn": ["h3", "h2", "http/1.1"],
+          "certificates": [
+            {
+              "certFile": "C:/quic-test/leaf.pem",
+              "keyFile": "C:/quic-test/leaf.key"
+            }
+          ]
+        }
+      },
+      "transport": {
+        "type": "quic",
+        "settings": {
+          "packetEncryption": "none",
+          "header": {
+            "type": "none"
+          }
+        }
+      }
+    }
+  ],
+  "outbound": [
+    {
+      "tag": "direct",
+      "protocol": "direct"
+    }
+  ],
+  "route": {
+    "final": "direct"
+  }
+}

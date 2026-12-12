@@ -1,0 +1,45 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "local-socks",
+      "protocol": "socks",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 26110
+      },
+      "settings": {
+        "versions": ["5"],
+        "udpRelay": false
+      }
+    }
+  ],
+  "outbound": [
+    {
+      "tag": "upgrade",
+      "protocol": "vless",
+      "server": {
+        "address": "127.0.0.1",
+        "port": 26111
+      },
+      "settings": {
+        "uuid": "00000000-3412-4000-8000-000000000001"
+      },
+      "transport": {
+        "type": "httpupgrade",
+        "settings": {
+          "host": "upgrade.test",
+          "path": "/vless-upgrade"
+        }
+      }
+    }
+  ],
+  "route": {
+    "final": "upgrade"
+  }
+}

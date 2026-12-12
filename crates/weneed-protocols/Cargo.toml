@@ -1,0 +1,167 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-protocols"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+test-support = [
+    "weneed-platform-net/test-support",
+    "weneed-xhttp/test-support",
+    "weneed-tun-tcp/test-support",
+    "dep:rcgen",
+    "dep:serde_json",
+]
+tun-tcp = [
+    "experimental-vless-raw-async",
+    "weneed-platform-net/tun-tcp",
+    "weneed-dns/tun-tcp",
+]
+transport-ws = [
+    "experimental-vless-raw-async",
+    "weneed-platform-net/transport-ws",
+    "weneed-xhttp/transport-ws",
+]
+transport-httpupgrade = [
+    "experimental-vless-raw-async",
+    "weneed-platform-net/transport-httpupgrade",
+    "weneed-xhttp/transport-httpupgrade",
+]
+transport-grpc = [
+    "experimental-vless-raw-async",
+    "dep:serde_json",
+    "weneed-platform-net/transport-grpc",
+    "weneed-xhttp/transport-grpc",
+]
+transport-legacy-http = [
+    "experimental-vless-raw-async",
+    "weneed-platform-net/transport-legacy-http",
+]
+transport-xhttp = [
+    "experimental-vless-raw-async",
+    "weneed-platform-net/transport-xhttp",
+    "weneed-xhttp/transport-xhttp",
+]
+transport-xhttp-h3 = [
+    "transport-xhttp",
+    "experimental-h3",
+    "weneed-config-adapter/transport-xhttp-h3",
+    "weneed-platform-net/transport-xhttp-h3",
+    "weneed-dns/transport-xhttp-h3",
+    "weneed-xhttp/transport-xhttp-h3",
+    "dep:quinn",
+]
+transport-mkcp = [
+    "experimental-vless-raw-async",
+    "weneed-platform-net/transport-mkcp",
+    "weneed-xhttp/transport-mkcp",
+]
+transport-quic = [
+    "experimental-vless-raw-async",
+    "dep:quinn",
+    "weneed-platform-net/transport-quic",
+    "weneed-dns/transport-quic",
+    "weneed-xhttp/transport-quic",
+]
+transport-anytls = [
+    "experimental-vless-raw-async",
+    "dep:weneed-anytls-session",
+    "weneed-platform-net/transport-anytls",
+]
+transport-hysteria2 = [
+    "transport-xhttp-h3",
+    "dep:serde_json",
+    "weneed-platform-net/transport-hysteria2",
+]
+transport-tuic = [
+    "transport-xhttp-h3",
+    "dep:serde_json",
+    "weneed-platform-net/transport-tuic",
+]
+experimental-h1-async = [
+    "weneed-platform-net/experimental-h1-async",
+    "weneed-xhttp/experimental-h1-async",
+]
+experimental-vless-raw-async = [
+    "tokio/rt-multi-thread",
+    "weneed-platform-net/experimental-vless-raw-async",
+    "weneed-tls-certs/experimental-vless-raw-async",
+    "weneed-xhttp/experimental-vless-raw-async",
+]
+experimental-vision-observation = [
+    "experimental-vless-raw-async",
+    "weneed-vision-core/experimental-observation",
+    "weneed-xhttp/experimental-vision-observation",
+]
+experimental-h3 = [
+    "weneed-config-adapter/experimental-h3",
+    "weneed-platform-net/experimental-h3",
+    "weneed-xhttp/experimental-h3",
+    "dep:weneed-h3-transport",
+]
+
+[dependencies]
+weneed-platform-net = { path = "../weneed-platform-net" }
+weneed-tls-certs = { path = "../weneed-tls-certs" }
+weneed-dns = { path = "../weneed-dns" }
+weneed-xhttp = { path = "../weneed-xhttp" }
+weneed-tun-tcp = { path = "../weneed-tun-tcp" }
+weneed-netstack-proto = { path = "../weneed-netstack-proto" }
+weneed-netstack-tokio = { path = "../weneed-netstack-tokio" }
+weneed-network-source = { path = "../weneed-network-source" }
+weneed-config-adapter = { path = "../weneed-config-adapter" }
+weneed-routing-core = { path = "../weneed-routing-core" }
+weneed-socks-wire = { path = "../weneed-socks-wire" }
+weneed-transport-core = { path = "../weneed-transport-core" }
+weneed-anytls-session = { path = "../weneed-anytls-session", optional = true }
+weneed-h3-transport = { path = "../weneed-h3-transport", optional = true, features = [
+    "experimental-h3",
+] }
+weneed-vless-encryption = { path = "../weneed-vless-encryption" }
+weneed-vless-session = { path = "../weneed-vless-session" }
+weneed-vless-wire = { path = "../weneed-vless-wire" }
+weneed-vmess-wire = { path = "../weneed-vmess-wire" }
+weneed-vision-core = { path = "../weneed-vision-core" }
+weneed-reality-server-flight = { path = "../weneed-reality-server-flight" }
+weneed-reality-server = { path = "../weneed-reality-server" }
+weneed-reality-server-runtime = { path = "../weneed-reality-server-runtime" }
+weneed-reality-wire = { path = "../weneed-reality-wire" }
+aws-lc-rs.workspace = true
+base64ct = { version = "=1.8.3", features = ["alloc"] }
+bytes.workspace = true
+h2.workspace = true
+http.workspace = true
+mio = { version = "1.2.5", features = ["net", "os-poll"] }
+quinn = { path = "../../vendor/quinn/quinn", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-aws-lc-rs",
+], optional = true }
+rcgen = { workspace = true, optional = true }
+rustls.workspace = true
+webpki = { package = "rustls-webpki", version = "=0.103.17", default-features = false, features = ["std"] }
+x509-parser.workspace = true
+serde_json = { workspace = true, optional = true }
+socket2.workspace = true
+tokio.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+weneed-platform-net = { path = "../weneed-platform-net", features = ["test-support"] }
+weneed-tun-tcp = { path = "../weneed-tun-tcp", features = ["test-support"] }
+weneed-xhttp = { path = "../weneed-xhttp", features = ["test-support"] }
+rcgen.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

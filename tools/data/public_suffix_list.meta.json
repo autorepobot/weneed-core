@@ -1,0 +1,40 @@
+{
+  "schema": "weneed-psl-meta-v1",
+  "license": "MPL-2.0",
+  "license_url": "https://mozilla.org/MPL/2.0/",
+  "source_repo": "https://github.com/publicsuffix/list",
+  "upstream_commit": "52b56c3b80bff0fceb64cf36bd4686c793cf0ad7",
+  "upstream_commit_date": "2026-12-06",
+  "sync_date": "2026-12-07",
+  "dat_file": "tools/data/public_suffix_list.dat",
+  "dat_source_url": "https://raw.githubusercontent.com/publicsuffix/list/52b56c3b80bff0fceb64cf36bd4686c793cf0ad7/public_suffix_list.dat",
+  "dat_bytes": 349598,
+  "dat_sha256": "066c7c83fba4d468cd8b27b177bc0abb0a297bf43e000898cd69436adf81a483",
+  "test_psl_file": "tools/data/test_psl.txt",
+  "test_psl_license": "CC0-1.0",
+  "test_psl_source_url": "https://raw.githubusercontent.com/publicsuffix/list/52b56c3b80bff0fceb64cf36bd4686c793cf0ad7/tests/test_psl.txt",
+  "test_psl_bytes": 4308,
+  "test_psl_sha256": "8f50ad958916d6a8f79fba2363501475571acce752757f9126fe9d2f17dd920d",
+  "rule_counts": {
+    "icann": 6953,
+    "private": 3606,
+    "total": 10559,
+    "icann_wildcards": 16,
+    "private_wildcards": 310,
+    "icann_exceptions": 8,
+    "private_exceptions": 0,
+    "non_ascii": 459
+  },
+  "table_stats": {
+    "num_tld": 1446,
+    "num_nodes": 11024,
+    "num_internal_nodes": 1039,
+    "max_label_len": 31,
+    "max_depth": 7,
+    "text_bytes": 34289,
+    "nodes_bytes": 44096,
+    "child_parents_bytes": 2078,
+    "child_offsets_bytes": 2080,
+    "total_static_bytes": 82543
+  }
+}

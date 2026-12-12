@@ -1,0 +1,69 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "raw-server",
+      "protocol": "vless",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 19091
+      },
+      "settings": {
+        "users": [
+          {
+            "uuid": "00000000-0000-0000-0000-000000000001"
+          }
+        ]
+      },
+      "transport": {
+        "type": "tcp"
+      }
+    }
+  ],
+  "dns": {
+    "resolvers": [
+      {
+        "tag": "hosts",
+        "type": "hosts",
+        "settings": {
+          "entries": {
+            "raw-target.mixed.invalid": "127.0.0.1"
+          }
+        }
+      }
+    ],
+    "final": "hosts"
+  },
+  "outbound": [
+    {
+      "tag": "direct",
+      "protocol": "direct",
+      "dial": {
+        "domainResolver": "hosts"
+      }
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "when": {
+          "domain": ["raw-target.mixed.invalid"]
+        },
+        "action": {
+          "type": "route",
+          "outbound": "direct"
+        }
+      },
+      {
+        "action": {
+          "type": "reject"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-vision-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Explicit, bounded experiment; absent from the ordinary codec build.
+experimental-observation = ["dep:aws-lc-rs"]
+
+[dependencies]
+aws-lc-rs = { workspace = true, optional = true, features = ["non-fips", "prebuilt-nasm"] }
+
+[lints]
+workspace = true

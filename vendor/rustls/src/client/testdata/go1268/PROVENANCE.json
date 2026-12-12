@@ -1,0 +1,33 @@
+{
+  "schema": "weneed.golang1268.serializer-fixtures.v1",
+  "reference": "official Go 1.26.8 crypto/tls, unchanged production source",
+  "configuration": {
+    "server_name": "example.com",
+    "alpn": [],
+    "minimum": "Go default TLS1.2",
+    "maximum": "Go default TLS1.3",
+    "session_cache": "nil",
+    "ech": "nil",
+    "fips": "off"
+  },
+  "files": [
+    {
+      "file": "aes-dns-raw.bin",
+      "bytes": 1503,
+      "sha256": "d4639c89b2bf39688af55ff558ffbedd2e9b8739dfceb320f2d559434370a36e"
+    },
+    {
+      "file": "noaes-policy-dns-raw.bin",
+      "bytes": 1503,
+      "sha256": "ba1b113c2219cf29438f50e2147867f949b43ad596753fe2ea427b06aab87907"
+    }
+  ],
+  "noaes_policy_control": "Go package test temporarily sets hasAESGCMHardwareSupport=false; stock production source unchanged; TestMain=m.Run overlay excludes upstream TCP listeners",
+  "rust_control": "Create real ClientConfig and profile State, then only force its private go_aes_gcm_preferred=false for noAES. Native path keeps hardware detection.",
+  "normalization": [
+    "ClientHello.random",
+    "ClientHello.legacy_session_id",
+    "ClientHello.key_share[*].key_exchange after validating hybrid/fallback equality"
+  ],
+  "qualification": "Policy and serializer branch comparison; native noAES CPUID hardware is not qualified. No TCP sockets."
+}

@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-config-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Register `h3` in the ALPN capability matrix and route eligible TLS plans to H3.
+# Without this feature, keep the existing typed rejection.
+experimental-h3 = []
+transport-xhttp-h3 = ["experimental-h3"]
+
+[dependencies]
+base64ct = { version = "=1.8.3", features = ["alloc"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+http.workspace = true
+ruzstd = { path = "../../vendor/ruzstd-0.9.1" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_core.workspace = true
+serde_json = { workspace = true, features = ["unbounded_depth"] }
+serde-saphyr = { version = "=2.2.0", default-features = false, features = ["deserialize"] }
+serde_stacker.workspace = true
+weneed-routing-core = { path = "../weneed-routing-core" }
+zeroize.workspace = true
+
+[lints]
+workspace = true

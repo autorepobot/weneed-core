@@ -1,0 +1,31 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "local-socks",
+      "protocol": "socks",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 10880
+      },
+      "settings": {
+        "versions": ["5"],
+        "udpRelay": false
+      }
+    }
+  ],
+  "outbound": [
+    {
+      "tag": "direct",
+      "protocol": "direct"
+    }
+  ],
+  "route": {
+    "final": "direct"
+  }
+}

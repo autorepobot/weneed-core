@@ -1,0 +1,19 @@
+{
+  "compressed_bytes": 336,
+  "compressed_sha256": "2b2ddb859e89bf5c211b3fa6beadfb91db29344710f7b74e5c0cc3ad3844b4d6",
+  "content_checksum_present": true,
+  "encoder": "github.com/klauspost/compress/zstd v1.17.4",
+  "go_version": "go1.26.3",
+  "network": "none",
+  "options": [
+    "SpeedBetterCompression",
+    "WithEncoderCRC(true)",
+    "WithEncoderConcurrency(1)",
+    "WithWindowSize(1\u003c\u003c20)"
+  ],
+  "purpose": "independent Go-encoder vector for Rust ruzstd decompressor output length, trailing-data, truncation, checksum and concatenated-frame controls",
+  "schema": "weneed.independent-zstd-vector.v1",
+  "source_bytes": 3524,
+  "source_recipe": "53 repetitions of ASCII Weneed independent Zstandard certificate fixture. plus NUL CRLF; then bytes0..255 repeated3 times",
+  "source_sha256": "4222d58ad4519bee20678d10e53aeb8503745d435a56c4d84eb9f9c0c54fd788"
+}

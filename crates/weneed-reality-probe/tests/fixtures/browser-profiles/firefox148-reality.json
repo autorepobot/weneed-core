@@ -1,0 +1,192 @@
+{
+  "alpn_mode": "template",
+  "clienthello_bytes": 1881,
+  "clienthello_sha256": "a0853a21e07fa8cb979c6d84989ae0eb292a563ab1e2e7a20e8178672cd77daa",
+  "extensions": [
+    {
+      "fields": {
+        "ServerName": "example.com"
+      },
+      "go_type": "*tls.SNIExtension"
+    },
+    {
+      "fields": {},
+      "go_type": "*tls.ExtendedMasterSecretExtension"
+    },
+    {
+      "fields": {
+        "RenegotiatedConnection": null,
+        "Renegotiation": 1
+      },
+      "go_type": "*tls.RenegotiationInfoExtension"
+    },
+    {
+      "fields": {
+        "Curves": [
+          4588,
+          29,
+          23,
+          24,
+          25,
+          256,
+          257
+        ]
+      },
+      "go_type": "*tls.SupportedCurvesExtension"
+    },
+    {
+      "fields": {
+        "SupportedPoints": "AA=="
+      },
+      "go_type": "*tls.SupportedPointsExtension"
+    },
+    {
+      "fields": {
+        "AlpnProtocols": [
+          "h2",
+          "http/1.1"
+        ]
+      },
+      "go_type": "*tls.ALPNExtension"
+    },
+    {
+      "fields": {},
+      "go_type": "*tls.StatusRequestExtension"
+    },
+    {
+      "fields": {
+        "SupportedSignatureAlgorithms": [
+          1027,
+          1283,
+          1539,
+          515
+        ]
+      },
+      "go_type": "*tls.FakeDelegatedCredentialsExtension"
+    },
+    {
+      "fields": {},
+      "go_type": "*tls.SCTExtension"
+    },
+    {
+      "fields": {
+        "KeyShares": [
+          {
+            "group": 4588,
+            "key_exchange": "Y3Ywx4sLHaUyyOTD4/jLyrGZCJQ6VCxWWERbenxH13Ct4VkeF3e67TsYl/BYptt78lukDtWuvgo0wfcDG1zMz9CqKhBQkNu+2otkAnUf7+I2BvqtVJSF8ru0ywRcOxfNEiXBxywZiHhUvPw+QJFtUjWJQAHKdTPHM6dk1XJABwqXMazJ3/MFJNLCRARYaZQcHyLH1gHFwWlL3htuzhh7yOAMIEKyb4xIvkdNDwoAVFokfMMMyQEZW2ii8uC1B3wKNjQ+tbCtxum4EFwwD8dUCwuumuU4bqCx+jB5VGUVo+ojWzSy/1IT97pP99opSVHIwGGnFxVc31cDr3zKU+YOAkVOhYO2YKtW7hF0kmUQU0CYPENo50usuYSwefpgEnmOrGcTBEYqCgNN1oyGXgVpagY8TbqN87erqIdH96hVNMuUZ7VrlcOz3iKEsMmoO1d4X6UVtqXDzYwwerOjoaBdA9QjhlsOofQartPDwerCgavBxaGczoi4bveoWwCyMAZb46aRNNUjGmAg9na1jOJ0h+oMdJNafFMunNmht5J6OXZT/kCur+IXT5xmbuowadAiaNImZrBJlSTBvXDJt8oF02e5FaF04ueUjKQkTMh6wpZg1uW26/xuK+Z7JpvJ9AcDcgWOtKG+c+uhE0cjxLKLkpSosWZ1nKU32ShYVThKfSV9W/kf+WHP+1VevfE2d9R/EfSyzZYuk8qxUrI8flgZyms5f+Oo1omqScDCaAKqJXUZG0yoDwYDRTQDQxV0rWC+dYet3Ot3oWxQB1BOuRWVWNA+BNiBVtNVGOOcYlh67irAuPbJ+OwnpWGKHsAv3sqVzgI/29UDGJCLLeDK8GUOY2tFcMLJCFWnbKyi7GGtwIKte0sQSCHA/Kkv7ctubxpwGlJl4cfMI7sPqsejJechT0FzFMkGU+MUHcQzQdyLYENGHbYtY9ELnGEpdSW/fkCLjDRnz4PEevpXqLerMlQo93JtelEOIcLLHNwqIbidxHiTKng3dwlU7ZdFeDtD6rDKtMV6F1ljz9wYz3nH5Zk1zuFHL0DFukqPsmR3juY7+7YJLCzE6SZ4tNgylgUVsHiA2FK8t8Gq1Qd+r5BxnQrKl0kHC+NrjExgSRyf4wQlfsG8LZkPCSuqB1WRhuotWCtU5vYL9bVw2YvM9uVgjmu/0AgNdUFsuuQg6FfIvHi3Bmc3t1MQbXh3m+MDqTdOCDIMedyRdZevf1EpYji6PCp1vvNNQ3PI77GWN8QaTZxb26u1t7ClhonA7yphs4dlQvmpY4bJW4dn17E2jpGe8SjHr1RU7CRqnDhJpLUA/MBSTmSfVstcL/FFBVF2NlN04bF2rcy9jReY+LiHuWk6ESOKXsGlUcywsqSBfPu/N7SlKQduFIEGC/OyYoeIK/dJ+lSeshkWeSqY5bwTBeivgsUeCiPFIPiyLJVYYaQW35KyUiM0O6tlEuwnFiZ1Q0fMZqgZQlRD5SyvcEO/ChBA6uF2TyBu9RekH4pDSKdjNrCCc2PKCfjGnqR3hDEU7xO6hmO/cy7ZijAhlkKcRerf/RSXsXBDFsUIl1oUJ94WuWxPlSgBVoPIe1j+tZa5n7y7SDxYPZ3TWcr2cXtT2+UiJAE6Pg=="
+          },
+          {
+            "group": 29,
+            "key_exchange": "AVaDyHtY/rWWuZ+8u0g8WD2d01nK9nF7U9vlIiQBOj4="
+          },
+          {
+            "group": 23,
+            "key_exchange": "BHruo4No1UF1ui2BZ+S1Ee6OzrhZYwomnn9bLiXtkQE9OyTpUgUFqAjZGdKtRGN4Z+cJeZaS2GxPjR6UIN4jtYQ="
+          }
+        ]
+      },
+      "go_type": "*tls.KeyShareExtension"
+    },
+    {
+      "fields": {
+        "Versions": [
+          772,
+          771
+        ]
+      },
+      "go_type": "*tls.SupportedVersionsExtension"
+    },
+    {
+      "fields": {
+        "SupportedSignatureAlgorithms": [
+          1027,
+          1283,
+          1539,
+          2052,
+          2053,
+          2054,
+          1025,
+          1281,
+          1537,
+          515,
+          513
+        ]
+      },
+      "go_type": "*tls.SignatureAlgorithmsExtension"
+    },
+    {
+      "fields": {
+        "Limit": 16385
+      },
+      "go_type": "*tls.FakeRecordSizeLimitExtension"
+    },
+    {
+      "fields": {
+        "Algorithms": [
+          1,
+          2,
+          3
+        ]
+      },
+      "go_type": "*tls.UtlsCompressCertExtension"
+    },
+    {
+      "fields": {
+        "CandidateCipherSuites": [
+          {
+            "AeadId": 1,
+            "KdfId": 1
+          },
+          {
+            "AeadId": 3,
+            "KdfId": 1
+          }
+        ],
+        "CandidateConfigIds": null,
+        "CandidatePayloadLens": [
+          223
+        ],
+        "EncapsulatedKey": "56Kf7bPg6d4jA4Iw6epCOs0Gh0ZpVPK47UiB3/VZX3g="
+      },
+      "go_type": "*tls.GREASEEncryptedClientHelloExtension"
+    }
+  ],
+  "flight_bytes": 1886,
+  "flight_sha256": "6d5a9e40dfe8d361a06ce43b8d993952064849e79e74fe44081f5898bed5eb7d",
+  "go_version": "go1.26.3",
+  "handshake_result": "expected offline EOF after emitting upstream TLS record",
+  "insecure_skip_verify": "fixture only; no peer exists",
+  "network": "none; memory net.Conn only; no listener or dialer",
+  "profile": "firefox148",
+  "random_injection": "seeded mode only: Config.Rand + crypto/rand.Reader + process GODEBUG cryptocustomrand=1; optional one-byte reads do not advance stream; no template or serializer edits",
+  "raw_handshake_error": "EOF",
+  "reality": {
+    "aead": "AES-256-GCM",
+    "auth_x25519_public_hex": "015683c87b58feb596b99fbcbb483c583d9dd359caf6717b53dbe52224013a3e",
+    "server_public_hex": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+    "short_id_bytes": 8,
+    "source": "Xray v26.6.27 transport/internet/reality/reality.go:139-175",
+    "unix": 1792436400,
+    "version": [
+      26,
+      6,
+      27
+    ]
+  },
+  "reproducibility_scope": "verify repeated output hashes with the same toolchain; do not generalize across Go releases",
+  "schema": "weneed.offline-utls-reference-fixture.v1",
+  "seed_sha256": "e39cf8847ed412649da2e2694a901ff2953df29ed779a39a6cc5ce1ea6f77893",
+  "seeded_test_mode": true,
+  "server_name": "example.com",
+  "source_commit": "aa6edf4b11af82e110eea845bb2983d30138d651",
+  "upstream_id": "Firefox-148",
+  "utls_module": "v1.8.3-0.20260301010127-aa6edf4b11af",
+  "writes": [
+    {
+      "bytes": 1886,
+      "file": "write-00.bin",
+      "sha256": "6d5a9e40dfe8d361a06ce43b8d993952064849e79e74fe44081f5898bed5eb7d"
+    }
+  ],
+  "xray_tag": "v26.6.27"
+}

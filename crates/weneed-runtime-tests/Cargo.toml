@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-runtime-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+autotests = false
+
+[features]
+default = []
+experimental-vless-raw-async = ["weneed-runtime/experimental-vless-raw-async", "tokio/rt-multi-thread"]
+
+[dependencies]
+tokio.workspace = true
+weneed-runtime = { path = "../weneed-runtime", features = [
+    "tun-tcp",
+    "transport-anytls",
+    "transport-grpc",
+    "transport-httpupgrade",
+    "transport-legacy-http",
+    "transport-mkcp",
+    "transport-quic",
+    "transport-ws",
+    "transport-xhttp-h3",
+    "transport-hysteria2",
+    "transport-tuic",
+] }
+
+[dev-dependencies]
+bytes.workspace = true
+h2.workspace = true
+http.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+weneed-config-adapter = { path = "../weneed-config-adapter" }
+weneed-reality-server-flight = { path = "../weneed-reality-server-flight" }
+weneed-reality-server-runtime = { path = "../weneed-reality-server-runtime" }
+weneed-routing-core = { path = "../weneed-routing-core" }
+weneed-vless-encryption = { path = "../weneed-vless-encryption" }
+weneed-vless-session = { path = "../weneed-vless-session" }
+weneed-vless-wire = { path = "../weneed-vless-wire" }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "plain_vless_server_controls"
+path = "tests/plain_vless_server_controls.rs"
+required-features = ["experimental-vless-raw-async"]
+
+[[test]]
+name = "raw_core_controls"
+path = "tests/raw_core_controls.rs"
+required-features = ["experimental-vless-raw-async"]
+
+[[test]]
+name = "h2_peer_close_controls"
+path = "tests/h2_peer_close_controls.rs"
+
+[[test]]
+name = "trojan_raw_core_tests"
+path = "tests/trojan_raw_core_tests.rs"
+required-features = ["experimental-vless-raw-async"]

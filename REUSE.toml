@@ -1,0 +1,57 @@
+version = 1
+
+SPDX-PackageName = "weneed-core"
+SPDX-PackageSupplier = "Cherry, autorepobot (Duhs), and xujiegb"
+SPDX-PackageDownloadLocation = "https://github.com/autorepobot/weneed-core"
+
+# Machine-generated Cargo lockfile (kept unmodified so Cargo never overwrites headers).
+[[annotations]]
+path = "Cargo.lock"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Cherry, autorepobot (Duhs), and xujiegb"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Repository metadata, license notices, documentation, examples, and test fixtures.
+[[annotations]]
+path = [
+    ".gitattributes",
+    ".gitignore",
+    "LICENSE",
+    "REUSE.toml",
+    "tools/data/public_suffix_list.meta.json",
+    "crates/**/examples/**",
+    "crates/**/fixtures/**",
+    "crates/**/tests/fixtures/**",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Cherry, autorepobot (Duhs), and xujiegb"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "THIRD_PARTY_LICENSES"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Cherry, autorepobot (Duhs), and xujiegb"
+SPDX-License-Identifier = "BSD-3-Clause AND MPL-2.0 AND CDLA-Permissive-2.0 AND CC0-1.0"
+
+# Embedded third-party upstream data files (cannot carry inline SPDX comment headers).
+[[annotations]]
+path = "tools/data/public_suffix_list.dat"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Public Suffix List contributors"
+SPDX-License-Identifier = "MPL-2.0"
+
+[[annotations]]
+path = "tools/data/test_psl.txt"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Public Suffix List contributors"
+SPDX-License-Identifier = "CC0-1.0"
+
+[[annotations]]
+path = "crates/weneed-routing-core/data/*.csv"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "IANA Protocol Registries"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Note: Components under `vendor/` retain their original
+# upstream licenses, copyrights, and notices verbatim and are intentionally
+# not overridden here.

@@ -1,0 +1,73 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "xhttp-h3",
+      "protocol": "vless",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 18753
+      },
+      "settings": {
+        "users": [
+          {
+            "uuid": "00000000-0000-4000-8000-000000000007"
+          }
+        ]
+      },
+      "security": {
+        "type": "tls",
+        "settings": {
+          "alpn": ["h3"],
+          "certificates": [
+            {
+              "certFile": "D:/certificates/leaf.pem",
+              "keyFile": "D:/certificates/leaf-pkcs8.pem"
+            }
+          ]
+        }
+      },
+      "transport": {
+        "type": "xhttp",
+        "settings": {
+          "httpVersions": ["h3"],
+          "host": "edge.example",
+          "path": "/xhttp/",
+          "mode": "auto"
+        }
+      }
+    }
+  ],
+  "outbound": [
+    {
+      "tag": "loopback",
+      "protocol": "direct",
+      "dial": {
+        "bindAddress4": "127.0.0.1"
+      }
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "when": {
+          "dstIp": ["127.0.0.1/32"]
+        },
+        "action": {
+          "type": "route",
+          "outbound": "loopback"
+        }
+      },
+      {
+        "action": {
+          "type": "reject"
+        }
+      }
+    ]
+  }
+}

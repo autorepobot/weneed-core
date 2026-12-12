@@ -1,0 +1,489 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! A raw H2 DATA stream and its flow-control adapter. The outbound connection
+//! is driven in the same owner as its single request, including on cancellation.
+
+use std::future::{Future, poll_fn};
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use bytes::{Buf, Bytes};
+use http::{
+    Request, StatusCode, Uri,
+    header::{HeaderName, HeaderValue},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use weneed_config_adapter::LegacyHttpPlan;
+
+use crate::grpc_activity::{H2ActivityIo, H2Keepalive, H2ReadRole};
+use crate::vless_raw_io::RawIo;
+
+const MAX_DATA: usize = 16 * 1024;
+
+pub struct BodyIo {
+    recv: h2::RecvStream,
+    send: h2::SendStream<Bytes>,
+    current: Bytes,
+    recv_closed: bool,
+    send_closed: bool,
+    reads_response: bool,
+}
+
+impl BodyIo {
+    #[must_use]
+    pub const fn server(recv: h2::RecvStream, send: h2::SendStream<Bytes>) -> Self {
+        Self::new(recv, send, false)
+    }
+
+    const fn new(recv: h2::RecvStream, send: h2::SendStream<Bytes>, reads_response: bool) -> Self {
+        Self {
+            recv,
+            send,
+            current: Bytes::new(),
+            recv_closed: false,
+            send_closed: false,
+            reads_response,
+        }
+    }
+
+    fn peer_finished_response(&self, error: &h2::Error) -> bool {
+        // RFC 9113 section 8.1 permits the server to stop the upload after
+        // a complete response. The receive and reset facts must be from
+        // this stream, in that order.
+        self.reads_response
+            && error.is_remote()
+            && error.is_reset()
+            && error.reason() == Some(h2::Reason::NO_ERROR)
+            && self
+                .send
+                .send_state()
+                .remote_reset
+                .is_some_and(|reset| reset.reason == h2::Reason::NO_ERROR && reset.after_end_stream)
+    }
+}
+
+impl AsyncRead for BodyIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if output.remaining() == 0 || self.recv_closed {
+            return Poll::Ready(Ok(()));
+        }
+        // Empty DATA is legal and independent of END_STREAM.
+        for _ in 0..8 {
+            if !self.current.is_empty() {
+                let n = self.current.len().min(output.remaining());
+                if self.current.len() >= n {
+                    self.recv
+                        .flow_control()
+                        .release_capacity(n)
+                        .map_err(h2_error)?;
+                    if let Some(prefix) = self.current.get(..n) {
+                        output.put_slice(prefix);
+                    }
+                    self.current.advance(n);
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            match ready!(self.recv.poll_data(cx)) {
+                Some(Ok(data)) => self.current = data,
+                Some(Err(error)) if !self.peer_finished_response(&error) => {
+                    return Poll::Ready(Err(h2_error(error)));
+                }
+                Some(Err(_)) | None => {
+                    self.recv_closed = true;
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for BodyIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.send_closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if let Some(error) = self.send.send_error() {
+            return Poll::Ready(Err(h2_error(error)));
+        }
+        let requested = data.len().min(MAX_DATA);
+        self.send.reserve_capacity(requested);
+        let mut capacity = self.send.capacity();
+        if capacity == 0 {
+            capacity = match ready!(self.send.poll_capacity(cx)) {
+                Some(Ok(capacity)) => capacity,
+                Some(Err(error)) => return Poll::Ready(Err(h2_error(error))),
+                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            };
+            if capacity == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+        let n = capacity.min(requested);
+        let Some(chunk) = data.get(..n) else {
+            return Poll::Ready(Ok(0));
+        };
+        self.send
+            .send_data(Bytes::copy_from_slice(chunk), false)
+            .map_err(h2_error)?;
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let state = ready!(self.send.poll_send_drain(cx));
+        if let Some(error) = self.send.send_error()
+            && (!self.peer_finished_response(&error)
+                || state.queued_data_bytes != 0
+                || state.codec_pending_data_bytes != 0
+                || state.discarded_data_bytes != 0)
+        {
+            return Poll::Ready(Err(h2_error(error)));
+        }
+        if state.discarded_data_bytes != 0 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "legacy HTTP/2 DATA was discarded",
+            )));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.send_closed {
+            return Poll::Ready(Ok(()));
+        }
+        ready!(self.as_mut().poll_flush(cx))?;
+        if self.send.send_error().is_none() {
+            self.send.send_data(Bytes::new(), true).map_err(h2_error)?;
+        }
+        self.send_closed = true;
+        Poll::Ready(Ok(()))
+    }
+}
+
+pub struct ClientIo {
+    body: BodyIo,
+    driver: Option<h2::client::Connection<H2ActivityIo<RawIo>>>,
+    keepalive: Option<H2Keepalive>,
+    lease: Option<crate::PathLease>,
+    driver_failure: Option<Arc<io::Error>>,
+}
+
+impl ClientIo {
+    /// Opens a legacy HTTP/2 client stream over `io` according to `plan`.
+    ///
+    /// # Errors
+    /// Returns an error if the HTTP/2 handshake, request construction, keepalive setup,
+    /// response headers, or status validation fails.
+    pub async fn open(
+        io: RawIo,
+        is_secure: bool,
+        plan: &LegacyHttpPlan,
+    ) -> io::Result<Self> {
+        let lease = io.network_lease().cloned();
+        let (io, activity) = H2ActivityIo::new(io, H2ReadRole::Client);
+        let (mut sender, mut driver) = h2::client::Builder::new()
+            .max_header_list_size(16 * 1024)
+            .handshake(io)
+            .await
+            .map_err(h2_error)?;
+        let keepalive = if plan.is_native() && plan.idle_timeout_secs() > 0 {
+            let ping = driver
+                .ping_pong()
+                .ok_or_else(|| io::Error::other("legacy HTTP/2 PING owner missing"))?;
+            Some(H2Keepalive::new(
+                ping,
+                activity,
+                Some(Duration::from_secs(u64::from(plan.idle_timeout_secs()))),
+                Duration::from_secs(u64::from(plan.ping_timeout_secs().max(1))),
+            )?)
+        } else {
+            None
+        };
+        tokio::select! {
+            biased;
+            result = poll_fn(|cx| sender.poll_ready(cx)) => result.map_err(h2_error)?,
+            result = &mut driver => return Err(early_client_close(result)),
+        }
+        let authority = super::pick_outbound_authority(plan);
+        let uri = Uri::builder()
+            .scheme(if is_secure { "https" } else { "http" })
+            .authority(authority.clone())
+            .path_and_query(plan.path().clone())
+            .build()
+            .map_err(io::Error::other)?;
+        let mut builder = Request::builder().method(plan.method().clone()).uri(uri);
+        let has_accept_encoding = plan.is_native()
+            && plan
+                .ordered_headers()
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"));
+        if !has_accept_encoding {
+            builder = builder.header(http::header::ACCEPT_ENCODING, "identity");
+        }
+        if plan.is_native() {
+            for (name, value) in plan.ordered_headers() {
+                let hdr_name = HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes())
+                    .map_err(io::Error::other)?;
+                let hdr_val = HeaderValue::from_str(value).map_err(io::Error::other)?;
+                builder = builder.header(hdr_name, hdr_val);
+            }
+        }
+        let request = builder.body(()).map_err(io::Error::other)?;
+        let (response, send) = sender.send_request(request, false).map_err(h2_error)?;
+        let response = tokio::select! {
+            biased;
+            result = response => result.map_err(h2_error)?,
+            result = &mut driver => return Err(early_client_close(result)),
+        };
+        if response.status() != StatusCode::OK || response.body().is_end_stream() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("legacy HTTP/2 rejected stream: {}", response.status()),
+            ));
+        }
+        Ok(Self {
+            driver: Some(driver),
+            keepalive,
+            body: BodyIo::new(response.into_body(), send, true),
+            lease,
+            driver_failure: None,
+        })
+    }
+
+    pub fn network_lease(&self) -> Option<&crate::PathLease> {
+        self.lease.as_ref()
+    }
+
+    fn drive(&mut self, cx: &mut Context<'_>) {
+        if let Some(driver) = &mut self.driver
+            && let Poll::Ready(result) = Pin::new(driver).poll(cx)
+        {
+            self.driver = None;
+            self.keepalive = None;
+            self.driver_failure = result.err().map(|error| Arc::new(h2_error(error)));
+        }
+        if self.driver.is_some()
+            && let Some(keepalive) = &mut self.keepalive
+        {
+            for _ in 0..8 {
+                match keepalive.poll_event(cx, true) {
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(error)) => {
+                        self.driver = None;
+                        self.keepalive = None;
+                        self.driver_failure =
+                            Some(Arc::new(io::Error::new(io::ErrorKind::TimedOut, error)));
+                        break;
+                    }
+                    Poll::Pending => break,
+                }
+            }
+        }
+    }
+
+    fn check_driver(&self) -> io::Result<()> {
+        if let Some(error) = &self.driver_failure {
+            return Err(io::Error::new(error.kind(), Arc::clone(error)));
+        }
+        Ok(())
+    }
+}
+
+impl AsyncRead for ClientIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.drive(cx);
+        let before = output.filled().len();
+        let result = Pin::new(&mut self.body).poll_read(cx, output);
+        // A terminal transport error cannot discard previously accepted DATA.
+        if !self.body.recv_closed
+            && output.filled().len() == before
+            && !matches!(result, Poll::Ready(Err(_)))
+        {
+            self.check_driver()?;
+        }
+        result
+    }
+}
+
+impl AsyncWrite for ClientIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.drive(cx);
+        self.check_driver()?;
+        let result = Pin::new(&mut self.body).poll_write(cx, data);
+        if matches!(result, Poll::Ready(Ok(_))) {
+            self.drive(cx);
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.drive(cx);
+        self.check_driver()?;
+        Pin::new(&mut self.body).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.drive(cx);
+        self.check_driver()?;
+        ready!(Pin::new(&mut self.body).poll_shutdown(cx))?;
+        self.drive(cx);
+        Poll::Ready(self.check_driver())
+    }
+}
+
+fn early_client_close(result: Result<(), h2::Error>) -> io::Error {
+    result
+        .err()
+        .map_or_else(|| io::ErrorKind::UnexpectedEof.into(), h2_error)
+}
+
+pub fn h2_error(error: h2::Error) -> io::Error {
+    if error.is_io() {
+        let fallback_kind = error.get_io().map_or(io::ErrorKind::Other, io::Error::kind);
+        return error.into_io().unwrap_or_else(|| {
+            io::Error::new(fallback_kind, "h2 I/O error missing inner io::Error")
+        });
+    }
+    let kind = if error.is_reset() {
+        io::ErrorKind::ConnectionReset
+    } else {
+        io::ErrorKind::InvalidData
+    };
+    io::Error::new(kind, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn plan() -> LegacyHttpPlan {
+        weneed_config_adapter::parse_native_config_json(
+            r#"{
+                "general":{"schema":{"major":1,"minor":0}},
+                "inbound":[{"tag":"socks-in","protocol":"socks","listen":{"address":"127.0.0.1","port":1080}}],
+                "outbound":[{
+                    "tag":"h2-out",
+                    "protocol":"vless",
+                    "server":{"address":"127.0.0.1","port":443},
+                    "settings":{"uuid":"00000000-0000-0000-0000-000000000001"},
+                    "security":{"type":"tls","settings":{"serverName":"tls.test"}},
+                    "transport":{
+                        "type":"http",
+                        "settings":{"httpVersion":"h2","host":"stream.test","path":"/pipe","method":"PUT"}
+                    }
+                }],
+                "route":{"final":"h2-out"}
+            }"#,
+        )
+        .unwrap()
+        .outbounds()[0]
+            .stream()
+            .unwrap()
+            .legacy_http()
+            .unwrap()
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn non_success_status_is_an_establishment_error() {
+        let (client, server) = tokio::io::duplex(4096);
+        let peer = async {
+            let mut conn = h2::server::handshake(server).await.unwrap();
+            let (request, mut response) = conn.accept().await.unwrap().unwrap();
+            assert_eq!(
+                request.uri(),
+                &"https://stream.test/pipe".parse::<Uri>().unwrap()
+            );
+            assert_eq!(request.method(), http::Method::PUT);
+            response
+                .send_response(
+                    http::Response::builder().status(404).body(()).unwrap(),
+                    true,
+                )
+                .unwrap();
+            // Drive the queued response before the connection is dropped.
+            while conn.accept().await.is_some() {}
+        };
+        let plan = plan();
+        let business = async {
+            let Err(error) = ClientIo::open(RawIo::TestStream(client), true, &plan).await else {
+                panic!("invalid status accepted");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(business, peer);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_error_reset_after_end_stream_preserves_response_and_shutdown() {
+        let (client, server) = tokio::io::duplex(4096);
+        let peer = async {
+            let mut conn = h2::server::handshake(server).await.unwrap();
+            let (request, mut response) = conn.accept().await.unwrap().unwrap();
+            let mut request = request.into_body();
+            let mut send = response
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            let stream = async {
+                let data = request.data().await.unwrap().unwrap();
+                assert_eq!(&data[..], b"request");
+                request.flow_control().release_capacity(data.len()).unwrap();
+                send.send_data(Bytes::from_static(b"response"), true)
+                    .unwrap();
+                let drained = poll_fn(|cx| send.poll_send_drain(cx)).await;
+                assert_eq!(drained.discarded_data_bytes, 0);
+                send.send_reset(h2::Reason::NO_ERROR);
+            };
+            tokio::join!(stream, async { while conn.accept().await.is_some() {} });
+        };
+        let plan = plan();
+        let business = async {
+            let mut io = ClientIo::open(RawIo::TestStream(client), true, &plan)
+                .await
+                .unwrap();
+            io.write_all(b"request").await.unwrap();
+            io.flush().await.unwrap();
+            let mut response = Vec::new();
+            io.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, b"response");
+            io.shutdown().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(business, peer);
+        })
+        .await
+        .unwrap();
+    }
+}

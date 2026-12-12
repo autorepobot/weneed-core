@@ -1,0 +1,367 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! One Reality task owns handshake, authenticated application or fallback.
+
+use std::io::{self, Read};
+use std::net::TcpStream;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use weneed_reality_server_runtime::{
+    AuthenticatedRelayTermination, DeadlineError, RealityServerDirectionLimit,
+    RealityServerFallbackLimits, RuntimeError,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use weneed_routing_core::{AddressSelector, Dialer, Resolver};
+
+use crate::plain_vless_tcp::VlessTcpService;
+use crate::raw_server_async_session::RawSessionContext;
+use crate::reality_server_async_app::{
+    RealityApplicationContext, RealityApplicationError, RealityApplicationTermination,
+    run_reality_application,
+};
+use crate::reality_server_async_handshake::{
+    RealityAsyncFallbackPrefix, RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome,
+    RealityFallbackAsyncHandoff, handshake,
+};
+use crate::reality_server_async_observe::RealityServerAsyncObserver;
+
+pub async fn run_reality_session<R, D, S>(
+    socket: tokio::net::TcpStream,
+    service: Arc<VlessTcpService<R, D, S>>,
+    mut context: RawSessionContext,
+    handshake_context: RealityAsyncHandshakeContext,
+    reality: RealityServerAsyncObserver,
+) where
+    R: Resolver + Send + Sync + 'static,
+    D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
+    S: AddressSelector + Send + Sync + 'static,
+{
+    let outcome = match handshake(socket, context.accepted_at, handshake_context).await {
+        Ok(outcome) => outcome,
+        Err(RuntimeError::Deadline(DeadlineError::Cancelled { .. })) => {
+            context.observer.handshakes_cancelled();
+            return;
+        }
+        Err(error) => {
+            context.observer.handshake_failure(error.to_string());
+            return;
+        }
+    };
+    // This boundary is outer TLS flush / fallback handoff, never VLESS header
+    // completion. Application waiters remain in the independent active cap.
+    context.permits.release_handshake();
+    match outcome {
+        RealityAsyncHandshakeOutcome::Authenticated(handoff) => {
+            reality.started(false);
+            let application = RealityApplicationContext {
+                bridge: context.bridge.clone(),
+                observer: context.observer.clone(),
+                peer: context.peer,
+            };
+            match Box::pin(run_reality_application(handoff, service, application)).await {
+                Ok(
+                    RealityApplicationTermination::Blocked
+                    | RealityApplicationTermination::Relayed(
+                        AuthenticatedRelayTermination::EndOfStream,
+                    ),
+                ) => {
+                    reality.completed(false);
+                }
+                Ok(RealityApplicationTermination::Relayed(
+                    AuthenticatedRelayTermination::Cancelled,
+                )) => {
+                    reality.cancelled(false);
+                }
+                Err(error) if error.is_cancellation() => reality.cancelled(false),
+                Err(error) => {
+                    if matches!(&error, RealityApplicationError::Relay(_)) {
+                        context.observer.relay_failure(error.to_string());
+                    } else {
+                        context.observer.dispatch_failure(error.to_string());
+                    }
+                    reality.failed(false, &error.to_string());
+                }
+            }
+        }
+        RealityAsyncHandshakeOutcome::Fallback(handoff) => {
+            reality.started(true);
+            match relay_fallback(handoff, &reality).await {
+                Ok(AuthenticatedRelayTermination::EndOfStream) => reality.completed(true),
+                Ok(AuthenticatedRelayTermination::Cancelled) => reality.cancelled(true),
+                Err(error) => reality.failed(true, &error.to_string()),
+            }
+        }
+    }
+}
+
+/// Only retained in-memory segments implement synchronous Read here. The
+/// live suffix remains on the original Tokio socket, registered exactly once.
+struct AsyncReplayPrefix(RealityAsyncFallbackPrefix);
+
+impl AsyncRead for AsyncReplayPrefix {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let count = output.remaining().min(16 * 1024);
+        if count == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let count = self.0.read(output.initialize_unfilled_to(count))?;
+        output.advance(count);
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Relays an unauthenticated Reality fallback connection bidirectionally with optional rate limits.
+///
+/// # Errors
+/// Returns any client or target I/O error encountered during fallback relay.
+pub async fn relay_fallback<C: AsyncRead + AsyncWrite + Unpin>(
+    handoff: RealityFallbackAsyncHandoff<C>,
+    observer: &RealityServerAsyncObserver,
+) -> io::Result<AuthenticatedRelayTermination> {
+    let limits = handoff.fallback_limits();
+    let (client, target, prefix, cancellation) = handoff.into_parts();
+    relay_fallback_io_with_limits(
+        client,
+        target,
+        AsyncReplayPrefix(prefix),
+        cancellation,
+        observer,
+        limits,
+    )
+    .await
+}
+
+/// Test-only entry forwarding directly to [`relay_fallback`].
+///
+/// # Errors
+/// Returns any client or target I/O error encountered during fallback relay.
+#[cfg(test)]
+pub async fn relay_fallback_for_test<C: AsyncRead + AsyncWrite + Unpin>(
+    handoff: RealityFallbackAsyncHandoff<C>,
+    observer: &RealityServerAsyncObserver,
+) -> io::Result<AuthenticatedRelayTermination> {
+    relay_fallback(handoff, observer).await
+}
+
+#[cfg(test)]
+async fn relay_fallback_io<C, T, P>(
+    client: C,
+    target: T,
+    prefix: P,
+    cancellation: weneed_reality_server_flight::CancellationToken,
+    observer: &RealityServerAsyncObserver,
+) -> io::Result<AuthenticatedRelayTermination>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+    P: AsyncRead + Unpin,
+{
+    relay_fallback_io_with_limits(
+        client,
+        target,
+        prefix,
+        cancellation,
+        observer,
+        RealityServerFallbackLimits::default(),
+    )
+    .await
+}
+
+// One shared transfer body lets deterministic bounded endpoints exercise the
+// actual partial-I/O and cancellation path used after the socket handoff.
+async fn relay_fallback_io_with_limits<C, T, P>(
+    client: C,
+    target: T,
+    prefix: P,
+    cancellation: weneed_reality_server_flight::CancellationToken,
+    observer: &RealityServerAsyncObserver,
+    limits: RealityServerFallbackLimits,
+) -> io::Result<AuthenticatedRelayTermination>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+    P: AsyncRead + Unpin,
+{
+    let (mut client_reader, mut client_writer) = tokio::io::split(client);
+    let (target_reader, mut target_writer) = tokio::io::split(target);
+    let mut target_reader = prefix.chain(target_reader);
+    let transfer = async {
+        tokio::try_join!(
+            copy_fallback_direction_with_limit(
+                &mut client_reader,
+                &mut target_writer,
+                observer,
+                false,
+                limits.upload,
+            ),
+            copy_fallback_direction_with_limit(
+                &mut target_reader,
+                &mut client_writer,
+                observer,
+                true,
+                limits.download,
+            ),
+        )?;
+        Ok(AuthenticatedRelayTermination::EndOfStream)
+    };
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Ok(AuthenticatedRelayTermination::Cancelled),
+        result = transfer => result,
+    }
+}
+
+#[cfg(test)]
+#[path = "unit_tests/reality_server_async_fallback_tests.rs"]
+mod tests;
+
+const FALLBACK_TOKEN_NANOS_PER_BYTE: u128 = 1_000_000_000;
+
+struct FallbackRateLimiter {
+    after_bytes: u64,
+    bytes_per_sec: u64,
+    burst_bytes: u64,
+    forwarded: u64,
+    tokens_nanos: u128,
+    last_refill: Option<Instant>,
+}
+
+impl FallbackRateLimiter {
+    fn new(limit: RealityServerDirectionLimit) -> Self {
+        Self {
+            after_bytes: limit.after_bytes,
+            bytes_per_sec: limit.bytes_per_sec.max(1),
+            burst_bytes: limit.burst_bytes.max(limit.bytes_per_sec).max(1),
+            forwarded: 0,
+            tokens_nanos: 0,
+            last_refill: None,
+        }
+    }
+
+    async fn next_write_budget(&mut self, remaining: usize) -> usize {
+        if self.forwarded < self.after_bytes {
+            return usize::try_from(self.after_bytes - self.forwarded)
+                .unwrap_or(usize::MAX)
+                .min(remaining);
+        }
+        let max_tokens = u128::from(self.burst_bytes).saturating_mul(FALLBACK_TOKEN_NANOS_PER_BYTE);
+        let rate = u128::from(self.bytes_per_sec);
+        loop {
+            let now = Instant::now();
+            match self.last_refill {
+                None => {
+                    self.last_refill = Some(now);
+                    self.tokens_nanos = max_tokens;
+                }
+                Some(prev) => {
+                    let elapsed_ns = now.saturating_duration_since(prev).as_nanos();
+                    self.tokens_nanos = self
+                        .tokens_nanos
+                        .saturating_add(elapsed_ns.saturating_mul(rate))
+                        .min(max_tokens);
+                    self.last_refill = Some(now);
+                }
+            }
+            let available_bytes = self.tokens_nanos / FALLBACK_TOKEN_NANOS_PER_BYTE;
+            if available_bytes >= 1 {
+                let allowed = usize::try_from(available_bytes).unwrap_or(usize::MAX);
+                return allowed.max(1).min(remaining);
+            }
+            let remaining_nanos = u128::try_from(remaining)
+                .unwrap_or(u128::MAX)
+                .saturating_mul(FALLBACK_TOKEN_NANOS_PER_BYTE);
+            let slice_nanos = rate
+                .saturating_mul(FALLBACK_TOKEN_NANOS_PER_BYTE / 20)
+                .max(FALLBACK_TOKEN_NANOS_PER_BYTE);
+            let target_nanos = remaining_nanos.min(slice_nanos).min(max_tokens);
+            let needed_nanos = target_nanos
+                .saturating_sub(self.tokens_nanos)
+                .max(FALLBACK_TOKEN_NANOS_PER_BYTE.saturating_sub(self.tokens_nanos));
+            let wait_ns = needed_nanos.div_ceil(rate).max(1_000_000);
+            let wait = Duration::from_nanos(u64::try_from(wait_ns).unwrap_or(u64::MAX));
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    fn record_written(&mut self, written: usize) {
+        let was_below = self.forwarded < self.after_bytes;
+        let written_u64 = u64::try_from(written).unwrap_or(u64::MAX);
+        self.forwarded = self.forwarded.saturating_add(written_u64);
+        if !was_below {
+            let cost = u128::from(written_u64).saturating_mul(FALLBACK_TOKEN_NANOS_PER_BYTE);
+            self.tokens_nanos = self.tokens_nanos.saturating_sub(cost);
+        }
+    }
+}
+
+#[cfg(test)]
+async fn copy_fallback_direction<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    observer: &RealityServerAsyncObserver,
+    downlink: bool,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    Box::pin(copy_fallback_direction_with_limit(reader, writer, observer, downlink, None)).await
+}
+
+async fn copy_fallback_direction_with_limit<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    observer: &RealityServerAsyncObserver,
+    downlink: bool,
+    limit: Option<RealityServerDirectionLimit>,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0_u8; 16 * 1024];
+    let mut limiter = limit.map(FallbackRateLimiter::new);
+    let mut batches = 0;
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            writer.flush().await?;
+            writer.shutdown().await?;
+            return Ok(());
+        }
+        let mut offset = 0;
+        while offset < read {
+            let chunk_end = if let Some(ref mut l) = limiter {
+                offset + l.next_write_budget(read - offset).await
+            } else {
+                read
+            };
+            let slice = buffer.get(offset..chunk_end).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "fallback write slice out of bounds")
+            })?;
+            let written = writer.write(slice).await?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            if let Some(ref mut l) = limiter {
+                l.record_written(written);
+            }
+            offset += written;
+            observer.fallback_bytes_accepted(downlink, written);
+        }
+        writer.flush().await?;
+        batches += 1;
+        if batches == 16 {
+            batches = 0;
+            tokio::task::yield_now().await;
+        }
+    }
+}

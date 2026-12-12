@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+test-support = [
+    "weneed-platform-net/test-support",
+    "weneed-xhttp/test-support",
+    "weneed-protocols/test-support",
+]
+
+[dependencies]
+weneed-platform-net = { path = "../weneed-platform-net" }
+weneed-tls-certs = { path = "../weneed-tls-certs" }
+weneed-dns = { path = "../weneed-dns" }
+weneed-xhttp = { path = "../weneed-xhttp" }
+weneed-protocols = { path = "../weneed-protocols" }
+weneed-network-source = { path = "../weneed-network-source" }
+weneed-config-adapter = { path = "../weneed-config-adapter" }
+weneed-routing-core = { path = "../weneed-routing-core" }
+weneed-reality-server-flight = { path = "../weneed-reality-server-flight" }
+aws-lc-rs.workspace = true
+base64ct = { version = "=1.8.3", features = ["alloc"] }
+bytes.workspace = true
+h2.workspace = true
+http.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+weneed-platform-net = { path = "../weneed-platform-net", features = ["test-support"] }
+rcgen.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

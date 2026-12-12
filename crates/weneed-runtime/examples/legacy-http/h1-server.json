@@ -1,0 +1,43 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "legacy-http",
+      "protocol": "vless",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 26291
+      },
+      "settings": {
+        "users": [
+          {
+            "uuid": "00000000-0000-4000-8000-000000002620"
+          }
+        ]
+      },
+      "transport": {
+        "type": "http",
+        "settings": {
+          "httpVersions": ["h1"],
+          "host": "stream.legacy-http.test",
+          "path": "/vless-channel",
+          "method": "PUT"
+        }
+      }
+    }
+  ],
+  "outbound": [
+    {
+      "tag": "direct",
+      "protocol": "direct"
+    }
+  ],
+  "route": {
+    "final": "direct"
+  }
+}

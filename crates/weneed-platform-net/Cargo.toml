@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-platform-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+test-support = []
+tun-tcp = ["experimental-vless-raw-async", "dep:weneed-tun-tcp"]
+transport-ws = ["experimental-vless-raw-async"]
+transport-httpupgrade = ["experimental-vless-raw-async"]
+transport-grpc = ["experimental-vless-raw-async"]
+transport-legacy-http = ["experimental-vless-raw-async"]
+transport-xhttp = ["experimental-vless-raw-async"]
+transport-xhttp-h3 = ["transport-xhttp", "experimental-h3", "weneed-config-adapter/transport-xhttp-h3"]
+transport-mkcp = ["experimental-vless-raw-async"]
+transport-quic = ["experimental-vless-raw-async"]
+transport-anytls = ["experimental-vless-raw-async"]
+transport-hysteria2 = ["transport-xhttp-h3"]
+transport-tuic = ["transport-xhttp-h3"]
+experimental-h1-async = []
+experimental-vless-raw-async = ["tokio/rt-multi-thread"]
+experimental-h3 = ["weneed-config-adapter/experimental-h3"]
+
+[dependencies]
+aws-lc-rs.workspace = true
+bytes.workspace = true
+mio = { version = "1.2.5", features = ["net", "os-poll"] }
+socket2.workspace = true
+tokio.workspace = true
+weneed-config-adapter = { path = "../weneed-config-adapter" }
+weneed-network-source = { path = "../weneed-network-source" }
+weneed-reality-server-flight = { path = "../weneed-reality-server-flight" }
+weneed-routing-core = { path = "../weneed-routing-core" }
+weneed-transport-core = { path = "../weneed-transport-core" }
+weneed-tun-tcp = { path = "../weneed-tun-tcp", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

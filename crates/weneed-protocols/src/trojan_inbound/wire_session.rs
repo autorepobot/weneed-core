@@ -1,0 +1,1061 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use bytes::Bytes;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::task::JoinHandle;
+use weneed_config_adapter::VlessFlow;
+use weneed_reality_server_flight::CancellationToken;
+use crate::connection_budget::StreamBudget;
+use crate::connection_policy::AdmittedPolicySession;
+use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady};
+use crate::outbound_mux_pool::{InboundMuxDispatchContext, VisionMuxCarrierIo, serve_inbound_forward_mux_cool_io, serve_inbound_sing_mux_io};
+use crate::prefixed_io::PrefixedIo;
+use crate::raw_server_async_session::select_establishment;
+use crate::reality_direct::RealityDirectControl;
+use crate::sni_router::{HandshakeDropGuard, SniRouterServices};
+use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver};
+use crate::socks_handshake::{PendingSocksConnect, SocksReplyVersion};
+use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawUploadReady};
+use crate::socks_session::SocksSessionError;
+use crate::stats_runtime::NewConnectionMetadata;
+use crate::trojan_accounts::{TrojanAuthOutcome, TrojanAuthenticatedUser};
+use crate::trojan_protocol::{Command as TrojanCommand, DecodeStatus, Destination as TrojanDest, HexPrefixStatus, decode_request_header, validate_hex_prefix_incremental};
+use crate::trojan_shadowsocks::ShadowsocksAeadStream;
+use crate::{PlatformNetworkPurpose, TcpDispatchError};
+use super::carriers::{handshake_eof_err, handshake_read_err, observe_cancel, verify_vision_sync_marker_pre_dial};
+use super::prepare::{TROJAN_PREFIX_LEN, is_forbidden_sing_uot_domain, is_mux_cool_trojan_dest, is_sing_mux_trojan_dest, trojan_addr_to_socks_host, trojan_mux_user_id, PreparedTrojanInbound};
+use super::udp_mux::serve_trojan_go_mux_session;
+#[cfg(feature = "tun-tcp")]
+use super::udp_mux::serve_trojan_native_udp_session;
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "generic trampoline forwards established carrier stream context into dyn-erased Trojan session handler"
+)]
+pub(super) async fn serve_trojan_established_io<IO, D, O>(
+    io: IO,
+    outer_is_tls13_or_reality: bool,
+    reality_direct: Option<RealityDirectControl>,
+    conn_sni: String,
+    conn_alpn: String,
+    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    local_addr: SocketAddr,
+    deadline: Instant,
+    prepared: &PreparedTrojanInbound,
+    services: &SniRouterServices,
+    dispatcher: &D,
+    admitted_at: Instant,
+    cancellation: &CancellationToken,
+    observer: &O,
+    streams: &StreamBudget,
+    report: &mut AsyncRawSocksSessionReport,
+    handshake_guard: Option<HandshakeDropGuard<'_, O>>,
+) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    O: AsyncSocksSessionObserver + ?Sized,
+{
+    serve_trojan_established_dyn(
+        Box::new(io),
+        outer_is_tls13_or_reality,
+        reality_direct,
+        conn_sni,
+        conn_alpn,
+        endpoint,
+        local_addr,
+        deadline,
+        prepared,
+        services,
+        &dispatcher,
+        admitted_at,
+        cancellation,
+        observer.as_dyn_observer(),
+        streams,
+        report,
+        handshake_guard.map(HandshakeDropGuard::into_dyn),
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "dyn-erased trampoline optionally wraps Trojan-Go Shadowsocks AEAD layer before wire handling"
+)]
+async fn serve_trojan_established_dyn(
+    io: Box<dyn crate::hooks::BoxedAsyncIo>,
+    outer_is_tls13_or_reality: bool,
+    reality_direct: Option<RealityDirectControl>,
+    conn_sni: String,
+    conn_alpn: String,
+    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    local_addr: SocketAddr,
+    deadline: Instant,
+    prepared: &PreparedTrojanInbound,
+    services: &SniRouterServices,
+    dispatcher: &dyn NativeSocksDispatcher<Session = RawUploadReady>,
+    admitted_at: Instant,
+    cancellation: &CancellationToken,
+    observer: &dyn AsyncSocksSessionObserver,
+    streams: &StreamBudget,
+    report: &mut AsyncRawSocksSessionReport,
+    handshake_guard: Option<crate::sni_router::DynHandshakeDropGuard<'_>>,
+) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+    if let Some(ss_plan) = prepared.plan.shadowsocks() {
+        let ss_io: Box<dyn crate::hooks::BoxedAsyncIo> =
+            Box::new(ShadowsocksAeadStream::new(io, ss_plan));
+        Box::pin(serve_trojan_wire_io(
+            ss_io,
+            false,
+            false,
+            None,
+            conn_sni,
+            conn_alpn,
+            endpoint,
+            local_addr,
+            deadline,
+            prepared,
+            services,
+            dispatcher,
+            admitted_at,
+            cancellation,
+            observer,
+            streams,
+            report,
+            handshake_guard,
+        ))
+        .await
+    } else {
+        Box::pin(serve_trojan_wire_io(
+            io,
+            prepared.is_pure_tcp && !prepared.plan.fallbacks().is_empty(),
+            outer_is_tls13_or_reality,
+            reality_direct,
+            conn_sni,
+            conn_alpn,
+            endpoint,
+            local_addr,
+            deadline,
+            prepared,
+            services,
+            dispatcher,
+            admitted_at,
+            cancellation,
+            observer,
+            streams,
+            report,
+            handshake_guard,
+        ))
+        .await
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Trojan wire session handles incremental prefix fallback, auth, Vision gates, revocation watcher, and command dispatch"
+)]
+pub(super) async fn serve_trojan_wire_io(
+    mut io: Box<dyn crate::hooks::BoxedAsyncIo>,
+    can_fallback: bool,
+    outer_is_tls13_or_reality: bool,
+    reality_direct: Option<RealityDirectControl>,
+    conn_sni: String,
+    conn_alpn: String,
+    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    local_addr: SocketAddr,
+    deadline: Instant,
+    prepared: &PreparedTrojanInbound,
+    services: &SniRouterServices,
+    dispatcher: &dyn NativeSocksDispatcher<Session = RawUploadReady>,
+    admitted_at: Instant,
+    cancellation: &CancellationToken,
+    observer: &dyn AsyncSocksSessionObserver,
+    streams: &StreamBudget,
+    report: &mut AsyncRawSocksSessionReport,
+    handshake_guard: Option<crate::sni_router::DynHandshakeDropGuard<'_>>,
+) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+    let verified_peer = endpoint.verified_client();
+    // Step 1: Incremental byte-by-byte verification of `[0-9a-f]{56}\r\n` so short non-Trojan
+    // HTTP probes fail immediately on the first invalid byte without waiting for 58 bytes.
+    let mut replay_buf = Vec::with_capacity(TROJAN_PREFIX_LEN + 64);
+    let mut byte_buf = [0u8; 1];
+
+    let wire_hash = loop {
+        match validate_hex_prefix_incremental(&replay_buf) {
+            HexPrefixStatus::ReadyHash(hash) => break hash,
+            HexPrefixStatus::InvalidPrefix => {
+                if can_fallback && let Some(guard) = handshake_guard {
+                    return crate::inbound_fallback::handle_inbound_fallback(
+                        io,
+                        replay_buf,
+                        prepared.plan.fallbacks(),
+                        PlatformNetworkPurpose::TrojanRawTcp,
+                        conn_sni,
+                        conn_alpn,
+                        verified_peer,
+                        deadline,
+                        services,
+                        cancellation,
+                        guard,
+                    )
+                    .await;
+                }
+                drop(handshake_guard);
+                return Err(handshake_read_err(io::ErrorKind::InvalidData));
+            }
+            HexPrefixStatus::NeedMore => {}
+        }
+
+        let n = match select_establishment(io.read(&mut byte_buf), Some(deadline), cancellation).await
+        {
+            Ok(n) => n,
+            Err(err) => {
+                drop(handshake_guard);
+                if cancellation.is_cancelled() {
+                    return Ok(observe_cancel(report, observer, admitted_at));
+                }
+                return Err(handshake_read_err(err.kind()));
+            }
+        };
+        if n == 0 {
+            if can_fallback && !replay_buf.is_empty() && let Some(guard) = handshake_guard {
+                return crate::inbound_fallback::handle_inbound_fallback(
+                    io,
+                    replay_buf,
+                    prepared.plan.fallbacks(),
+                    PlatformNetworkPurpose::TrojanRawTcp,
+                    conn_sni,
+                    conn_alpn,
+                    verified_peer,
+                    deadline,
+                    services,
+                    cancellation,
+                    guard,
+                )
+                .await;
+            }
+            drop(handshake_guard);
+            return Err(handshake_eof_err());
+        }
+        replay_buf.push(byte_buf[0]);
+    };
+
+    // Step 2: Constant-effort 56-byte wire hash authentication.
+    let auth_user = match prepared.runtime.authenticate_wire_hash(&wire_hash) {
+        TrojanAuthOutcome::Allowed(user) => user,
+        TrojanAuthOutcome::InvalidOrDisabled => {
+            if can_fallback && let Some(guard) = handshake_guard {
+                return crate::inbound_fallback::handle_inbound_fallback(
+                    io,
+                    replay_buf,
+                    prepared.plan.fallbacks(),
+                    PlatformNetworkPurpose::TrojanRawTcp,
+                    conn_sni,
+                    conn_alpn,
+                    verified_peer,
+                    deadline,
+                    services,
+                    cancellation,
+                    guard,
+                )
+                .await;
+            }
+            drop(handshake_guard);
+            return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
+        }
+    };
+
+    // Step 3: Read remainder of Trojan request header (`CMD + ATYP + DST + PORT + CRLF`).
+    let mut scratch = [0u8; 512];
+    let (header, consumed) = loop {
+        match decode_request_header(&replay_buf) {
+            Ok(DecodeStatus::Complete { value, consumed }) => break (value, consumed),
+            Ok(DecodeStatus::NeedMore { .. }) => {}
+            Err(_) => {
+                drop(handshake_guard);
+                return Err(handshake_read_err(io::ErrorKind::InvalidData));
+            }
+        }
+        let n = match select_establishment(io.read(&mut scratch), Some(deadline), cancellation).await
+        {
+            Ok(n) => n,
+            Err(err) => {
+                drop(handshake_guard);
+                if cancellation.is_cancelled() {
+                    return Ok(observe_cancel(report, observer, admitted_at));
+                }
+                return Err(handshake_read_err(err.kind()));
+            }
+        };
+        if n == 0 {
+            drop(handshake_guard);
+            return Err(handshake_eof_err());
+        }
+        let Some(chunk) = scratch.get(..n) else {
+            drop(handshake_guard);
+            return Err(handshake_read_err(io::ErrorKind::InvalidData));
+        };
+        replay_buf.extend_from_slice(chunk);
+        if replay_buf.len() > TROJAN_PREFIX_LEN + 512 {
+            drop(handshake_guard);
+            return Err(handshake_read_err(io::ErrorKind::InvalidData));
+        }
+    };
+
+    let trailing_prefix = replay_buf.split_off(consumed);
+
+    // Pre-dial per-account Vision enforcement & anti-downgrade gate.
+    let is_vision_cmd = matches!(
+        header.command,
+        TrojanCommand::VisionTcp | TrojanCommand::VisionXudp
+    );
+    if auth_user.flow == VlessFlow::Vision {
+        if !prepared.is_pure_tcp
+            || prepared.plan.shadowsocks().is_some()
+            || !outer_is_tls13_or_reality
+            || !is_vision_cmd
+            || (header.command == TrojanCommand::VisionXudp && !prepared.plan.udp_relay())
+        {
+            drop(handshake_guard);
+            return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
+        }
+    } else if is_vision_cmd {
+        drop(handshake_guard);
+        return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
+    }
+
+    drop(handshake_guard);
+    NativeFrontendReport::observe(
+        report,
+        AsyncSocksSessionEvent::HandshakeFinished,
+        Instant::now(),
+        admitted_at,
+    );
+
+    // Step 4: Policy admission, live kick/expiry/disable watcher, and stats registration.
+    let is_mux_carrier = match header.command {
+        TrojanCommand::TcpConnect => {
+            (is_sing_mux_trojan_dest(&header.destination)
+                && prepared.plan.multiplex().is_some_and(|m| m.enabled))
+                || is_mux_cool_trojan_dest(&header.destination)
+        }
+        TrojanCommand::VisionXudp => prepared.plan.udp_relay(),
+        TrojanCommand::Mux => prepared.plan.trojan_go_mux(),
+        TrojanCommand::UdpAssociate | TrojanCommand::VisionTcp => false,
+    };
+    let policy_res = if is_mux_carrier {
+        dispatcher.admit_mux_carrier_policy(
+            Some(&prepared.tag),
+            Some((&auth_user.account_id, &auth_user.control)),
+            verified_peer.map(|p| p.ip()),
+        )
+    } else {
+        dispatcher.admit_socks_policy(
+            Some(&prepared.tag),
+            Some((&auth_user.account_id, &auth_user.control)),
+            verified_peer.map(|p| p.ip()),
+        )
+    };
+    let Ok(admitted_policy) = policy_res else {
+        return Ok(AsyncRawSocksSessionTermination::Blocked);
+    };
+
+    let stats_kick = CancellationToken::new();
+    let session_cancel = CancellationToken::new();
+    let watcher_stop = CancellationToken::new();
+    let policy_watch = admitted_policy.as_ref().map(AdmittedPolicySession::watch);
+    let expires_dur = auth_user.control.expires_at_unix_ms.map(|exp_ms| {
+        let now_ms = prepared.runtime.now_unix_ms();
+        Duration::from_millis(u64::try_from(exp_ms.saturating_sub(now_ms).max(0)).unwrap_or(0))
+    });
+    let watcher_handle = spawn_trojan_revocation_watcher(
+        cancellation.clone(),
+        auth_user.cancel.clone(),
+        stats_kick.clone(),
+        policy_watch,
+        expires_dur,
+        session_cancel.clone(),
+        watcher_stop.clone(),
+    );
+
+    if !prepared.runtime.is_user_still_active(&auth_user.account_id) {
+        session_cancel.cancel();
+        watcher_stop.cancel();
+        let _ = watcher_handle.await;
+        return Ok(AsyncRawSocksSessionTermination::Cancelled);
+    }
+
+    let io = AutoFlushIo::new(io);
+    let result = match header.command {
+        TrojanCommand::TcpConnect => {
+            if is_forbidden_sing_uot_domain(&header.destination) {
+                Err(handshake_read_err(io::ErrorKind::InvalidData))
+            } else if is_sing_mux_trojan_dest(&header.destination) {
+                if prepared.plan.multiplex().is_some_and(|m| m.enabled) {
+                    let require_padding = prepared
+                        .plan
+                        .multiplex()
+                        .is_some_and(|m| m.require_padding);
+                    let _active_conn = services.stats.open_connection_with_cancel(
+                        NewConnectionMetadata {
+                            inbound_tag: Some(prepared.tag.clone()),
+                            outbound_tag: None,
+                            network: "trojan-sing-mux",
+                            source: verified_peer,
+                            target: "sp.mux.sing-box.arpa:444".into(),
+                            account_id: Some(auth_user.account_id.clone()),
+                            account_name: (!auth_user.name.is_empty())
+                                .then(|| auth_user.name.clone()),
+                            matched_asn: None,
+                        },
+                        Some(stats_kick.clone()),
+                    );
+                    let parent_policy = admitted_policy.map(Arc::new);
+                    let mut mux_ctx = build_trojan_mux_ctx(
+                        prepared,
+                        services,
+                        &auth_user,
+                        endpoint,
+                        local_addr,
+                        streams,
+                        false,
+                    );
+                    mux_ctx.parent_policy = parent_policy.clone();
+                    let prefixed = PrefixedIo {
+                        io,
+                        prefix: Bytes::from(trailing_prefix),
+                    };
+                    let mux_res = serve_inbound_sing_mux_io(
+                        prefixed,
+                        require_padding,
+                        mux_ctx,
+                        &session_cancel,
+                    )
+                    .await
+                    .map(|()| {
+                        if session_cancel.is_cancelled() {
+                            AsyncRawSocksSessionTermination::Cancelled
+                        } else {
+                            AsyncRawSocksSessionTermination::DirectionsClosed
+                        }
+                    });
+                    drop(parent_policy);
+                    mux_res
+                } else {
+                    Err(handshake_read_err(io::ErrorKind::PermissionDenied))
+                }
+            } else if is_mux_cool_trojan_dest(&header.destination) {
+                let _active_conn = services.stats.open_connection_with_cancel(
+                    NewConnectionMetadata {
+                        inbound_tag: Some(prepared.tag.clone()),
+                        outbound_tag: None,
+                        network: "trojan-mux-cool",
+                        source: verified_peer,
+                        target: format!("v1.mux.cool:{}", header.destination.port).into(),
+                        account_id: Some(auth_user.account_id.clone()),
+                        account_name: (!auth_user.name.is_empty())
+                            .then(|| auth_user.name.clone()),
+                        matched_asn: None,
+                    },
+                    Some(stats_kick.clone()),
+                );
+                let parent_policy = admitted_policy.map(Arc::new);
+                let mut mux_ctx = build_trojan_mux_ctx(
+                    prepared,
+                    services,
+                    &auth_user,
+                    endpoint,
+                    local_addr,
+                    streams,
+                    false,
+                );
+                mux_ctx.parent_policy = parent_policy.clone();
+                let prefixed = PrefixedIo {
+                    io,
+                    prefix: Bytes::from(trailing_prefix),
+                };
+                let mux_res =
+                    serve_inbound_forward_mux_cool_io(prefixed, mux_ctx, &session_cancel)
+                        .await
+                        .map(|()| {
+                            if session_cancel.is_cancelled() {
+                                AsyncRawSocksSessionTermination::Cancelled
+                            } else {
+                                AsyncRawSocksSessionTermination::DirectionsClosed
+                            }
+                        });
+                drop(parent_policy);
+                mux_res
+            } else {
+                Box::pin(serve_trojan_tcp_relay(
+                    Box::new(io),
+                    header.destination,
+                    trailing_prefix,
+                    &auth_user,
+                    admitted_policy,
+                    &stats_kick,
+                    endpoint,
+                    local_addr,
+                    deadline,
+                    prepared,
+                    dispatcher,
+                    admitted_at,
+                    &session_cancel,
+                    observer,
+                    streams,
+                    report,
+                ))
+                .await
+            }
+        }
+        TrojanCommand::UdpAssociate => {
+            #[cfg(not(feature = "tun-tcp"))]
+            {
+                let _ = (io, trailing_prefix);
+                Ok(AsyncRawSocksSessionTermination::Blocked)
+            }
+            #[cfg(feature = "tun-tcp")]
+            {
+                if prepared.plan.udp_relay() {
+                    let _active_conn = services.stats.open_connection_with_cancel(
+                        NewConnectionMetadata {
+                            inbound_tag: Some(prepared.tag.clone()),
+                            outbound_tag: None,
+                            network: "trojan-udp",
+                            source: verified_peer,
+                            target: "trojan-udp-associate".into(),
+                            account_id: Some(auth_user.account_id.clone()),
+                            account_name: (!auth_user.name.is_empty())
+                                .then(|| auth_user.name.clone()),
+                            matched_asn: None,
+                        },
+                        Some(stats_kick.clone()),
+                    );
+                    let udp_rate_limiter = admitted_policy
+                        .as_ref()
+                        .and_then(|p| p.rate_limiter().cloned());
+                    Box::pin(serve_trojan_native_udp_session(
+                        Box::new(io),
+                        trailing_prefix,
+                        &auth_user,
+                        udp_rate_limiter,
+                        verified_peer,
+                        &endpoint,
+                        prepared,
+                        services,
+                        streams,
+                        &session_cancel,
+                    ))
+                    .await
+                } else {
+                    Ok(AsyncRawSocksSessionTermination::Blocked)
+                }
+            }
+        }
+        TrojanCommand::VisionTcp => {
+            let mut io = io;
+            let mut trailing_prefix = trailing_prefix;
+            verify_vision_sync_marker_pre_dial(
+                &mut io,
+                &mut trailing_prefix,
+                &auth_user.vision_sync_marker,
+                deadline,
+                &session_cancel,
+            )
+            .await?;
+            let (rd, wr) = tokio::io::split(io);
+            let vision_io = VisionMuxCarrierIo::new_trojan_tcp(
+                rd,
+                wr,
+                trailing_prefix,
+                auth_user.vision_sync_marker,
+                crate::trojan_accounts::vision_padding_params(auth_user.vision_padding),
+                reality_direct,
+            );
+            Box::pin(serve_trojan_tcp_relay(
+                Box::new(vision_io),
+                header.destination,
+                Vec::new(),
+                &auth_user,
+                admitted_policy,
+                &stats_kick,
+                endpoint,
+                local_addr,
+                deadline,
+                prepared,
+                dispatcher,
+                admitted_at,
+                &session_cancel,
+                observer,
+                streams,
+                report,
+            ))
+            .await
+        }
+        TrojanCommand::VisionXudp => {
+            if prepared.plan.udp_relay() {
+                let mut io = io;
+                let mut trailing_prefix = trailing_prefix;
+                verify_vision_sync_marker_pre_dial(
+                    &mut io,
+                    &mut trailing_prefix,
+                    &auth_user.vision_sync_marker,
+                    deadline,
+                    &session_cancel,
+                )
+                .await?;
+                let _active_conn = services.stats.open_connection_with_cancel(
+                    NewConnectionMetadata {
+                        inbound_tag: Some(prepared.tag.clone()),
+                        outbound_tag: None,
+                        network: "trojan-vision-xudp",
+                        source: verified_peer,
+                        target: "trojan-vision-xudp".into(),
+                        account_id: Some(auth_user.account_id.clone()),
+                        account_name: (!auth_user.name.is_empty()).then(|| auth_user.name.clone()),
+                        matched_asn: None,
+                    },
+                    Some(stats_kick.clone()),
+                );
+                let parent_policy = admitted_policy.map(Arc::new);
+                let mut mux_ctx = build_trojan_mux_ctx(
+                    prepared,
+                    services,
+                    &auth_user,
+                    endpoint,
+                    local_addr,
+                    streams,
+                    true,
+                );
+                mux_ctx.parent_policy = parent_policy.clone();
+                let (rd, wr) = tokio::io::split(io);
+                let vision_io = VisionMuxCarrierIo::new_trojan_xudp(
+                    rd,
+                    wr,
+                    trailing_prefix,
+                    auth_user.vision_sync_marker,
+                    crate::trojan_accounts::vision_padding_params(auth_user.vision_padding),
+                );
+                let mux_res =
+                    serve_inbound_forward_mux_cool_io(vision_io, mux_ctx, &session_cancel)
+                        .await
+                        .map(|()| {
+                            if session_cancel.is_cancelled() {
+                                AsyncRawSocksSessionTermination::Cancelled
+                            } else {
+                                AsyncRawSocksSessionTermination::DirectionsClosed
+                            }
+                        });
+                drop(parent_policy);
+                mux_res
+            } else {
+                Err(handshake_read_err(io::ErrorKind::PermissionDenied))
+            }
+        }
+        TrojanCommand::Mux => {
+            if prepared.plan.trojan_go_mux() {
+                let _active_conn = services.stats.open_connection_with_cancel(
+                    NewConnectionMetadata {
+                        inbound_tag: Some(prepared.tag.clone()),
+                        outbound_tag: None,
+                        network: "trojan-go-mux",
+                        source: verified_peer,
+                        target: "trojan-go-smux".into(),
+                        account_id: Some(auth_user.account_id.clone()),
+                        account_name: (!auth_user.name.is_empty()).then(|| auth_user.name.clone()),
+                        matched_asn: None,
+                    },
+                    Some(stats_kick.clone()),
+                );
+                let parent_policy = admitted_policy.map(Arc::new);
+                let prefixed = PrefixedIo {
+                    io,
+                    prefix: Bytes::from(trailing_prefix),
+                };
+                let mux_res = Box::pin(serve_trojan_go_mux_session(
+                    Box::new(prefixed),
+                    &auth_user,
+                    parent_policy.clone(),
+                    endpoint,
+                    local_addr,
+                    prepared,
+                    services,
+                    dispatcher,
+                    streams,
+                    &session_cancel,
+                ))
+                .await;
+                drop(parent_policy);
+                mux_res
+            } else {
+                Err(handshake_read_err(io::ErrorKind::PermissionDenied))
+            }
+        }
+    };
+
+    watcher_stop.cancel();
+    let _ = watcher_handle.await;
+    result
+}
+
+pub struct AutoFlushIo<IO> {
+    pub(super) inner: IO,
+    pub(super) pending_written: Option<usize>,
+    pub(super) needs_flush: bool,
+}
+
+impl<IO> AutoFlushIo<IO> {
+    pub const fn new(inner: IO) -> Self {
+        Self {
+            inner,
+            pending_written: None,
+            needs_flush: false,
+        }
+    }
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for AutoFlushIo<IO> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for AutoFlushIo<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        if let Some(written) = self.pending_written.take() {
+            if self.needs_flush {
+                match Pin::new(&mut self.inner).poll_flush(cx) {
+                    std::task::Poll::Pending => {
+                        self.pending_written = Some(written);
+                        return std::task::Poll::Pending;
+                    }
+                    std::task::Poll::Ready(Err(err)) => {
+                        self.needs_flush = false;
+                        return std::task::Poll::Ready(Err(err));
+                    }
+                    std::task::Poll::Ready(Ok(())) => {
+                        self.needs_flush = false;
+                    }
+                }
+            }
+            return std::task::Poll::Ready(Ok(written));
+        }
+
+        let written = match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Ready(Ok(n)) => n,
+        };
+        if written == 0 {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        self.needs_flush = true;
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            std::task::Poll::Pending => {
+                self.pending_written = Some(written);
+                std::task::Poll::Pending
+            }
+            std::task::Poll::Ready(Err(err)) => {
+                self.needs_flush = false;
+                std::task::Poll::Ready(Err(err))
+            }
+            std::task::Poll::Ready(Ok(())) => {
+                self.needs_flush = false;
+                std::task::Poll::Ready(Ok(written))
+            }
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let res = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(res, std::task::Poll::Ready(Ok(()))) {
+            self.needs_flush = false;
+        }
+        res
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+        }
+    }
+}
+
+pub(super) fn spawn_trojan_revocation_watcher(
+    parent_cancel: CancellationToken,
+    account_cancel: CancellationToken,
+    stats_kick: CancellationToken,
+    policy_watch: Option<crate::connection_policy::AdmittedPolicyWatch>,
+    expires_in: Option<Duration>,
+    session_cancel: CancellationToken,
+    watcher_stop: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let sleep_fut: Pin<Box<dyn Future<Output = ()> + Send>> = match expires_in {
+            Some(dur) => Box::pin(tokio::time::sleep(dur)),
+            None => Box::pin(std::future::pending()),
+        };
+        tokio::pin!(sleep_fut);
+        tokio::select! {
+            biased;
+            () = watcher_stop.cancelled() => return,
+            () = session_cancel.cancelled() => return,
+            () = parent_cancel.cancelled() => {},
+            () = account_cancel.cancelled() => {},
+            () = stats_kick.cancelled() => {},
+            () = async {
+                match &policy_watch {
+                    Some(w) => w.wait_cancelled_or_expired().await,
+                    None => std::future::pending().await,
+                }
+            } => {},
+            () = &mut sleep_fut => {},
+        }
+        session_cancel.cancel();
+    })
+}
+
+pub(super) fn build_trojan_mux_ctx(
+    prepared: &PreparedTrojanInbound,
+    services: &SniRouterServices,
+    auth_user: &TrojanAuthenticatedUser,
+    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    local_addr: SocketAddr,
+    streams: &StreamBudget,
+    is_vision: bool,
+) -> InboundMuxDispatchContext {
+    InboundMuxDispatchContext {
+        inbound_tag: prepared.tag.clone(),
+        vless_identity: Arc::clone(&prepared.identity),
+        peer_addr: endpoint.verified_client(),
+        local_addr,
+        allow_udp: prepared.plan.udp_relay(),
+        tcp_relay: true,
+        udp_relay: prepared.plan.udp_relay(),
+        udp_nat: prepared.plan.udp_nat(),
+        is_vision,
+        is_trojan: true,
+        account_id: Some(auth_user.account_id.clone()),
+        trojan_user: Some((auth_user.account_id.clone(), auth_user.name.clone())),
+        account_control: Some(auth_user.control.clone()),
+        account_user_id: trojan_mux_user_id(&auth_user.account_id),
+        vless_user: None,
+        vmess_user: None,
+        route_id: None,
+        dispatcher: Arc::clone(&services.tcp_dispatcher),
+        registry: Arc::clone(&services.registry),
+        #[cfg(feature = "tun-tcp")]
+        udp_dispatcher: services.udp_dispatcher.clone(),
+        stats: Arc::clone(&services.stats),
+        outbound_tags: Arc::clone(&services.outbound_tags),
+        streams: streams.clone(),
+        establishment_timeout: services.establishment_timeout,
+        max_streams_per_connection: services.max_streams_per_connection,
+        xudp_global: Arc::clone(&services.xudp_global),
+        resource_budgets: Some(Arc::clone(&services.resource_budgets)),
+        endpoint_context: Some(endpoint),
+        brutal: prepared.plan.multiplex().and_then(|m| m.brutal),
+        parent_policy: None,
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Trojan TCP relay coordinates static route precheck, DNS hijack, sniffing, outbound dial, and byte accounting"
+)]
+pub(super) async fn serve_trojan_tcp_relay(
+    io: Box<dyn crate::hooks::BoxedAsyncIo>,
+    dest: TrojanDest,
+    initial_payload: Vec<u8>,
+    auth_user: &TrojanAuthenticatedUser,
+    admitted_policy: Option<AdmittedPolicySession>,
+    stats_kick: &CancellationToken,
+    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    local_addr: SocketAddr,
+    deadline: Instant,
+    prepared: &PreparedTrojanInbound,
+    dispatcher: &dyn NativeSocksDispatcher<Session = RawUploadReady>,
+    admitted_at: Instant,
+    session_cancel: &CancellationToken,
+    observer: &dyn AsyncSocksSessionObserver,
+    streams: &StreamBudget,
+    report: &mut AsyncRawSocksSessionReport,
+) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+    if dest.port == 0 {
+        return Err(SocksSessionError::Dispatch(TcpDispatchError::InvalidDestination).into());
+    }
+    let verified_peer = endpoint.verified_client();
+    let pending = PendingSocksConnect::for_trojan_proxy(
+        trojan_addr_to_socks_host(&dest.address),
+        dest.port,
+        Vec::new(),
+        Some(Arc::clone(&prepared.identity)),
+        Some((auth_user.account_id.clone(), auth_user.name.clone())),
+    )
+    .with_endpoint_context(endpoint);
+    if !dispatcher.accepts_target(pending.host()) {
+        return Ok(AsyncRawSocksSessionTermination::AddressRejected);
+    }
+    let mut precheck_hijack = false;
+    match dispatcher.precheck_static_route(&pending, verified_peer, session_cancel) {
+        Ok(()) => {}
+        Err(TcpDispatchError::RouteRejected | TcpDispatchError::RouteDropped) => {
+            return Ok(AsyncRawSocksSessionTermination::Blocked);
+        }
+        Err(TcpDispatchError::DnsIntercept) if dispatcher.dns_hijack().is_some() => {
+            precheck_hijack = true;
+        }
+        Err(e) => return Err(SocksSessionError::Dispatch(e).into()),
+    }
+    let _stream_permit = streams
+        .reserve()
+        .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;
+    let (mut cr, mut cw) = tokio::io::split(io);
+    if precheck_hijack {
+        let _admitted = admitted_policy;
+        let _ = stats_kick;
+        return match crate::native_socks_transport::serve_tcp_dns_hijack_split(
+            dispatcher.dns_hijack(),
+            Arc::clone(&prepared.identity),
+            &pending,
+            verified_peer,
+            None,
+            &mut cr,
+            &mut cw,
+            initial_payload,
+            session_cancel,
+        )
+        .await
+        {
+            Ok(()) => Ok(AsyncRawSocksSessionTermination::DirectionsClosed),
+            Err(_) if session_cancel.is_cancelled() => {
+                Ok(observe_cancel(report, observer, admitted_at))
+            }
+            Err(_) => Err(SocksSessionError::Dispatch(TcpDispatchError::DnsIntercept).into()),
+        };
+    }
+
+    let mut sniff_source =
+        crate::native_socks_transport::BufferedStreamSniffSource::new(&mut cr, initial_payload);
+    let outcome = tokio::select! {
+        biased;
+        () = session_cancel.cancelled() => Err(TcpDispatchError::Cancelled),
+        () = tokio::time::sleep_until(deadline.into()) => Err(TcpDispatchError::DeadlineExceeded),
+        res = dispatcher.dispatch_socks_with_sniff(
+            &pending,
+            observer.core_session_id(),
+            deadline,
+            session_cancel,
+            None,
+            verified_peer,
+            Some(&mut sniff_source),
+        ) => res,
+    };
+    let (ready_payload, sniff_protocol) = sniff_source.into_parts();
+    let ready = match outcome {
+        Ok(NativeDispatch::UploadReady(ready)) => ready,
+        Ok(NativeDispatch::Blocked)
+        | Err(TcpDispatchError::RouteRejected | TcpDispatchError::RouteDropped) => {
+            return Ok(AsyncRawSocksSessionTermination::Blocked);
+        }
+        Err(TcpDispatchError::DnsIntercept) if dispatcher.dns_hijack().is_some() => {
+            let _admitted = admitted_policy;
+            let _ = stats_kick;
+            return match crate::native_socks_transport::serve_tcp_dns_hijack_split(
+                dispatcher.dns_hijack(),
+                Arc::clone(&prepared.identity),
+                &pending,
+                verified_peer,
+                sniff_protocol,
+                &mut cr,
+                &mut cw,
+                ready_payload,
+                session_cancel,
+            )
+            .await
+            {
+                Ok(()) => Ok(AsyncRawSocksSessionTermination::DirectionsClosed),
+                Err(_) if session_cancel.is_cancelled() => {
+                    Ok(observe_cancel(report, observer, admitted_at))
+                }
+                Err(_) => Err(SocksSessionError::Dispatch(TcpDispatchError::DnsIntercept).into()),
+            };
+        }
+        Err(TcpDispatchError::Cancelled) if session_cancel.is_cancelled() => {
+            return Ok(observe_cancel(report, observer, admitted_at));
+        }
+        Err(err) => return Err(SocksSessionError::Dispatch(err).into()),
+    };
+
+    let selected_outbound = ready.selected_outbound_index();
+    let stream_timeouts = dispatcher
+        .effective_stream_timeouts(
+            Some(&prepared.tag),
+            auth_user.control.policy.as_deref(),
+            selected_outbound,
+        )
+        .map(|timeouts| {
+            timeouts.with_live_counters(dispatcher.live_conn_counters(observer.core_session_id()))
+        });
+    let ready = ready.with_policy_guard(admitted_policy, stream_timeouts);
+    let _ = stats_kick;
+
+    let initial_payload = ready_payload;
+    let at = Instant::now();
+    observer.observe(AsyncSocksSessionEvent::UploadReady, at);
+    report.observe(AsyncSocksSessionEvent::UploadReady, at, admitted_at);
+
+    let res = Box::pin(ready.serve_ready_split_io(
+        &mut cr,
+        &mut cw,
+        local_addr,
+        initial_payload,
+        SocksReplyVersion::V5,
+        true,
+        deadline,
+        admitted_at,
+        session_cancel,
+        observer,
+        report,
+    ))
+    .await
+    .map_err(Into::into);
+    if let Some(stats) = dispatcher.stats_collector() {
+        let outbound_tag = selected_outbound.and_then(|idx| dispatcher.outbound_tag(idx));
+        let counters = report.counters_mut();
+        stats.record_bytes(
+            Some(&prepared.tag),
+            outbound_tag,
+            Some(&auth_user.account_id),
+            counters.uplink.committed_bytes,
+            counters.downlink.committed_bytes,
+        );
+    }
+    res
+}
+

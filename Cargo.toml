@@ -1,0 +1,149 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[workspace]
+members = [
+    "crates/weneed-reality-probe",
+    "crates/weneed-reality-server-flight",
+    "crates/weneed-reality-server",
+    "crates/weneed-reality-server-runtime",
+    "crates/weneed-reality-wire",
+    "crates/weneed-core-ffi",
+    "crates/weneed-routing-core",
+    "crates/weneed-socks-wire",
+    "crates/weneed-runtime",
+    "crates/weneed-runtime-tests",
+    "crates/weneed-platform-net",
+    "crates/weneed-tls-certs",
+    "crates/weneed-dns",
+    "crates/weneed-xhttp",
+    "crates/weneed-protocols",
+    "crates/weneed-tun-platform",
+    "crates/weneed-api",
+    "crates/weneed-network-source",
+    "crates/weneed-tun-tcp",
+    "crates/weneed-netstack-proto",
+    "crates/weneed-netstack-tokio",
+    "crates/weneed-windows-tun",
+    "crates/weneed-config-adapter",
+    "crates/weneed-transport-core",
+    "crates/weneed-anytls-session",
+    "crates/weneed-vless-session",
+    "crates/weneed-vless-encryption",
+    "crates/weneed-vless-wire",
+    "crates/weneed-vmess-wire",
+    "crates/weneed-vision-core",
+    "crates/weneed-h3-transport",
+]
+exclude = ["vendor/smoltcp-0.14.0", "vendor/aws-lc-sys", "vendor/sha1-0.11.0", "vendor/rustls", "vendor/quinn", "vendor/h3", "vendor/h2", "vendor/ruzstd-0.9.1", "vendor/twox-hash-2.1.5", "vendor/aws-lc-rs"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "BSD-3-Clause"
+publish = false
+rust-version = "1.100.1"
+version = "0.1.0"
+
+[workspace.dependencies]
+aes = "=0.9.4"
+aws-lc-rs = { version = "=1.19.0", default-features = false }
+blake3 = { version = "=1.8.8", default-features = false, features = ["pure", "zeroize"] }
+md-5 = "=0.11.0"
+shake = "=0.1.0"
+bytes = "=1.12.2"
+h2 = "=0.4.21"
+http = "=1.5.0"
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["zeroize"] }
+ml-kem = { version = "=0.3.4", default-features = false, features = ["alloc", "zeroize"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }
+rustls = { path = "vendor/rustls", default-features = false, features = [
+    "aws_lc_rs",
+    "brotli",
+    "browser-profiles",
+    "legacy-tls12",
+    "logging",
+    "prefer-post-quantum",
+    "std",
+    "tls12",
+] }
+idna = "=1.1.0"
+regex = "=1.13.2"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_core = "=1.0.229"
+serde_json = "=1.0.154"
+serde_stacker = "=0.1.14"
+socket2 = "=0.6.5"
+tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-sync = { package = "tokio", version = "=1.54.1", features = ["sync"] }
+zeroize = "=1.9.2"
+x509-parser = { version = "=0.18.1", default-features = false }
+webpki-roots = "=1.0.12"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"
+
+[patch.crates-io]
+aws-lc-sys = { path = "vendor/aws-lc-sys" }
+aws-lc-rs = { path = "vendor/aws-lc-rs" }
+h2 = { path = "vendor/h2" }
+quinn = { path = "vendor/quinn/quinn" }
+quinn-proto = { path = "vendor/quinn/quinn-proto" }
+quinn-udp = { path = "vendor/quinn/quinn-udp" }
+rustls = { path = "vendor/rustls" }
+twox-hash = { path = "vendor/twox-hash-2.1.5" }
+
+[profile.release]
+# Compact async state machines while keeping panic = "unwind" for FFI & host
+# shutdown catch_unwind guards (72 production call sites across 25 files).
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
+# Retain full speed optimization (including aws-lc-sys full assembly without
+# OPENSSL_SMALL) on data-plane crypto, TLS, QUIC, TUN TCP/IP, and wire crates.
+[profile.release.package.aws-lc-sys]
+opt-level = 3
+
+[profile.release.package.aws-lc-rs]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.blake3]
+opt-level = 3
+
+[profile.release.package.chacha20]
+opt-level = 3
+
+[profile.release.package.rustls]
+opt-level = 3
+
+[profile.release.package.quinn-proto]
+opt-level = 3
+
+[profile.release.package.smoltcp]
+opt-level = 3
+
+[profile.release.package.weneed-netstack-proto]
+opt-level = 3
+
+[profile.release.package.weneed-netstack-tokio]
+opt-level = 3
+
+[profile.release.package.weneed-vless-encryption]
+opt-level = 3
+
+[profile.release.package.weneed-vmess-wire]
+opt-level = 3
+
+[profile.release.package.weneed-vision-core]
+opt-level = 3
+

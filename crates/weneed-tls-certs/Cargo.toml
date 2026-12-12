@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-tls-certs"
+version.workspace = true
+edition.workspace = true
+license = "BSD-3-Clause AND CDLA-Permissive-2.0"
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+test-support = []
+experimental-vless-raw-async = ["tokio/rt-multi-thread", "weneed-platform-net/experimental-vless-raw-async"]
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64ct = { version = "=1.8.3", features = ["alloc"] }
+bytes.workspace = true
+http.workspace = true
+rustls.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+webpki = { package = "rustls-webpki", version = "=0.103.17", default-features = false, features = ["std"] }
+webpki-roots.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true
+weneed-config-adapter = { path = "../weneed-config-adapter" }
+weneed-network-source = { path = "../weneed-network-source" }
+weneed-platform-net = { path = "../weneed-platform-net" }
+weneed-reality-server-flight = { path = "../weneed-reality-server-flight" }
+weneed-reality-wire = { path = "../weneed-reality-wire" }
+weneed-routing-core = { path = "../weneed-routing-core" }
+weneed-transport-core = { path = "../weneed-transport-core" }
+
+[dev-dependencies]
+rcgen.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+weneed-platform-net = { path = "../weneed-platform-net", features = ["test-support"] }
+
+[lints]
+workspace = true

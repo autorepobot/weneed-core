@@ -1,0 +1,2015 @@
+#![forbid(unsafe_code)]
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+#![cfg_attr(
+    not(test),
+    forbid(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::allow_attributes_without_reason,
+    )
+)]
+
+//! Weneed Core command-line entry.
+use std::io::{self, Read, Write};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+#[path = "weneed_core/observations.rs"]
+mod observations;
+
+use weneed_config_adapter::{NativeLifecyclePlan, load_core_config_json_at};
+use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
+use weneed_runtime::{
+    AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreControl, CoreHostPolicy,
+    CoreInstanceBuilder, CorePrepareError, CoreReloadError, CoreReloadHost, CoreReloadOptions,
+    CoreRunReport, CoreSocksExecutionMode, CoreVlessClientConfig, GrpcCorePolicy,
+    GrpcResponseCompletion, GrpcResponsePolicy, PlatformNetwork, PlatformNetworkCoverage,
+    PlatformNetworkPurpose, PreparedCorePlan, SocksHandshakePolicy, SocksListenerPolicy,
+    SocksSessionPolicy, VlessServerCoreReport,
+};
+
+struct ConfiguredNamesOnly;
+impl Resolver for ConfiguredNamesOnly {
+    fn lookup(&self, _: &DomainName, _: ResolveQuery) -> Result<Vec<IpAddr>, ResolveError> {
+        Err(ResolveError::failed(
+            "configure Core DNS for domain resolution",
+        ))
+    }
+}
+
+fn bounded_file(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    const LIMIT: u64 = 1024 * 1024;
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return Err("expected a regular file no larger than 1 MiB".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > usize::try_from(LIMIT)? {
+        return Err("file exceeds 1 MiB".into());
+    }
+    Ok(bytes)
+}
+
+fn client_dependencies(
+    root: Option<&str>,
+) -> Result<CoreVlessClientConfig, Box<dyn std::error::Error>> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+    let roots = if let Some(path) = root {
+        let mut roots = rustls::RootCertStore::empty();
+        let bytes = bounded_file(Path::new(path))?;
+        let mut count = 0;
+        for certificate in CertificateDer::pem_slice_iter(&bytes) {
+            count += 1;
+            if count > 128 {
+                return Err("REALITY roots exceed 128 certificates".into());
+            }
+            roots.add(certificate?)?;
+        }
+        if count == 0 {
+            return Err("REALITY root PEM contains no certificates".into());
+        }
+        Some(roots)
+    } else {
+        None
+    };
+    Ok(CoreVlessClientConfig::standard(roots)?)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "exhaustive JSON serialization table covering all VlessServerCoreReport variants"
+)]
+fn server_receipt(report: &VlessServerCoreReport) -> serde_json::Value {
+    match report {
+        #[cfg(feature = "transport-httpupgrade")]
+        VlessServerCoreReport::HttpUpgrade(raw) => serde_json::json!({
+            "transport": "httpupgrade",
+            "accepted": raw.accepted_connections(),
+            "handshake_failures": raw.handshake_failures(),
+            "handshakes_cancelled": raw.handshakes_cancelled(),
+            "dispatch_failures": raw.dispatch_failures(),
+            "sessions_started": raw.sessions_started(),
+            "sessions_completed": raw.sessions_completed(),
+            "sessions_blocked": raw.sessions_blocked(),
+            "sessions_cancelled": raw.sessions_cancelled(),
+            "relay_failures": raw.relay_failures(),
+            "first_handshake_failure": raw.first_handshake_failure(),
+            "first_dispatch_failure": raw.first_dispatch_failure(),
+            "first_relay_failure": raw.first_relay_failure()
+        }),
+        #[cfg(feature = "transport-legacy-http")]
+        VlessServerCoreReport::LegacyHttp(http) => serde_json::json!({
+            "transport":"legacy-http",
+            "started":http.sessions_started(),"completed":http.sessions_completed(),
+            "handshake_failures":http.handshake_failures(),"handshakes_cancelled":http.handshakes_cancelled(),
+            "dispatch_failures":http.dispatch_failures(),"relay_failures":http.relay_failures(),
+            "first_handshake_failure":http.first_handshake_failure(),
+            "first_dispatch_failure":http.first_dispatch_failure(),"first_relay_failure":http.first_relay_failure(),
+            "sessions_cancelled":http.sessions_cancelled()
+        }),
+        #[cfg(feature = "transport-xhttp")]
+        VlessServerCoreReport::Xhttp(http) => serde_json::json!({
+            "transport":"xhttp", "accepted":http.accepted_connections(),
+            "sessions_started":http.sessions_started(),"sessions_completed":http.sessions_completed(),
+            "sessions_blocked":http.sessions_blocked(),"sessions_cancelled":http.sessions_cancelled(),
+            "handshake_failures":http.handshake_failures(),"handshakes_cancelled":http.handshakes_cancelled(),
+            "dispatch_failures":http.dispatch_failures(),"relay_failures":http.relay_failures(),
+            "first_handshake_failure":http.first_handshake_failure(),
+            "first_dispatch_failure":http.first_dispatch_failure(), "first_relay_failure":http.first_relay_failure(),
+        }),
+        #[cfg(feature = "transport-xhttp-h3")]
+        VlessServerCoreReport::XhttpH3 { sessions, transport, terminal_error } => serde_json::json!({
+            "transport": "xhttp-h3",
+            "accepted": sessions.accepted_connections(),
+            "sessions_started": sessions.sessions_started(),
+            "sessions_completed": sessions.sessions_completed(),
+            "sessions_blocked": sessions.sessions_blocked(),
+            "sessions_cancelled": sessions.sessions_cancelled(),
+            "handshake_failures": sessions.handshake_failures(),
+            "dispatch_failures": sessions.dispatch_failures(),
+            "relay_failures": sessions.relay_failures(),
+            "first_handshake_failure": sessions.first_handshake_failure(),
+            "first_dispatch_failure": sessions.first_dispatch_failure(),
+            "first_relay_failure": sessions.first_relay_failure(),
+            "terminal_error": terminal_error,
+            "h3": transport.map(|report| {
+                let live = report.transport();
+                let modes = report.request_counts();
+                serde_json::json!({
+                    "accepted_connections": report.accepted_connections(),
+                    "accepted_requests": report.accepted_requests(),
+                    "failed_requests": report.failed_requests(),
+                    "failed_connections": report.failed_connections(),
+                    "request_failures_dropped": report.request_failures_dropped(),
+                    "live": {"sessions": report.live_sessions(), "endpoints": live.endpoints,
+                            "connections": live.connections, "requests": live.requests,
+                            "tasks": live.tasks, "listeners": live.listeners},
+                    "modes": {"packet-up": modes.packet_up, "stream-up": modes.stream_up,
+                              "stream-one": modes.stream_one, "stream-down": modes.stream_down}
+                })
+            }),
+        }),
+        #[cfg(feature = "transport-mkcp")]
+        VlessServerCoreReport::Mkcp(mkcp) => serde_json::json!({
+            "transport":"mkcp","accepted":mkcp.accepted_connections(),"sessions_started":mkcp.sessions_started(),
+            "sessions_completed":mkcp.sessions_completed(),"sessions_cancelled":mkcp.sessions_cancelled(),
+            "handshake_failures":mkcp.handshake_failures(),"dispatch_failures":mkcp.dispatch_failures(),
+            "relay_failures":mkcp.relay_failures()
+        }),
+        #[cfg(feature = "transport-quic")]
+        VlessServerCoreReport::Quic { sessions, transport } => serde_json::json!({
+            "transport":"quic",
+            "accepted":sessions.accepted_connections(),"sessions_started":sessions.sessions_started(),
+            "sessions_completed":sessions.sessions_completed(),"sessions_cancelled":sessions.sessions_cancelled(),
+            "sessions_blocked":sessions.sessions_blocked(),"handshake_failures":sessions.handshake_failures(),
+            "dispatch_failures":sessions.dispatch_failures(),"relay_failures":sessions.relay_failures(),
+            "first_handshake_failure":sessions.first_handshake_failure(),"first_dispatch_failure":sessions.first_dispatch_failure(),
+            "first_relay_failure":sessions.first_relay_failure(),"quic":observations::quic(*transport)
+        }),
+        VlessServerCoreReport::Grpc(grpc) => serde_json::json!({
+            "parents_accepted":grpc.parents_accepted,"parents_active":grpc.parents_active,"parents_peak":grpc.parents_peak,
+            "parent_handshakes_active":grpc.parent_handshakes_active,"parent_handshakes_peak":grpc.parent_handshakes_peak,
+            "parent_tasks_started":grpc.parent_tasks_started,"parent_tasks_finished":grpc.parent_tasks_finished,"parent_tasks_joined":grpc.parent_tasks_joined,"parent_task_panics":grpc.parent_task_panics,
+            "requests_received":grpc.requests_received,"requests_rejected":grpc.requests_rejected,"request_end_streams_received":grpc.request_end_streams_received,
+            "request_read_admissions_stopped":grpc.request_read_admissions_stopped,"queued_rpcs":grpc.queued_rpcs,"queued_rpcs_peak":grpc.queued_rpcs_peak,
+            "response_trailers_queued":grpc.response_trailers_queued,
+            "pings_sent":grpc.pings_sent,"pings_acknowledged":grpc.pings_acknowledged,"read_progress_frames":grpc.read_progress_frames,
+            "keepalive_health_timeouts":grpc.keepalive_health_timeouts,"retained_probe_checks":grpc.retained_probe_checks,
+            "first_rpc_identities":grpc.first_rpc_identities.iter().map(|(parent,stream)|serde_json::json!({"parent":parent,"h2_stream_id":stream})).collect::<Vec<_>>(),
+            "response_trailers_scope":"successful local send_trailers submission; not peer acknowledgement"
+        }),
+        VlessServerCoreReport::Group(inbounds) => {
+            let receipts = inbounds
+                .iter()
+                .map(|inbound| {
+                    let report = inbound.report.as_deref();
+                    #[cfg(feature = "transport-xhttp")]
+                    if let Some(report @ VlessServerCoreReport::Xhttp(_)) = report {
+                        return serde_json::json!({
+                            "inbound_index": inbound.inbound_index, "failed": inbound.failed,
+                            "xhttp": server_receipt(report),
+                        });
+                    }
+                    #[cfg(feature = "transport-xhttp-h3")]
+                    if let Some(report @ VlessServerCoreReport::XhttpH3 { .. }) = report {
+                        return serde_json::json!({
+                            "inbound_index": inbound.inbound_index, "failed": inbound.failed,
+                            "xhttp": server_receipt(report),
+                        });
+                    }
+                    #[cfg(feature = "transport-httpupgrade")]
+                    if let Some(report @ VlessServerCoreReport::HttpUpgrade(_)) = report {
+                        return serde_json::json!({
+                            "inbound_index": inbound.inbound_index, "failed": inbound.failed,
+                            "httpupgrade": server_receipt(report),
+                        });
+                    }
+                    serde_json::json!({
+                        "inbound_index": inbound.inbound_index, "failed": inbound.failed,
+                        "grpc": report.map(server_receipt),
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::json!(receipts)
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn socks_execution(
+    value: Option<&str>,
+) -> Result<CoreSocksExecutionMode, Box<dyn std::error::Error>> {
+    match value {
+        Some("sync") => Ok(CoreSocksExecutionMode::Sync),
+        Some("native-raw") => Ok(CoreSocksExecutionMode::NativeVlessRawExperimental),
+        Some("native-raw-server") => Ok(CoreSocksExecutionMode::NativeVlessRawServerExperimental),
+        _ => Err("--socks-execution requires sync, native-raw or native-raw-server".into()),
+    }
+}
+
+fn print_cli_info(argument: Option<&str>) -> bool {
+    match argument {
+        None | Some("-h" | "--help") => {
+            println!(
+                "Weneed Core\n\nUsage: weneed-core [--config] <core-config.json> [OPTIONS]\n\n  --check\n  --tun-legacy-missing-status\n  --reality-root <CA.pem>\n  --socks-execution <sync|native-raw|native-raw-server>\n  --wintun-dll <wintun.dll>\n  --wintun-helper <windows-tun-network.ps1>\n  -h, --help\n  -V, --version\n\nType snapshot for read-only counters, reload [path] to atomically hot-reload config, or stop-inbound <index> to request a stop by zero-based config index. Press Enter or send EOF to stop the Core."
+            );
+        }
+        Some("-V" | "--version") => {
+            println!("Weneed Core {}", env!("CARGO_PKG_VERSION"));
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[derive(Clone, Default)]
+struct WindowsTunCliArgs {
+    #[cfg(all(windows, feature = "tun-tcp"))]
+    wintun_dll: Option<String>,
+    #[cfg(all(windows, feature = "tun-tcp"))]
+    wintun_helper: Option<String>,
+}
+
+struct CliState {
+    host: Option<CoreReloadHost>,
+    config_path: PathBuf,
+    response: GrpcResponsePolicy,
+    root: Option<String>,
+    execution: Option<CoreSocksExecutionMode>,
+    tun_args: WindowsTunCliArgs,
+    shutdown_requested: bool,
+}
+
+struct SharedCliHost {
+    state: Mutex<CliState>,
+    changed: Condvar,
+}
+
+enum CliLoadError {
+    InvalidConfig(String),
+    Prepare(CorePrepareError),
+    Other(String),
+}
+
+impl CliLoadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::InvalidConfig(msg) | Self::Other(msg) => msg,
+            Self::Prepare(err) => err.to_string(),
+        }
+    }
+}
+
+fn build_cli_core_host_policy(
+    configuration: &weneed_config_adapter::CoreConfigPlan,
+    response: GrpcResponsePolicy,
+) -> Result<CoreHostPolicy, CliLoadError> {
+    let poll = Duration::from_millis(20);
+    let max_outbound_budget = configuration
+        .outbounds()
+        .iter()
+        .map(|outbound| {
+            let connect = configuration
+                .connection_policy()
+                .outbound_connect_timeout(outbound.policy(), outbound.connect_timeout_secs());
+            let hs_override = outbound
+                .stream()
+                .and_then(weneed_config_adapter::StreamPlan::handshake_timeout_secs)
+                .or_else(|| match outbound.protocol() {
+                    weneed_config_adapter::OutboundProtocolPlan::Hysteria2(p) => {
+                        p.handshake_timeout_secs()
+                    }
+                    weneed_config_adapter::OutboundProtocolPlan::Tuic(p) => {
+                        p.handshake_timeout_secs()
+                    }
+                    _ => None,
+                });
+            let handshake = configuration
+                .connection_policy()
+                .outbound_handshake_timeout(outbound.policy(), hs_override);
+            connect.saturating_add(handshake)
+        })
+        .max()
+        .unwrap_or(Duration::from_secs(30));
+    let establishment_timeout = Duration::from_secs(30).max(max_outbound_budget);
+    let session = SocksSessionPolicy::new(
+        SocksHandshakePolicy::new(Duration::from_secs(10), poll)
+            .map_err(|e| CliLoadError::Other(e.to_string()))?,
+        establishment_timeout,
+        poll,
+    )
+    .map_err(|e| CliLoadError::Other(e.to_string()))?;
+    let listener = SocksListenerPolicy::new(64, 64, poll, Duration::from_secs(8), session)
+        .map_err(|e| CliLoadError::Other(e.to_string()))?;
+    Ok(
+        CoreHostPolicy::new(16, listener, poll, poll, Duration::from_secs(15))
+            .map_err(|e| CliLoadError::Other(e.to_string()))?
+            .with_grpc(GrpcCorePolicy {
+                response,
+                rpc_timeout: None,
+                idle_retention: Duration::from_secs(30),
+                max_connections: if configuration.is_native() { 1 } else { 2 },
+                max_streams_per_connection: 64,
+            }),
+    )
+}
+
+fn build_cli_platform_coverage(is_native: bool) -> PlatformNetworkCoverage {
+    let coverage = PlatformNetworkCoverage::none()
+        .with(PlatformNetworkPurpose::VlessRawTcp)
+        .with(PlatformNetworkPurpose::TrojanRawTcp)
+        .with(PlatformNetworkPurpose::ShadowsocksRawTcp)
+        .with(PlatformNetworkPurpose::RealityTcp)
+        .with(PlatformNetworkPurpose::FreedomTcp)
+        .with(PlatformNetworkPurpose::FreedomUdp)
+        .with(PlatformNetworkPurpose::DnsTcp)
+        .with(PlatformNetworkPurpose::DnsClassicUdp);
+    let coverage = if is_native {
+        coverage
+            .with(PlatformNetworkPurpose::DohTcp)
+            .with(PlatformNetworkPurpose::VmessRawTcp)
+    } else {
+        coverage
+    };
+    #[cfg(feature = "transport-anytls")]
+    let coverage = coverage.with(PlatformNetworkPurpose::AnyTlsTcp);
+    #[cfg(feature = "transport-hysteria2")]
+    let coverage = coverage.with(PlatformNetworkPurpose::Hysteria2Udp);
+    #[cfg(feature = "transport-tuic")]
+    let coverage = coverage.with(PlatformNetworkPurpose::TuicUdp);
+    #[cfg(feature = "transport-mkcp")]
+    let coverage = coverage.with(PlatformNetworkPurpose::VlessMkcpUdp);
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    let coverage = coverage.with(PlatformNetworkPurpose::VlessQuicUdp);
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    let coverage = if is_native {
+        coverage.with(PlatformNetworkPurpose::DnsQuicUdp)
+    } else {
+        coverage
+    };
+    coverage
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "wires platform-specific TUN options across five target_os cfg gates for both Core builder variants"
+)]
+fn prepare_from_json_text(
+    text: &str,
+    directory: &Path,
+    response: GrpcResponsePolicy,
+    root: Option<&str>,
+    execution: Option<CoreSocksExecutionMode>,
+    tun_args: &WindowsTunCliArgs,
+) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), CliLoadError> {
+    let configuration = load_core_config_json_at(text, directory)
+        .map_err(|e| CliLoadError::InvalidConfig(e.to_string()))?;
+    let warnings = configuration
+        .warnings()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let lifecycle = configuration.lifecycle();
+    let dependencies = client_dependencies(root).map_err(|e| CliLoadError::Other(e.to_string()))?;
+    let policy = build_cli_core_host_policy(&configuration, response)?;
+    let coverage = build_cli_platform_coverage(configuration.is_native());
+    let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), coverage);
+    #[cfg(not(all(windows, feature = "tun-tcp")))]
+    let _ = tun_args;
+    #[cfg(all(windows, feature = "tun-tcp"))]
+    let windows_tun = if configuration.tuns().is_empty() {
+        None
+    } else {
+        let mut opts = weneed_runtime::WindowsSystemTunOptions::new()
+            .with_config_dir(directory.to_path_buf());
+        if let Some(dll) = tun_args.wintun_dll.as_deref() {
+            opts = opts.with_wintun_dll_path(PathBuf::from(dll));
+        }
+        if let Some(helper) = tun_args.wintun_helper.as_deref() {
+            opts = opts.with_helper_script_path(PathBuf::from(helper));
+        }
+        Some(opts)
+    };
+    #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
+    let linux_tun = (!configuration.tuns().is_empty()).then(weneed_runtime::LinuxSystemTunOptions::new);
+    #[cfg(all(target_os = "android", feature = "tun-tcp"))]
+    let android_tun = (!configuration.tuns().is_empty()).then(weneed_runtime::AndroidSystemTunOptions::new);
+    #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
+    let darwin_tun = (!configuration.tuns().is_empty()).then(weneed_runtime::DarwinSystemTunOptions::new);
+    #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
+    let freebsd_tun = (!configuration.tuns().is_empty()).then(weneed_runtime::FreeBsdSystemTunOptions::new);
+    let prepared = if configuration.dns().is_some() {
+        let builder = ConfiguredCoreInstanceBuilder::new(configuration, FirstAddress, platform, policy)
+            .with_socks_execution_mode(execution.unwrap_or_default())
+            .with_vless_client(dependencies);
+        #[cfg(all(windows, feature = "tun-tcp"))]
+        let builder = if let Some(opts) = windows_tun {
+            builder.with_windows_system_tun(opts)
+        } else {
+            builder
+        };
+        #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
+        let builder = if let Some(opts) = linux_tun {
+            builder.with_linux_system_tun(opts)
+        } else {
+            builder
+        };
+        #[cfg(all(target_os = "android", feature = "tun-tcp"))]
+        let builder = if let Some(opts) = android_tun {
+            builder.with_android_system_tun(opts)
+        } else {
+            builder
+        };
+        #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
+        let builder = if let Some(opts) = darwin_tun {
+            builder.with_darwin_system_tun(opts)
+        } else {
+            builder
+        };
+        #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
+        let builder = if let Some(opts) = freebsd_tun {
+            builder.with_freebsd_system_tun(opts)
+        } else {
+            builder
+        };
+        builder.prepare()
+    } else {
+        let builder = CoreInstanceBuilder::new(
+            configuration,
+            ConfiguredNamesOnly,
+            FirstAddress,
+            platform,
+            policy,
+        )
+        .with_socks_execution_mode(execution.unwrap_or_default())
+        .with_vless_client(dependencies);
+        #[cfg(all(windows, feature = "tun-tcp"))]
+        let builder = if let Some(opts) = windows_tun {
+            builder.with_windows_system_tun(opts)
+        } else {
+            builder
+        };
+        #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
+        let builder = if let Some(opts) = linux_tun {
+            builder.with_linux_system_tun(opts)
+        } else {
+            builder
+        };
+        #[cfg(all(target_os = "android", feature = "tun-tcp"))]
+        let builder = if let Some(opts) = android_tun {
+            builder.with_android_system_tun(opts)
+        } else {
+            builder
+        };
+        #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
+        let builder = if let Some(opts) = darwin_tun {
+            builder.with_darwin_system_tun(opts)
+        } else {
+            builder
+        };
+        #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
+        let builder = if let Some(opts) = freebsd_tun {
+            builder.with_freebsd_system_tun(opts)
+        } else {
+            builder
+        };
+        builder.prepare()
+    }
+    .map_err(CliLoadError::Prepare)?;
+    Ok((prepared, lifecycle, warnings))
+}
+
+fn prepare_from_file(
+    path: &Path,
+    response: GrpcResponsePolicy,
+    root: Option<&str>,
+    execution: Option<CoreSocksExecutionMode>,
+    tun_args: &WindowsTunCliArgs,
+) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), String> {
+    let abs_path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let source = bounded_file(&abs_path).map_err(|e| e.to_string())?;
+    let directory = abs_path
+        .parent()
+        .ok_or_else(|| "configuration path requires a directory".to_owned())?;
+    let text = std::str::from_utf8(&source).map_err(|e| e.to_string())?;
+    prepare_from_json_text(text, directory, response, root, execution, tun_args)
+        .map_err(CliLoadError::into_message)
+}
+
+struct CliApiReloadCallback {
+    shared: std::sync::Weak<SharedCliHost>,
+}
+
+fn load_api_reload_candidate(
+    config_path: &Path,
+    inline_json: Option<&str>,
+    response: GrpcResponsePolicy,
+    root: Option<&str>,
+    execution: Option<CoreSocksExecutionMode>,
+    tun_args: &WindowsTunCliArgs,
+) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), CliLoadError> {
+    let abs = std::path::absolute(config_path).map_err(|e| CliLoadError::Other(e.to_string()))?;
+    let dir = abs
+        .parent()
+        .ok_or_else(|| CliLoadError::Other("configuration path requires a directory".to_owned()))?;
+    if let Some(inline_json) = inline_json {
+        return prepare_from_json_text(inline_json, dir, response, root, execution, tun_args);
+    }
+    let bytes = bounded_file(&abs).map_err(|e| CliLoadError::Other(e.to_string()))?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|e| CliLoadError::InvalidConfig(e.to_string()))?;
+    prepare_from_json_text(text, dir, response, root, execution, tun_args)
+}
+
+impl weneed_runtime::api_runtime::ApiReloadCallback for CliApiReloadCallback {
+    fn reload(
+        &self,
+        request: weneed_runtime::api_runtime::ApiReloadInvoke,
+    ) -> Result<
+        weneed_runtime::api_runtime::ApiReloadOutcome,
+        weneed_runtime::api_runtime::ApiReloadFailure,
+    > {
+        use weneed_runtime::api_runtime::{ApiReloadFailure, ApiReloadOutcome};
+        let Some(shared) = self.shared.upgrade() else {
+            return Err(ApiReloadFailure::Unavailable);
+        };
+        let mut guard = shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_path = guard.config_path.clone();
+        let response = guard.response;
+        let root = guard.root.clone();
+        let execution = guard.execution;
+        let tun_args = guard.tun_args.clone();
+        let Some(host) = guard.host.as_mut() else {
+            return Err(ApiReloadFailure::Unavailable);
+        };
+        let mut warnings_out = Vec::new();
+        let mut load_err: Option<CliLoadError> = None;
+        let res = host.reload_with(
+            CoreReloadOptions {
+                expected_config_gen: request.expected_config_gen,
+                discard_runtime_mutations: request.discard_runtime_mutations,
+                is_signal_reload: false,
+            },
+            || {
+                let prepared_res = load_api_reload_candidate(
+                    &config_path,
+                    request.inline_config_json.as_deref(),
+                    response,
+                    root.as_deref(),
+                    execution,
+                    &tun_args,
+                );
+                match prepared_res {
+                    Ok((plan, lc, warns)) => {
+                        warnings_out = warns;
+                        Ok((plan, lc))
+                    }
+                    Err(e) => {
+                        let sentinel = match &e {
+                            CliLoadError::Prepare(p) => *p,
+                            CliLoadError::InvalidConfig(_) | CliLoadError::Other(_) => {
+                                CorePrepareError::NoInbounds
+                            }
+                        };
+                        load_err = Some(e);
+                        Err(sentinel)
+                    }
+                }
+            },
+        );
+        for w in warnings_out {
+            eprintln!("{w}");
+        }
+        match res {
+            Ok(snap) => {
+                if let Some(ctrl) = host.active_control()
+                    && let Some(bridge) = ctrl.api_bridge()
+                {
+                    bridge.set_reload_callback(Arc::new(Self {
+                        shared: Arc::downgrade(&shared),
+                    }));
+                }
+                Ok(ApiReloadOutcome {
+                    config_gen: snap.config_gen,
+                    has_runtime_mutations: snap.has_runtime_mutations,
+                    draining_generations: snap.draining_generations,
+                    listener_addrs: snap.listener_addrs,
+                    api_listener_addrs: snap.api_listener_addrs,
+                })
+            }
+            Err(CoreReloadError::Conflict {
+                current_config_gen,
+                has_runtime_mutations,
+            }) => Err(ApiReloadFailure::Conflict {
+                config_gen: current_config_gen,
+                has_runtime_mutations,
+            }),
+            Err(CoreReloadError::ActiveStopped) => Err(ApiReloadFailure::Unavailable),
+            Err(CoreReloadError::Start(e)) => Err(ApiReloadFailure::Start(e.to_string())),
+            Err(CoreReloadError::Prepare(p)) => match load_err {
+                Some(CliLoadError::InvalidConfig(msg)) => Err(ApiReloadFailure::InvalidConfig(msg)),
+                Some(CliLoadError::Other(msg)) => Err(ApiReloadFailure::Prepare(msg)),
+                _ => Err(ApiReloadFailure::Prepare(p.to_string())),
+            },
+        }
+    }
+}
+
+struct ParsedCliOptions {
+    response: GrpcResponsePolicy,
+    root: Option<String>,
+    check: bool,
+    execution: Option<CoreSocksExecutionMode>,
+    system_proxy_reg_key: Option<String>,
+    dhcp_test_override: Option<String>,
+    mdns_test_override: Option<String>,
+    tun_args: WindowsTunCliArgs,
+}
+
+fn parse_cli_options(tail: &[String]) -> Result<ParsedCliOptions, Box<dyn std::error::Error>> {
+    let mut response = GrpcResponsePolicy::Strict;
+    let mut root: Option<String> = None;
+    let mut check = false;
+    let mut execution = None;
+    let mut system_proxy_reg_key: Option<String> = None;
+    let mut dhcp_test_override: Option<String> = None;
+    let mut mdns_test_override: Option<String> = None;
+    let mut wintun_dll: Option<String> = None;
+    let mut wintun_helper: Option<String> = None;
+    let mut options = tail.iter();
+    while let Some(option) = options.next() {
+        match option.as_str() {
+            "--check" if !check => check = true,
+            "--tun-legacy-missing-status" => response = GrpcResponsePolicy::TunLegacyMissingStatus,
+            "--reality-root" if root.is_none() => {
+                root = Some(
+                    options
+                        .next()
+                        .ok_or("--reality-root requires a CA.pem path")?
+                        .clone(),
+                );
+            }
+            "--socks-execution" if execution.is_none() => {
+                execution = Some(socks_execution(options.next().map(String::as_str))?);
+            }
+            "--system-proxy-reg-key" if system_proxy_reg_key.is_none() => {
+                system_proxy_reg_key = Some(
+                    options
+                        .next()
+                        .ok_or("--system-proxy-reg-key requires an HKCU\\... registry path")?
+                        .clone(),
+                );
+            }
+            "--dhcp-test-override" => {
+                let spec = options
+                    .next()
+                    .ok_or("--dhcp-test-override requires a key=ip:port specification")?
+                    .clone();
+                dhcp_test_override = Some(match dhcp_test_override {
+                    Some(prev) => format!("{prev},{spec}"),
+                    None => spec,
+                });
+            }
+            "--mdns-test-endpoint" if mdns_test_override.is_none() => {
+                mdns_test_override = Some(
+                    options
+                        .next()
+                        .ok_or("--mdns-test-endpoint requires an ip:port socket address")?
+                        .clone(),
+                );
+            }
+            "--wintun-dll" if wintun_dll.is_none() => {
+                wintun_dll = Some(
+                    options
+                        .next()
+                        .ok_or("--wintun-dll requires a wintun.dll path")?
+                        .clone(),
+                );
+            }
+            "--wintun-helper" if wintun_helper.is_none() => {
+                wintun_helper = Some(
+                    options
+                        .next()
+                        .ok_or("--wintun-helper requires a windows-tun-network.ps1 path")?
+                        .clone(),
+                );
+            }
+            _ => return Err("unrecognized or duplicate command-line option".into()),
+        }
+    }
+    #[cfg(not(all(windows, feature = "tun-tcp")))]
+    let _ = (&wintun_dll, &wintun_helper);
+    Ok(ParsedCliOptions {
+        response,
+        root,
+        check,
+        execution,
+        system_proxy_reg_key,
+        dhcp_test_override,
+        mdns_test_override,
+        tun_args: WindowsTunCliArgs {
+            #[cfg(all(windows, feature = "tun-tcp"))]
+            wintun_dll,
+            #[cfg(all(windows, feature = "tun-tcp"))]
+            wintun_helper,
+        },
+    })
+}
+
+fn wait_for_cli_host_stop(shared: &SharedCliHost) -> Option<CoreReloadHost> {
+    let mut guard = shared
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if guard.shutdown_requested
+            || guard
+                .host
+                .as_ref()
+                .is_none_or(CoreReloadHost::is_active_finished)
+        {
+            return guard.host.take();
+        }
+        let (next_guard, _) = shared
+            .changed
+            .wait_timeout(guard, Duration::from_millis(25))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = next_guard;
+    }
+}
+
+fn run_cli_host(
+    shared: &Arc<SharedCliHost>,
+    core_started_at: Instant,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    let sighup_listener = match spawn_unix_sighup_listener(Arc::clone(shared)) {
+        Ok(listener) => listener,
+        Err(err) => {
+            if let Some(host) = shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .host
+                .take()
+            {
+                let _ = host.shutdown_and_take_control();
+            }
+            return Err(err.into());
+        }
+    };
+    let input_error = Arc::new(Mutex::new(None));
+    let input_shared = Arc::clone(shared);
+    let command_error = Arc::clone(&input_error);
+    // A blocked stdin reader must be allowed to outlive the Core in this process.
+    let _stdin = std::thread::Builder::new()
+        .name("weneed-core-stdin".into())
+        .spawn(move || read_commands(&input_shared, &command_error))?;
+
+    let host = wait_for_cli_host_stop(shared);
+    #[cfg(unix)]
+    sighup_listener.shutdown_and_join();
+    let (last_control, wait_res) = match host {
+        Some(host) => host.shutdown_and_take_control(),
+        None => (None, Ok(None)),
+    };
+    let report = wait_res?;
+    // Finish any command already in flight before publishing the terminal receipt.
+    let input_error = input_error
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    for line in weneed_runtime::h2_diag_observe::report_lines() {
+        eprintln!("H2_DIAG|{line}");
+    }
+    if let (Some(control), Some(report)) = (last_control, report) {
+        println!("{}", stop_receipt(&control, &report, core_started_at));
+        if !report.is_clean() {
+            return Err("Core stopped with runtime or cleanup failures".into());
+        }
+    }
+    if let Some(error) = input_error {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if print_cli_info(args.first().map(String::as_str)) {
+        return Ok(());
+    }
+    let (path, tail) = match args.as_slice() {
+        [flag, path, tail @ ..] if flag == "--config" => (path, tail),
+        [flag] if flag == "--config" => return Err("--config requires a path".into()),
+        [path, tail @ ..] => (path, tail),
+        [] => return Ok(()),
+    };
+    let opts = parse_cli_options(tail)?;
+    if let Some(reg_key) = &opts.system_proxy_reg_key {
+        weneed_runtime::set_process_default_registry_key(reg_key)
+            .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
+    }
+    if let Some(spec) = &opts.dhcp_test_override {
+        weneed_runtime::set_process_dhcp_test_override(spec)
+            .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
+    }
+    if let Some(ep) = &opts.mdns_test_override {
+        weneed_runtime::set_process_mdns_test_endpoint(ep)
+            .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
+    }
+    let path = std::path::absolute(Path::new(path))?;
+    if !opts.check {
+        let raw_cfg = std::fs::read_to_string(&path)?;
+        weneed_runtime::bootstrap_linux_userns_for_config_json(&raw_cfg)
+            .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
+    }
+    let (prepared, lifecycle, warnings) = prepare_from_file(
+        &path,
+        opts.response,
+        opts.root.as_deref(),
+        opts.execution,
+        &opts.tun_args,
+    )
+    .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    if opts.check {
+        let api_addrs: Vec<String> = prepared
+            .api_listener_addrs()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        drop(prepared);
+        println!(
+            "{}",
+            serde_json::json!({
+                "event":"GRPC_CORE_PREPARED",
+                "listeners_started":0,
+                "apiListenerAddrs": api_addrs
+            })
+        );
+        return Ok(());
+    }
+    let core_started_at = Instant::now();
+    let core = prepared.start()?;
+    let api_addrs = core.api_listener_addrs().to_vec();
+    let initial_bridge = core.control().api_bridge();
+    println!(
+        "Weneed Core running on {:?}; response policy: {:?}; press Enter to stop",
+        core.listener_addrs(),
+        opts.response
+    );
+    if !api_addrs.is_empty() {
+        println!("Weneed Core API listening on {api_addrs:?}");
+    }
+    let shared = Arc::new(SharedCliHost {
+        state: Mutex::new(CliState {
+            host: Some(CoreReloadHost::new(core, lifecycle)),
+            config_path: path,
+            response: opts.response,
+            root: opts.root,
+            execution: opts.execution,
+            tun_args: opts.tun_args,
+            shutdown_requested: false,
+        }),
+        changed: Condvar::new(),
+    });
+    if let Some(bridge) = initial_bridge {
+        bridge.set_reload_callback(Arc::new(CliApiReloadCallback {
+            shared: Arc::downgrade(&shared),
+        }));
+    }
+    run_cli_host(&shared, core_started_at)
+}
+
+fn read_commands(shared: &Arc<SharedCliHost>, input_error: &Mutex<Option<io::Error>>) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = io::stdin().read_line(&mut line);
+        let mut error = input_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active_done = shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .host
+            .as_ref()
+            .is_none_or(CoreReloadHost::is_active_finished);
+        if active_done {
+            return;
+        }
+        match read.and_then(|_| handle_command(shared, line.trim())) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(cause) => *error = Some(cause),
+        }
+        let mut guard = shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.shutdown_requested = true;
+        if let Some(control) = guard.host.as_ref().and_then(CoreReloadHost::active_control) {
+            control.request_shutdown();
+        }
+        shared.changed.notify_all();
+        return;
+    }
+}
+
+fn handle_select_command<'a>(
+    shared: &Arc<SharedCliHost>,
+    mut fields: impl Iterator<Item = &'a str>,
+) -> io::Result<bool> {
+    let Some(group_tag) = fields.next() else {
+        return Ok(false);
+    };
+    let Some(member_tag) = fields.next() else {
+        return Ok(false);
+    };
+    if fields.next().is_some() {
+        return Ok(false);
+    }
+    let control = shared
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .host
+        .as_ref()
+        .and_then(CoreReloadHost::active_control);
+    match control.map(|c| c.select_outbound_group(group_tag, member_tag)) {
+        Some(Ok(changed)) => {
+            writeln!(
+                io::stdout(),
+                "{}",
+                serde_json::json!({
+                    "event": "GROUP_SELECT",
+                    "ok": true,
+                    "changed": changed,
+                    "group": group_tag,
+                    "selected": member_tag
+                })
+            )?;
+        }
+        Some(Err(err)) => {
+            writeln!(
+                io::stdout(),
+                "{}",
+                serde_json::json!({
+                    "event": "GROUP_SELECT",
+                    "ok": false,
+                    "group": group_tag,
+                    "error": err.to_string()
+                })
+            )?;
+        }
+        None => return Ok(false),
+    }
+    io::stdout().flush()?;
+    Ok(true)
+}
+
+fn handle_mode_command<'a>(
+    shared: &Arc<SharedCliHost>,
+    mut fields: impl Iterator<Item = &'a str>,
+) -> io::Result<bool> {
+    let Some(mode_name) = fields.next() else {
+        return Ok(false);
+    };
+    if fields.next().is_some() {
+        return Ok(false);
+    }
+    let control = shared
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .host
+        .as_ref()
+        .and_then(CoreReloadHost::active_control);
+    match control.map(|c| c.select_route_mode(mode_name)) {
+        Some(Ok((canonical, changed))) => {
+            writeln!(
+                io::stdout(),
+                "{}",
+                serde_json::json!({
+                    "event": "ROUTE_MODE",
+                    "ok": true,
+                    "mode": canonical,
+                    "changed": changed
+                })
+            )?;
+        }
+        Some(Err(err)) => {
+            writeln!(
+                io::stdout(),
+                "{}",
+                serde_json::json!({
+                    "event": "ROUTE_MODE",
+                    "ok": false,
+                    "error": err.to_string()
+                })
+            )?;
+        }
+        None => return Ok(false),
+    }
+    io::stdout().flush()?;
+    Ok(true)
+}
+
+fn build_snapshot_groups(control: &CoreControl) -> Vec<serde_json::Value> {
+    control
+        .outbound_group_snapshots()
+        .into_iter()
+        .map(|g| {
+            let members: Vec<_> = g
+                .members
+                .into_iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "tag": m.tag,
+                        "healthy": m.healthy,
+                        "rttMs": m.last_rtt_ms,
+                        "failures": m.consecutive_failures,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "tag": g.tag,
+                "kind": g.kind.as_str(),
+                "selected": g.selected,
+                "supportsTcp": g.supports_tcp,
+                "supportsUdp": g.supports_udp,
+                "uiIcon": g.ui_icon,
+                "members": members,
+            })
+        })
+        .collect()
+}
+
+fn build_snapshot_servers(control: &CoreControl) -> Vec<serde_json::Value> {
+    control
+        .native_vless_server_snapshots()
+        .iter()
+        .map(|(index, server)| {
+            serde_json::json!({
+                "inbound_index": index,
+                "listener_alive": server.listener_alive,
+                "owner_alive": server.owner_alive,
+                "runtime_alive": server.runtime_alive,
+                "bridge_worker_alive": server.bridge_worker_alive,
+            })
+        })
+        .collect()
+}
+
+fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
+    let (control, reload_snap) = {
+        let mut guard = shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(host) = guard.host.as_mut() else {
+            return Ok(false);
+        };
+        let snap = host.snapshot();
+        let ctrl = host.active_control();
+        (ctrl, snap)
+    };
+    let Some(control) = control else {
+        return Ok(false);
+    };
+    let snapshot = control.native_raw_socks_snapshot();
+    #[cfg(feature = "transport-mkcp")]
+    let mkcp = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.mkcp)
+        .map(observations::mkcp);
+    #[cfg(not(feature = "transport-mkcp"))]
+    let mkcp = serde_json::Value::Null;
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    let quic = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.quic)
+        .map(observations::quic);
+    #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
+    let quic = serde_json::Value::Null;
+    let servers = build_snapshot_servers(&control);
+    let resource_reload = reload_snap.resource_reload;
+    let groups = build_snapshot_groups(&control);
+    let listener_addrs: Vec<String> = reload_snap
+        .listener_addrs
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let api_listener_addrs: Vec<String> = reload_snap
+        .api_listener_addrs
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let ntp = control.ntp_snapshot();
+    let route_mode = control.route_mode_snapshot();
+    writeln!(
+        io::stdout(),
+        "{}",
+        serde_json::json!({
+            "event":"GRPC_CORE_SNAPSHOT",
+            "configGen": reload_snap.config_gen,
+            "hasRuntimeMutations": reload_snap.has_runtime_mutations,
+            "drainingGenerations": reload_snap.draining_generations,
+            "listenerAddrs": listener_addrs,
+            "apiListenerAddrs": api_listener_addrs,
+            "groups": groups,
+            "routeMode": {
+                "configured": route_mode.configured, "modes": route_mode.modes,
+                "defaultMode": route_mode.default_mode, "activeMode": route_mode.active_mode,
+                "storeMode": route_mode.store_mode,
+            },
+            "ntp": {
+                "enabled": ntp.enabled, "synced": ntp.synced, "offsetMs": ntp.offset_ms,
+                "lastSyncUnixMs": ntp.last_sync_unix_ms, "lastRttMs": ntp.last_rtt_ms,
+                "syncCount": ntp.sync_count, "failureCount": ntp.failure_count,
+            },
+            "reports_completed":snapshot.as_ref().map(|snapshot|snapshot.reports_completed),
+            "active":snapshot.as_ref().map(|snapshot|snapshot.active),
+            "raw_io":snapshot.as_ref().map(|snapshot|snapshot.raw_io),
+            "servers":servers, "mkcp":mkcp, "quic":quic,
+            "resourceReload":{
+                "tlsAuthGen":resource_reload.tls_auth_gen,
+                "serverClientAuthGen":resource_reload.server_client_auth_gen,
+                "serverCertGen":resource_reload.server_cert_gen,
+                "hostsGen":resource_reload.hosts_gen,
+                "reloadSuccesses":resource_reload.reload_successes,
+                "reloadFailures":resource_reload.reload_failures,
+            },
+            "scope":"read-only counters; records not drained and lifecycle unchanged"
+        })
+    )?;
+    io::stdout().flush()?;
+    Ok(true)
+}
+
+fn handle_command(shared: &Arc<SharedCliHost>, command: &str) -> io::Result<bool> {
+    let mut fields = command.split_whitespace();
+    match fields.next() {
+        Some("stop-inbound") => {
+            let index = fields.next().and_then(|value| value.parse::<usize>().ok());
+            let index = index.filter(|_| fields.next().is_none());
+            let control = shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .host
+                .as_ref()
+                .and_then(CoreReloadHost::active_control);
+            let requested = index
+                .and_then(|i| control.map(|c| c.request_stop_vless_inbound(i)))
+                .unwrap_or(false);
+            writeln!(
+                io::stdout(),
+                "{}",
+                serde_json::json!({
+                    "event": "VLESS_INBOUND_STOP_REQUEST",
+                    "inbound_index": index,
+                    "requested": requested
+                })
+            )?;
+            io::stdout().flush()?;
+            Ok(true)
+        }
+        Some("select") => handle_select_command(shared, fields),
+        Some("mode") => handle_mode_command(shared, fields),
+        Some("mark-mutation") => {
+            if fields.next().is_some() {
+                return Ok(false);
+            }
+            let mut guard = shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let config_gen = guard
+                .host
+                .as_mut()
+                .map_or(0, CoreReloadHost::mark_runtime_mutation);
+            writeln!(
+                io::stdout(),
+                "{}",
+                serde_json::json!({
+                    "event": "CORE_MUTATION",
+                    "configGen": config_gen,
+                    "hasRuntimeMutations": true
+                })
+            )?;
+            io::stdout().flush()?;
+            Ok(true)
+        }
+        Some("reload") => match parse_reload_command(fields) {
+            ReloadParseOutcome::Request(req) => {
+                let mut out = io::stdout();
+                let handled = if req.is_default_signal_reload() {
+                    execute_signal_reload(shared, &mut out)?
+                } else {
+                    execute_core_reload(shared, req, &mut out)?
+                };
+                out.flush()?;
+                Ok(handled)
+            }
+            ReloadParseOutcome::InvalidExpectedGen => {
+                writeln!(
+                    io::stdout(),
+                    "{}",
+                    serde_json::json!({"event":"CORE_RELOAD","ok":false,"conflict":false,"error":"invalid expectedGen"})
+                )?;
+                io::stdout().flush()?;
+                Ok(true)
+            }
+            ReloadParseOutcome::Malformed => Ok(false),
+        },
+        Some("snapshot") => {
+            if fields.next().is_some() {
+                return Ok(false);
+            }
+            write_snapshot_command(shared)
+        }
+        None | Some(_) => Ok(false),
+    }
+}
+
+fn stop_receipt(
+    control: &CoreControl,
+    report: &CoreRunReport,
+    core_started_at: Instant,
+) -> serde_json::Value {
+    let records = control.drain_native_raw_socks_sessions();
+    // The runtime queue is already bounded. Serialize one metadata record at
+    // a time instead of allocating another aggregate history or payload log.
+    for record in &records {
+        println!("{}", observations::session(record));
+    }
+    let reality_records = records
+        .iter()
+        .map(|record| &record.report.io)
+        .filter(|io| {
+            io.security == Some(weneed_runtime::VlessRawSecurity::Reality)
+                && io.authenticated_at.is_some()
+        })
+        .collect::<Vec<_>>();
+    let mut observed_first_failures = std::collections::BTreeMap::<String, usize>::new();
+    for record in &records {
+        if let Some(failure) = record.report.io.first_failure {
+            *observed_first_failures
+                .entry(format!("{:?}/{:?}", failure.phase, failure.kind))
+                .or_default() += 1;
+        }
+    }
+    let server_raw = control.native_vless_server_snapshots().iter().map(|(index,s)|serde_json::json!({
+        "inbound_index":index,"active":s.active,"handshakes":s.handshakes,"raw_io":s.raw_io,"session_tasks":s.session_tasks,
+        "first_negotiated_alpn":s.first_negotiated_alpn.as_deref().map(|value| String::from_utf8_lossy(value)),
+        "different_alpn_selections":s.different_alpn_selections,
+        "tls13_handshakes":s.tls13_handshakes,"tls_handshake_failures":s.tls_handshake_failures,
+        "sessions_started":s.sessions_started,"sessions_completed":s.sessions_completed,"sessions_cancelled":s.sessions_cancelled,
+        "frontend_drain_timed_out":s.frontend_drain_timed_out,
+        "ws_closure":observations::server_ws(s,core_started_at),
+        "reserved_active":s.reserved_active,"reserved_handshakes":s.reserved_handshakes,"worker_threads":s.worker_threads,
+        "tasks_started":s.tasks_started,"tasks_finished":s.tasks_finished,"tasks_joined":s.tasks_joined,"tasks_aborted":s.tasks_aborted,"task_panics":s.task_panics,
+        "bridge_active":s.bridge_active,"bridge_queued":s.bridge_queued,"bridge_inflight":s.bridge_inflight,"bridge_worker_alive":s.bridge_worker_alive,
+        "raw_reads_pending":s.raw_reads_pending,"raw_writes_pending":s.raw_writes_pending,"raw_shutdowns_pending":s.raw_shutdowns_pending,
+        "encryption_connection_capacity":s.encryption_buffers.handshake_capacity+s.encryption_buffers.header_capacity+s.encryption_buffers.fill_capacity+s.encryption_buffers.facade_capacity+s.encryption_buffers.codec_capacity,
+        "encryption_facade_bytes":s.encryption_buffers.facade_bytes,
+        "encryption_one_rtt_handshakes":s.encryption_one_rtt_handshakes,
+        "encryption_zero_rtt_handshakes":s.encryption_zero_rtt_handshakes,
+        "encryption_direct_read_committed":s.encryption_direct_read_committed,
+        "encryption_direct_write_committed":s.encryption_direct_write_committed,
+        "encryption_direct_raw_read_bytes":s.encryption_direct_raw_read_bytes,
+        "encryption_direct_raw_write_accepted_bytes":s.encryption_direct_raw_write_accepted_bytes
+    })).collect::<Vec<_>>();
+    let pool = report.native_raw_socks().and_then(|raw|raw.snapshot.grpc).map(|grpc|serde_json::json!({
+        "physical_connections":grpc.physical_connections,"h2_connections_created":grpc.h2_connections_created,
+        "streams_opened":grpc.streams_opened,"active_streams":grpc.active_streams,
+        "parent_tasks_started":grpc.parent_tasks_started,"parent_tasks_joined":grpc.parent_tasks_joined,
+        "parent_tasks_finished":grpc.parent_tasks_finished,"parent_task_panics":grpc.parent_task_panics,
+        "pending_admission":grpc.pending_admission,"pending_stream_reservations":grpc.pending_stream_reservations,"buffered_wire_and_data_bytes":grpc.buffered_wire_and_data_bytes,
+        "pings_sent":grpc.pings_sent,"pings_acknowledged":grpc.pings_acknowledged,"read_progress_frames":grpc.read_progress_frames,
+        "keepalive_health_timeouts":grpc.keepalive_health_timeouts,"retained_probe_checks":grpc.retained_probe_checks
+    }));
+    #[cfg(feature = "transport-mkcp")]
+    let mkcp = report.native_raw_socks().and_then(|raw| raw.snapshot.mkcp).map(observations::mkcp);
+    #[cfg(not(feature = "transport-mkcp"))]
+    let mkcp = serde_json::Value::Null;
+    #[cfg(feature = "transport-xhttp")]
+    let xhttp_clients = observations::xhttp_clients(report);
+    #[cfg(not(feature = "transport-xhttp"))]
+    let xhttp_clients = serde_json::Value::Null;
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    let quic = report.native_raw_socks().and_then(|raw| raw.snapshot.quic).map(observations::quic);
+    #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
+    let quic = serde_json::Value::Null;
+    serde_json::json!({"event":"GRPC_CORE_STOP","state":format!("{:?}",report.terminal_state()),"mkcp":mkcp,
+        "quic":quic,
+        "runtime_failure":report.runtime_failure().map(|failure| format!("{failure:?}")),
+        "cleanup_failures":report.cleanup_failures().len(),"shutdown_bound_exceeded":report.shutdown_bound_exceeded(),"pool":pool,
+        "xhttp_clients":xhttp_clients,
+        "server":report.native_vless_server().map(server_receipt),"server_raw":server_raw,
+        "drained_records":records.len(),"observed_status_ok":records.iter().filter(|r|r.report.io.grpc_response_completion==Some(GrpcResponseCompletion::GrpcStatusOk)).count(),
+        "observed_legacy_missing_status":records.iter().filter(|r|r.report.io.grpc_response_completion==Some(GrpcResponseCompletion::LegacyMissingStatus)).count(),
+        "failed_records":records.iter().filter(|r|r.report.result.is_err()).count(),
+        "observed_first_failures":observed_first_failures,
+        "observed_ws_retirements":observations::retirement_counts(&records),
+        "observed_request_end":{
+            "local_end_submitted":records.iter().filter(|record|matches!(record.report.io.grpc_request_end,Some(weneed_runtime::GrpcRequestEnd::LocalEndSubmitted{..}))).count(),
+            "peer_stopped_after_complete_response":records.iter().filter(|record|matches!(record.report.io.grpc_request_end,Some(weneed_runtime::GrpcRequestEnd::PeerStoppedAfterCompleteResponse{..}))).count(),
+            "unobserved":records.iter().filter(|record|record.report.io.grpc_parent_generation.is_some()&&record.report.io.grpc_request_end.is_none()).count()
+        },
+        "observed_reality_carriers":{
+            "records":reality_records.len(),
+            "tls13":reality_records.iter().filter(|io|io.negotiated_tls_version==Some(0x0304)).count(),
+            "alpn_absent":reality_records.iter().filter(|io|io.negotiated_alpn_escaped.is_none()).count(),
+            "alpn_h2":reality_records.iter().filter(|io|io.negotiated_alpn_escaped.as_deref()==Some("h2")).count(),
+            "other_explicit_alpn":reality_records.iter().filter(|io|io.negotiated_alpn_escaped.as_deref().is_some_and(|value|value!="h2")).count(),
+            "scope":"drained authenticated RPC records sharing actual parent facts; not one new handshake per RPC"
+        },
+        "observed_encryption_handshake_modes":{
+            "one_rtt":records.iter().filter(|r|r.report.io.encryption_handshake_mode==Some(weneed_runtime::VlessRawEncryptionHandshake::OneRtt)).count(),
+            "zero_rtt":records.iter().filter(|r|r.report.io.encryption_handshake_mode==Some(weneed_runtime::VlessRawEncryptionHandshake::ZeroRtt)).count()
+        },
+        "observed_encryption_direct":{
+            "read_committed":records.iter().filter(|r|r.report.io.encryption_direct_read_committed).count(),
+            "write_committed":records.iter().filter(|r|r.report.io.encryption_direct_write_committed).count(),
+            "read_bytes":records.iter().map(|r|r.report.io.encryption_direct_read_bytes).sum::<u64>(),
+            "write_accepted_bytes":records.iter().map(|r|r.report.io.encryption_direct_write_accepted_bytes).sum::<u64>()
+        },
+        "records_dropped":report.native_raw_socks().map(|raw|raw.snapshot.records_dropped),
+        "observations_scope":"drained bounded records; parent authentication timestamps are shared parent facts"})
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct CliReloadRequest {
+    path_arg: Option<PathBuf>,
+    expected_gen: Option<u64>,
+    discard_mutations: bool,
+    is_signal_reload: bool,
+}
+
+impl CliReloadRequest {
+    const fn signal_default() -> Self {
+        Self {
+            path_arg: None,
+            expected_gen: None,
+            discard_mutations: false,
+            is_signal_reload: true,
+        }
+    }
+
+    const fn is_default_signal_reload(&self) -> bool {
+        self.is_signal_reload
+            && self.path_arg.is_none()
+            && self.expected_gen.is_none()
+            && !self.discard_mutations
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum ReloadParseOutcome {
+    Request(CliReloadRequest),
+    InvalidExpectedGen,
+    Malformed,
+}
+
+fn parse_reload_command<'a>(fields: impl Iterator<Item = &'a str>) -> ReloadParseOutcome {
+    let mut path_arg: Option<PathBuf> = None;
+    let mut expected_gen: Option<u64> = None;
+    let mut discard_mutations = false;
+    let mut is_signal_reload = false;
+    for tok in fields {
+        if let Some(val) = tok.strip_prefix("expectedGen=") {
+            if let Ok(parsed) = val.parse::<u64>() {
+                expected_gen = Some(parsed);
+            } else {
+                return ReloadParseOutcome::InvalidExpectedGen;
+            }
+        } else if tok == "discardMutations" {
+            discard_mutations = true;
+        } else if tok == "signal" {
+            is_signal_reload = true;
+        } else if path_arg.is_none() {
+            path_arg = Some(PathBuf::from(tok));
+        } else {
+            return ReloadParseOutcome::Malformed;
+        }
+    }
+    ReloadParseOutcome::Request(CliReloadRequest {
+        path_arg,
+        expected_gen,
+        discard_mutations,
+        is_signal_reload,
+    })
+}
+
+#[cfg(unix)]
+struct UnixSighupListener {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl UnixSighupListener {
+    fn shutdown_and_join(mut self) {
+        self.stop_and_join();
+    }
+
+    fn stop_and_join(&mut self) {
+        let _ = self.stop_tx.send(true);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixSighupListener {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+#[cfg(unix)]
+fn spawn_unix_sighup_listener(shared: Arc<SharedCliHost>) -> io::Result<UnixSighupListener> {
+    spawn_unix_sighup_listener_with(move || {
+        let mut out = io::stdout();
+        let handled = execute_signal_reload(&shared, &mut out)?;
+        out.flush()?;
+        Ok(handled)
+    })
+}
+
+#[cfg(unix)]
+fn spawn_unix_sighup_listener_with<F>(mut on_signal: F) -> io::Result<UnixSighupListener>
+where
+    F: FnMut() -> io::Result<bool> + Send + 'static,
+{
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+    let join = std::thread::Builder::new()
+        .name("weneed-core-sighup".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            let mut sighup = {
+                let _enter = rt.enter();
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+                    Ok(sig) => sig,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                }
+            };
+            let _ = ready_tx.send(Ok(()));
+
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let should_reload = rt.block_on(async {
+                    if *stop_rx.borrow_and_update() {
+                        return false;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => false,
+                        sig = sighup.recv() => sig.is_some(),
+                    }
+                });
+                if !should_reload {
+                    break;
+                }
+                // Run synchronous reload OUTSIDE `rt.block_on(...)` so `CoreReloadHost::reload_with`
+                // starting or dropping inner Tokio runtimes never panics with nested-runtime errors.
+                match on_signal() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(err) => {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "weneed-core SIGHUP reload output error: {err}"
+                        );
+                    }
+                }
+            }
+        })?;
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(UnixSighupListener {
+            stop_tx,
+            join: Some(join),
+        }),
+        Ok(Err(err)) => {
+            let _ = join.join();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = join.join();
+            Err(io::Error::other(
+                "weneed-core-sighup thread exited before registering SIGHUP",
+            ))
+        }
+    }
+}
+
+/// Signal-triggered hot-reload entry point (`is_signal_reload = true`: reloads from the active
+/// config path, emitting a high-visibility warning and `/events` notice if unsynchronized
+/// runtime mutations are overwritten).
+///
+/// On Unix (`#[cfg(unix)]`), [`spawn_unix_sighup_listener`] registers a real OS `SIGHUP`
+/// listener via `tokio::signal::unix::signal(SignalKind::hangup())` and invokes this hook
+/// outside the signal runtime's `block_on` scope. On all platforms (including Windows),
+/// stdin `reload ... signal` routes through this same hook.
+fn execute_signal_reload(shared: &Arc<SharedCliHost>, out: &mut dyn io::Write) -> io::Result<bool> {
+    execute_core_reload(shared, CliReloadRequest::signal_default(), out)
+}
+
+fn execute_core_reload(
+    shared: &Arc<SharedCliHost>,
+    req: CliReloadRequest,
+    out: &mut dyn io::Write,
+) -> io::Result<bool> {
+    let mut guard = shared
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let target_path = req.path_arg.unwrap_or_else(|| guard.config_path.clone());
+    let response = guard.response;
+    let root = guard.root.clone();
+    let execution = guard.execution;
+    let tun_args = guard.tun_args.clone();
+    let Some(host) = guard.host.as_mut() else {
+        return Ok(false);
+    };
+    let mut warnings_out = Vec::new();
+    let mut load_err_msg: Option<String> = None;
+    let res = host.reload_with(
+        CoreReloadOptions {
+            expected_config_gen: req.expected_gen,
+            discard_runtime_mutations: req.discard_mutations,
+            is_signal_reload: req.is_signal_reload,
+        },
+        || match prepare_from_file(&target_path, response, root.as_deref(), execution, &tun_args) {
+            Ok((plan, lc, warns)) => {
+                warnings_out = warns;
+                Ok((plan, lc))
+            }
+            Err(msg) => {
+                load_err_msg = Some(msg);
+                Err(CorePrepareError::NoInbounds)
+            }
+        },
+    );
+    for w in warnings_out {
+        eprintln!("{w}");
+    }
+    match res {
+        Ok(snap) => {
+            if let Some(ctrl) = host.active_control()
+                && let Some(bridge) = ctrl.api_bridge()
+            {
+                bridge.set_reload_callback(Arc::new(CliApiReloadCallback {
+                    shared: Arc::downgrade(shared),
+                }));
+            }
+            guard.config_path = target_path;
+            let addrs: Vec<String> = snap
+                .listener_addrs
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let api_addrs: Vec<String> = snap
+                .api_listener_addrs
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({
+                    "event": "CORE_RELOAD",
+                    "ok": true,
+                    "configGen": snap.config_gen,
+                    "hasRuntimeMutations": snap.has_runtime_mutations,
+                    "drainingGenerations": snap.draining_generations,
+                    "listenerAddrs": addrs,
+                    "apiListenerAddrs": api_addrs
+                })
+            )?;
+        }
+        Err(err) => {
+            let conflict = matches!(err, CoreReloadError::Conflict { .. });
+            let current_gen = host.current_config_gen();
+            let has_mut = host.has_runtime_mutations();
+            let err_str = load_err_msg.unwrap_or_else(|| err.to_string());
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({
+                    "event": "CORE_RELOAD",
+                    "ok": false,
+                    "conflict": conflict,
+                    "configGen": current_gen,
+                    "hasRuntimeMutations": has_mut,
+                    "error": err_str
+                })
+            )?;
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod cli_signal_reload_tests {
+    use super::*;
+
+    #[test]
+    fn socks_execution_accepts_current_modes_and_rejects_retired_xhttp_modes() {
+        for (value, mode) in [
+            ("sync", CoreSocksExecutionMode::Sync),
+            ("native-raw", CoreSocksExecutionMode::NativeVlessRawExperimental),
+            ("native-raw-server", CoreSocksExecutionMode::NativeVlessRawServerExperimental),
+        ] {
+            assert_eq!(socks_execution(Some(value)).unwrap(), mode);
+        }
+        for retired in ["native-h1", "native-h2"] {
+            assert!(socks_execution(Some(retired)).is_err());
+        }
+    }
+
+    fn minimal_native_socks_json(port: u16) -> String {
+        serde_json::json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": "socks-in",
+                "protocol": "socks",
+                "listen": {"address": "127.0.0.1", "port": port},
+                "settings": {"versions": ["5"], "udpRelay": false}
+            }],
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {"final": "direct"}
+        })
+        .to_string()
+    }
+
+    fn alloc_free_port() -> u16 {
+        let sock = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        sock.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn parse_reload_command_handles_signal_flags_and_rejects_malformed_inputs() {
+        // Positive: default signal reload routes to signal_default().
+        let parsed_sig = parse_reload_command(["signal"].into_iter());
+        assert_eq!(
+            parsed_sig,
+            ReloadParseOutcome::Request(CliReloadRequest::signal_default())
+        );
+        if let ReloadParseOutcome::Request(req) = parsed_sig {
+            assert!(req.is_default_signal_reload());
+        }
+
+        // Positive: full reload with path, expectedGen, discardMutations, and signal.
+        let parsed_full = parse_reload_command(
+            ["/tmp/next.json", "expectedGen=4", "discardMutations", "signal"].into_iter(),
+        );
+        assert_eq!(
+            parsed_full,
+            ReloadParseOutcome::Request(CliReloadRequest {
+                path_arg: Some(PathBuf::from("/tmp/next.json")),
+                expected_gen: Some(4),
+                discard_mutations: true,
+                is_signal_reload: true,
+            })
+        );
+
+        // Negative: non-numeric expectedGen returns InvalidExpectedGen.
+        assert_eq!(
+            parse_reload_command(["expectedGen=notanumber"].into_iter()),
+            ReloadParseOutcome::InvalidExpectedGen
+        );
+
+        // Negative: second positional path token is rejected as Malformed.
+        assert_eq!(
+            parse_reload_command(["/tmp/a.json", "/tmp/b.json"].into_iter()),
+            ReloadParseOutcome::Malformed
+        );
+    }
+
+    #[test]
+    fn execute_signal_reload_succeeds_and_protects_runtime_mutations_without_discard() {
+        let dir = std::env::temp_dir().join(format!(
+            "weneed-cli-signal-reload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        let bad_path = dir.join("bad.json");
+        let port1 = alloc_free_port();
+        let port2 = alloc_free_port();
+        let port3 = alloc_free_port();
+        std::fs::write(&cfg_path, minimal_native_socks_json(port1)).unwrap();
+        std::fs::write(&bad_path, "{ not valid json").unwrap();
+
+        let tun_args = WindowsTunCliArgs::default();
+        let (prepared, lifecycle, _warns) = prepare_from_file(
+            &cfg_path,
+            GrpcResponsePolicy::Strict,
+            None,
+            None,
+            &tun_args,
+        )
+        .unwrap();
+        let core = prepared.start().unwrap();
+        let shared = Arc::new(SharedCliHost {
+            state: Mutex::new(CliState {
+                host: Some(CoreReloadHost::new(core, lifecycle)),
+                config_path: cfg_path.clone(),
+                response: GrpcResponsePolicy::Strict,
+                root: None,
+                execution: None,
+                tun_args,
+                shutdown_requested: false,
+            }),
+            changed: Condvar::new(),
+        });
+
+        // Positive: signal reload succeeds and advances configGen from 1 to 2.
+        std::fs::write(&cfg_path, minimal_native_socks_json(port2)).unwrap();
+        let mut out = Vec::new();
+        assert!(execute_signal_reload(&shared, &mut out).unwrap());
+        let ev1: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(ev1["event"], "CORE_RELOAD");
+        assert_eq!(ev1["ok"], true);
+        assert_eq!(ev1["configGen"], 2);
+
+        // Negative: after a runtime mutation, non-signal reload without discardMutations returns conflict=true.
+        {
+            let mut guard = shared.state.lock().unwrap();
+            let gen_id = guard.host.as_mut().unwrap().mark_runtime_mutation();
+            assert_eq!(gen_id, 3);
+        }
+        std::fs::write(&cfg_path, minimal_native_socks_json(port3)).unwrap();
+        out.clear();
+        assert!(
+            execute_core_reload(
+                &shared,
+                CliReloadRequest {
+                    path_arg: None,
+                    expected_gen: None,
+                    discard_mutations: false,
+                    is_signal_reload: false,
+                },
+                &mut out,
+            )
+            .unwrap()
+        );
+        let ev2: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(ev2["ok"], false);
+        assert_eq!(ev2["conflict"], true);
+        assert_eq!(ev2["configGen"], 3);
+        assert_eq!(ev2["hasRuntimeMutations"], true);
+
+        // Positive: signal reload (`is_signal_reload = true`) overwrites unsynchronized runtime
+        // mutations (with warning), clears hasRuntimeMutations, and advances configGen to 4.
+        out.clear();
+        assert!(execute_signal_reload(&shared, &mut out).unwrap());
+        let ev3: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(ev3["ok"], true);
+        assert_eq!(ev3["configGen"], 4);
+        assert_eq!(ev3["hasRuntimeMutations"], false);
+
+        // Negative: reloading an invalid JSON config fails gracefully and preserves live generation 4.
+        out.clear();
+        assert!(
+            execute_core_reload(
+                &shared,
+                CliReloadRequest {
+                    path_arg: Some(bad_path.clone()),
+                    expected_gen: None,
+                    discard_mutations: false,
+                    is_signal_reload: false,
+                },
+                &mut out,
+            )
+            .unwrap()
+        );
+        let ev4: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(ev4["ok"], false);
+        assert_eq!(ev4["conflict"], false);
+        assert_eq!(ev4["configGen"], 4);
+
+        // Clean shutdown: taking host causes subsequent signal reload attempts to return Ok(false).
+        let host = shared.state.lock().unwrap().host.take().unwrap();
+        out.clear();
+        assert!(!execute_signal_reload(&shared, &mut out).unwrap());
+        assert_eq!(out, b"");
+
+        let _ = host.shutdown_and_take_control();
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&bad_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn cli_prepare_from_file_reports_legacy_fields_as_unsupported() {
+        let dir = std::env::temp_dir().join(format!(
+            "weneed-cli-legacy-reject-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let legacy_path = dir.join("legacy.json");
+        let legacy_json = r#"{
+            "inbounds": [{"listen": "127.0.0.1", "port": 10808, "protocol": "socks", "tag": "in"}],
+            "outbounds": [{"protocol": "freedom", "tag": "direct"}]
+        }"#;
+        std::fs::write(&legacy_path, legacy_json).unwrap();
+
+        let tun_args = WindowsTunCliArgs::default();
+        let err = match prepare_from_file(
+            &legacy_path,
+            GrpcResponsePolicy::Strict,
+            None,
+            None,
+            &tun_args,
+        ) {
+            Ok(_) => panic!("CLI must reject retired legacy compatibility JSON"),
+            Err(err) => err,
+        };
+        let diagnostic = load_core_config_json_at(legacy_json, &dir).unwrap_err();
+        assert_eq!(diagnostic.path(), "$.inbounds");
+        assert!(matches!(
+            diagnostic.kind(),
+            weneed_config_adapter::ConfigErrorKind::UnsupportedField { field } if field == "inbounds"
+        ));
+        assert_eq!(err, diagnostic.to_string());
+
+        let _ = std::fs::remove_file(&legacy_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    static UNIX_SIGHUP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_sighup_listener_registers_and_shuts_down_cleanly() {
+        let _serial = UNIX_SIGHUP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // Explicit shutdown_and_join() terminates and joins the listener thread cleanly.
+        let listener = spawn_unix_sighup_listener_with(|| Ok(true)).unwrap();
+        listener.shutdown_and_join();
+
+        // Dropping the listener also wakes stop_tx and joins cleanly via Drop.
+        let dropped_listener = spawn_unix_sighup_listener_with(|| Ok(true)).unwrap();
+        drop(dropped_listener);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_sighup_listener_delivers_real_sighup_and_reloads_outside_tokio_rt() {
+        let _serial = UNIX_SIGHUP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let dir = std::env::temp_dir().join(format!(
+            "weneed-cli-unix-sighup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        let port1 = alloc_free_port();
+        let port2 = alloc_free_port();
+        std::fs::write(&cfg_path, minimal_native_socks_json(port1)).unwrap();
+
+        let tun_args = WindowsTunCliArgs::default();
+        let (prepared, lifecycle, _warns) = prepare_from_file(
+            &cfg_path,
+            GrpcResponsePolicy::Strict,
+            None,
+            None,
+            &tun_args,
+        )
+        .unwrap();
+        let core = prepared.start().unwrap();
+        let shared = Arc::new(SharedCliHost {
+            state: Mutex::new(CliState {
+                host: Some(CoreReloadHost::new(core, lifecycle)),
+                config_path: cfg_path.clone(),
+                response: GrpcResponsePolicy::Strict,
+                root: None,
+                execution: None,
+                tun_args,
+                shutdown_requested: false,
+            }),
+            changed: Condvar::new(),
+        });
+
+        // Update on-disk config to port2 before sending real SIGHUP.
+        std::fs::write(&cfg_path, minimal_native_socks_json(port2)).unwrap();
+
+        let reload_signal = Arc::new((Mutex::new((0usize, Vec::<u8>::new(), false)), Condvar::new()));
+        let cb_signal = Arc::clone(&reload_signal);
+        let cb_shared = Arc::clone(&shared);
+        let listener = spawn_unix_sighup_listener_with(move || {
+            let outside_tokio_rt = tokio::runtime::Handle::try_current().is_err();
+            let mut local_out = Vec::new();
+            let handled = execute_signal_reload(&cb_shared, &mut local_out)?;
+            let (lock, cv) = &*cb_signal;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.0 += 1;
+            state.1 = local_out;
+            state.2 = outside_tokio_rt;
+            cv.notify_all();
+            Ok(handled)
+        })
+        .unwrap();
+
+        // Deliver a real OS SIGHUP to this process via the standard kill utility.
+        let pid = std::process::id().to_string();
+        let status = std::process::Command::new("kill")
+            .args(["-HUP", &pid])
+            .status()
+            .expect("invoke kill -HUP");
+        assert!(status.success(), "kill -HUP exited with {status}");
+
+        let (count, out_bytes, outside_tokio_rt) = {
+            let (lock, cv) = &*reload_signal;
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (guard, _) = cv
+                .wait_timeout_while(guard, Duration::from_secs(5), |s| s.0 == 0)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.0, guard.1.clone(), guard.2)
+        };
+        assert!(count >= 1, "expected SIGHUP listener to invoke reload");
+        assert!(
+            outside_tokio_rt,
+            "SIGHUP reload callback must run outside Tokio runtime context"
+        );
+        let ev: serde_json::Value = serde_json::from_slice(&out_bytes).unwrap();
+        assert_eq!(ev["event"], "CORE_RELOAD");
+        assert_eq!(ev["ok"], true);
+        assert_eq!(ev["configGen"], 2);
+
+        listener.shutdown_and_join();
+
+        let host = shared.state.lock().unwrap().host.take().unwrap();
+        let _ = host.shutdown_and_take_control();
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+}

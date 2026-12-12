@@ -1,0 +1,137 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+use std::borrow::Cow;
+use std::ops::Range;
+
+use super::NativeDnsIpStrategy;
+
+/// Validated SVCB or HTTPS RDATA and the positions of its address hints.
+pub struct DnsSvcbRecord<'a> {
+    wire: &'a [u8],
+    service_mode: bool,
+    mandatory: &'a [u8],
+    ipv4_hint: Option<Range<usize>>,
+    ipv6_hint: Option<Range<usize>>,
+}
+
+impl<'a> DnsSvcbRecord<'a> {
+    /// Parses uncompressed RDATA and validates the ordered `SvcParam` list.
+    #[must_use]
+    pub fn parse(wire: &'a [u8]) -> Option<Self> {
+        let service_mode = word(wire, 0)? != 0;
+        let mut offset = target_end(wire)?;
+        let mut mandatory = &[][..];
+        let mut ipv4_hint = None;
+        let mut ipv6_hint = None;
+        let mut keys = Vec::new();
+        while offset < wire.len() {
+            let key = word(wire, offset)?;
+            let length = usize::from(word(wire, offset + 2)?);
+            if key == u16::MAX || keys.last().is_some_and(|previous| *previous >= key) {
+                return None;
+            }
+            let end = offset + 4 + length;
+            let value = wire.get(offset + 4..end)?;
+            match key {
+                0 if length > 0 && length % 2 == 0 => mandatory = value,
+                1 if valid_alpn(value) => {}
+                2 if value.is_empty() => {}
+                3 if length == 2 => {}
+                4 if length > 0 && length % 4 == 0 => ipv4_hint = Some(offset..end),
+                6 if length > 0 && length % 16 == 0 => ipv6_hint = Some(offset..end),
+                0..=4 | 6 => return None,
+                _ => {}
+            }
+            keys.push(key);
+            offset = end;
+        }
+        if keys.contains(&2) && !keys.contains(&1) {
+            return None;
+        }
+        let mut previous = 0;
+        for &pair in mandatory.as_chunks::<2>().0 {
+            let key = u16::from_be_bytes(pair);
+            if key <= previous || keys.binary_search(&key).is_err() {
+                return None;
+            }
+            previous = key;
+        }
+        Some(Self {
+            wire,
+            service_mode,
+            mandatory,
+            ipv4_hint,
+            ipv6_hint,
+        })
+    }
+
+    /// Applies the output address family policy. A missing value means that a
+    /// mandatory hint would have been removed, so the whole record is omitted.
+    #[must_use]
+    pub fn project(self, strategy: NativeDnsIpStrategy) -> Option<Cow<'a, [u8]>> {
+        if !self.service_mode {
+            return Some(Cow::Borrowed(self.wire));
+        }
+        let hint = match strategy {
+            NativeDnsIpStrategy::Ipv4Only => self.ipv6_hint.map(|range| (6, range)),
+            NativeDnsIpStrategy::Ipv6Only => self.ipv4_hint.map(|range| (4, range)),
+            _ => None,
+        };
+        let Some((key, range)) = hint else {
+            return Some(Cow::Borrowed(self.wire));
+        };
+        if self
+            .mandatory
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|&pair| u16::from_be_bytes(pair) == key)
+        {
+            return None;
+        }
+        let prefix = self.wire.get(..range.start)?;
+        let suffix = self.wire.get(range.end..)?;
+        let mut projected = Vec::with_capacity(self.wire.len() - range.len());
+        projected.extend_from_slice(prefix);
+        projected.extend_from_slice(suffix);
+        Some(Cow::Owned(projected))
+    }
+}
+
+fn word(wire: &[u8], index: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(
+        wire.get(index..index + 2)?.try_into().ok()?,
+    ))
+}
+
+fn target_end(wire: &[u8]) -> Option<usize> {
+    let mut position = 2;
+    loop {
+        let label = usize::from(*wire.get(position)?);
+        position += 1;
+        if label == 0 {
+            return Some(position);
+        }
+        if label > 63 || position + label >= 257 {
+            return None;
+        }
+        position += label;
+    }
+}
+
+fn valid_alpn(mut wire: &[u8]) -> bool {
+    if wire.is_empty() {
+        return false;
+    }
+    while let Some((&length, next)) = wire.split_first() {
+        if length == 0 {
+            return false;
+        }
+        let Some(tail) = next.get(usize::from(length)..) else {
+            return false;
+        };
+        wire = tail;
+    }
+    true
+}

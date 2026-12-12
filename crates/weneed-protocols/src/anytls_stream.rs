@@ -1,0 +1,374 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! One logical `AnyTLS` stream adapted to the shared native SOCKS relay.
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use tokio::sync::mpsc;
+
+use crate::anytls_client::{AnyTlsSessionInner, io_error};
+use crate::native_socks_transport::{
+    CaptureNativeWrite, NativeSocksRead, NativeSocksWrite,
+    NativeStreamingWrite, StreamingRelayReport,
+};
+use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
+use crate::vless_raw_io::VlessRawUploadEnd;
+use crate::vless_raw_state::{RawCounters, RawSessionFacts};
+
+#[derive(Clone, Copy)]
+pub struct StreamTerminal {
+    pub remote_fin: bool,
+    pub error: Option<io::ErrorKind>,
+}
+
+/// State shared by the directional relay halves and the physical session owner.
+/// Every transition is idempotent; queued inbound bytes remain readable before
+/// the terminal is observed by the reader.
+pub struct AnyTlsStreamControl {
+    pub sid: u32,
+    session: Arc<AnyTlsSessionInner>,
+    pub facts: Arc<RawSessionFacts>,
+    counters: Arc<RawCounters>,
+    closed: AtomicBool,
+    active_released: AtomicBool,
+    retirement: AtomicU8,
+    fin_sent: AtomicBool,
+    terminal: Mutex<Option<StreamTerminal>>,
+}
+
+impl AnyTlsStreamControl {
+    pub fn new(
+        sid: u32,
+        session: Arc<AnyTlsSessionInner>,
+        facts: Arc<RawSessionFacts>,
+        counters: Arc<RawCounters>,
+    ) -> Self {
+        Self {
+            sid,
+            session,
+            facts,
+            counters,
+            closed: AtomicBool::new(false),
+            active_released: AtomicBool::new(false),
+            retirement: AtomicU8::new(0),
+            fin_sent: AtomicBool::new(false),
+            terminal: Mutex::new(None),
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn remote_closed(&self) -> bool {
+        self.terminal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|terminal| terminal.remote_fin)
+    }
+
+    pub fn terminal_error(&self) -> Option<io::ErrorKind> {
+        self.terminal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .and_then(|terminal| terminal.error)
+    }
+
+    pub fn try_mark_fin(&self) -> bool {
+        !self.fin_sent.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn mark_borrowed(&self) {
+        self.retirement.store(1, Ordering::Release);
+    }
+
+    fn retire(&self, flag: u8) {
+        // One atomic modification order prevents both concurrent retirements
+        // from missing each other. Bit0 is the borrow, bit1 the caller, bit2 IO.
+        let complete = self.retirement.fetch_or(flag, Ordering::AcqRel) | flag;
+        if complete & 7 == 7 && self.retirement.fetch_and(!1, Ordering::AcqRel) & 1 != 0 {
+            self.session.release_borrow(self.sid);
+        }
+    }
+
+    pub fn owner_retired(&self) {
+        self.retire(2);
+    }
+
+    pub fn wire_retired(&self) {
+        self.retire(4);
+    }
+
+    /// Closes only this logical stream. Session-wide shutdown never synthesizes
+    /// a FIN for each stream, and a received FIN never triggers a FIN reply.
+    pub fn terminate(&self, remote_fin: bool, error: Option<io::ErrorKind>) {
+        {
+            let mut terminal = self
+                .terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.closed.load(Ordering::Acquire) {
+                *terminal = Some(StreamTerminal { remote_fin, error });
+                self.closed.store(true, Ordering::Release);
+            }
+        }
+        if !self.active_released.swap(true, Ordering::AcqRel) {
+            self.session.stream_closed();
+        }
+        if remote_fin || self.session.is_closed() {
+            self.wire_retired();
+        }
+    }
+}
+
+pub struct AnyTlsUploadReady {
+    pub reader: AnyTlsStreamReader,
+    pub writer: AnyTlsStreamWriter,
+    network_lease_id: Option<u64>,
+}
+
+impl AnyTlsUploadReady {
+    pub fn new(
+        control: Arc<AnyTlsStreamControl>,
+        inbound: mpsc::Receiver<Vec<u8>>,
+        network_lease_id: Option<u64>,
+    ) -> Self {
+        let session_id = format!("anytls-{}-{}", control.session.seq(), control.sid);
+        Self {
+            reader: AnyTlsStreamReader {
+                control: Arc::clone(&control),
+                inbound,
+                pending: Vec::new(),
+                offset: 0,
+            },
+            writer: AnyTlsStreamWriter {
+                control,
+                session_id,
+                finished_upload: None,
+                closed: false,
+            },
+            network_lease_id,
+        }
+    }
+
+    #[must_use]
+    pub const fn network_lease_id(&self) -> Option<u64> {
+        self.network_lease_id
+    }
+}
+
+pub struct AnyTlsStreamReader {
+    control: Arc<AnyTlsStreamControl>,
+    inbound: mpsc::Receiver<Vec<u8>>,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+impl NativeSocksRead for AnyTlsStreamReader {
+    async fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if let Some(remaining) = self.pending.get(self.offset..)
+                && !remaining.is_empty()
+            {
+                let count = remaining.len().min(output.len());
+                if let (Some(dst), Some(src)) = (output.get_mut(..count), remaining.get(..count)) {
+                    dst.copy_from_slice(src);
+                }
+                self.offset += count;
+                if self.offset == self.pending.len() {
+                    self.pending.clear();
+                    self.offset = 0;
+                }
+                self.control.facts.update(|state| {
+                    state.payload_read_bytes += count as u64;
+                });
+                return Ok(count);
+            }
+            self.pending.clear();
+            self.offset = 0;
+            let received =
+                crate::vless_raw_io::observed(self.inbound.recv(), &self.control.counters.reads)
+                    .await;
+            match received {
+                Some(frame) if frame.is_empty() => {}
+                Some(frame) => self.pending = frame,
+                None => {
+                    return match self.control.terminal_error() {
+                        Some(kind) => Err(kind.into()),
+                        None => Ok(0),
+                    };
+                }
+            }
+        }
+    }
+}
+
+pub struct AnyTlsStreamWriter {
+    control: Arc<AnyTlsStreamControl>,
+    session_id: String,
+    finished_upload: Option<VlessRawUploadEnd>,
+    closed: bool,
+}
+
+impl AnyTlsStreamWriter {
+    fn closed_observation(&mut self) -> VlessRawUploadEnd {
+        *self
+            .finished_upload
+            .get_or_insert_with(|| VlessRawUploadEnd::AnyTlsStreamClosed { at: Instant::now() })
+    }
+
+    async fn send_fin(&mut self) -> io::Result<VlessRawUploadEnd> {
+        if let Some(observation) = self.finished_upload {
+            return Ok(observation);
+        }
+        if self.control.remote_closed()
+            || self.control.is_closed()
+            || self.control.session.is_closed()
+        {
+            return Ok(self.closed_observation());
+        }
+        let result = self
+            .control
+            .session
+            .close_stream(self.control.sid, &self.control.facts)
+            .await;
+        match result {
+            Ok(()) => {
+                let at = Instant::now();
+                self.control
+                    .facts
+                    .update(|state| state.write_shutdown_at = Some(at));
+                let observation = VlessRawUploadEnd::AnyTlsStreamClosed { at };
+                self.finished_upload = Some(observation);
+                Ok(observation)
+            }
+            Err(failure) => {
+                self.control.facts.fail(failure);
+                Err(io_error(failure))
+            }
+        }
+    }
+}
+
+impl NativeSocksWrite for AnyTlsStreamWriter {
+    fn session_id(&self) -> Option<&str> {
+        Some(&self.session_id)
+    }
+
+    async fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        if input.is_empty() {
+            return Ok(0);
+        }
+        if self.closed || self.control.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if self.control.session.is_closed() || self.control.facts.cancellation.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.control.facts.update(|state| {
+            state.payload_write_uncertain_bytes = Some(input.len());
+        });
+        let result = self
+            .control
+            .session
+            .write_stream(self.control.sid, input.to_vec(), &self.control.facts)
+            .await;
+        match result {
+            Ok(()) => {
+                self.control.facts.update(|state| {
+                    state.payload_write_accepted_bytes += input.len() as u64;
+                    state.payload_write_uncertain_bytes = None;
+                    if state.first_payload_write_at.is_none() {
+                        state.first_payload_write_at = Some(Instant::now());
+                    }
+                });
+                Ok(input.len())
+            }
+            Err(failure) => {
+                self.control.facts.fail(failure);
+                Err(io_error(failure))
+            }
+        }
+    }
+
+
+    async fn close_session(&mut self) -> io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        let result = self.send_fin().await.map(|_| ());
+        self.closed = true;
+        if result.is_err() {
+            self.control.session.poison(
+                crate::vless_raw_state::VlessRawPhase::Shutdown,
+                crate::vless_raw_state::VlessRawFailureKind::Cancelled,
+            );
+        }
+        self.control.owner_retired();
+        result
+    }
+
+    fn abort_session(&self) {
+        self.control.facts.cancellation.cancel();
+        self.control.session.abort_borrower(self.control.sid);
+    }
+}
+
+impl NativeStreamingWrite for AnyTlsStreamWriter {
+    type EndObservation = VlessRawUploadEnd;
+
+    fn whole_connection_close(&self) -> bool {
+        true
+    }
+
+    fn response_end_stops_upload(&self) -> bool {
+        true
+    }
+
+    async fn finish_upload(&mut self) -> io::Result<VlessRawUploadEnd> {
+        self.send_fin().await
+    }
+}
+
+impl Drop for AnyTlsStreamWriter {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.control.session.drop_stream(self.control.sid);
+            self.control.owner_retired();
+        }
+    }
+}
+
+impl CaptureNativeWrite<AnyTlsStreamWriter> for AsyncRawSocksSessionReport {
+    fn capture_write(
+        &mut self,
+        writer: &AnyTlsStreamWriter,
+        admitted_at: Instant,
+    ) -> Option<Instant> {
+        self.io = writer.control.facts.snapshot();
+        if let Some(at) = self.io.first_payload_write_at {
+            self.timings.first_upload_submitted = Some(at.saturating_duration_since(admitted_at));
+        }
+        self.io.first_payload_write_at
+    }
+}
+
+impl StreamingRelayReport<AnyTlsStreamWriter> for AsyncRawSocksSessionReport {
+    fn upload_eof(&mut self, at: Instant, admitted_at: Instant) {
+        self.upload_eof = Some(at.saturating_duration_since(admitted_at));
+    }
+
+    fn upload_finished(&mut self, observation: VlessRawUploadEnd, _admitted_at: Instant) {
+        self.upload_end = Some(observation);
+    }
+
+    fn streaming_closed() -> Self::End {
+        Self::End::DirectionsClosed
+    }
+}

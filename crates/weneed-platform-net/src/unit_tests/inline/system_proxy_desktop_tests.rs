@@ -1,0 +1,356 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+use super::*;
+use std::collections::HashMap;
+use weneed_config_adapter::{TunHostPlatform, parse_native_config_json_for_platform};
+
+struct MockMacOsRunner {
+    services_out: String,
+    fail_on: Mutex<Option<&'static str>>,
+    state: Mutex<HashMap<String, (bool, String, u16)>>,
+    bypass: Mutex<HashMap<String, Vec<String>>>,
+    cmds: Mutex<Vec<String>>,
+}
+
+impl MockMacOsRunner {
+    fn new() -> Self {
+        let mut st = HashMap::new();
+        st.insert("Wi-Fi:web".into(), (false, String::new(), 0));
+        st.insert("Wi-Fi:secureweb".into(), (false, String::new(), 0));
+        st.insert("Wi-Fi:socks".into(), (false, String::new(), 0));
+        let mut bp = HashMap::new();
+        bp.insert("Wi-Fi".into(), vec!["*.company.lan".to_owned()]);
+        Self {
+            services_out: "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Bluetooth PAN\n".into(),
+            fail_on: Mutex::new(None),
+            state: Mutex::new(st),
+            bypass: Mutex::new(bp),
+            cmds: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl CommandRunner for MockMacOsRunner {
+    fn env_var(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    fn run(&self, program: &str, args: &[&str]) -> io::Result<CmdOutput> {
+        assert_eq!(program, "networksetup");
+        self.cmds.lock().unwrap().push(args.join(" "));
+        if let Some(flag) = *self.fail_on.lock().unwrap()
+            && args.first().copied() == Some(flag)
+        {
+            return Ok(CmdOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: format!("injected failure on {flag}"),
+            });
+        }
+        match args {
+            ["-listallnetworkservices"] => Ok(CmdOutput {
+                success: true,
+                stdout: self.services_out.clone(),
+                stderr: String::new(),
+            }),
+            ["-getwebproxy" | "-getsecurewebproxy" | "-getsocksfirewallproxy", svc] => {
+                let kind = match args[0] {
+                    "-getwebproxy" => "web",
+                    "-getsecurewebproxy" => "secureweb",
+                    _ => "socks",
+                };
+                let map = self.state.lock().unwrap();
+                let (en, srv, port) = map
+                    .get(&format!("{svc}:{kind}"))
+                    .cloned()
+                    .unwrap_or_default();
+                let yes_no = if en { "Yes" } else { "No" };
+                Ok(CmdOutput {
+                    success: true,
+                    stdout: format!("Enabled: {yes_no}\nServer: {srv}\nPort: {port}\n"),
+                    stderr: String::new(),
+                })
+            }
+            ["-getproxybypassdomains", svc] => {
+                let list = self.bypass.lock().unwrap().get(*svc).cloned().unwrap_or_default();
+                let stdout = if list.is_empty() {
+                    format!("There aren't any bypass domains set on {svc}.\n")
+                } else {
+                    format!("{}\n", list.join("\n"))
+                };
+                Ok(CmdOutput {
+                    success: true,
+                    stdout,
+                    stderr: String::new(),
+                })
+            }
+            [
+                "-setwebproxy" | "-setsecurewebproxy" | "-setsocksfirewallproxy",
+                svc,
+                srv,
+                port,
+            ] => {
+                let kind = match args[0] {
+                    "-setwebproxy" => "web",
+                    "-setsecurewebproxy" => "secureweb",
+                    _ => "socks",
+                };
+                let mut map = self.state.lock().unwrap();
+                let entry = map.entry(format!("{svc}:{kind}")).or_default();
+                entry.1 = (*srv).to_owned();
+                entry.2 = port.parse::<u16>().unwrap_or(0);
+                Ok(CmdOutput { success: true, ..Default::default() })
+            }
+            [
+                "-setwebproxystate" | "-setsecurewebproxystate" | "-setsocksfirewallproxystate",
+                svc,
+                st,
+            ] => {
+                let kind = match args[0] {
+                    "-setwebproxystate" => "web",
+                    "-setsecurewebproxystate" => "secureweb",
+                    _ => "socks",
+                };
+                let mut map = self.state.lock().unwrap();
+                let entry = map.entry(format!("{svc}:{kind}")).or_default();
+                entry.0 = *st == "on";
+                Ok(CmdOutput { success: true, ..Default::default() })
+            }
+            ["-setproxybypassdomains", svc, rest @ ..] => {
+                let vals = if rest == ["Empty"] {
+                    Vec::new()
+                } else {
+                    rest.iter().map(|s| (*s).to_owned()).collect()
+                };
+                self.bypass.lock().unwrap().insert((*svc).to_owned(), vals);
+                Ok(CmdOutput { success: true, ..Default::default() })
+            }
+            _ => Ok(CmdOutput { success: false, stderr: "unknown".into(), ..Default::default() }),
+        }
+    }
+}
+
+#[test]
+fn macos_networksetup_apply_bypass_default_partial_rollback_and_external_preserve() {
+    let runner = Arc::new(MockMacOsRunner::new());
+    let cfg = r#"{
+        "general": {"schema": {"major": 1, "minor": 0}, "systemProxy": {"enabled": true, "inbound": "h"}},
+        "inbound": [{"tag": "h", "protocol": "http", "listen": {"address": "127.0.0.1", "port": 18080}}],
+        "outbound": [{"tag": "d", "protocol": "direct"}],
+        "route": {"final": "d"}
+    }"#;
+    let plan = parse_native_config_json_for_platform(cfg, None, TunHostPlatform::MacOs).unwrap();
+    let sp = plan.system_proxy().unwrap();
+
+    // 1. Partial failure triggers clean reverse rollback to Wi-Fi baseline bypass.
+    *runner.fail_on.lock().unwrap() = Some("-setsecurewebproxy");
+    let backend_fail = Arc::new(MacOsNetworkSetupBackend::discover(runner.clone()).unwrap().unwrap());
+    assert!(SystemProxyGuard::apply_with_kv_backend(sp, backend_fail, None).is_err());
+    assert_eq!(
+        runner.bypass.lock().unwrap().get("Wi-Fi").unwrap(),
+        &vec!["*.company.lan".to_owned()]
+    );
+
+    // 2. Successful apply writes web + secureweb + default LAN bypass domains.
+    *runner.fail_on.lock().unwrap() = None;
+    let backend = Arc::new(MacOsNetworkSetupBackend::discover(runner.clone()).unwrap().unwrap());
+    let mut guard = SystemProxyGuard::apply_with_kv_backend(sp, backend, None).unwrap();
+    {
+        let st = runner.state.lock().unwrap();
+        assert_eq!(st.get("Wi-Fi:web").unwrap(), &(true, "127.0.0.1".into(), 18080));
+        assert_eq!(st.get("Wi-Fi:secureweb").unwrap(), &(true, "127.0.0.1".into(), 18080));
+        let bp = runner.bypass.lock().unwrap();
+        assert!(bp.get("Wi-Fi").unwrap().contains(&"192.168.0.0/16".to_owned()));
+    }
+
+    // 3. External edit on web proxy is preserved on restore; untouched secureweb & bypass restore.
+    runner
+        .state
+        .lock()
+        .unwrap()
+        .insert("Wi-Fi:web".into(), (true, "external.mac".into(), 9000));
+    guard.restore();
+    {
+        let st = runner.state.lock().unwrap();
+        assert_eq!(st.get("Wi-Fi:web").unwrap(), &(true, "external.mac".into(), 9000));
+        assert!(!st.get("Wi-Fi:secureweb").unwrap().0);
+        assert_eq!(
+            runner.bypass.lock().unwrap().get("Wi-Fi").unwrap(),
+            &vec!["*.company.lan".to_owned()]
+        );
+    }
+}
+
+struct MockLinuxRunner {
+    env: HashMap<String, String>,
+    gsettings: Mutex<HashMap<(String, String), String>>,
+    kde: Mutex<HashMap<String, String>>,
+    dbus_calls: Mutex<usize>,
+    gnome_present: bool,
+    kde_present: bool,
+}
+
+impl MockLinuxRunner {
+    fn gnome() -> Self {
+        let mut env = HashMap::new();
+        env.insert("XDG_CURRENT_DESKTOP".into(), "ubuntu:GNOME".into());
+        env.insert("DBUS_SESSION_BUS_ADDRESS".into(), "unix:path=/run/user/1000/bus".into());
+        let mut gs = HashMap::new();
+        gs.insert(("org.gnome.system.proxy".into(), "mode".into()), "'none'".into());
+        gs.insert(("org.gnome.system.proxy".into(), "ignore-hosts".into()), "['localhost']".into());
+        gs.insert(("org.gnome.system.proxy.http".into(), "host".into()), "''".into());
+        gs.insert(("org.gnome.system.proxy.http".into(), "port".into()), "0".into());
+        gs.insert(("org.gnome.system.proxy.http".into(), "enabled".into()), "false".into());
+        gs.insert(("org.gnome.system.proxy.https".into(), "host".into()), "''".into());
+        gs.insert(("org.gnome.system.proxy.https".into(), "port".into()), "0".into());
+        gs.insert(("org.gnome.system.proxy.socks".into(), "host".into()), "''".into());
+        gs.insert(("org.gnome.system.proxy.socks".into(), "port".into()), "0".into());
+        Self {
+            env,
+            gsettings: Mutex::new(gs),
+            kde: Mutex::new(HashMap::new()),
+            dbus_calls: Mutex::new(0),
+            gnome_present: true,
+            kde_present: false,
+        }
+    }
+
+    fn kde() -> Self {
+        let mut env = HashMap::new();
+        env.insert("XDG_CURRENT_DESKTOP".into(), "KDE".into());
+        env.insert("KDE_FULL_SESSION".into(), "true".into());
+        let mut kde = HashMap::new();
+        kde.insert("ProxyType".into(), "0".into());
+        Self {
+            env,
+            gsettings: Mutex::new(HashMap::new()),
+            kde: Mutex::new(kde),
+            dbus_calls: Mutex::new(0),
+            gnome_present: false,
+            kde_present: true,
+        }
+    }
+}
+
+impl CommandRunner for MockLinuxRunner {
+    fn env_var(&self, name: &str) -> Option<String> {
+        self.env.get(name).cloned()
+    }
+
+    fn run(&self, program: &str, args: &[&str]) -> io::Result<CmdOutput> {
+        match program {
+            "gsettings" if self.gnome_present => match args {
+                ["get", schema, key] => {
+                    let map = self.gsettings.lock().unwrap();
+                    if let Some(v) = map.get(&((*schema).to_owned(), (*key).to_owned())) {
+                        Ok(CmdOutput { success: true, stdout: format!("{v}\n"), stderr: String::new() })
+                    } else {
+                        Ok(CmdOutput { success: false, stdout: String::new(), stderr: "no schema".into() })
+                    }
+                }
+                ["set", schema, key, val] => {
+                    self.gsettings
+                        .lock()
+                        .unwrap()
+                        .insert(((*schema).to_owned(), (*key).to_owned()), (*val).to_owned());
+                    Ok(CmdOutput { success: true, ..Default::default() })
+                }
+                ["reset", schema, key] => {
+                    self.gsettings
+                        .lock()
+                        .unwrap()
+                        .remove(&((*schema).to_owned(), (*key).to_owned()));
+                    Ok(CmdOutput { success: true, ..Default::default() })
+                }
+                _ => Ok(CmdOutput { success: false, ..Default::default() }),
+            },
+            "kreadconfig6" if self.kde_present => {
+                if let Some(idx) = args.iter().position(|a| *a == "--key")
+                    && let Some(key) = args.get(idx + 1)
+                {
+                    let v = self.kde.lock().unwrap().get(*key).cloned().unwrap_or_default();
+                    return Ok(CmdOutput { success: true, stdout: format!("{v}\n"), stderr: String::new() });
+                }
+                Ok(CmdOutput { success: false, ..Default::default() })
+            }
+            "kwriteconfig6" if self.kde_present => {
+                if args == ["--help"] {
+                    return Ok(CmdOutput { success: true, ..Default::default() });
+                }
+                if let Some(idx) = args.iter().position(|a| *a == "--key")
+                    && let Some(key) = args.get(idx + 1)
+                {
+                    if args.last().copied() == Some("--delete") {
+                        self.kde.lock().unwrap().remove(*key);
+                    } else if let Some(val) = args.last() {
+                        self.kde.lock().unwrap().insert((*key).to_owned(), (*val).to_owned());
+                    }
+                    return Ok(CmdOutput { success: true, ..Default::default() });
+                }
+                Ok(CmdOutput { success: false, ..Default::default() })
+            }
+            "dbus-send" => {
+                *self.dbus_calls.lock().unwrap() += 1;
+                Ok(CmdOutput { success: true, ..Default::default() })
+            }
+            _ => Err(io::Error::new(io::ErrorKind::NotFound, program)),
+        }
+    }
+}
+
+#[test]
+fn linux_gnome_and_kde_backends_apply_bypass_empty_and_restore() {
+    let socks_cfg = r#"{
+        "general": {"schema": {"major": 1, "minor": 0}, "systemProxy": {"enabled": true, "inbound": "s", "bypass": []}},
+        "inbound": [{"tag": "s", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": 10808}, "settings": {"versions": ["5"], "udpRelay": false}}],
+        "outbound": [{"tag": "d", "protocol": "direct"}],
+        "route": {"final": "d"}
+    }"#;
+    let plan_socks = parse_native_config_json_for_platform(socks_cfg, None, TunHostPlatform::Linux).unwrap();
+    let sp_socks = plan_socks.system_proxy().unwrap();
+
+    // GNOME SOCKS + explicit empty bypass []
+    let gnome_runner = Arc::new(MockLinuxRunner::gnome());
+    let gnome = LinuxDesktopProxyBackend::discover(gnome_runner.clone()).unwrap();
+    let mut g_guard = SystemProxyGuard::apply_with_kv_backend(sp_socks, Arc::new(gnome), None).unwrap();
+    {
+        let map = gnome_runner.gsettings.lock().unwrap();
+        assert_eq!(map.get(&("org.gnome.system.proxy".into(), "mode".into())).unwrap(), "manual");
+        assert_eq!(map.get(&("org.gnome.system.proxy".into(), "ignore-hosts".into())).unwrap(), "[]");
+        assert_eq!(map.get(&("org.gnome.system.proxy.socks".into(), "port".into())).unwrap(), "10808");
+    }
+    g_guard.restore();
+    {
+        let map = gnome_runner.gsettings.lock().unwrap();
+        assert_eq!(map.get(&("org.gnome.system.proxy".into(), "mode".into())).unwrap(), "none");
+        assert_eq!(map.get(&("org.gnome.system.proxy".into(), "ignore-hosts".into())).unwrap(), "['localhost']");
+    }
+
+    // KDE HTTP + omitted bypass (LAN defaults) + D-Bus reload + restore
+    let http_cfg = r#"{
+        "general": {"schema": {"major": 1, "minor": 0}, "systemProxy": {"enabled": true, "inbound": "h"}},
+        "inbound": [{"tag": "h", "protocol": "http", "listen": {"address": "::1", "port": 18088}}],
+        "outbound": [{"tag": "d", "protocol": "direct"}],
+        "route": {"final": "d"}
+    }"#;
+    let plan_http = parse_native_config_json_for_platform(http_cfg, None, TunHostPlatform::Linux).unwrap();
+    let sp_http = plan_http.system_proxy().unwrap();
+    let kde_runner = Arc::new(MockLinuxRunner::kde());
+    let kde = LinuxDesktopProxyBackend::discover(kde_runner.clone()).unwrap();
+    let mut k_guard = SystemProxyGuard::apply_with_kv_backend(sp_http, Arc::new(kde), None).unwrap();
+    {
+        let kmap = kde_runner.kde.lock().unwrap();
+        assert_eq!(kmap.get("ProxyType").unwrap(), "1");
+        assert_eq!(kmap.get("httpProxy").unwrap(), "http://[::1]:18088");
+        assert!(kmap.get("NoProxyFor").unwrap().contains("192.168.0.0/16"));
+    }
+    assert_eq!(*kde_runner.dbus_calls.lock().unwrap(), 1);
+    k_guard.restore();
+    {
+        let kmap = kde_runner.kde.lock().unwrap();
+        assert_eq!(kmap.get("ProxyType").unwrap(), "0");
+        assert!(!kmap.contains_key("httpProxy"));
+    }
+    assert_eq!(*kde_runner.dbus_calls.lock().unwrap(), 2);
+}

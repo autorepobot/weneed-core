@@ -1,0 +1,641 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Native XHTTP streams over a pooled H2 connection.
+
+use weneed_xhttp::xhttp_client_request::XhttpClientMode;
+use std::future::Future;
+use std::io;
+use std::num::NonZeroUsize;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+
+use bytes::Bytes;
+use h2::SendStream;
+use h2::client::ResponseFuture;
+use http::StatusCode;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use weneed_config_adapter::{
+    Int32Range, NativeXhttpPlan, OutboundHandlerPlan, OutboundProtocolPlan, StreamPlan,
+    StreamSecurityPlan, VlessFlow, XhttpHttpVersion, XhttpMode,
+};
+
+use super::{
+    PacketRedial, ParentPool, Reservation, ResponseReader, Security, SlotKind, materialize,
+    open_download, prepare_template,
+};
+use crate::vless_raw_native::VlessRawPrepareError;
+use crate::vless_raw_state::{VlessRawFailure, VlessRawPhase};
+use weneed_xhttp::xhttp_client_request::{
+    PreparedRequestSet, XhttpDownloadStream, prepare_requests, resolve_fetch_headers,
+};
+use crate::xhttp_packet_request::{
+    PacketHttpEndpoint, PacketRequestTemplate, SystemPacketRequestRandom, XhttpStreamRequestKind,
+    XhttpStreamRequestTemplate,
+};
+use crate::{CancellationToken, PathLease};
+
+#[path = "xhttp_h2_packet_outbound.rs"]
+mod packet;
+
+const UPLOAD_CHUNK: usize = 16 * 1024;
+const RESPONSE_LIMIT: usize = 64 * 1024;
+const DEFAULT_PIPELINE_DEPTH: NonZeroUsize = NonZeroUsize::MIN.saturating_add(29);
+
+pub fn uses_native_upload(outbound: &OutboundHandlerPlan) -> bool {
+    let Some(stream) = outbound.stream() else {
+        return false;
+    };
+    let vless_supported = |vless: &weneed_config_adapter::VlessOutboundPlan| {
+        vless.user().flow() == VlessFlow::None
+            || (vless.user().flow() == VlessFlow::Vision
+                && !matches!(
+                    vless.user().encryption(),
+                    weneed_config_adapter::VlessOutboundEncryptionPlan::None
+                ))
+    };
+    let is_native_carrier = matches!(
+        outbound.protocol(),
+        OutboundProtocolPlan::Vless(vless) if vless.is_native() && vless_supported(vless)
+    ) || matches!(
+        outbound.protocol(),
+        OutboundProtocolPlan::Trojan(trojan) if trojan.native().is_some()
+    ) || matches!(
+        outbound.protocol(),
+        OutboundProtocolPlan::Vmess(vmess) if vmess.native().is_some()
+    ) || matches!(outbound.protocol(), OutboundProtocolPlan::Shadowsocks(_));
+    let plain_carrier = match outbound.protocol() {
+        OutboundProtocolPlan::Vless(vless) => vless_supported(vless),
+        OutboundProtocolPlan::Trojan(trojan) => trojan.native().is_some(),
+        OutboundProtocolPlan::Vmess(vmess) => vmess.native().is_some(),
+        OutboundProtocolPlan::Shadowsocks(_) => true,
+        _ => false,
+    };
+    if !plain_carrier {
+        return false;
+    }
+    let Some(main) = stream.xhttp() else {
+        return false;
+    };
+    if main
+        .native()
+        .and_then(|plan| plan.xmux_for(XhttpHttpVersion::H2))
+        .is_none()
+    {
+        return false;
+    }
+    if main.mode() == XhttpMode::StreamOne {
+        return true;
+    }
+    if !matches!(main.mode(), XhttpMode::StreamUp | XhttpMode::PacketUp) {
+        return false;
+    }
+    let Some(leg) = stream.xhttp_download() else {
+        return true;
+    };
+    match leg.transport.native() {
+        Some(
+            NativeXhttpPlan::Negotiated { .. }
+            | NativeXhttpPlan::Outbound {
+                version: XhttpHttpVersion::H1 | XhttpHttpVersion::H3,
+                ..
+            },
+        ) => true,
+        Some(NativeXhttpPlan::Outbound {
+            version: XhttpHttpVersion::H2,
+            ..
+        }) => {
+            matches!(
+                leg.security,
+                StreamSecurityPlan::None | StreamSecurityPlan::Tls(_)
+            ) || (is_native_carrier
+                && matches!(leg.security, StreamSecurityPlan::Reality(_)))
+        }
+        _ => false,
+    }
+}
+
+pub struct UploadPlan {
+    template: UploadTemplate,
+    pub pool: ParentPool,
+    shared_download: Option<XhttpStreamRequestTemplate>,
+}
+
+enum UploadTemplate {
+    Duplex(XhttpStreamRequestTemplate),
+    Stream(XhttpStreamRequestTemplate),
+    Packet {
+        template: Arc<PacketRequestTemplate>,
+        max_payload: usize,
+        interval: Int32Range,
+        depth: NonZeroUsize,
+    },
+}
+
+impl UploadPlan {
+    /// Prepares a native HTTP/2 XHTTP upload plan (stream-one, stream-up, or packet-up).
+    ///
+    /// # Errors
+    /// Returns a prepare error if XHTTP settings, security, templates, or XMUX limits are invalid.
+    pub fn prepare(stream: &StreamPlan) -> Result<Self, VlessRawPrepareError> {
+        let xhttp = stream.xhttp().ok_or(VlessRawPrepareError::Configuration(
+            "XHTTP/H2 settings required",
+        ))?;
+        let security = Security::prepare(stream.security())?;
+        let invalid = VlessRawPrepareError::Configuration;
+        let template = if xhttp.mode() == XhttpMode::StreamOne {
+            UploadTemplate::Duplex(prepare_template(
+                xhttp,
+                security,
+                XhttpStreamRequestKind::StreamOneUpload,
+            )?)
+        } else if xhttp.mode() == XhttpMode::StreamUp {
+            UploadTemplate::Stream(prepare_template(
+                xhttp,
+                security,
+                XhttpStreamRequestKind::StreamUpUpload,
+            )?)
+        } else {
+            let headers = resolve_fetch_headers(xhttp)
+                .map_err(|_| invalid("invalid XHTTP/H2 packet headers"))?;
+            let endpoint = PacketHttpEndpoint::new(security.scheme(), xhttp.host())
+                .map_err(|_| invalid("invalid XHTTP/H2 packet authority"))?;
+            let (_, requests) = prepare_requests(xhttp, endpoint, headers, false)
+                .map_err(|_| invalid("invalid XHTTP/H2 packet request"))?;
+            let PreparedRequestSet::PacketUp {
+                upload,
+                max_payload_bytes,
+                ..
+            } = requests
+            else {
+                return Err(invalid("XHTTP/H2 packet-up transport expected"));
+            };
+            UploadTemplate::Packet {
+                template: upload,
+                max_payload: max_payload_bytes,
+                interval: xhttp.stream_up().min_posts_interval_ms(),
+                depth: xhttp
+                    .packet_pipeline_depth()
+                    .and_then(|depth| NonZeroUsize::new(depth.get() as usize))
+                    .unwrap_or(DEFAULT_PIPELINE_DEPTH),
+            }
+        };
+        Ok(Self {
+            template,
+            pool: ParentPool::prepare(xhttp, security)?,
+            shared_download: match (stream.xhttp_download(), xhttp.mode()) {
+                (None, XhttpMode::StreamUp) => Some(prepare_template(
+                    xhttp,
+                    security,
+                    XhttpStreamRequestKind::StreamDown,
+                )?),
+                (None, XhttpMode::PacketUp) => Some(prepare_template(
+                    xhttp,
+                    security,
+                    XhttpStreamRequestKind::PacketDown,
+                )?),
+                _ => None,
+            },
+        })
+    }
+
+    pub fn is_duplex(&self) -> bool {
+        matches!(self.template, UploadTemplate::Duplex(_))
+    }
+
+    pub fn slot_kind(&self) -> SlotKind {
+        match self.template {
+            UploadTemplate::Packet { .. } => SlotKind::Packet,
+            _ => SlotKind::Fixed,
+        }
+    }
+
+    /// Opens an HTTP/2 stream-one duplex upload/download stream on `slot`.
+    ///
+    /// # Errors
+    /// Returns a failure if the plan is not duplex, request preparation fails, header limits
+    /// are exceeded, or request submission fails.
+    pub async fn open_duplex(
+        &self,
+        mut slot: Reservation,
+        deadline: std::time::Instant,
+        cancel: &CancellationToken,
+    ) -> Result<StreamingIo, VlessRawFailure> {
+        let UploadTemplate::Duplex(template) = &self.template else {
+            return Err(super::failure(
+                crate::vless_raw_state::VlessRawFailureKind::Internal,
+            ));
+        };
+        let request = materialize(template, "")?;
+        if let Some(configured) = template.header_limits()
+            && !weneed_xhttp::xhttp_packet_encode::request_fits_header_budget(
+                &request,
+                configured,
+                slot.peer_header_limit(),
+            )
+        {
+            return Err(super::failure(
+                crate::vless_raw_state::VlessRawFailureKind::Io(io::ErrorKind::InvalidInput),
+            ));
+        }
+        let (response, stream) = slot.submit(request, false, deadline, cancel).await?;
+        let path = slot.parent().path.clone();
+        let stream = StreamingUpload {
+            stream,
+            closed: false,
+            duplex: true,
+            response: PostResponse::Done,
+        };
+        Ok(StreamingIo {
+            session: crate::vless_raw_io::XhttpSessionMetadata::new(XhttpClientMode::StreamOne, "", None),
+            download: Box::new(ResponseReader::new(response)),
+            upload: Upload::Stream {
+                stream,
+                _slot: slot,
+            },
+            path,
+        })
+    }
+
+    /// Opens split HTTP/2 upload and download streams using the shared download template.
+    ///
+    /// # Errors
+    /// Returns a failure if no shared download template is configured or opening either leg fails.
+    pub async fn open_shared(
+        &self,
+        upload: Reservation,
+        download: Reservation,
+        packet_redial: Option<PacketRedial>,
+        deadline: std::time::Instant,
+        cancel: &CancellationToken,
+    ) -> Result<StreamingIo, VlessRawFailure> {
+        let template = self
+            .shared_download
+            .as_ref()
+            .ok_or_else(|| super::failure(crate::vless_raw_state::VlessRawFailureKind::Internal))?;
+        self.open(
+            upload,
+            packet_redial,
+            deadline,
+            cancel,
+            async move |session| {
+                open_download(template, download, session, deadline, cancel)
+                    .await
+                    .map(|reader| Box::new(reader) as XhttpDownloadStream)
+            },
+        )
+        .await
+    }
+
+    /// Opens an HTTP/2 upload leg paired with a caller-provided download opener.
+    ///
+    /// # Errors
+    /// Returns a failure if session generation, request preparation, header limits, or opening
+    /// either leg fails.
+    pub async fn open(
+        &self,
+        mut upload: Reservation,
+        packet_redial: Option<PacketRedial>,
+        deadline: std::time::Instant,
+        cancel: &CancellationToken,
+        open_download: impl AsyncFnOnce(&str) -> Result<XhttpDownloadStream, VlessRawFailure>,
+    ) -> Result<StreamingIo, VlessRawFailure> {
+        let mut random = SystemPacketRequestRandom::new();
+        let session = match &self.template {
+            UploadTemplate::Stream(template) => template.generate_session_id(&mut random),
+            UploadTemplate::Packet { template, .. } => template.generate_session_id(&mut random),
+            UploadTemplate::Duplex(_) => {
+                return Err(super::failure(
+                    crate::vless_raw_state::VlessRawFailureKind::Internal,
+                ));
+            }
+        }
+        .map_err(|error| VlessRawFailure::io(VlessRawPhase::Connect, &io::Error::other(error)))?;
+        let path = upload.parent().path.clone();
+        let (download, upload) = match &self.template {
+            UploadTemplate::Stream(template) => {
+                let request = materialize(template, &session)?;
+                if let Some(configured) = template.header_limits()
+                    && !weneed_xhttp::xhttp_packet_encode::request_fits_header_budget(
+                        &request,
+                        configured,
+                        upload.peer_header_limit(),
+                    )
+                {
+                    return Err(super::failure(
+                        crate::vless_raw_state::VlessRawFailureKind::Io(io::ErrorKind::InvalidInput),
+                    ));
+                }
+                let download = open_download(&session).await?;
+                let (response, stream) = upload.submit(request, false, deadline, cancel).await?;
+                let stream = StreamingUpload {
+                    stream,
+                    closed: false,
+                    duplex: false,
+                    response: PostResponse::Headers(response),
+                };
+                (
+                    download,
+                    Upload::Stream {
+                        stream,
+                        _slot: upload,
+                    },
+                )
+            }
+            UploadTemplate::Packet {
+                template,
+                max_payload,
+                interval,
+                depth,
+            } => {
+                let redial = packet_redial.ok_or_else(|| {
+                    super::failure(crate::vless_raw_state::VlessRawFailureKind::Internal)
+                })?;
+                let queued = packet::PacketUpload::new(
+                    Arc::clone(template),
+                    session.clone(),
+                    *max_payload,
+                    *interval,
+                    *depth,
+                    upload,
+                    redial,
+                ).map_err(|error| VlessRawFailure::io(VlessRawPhase::Connect, &error))?;
+                let download = open_download(&session).await?;
+                (download, Upload::Packet(Box::new(queued)))
+            }
+            UploadTemplate::Duplex(_) => {
+                return Err(super::failure(
+                    crate::vless_raw_state::VlessRawFailureKind::Internal,
+                ));
+            }
+        };
+        let (mode, flights) = match &upload {
+            Upload::Packet(packet) => (XhttpClientMode::PacketUp, Some(Arc::clone(&packet.flights))),
+            Upload::Stream { .. } => (XhttpClientMode::StreamUp, None),
+        };
+        Ok(StreamingIo {
+            session: crate::vless_raw_io::XhttpSessionMetadata::new(mode, &session, flights),
+            download,
+            upload,
+            path,
+        })
+    }
+}
+
+pub struct StreamingIo {
+    pub(crate) session: crate::vless_raw_io::XhttpSessionMetadata,
+    download: XhttpDownloadStream,
+    upload: Upload,
+    path: Option<PathLease>,
+}
+
+impl StreamingIo {
+    pub(crate) fn abort_upload(&mut self) {
+        match &mut self.upload {
+            Upload::Stream { stream, .. } => stream.stream.send_reset(h2::Reason::CANCEL),
+            Upload::Packet(packet) => packet.flights.cancellation().cancel(),
+        }
+    }
+
+    #[must_use]
+    pub fn network_lease(&self) -> Option<&PathLease> {
+        self.path.as_ref()
+    }
+}
+
+enum Upload {
+    Stream {
+        stream: StreamingUpload,
+        _slot: Reservation,
+    },
+    Packet(Box<packet::PacketUpload>),
+}
+
+impl Upload {
+    fn writer(&mut self) -> &mut (dyn AsyncWrite + Unpin) {
+        match self {
+            Self::Stream { stream, .. } => stream,
+            Self::Packet(packet) => packet.as_mut(),
+        }
+    }
+}
+
+impl AsyncRead for StreamingIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Upload::Packet(packet) = &self.upload {
+            packet.observe_read(cx)?;
+        }
+        if let Upload::Stream { stream, .. } = &mut self.upload
+            && let Poll::Ready(result) = stream.response.poll(cx)
+        {
+            result?;
+        }
+        let result = Pin::new(self.download.as_mut()).poll_read(cx, output);
+        if let Poll::Ready(Err(error)) = &result
+            && let Upload::Stream { stream, .. } = &self.upload
+            && let Some(error) = error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<h2::Error>())
+            && stream.peer_finished_response(error)
+        {
+            return Poll::Ready(Ok(()));
+        }
+        result
+    }
+}
+
+impl AsyncWrite for StreamingIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(self.upload.writer()).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.upload.writer()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.upload.writer()).poll_shutdown(cx)
+    }
+}
+
+enum PostResponse {
+    Headers(ResponseFuture),
+    Body {
+        stream: h2::RecvStream,
+        remaining: usize,
+    },
+    Done,
+    Failed(Arc<io::Error>),
+}
+
+struct StreamingUpload {
+    stream: SendStream<Bytes>,
+    closed: bool,
+    duplex: bool,
+    response: PostResponse,
+}
+
+impl StreamingUpload {
+    fn peer_finished_response(&self, error: &h2::Error) -> bool {
+        self.duplex
+            && error.is_remote()
+            && error.is_reset()
+            && error.reason() == Some(h2::Reason::NO_ERROR)
+            && self
+                .stream
+                .send_state()
+                .remote_reset
+                .is_some_and(|reset| reset.after_end_stream && reset.reason == h2::Reason::NO_ERROR)
+    }
+}
+
+impl PostResponse {
+    fn body(response: http::Response<h2::RecvStream>) -> io::Result<Self> {
+        if response.status() != StatusCode::OK {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                weneed_transport_core::PacketSendError::BadStatus(response.status().as_u16()),
+            ));
+        }
+        Ok(Self::Body {
+            stream: response.into_body(),
+            remaining: RESPONSE_LIMIT,
+        })
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if let Self::Failed(error) = self {
+            return Err(io::Error::new(error.kind(), Arc::clone(error)));
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, error: io::Error) -> Poll<io::Result<()>> {
+        *self = Self::Failed(Arc::new(error));
+        Poll::Ready(self.check())
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            match self {
+                PostResponse::Headers(response) => match ready!(Pin::new(response).poll(cx)) {
+                    Ok(response) => match Self::body(response) {
+                        Ok(body) => *self = body,
+                        Err(error) => return self.fail(error),
+                    },
+                    Err(error) => return self.fail(io::Error::other(error)),
+                },
+                PostResponse::Body { stream, remaining } => match ready!(stream.poll_data(cx)) {
+                    Some(Ok(bytes)) => {
+                        let Some(left) = remaining.checked_sub(bytes.len()) else {
+                            return self.fail(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "XHTTP/H2 upload response too large",
+                            ));
+                        };
+                        *remaining = left;
+                        if let Err(error) = stream.flow_control().release_capacity(bytes.len()) {
+                            return self.fail(io::Error::other(error));
+                        }
+                    }
+                    Some(Err(error)) => return self.fail(io::Error::other(error)),
+                    None => match ready!(stream.poll_trailers(cx)) {
+                        Ok(_) => *self = Self::Done,
+                        Err(error) => return self.fail(io::Error::other(error)),
+                    },
+                },
+                PostResponse::Done | PostResponse::Failed(_) => {
+                    return Poll::Ready(self.check());
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for StreamingUpload {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        self.response.check()?;
+        if self.closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        poll_h2_send(&mut self.stream, cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.response.check()?;
+        let drained = ready!(self.stream.poll_send_drain(cx));
+        if let Some(error) = self.stream.send_error()
+            && (!self.peer_finished_response(&error)
+                || drained.queued_data_bytes != 0
+                || drained.codec_pending_data_bytes != 0
+                || drained.discarded_data_bytes != 0)
+        {
+            return Poll::Ready(Err(io::Error::other(error)));
+        }
+        if drained.discarded_data_bytes != 0 {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.closed {
+            ready!(self.as_mut().poll_flush(cx))?;
+            if let Err(error) = self.stream.send_data(Bytes::new(), true)
+                && !self.peer_finished_response(&error)
+            {
+                return Poll::Ready(Err(io::Error::other(error)));
+            }
+            self.closed = true;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn poll_h2_send(
+    stream: &mut SendStream<Bytes>,
+    cx: &mut Context<'_>,
+    data: &[u8],
+) -> Poll<io::Result<usize>> {
+    if let Some(error) = stream.send_error() {
+        return Poll::Ready(Err(io::Error::other(error)));
+    }
+    let requested = data.len().min(UPLOAD_CHUNK);
+    stream.reserve_capacity(requested);
+    let mut capacity = stream.capacity();
+    if capacity == 0 {
+        capacity = match ready!(stream.poll_capacity(cx)) {
+            Some(Ok(capacity)) => capacity,
+            Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
+            None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        };
+        if capacity == 0 {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+    }
+    let written = requested.min(capacity);
+    let Some(chunk) = data.get(..written) else {
+        return Poll::Ready(Ok(0));
+    };
+    stream
+        .send_data(Bytes::copy_from_slice(chunk), false)
+        .map_err(io::Error::other)?;
+    Poll::Ready(Ok(written))
+}

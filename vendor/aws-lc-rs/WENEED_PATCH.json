@@ -1,0 +1,14 @@
+{
+  "schema": "weneed.aws-lc-rs.safe-TLS-scatter.v1",
+  "upstream_version": "1.19.0",
+  "runtime_source_changes": [
+    "src/aead/tls.rs"
+  ],
+  "upstream_tls_sha256": "7d0c9e1eb0b1b7c8f20b568cc241682d0c95c2db7536e8877082976434c7347e",
+  "patched_tls_sha256": "2df81fe47787ebdc38c80a2fafa47bdab5b2757a2aeed84020425def11c8d993",
+  "upstream_registry_checksum_metadata_retained_as_provenance_only": true,
+  "Cargo_resolution": "Repository-local path patch; unchanged package metadata/checksum record is not a claim that modified source is the unmodified registry archive.",
+  "C_or_assembly_changed": false,
+  "experimental_shared_context_API_included": false,
+  "FIPS_qualification": false
+}

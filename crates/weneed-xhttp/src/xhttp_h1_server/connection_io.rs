@@ -1,0 +1,647 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+use super::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, CancellationToken, H1BodyFraming,
+    H1ChunkDecoder, H1CodecError, H1CodecLimits, H1HeadDecode, H1ServerConnectionEnd,
+    H1ServerPolicy, H1ServerRequest, H1ServerResponseStream, Instant, SERVER_IO_CHUNK_BYTES,
+    SocketAddr, decode_h1_request_head, timeout,
+};
+#[cfg(feature = "transport-xhttp")]
+use super::io;
+#[cfg(any(test, feature = "test-support"))]
+use super::{ConnectionDiagnosticGuard, H1ServerConnectionDiagnosticPhase};
+use super::accept_loop::{DynH1ServerHandler, H1ParsedServerRequest, H1ServerIo};
+
+pub(super) struct H1ServerReadContext<'a> {
+    pub(super) lifetime_deadline: Instant,
+    pub(super) draining: &'a CancellationToken,
+    pub(super) forced: &'a CancellationToken,
+    pub(super) policy: H1ServerPolicy,
+    pub(super) peer: Option<SocketAddr>,
+    pub(super) endpoint: Option<&'a crate::proxy_protocol::InboundEndpointContext>,
+    pub(super) bytes_read: &'a mut u64,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) diagnostic: Option<&'a mut ConnectionDiagnosticGuard>,
+}
+
+pub(super) struct H1ActiveReadContext<'a> {
+    pub(super) deadline: Instant,
+    pub(super) timeout_end: H1ServerConnectionEnd,
+    pub(super) forced: &'a CancellationToken,
+    pub(super) limits: H1CodecLimits,
+    pub(super) bytes_read: &'a mut u64,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) diagnostic: Option<&'a mut ConnectionDiagnosticGuard>,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "Optional phase observations follow the original request deadline and framing path"
+)]
+pub(super) async fn read_server_request(
+    io: &mut (dyn AsyncRead + Unpin + Send),
+    buffer: &mut Vec<u8>,
+    last_used: Instant,
+    context: &mut H1ServerReadContext<'_>,
+    handler: &dyn DynH1ServerHandler,
+) -> Result<Option<H1ParsedServerRequest>, H1ServerConnectionEnd> {
+    #[cfg(not(feature = "transport-xhttp"))]
+    let _ = handler;
+    if buffer.is_empty() {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(diagnostic) = context.diagnostic.as_deref_mut() {
+            diagnostic.phase(H1ServerConnectionDiagnosticPhase::RequestIdleRead);
+        }
+        let idle_deadline = last_used
+            .checked_add(context.policy.timeouts.idle)
+            .map_or(context.lifetime_deadline, |deadline| {
+                deadline.min(context.lifetime_deadline)
+            });
+        let timeout_end = if context.lifetime_deadline <= idle_deadline {
+            H1ServerConnectionEnd::MaxLifetime
+        } else {
+            H1ServerConnectionEnd::IdleTimeout
+        };
+        let read = read_server_bytes(
+            io,
+            buffer,
+            ServerReadBudget {
+                deadline: idle_deadline,
+                timeout_end,
+                draining: Some(context.draining),
+                forced: context.forced,
+            },
+            context.bytes_read,
+            #[cfg(any(test, feature = "test-support"))]
+            context.diagnostic.as_deref_mut(),
+        )
+        .await?;
+        if read == 0 {
+            return Ok(None);
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(diagnostic) = context.diagnostic.as_deref_mut() {
+        diagnostic.phase(H1ServerConnectionDiagnosticPhase::RequestHeadRead);
+    }
+    let request_deadline = Instant::now()
+        .checked_add(context.policy.timeouts.request)
+        .map_or(context.lifetime_deadline, |deadline| {
+            deadline.min(context.lifetime_deadline)
+        });
+    let timeout_end = if context.lifetime_deadline <= request_deadline {
+        H1ServerConnectionEnd::MaxLifetime
+    } else {
+        H1ServerConnectionEnd::RequestTimeout
+    };
+    let (head, consumed) = loop {
+        match decode_h1_request_head(buffer, context.policy.codec) {
+            Ok(H1HeadDecode::Complete { head, consumed }) => break (head, consumed),
+            Ok(H1HeadDecode::Incomplete) => {}
+            Err(error) => return Err(H1ServerConnectionEnd::Framing(error)),
+        }
+        let read = read_server_bytes(
+            io,
+            buffer,
+            ServerReadBudget {
+                deadline: request_deadline,
+                timeout_end,
+                draining: None,
+                forced: context.forced,
+            },
+            context.bytes_read,
+            #[cfg(any(test, feature = "test-support"))]
+            context.diagnostic.as_deref_mut(),
+        )
+        .await?;
+        if read == 0 {
+            return Err(H1ServerConnectionEnd::EarlyClose);
+        }
+    };
+    buffer.drain(..consumed);
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(diagnostic) = context.diagnostic.as_deref_mut() {
+        diagnostic.request_head(head.target());
+        diagnostic.phase(H1ServerConnectionDiagnosticPhase::RequestBodyRead);
+    }
+    let keep_alive = head.keep_alive();
+    let mut active = H1ActiveReadContext {
+        deadline: request_deadline,
+        timeout_end,
+        forced: context.forced,
+        limits: context.policy.codec,
+        bytes_read: context.bytes_read,
+        #[cfg(any(test, feature = "test-support"))]
+        diagnostic: context.diagnostic.as_deref_mut(),
+    };
+    #[cfg(feature = "transport-xhttp")]
+    let duplex = handler.dyn_open_duplex_from_endpoint(&head, context.peer, context.endpoint);
+    #[cfg(feature = "transport-xhttp")]
+    let finite = duplex.is_none();
+    #[cfg(not(feature = "transport-xhttp"))]
+    let finite = true;
+    let body = if finite {
+        read_server_body(io, buffer, head.framing(), &mut active).await?
+    } else {
+        Vec::new()
+    };
+    Ok(Some(H1ParsedServerRequest {
+        request: H1ServerRequest {
+            head,
+            body,
+            peer: context.peer,
+            endpoint: context.endpoint.cloned(),
+        },
+        keep_alive,
+        deadline: request_deadline,
+        timeout_end,
+        #[cfg(feature = "transport-xhttp")]
+        duplex,
+    }))
+}
+
+pub(super) async fn read_server_body(
+    io: &mut (dyn AsyncRead + Unpin + Send),
+    buffer: &mut Vec<u8>,
+    framing: H1BodyFraming,
+    context: &mut H1ActiveReadContext<'_>,
+) -> Result<Vec<u8>, H1ServerConnectionEnd> {
+    match framing {
+        H1BodyFraming::None => Ok(Vec::new()),
+        H1BodyFraming::ContentLength(length) => {
+            read_server_content_length(io, buffer, length, context).await
+        }
+        H1BodyFraming::Chunked => read_server_chunked(io, buffer, context).await,
+        H1BodyFraming::CloseDelimited => Err(H1ServerConnectionEnd::Framing(
+            H1CodecError::UnsupportedTransferEncoding,
+        )),
+    }
+}
+
+#[cfg(feature = "transport-xhttp")]
+#[derive(Clone, Copy)]
+pub(super) struct H1DuplexIo<'a> {
+    pub(super) deadline: Instant,
+    pub(super) forced: &'a CancellationToken,
+    pub(super) limits: H1CodecLimits,
+    pub(super) upload_finished: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "transport-xhttp")]
+pub(super) async fn read_duplex_request(
+    source: &mut (dyn AsyncRead + Unpin + Send),
+    application: &mut (dyn AsyncWrite + Unpin + Send),
+    buffer: &mut Vec<u8>,
+    framing: H1BodyFraming,
+    bytes_read: &mut u64,
+    context: &H1DuplexIo<'_>,
+    mut on_first_payload: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<(), H1ServerConnectionEnd> {
+    let mut remaining = match framing {
+        H1BodyFraming::ContentLength(bytes) => bytes,
+        H1BodyFraming::None | H1BodyFraming::Chunked => 0,
+        H1BodyFraming::CloseDelimited => return Err(H1ServerConnectionEnd::Framing(
+            H1CodecError::UnsupportedTransferEncoding,
+        )),
+    };
+    let mut chunked = (framing == H1BodyFraming::Chunked)
+        .then(|| H1ChunkDecoder::new_streaming(context.limits));
+    let mut decoded = Vec::new();
+    loop {
+        decoded.clear();
+        let (consumed, complete) = if let Some(decoder) = &mut chunked {
+            let step = decoder.decode(buffer, &mut decoded).map_err(H1ServerConnectionEnd::Framing)?;
+            (step.consumed(), step.is_complete())
+        } else {
+            let consumed = remaining.min(buffer.len());
+            decoded.extend_from_slice(buffer.get(..consumed).unwrap_or(buffer));
+            remaining -= consumed;
+            (consumed, remaining == 0)
+        };
+        buffer.drain(..consumed);
+        if !decoded.is_empty() {
+            match application.write_all(&decoded).await {
+                Ok(()) => {
+                    if let Some(cb) = on_first_payload.take() {
+                        cb();
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+                Err(_) => return Err(H1ServerConnectionEnd::StreamingAborted),
+            }
+        }
+        if complete {
+            if let Some(finished) = context.upload_finished {
+                finished.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return application.shutdown().await.map_err(|_| H1ServerConnectionEnd::StreamingAborted);
+        }
+        if read_server_bytes(
+            source,
+            buffer,
+            ServerReadBudget {
+                deadline: context.deadline,
+                timeout_end: H1ServerConnectionEnd::MaxLifetime,
+                draining: None,
+                forced: context.forced,
+            },
+            bytes_read,
+            #[cfg(any(test, feature = "test-support"))]
+            None,
+        )
+        .await?
+            == 0
+        {
+            return Err(H1ServerConnectionEnd::EarlyClose);
+        }
+    }
+}
+
+#[cfg(feature = "transport-xhttp")]
+pub(super) async fn write_duplex_body(
+    application: &mut (dyn AsyncRead + Unpin + Send),
+    destination: &mut (dyn AsyncWrite + Unpin + Send),
+    bytes_written: &mut u64,
+    context: H1DuplexIo<'_>,
+) -> Result<(), H1ServerConnectionEnd> {
+    let mut payload = vec![0_u8; 16 * 1024];
+    loop {
+        let bytes = application.read(&mut payload).await.map_err(|_| H1ServerConnectionEnd::StreamingAborted)?;
+        let mut wire = format!("{bytes:X}\r\n").into_bytes();
+        wire.extend_from_slice(payload.get(..bytes).unwrap_or(&payload));
+        wire.extend_from_slice(b"\r\n");
+        write_server_response(
+            destination, &wire, context.deadline, H1ServerConnectionEnd::MaxLifetime,
+            context.forced, bytes_written,
+            #[cfg(any(test, feature = "test-support"))]
+            None,
+        ).await?;
+        if bytes == 0 {
+            return Ok(());
+        }
+    }
+}
+
+pub(super) async fn read_server_content_length(
+    io: &mut (dyn AsyncRead + Unpin + Send),
+    buffer: &mut Vec<u8>,
+    length: usize,
+    context: &mut H1ActiveReadContext<'_>,
+) -> Result<Vec<u8>, H1ServerConnectionEnd> {
+    let mut body = Vec::new();
+    body.try_reserve(length)
+        .map_err(|_| H1ServerConnectionEnd::Framing(H1CodecError::AllocationFailed))?;
+    while body.len() < length {
+        let needed = length - body.len();
+        let take = needed.min(buffer.len());
+        body.extend_from_slice(buffer.get(..take).unwrap_or(buffer));
+        buffer.drain(..take);
+        if body.len() == length {
+            break;
+        }
+        let read = read_server_bytes(
+            io,
+            buffer,
+            ServerReadBudget {
+                deadline: context.deadline,
+                timeout_end: context.timeout_end,
+                draining: None,
+                forced: context.forced,
+            },
+            context.bytes_read,
+            #[cfg(any(test, feature = "test-support"))]
+            context.diagnostic.as_deref_mut(),
+        )
+        .await?;
+        if read == 0 {
+            return Err(H1ServerConnectionEnd::EarlyClose);
+        }
+    }
+    Ok(body)
+}
+
+pub(super) async fn read_server_chunked(
+    io: &mut (dyn AsyncRead + Unpin + Send),
+    buffer: &mut Vec<u8>,
+    context: &mut H1ActiveReadContext<'_>,
+) -> Result<Vec<u8>, H1ServerConnectionEnd> {
+    let mut decoder = H1ChunkDecoder::new(context.limits);
+    let mut body = Vec::new();
+    loop {
+        let progress = decoder
+            .decode(buffer, &mut body)
+            .map_err(H1ServerConnectionEnd::Framing)?;
+        buffer.drain(..progress.consumed());
+        if progress.is_complete() {
+            return Ok(body);
+        }
+        let read = read_server_bytes(
+            io,
+            buffer,
+            ServerReadBudget {
+                deadline: context.deadline,
+                timeout_end: context.timeout_end,
+                draining: None,
+                forced: context.forced,
+            },
+            context.bytes_read,
+            #[cfg(any(test, feature = "test-support"))]
+            context.diagnostic.as_deref_mut(),
+        )
+        .await?;
+        if read == 0 {
+            return Err(H1ServerConnectionEnd::EarlyClose);
+        }
+    }
+}
+
+pub(super) struct ServerReadBudget<'a> {
+    pub(super) deadline: Instant,
+    pub(super) timeout_end: H1ServerConnectionEnd,
+    pub(super) draining: Option<&'a CancellationToken>,
+    pub(super) forced: &'a CancellationToken,
+}
+
+pub(super) async fn read_server_bytes(
+    io: &mut (dyn AsyncRead + Unpin + Send),
+    buffer: &mut Vec<u8>,
+    budget: ServerReadBudget<'_>,
+    bytes_read: &mut u64,
+    #[cfg(any(test, feature = "test-support"))] diagnostic: Option<
+        &mut ConnectionDiagnosticGuard,
+    >,
+) -> Result<usize, H1ServerConnectionEnd> {
+    let ServerReadBudget {
+        deadline,
+        timeout_end,
+        draining,
+        forced,
+    } = budget;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(timeout_end);
+    }
+    let mut scratch = vec![0_u8; SERVER_IO_CHUNK_BYTES];
+    let read = match draining {
+        Some(draining) => {
+            tokio::select! {
+                () = forced.cancelled() => return Err(H1ServerConnectionEnd::Cancelled),
+                () = draining.cancelled() => return Err(H1ServerConnectionEnd::Draining),
+                result = timeout(remaining, io.read(&mut scratch)) => result,
+            }
+        }
+        None => {
+            tokio::select! {
+                () = forced.cancelled() => return Err(H1ServerConnectionEnd::Cancelled),
+                result = timeout(remaining, io.read(&mut scratch)) => result,
+            }
+        }
+    };
+    let read = read
+        .map_err(|_| timeout_end)?
+        .map_err(|_| H1ServerConnectionEnd::Io)?;
+    buffer
+        .try_reserve(read)
+        .map_err(|_| H1ServerConnectionEnd::Framing(H1CodecError::AllocationFailed))?;
+    buffer.extend_from_slice(scratch.get(..read).unwrap_or(&scratch));
+    *bytes_read = bytes_read.saturating_add(read as u64);
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(diagnostic) = diagnostic {
+        diagnostic.read(read);
+    }
+    Ok(read)
+}
+
+pub(super) async fn write_server_response(
+    io: &mut (dyn AsyncWrite + Unpin + Send),
+    bytes: &[u8],
+    deadline: Instant,
+    timeout_end: H1ServerConnectionEnd,
+    forced: &CancellationToken,
+    bytes_written: &mut u64,
+    #[cfg(any(test, feature = "test-support"))] diagnostic: Option<
+        &mut ConnectionDiagnosticGuard,
+    >,
+) -> Result<(), H1ServerConnectionEnd> {
+    write_server_bytes(
+        io,
+        bytes,
+        deadline,
+        timeout_end,
+        forced,
+        bytes_written,
+        #[cfg(any(test, feature = "test-support"))]
+        diagnostic,
+    )
+    .await?;
+    flush_server_response(io, deadline, timeout_end, forced).await
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "Observe original chunk and terminal write/flush boundaries without reordering them"
+)]
+pub(super) async fn write_server_streaming_body(
+    io: &mut dyn H1ServerIo,
+    body: &mut H1ServerResponseStream,
+    lifetime_deadline: Instant,
+    forced: &CancellationToken,
+    bytes_written: &mut u64,
+    mut watch_peer: bool,
+    #[cfg(any(test, feature = "test-support"))] mut diagnostic: Option<
+        &mut ConnectionDiagnosticGuard,
+    >,
+) -> Result<(), H1ServerConnectionEnd> {
+    loop {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(diagnostic) = diagnostic.as_deref_mut() {
+            diagnostic.phase(H1ServerConnectionDiagnosticPhase::StreamWaitEvent);
+        }
+        let remaining = lifetime_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(H1ServerConnectionEnd::MaxLifetime);
+        }
+        let next = timeout(remaining, async {
+            // A streaming response dedicates this H1 connection to its body.
+            // Notice peer shutdown even when a target has no reply queued.
+            if watch_peer {
+                let mut unexpected = [0_u8; 1];
+                tokio::select! {
+                    result = body.next_chunk() => return result.map_err(|_| H1ServerConnectionEnd::StreamingAborted),
+                    result = io.read(&mut unexpected) => match result {
+                        Ok(0) | Err(_) => return Err(H1ServerConnectionEnd::PeerClosed),
+                        Ok(_) => watch_peer = false, // The response already commits Connection: close.
+                    },
+                }
+            }
+            body.next_chunk()
+                .await
+                .map_err(|_| H1ServerConnectionEnd::StreamingAborted)
+        });
+        let next = tokio::select! {
+            () = forced.cancelled() => return Err(H1ServerConnectionEnd::Cancelled),
+            result = next => result,
+        }
+        .map_err(|_| H1ServerConnectionEnd::MaxLifetime)??;
+        let Some(mut chunk) = next else {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(diagnostic) = diagnostic.as_deref_mut() {
+                diagnostic.finish_seen();
+                diagnostic.phase(H1ServerConnectionDiagnosticPhase::ZeroChunkWrite);
+            }
+            write_server_bytes(
+                io.as_write_mut(),
+                b"0\r\n\r\n",
+                lifetime_deadline,
+                H1ServerConnectionEnd::MaxLifetime,
+                forced,
+                bytes_written,
+                #[cfg(any(test, feature = "test-support"))]
+                diagnostic.as_deref_mut(),
+            )
+            .await?;
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(diagnostic) = diagnostic.as_deref_mut() {
+                diagnostic.zero_written();
+                diagnostic.phase(H1ServerConnectionDiagnosticPhase::ZeroChunkFlush);
+            }
+            let result = flush_server_response(
+                io.as_write_mut(),
+                lifetime_deadline,
+                H1ServerConnectionEnd::MaxLifetime,
+                forced,
+            )
+            .await;
+            #[cfg(any(test, feature = "test-support"))]
+            if result.is_ok()
+                && let Some(diagnostic) = diagnostic.as_deref_mut()
+            {
+                diagnostic.zero_flushed();
+            }
+            return result;
+        };
+        let bytes = chunk.bytes();
+        if bytes.is_empty() {
+            chunk.complete();
+            continue;
+        }
+        let prefix = format!("{:X}\r\n", bytes.len());
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(diagnostic) = diagnostic.as_deref_mut() {
+            diagnostic.phase(H1ServerConnectionDiagnosticPhase::ChunkPrefix);
+        }
+        write_server_bytes(
+            io.as_write_mut(),
+            prefix.as_bytes(),
+            lifetime_deadline,
+            H1ServerConnectionEnd::MaxLifetime,
+            forced,
+            bytes_written,
+            #[cfg(any(test, feature = "test-support"))]
+            diagnostic.as_deref_mut(),
+        )
+        .await?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(diagnostic) = diagnostic.as_deref_mut() {
+            diagnostic.phase(H1ServerConnectionDiagnosticPhase::ChunkData);
+        }
+        write_server_bytes(
+            io.as_write_mut(),
+            bytes,
+            lifetime_deadline,
+            H1ServerConnectionEnd::MaxLifetime,
+            forced,
+            bytes_written,
+            #[cfg(any(test, feature = "test-support"))]
+            diagnostic.as_deref_mut(),
+        )
+        .await?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(diagnostic) = diagnostic.as_deref_mut() {
+            diagnostic.phase(H1ServerConnectionDiagnosticPhase::ChunkTerminator);
+        }
+        write_server_bytes(
+            io.as_write_mut(),
+            b"\r\n",
+            lifetime_deadline,
+            H1ServerConnectionEnd::MaxLifetime,
+            forced,
+            bytes_written,
+            #[cfg(any(test, feature = "test-support"))]
+            diagnostic.as_deref_mut(),
+        )
+        .await?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(diagnostic) = diagnostic.as_deref_mut() {
+            diagnostic.phase(H1ServerConnectionDiagnosticPhase::ChunkFlush);
+        }
+        flush_server_response(
+            io.as_write_mut(),
+            lifetime_deadline,
+            H1ServerConnectionEnd::MaxLifetime,
+            forced,
+        )
+        .await?;
+        chunk.complete();
+    }
+}
+
+pub(super) async fn write_server_bytes(
+    io: &mut (dyn AsyncWrite + Unpin + Send),
+    bytes: &[u8],
+    deadline: Instant,
+    timeout_end: H1ServerConnectionEnd,
+    forced: &CancellationToken,
+    bytes_written: &mut u64,
+    #[cfg(any(test, feature = "test-support"))] mut diagnostic: Option<
+        &mut ConnectionDiagnosticGuard,
+    >,
+) -> Result<(), H1ServerConnectionEnd> {
+    let mut offset = 0_usize;
+    while let Some(remaining_bytes) = bytes.get(offset..) {
+        if remaining_bytes.is_empty() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_end);
+        }
+        let written = tokio::select! {
+            () = forced.cancelled() => return Err(H1ServerConnectionEnd::Cancelled),
+            result = timeout(remaining, io.write(remaining_bytes)) => result,
+        }
+        .map_err(|_| timeout_end)?
+        .map_err(|_| H1ServerConnectionEnd::Io)?;
+        if written == 0 {
+            return Err(H1ServerConnectionEnd::EarlyClose);
+        }
+        offset = offset.saturating_add(written);
+        *bytes_written = bytes_written.saturating_add(written as u64);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(diagnostic) = diagnostic.as_deref_mut() {
+            diagnostic.written(written);
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn flush_server_response(
+    io: &mut (dyn AsyncWrite + Unpin + Send),
+    deadline: Instant,
+    timeout_end: H1ServerConnectionEnd,
+    forced: &CancellationToken,
+) -> Result<(), H1ServerConnectionEnd> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(timeout_end);
+    }
+    tokio::select! {
+        () = forced.cancelled() => Err(H1ServerConnectionEnd::Cancelled),
+        result = timeout(remaining, io.flush()) => {
+            result
+                .map_err(|_| timeout_end)?
+                .map_err(|_| H1ServerConnectionEnd::Io)
+        }
+    }
+}

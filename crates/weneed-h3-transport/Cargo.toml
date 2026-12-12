@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-h3-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Standalone QUIC transport congestion control (ProfiledBbr / Brutal / Cubic / NewReno), depending only on quinn.
+quic-congestion = ["dep:quinn"]
+# H3 transport substrate: quinn + hyperium h3 + vendored rustls.
+# Disabled by default; enabling compiles QUIC/HTTP3 endpoints and the Tokio island runtime.
+experimental-h3 = [
+    "quic-congestion",
+    "dep:bytes",
+    "dep:h3",
+    "dep:h3-quinn",
+    "dep:http",
+    "dep:quinn",
+    "dep:rustls",
+    "dep:tokio",
+]
+
+[dependencies]
+bytes = { workspace = true, optional = true }
+h3 = { path = "../../vendor/h3/h3", default-features = false, optional = true }
+h3-quinn = { path = "../../vendor/h3/h3-quinn", default-features = false, optional = true }
+http = { workspace = true, optional = true }
+quinn = { path = "../../vendor/quinn/quinn", default-features = false, features = [
+    "aws-lc-rs",
+    "futures-io",
+    "runtime-tokio",
+    "rustls-aws-lc-rs",
+], optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+http = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "loopback"
+required-features = ["experimental-h3"]
+
+[[test]]
+name = "fault_matrix"
+required-features = ["experimental-h3"]
+
+[[test]]
+name = "udp_burst"
+required-features = ["experimental-h3"]
+
+[[bin]]
+name = "weneed-h3-interop-peer"
+path = "src/bin/h3-interop-peer.rs"
+required-features = ["experimental-h3"]

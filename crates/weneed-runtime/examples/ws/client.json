@@ -1,0 +1,47 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "socks",
+      "protocol": "socks",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 18681
+      },
+      "settings": {
+        "versions": ["5"],
+        "udpRelay": false
+      }
+    }
+  ],
+  "outbound": [
+    {
+      "tag": "ws",
+      "protocol": "vless",
+      "server": {
+        "address": "127.0.0.1",
+        "port": 18680
+      },
+      "settings": {
+        "uuid": "00000000-0000-0000-0000-000000000001"
+      },
+      "transport": {
+        "type": "ws",
+        "settings": {
+          "path": "/ws-example",
+          "host": "ws.local.test",
+          "maxEarlyDataBytes": 2048,
+          "heartbeatIntervalSecs": 1
+        }
+      }
+    }
+  ],
+  "route": {
+    "final": "ws"
+  }
+}

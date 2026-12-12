@@ -1,0 +1,9 @@
+packet|hash|empty|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+packet|hash|abc|ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+packet|hash|binary|103597c5abb6113da596c18e9d1da69364eafe00a2bfaa8b12e53c44bd6b0429
+packet|policy|max_attempts=3|min_write_ms=15000|max_write_ms=60000|response_ms=15000|retry_delay_ms=200
+packet|write_timeout|0|15000
+packet|write_timeout|32767|15000
+packet|write_timeout|32768|16000
+packet|write_timeout|65536|17000
+packet|write_timeout|2097152|60000

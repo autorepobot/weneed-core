@@ -1,0 +1,1317 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+#[cfg(feature = "experimental-vless-raw-async")]
+use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use http::Uri;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection};
+use tokio::sync::watch;
+use weneed_config_adapter::{
+    CoreConfigPlan, DirectDialSources, DomainStrategyPlan, NativeBindSourceMode,
+    NativeHealthCheckPlan, NativeOutboundGroupKind, NativeTrustPlan, OutboundProtocolPlan,
+    SendThroughAddressPlan,
+};
+use weneed_platform_net::ActiveTunSubnets;
+use weneed_reality_server_flight::CancellationToken;
+#[cfg(feature = "experimental-vless-raw-async")]
+use weneed_routing_core::{Destination, DnsQueryOptions, Host, Network};
+use weneed_routing_core::{
+    DnsResolverId, DomainName, EgressFilter, NetworkSelectionStrategy, ResolveQuery, Resolver,
+    RouteNetwork,
+};
+
+use crate::live_reload::{LiveReloadRegistry, build_trust_root_store};
+#[cfg(target_os = "linux")]
+use crate::platform_network::LinuxOutboundDialConfig;
+use crate::platform_network::{OutboundDialConfig, PlatformNetwork, PlatformNetworkPurpose};
+#[cfg(feature = "experimental-vless-raw-async")]
+use crate::raw_native::RawNativeEndpoint;
+#[cfg(feature = "experimental-vless-raw-async")]
+use crate::server_resolution::ServerResolutionBackend;
+#[cfg(any(
+    feature = "transport-anytls",
+    feature = "transport-hysteria2",
+    feature = "transport-tuic"
+))]
+use crate::socks_raw_async_session::RawUploadReady;
+#[cfg(feature = "experimental-vless-raw-async")]
+use crate::vless_raw_state::RawSessionFacts;
+
+#[cfg(feature = "experimental-vless-raw-async")]
+use super::probe_io::ProbeTransport;
+use super::probe_io::{ProbeStream, run_http_probe};
+use super::{GroupSlot, OutboundGroupRegistry};
+
+const HEALTH_LOOP_MAX_SLEEP_MS: u64 = 1000;
+
+#[derive(Clone)]
+pub(crate) struct DirectProbeLeaf {
+    platform: PlatformNetwork,
+    source: Option<IpAddr>,
+    dial_sources: DirectDialSources,
+    domain_strategy: DomainStrategyPlan,
+    domain_resolver: Option<DnsResolverId>,
+    connect_timeout: Duration,
+    egress_filter: Option<Arc<EgressFilter>>,
+    netns: Option<Box<str>>,
+    prepare_error: Option<Box<str>>,
+}
+
+/// Prepared leaf outbound target descriptor used by `HealthCheckManager`.
+#[derive(Clone)]
+pub(crate) enum HealthCheckLeaf {
+    Direct(Box<DirectProbeLeaf>),
+    #[cfg(feature = "experimental-vless-raw-async")]
+    Raw(Box<RawNativeEndpoint>),
+    Unsupported,
+}
+
+/// Default debounce window after an OS network topology change before triggering
+/// active-group health-check re-probes (`Spec L1639`: 1-2 seconds).
+const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+/// Prepared health check engine owned by `PreparedCorePlan` until `start` spawns `HealthCheckManager`.
+pub(crate) struct PreparedHealthCheck {
+    pub(crate) registry: Arc<OutboundGroupRegistry>,
+    pub(crate) leaves: Box<[HealthCheckLeaf]>,
+    pub(crate) user_agent: Box<str>,
+    pub(crate) trust: NativeTrustPlan,
+    pub(crate) live_reload: Option<Arc<LiveReloadRegistry>>,
+    pub(crate) fallback_resolver: Option<Arc<dyn Resolver + Send + Sync>>,
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub(crate) resolution_backend: Option<ServerResolutionBackend>,
+    pub(crate) dns_slot: Option<Arc<OnceLock<crate::ConfiguredDnsResolver>>>,
+    pub(crate) active_tun_subnets: ActiveTunSubnets,
+    pub(crate) network_authority: crate::NetworkAuthority,
+    pub(crate) network_change_debounce: Duration,
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_direct_linux_netns(
+    config: &CoreConfigPlan,
+    spec: &str,
+) -> Result<Arc<crate::tcp_outbound::raw::LinuxNetnsHandle>, &'static str> {
+    crate::tcp_outbound::raw::resolve_linux_netns_for_config(config, spec)
+        .map_err(|_| "Linux network namespace open failed")
+}
+
+/// Returns `true` when explicit outbound dial options suppress TUN-inherited
+/// `autoDetectInterface` and FreeBSD `escapeRoutingTable` (`A-32`, Spec L1199/L1206).
+#[must_use]
+pub(crate) fn dial_suppresses_tun_auto_detect(
+    dial: &weneed_config_adapter::OutboundDialOptions,
+) -> bool {
+    dial.bind_interface
+        .as_deref()
+        .is_some_and(|iface| !iface.is_empty())
+        || dial.bind_v4.is_some()
+        || dial.bind_v6.is_some()
+        || dial
+            .bind_source_mode
+            .is_some_and(|mode| mode != NativeBindSourceMode::None)
+        || dial.routing_table.is_some()
+        || dial.network_selection.as_ref().is_some_and(|ns| {
+            ns.strategy != NetworkSelectionStrategy::Default
+                || ns.types.as_deref().is_some_and(|t| !t.is_empty())
+                || ns.fallback_types.as_deref().is_some_and(|t| !t.is_empty())
+        })
+        || dial.detour.is_some()
+        || dial.detour_index.is_some()
+        || dial.routing_mark > 0
+        || dial
+            .protect_path
+            .as_deref()
+            .is_some_and(|path| !path.is_empty())
+}
+
+pub(crate) fn build_internal_escape_platform(
+    config: &CoreConfigPlan,
+    base: &PlatformNetwork,
+) -> PlatformNetwork {
+    build_escape_platform(config, base, None).unwrap_or_else(|_| base.clone())
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        clippy::unnecessary_wraps,
+        reason = "Linux targets resolve configured netns fallibly; keep cross-platform Result signature consistent"
+    )
+)]
+pub(crate) fn build_escape_platform(
+    config: &CoreConfigPlan,
+    base: &PlatformNetwork,
+    dial_override: Option<&weneed_config_adapter::OutboundDialOptions>,
+) -> Result<PlatformNetwork, &'static str> {
+    let dial = dial_override.unwrap_or_else(|| config.default_outbound_escape());
+    let matching_tun = config
+        .tuns()
+        .iter()
+        .find(|tun| tun.netns() == dial.netns.as_deref());
+    let tun_auto_detect = matching_tun.is_some_and(|tun| tun.route().auto_detect_interface());
+    let tun_escape_fib = matching_tun
+        .filter(|tun| tun.route().auto_detect_interface())
+        .and_then(|tun| {
+            tun.freebsd()
+                .map(|fb| i32::try_from(fb.escape_routing_table).unwrap_or(i32::MAX))
+                .or(if cfg!(target_os = "freebsd") {
+                    Some(1)
+                } else {
+                    None
+                })
+        });
+    let excluded_ifnames: Arc<[Box<str>]> = config
+        .tuns()
+        .iter()
+        .filter_map(|tun| tun.interface_name().map(Box::from))
+        .collect();
+    let suppressed = dial_suppresses_tun_auto_detect(dial);
+    let inherit_tun_auto_detect = !suppressed && matching_tun.is_some();
+    let auto_detect_interface = dial.auto_detect_interface.unwrap_or(if inherit_tun_auto_detect {
+        tun_auto_detect
+    } else {
+        false
+    });
+    let protect_path = dial
+        .protect_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(Box::from);
+    let inherited_escape_fib = !suppressed
+        && dial.routing_table.is_none()
+        && dial.auto_detect_interface != Some(false)
+        && auto_detect_interface
+        && tun_escape_fib.is_some();
+    let routing_table = dial
+        .routing_table
+        .or(if inherited_escape_fib { tun_escape_fib } else { None });
+    let routing_table_inherited_escape =
+        routing_table.is_some() && !dial.explicit_routing_table;
+    let generic_cfg = OutboundDialConfig::from_adapter_options(
+        dial,
+        routing_table,
+        routing_table_inherited_escape,
+        protect_path.clone(),
+        auto_detect_interface,
+        Arc::clone(&excluded_ifnames),
+    );
+    let mut platform = base.clone().with_outbound_dial(generic_cfg);
+    if !platform.has_active_tun_subnets() {
+        platform = platform.with_active_tun_subnets(ActiveTunSubnets::from_config(config));
+    }
+    #[cfg(target_os = "linux")]
+    let platform = {
+        let netns = dial
+            .netns
+            .as_deref()
+            .map(|spec| resolve_direct_linux_netns(config, spec))
+            .transpose()?;
+        let tun_auto_redirect_output_mark = config
+            .tuns()
+            .iter()
+            .filter(|tun| tun.netns() == dial.netns.as_deref() && tun.auto_redirect().enabled)
+            .map(|tun| tun.auto_redirect().output_mark)
+            .next();
+        let routing_mark = if dial.routing_mark != 0 {
+            dial.routing_mark
+        } else {
+            tun_auto_redirect_output_mark.unwrap_or(0)
+        };
+        let cfg = LinuxOutboundDialConfig {
+            bind_interface: dial.bind_interface.as_deref().map(Box::from),
+            routing_mark,
+            netns,
+            auto_detect_interface,
+            override_android_vpn: dial.override_android_vpn.unwrap_or(false),
+            excluded_ifnames,
+            extra_excluded_ifname: crate::tcp_outbound::raw::current_linux_external_excluded_ifname(),
+            protect_path,
+        };
+        platform
+            .with_linux_dial(cfg)
+            .with_linux_netns_name(dial.netns.as_deref().map(Box::from))
+    };
+    Ok(platform)
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+fn raw_endpoint_supports_tcp_probe(protocol: &OutboundProtocolPlan) -> bool {
+    match protocol {
+        OutboundProtocolPlan::Vless(vless) => vless.tcp_relay(),
+        OutboundProtocolPlan::Http(_) => true,
+        OutboundProtocolPlan::Trojan(trojan) => trojan
+            .native()
+            .is_none_or(weneed_config_adapter::NativeTrojanOutboundPlan::tcp_relay),
+        OutboundProtocolPlan::Vmess(vmess) => vmess.tcp_relay(),
+        OutboundProtocolPlan::Shadowsocks(ss) => ss.tcp_relay(),
+        OutboundProtocolPlan::AnyTls(anytls) => anytls.tcp_relay(),
+        #[cfg(feature = "transport-hysteria2")]
+        OutboundProtocolPlan::Hysteria2(hy2) => hy2.tcp_relay(),
+        #[cfg(feature = "transport-tuic")]
+        OutboundProtocolPlan::Tuic(tuic) => tuic.tcp_relay(),
+        OutboundProtocolPlan::Socks(socks) => socks.tcp_relay(),
+        OutboundProtocolPlan::VlessReverse(rev) => rev.tcp_relay(),
+        OutboundProtocolPlan::Wireguard(wg) => wg.settings.tcp_relay,
+        _ => false,
+    }
+}
+
+fn build_health_check_leaf(
+    config: &CoreConfigPlan,
+    platform: &PlatformNetwork,
+    #[cfg(feature = "experimental-vless-raw-async")] raw_endpoints: &BTreeMap<
+        usize,
+        RawNativeEndpoint,
+    >,
+    index: usize,
+    outbound: &weneed_config_adapter::OutboundHandlerPlan,
+) -> HealthCheckLeaf {
+    if let OutboundProtocolPlan::Freedom(plan) = outbound.protocol() {
+        let source = outbound.send_through().and_then(|st| match st.address() {
+            SendThroughAddressPlan::Ip(ip) => Some(*ip),
+            _ => None,
+        });
+        let dial = outbound.dial_options();
+        let (direct_platform, prepare_error) = match build_escape_platform(config, platform, Some(dial))
+        {
+            Ok(p) => (p, None),
+            Err(err) => (platform.clone(), Some(Box::from(err))),
+        };
+        let connect_timeout = config
+            .connection_policy()
+            .outbound_connect_timeout(outbound.policy(), outbound.connect_timeout_secs());
+        return HealthCheckLeaf::Direct(Box::new(DirectProbeLeaf {
+            platform: direct_platform,
+            source,
+            dial_sources: plan.dial_sources(),
+            domain_strategy: plan.domain_strategy(),
+            domain_resolver: plan.domain_resolver(),
+            connect_timeout,
+            egress_filter: outbound.egress_filter().cloned(),
+            netns: dial.netns.as_deref().map(Box::from),
+            prepare_error,
+        }));
+    }
+    #[cfg(feature = "experimental-vless-raw-async")]
+    if raw_endpoint_supports_tcp_probe(outbound.protocol()) {
+        return raw_endpoints
+            .get(&index)
+            .cloned()
+            .map_or(HealthCheckLeaf::Unsupported, |ep| {
+                HealthCheckLeaf::Raw(Box::new(ep))
+            });
+    }
+    let _ = index;
+    HealthCheckLeaf::Unsupported
+}
+
+pub(crate) struct HealthCheckConfigInputs<'a> {
+    pub(crate) registry: Arc<OutboundGroupRegistry>,
+    pub(crate) platform: &'a PlatformNetwork,
+    pub(crate) live_reload: Option<Arc<LiveReloadRegistry>>,
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub(crate) raw_endpoints: &'a BTreeMap<usize, RawNativeEndpoint>,
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub(crate) resolution_backend: Option<ServerResolutionBackend>,
+    pub(crate) fallback_resolver: Option<Arc<dyn Resolver + Send + Sync>>,
+    pub(crate) dns_slot: Option<Arc<OnceLock<crate::ConfiguredDnsResolver>>>,
+}
+
+impl PreparedHealthCheck {
+    pub(crate) fn from_config(
+        config: &CoreConfigPlan,
+        inputs: HealthCheckConfigInputs<'_>,
+    ) -> Self {
+        let HealthCheckConfigInputs {
+            registry,
+            platform,
+            live_reload,
+            #[cfg(feature = "experimental-vless-raw-async")]
+            raw_endpoints,
+            #[cfg(feature = "experimental-vless-raw-async")]
+            resolution_backend,
+            fallback_resolver,
+            dns_slot,
+        } = inputs;
+        OutboundGroupRegistry::register_for_config(config, &registry);
+        let active_tun_subnets = ActiveTunSubnets::from_config(config);
+        let leaves = config
+            .outbounds()
+            .iter()
+            .enumerate()
+            .map(|(index, outbound)| {
+                build_health_check_leaf(
+                    config,
+                    platform,
+                    #[cfg(feature = "experimental-vless-raw-async")]
+                    raw_endpoints,
+                    index,
+                    outbound,
+                )
+            })
+            .collect();
+        let network_authority = platform.network_authority().clone();
+        Self {
+            registry,
+            leaves,
+            user_agent: config.user_agent().into(),
+            trust: config.trust().clone(),
+            live_reload,
+            fallback_resolver,
+            #[cfg(feature = "experimental-vless-raw-async")]
+            resolution_backend,
+            dns_slot,
+            active_tun_subnets,
+            network_authority,
+            network_change_debounce: NETWORK_CHANGE_DEBOUNCE,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_network_change_debounce(mut self, debounce: Duration) -> Self {
+        self.network_change_debounce = debounce;
+        self
+    }
+}
+
+/// Active background manager probing `urlTest`, `fallback`, and `loadBalance` group members.
+pub(crate) struct HealthCheckManager {
+    pub(super) stop: CancellationToken,
+    pub(super) wake_tx: watch::Sender<u64>,
+    pub(super) join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl HealthCheckManager {
+    pub(crate) fn start(
+        prepared: PreparedHealthCheck,
+        parent_cancel: CancellationToken,
+    ) -> io::Result<Self> {
+        let stop = CancellationToken::new();
+        let worker_stop = stop.clone();
+        let wake_tx = prepared.registry.wake_tx.clone();
+        let wake_rx = wake_tx.subscribe();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<Result<(), io::Error>>(1);
+        let join = thread::Builder::new()
+            .name("weneed-hc".to_owned())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                else {
+                    let _ = started_tx.send(Err(io::Error::other("health check tokio runtime init failed")));
+                    return;
+                };
+                let _ = started_tx.send(Ok(()));
+                runtime.block_on(run_health_check_loop(
+                    prepared,
+                    worker_stop,
+                    parent_cancel,
+                    wake_rx,
+                ));
+                runtime.shutdown_timeout(Duration::from_secs(2));
+            })
+            .map_err(io::Error::other)?;
+        match started_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                stop,
+                wake_tx,
+                join: Mutex::new(Some(join)),
+            }),
+            Ok(Err(err)) => {
+                let _ = join.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(io::Error::other("health check thread terminated before ready"))
+            }
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.stop.cancel();
+        let next = self.wake_tx.borrow().wrapping_add(1);
+        let _ = self.wake_tx.send(next);
+        if tokio::runtime::Handle::try_current().is_err()
+            && let Some(join) = self
+                .join
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            let _ = join.join();
+        }
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.cancel();
+        if let Some(join) = self
+            .join
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = join.join();
+        }
+    }
+}
+
+pub(super) struct GroupSchedule {
+    pub(super) slot: Arc<GroupSlot>,
+    pub(super) hc: NativeHealthCheckPlan,
+    pub(super) parsed_url: ParsedProbeUrl,
+    pub(super) next_due: Instant,
+    pub(super) initial_run: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct ParsedProbeUrl {
+    pub(super) https: bool,
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) path_and_query: String,
+    pub(super) host_header: String,
+}
+
+pub(super) fn parse_probe_url(raw: &str) -> Option<ParsedProbeUrl> {
+    let uri: Uri = raw.parse().ok()?;
+    let https = uri.scheme_str()?.eq_ignore_ascii_case("https");
+    let auth = uri.authority()?;
+    let host = auth.host().trim_start_matches('[').trim_end_matches(']').to_owned();
+    let port = auth.port_u16().unwrap_or(if https { 443 } else { 80 });
+    let path_and_query = uri
+        .path_and_query()
+        .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
+    let host_header = auth.as_str().to_owned();
+    Some(ParsedProbeUrl {
+        https,
+        host,
+        port,
+        path_and_query,
+        host_header,
+    })
+}
+
+fn build_group_schedules(registry: &OutboundGroupRegistry, now: Instant) -> Vec<GroupSchedule> {
+    registry
+        .slots
+        .iter()
+        .flatten()
+        .filter_map(|slot| {
+            let hc = slot.plan.health_check()?.clone();
+            let parsed_url = parse_probe_url(&hc.url)?;
+            Some(GroupSchedule {
+                slot: Arc::clone(slot),
+                hc,
+                parsed_url,
+                next_due: now,
+                initial_run: true,
+            })
+        })
+        .collect()
+}
+
+async fn run_due_group_probes(
+    prepared: &Arc<PreparedHealthCheck>,
+    schedules: &mut [GroupSchedule],
+    forced: bool,
+    wake_from_net: bool,
+    stop: &CancellationToken,
+    parent_cancel: &CancellationToken,
+) -> bool {
+    let now = Instant::now();
+    for sched in schedules {
+        if stop.is_cancelled() || parent_cancel.is_cancelled() {
+            return false;
+        }
+        // Spec L1639: OS network-change events wake active (non-idle) groups after debounce
+        // without disturbing idle-paused groups; explicit manual/unhealthy wakes still force all,
+        // and new traffic on an idle-paused group wakes that group immediately (`B-30`).
+        // Check `last_traffic_at` and transition `idle_paused` under a single lock so concurrent
+        // incoming traffic cannot race with the pause transition.
+        let (should_run, skip_for_idle) = {
+            let mut st = sched
+                .slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let wake_due = std::mem::replace(&mut st.idle_wake_due, false);
+            if !forced && !wake_from_net && !wake_due && now < sched.next_due {
+                (false, false)
+            } else {
+                let idle_skip = sched.hc.idle_timeout_secs > 0
+                    && !sched.initial_run
+                    && !forced
+                    && !wake_due
+                    && now.saturating_duration_since(st.last_traffic_at)
+                        > Duration::from_secs(sched.hc.idle_timeout_secs);
+                if idle_skip {
+                    st.idle_paused = true;
+                    (false, true)
+                } else {
+                    st.idle_paused = false;
+                    (true, false)
+                }
+            }
+        };
+        if !should_run {
+            if skip_for_idle {
+                sched.initial_run = false;
+                sched.next_due = Instant::now() + Duration::from_secs(sched.hc.interval_secs);
+            }
+            continue;
+        }
+        sched.initial_run = false;
+        sched.next_due = Instant::now() + Duration::from_secs(sched.hc.interval_secs);
+        probe_group(prepared, sched, stop, parent_cancel).await;
+    }
+    true
+}
+
+pub(super) async fn run_health_check_loop(
+    prepared: PreparedHealthCheck,
+    stop: CancellationToken,
+    parent_cancel: CancellationToken,
+    mut wake_rx: watch::Receiver<u64>,
+) {
+    let mut schedules = build_group_schedules(&prepared.registry, Instant::now());
+    if schedules.is_empty() {
+        return;
+    }
+
+    let prepared = Arc::new(prepared);
+    let mut last_wake = *wake_rx.borrow();
+    let mut net_rx = prepared.network_authority.subscribe_network_changes();
+    let _ = net_rx.borrow_and_update();
+    let mut net_channel_closed = false;
+    let mut pending_net_debounce_until: Option<Instant> = None;
+    let mut net_change_due = false;
+    loop {
+        if stop.is_cancelled() || parent_cancel.is_cancelled() {
+            return;
+        }
+        let wake_bumped = *wake_rx.borrow() != last_wake;
+        if wake_bumped {
+            last_wake = *wake_rx.borrow();
+        }
+        let forced = prepared
+            .registry
+            .force_all_wake
+            .swap(false, Ordering::AcqRel);
+        let wake_from_net = std::mem::take(&mut net_change_due);
+        if !run_due_group_probes(
+            &prepared,
+            &mut schedules,
+            forced,
+            wake_from_net,
+            &stop,
+            &parent_cancel,
+        )
+        .await
+        {
+            return;
+        }
+
+        let sleep_until = schedules
+            .iter()
+            .map(|s| s.next_due)
+            .min()
+            .unwrap_or_else(|| Instant::now() + Duration::from_millis(HEALTH_LOOP_MAX_SLEEP_MS))
+            .min(Instant::now() + Duration::from_millis(HEALTH_LOOP_MAX_SLEEP_MS));
+        let debounce_sleep = async {
+            if let Some(when) = pending_net_debounce_until {
+                tokio::time::sleep_until(when.into()).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let net_change_wait = async {
+            if net_channel_closed {
+                std::future::pending::<Result<(), watch::error::RecvError>>().await
+            } else {
+                net_rx.changed().await
+            }
+        };
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            () = parent_cancel.cancelled() => return,
+            res = wake_rx.changed() => {
+                if res.is_err() {
+                    return;
+                }
+            }
+            res = net_change_wait => {
+                match res {
+                    Ok(()) => {
+                        let _ = net_rx.borrow_and_update();
+                        pending_net_debounce_until =
+                            Some(Instant::now() + prepared.network_change_debounce);
+                    }
+                    Err(_) => {
+                        net_channel_closed = true;
+                    }
+                }
+            }
+            () = debounce_sleep => {
+                pending_net_debounce_until = None;
+                net_change_due = true;
+            }
+            () = tokio::time::sleep_until(sleep_until.into()) => {}
+        }
+    }
+}
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "concurrently probes all resolved leaves per group member including nested loadBalance/fallback targets"
+)]
+pub(super) async fn probe_group(
+    prepared: &Arc<PreparedHealthCheck>,
+    sched: &GroupSchedule,
+    stop: &CancellationToken,
+    parent_cancel: &CancellationToken,
+) {
+    let probe_cancel = CancellationToken::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    let member_indices = sched.slot.plan.member_indices().to_vec();
+    for (pos, member_idx) in member_indices.into_iter().enumerate() {
+        let Some(&cap) = sched.slot.member_caps.get(pos) else {
+            continue;
+        };
+        if !cap.tcp {
+            // Non-TCP member (`tcpRelay: false`, e.g. pure-UDP or pure-ICMP): skip TCP HTTP health probing.
+            continue;
+        }
+        let leaf_indices = resolve_probe_leaf_indices(&prepared.registry, member_idx);
+        let probe_leaves: Vec<HealthCheckLeaf> = leaf_indices
+            .into_iter()
+            .filter(|&leaf_idx| {
+                prepared
+                    .registry
+                    .outbounds
+                    .get(leaf_idx)
+                    .is_some_and(|meta| meta.caps.tcp)
+            })
+            .filter_map(|leaf_idx| prepared.leaves.get(leaf_idx).cloned())
+            .collect();
+        if probe_leaves.is_empty() {
+            continue;
+        }
+        let prep = Arc::clone(prepared);
+        let url = sched.parsed_url.clone();
+        let hc = sched.hc.clone();
+        let g_tag = sched.slot.tag.clone();
+        let p_cancel = probe_cancel.clone();
+        let s_tok = stop.clone();
+        let parent_tok = parent_cancel.clone();
+        tasks.spawn(async move {
+            let combined = CancellationToken::new();
+            let _cancel_on_drop = CancelOnDrop(combined.clone());
+            let outcome = if let [leaf] = probe_leaves.as_slice() {
+                tokio::select! {
+                    biased;
+                    () = s_tok.cancelled() => { combined.cancel(); Err(()) }
+                    () = parent_tok.cancelled() => { combined.cancel(); Err(()) }
+                    () = p_cancel.cancelled() => { combined.cancel(); Err(()) }
+                    res = execute_leaf_probe(&prep, leaf, &url, &hc, &combined) => res,
+                }
+            } else {
+                // Nested loadBalance with multiple healthy/eligible members (`B-30`): probe all
+                // eligible leaves concurrently and treat the member healthy if any leaf passes.
+                let mut sub = tokio::task::JoinSet::new();
+                for leaf in probe_leaves {
+                    let prep_c = Arc::clone(&prep);
+                    let url_c = url.clone();
+                    let hc_c = hc.clone();
+                    let comb_c = combined.clone();
+                    sub.spawn(async move {
+                        execute_leaf_probe(&prep_c, &leaf, &url_c, &hc_c, &comb_c).await
+                    });
+                }
+                let mut best_rtt: Option<u64> = None;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = s_tok.cancelled() => {
+                            combined.cancel();
+                            sub.abort_all();
+                            while sub.join_next().await.is_some() {}
+                            best_rtt = None;
+                            break;
+                        }
+                        () = parent_tok.cancelled() => {
+                            combined.cancel();
+                            sub.abort_all();
+                            while sub.join_next().await.is_some() {}
+                            best_rtt = None;
+                            break;
+                        }
+                        () = p_cancel.cancelled() => {
+                            combined.cancel();
+                            sub.abort_all();
+                            while sub.join_next().await.is_some() {}
+                            best_rtt = None;
+                            break;
+                        }
+                        res = sub.join_next() => match res {
+                            Some(Ok(Ok(rtt))) => {
+                                best_rtt = Some(best_rtt.map_or(rtt, |prev| prev.min(rtt)));
+                            }
+                            Some(Ok(Err(())) | Err(_)) => {}
+                            None => break,
+                        }
+                    }
+                }
+                best_rtt.ok_or(())
+            };
+            (g_tag, pos, outcome)
+        });
+    }
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                probe_cancel.cancel();
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                return;
+            }
+            () = parent_cancel.cancelled() => {
+                probe_cancel.cancel();
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                return;
+            }
+            res = tasks.join_next() => match res {
+                Some(Ok((g_tag, pos, outcome))) => {
+                    prepared.registry.record_probe_result(&g_tag, pos, outcome);
+                }
+                Some(Err(_)) => {}
+                None => return,
+            }
+        }
+    }
+}
+
+pub(super) fn resolve_probe_leaf_indices(
+    registry: &OutboundGroupRegistry,
+    start_idx: usize,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    collect_probe_leaf_indices(registry, start_idx, &mut visited, &mut out);
+    out
+}
+
+fn collect_probe_leaf_indices(
+    registry: &OutboundGroupRegistry,
+    cur: usize,
+    visited: &mut HashSet<usize>,
+    out: &mut Vec<usize>,
+) {
+    if !visited.insert(cur) {
+        return;
+    }
+    let Some(meta) = registry.outbounds.get(cur) else {
+        return;
+    };
+    if !meta.is_group {
+        if meta.caps.tcp && !out.contains(&cur) {
+            out.push(cur);
+        }
+        return;
+    }
+    let Some(slot) = registry.slots.get(cur).and_then(Option::as_ref) else {
+        return;
+    };
+    let next_targets: Vec<usize> = {
+        let st = slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.plan.kind() {
+            NativeOutboundGroupKind::Selector => slot
+                .plan
+                .member_indices()
+                .get(st.active_pos)
+                .copied()
+                .into_iter()
+                .collect(),
+            NativeOutboundGroupKind::UrlTest | NativeOutboundGroupKind::Fallback => {
+                if st.using_fallback
+                    && let Some(fb_idx) = slot.plan.fallback_outbound_index()
+                {
+                    vec![fb_idx]
+                } else {
+                    slot.plan
+                        .member_indices()
+                        .get(st.active_pos)
+                        .copied()
+                        .into_iter()
+                        .collect()
+                }
+            }
+            NativeOutboundGroupKind::LoadBalance => {
+                let mut healthy_tcp: Vec<usize> = (0..slot.plan.members().len())
+                    .filter(|&pos| slot.is_member_eligible_l4(pos, RouteNetwork::Tcp, &st.health))
+                    .filter_map(|pos| slot.plan.member_indices().get(pos).copied())
+                    .collect();
+                if healthy_tcp.is_empty() {
+                    if let Some(fb_idx) = slot.plan.fallback_outbound_index() {
+                        healthy_tcp.push(fb_idx);
+                    } else {
+                        healthy_tcp.extend(
+                            (0..slot.plan.members().len())
+                                .filter(|&pos| slot.member_supports_l4(pos, RouteNetwork::Tcp))
+                                .filter_map(|pos| slot.plan.member_indices().get(pos).copied()),
+                        );
+                    }
+                }
+                healthy_tcp
+            }
+        }
+    };
+    for next_idx in next_targets {
+        collect_probe_leaf_indices(registry, next_idx, visited, out);
+    }
+}
+
+pub(super) async fn execute_leaf_probe(
+    prepared: &PreparedHealthCheck,
+    leaf: &HealthCheckLeaf,
+    url: &ParsedProbeUrl,
+    hc: &NativeHealthCheckPlan,
+    cancel: &CancellationToken,
+) -> Result<u64, ()> {
+    let timeout = Duration::from_secs(hc.timeout_secs);
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let stream = Box::pin(connect_leaf_probe_stream(
+        prepared, leaf, url, deadline, cancel,
+    ))
+    .await
+    .map_err(|_| ())?;
+    Box::pin(run_http_probe(
+        stream,
+        url,
+        hc,
+        &prepared.user_agent,
+        started,
+        deadline,
+        cancel,
+    ))
+    .await
+    .map_err(|_| ())
+}
+
+pub(super) fn build_probe_tls_config(prepared: &PreparedHealthCheck) -> io::Result<Arc<ClientConfig>> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = if let Some(reg) = &prepared.live_reload {
+        let builder =
+            ClientConfig::builder_with_details(Arc::clone(&provider), reg.time_provider())
+                .with_safe_default_protocol_versions()
+                .map_err(io::Error::other)?;
+        let verifier = reg
+            .default_trust_verifier(&provider)
+            .map_err(|_| io::Error::other("default trust verifier init failed"))?;
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    } else {
+        let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?;
+        let roots = build_trust_root_store(&prepared.trust)
+            .map_err(|_| io::Error::other("trust roots init failed"))?;
+        builder
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    Ok(Arc::new(cfg))
+}
+
+fn direct_probe_addr_blocked(
+    prepared: &PreparedHealthCheck,
+    netns: Option<&str>,
+    egress_filter: Option<&Arc<EgressFilter>>,
+    addr: SocketAddr,
+    max_egress_delay: &mut Duration,
+) -> bool {
+    let is_self = prepared.active_tun_subnets.is_self_loop(netns, addr.ip());
+    let (egress_dec, egress_delay) = egress_filter.map_or(
+        (weneed_routing_core::EgressDecision::Allow, Duration::ZERO),
+        |filter| {
+            weneed_config_adapter::InboundAccessControl::evaluate_egress_tcp(
+                filter,
+                addr.ip(),
+                addr.port(),
+            )
+        },
+    );
+    if is_self || egress_dec != weneed_routing_core::EgressDecision::Allow {
+        if egress_dec == weneed_routing_core::EgressDecision::Denied {
+            *max_egress_delay = (*max_egress_delay).max(egress_delay);
+        }
+        return true;
+    }
+    false
+}
+
+async fn connect_direct_probe_stream(
+    prepared: &PreparedHealthCheck,
+    direct: &DirectProbeLeaf,
+    url: &ParsedProbeUrl,
+    tls_cfg: Option<(Arc<ClientConfig>, ServerName<'static>)>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> io::Result<ProbeStream> {
+    if let Some(err) = direct.prepare_error.as_deref() {
+        return Err(io::Error::other(err));
+    }
+    let addrs = resolve_direct_probe_addrs(
+        prepared,
+        &url.host,
+        url.port,
+        direct.domain_strategy,
+        direct.domain_resolver,
+        deadline,
+        cancel,
+    )
+    .await?;
+    let (_wake_tx, wake_rx) = watch::channel(false);
+    let mut last_err = io::Error::other("no resolved addresses");
+    let mut blocked_all = !addrs.is_empty();
+    let mut max_egress_delay = Duration::ZERO;
+    for addr in addrs {
+        if direct_probe_addr_blocked(
+            prepared,
+            direct.netns.as_deref(),
+            direct.egress_filter.as_ref(),
+            addr,
+            &mut max_egress_delay,
+        ) {
+            last_err = io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "direct probe blocked by egressFilter or self-TUN guard",
+            );
+            continue;
+        }
+        blocked_all = false;
+        let src = direct.dial_sources.for_address(addr.ip()).or(direct.source);
+        let attempt_deadline = deadline.min(Instant::now() + direct.connect_timeout);
+        match direct
+            .platform
+            .connect_tcp_tokio(
+                PlatformNetworkPurpose::FreedomTcp,
+                addr,
+                src,
+                attempt_deadline,
+                cancel,
+                wake_rx.clone(),
+            )
+            .await
+        {
+            Ok(tcp) => {
+                if let Ok(peer) = tcp.peer_addr()
+                    && direct_probe_addr_blocked(
+                        prepared,
+                        direct.netns.as_deref(),
+                        direct.egress_filter.as_ref(),
+                        peer,
+                        &mut max_egress_delay,
+                    )
+                {
+                    last_err = io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "direct probe connected peer blocked by egressFilter or self-TUN guard",
+                    );
+                    continue;
+                }
+                if let Some((cfg, sni)) = tls_cfg {
+                    let conn = ClientConnection::new(cfg, sni).map_err(io::Error::other)?;
+                    let mut s = ProbeStream::DirectTls {
+                        io: tcp,
+                        tls: Box::new(conn),
+                    };
+                    s.complete_tls_handshake(deadline, cancel).await?;
+                    return Ok(s);
+                }
+                return Ok(ProbeStream::Direct(tcp));
+            }
+            Err(err) => last_err = io::Error::other(err.to_string()),
+        }
+    }
+    if !max_egress_delay.is_zero() {
+        let until = deadline.min(Instant::now() + max_egress_delay);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {}
+            () = tokio::time::sleep_until(until.into()) => {}
+        }
+    }
+    if blocked_all {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "direct probe targets blocked by egressFilter or self-TUN guard",
+        ));
+    }
+    Err(last_err)
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+async fn connect_raw_probe_stream(
+    endpoint: &RawNativeEndpoint,
+    url: &ParsedProbeUrl,
+    tls_cfg: Option<(Arc<ClientConfig>, ServerName<'static>)>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> io::Result<ProbeStream> {
+    let host = if let Ok(ip) = url.host.parse::<IpAddr>() {
+        Host::Ip(ip)
+    } else {
+        let dom = DomainName::new(url.host.clone()).map_err(io::Error::other)?;
+        Host::Domain(dom)
+    };
+    let dest = Destination::new(Network::Tcp, host, url.port);
+    let facts = Arc::new(RawSessionFacts::new());
+    let ready = match endpoint {
+        RawNativeEndpoint::Vless(ep) => ep.begin_scoped(&dest, deadline, cancel, facts, None).await,
+        RawNativeEndpoint::Trojan(ep) => ep.begin_scoped(&dest, deadline, cancel, facts, None).await,
+        RawNativeEndpoint::Vmess(ep) => ep.begin_scoped(&dest, deadline, cancel, facts, None).await,
+        #[cfg(feature = "transport-anytls")]
+        RawNativeEndpoint::AnyTls(ep) => ep
+            .begin_scoped(&dest, deadline, cancel, facts, None)
+            .await
+            .map(RawUploadReady::AnyTls),
+        #[cfg(feature = "transport-hysteria2")]
+        RawNativeEndpoint::Hysteria2(ep) => ep
+            .begin_scoped(&dest, deadline, cancel, facts, None)
+            .await
+            .map(RawUploadReady::Hysteria2),
+        #[cfg(feature = "transport-tuic")]
+        RawNativeEndpoint::Tuic(ep) => ep
+            .begin_scoped(&dest, deadline, cancel, facts, None)
+            .await
+            .map(RawUploadReady::Tuic),
+        RawNativeEndpoint::Http(ep) => ep.begin_scoped(&dest, deadline, cancel, facts, None).await,
+        RawNativeEndpoint::Socks(ep) => ep.begin_scoped(&dest, deadline, cancel, facts, None).await,
+        RawNativeEndpoint::VlessReverse(ep) => {
+            ep.begin_scoped(&dest, deadline, cancel, facts, None, None)
+                .await
+        }
+        RawNativeEndpoint::Wireguard(ep) => {
+            let counters = Arc::new(crate::vless_raw_state::RawCounters::default());
+            ep.connect_raw_tcp(&dest, deadline, cancel, facts, &counters)
+                .await
+        }
+    }
+    .map_err(|_| io::Error::other("proxy dial failed"))?;
+    let carrier = ProbeTransport::from_raw_ready(ready)?;
+    if let Some((cfg, sni)) = tls_cfg {
+        let conn = ClientConnection::new(cfg, sni).map_err(io::Error::other)?;
+        let mut s = ProbeStream::CarrierTls {
+            io: carrier,
+            tls: Box::new(conn),
+        };
+        s.complete_tls_handshake(deadline, cancel).await?;
+        Ok(s)
+    } else {
+        Ok(ProbeStream::Carrier(carrier))
+    }
+}
+
+pub(super) async fn connect_leaf_probe_stream(
+    prepared: &PreparedHealthCheck,
+    leaf: &HealthCheckLeaf,
+    url: &ParsedProbeUrl,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> io::Result<ProbeStream> {
+    let tls_cfg = if url.https {
+        Some((
+            build_probe_tls_config(prepared)?,
+            ServerName::try_from(url.host.clone()).map_err(io::Error::other)?,
+        ))
+    } else {
+        None
+    };
+
+    match leaf {
+        HealthCheckLeaf::Unsupported => Err(io::Error::other("outbound cannot be probed")),
+        HealthCheckLeaf::Direct(direct) => {
+            connect_direct_probe_stream(prepared, direct, url, tls_cfg, deadline, cancel).await
+        }
+        #[cfg(feature = "experimental-vless-raw-async")]
+        HealthCheckLeaf::Raw(endpoint) => {
+            connect_raw_probe_stream(endpoint, url, tls_cfg, deadline, cancel).await
+        }
+    }
+}
+
+pub(super) fn resolve_query_for_strategy(strategy: DomainStrategyPlan) -> ResolveQuery {
+    match strategy {
+        DomainStrategyPlan::UseIpv4 | DomainStrategyPlan::ForceIpv4 => ResolveQuery::IPV4,
+        DomainStrategyPlan::UseIpv6 | DomainStrategyPlan::ForceIpv6 => ResolveQuery::IPV6,
+        DomainStrategyPlan::AsIs
+        | DomainStrategyPlan::UseIp
+        | DomainStrategyPlan::UseIpv4ThenIpv6
+        | DomainStrategyPlan::UseIpv6ThenIpv4
+        | DomainStrategyPlan::ForceIp
+        | DomainStrategyPlan::ForceIpv4ThenIpv6
+        | DomainStrategyPlan::ForceIpv6ThenIpv4 => ResolveQuery::BOTH,
+    }
+}
+
+pub(super) fn shape_addrs_for_strategy(
+    ips: impl IntoIterator<Item = IpAddr>,
+    port: u16,
+    strategy: DomainStrategyPlan,
+) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip.to_canonical(), port))
+        .filter(|addr| match strategy {
+            DomainStrategyPlan::UseIpv4 | DomainStrategyPlan::ForceIpv4 => addr.is_ipv4(),
+            DomainStrategyPlan::UseIpv6 | DomainStrategyPlan::ForceIpv6 => addr.is_ipv6(),
+            DomainStrategyPlan::AsIs
+            | DomainStrategyPlan::UseIp
+            | DomainStrategyPlan::UseIpv4ThenIpv6
+            | DomainStrategyPlan::UseIpv6ThenIpv4
+            | DomainStrategyPlan::ForceIp
+            | DomainStrategyPlan::ForceIpv4ThenIpv6
+            | DomainStrategyPlan::ForceIpv6ThenIpv4 => true,
+        })
+        .collect();
+    match strategy {
+        DomainStrategyPlan::UseIpv4ThenIpv6 | DomainStrategyPlan::ForceIpv4ThenIpv6 => {
+            out.sort_by_key(|a| u8::from(a.is_ipv6()));
+        }
+        DomainStrategyPlan::UseIpv6ThenIpv4 | DomainStrategyPlan::ForceIpv6ThenIpv4 => {
+            out.sort_by_key(|a| u8::from(a.is_ipv4()));
+        }
+        _ => {}
+    }
+    out
+}
+
+pub(super) async fn resolve_direct_probe_addrs(
+    prepared: &PreparedHealthCheck,
+    host: &str,
+    port: u16,
+    domain_strategy: DomainStrategyPlan,
+    domain_resolver: Option<DnsResolverId>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let addrs = shape_addrs_for_strategy([ip], port, domain_strategy);
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "literal probe IP disallowed by direct domainStrategy",
+            ));
+        }
+        return Ok(addrs);
+    }
+    let dom = DomainName::new(host.to_owned()).map_err(io::Error::other)?;
+    let query = resolve_query_for_strategy(domain_strategy);
+    let _ = (deadline, cancel);
+    #[cfg(feature = "experimental-vless-raw-async")]
+    if let Some(backend) = &prepared.resolution_backend
+        && backend.is_configured()
+    {
+        let backend = backend.clone();
+        let dom_c = dom.clone();
+        let can = cancel.clone();
+        let ips = tokio::task::spawn_blocking(move || {
+            backend.lookup_with_query_options(
+                &dom_c,
+                query,
+                domain_resolver,
+                DnsQueryOptions::default(),
+                deadline,
+                &can,
+                None,
+            )
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map_err(|err| io::Error::other(format!("core DNS resolution failed: {err:?}")))?;
+        let addrs = shape_addrs_for_strategy(ips, port, domain_strategy);
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "core DNS returned no allowed addresses",
+            ));
+        }
+        return Ok(addrs);
+    }
+    if let Some(slot) = &prepared.dns_slot
+        && let Some(dns) = slot.get().cloned()
+    {
+        let dom_c = dom.clone();
+        let ips = tokio::task::spawn_blocking(move || match domain_resolver {
+            Some(id) => dns.lookup_named(id, &dom_c, query),
+            None => dns.lookup(&dom_c, query),
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map_err(|err| io::Error::other(format!("core DNS slot resolution failed: {err:?}")))?;
+        let addrs = shape_addrs_for_strategy(ips, port, domain_strategy);
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "core DNS returned no allowed addresses",
+            ));
+        }
+        return Ok(addrs);
+    }
+    if let Some(resolver) = &prepared.fallback_resolver {
+        let r = Arc::clone(resolver);
+        let d = dom.clone();
+        let ips = tokio::task::spawn_blocking(move || match domain_resolver {
+            Some(id) => r.lookup_named(id, &d, query),
+            None => r.lookup(&d, query),
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map_err(|err| io::Error::other(format!("fallback resolver failed: {err:?}")))?;
+        let addrs = shape_addrs_for_strategy(ips, port, domain_strategy);
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "fallback resolver returned no allowed addresses",
+            ));
+        }
+        return Ok(addrs);
+    }
+    let raw = tokio::net::lookup_host((host, port)).await?;
+    let addrs = shape_addrs_for_strategy(raw.map(|a| a.ip()), port, domain_strategy);
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "system lookup returned no allowed addresses",
+        ));
+    }
+    Ok(addrs)
+}

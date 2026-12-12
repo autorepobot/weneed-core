@@ -1,0 +1,28 @@
+{
+  "inbounds": [{
+    "listen": "127.0.0.1",
+    "port": 18754,
+    "protocol": "socks",
+    "settings": {"auth": "noauth", "udp": true}
+  }],
+  "outbounds": [{
+    "protocol": "vless",
+    "settings": {
+      "address": "127.0.0.1",
+      "port": 18753,
+      "id": "00000000-0000-4000-8000-000000000007",
+      "encryption": "none"
+    },
+    "streamSettings": {
+      "network": "xhttp",
+      "security": "tls",
+      "tlsSettings": {
+        "serverName": "edge.example",
+        "alpn": ["h3"],
+        "disableSystemRoot": true,
+        "certificates": [{"usage": "verify", "certificateFile": "./ca.pem"}]
+      },
+      "xhttpSettings": {"host": "edge.example", "path": "/xhttp/", "mode": "auto"}
+    }
+  }]
+}

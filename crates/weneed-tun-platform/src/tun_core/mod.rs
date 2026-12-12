@@ -1,0 +1,735 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! IPv4/IPv6 TUN packet frontend engine over the native, scoped outbound dispatcher.
+//!
+//! Owns the packet-device admission lifecycle (`CoreStop`, `CorePacketIo`), `weneed-tun-tcp` stack
+//! spawning, TCP/UDP/ICMP/DNS flow pumping (`run_owner`, `run_flow`), and local PAC script serving.
+//! Runtime orchestration (`PreparedTunCore`, `TunCore`, co-hosted inbounds, API/rule-sets/NTP)
+//! plugs in via [`crate::tun_hooks::TunRuntimeOwnerServices`].
+
+use std::collections::VecDeque;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use weneed_config_adapter::{NativeTunPlan, NativeTunStack};
+use weneed_platform_net::connection_budget::{CoreResourceBudgets, StreamBudget};
+use weneed_platform_net::tun_subnets::{ActiveTunSubnet, ActiveTunSubnets};
+use weneed_reality_server_flight::CancellationToken;
+use weneed_routing_core::{InboundIdentity, InboundProtocol};
+use weneed_tun_tcp::{AcceptedTcpFlow, OwnedPacketIo, TunTcpHandle, TunTcpReport};
+pub use weneed_tun_tcp::{DropDiagnosticsExport, PacketIo, TunTcpConfig, TunTcpObserver};
+
+pub use crate::config_driven_dns::ConfiguredNetworkOwnerSnapshot;
+use crate::native_socks_transport::NativeSocksWrite;
+use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, RawUploadReady};
+use crate::tun_dns::TunDns;
+pub use crate::tun_dns::{TunDnsAssociation, TunDnsConfig, TunDnsReport, TunDnsSnapshot};
+pub use crate::tun_udp::{TunUdpConfig, TunUdpEnd, TunUdpRecord, TunUdpReport, TunUdpSnapshot};
+use crate::tun_udp_outbound::TunUdpDispatcher;
+use crate::vless_raw_state::{RawCounters, RawRegistry};
+use crate::{NetworkAuthority, NetworkMonitorStatus, TcpDispatchError, TcpDispatcherReport};
+
+const RECORD_LIMIT: usize = 4096;
+
+/// One Core-owned stop transaction, shared with the packet backend. Only its
+/// winner can broadcast the generic flow stop, after authority has fenced new
+/// admissions and signalled the physical leases. Concurrent or synchronously
+/// reentrant requests must not broadcast while that winner is still signalling.
+#[derive(Clone)]
+pub struct CoreStop {
+    pub authority: NetworkAuthority,
+    pub cancellation: CancellationToken,
+    requested: Arc<AtomicBool>,
+}
+
+impl CoreStop {
+    #[must_use]
+    pub fn new(authority: NetworkAuthority) -> Self {
+        Self {
+            authority,
+            cancellation: CancellationToken::new(),
+            requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn request(&self) {
+        if !self.requested.swap(true, Ordering::AcqRel) {
+            self.authority.stop();
+            self.cancellation.cancel();
+        }
+    }
+}
+
+/// Couples packet-backend ownership to this Core's admission lifetime, starting
+/// when the startup future is constructed. The packet actor later owns the same
+/// guard, including when it unwinds or returns a backend error.
+pub struct CorePacketIo<I: PacketIo> {
+    pub inner: OwnedPacketIo<I>,
+    pub stop: CoreStop,
+}
+
+impl<I: PacketIo> PacketIo for CorePacketIo<I> {
+    fn mtu(&self) -> usize {
+        self.inner.mtu()
+    }
+    fn try_recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.inner.try_recv()
+    }
+    fn try_send(&mut self, packet: &[u8]) -> io::Result<()> {
+        self.inner.try_send(packet)
+    }
+    fn supports_send_parts(&self) -> bool {
+        self.inner.supports_send_parts()
+    }
+    fn try_send_parts(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+        self.inner.try_send_parts(parts)
+    }
+    fn close(&mut self) {
+        self.stop.request();
+        self.inner.close();
+    }
+}
+
+impl<I: PacketIo> Drop for CorePacketIo<I> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Per-device runtime configuration for `PreparedTunCore::start_multi_tun`.
+pub struct TunDeviceRuntimeSpec {
+    pub io: Box<dyn PacketIo>,
+    pub tun: NativeTunPlan,
+    pub tcp_config: TunTcpConfig,
+    pub udp_config: TunUdpConfig,
+    pub dns_config: TunDnsConfig,
+}
+
+#[derive(Default)]
+pub struct TunDeviceRuntimeOverrides {
+    pub runtime_ipv4_addresses: Option<Vec<(std::net::Ipv4Addr, u8)>>,
+    pub runtime_ipv6_addresses: Option<Vec<(std::net::Ipv6Addr, u8)>>,
+    pub runtime_mtu: Option<u16>,
+}
+
+pub struct PreparedDeviceInput {
+    pub io: CorePacketIo<Box<dyn PacketIo>>,
+    pub tun: Option<NativeTunPlan>,
+    pub tcp_config: TunTcpConfig,
+    pub udp_config: TunUdpConfig,
+    pub dns_config: TunDnsConfig,
+    pub runtime_ipv4_addresses: Option<Vec<(std::net::Ipv4Addr, u8)>>,
+    pub runtime_ipv6_addresses: Option<Vec<(std::net::Ipv6Addr, u8)>>,
+    pub runtime_mtu: Option<u16>,
+}
+
+pub struct ActiveTunDevice {
+    pub dns: Option<TunDns>,
+    pub inbound: Option<Arc<InboundIdentity>>,
+}
+
+pub struct ActiveUdpChannel {
+    pub device_index: usize,
+    pub port: weneed_tun_tcp::TunUdpPort,
+    pub config: TunUdpConfig,
+    pub mtu: usize,
+    pub dns: Option<TunDns>,
+    pub inbound: Option<Arc<InboundIdentity>>,
+    pub nat: Option<crate::tun_udp::TunUdpNatRuntimeConfig>,
+}
+
+pub struct ActiveIcmpChannel {
+    pub device_index: usize,
+    pub port: weneed_tun_tcp::TunIcmpPort,
+    pub timeout: Duration,
+    pub inbound: Option<Arc<InboundIdentity>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TunCoreSnapshot {
+    pub active: usize,
+    pub tasks_started: usize,
+    pub tasks_finished: usize,
+    pub tasks_joined: usize,
+    pub task_panics: usize,
+    pub blocked: usize,
+    pub failed: usize,
+    pub records_dropped: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TunFlowOutcome {
+    Blocked,
+    DnsServed,
+    DispatchFailed(TcpDispatchError),
+    Relayed(Box<AsyncRawSocksSessionReport>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TunFlowRecord {
+    pub id: u64,
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
+    /// Verified current DNS query identity, when unique for this source/IP.
+    pub logical_domain: Option<String>,
+    /// Index actually selected by the native planner; no second routing pass.
+    pub outbound_index: Option<usize>,
+    /// Logical protocol stream identity supplied by the actual writer, when
+    /// available. An `AnyTLS` value identifies a physical session and stream;
+    /// it is not the physical path lease or a claim of end-to-end delivery.
+    pub protocol_session_id: Option<String>,
+    pub network_lease_id: Option<u64>,
+    pub outcome: TunFlowOutcome,
+}
+
+#[derive(Default)]
+pub struct TunCoreState {
+    pub snapshot: TunCoreSnapshot,
+    pub records: VecDeque<TunFlowRecord>,
+}
+
+#[cfg(feature = "transport-anytls")]
+pub use crate::anytls_client::{AnyTlsPoolSnapshot, AnyTlsSessionSnapshot};
+
+#[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Independent owner joins and fault observations are separate audit receipts"
+)]
+pub struct TunCoreReport {
+    pub dns: Option<TunDnsSnapshot>,
+    pub configured_dns: Option<weneed_dns::config_driven_dns::ConfiguredNetworkReport>,
+    pub configured_dns_joined: bool,
+    pub dns_ingress_clean: bool,
+    pub configured_dns_owner: Option<ConfiguredNetworkOwnerSnapshot>,
+    pub udp: TunUdpReport,
+    pub network_active_leases: usize,
+    pub snapshot: TunCoreSnapshot,
+    /// Bounded undrained records, including flows completed during stop.
+    pub records: Vec<TunFlowRecord>,
+    pub dispatcher: TcpDispatcherReport,
+    pub registry_entries: usize,
+    pub raw_io: usize,
+    pub native_resources: TunNativeResources,
+    pub stack: Option<TunTcpReport>,
+    pub packet_error: Option<io::ErrorKind>,
+    pub network_monitor: Option<NetworkMonitorStatus>,
+    #[cfg(feature = "transport-grpc")]
+    pub grpc: Option<crate::grpc_client::GrpcClientSnapshot>,
+    #[cfg(feature = "transport-mkcp")]
+    pub mkcp: Option<crate::mkcp::MkcpClientSnapshot>,
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    pub quic: Option<crate::vless_quic::QuicTransportSnapshot>,
+    #[cfg(feature = "transport-anytls")]
+    pub anytls_pool: Vec<AnyTlsPoolSnapshot>,
+    pub drain_timed_out: bool,
+    pub shutdown_duration: Duration,
+    pub shutdown_bound_exceeded: bool,
+    pub cleanup_clean: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TunNativeResources {
+    pub establishment_attempts: usize,
+    pub pending_reads: usize,
+    pub pending_writes: usize,
+    pub pending_shutdowns: usize,
+    pub reality_handshakes: usize,
+    pub tls_handshakes: usize,
+    pub request_buffer_bytes: usize,
+    pub response_buffer_bytes: usize,
+}
+
+
+struct FlowOwner {
+    id: usize,
+    registry: Arc<RawRegistry>,
+    state: Arc<Mutex<TunCoreState>>,
+    abort: weneed_tun_tcp::FlowAbort,
+    complete: bool,
+}
+impl Drop for FlowOwner {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.abort.abort();
+        }
+        self.registry.cancel(self.id);
+        self.registry.remove(self.id);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.snapshot.active -= 1;
+        state.snapshot.tasks_finished += 1;
+    }
+}
+
+fn joined(result: Result<TunFlowRecord, tokio::task::JoinError>, state: &Mutex<TunCoreState>) {
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.snapshot.tasks_joined += 1;
+    match result {
+        Ok(record) => {
+            match &record.outcome {
+                TunFlowOutcome::Blocked => state.snapshot.blocked += 1,
+                TunFlowOutcome::DispatchFailed(_) => state.snapshot.failed += 1,
+                TunFlowOutcome::Relayed(report)
+                    if report.result.is_err() || report.close_error.is_some() =>
+                {
+                    state.snapshot.failed += 1;
+                }
+                TunFlowOutcome::DnsServed | TunFlowOutcome::Relayed(_) => {}
+            }
+            if state.records.len() == RECORD_LIMIT {
+                state.snapshot.records_dropped += 1;
+            } else {
+                state.records.push_back(record);
+            }
+        }
+        Err(error) => {
+            state.snapshot.failed += 1;
+            state.snapshot.task_panics += usize::from(error.is_panic());
+        }
+    }
+}
+
+/// Per-device dispatcher override installed when `tun[].detour` targets a co-hosted inbound.
+pub struct TunDeviceDispatchOverride {
+    pub dispatcher:
+        Arc<dyn weneed_protocols::native_socks_transport::NativeSocksDispatcher<Session = RawUploadReady>>,
+    pub udp: Option<Arc<dyn TunUdpDispatcher>>,
+}
+
+/// Narrow dispatch bundle consumed by [`run_owner`] and [`run_flow`] without depending on
+/// `weneed-runtime`'s concrete `RawDispatchBundle`.
+pub struct TunOwnerDispatchBundle {
+    pub udp: Option<Arc<dyn TunUdpDispatcher>>,
+    pub streams: StreamBudget,
+    pub dispatcher: Arc<dyn weneed_protocols::native_socks_transport::NativeSocksDispatcher<Session = RawUploadReady>>,
+    pub per_device: Box<[Option<TunDeviceDispatchOverride>]>,
+    pub registry: Arc<RawRegistry>,
+    pub resource_budgets: Arc<CoreResourceBudgets>,
+}
+
+impl TunOwnerDispatchBundle {
+    #[must_use]
+    pub fn dispatcher_for(
+        &self,
+        device_index: usize,
+    ) -> &Arc<dyn weneed_protocols::native_socks_transport::NativeSocksDispatcher<Session = RawUploadReady>> {
+        self.per_device
+            .get(device_index)
+            .and_then(Option::as_ref)
+            .map_or(&self.dispatcher, |ov| &ov.dispatcher)
+    }
+
+    #[must_use]
+    pub fn udp_for(&self, device_index: usize) -> Option<&Arc<dyn TunUdpDispatcher>> {
+        self.per_device
+            .get(device_index)
+            .and_then(Option::as_ref)
+            .map_or(self.udp.as_ref(), |ov| ov.udp.as_ref())
+    }
+}
+
+/// Output of [`spawn_tun_stacks`] ready to hand off to [`run_owner`].
+pub struct SpawnedTunStacks {
+    pub stacks: Vec<TunTcpHandle>,
+    pub tcp_receivers: Vec<(usize, tokio::sync::mpsc::Receiver<AcceptedTcpFlow>)>,
+    pub udp_channels: Vec<ActiveUdpChannel>,
+    pub icmp_channels: Vec<ActiveIcmpChannel>,
+    pub active_devices: Vec<ActiveTunDevice>,
+}
+
+/// Validates 1..=16 packet devices against TUN policy and MTU bounds.
+///
+/// # Errors
+/// Returns `io::ErrorKind::InvalidInput` if device count, MTU, TCP/UDP, or DNS settings are invalid.
+pub fn validate_prepared_tun_devices(
+    devices: &mut [PreparedDeviceInput],
+    runtime_tun_geometry: Option<(weneed_tun_tcp::TunInterfaceAddresses, u16)>,
+    policy_enforcer: &crate::PolicyEnforcer,
+    has_dns_plan: bool,
+) -> io::Result<()> {
+    if devices.is_empty() || devices.len() > 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TUN core requires between 1 and 16 packet devices",
+        ));
+    }
+    for dev in devices {
+        let mtu = dev.io.mtu();
+        let expected_mtu = dev
+            .runtime_mtu
+            .map(usize::from)
+            .or_else(|| runtime_tun_geometry.map(|(_, m)| usize::from(m)))
+            .or_else(|| dev.tun.as_ref().map(|tun| usize::from(tun.mtu())));
+        if expected_mtu.is_some_and(|exp| exp != mtu) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "packet device MTU differs from native TUN settings",
+            ));
+        }
+        if let Some(tun) = dev.tun.as_ref() {
+            if let Some(secs) = tun.udp_timeout_secs() {
+                dev.udp_config.idle_timeout = Duration::from_secs(secs);
+            } else if tun.policy().is_some()
+                || policy_enforcer.plan().global.udp_idle_timeout_secs
+                    != weneed_config_adapter::NativePolicyValues::default().udp_idle_timeout_secs
+                || dev.udp_config.idle_timeout == crate::tun_udp::TunUdpConfig::default().idle_timeout
+            {
+                let policy_secs = policy_enforcer
+                    .plan()
+                    .inbound_values(tun.policy(), None)
+                    .udp_idle_timeout_secs;
+                dev.udp_config.idle_timeout = Duration::from_secs(policy_secs);
+            }
+            if tun.udp_nat_max_sessions_unlimited() {
+                dev.udp_config.max_sessions = 0;
+            } else if let Some(max) = tun.udp_nat().and_then(|nat| nat.max_sessions) {
+                dev.udp_config.max_sessions = max;
+            }
+        }
+        dev.tcp_config.validate(mtu)?;
+        if dev.tun.as_ref().is_none_or(NativeTunPlan::udp_enabled) {
+            dev.udp_config.validate()?;
+        }
+        if has_dns_plan {
+            dev.dns_config.validate()?;
+        }
+    }
+    Ok(())
+}
+
+/// Spawns `weneed-tun-tcp` packet stacks (`weneed` / `smoltcp`) for 1..=16 validated TUN devices
+/// with `general.limits.maxMemoryBytes` (`MemoryGovernor`) wiring and atomic rollback on error.
+///
+/// # Errors
+/// Returns an `io::Error` if initializing DNS interception or spawning any TUN stack fails;
+/// already spawned stacks are stopped before returning.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "multi-device TUN stack startup coordinates geometry, memory budget, DNS, and rollback across 1..=16 devices"
+)]
+pub async fn spawn_tun_stacks(
+    devices: Vec<PreparedDeviceInput>,
+    authority: &NetworkAuthority,
+    runtime_tun_geometry: Option<(weneed_tun_tcp::TunInterfaceAddresses, u16)>,
+    max_memory_bytes: u64,
+    dns_resolver: Option<&crate::config_driven_dns::ConfiguredDnsResolver>,
+    routed_dns: bool,
+    native_reverse_mapping: bool,
+    active_tun_subnets: &ActiveTunSubnets,
+) -> io::Result<SpawnedTunStacks> {
+    let udp_pkt_cfg = weneed_tun_tcp::TunUdpPacketConfig::default();
+    let device_count = u64::try_from(devices.len()).unwrap_or(1).max(1);
+    let per_device_memory_budget = if max_memory_bytes > 0 {
+        (max_memory_bytes / device_count).max(1)
+    } else {
+        0
+    };
+    let mut stacks: Vec<TunTcpHandle> = Vec::with_capacity(devices.len());
+    let mut tcp_receivers: Vec<(usize, tokio::sync::mpsc::Receiver<AcceptedTcpFlow>)> = Vec::new();
+    let mut udp_channels: Vec<ActiveUdpChannel> = Vec::new();
+    let mut icmp_channels: Vec<ActiveIcmpChannel> = Vec::new();
+    let mut active_devices: Vec<ActiveTunDevice> = Vec::with_capacity(devices.len());
+
+    for (dev_idx, mut dev) in devices.into_iter().enumerate() {
+        if per_device_memory_budget > 0 {
+            dev.tcp_config.max_memory_bytes = if dev.tcp_config.max_memory_bytes == 0 {
+                per_device_memory_budget
+            } else {
+                dev.tcp_config.max_memory_bytes.min(per_device_memory_budget)
+            };
+        }
+        let mtu = dev.io.mtu();
+        let inbound = dev
+            .tun
+            .as_ref()
+            .map(|tun| Arc::new(InboundIdentity::new(tun.tag(), InboundProtocol::Tun)));
+        let runtime_override = runtime_tun_geometry.as_ref().map(|(addrs, _)| *addrs);
+        let has_dev_runtime_addrs =
+            dev.runtime_ipv4_addresses.is_some() || dev.runtime_ipv6_addresses.is_some();
+        let multi_addrs = dev.tun.as_ref().map(|tun| {
+            let v4: Vec<(std::net::Ipv4Addr, u8)> = if let Some(ref rt_v4) = dev.runtime_ipv4_addresses
+            {
+                rt_v4.clone()
+            } else if let Some(ip4) = runtime_override.and_then(|a| a.ipv4) {
+                vec![ip4]
+            } else {
+                tun.ipv4_addresses().to_vec()
+            };
+            let v6: Vec<(std::net::Ipv6Addr, u8)> = if let Some(ref rt_v6) = dev.runtime_ipv6_addresses
+            {
+                rt_v6.clone()
+            } else if let Some(ip6) = runtime_override.and_then(|a| a.ipv6) {
+                vec![ip6]
+            } else {
+                tun.ipv6_addresses().to_vec()
+            };
+            (tun, v4, v6)
+        });
+        if let Some((tun, ref ipv4_addrs, ref ipv6_addrs)) = multi_addrs {
+            for &ip in tun.route().loopback_addresses() {
+                match ip.to_canonical() {
+                    std::net::IpAddr::V4(v4) if !dev.tcp_config.loopback_ipv4.contains(&v4) => {
+                        dev.tcp_config.loopback_ipv4.push(v4);
+                    }
+                    std::net::IpAddr::V6(v6) if !dev.tcp_config.loopback_ipv6.contains(&v6) => {
+                        dev.tcp_config.loopback_ipv6.push(v6);
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(&(v4, _)), Some(&(v6, _))) = (ipv4_addrs.first(), ipv6_addrs.first())
+                && !dev.dns_config.sibling_tun_ips.contains(&(v4, v6))
+            {
+                dev.dns_config.sibling_tun_ips.push((v4, v6));
+            }
+            if has_dev_runtime_addrs {
+                let count = ipv4_addrs.len().max(ipv6_addrs.len());
+                for idx in 0..count {
+                    active_tun_subnets.push_runtime(ActiveTunSubnet::from_addresses(
+                        tun.netns().map(Box::from),
+                        weneed_tun_tcp::TunInterfaceAddresses {
+                            ipv4: ipv4_addrs.get(idx).copied(),
+                            ipv6: ipv6_addrs.get(idx).copied(),
+                        },
+                    ));
+                }
+            } else if let Some(rt_addrs) = runtime_override {
+                active_tun_subnets.push_runtime(ActiveTunSubnet::from_addresses(
+                    tun.netns().map(Box::from),
+                    rt_addrs,
+                ));
+            }
+        }
+        let dev_dns = if let Some(resolver) = dns_resolver {
+            match dev.tun.as_ref() {
+                None => Some(TunDns::new(
+                    resolver.clone(),
+                    authority.clone(),
+                    dev.dns_config,
+                )?),
+                Some(tun)
+                    if matches!(tun.dns(), weneed_config_adapter::NativeTunDnsPlan::Disabled)
+                        && !routed_dns =>
+                {
+                    None
+                }
+                Some(tun) => Some(
+                    TunDns::with_interception(
+                        resolver.clone(),
+                        authority.clone(),
+                        dev.dns_config,
+                        tun.dns().clone(),
+                        native_reverse_mapping,
+                        inbound.clone().unwrap_or_else(|| {
+                            Arc::new(InboundIdentity::new(tun.tag(), InboundProtocol::Tun))
+                        }),
+                    )?
+                    .with_capture_domain(tun.netns().map(|ns| Box::from(format!("netns:{ns}")))),
+                ),
+            }
+        } else {
+            None
+        };
+
+        let spawn_res = if let Some((tun, ref ipv4_addrs, ref ipv6_addrs)) = multi_addrs {
+            let protocols = weneed_tun_tcp::TunIpProtocols {
+                tcp: tun.tcp_enabled(),
+                udp: tun.udp_enabled(),
+                icmp: tun.icmp().forwarding,
+            };
+            match tun.stack() {
+                NativeTunStack::Weneed => weneed_tun_tcp::spawn_weneed_dual_with_multi_addrs_on(
+                    dev.io,
+                    dev.tcp_config,
+                    udp_pkt_cfg,
+                    ipv4_addrs,
+                    ipv6_addrs,
+                    protocols,
+                ),
+                NativeTunStack::Smoltcp => weneed_tun_tcp::spawn_dual_with_multi_addrs_on(
+                    dev.io,
+                    dev.tcp_config,
+                    udp_pkt_cfg,
+                    ipv4_addrs,
+                    ipv6_addrs,
+                    protocols,
+                ),
+            }
+        } else {
+            weneed_tun_tcp::spawn_with_udp(dev.io, dev.tcp_config, udp_pkt_cfg).map(
+                |(handle, tcp, udp)| weneed_tun_tcp::TunIpv4Stack {
+                    handle,
+                    tcp: Some(tcp),
+                    udp: Some(udp),
+                },
+            )
+        };
+
+        let mut stack = match spawn_res {
+            Ok(stack) => stack,
+            Err(err) => {
+                for prev in stacks {
+                    let _ = prev.stop().await;
+                }
+                return Err(err);
+            }
+        };
+        if let Some(tun) = dev.tun.as_ref()
+            && tun.icmp().forwarding
+            && let Some(icmp_port) = stack.handle.take_icmp_port()
+        {
+            icmp_channels.push(ActiveIcmpChannel {
+                device_index: dev_idx,
+                port: icmp_port,
+                timeout: Duration::from_secs(tun.icmp().timeout_secs),
+                inbound: inbound.clone(),
+            });
+        }
+        stacks.push(stack.handle);
+        if let Some(tcp_rx) = stack.tcp {
+            tcp_receivers.push((dev_idx, tcp_rx));
+        }
+        if let Some(udp_port) = stack.udp {
+            let nat = dev.tun.as_ref().map(|tun| {
+                let plan = tun.udp_nat().copied().unwrap_or_default();
+                crate::tun_udp::TunUdpNatRuntimeConfig {
+                    mapping: plan.mapping,
+                    filtering: plan.filtering,
+                }
+            });
+            udp_channels.push(ActiveUdpChannel {
+                device_index: dev_idx,
+                port: udp_port,
+                config: dev.udp_config,
+                mtu,
+                dns: dev_dns.clone(),
+                inbound: inbound.clone(),
+                nat,
+            });
+        }
+        active_devices.push(ActiveTunDevice {
+            dns: dev_dns,
+            inbound,
+        });
+    }
+
+    Ok(SpawnedTunStacks {
+        stacks,
+        tcp_receivers,
+        udp_channels,
+        icmp_channels,
+        active_devices,
+    })
+}
+
+#[must_use]
+pub fn native_resources(counters: &RawCounters) -> TunNativeResources {
+    TunNativeResources {
+        establishment_attempts: counters.attempts.values().0,
+        pending_reads: counters.reads.values().0,
+        pending_writes: counters.writes.values().0,
+        pending_shutdowns: counters.shutdowns.values().0,
+        reality_handshakes: counters.handshakes.values().0,
+        tls_handshakes: counters.tls_handshakes.values().0,
+        request_buffer_bytes: counters.request_buffers.values().0,
+        response_buffer_bytes: counters.response_buffers.values().0,
+    }
+}
+
+#[must_use]
+pub fn upload_identity(mut ready: &RawUploadReady) -> (Option<u64>, Option<String>) {
+    let network_lease_id = ready.network_lease_id();
+    while let RawUploadReady::GroupCancelled { inner, .. }
+    | RawUploadReady::WithOutbound { inner, .. }
+    | RawUploadReady::PolicyGuarded { inner, .. } = ready
+    {
+        ready = inner;
+    }
+    let protocol_session_id = match ready {
+        RawUploadReady::Vless(ready) => ready.writer.session_id(),
+        #[cfg(feature = "transport-anytls")]
+        RawUploadReady::AnyTls(ready) => ready.writer.session_id(),
+        #[cfg(feature = "transport-hysteria2")]
+        RawUploadReady::Hysteria2(ready) => ready.writer.session_id(),
+        #[cfg(feature = "transport-tuic")]
+        RawUploadReady::Tuic(ready) => ready.writer.session_id(),
+        RawUploadReady::External(ext) => ext.session_id(),
+        RawUploadReady::Shadowsocks(_)
+        | RawUploadReady::Reverse(_)
+        | RawUploadReady::DetourStream(_)
+        | RawUploadReady::GroupCancelled { .. }
+        | RawUploadReady::WithOutbound { .. }
+        | RawUploadReady::PolicyGuarded { .. } => None,
+    }
+    .map(str::to_owned);
+    (network_lease_id, protocol_session_id)
+}
+
+mod owner_and_flow;
+
+#[cfg(test)]
+mod tun_send_parts_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use weneed_platform_net::network_authority::NetworkAuthority;
+
+    struct CapturePartsIo {
+        seen: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
+    }
+
+    impl PacketIo for CapturePartsIo {
+        fn mtu(&self) -> usize {
+            1500
+        }
+        fn try_recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn try_send(&mut self, _packet: &[u8]) -> io::Result<()> {
+            panic!("CorePacketIo must forward try_send_parts instead of calling try_send")
+        }
+        fn supports_send_parts(&self) -> bool {
+            true
+        }
+        fn try_send_parts(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(parts.iter().map(|s| s.to_vec()).collect());
+            Ok(())
+        }
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn core_packet_io_forwards_send_parts_and_capability() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let boxed: Box<dyn PacketIo> = Box::new(CapturePartsIo {
+            seen: Arc::clone(&seen),
+        });
+        let mut core_io = CorePacketIo {
+            inner: OwnedPacketIo::new(boxed),
+            stop: CoreStop::new(NetworkAuthority::default()),
+        };
+        assert!(core_io.supports_send_parts());
+        core_io.try_send_parts(&[b"ip-tcp-hdr", b"payload"]).unwrap();
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0], vec![b"ip-tcp-hdr".to_vec(), b"payload".to_vec()]);
+    }
+}
+mod pac;
+pub use owner_and_flow::run_owner;
+pub use pac::{
+    ResolvedTunPacProxy, TunLoopbackPacServer,
+    build_tun_http_proxy_pac_script, resolve_tun_http_proxy_and_pac,
+};

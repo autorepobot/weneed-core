@@ -1,0 +1,40 @@
+{
+  "general": {
+    "schema": {
+      "major": 1,
+      "minor": 0
+    }
+  },
+  "inbound": [
+    {
+      "tag": "mkcp",
+      "protocol": "vless",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 26302
+      },
+      "settings": {
+        "users": [
+          {
+            "uuid": "00000000-0000-4000-8000-000000000001"
+          }
+        ]
+      },
+      "transport": {
+        "type": "mkcp",
+        "settings": {
+          "packetEncryption": "none"
+        }
+      }
+    }
+  ],
+  "outbound": [
+    {
+      "tag": "direct",
+      "protocol": "direct"
+    }
+  ],
+  "route": {
+    "final": "direct"
+  }
+}
