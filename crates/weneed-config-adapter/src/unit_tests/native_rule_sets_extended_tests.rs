@@ -673,7 +673,7 @@ fn geosite_malformed_punycode_skips_with_aggregated_warning_local_and_remote() {
     assert_eq!(parsed.condition.evaluate(&MatchTarget::query(&other)), Truth::False);
 
     // Local static config path emits one aggregated ConfigWarning.
-    let dir = temp_test_dir("step19_geosite_punycode");
+    let dir = temp_test_dir("geosite_punycode");
     let dat_path = dir.join("geosite.dat");
     std::fs::write(&dat_path, &dat).unwrap();
     let cfg = json!({

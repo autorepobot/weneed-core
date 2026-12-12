@@ -41,7 +41,7 @@ struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "weneed_batch2_inb_{name}_{}_{}",
+            "weneed_sniff_inb_{name}_{}_{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -693,7 +693,7 @@ fn socks5_tcp_dns_query_retry(
 )]
 fn proxy_and_mux_inbounds_tcp_sniff_and_hijack_dns_e2e() {
     let dir = TempDirGuard::new("proxy_mux_tcp_sniff_hijack");
-    let pki = LoopbackPki::build(&dir, &["batch2.local.test", "127.0.0.1"]);
+    let pki = LoopbackPki::build(&dir, &["sniff-e2e.local.test", "127.0.0.1"]);
     let echo = TcpEchoServer::start();
 
     let p_vless = free_v4_port();
@@ -882,9 +882,9 @@ fn proxy_and_mux_inbounds_tcp_sniff_and_hijack_dns_e2e() {
             {"tag": "o-vmess", "protocol": "vmess", "server": {"address": "127.0.0.1", "port": vmess_inbound_port}, "settings": {"uuid": TEST_UUID}},
             {"tag": "o-trojan", "protocol": "trojan", "server": {"address": "127.0.0.1", "port": p_trojan}, "security": {"type": "none"}, "settings": {"password": "trj-sniff-pw"}},
             {"tag": "o-ss", "protocol": "shadowsocks", "server": {"address": "127.0.0.1", "port": p_ss}, "settings": {"method": "aes-128-gcm", "password": "ss-sniff-pw"}},
-            {"tag": "o-anytls", "protocol": "anytls", "server": {"address": "127.0.0.1", "port": p_anytls}, "security": pki.client_security_json("batch2.local.test"), "settings": {"password": "any-sniff-pw"}},
-            {"tag": "o-hy2", "protocol": "hysteria2", "server": {"address": "127.0.0.1", "port": p_hy2}, "security": pki.client_security_json("batch2.local.test"), "settings": {"password": "hy2-sniff-pw"}},
-            {"tag": "o-tuic", "protocol": "tuic", "server": {"address": "127.0.0.1", "port": p_tuic}, "security": pki.client_security_json("batch2.local.test"), "settings": {"uuid": TEST_UUID, "password": "tuic-sniff-pw"}},
+            {"tag": "o-anytls", "protocol": "anytls", "server": {"address": "127.0.0.1", "port": p_anytls}, "security": pki.client_security_json("sniff-e2e.local.test"), "settings": {"password": "any-sniff-pw"}},
+            {"tag": "o-hy2", "protocol": "hysteria2", "server": {"address": "127.0.0.1", "port": p_hy2}, "security": pki.client_security_json("sniff-e2e.local.test"), "settings": {"password": "hy2-sniff-pw"}},
+            {"tag": "o-tuic", "protocol": "tuic", "server": {"address": "127.0.0.1", "port": p_tuic}, "security": pki.client_security_json("sniff-e2e.local.test"), "settings": {"uuid": TEST_UUID, "password": "tuic-sniff-pw"}},
             {"tag": "o-sing-mux", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_sing_mux}, "multiplex": {"enabled": true, "protocol": "smux"}, "settings": {"uuid": TEST_UUID}},
             {"tag": "o-mux-cool", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_mux_cool}, "multiplex": {"enabled": true, "protocol": "muxCool"}, "settings": {"uuid": TEST_UUID}}
         ],
@@ -1219,7 +1219,7 @@ fn socks5_udp_exchange_retry(
 )]
 fn proxy_and_mux_inbounds_udp_hijack_dns_e2e() {
     let dir = TempDirGuard::new("proxy_mux_udp_hijack");
-    let pki = LoopbackPki::build(&dir, &["batch2-udp.local.test", "127.0.0.1"]);
+    let pki = LoopbackPki::build(&dir, &["sniff-udp-e2e.local.test", "127.0.0.1"]);
     let udp_echo = UdpEchoServer::start();
 
     let p_vless = free_v4_port();
@@ -1304,9 +1304,9 @@ fn proxy_and_mux_inbounds_udp_hijack_dns_e2e() {
             {"tag": "o-vmess", "protocol": "vmess", "server": {"address": "127.0.0.1", "port": vmess_inbound_port}, "settings": {"uuid": TEST_UUID, "udpEncoding": "packetAddr"}},
             {"tag": "o-trojan", "protocol": "trojan", "server": {"address": "127.0.0.1", "port": p_trojan}, "security": {"type": "none"}, "settings": {"password": "trj-udp-pw"}},
             {"tag": "o-ss", "protocol": "shadowsocks", "server": {"address": "127.0.0.1", "port": p_ss}, "settings": {"method": "aes-128-gcm", "password": "ss-udp-pw"}},
-            {"tag": "o-anytls", "protocol": "anytls", "server": {"address": "127.0.0.1", "port": p_anytls}, "security": pki.client_security_json("batch2-udp.local.test"), "settings": {"password": "any-udp-pw", "udpRelay": true, "udpEncoding": "sing-UoTv2"}},
-            {"tag": "o-hy2", "protocol": "hysteria2", "server": {"address": "127.0.0.1", "port": p_hy2}, "security": pki.client_security_json("batch2-udp.local.test"), "settings": {"password": "hy2-udp-pw"}},
-            {"tag": "o-tuic", "protocol": "tuic", "server": {"address": "127.0.0.1", "port": p_tuic}, "security": pki.client_security_json("batch2-udp.local.test"), "settings": {"uuid": TEST_UUID, "password": "tuic-udp-pw"}},
+            {"tag": "o-anytls", "protocol": "anytls", "server": {"address": "127.0.0.1", "port": p_anytls}, "security": pki.client_security_json("sniff-udp-e2e.local.test"), "settings": {"password": "any-udp-pw", "udpRelay": true, "udpEncoding": "sing-UoTv2"}},
+            {"tag": "o-hy2", "protocol": "hysteria2", "server": {"address": "127.0.0.1", "port": p_hy2}, "security": pki.client_security_json("sniff-udp-e2e.local.test"), "settings": {"password": "hy2-udp-pw"}},
+            {"tag": "o-tuic", "protocol": "tuic", "server": {"address": "127.0.0.1", "port": p_tuic}, "security": pki.client_security_json("sniff-udp-e2e.local.test"), "settings": {"uuid": TEST_UUID, "password": "tuic-udp-pw"}},
             {"tag": "o-sing-mux", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_sing_mux}, "multiplex": {"enabled": true, "protocol": "smux"}, "settings": {"uuid": TEST_UUID}},
             {"tag": "o-mux-cool", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_mux_cool}, "multiplex": {"enabled": true, "protocol": "muxCool"}, "settings": {"uuid": TEST_UUID}}
         ],

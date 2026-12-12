@@ -255,7 +255,7 @@ fn fake_ip_handoff_is_thread_scoped_nested_and_masking() {
 )]
 fn fakeip_persistence_restart_route_reverse_lookup_and_internal_bypass() {
     let dir = std::env::temp_dir().join(format!(
-        "weneed_stage15_fakeip_{}_{}",
+        "weneed_dns_fakeip_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

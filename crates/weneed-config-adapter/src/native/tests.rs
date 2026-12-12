@@ -2284,7 +2284,7 @@ fn certificate_providers_multi_cert_and_reachability() {
     let cert_pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_owned();
     let key_pem = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n".to_owned();
     let dir = std::env::temp_dir().join(format!(
-        "wn-stage13-cfg-{}",
+        "wn-native-cfg-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2549,7 +2549,7 @@ fn certificate_providers_multi_cert_and_reachability() {
             "secret-tok-abc",
         ),
         (
-            "L08-02 uncached detour self-deadlock",
+            "uncached detour self-deadlock",
             json!({
                 "general": {"schema": {"major": 1, "minor": 0}, "state": {"enabled": true, "dir": dir.to_string_lossy()}},
                 "certificates": [{"tag": "self-acme", "type": "acme", "settings": {"domains": ["a.example"], "detour": "loop-out"}}],
@@ -2700,8 +2700,8 @@ fn vless_reverse_bridge_portal_schema_and_defaults() {
 fn min_workers_3stage_solver_errors_warnings_and_h3_dedup() {
     let rev_uuid = "9a3420a3-f126-4a7e-a8b0-c1c05f2d1111";
 
-    // Stage 1: sum(minWorkers) > maxStreams errors; == maxStreams warns
-    let stage1 = |max_streams: u32| {
+    // Case 1: sum(minWorkers) > maxStreams errors; == maxStreams warns
+    let global_limit_cfg = |max_streams: u32| {
         json!({
             "general": {"schema": {"major": 1, "minor": 0}, "limits": {"maxStreams": max_streams}},
             "inbound": [
@@ -2716,13 +2716,13 @@ fn min_workers_3stage_solver_errors_warnings_and_h3_dedup() {
             "route": {"final": "d"}
         })
     };
-    let err1 = parse_native_config_json(&stage1(4).to_string()).unwrap_err();
+    let err1 = parse_native_config_json(&global_limit_cfg(4).to_string()).unwrap_err();
     assert_eq!(err1.path(), "$.general.limits.maxStreams");
-    let warn1 = parse_native_config_json(&stage1(5).to_string()).unwrap();
+    let warn1 = parse_native_config_json(&global_limit_cfg(5).to_string()).unwrap();
     assert!(warn1.warnings().iter().any(|w| w.path == "$.general.limits.maxStreams"));
 
-    // Stage 2: Local H2 XHTTP stream-up maxConnections conflict (even with global limits = 0) & range clamp
-    let stage2 = |max_conns: serde_json::Value| {
+    // Case 2: Local H2 XHTTP stream-up maxConnections conflict (even with global limits = 0) & range clamp
+    let local_xmux_cfg = |max_conns: serde_json::Value| {
         json!({
             "general": {"schema": {"major": 1, "minor": 0}, "limits": {"maxStreams": 0, "maxOutboundConnections": 0}},
             "inbound": [
@@ -2744,15 +2744,15 @@ fn min_workers_3stage_solver_errors_warnings_and_h3_dedup() {
             "route": {"final": "d"}
         })
     };
-    let err2 = parse_native_config_json(&stage2(json!(1)).to_string()).unwrap_err();
+    let err2 = parse_native_config_json(&local_xmux_cfg(json!(1)).to_string()).unwrap_err();
     assert_eq!(err2.path(), "$.outbound[0].transport.settings.xmux.maxConnections");
-    let clamped = parse_native_config_json(&stage2(json!({"min": 1, "max": 4})).to_string()).unwrap();
+    let clamped = parse_native_config_json(&local_xmux_cfg(json!({"min": 1, "max": 4})).to_string()).unwrap();
     assert!(clamped.warnings().iter().any(|w| w.path == "$.outbound[0].transport.settings.xmux.maxConnections"));
     let xmux = clamped.outbounds()[0].stream().unwrap().xhttp().unwrap().native().unwrap().xmux_for(crate::XhttpHttpVersion::H2).unwrap();
     let crate::NativeXmuxCapacity::Multiplexed { max_connections, .. } = xmux.capacity else { panic!() };
     assert_eq!(max_connections.bounds(), (2, 4));
 
-    // Stage 3: Two direct H3 Bridges sharing identical dial profile dedup to k = 1 UDP socket!
+    // Case 3: Two direct H3 Bridges sharing identical dial profile dedup to k = 1 UDP socket!
     let h3_dual_bridges = json!({
         "general": {"schema": {"major": 1, "minor": 0}, "limits": {"maxOutboundConnections": 1}},
         "inbound": [
@@ -3927,7 +3927,7 @@ fn linux_native_json_config_wiring_and_validation() {
         let _ = (res.unwrap_err(), InboundProtocolPlan::Redirect(crate::RedirectInboundPlan::default()));
     }
 
-    // D5-A + Step 17: redirect accepts Linux, Android, FreeBSD, and macOS; tproxy accepts Linux and Android.
+    // Transparent redirect accepts Linux, Android, FreeBSD, and macOS; tproxy accepts Linux and Android.
     for platform in [
         TunHostPlatform::Linux,
         TunHostPlatform::Android,
@@ -4001,7 +4001,7 @@ fn android_root_tproxy_redirect_and_routing_mark_accepted() {
             "schema": {"major": 1, "minor": 0},
             "api": {
                 "enabled": true,
-                "secret": "step17-test-secret",
+                "secret": "api-test-secret",
                 "protocols": ["weneedHttp"],
                 "listen": [{"address": "127.0.0.1", "port": 19190, "routingMark": 255}]
             }
@@ -5927,9 +5927,9 @@ fn trojan_inbound_outbound_validation_security_carriers_mux_ss_and_warnings() {
     });
     let wplan = parse_native_config_json(&warn_cfg.to_string()).unwrap();
     assert!(wplan.warnings().iter().any(|w| w.message.contains("no configured users")));
-    assert!(wplan.warnings().iter().any(|w| w.message.contains("high severity (L17-01)") && w.message.contains("trojan inbound")));
+    assert!(wplan.warnings().iter().any(|w| w.message.contains("high severity:") && w.message.contains("trojan inbound")));
     assert!(wplan.warnings().iter().any(|w| w.message.contains("medium severity") && w.message.contains("trojan inbound")));
-    assert!(wplan.warnings().iter().any(|w| w.message.contains("high severity (L17-01)") && w.message.contains("trojan outbound")));
+    assert!(wplan.warnings().iter().any(|w| w.message.contains("high severity:") && w.message.contains("trojan outbound")));
     assert!(wplan.warnings().iter().any(|w| w.message.contains("medium severity") && w.message.contains("trojan outbound")));
 
     // Rejections (missing security/type, none extras, SS-2022/enabled, fallbacks+ws, fallbacks+ss, dup pw, forbidden fields, both relays false).
@@ -6630,7 +6630,7 @@ fn certificates_cert_key_and_vless_reverse() {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("weneed-stage6-l0802-{uniq}"));
+    let dir = std::env::temp_dir().join(format!("weneed-acme-cache-{uniq}"));
     let _ = std::fs::remove_dir_all(&dir);
     let data_dir = dir.join("acme-data");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -6674,7 +6674,7 @@ fn certificates_cert_key_and_vless_reverse() {
         .to_string();
     assert!(
         err_legacy.contains("cold-start certificate bootstrap deadlock"),
-        "expected L08-02 rejection when only key.pem exists: {err_legacy}"
+        "expected uncached ACME rejection when only key.pem exists: {err_legacy}"
     );
 
     // Writing `cert.key` satisfies warm-cache check (setting `detour_solely_self_dependent = true` + warning).
@@ -6685,7 +6685,7 @@ fn certificates_cert_key_and_vless_reverse() {
             .warnings()
             .iter()
             .any(|w| w.message.contains("depending on its own local TLS listener")),
-        "expected L08-02 warning with cert.key warm cache"
+        "expected ACME warm-cache warning with cert.key"
     );
     let NativeCertificateProviderKind::Acme(acme_plan) = &warm_plan.certificate_providers()[0].kind
     else {
@@ -6743,7 +6743,7 @@ fn certificates_cert_key_and_vless_reverse() {
         .to_string();
     assert!(
         err_rev.contains("cold-start certificate bootstrap deadlock"),
-        "expected vlessReverse Portal L08-02 rejection: {err_rev}"
+        "expected vlessReverse Portal uncached ACME rejection: {err_rev}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

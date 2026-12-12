@@ -4,7 +4,7 @@
 //! Narrow runtime statistics and active-connection tracking seams for `weneed-protocols`.
 //!
 //! Concrete stats aggregation (`StatsCollector`) remains in `weneed-runtime::stats_runtime`
-//! (for Wave 4 `weneed-api`), while protocol handlers interact through these data types and
+//! (consumed by `weneed-api`), while protocol handlers interact through these data types and
 //! the [`ProtocolStatsSink`] trait.
 
 use std::collections::BTreeMap;

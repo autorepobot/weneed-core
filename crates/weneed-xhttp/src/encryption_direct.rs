@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Directional Direct requests for the inner VLESS Encryption record
-/// layer (batch 2 Vision×Encryption). The flags mirror
+/// layer (Vision×Encryption). The flags mirror
 /// `RealityDirectControl`, but the commit point is the Encryption record
 /// codec owned by the async session halves: a completed transition ends only
 /// that direction's record AEAD. The XOR mask offset, the underlying

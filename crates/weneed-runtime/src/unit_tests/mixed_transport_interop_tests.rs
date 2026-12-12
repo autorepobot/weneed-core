@@ -19,8 +19,8 @@ const PROTOCOLS: [&str; 10] = [
     "grpc-tcp",
 ];
 const OUTBOUND_INDICES: [usize; 10] = [0, 1, 2, 1, 2, 3, 4, 5, 6, 7];
-const WS_PATH: &str = "/stage19-fixed-ws";
-const GRPC_SERVICE: &str = "stage19-fixed-grpc";
+const WS_PATH: &str = "/mixed-interop-ws";
+const GRPC_SERVICE: &str = "mixed-interop-grpc";
 const CADENCE: Duration = Duration::from_millis(900);
 const POST_GATE_ROUNDS: usize = 11;
 const UDP_IDLE: Duration = Duration::from_secs(8);
@@ -38,7 +38,7 @@ fn record_asset(path: &Path, expected: &str) -> Value {
 
 fn fixed_tls() -> Value {
     json!({"serverName":"anytls.test",
-        "rootCertificates":[owned_asset("WENEED_STAGE19_CA")],
+        "rootCertificates":[owned_asset("WENEED_INTEROP_CA")],
         "minVersion":"1.3","maxVersion":"1.3"})
 }
 
@@ -130,10 +130,10 @@ fn start_one_peer(
 }
 
 fn start_peers(work: &Path, targets: &[SocketAddrV4]) -> (Peer, Peer, [u16; 3], [u16; 4]) {
-    let singbox = owned_asset("WENEED_STAGE19_SINGBOX");
-    let xray = owned_asset("WENEED_STAGE19_XRAY");
-    let certificate = owned_asset("WENEED_STAGE19_CERT");
-    let key = owned_asset("WENEED_STAGE19_KEY");
+    let singbox = owned_asset("WENEED_INTEROP_SINGBOX");
+    let xray = owned_asset("WENEED_INTEROP_XRAY");
+    let certificate = owned_asset("WENEED_INTEROP_CERT");
+    let key = owned_asset("WENEED_INTEROP_KEY");
     for name in ["singbox", "xray"] {
         fs::create_dir(work.join(name)).unwrap();
     }
@@ -225,7 +225,7 @@ fn native_fixed_tls(alpn: Option<&[&str]>) -> Value {
         "serverName": "anytls.test",
         "minVersion": "1.3",
         "maxVersion": "1.3",
-        "trust": {"caCertFiles": [owned_asset("WENEED_STAGE19_CA")]}
+        "trust": {"caCertFiles": [owned_asset("WENEED_INTEROP_CA")]}
     });
     if let Some(alpn) = alpn {
         settings["alpn"] = json!(alpn);
@@ -401,7 +401,7 @@ impl Flow {
 
     async fn exchange(&mut self, phase: &str, cycle: usize, log: &mut Transcript) {
         let sent = elapsed_ns(log.origin);
-        let payload = format!("stage19|{}|{cycle}|{phase}|{sent}\n", self.label).into_bytes();
+        let payload = format!("interop|{}|{cycle}|{phase}|{sent}\n", self.label).into_bytes();
         let reply = tokio::time::timeout(IO, async {
             match &mut self.app {
                 App::Tcp { stream, .. } => {
@@ -699,10 +699,10 @@ fn causal_evidence(authority: &NetworkAuthority) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "Stage19 explicitly supervised loopback packet-dispatch acceptance"]
+#[ignore = "explicitly supervised loopback packet-dispatch acceptance"]
 async fn mixed_transport_packet_gate() {
-    let root = owned_asset("WENEED_STAGE19_LOCAL_RUN");
-    let run = std::env::var("WENEED_STAGE19_LOCAL_TOKEN").unwrap();
+    let root = owned_asset("WENEED_INTEROP_LOCAL_RUN");
+    let run = std::env::var("WENEED_INTEROP_LOCAL_TOKEN").unwrap();
     tokio::time::timeout(Duration::from_mins(3), run_gate(&root, run))
         .await
         .unwrap();
@@ -835,7 +835,7 @@ async fn run_gate(root: &Path, run: String) {
     let g = report.grpc.unwrap();
     let d = &report.udp.snapshot;
     let t = &report.snapshot;
-    let result = json!({"schema":"stage19-local-result-v1","one_core":true,
+    let result = json!({"schema":"mixed-interop-local-result-v1","one_core":true,
         "source_qualification_claimed":false,"tcp_records":tcp,"udp_records":udp,
         "cleanup":{"clean":report.cleanup_clean,"network_active_leases":report.network_active_leases,
             "registry_entries":report.registry_entries,"raw_io":report.raw_io,

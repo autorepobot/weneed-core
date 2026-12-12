@@ -371,13 +371,13 @@ fn memory_packet_io_native_dns_hijack_and_tcp_udp_relay() {
             &UdpDatagram {
                 source: udp_src.into(),
                 destination: udp_echo.into(),
-                payload: b"stage18-udp-echo".to_vec(),
+                payload: b"tun-stack-udp-echo".to_vec(),
             },
         )
         .await;
         let udp_rep = recv_udp(&mut app).await;
         assert_eq!(udp_rep.destination, std::net::SocketAddr::V4(udp_src));
-        assert_eq!(udp_rep.payload, b"stage18-udp-echo");
+        assert_eq!(udp_rep.payload, b"tun-stack-udp-echo");
 
         // 4. TCP relay over MemoryPacketIo
         let (tcp_owner, mut stream, _) = spawn_client(
@@ -387,11 +387,11 @@ fn memory_packet_io_native_dns_hijack_and_tcp_udp_relay() {
             tcp_echo,
         )
         .unwrap();
-        stream.write_all(b"stage18-tcp-echo").await.unwrap();
+        stream.write_all(b"tun-stack-tcp-echo").await.unwrap();
         stream.flush().await.unwrap();
-        let mut tbuf = [0u8; 16];
+        let mut tbuf = [0u8; 18];
         stream.read_exact(&mut tbuf).await.unwrap();
-        assert_eq!(&tbuf, b"stage18-tcp-echo");
+        assert_eq!(&tbuf, b"tun-stack-tcp-echo");
 
         drop(stream);
         let report = core.stop().await.unwrap();

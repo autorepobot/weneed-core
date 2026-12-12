@@ -431,7 +431,7 @@ fn freebsd_ci_scenarios_parse_and_plan_cleanly() {
 #[test]
 #[allow(
     clippy::too_many_lines,
-    reason = "end-to-end FreeBSD multi-FIB test covers udp.bind_all_fibs, resolvconf -x, mirror conflict scan, IPv6 loopback, direct routes, and L11-01 together"
+    reason = "end-to-end FreeBSD multi-FIB test covers udp.bind_all_fibs, resolvconf -x, mirror conflict scan, IPv6 loopback, direct routes, and escape-FIB loopback diagnostics together"
 )]
 fn freebsd_fib_planner_enforces_udp_bind_all_fibs_resolvconf_x_mirror_conflicts_ipv6_loopback_and_l11_01()
 {
@@ -642,8 +642,8 @@ default            192.0.2.1          UGS       vtnet0
         ro_plan
             .warnings
             .iter()
-            .any(|w| w.contains("L11-01") && w.contains("127.0.0.1") && w.contains("::1")),
-        "expected L11-01 loopback reachability warning, got {:?}",
+            .any(|w| w.contains("lacks lo0 loopback route(s)") && w.contains("127.0.0.1") && w.contains("::1")),
+        "expected loopback reachability warning, got {:?}",
         ro_plan.warnings
     );
 

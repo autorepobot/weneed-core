@@ -5,7 +5,7 @@
 //!
 //! Supports `none`, `tls` (including mTLS and `rejectUnknownSni`), and `reality`
 //! security across direct TCP listeners, `sniRouter` handoffs, and `#[cfg(unix)]`
-//! Unix domain listeners (Step 4a), and prepares transport mounts for Step 4b.
+//! Unix domain listeners, and transport mounts.
 //! Handles AEAD header/body framing, `off`/`legacy` (`0x10`)/`strict` (`0x20`)
 //! chunk length auth, `globalPadding`, `cipherPolicy` enforcement, per-inbound
 //! isolated replay + `SessionHistory` + NTP rollback protection, raw plaintext

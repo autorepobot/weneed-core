@@ -4,7 +4,7 @@
 
 #![recursion_limit = "256"]
 //! Registered real-Core Vision x Encryption resource/latency/soak qualification
-//! (batch 2, 2026-10-01). All network roles are local, bounded and separately
+//! suite. All network roles are local, bounded and separately
 //! sampled processes; the shared fixture modules are the qualified Reality
 //! Vision resource assets reused unchanged through `#[path]`.
 use weneed_runtime as runtime_api;

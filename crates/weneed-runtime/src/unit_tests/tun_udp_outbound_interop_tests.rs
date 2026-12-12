@@ -34,14 +34,15 @@ fn interop_root() -> InteropResult<PathBuf> {
         .map_err(|error| format!("resolve workspace root: {error}"))
 }
 
-fn interop_binary(root: &Path, peer: &str) -> PathBuf {
-    match peer {
-        "xray" => root.join("reference/bin/xray.exe"),
-        "v2fly" => root.join(".build/peers/v2fly/v2ray.exe"),
-        "sing-box" => root.join(".build/peers/sing-box/sing-box-1.14.4-windows-amd64/sing-box.exe"),
-        "mihomo" => root.join(".build/peers/mihomo/mihomo-windows-amd64-compatible.exe"),
+fn interop_binary(_root: &Path, peer: &str) -> PathBuf {
+    let (env_key, default_bin) = match peer {
+        "xray" => ("WENEED_XRAY_BIN", "xray"),
+        "v2fly" => ("WENEED_V2FLY_BIN", "v2ray"),
+        "sing-box" => ("WENEED_SING_BOX_BIN", "sing-box"),
+        "mihomo" => ("WENEED_MIHOMO_BIN", "mihomo"),
         _ => unreachable!("fixed VMess peer"),
-    }
+    };
+    std::env::var_os(env_key).map_or_else(|| PathBuf::from(default_bin), PathBuf::from)
 }
 
 fn interop_version(root: &Path, peer: &str) -> Value {

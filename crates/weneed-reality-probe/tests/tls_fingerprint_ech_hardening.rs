@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Stage 1 pre-refactor hardening regressions for `vendor/rustls`:
+//! TLS fingerprint and ECH hardening regressions for `vendor/rustls`:
 //! - `P0-01`: Chrome 133 `ALPS (0x44cd, "h2")` strict `alpn_protos ∩ application_settings` gating
 //! - `P1-01`: Firefox 148 deterministic HRR `cookie (44)` placement immediately after `signature_algorithms (13)`
 //! - `P1-02`: Chrome 133 HRR `cookie (44)` insertion domain excluding leading GREASE and reaching pre-tail GREASE

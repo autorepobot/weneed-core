@@ -927,7 +927,7 @@ enum RustOwner {
     H2Api(Box<ConfigDrivenRealityH2Runtime>),
     SyncRawApi,
 }
-/// Actual server-engine evidence for a Core owner (batch 2): the run report
+/// Actual server-engine evidence for a Core owner: the run report
 /// plus the async observer snapshot that exists only when the real shared
 /// async engine served the inbound. The configured "native" label alone is
 /// no longer accepted, because earlier Vision×Encryption runs silently fell

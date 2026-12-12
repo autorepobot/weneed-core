@@ -1411,7 +1411,7 @@ pub(super) fn parse_outbound(
             if !has_detour {
                 warnings.push(ConfigWarning {
                     path: addr_path,
-                    message: "high severity (L17-01): trojan outbound has no transport encryption (security \"none\") and no shadowsocks on connection to this potentially public server".into(),
+                    message: "high severity: trojan outbound has no transport encryption (security \"none\") and no shadowsocks on connection to this potentially public server".into(),
                 });
             }
         } else {

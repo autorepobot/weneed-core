@@ -310,7 +310,7 @@ fn grpc_stats_and_management_h2c_and_tls_and_read_only_and_stream_revocation() {
     let ro_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
     let tls_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
     let socks_port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
-    let secret = "grpc-stage5-secret-01234";
+    let secret = "grpc-api-secret-01234";
 
     let cfg = format!(
         r#"{{

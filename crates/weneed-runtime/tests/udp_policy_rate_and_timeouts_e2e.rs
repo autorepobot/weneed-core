@@ -9,7 +9,7 @@
     feature = "transport-tuic"
 ))]
 
-//! Stage 2 Step 9 G-07 regression tests:
+//! UDP policy rate-limit and timeout regression tests:
 //! Verifies `general.connectionPolicy` full UDP `rateLimit` (`L09-05`, drop without refreshing NAT
 //! idle), `udpIdleTimeoutSecs` (including 5-level precedence, outbound `minNonZero` tightening,
 //! outbound `0` never relaxing non-zero inbound, TUN default `300s` & explicit `0` unlimited),

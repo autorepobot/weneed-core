@@ -97,7 +97,7 @@ fn d6a_native_enforces_vision_mkcp_and_httpupgrade_encryption_rules() {
         .to_string()
     };
 
-    // Positive (Step 9 G-12 / spec L1596): Vision + native encryption/decryption is accepted on
+    // Positive: Vision + native encryption/decryption is accepted on
     // XHTTP, legacy HTTP, and mKCP; negative: unencrypted Vision is strictly rejected.
     for transport in [
         serde_json::json!({"type": "xhttp", "settings": {"path": "/x"}}),
@@ -165,7 +165,7 @@ fn d6a_native_enforces_vision_mkcp_and_httpupgrade_encryption_rules() {
         assert!(crate::parse_native_config_json(&bad_plain_out).is_err());
     }
 
-    // Positive (Step 9 G-12): native mKCP accepts encryption/decryption.
+    // Positive: native mKCP accepts encryption/decryption.
     let ok_mkcp_in = doc(
         serde_json::json!([{
             "tag": "mkcp-in",

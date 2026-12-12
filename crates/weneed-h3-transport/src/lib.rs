@@ -14,7 +14,7 @@
     )
 )]
 
-//! HTTP/3 physical transport substrate (Stage 2, feature-gated behind `experimental-h3`, disabled by default).
+//! HTTP/3 physical transport substrate (feature-gated behind `experimental-h3`, disabled by default).
 //!
 //! This crate productizes the validated frozen stack: quinn 0.11.12 / quinn-proto
 //! 0.11.19 / quinn-udp 0.5.16 + hyperium h3 0.0.8 / h3-quinn 0.0.10 + vendored

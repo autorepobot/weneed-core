@@ -382,7 +382,7 @@ impl H3ServerConnection {
     }
 
     /// Sends GOAWAY only (without waiting for peer close); already-accepted streams
-    /// continue draining under their request tasks (step 1 of the Stage 3 server terminal sequence).
+    /// continue draining under their request tasks (first phase of graceful server shutdown).
     ///
     /// # Errors
     ///
@@ -519,7 +519,7 @@ impl H3Request {
         Ok(())
     }
 
-    /// Sends response headers only (step 1 of long-lived streaming responses; Stage 3 reliable downlink).
+    /// Sends response headers only (first phase of long-lived streaming responses for reliable downlink).
     ///
     /// # Errors
     ///

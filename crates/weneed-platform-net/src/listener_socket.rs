@@ -263,7 +263,7 @@ pub fn bind_unix_listener_with_acl(
         if !pmeta.is_dir() || (pmeta.uid() != euid && pmeta.uid() != 0) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "unixPath parent directory owner/type invalid (L15-02)",
+                "unixPath parent directory owner/type invalid",
             ));
         }
         parent_dev_ino = Some((pmeta.dev(), pmeta.ino()));
@@ -274,7 +274,7 @@ pub fn bind_unix_listener_with_acl(
     if !unix_acl_mode_is_safe(eff_mode, eff_mode, strict_owner_only, parent_mode_for_check) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "unixPath permissions or parent directory ACL insecure (L15-02)",
+            "unixPath permissions or parent directory ACL insecure",
         ));
     }
 
@@ -313,7 +313,7 @@ pub fn bind_unix_listener_with_acl(
         let _ = std::fs::remove_file(path);
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "bound unixPath ACL verification failed (L15-02)",
+            "bound unixPath ACL verification failed",
         ));
     }
     apply_unix_buf_sizes(&listener, rx_buffer_bytes, tx_buffer_bytes);

@@ -1364,8 +1364,8 @@ fn reality_bind_failure(error: RealityVlessServerBuildError) -> CoreVlessServerS
 
 /// Authenticated body modes sharing one Reality listener: plaintext, Vision
 /// and every Encryption account mix (all-None, all-Vision, mixed) run on the
-/// shared async engine (batch 1 for Encryption without Vision, batch 2 for
-/// Vision×Encryption and mixed users).
+/// shared async engine (including Encryption-only, Vision×Encryption, and mixed
+/// users).
 fn reality_inbound_supports_async_engine(inbound: &InboundHandlerPlan) -> bool {
     let Some(vless) = inbound.vless() else {
         return false;
@@ -1376,7 +1376,7 @@ fn reality_inbound_supports_async_engine(inbound: &InboundHandlerPlan) -> bool {
         .all(|user| matches!(user.flow(), VlessFlow::None | VlessFlow::Vision))
 }
 
-/// Engine selection for plaintext inbounds (design §3.8, batch 2): a
+/// Engine selection for plaintext inbounds: a
 /// Vision-flow user without Encryption keeps the inbound on the proven sync
 /// executor; all-plain and every Encryption account mix (all-None,
 /// all-Vision, mixed) run on the shared async executor.

@@ -94,8 +94,8 @@ fn root_certificate() -> (Arc<rustls::ServerConfig>, PathBuf) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../.build/tmp/trojan-core-tests")
+    let directory = std::env::temp_dir()
+        .join("weneed-trojan-core-tests")
         .join(format!("{}-{unique}-{seq}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let certificate = directory.join("root.pem");

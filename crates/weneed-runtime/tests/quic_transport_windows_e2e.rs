@@ -9,7 +9,7 @@
     feature = "transport-xhttp-h3"
 ))]
 
-//! Stage 2 Step 14 (`G-24b`) end-to-end loopback + wire-decrypted `TransportParameters` tests:
+//! End-to-end loopback + wire-decrypted `TransportParameters` tests:
 //! 1. Universal `transport.type: "quic"` (VLESS + Trojan + VMess):
 //!    - Normal client advertises `8 MiB / 20 MiB` on wire Initial TPs;
 //!    - Chrome Parrot client locks `6 MiB / 15 MiB` fixed on wire Initial TPs even with overrides;

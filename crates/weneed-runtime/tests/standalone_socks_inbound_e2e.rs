@@ -4,7 +4,7 @@
 
 #![cfg(feature = "experimental-vless-raw-async")]
 
-//! Stage 2 Step 9 G-03 regression tests:
+//! Standalone SOCKS inbound regression tests:
 //! Standalone native `socks` inbounds that use `BIND`, `acceptProxyProtocol`, multi-port,
 //! wildcard listen, `hostSelection`, or non-default `socketOptions` must promote to
 //! `NativeVlessRawExperimental` instead of silently degrading into legacy `Sync` mode.

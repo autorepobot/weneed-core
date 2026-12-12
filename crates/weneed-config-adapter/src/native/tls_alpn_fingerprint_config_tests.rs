@@ -831,8 +831,7 @@ fn reality_xhttp_listener_accepts_tcp_versions_and_rejects_any_h3() {
 #[test]
 fn off_state_rejects_h3_alpn_at_config_ingest() {
     // With H3 disabled, the adapter's ALPN matrix rejects the plan before
-    // composition. This is the runtime entry point's observable behavior
-    // for stage 2, batch C.
+    // composition, matching the runtime entry point's expected behavior.
     let result = parse_native_config_json(
         &serde_json::json!({
             "general": {"schema": {"major": 1, "minor": 0}},

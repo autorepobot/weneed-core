@@ -413,7 +413,7 @@ impl RawServerAsyncObserver {
         }
     }
 
-    /// Accumulates one finished inner-Encryption Direct outcome (batch 2).
+    /// Accumulates one finished inner-Encryption Direct outcome.
     /// These counts are the Encryption record AEAD transitions only; the
     /// Reality outer-TLS Direct counters stay separate and are never
     /// populated by this path.

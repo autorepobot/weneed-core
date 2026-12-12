@@ -1,7 +1,7 @@
 {
-  "wintun_dll": "D:/absolute/path/wintun/bin/amd64/wintun.dll",
+  "wintun_dll": "C:/path/to/wintun/bin/amd64/wintun.dll",
   "guid": "cfb12ea1-a0bf-41db-a391-74dbba315d68",
-  "evidence_directory": "D:/absolute/path/new-run-01",
+  "evidence_directory": "C:/path/to/tun-check-run",
   "outbound_interface_index": 1,
   "outbound_local_ipv4": "127.0.0.1",
   "network_change_approved": false,

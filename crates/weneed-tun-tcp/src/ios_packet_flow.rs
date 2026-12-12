@@ -927,7 +927,7 @@ mod tests {
 
     #[test]
     fn ios_packet_flow_supports_send_parts_and_enforces_bounds() {
-        let tag = "ios-pf-step18-send-parts";
+        let tag = "ios-pf-send-parts";
         close_ios_packet_flow(tag);
         register_ios_packet_flow(tag, 1500, vec![(Ipv4Addr::new(198, 18, 0, 1), 24)], vec![])
             .unwrap();

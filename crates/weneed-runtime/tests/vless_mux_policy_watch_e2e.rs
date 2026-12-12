@@ -4,7 +4,7 @@
 
 #![cfg(all(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
 
-//! Stage 2 Step 9 G-05 regression tests:
+//! VLESS mux policy hot-watch regression tests:
 //! Verifies that `AdmittedPolicyWatch` (`expiresAt`, `ipLimit.evictOldest`, and
 //! `maxUserConnections`) is strictly held and enforced across:
 //! 1. VLESS `Command::Udp` (native UDP & `packetAddr`)

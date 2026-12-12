@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Windows dynamic `wininet.dll` system-proxy refresh notification (Step 9 `G-22`).
+//! Windows dynamic `wininet.dll` system-proxy refresh notification.
 //!
 //! `wininet.dll` is NEVER statically linked; it is loaded dynamically via `LoadLibraryExW`
 //! with `LOAD_LIBRARY_SEARCH_SYSTEM32` (matching `windows_wlan.rs` DLL-hijack defense) and

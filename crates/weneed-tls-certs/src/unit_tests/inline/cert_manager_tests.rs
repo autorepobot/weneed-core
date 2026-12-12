@@ -79,7 +79,7 @@ fn temp_test_dir(tag: &str) -> std::path::PathBuf {
         .as_nanos();
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "weneed-cert-stage6-{tag}-{}-{nanos}-{seq}",
+        "weneed-cert-test-{tag}-{}-{nanos}-{seq}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -102,7 +102,7 @@ fn cert_key_0600_and_runtime_expired_warm_cache_rejected() {
 
     let ca_key = ManagedSigningKey::generate(CertKeyType::P256).unwrap();
     let (_, ca_pem) = build_ca_cert_with_gen_times(
-        "Stage6 Test CA",
+        "CertManager Test CA",
         &ca_key,
         "20200101000000Z",
         "20350101000000Z",
@@ -201,7 +201,7 @@ fn cert_key_0600_and_runtime_expired_warm_cache_rejected() {
 
     let live = test_live_reload();
     let Err(err) = PreparedCertificateManager::prepare_registry(&plan, &live) else {
-        panic!("expected runtime L08-02 rejection on expired warm cache");
+        panic!("expected runtime rejection on expired warm cache");
     };
     assert!(
         err.contains("cold-start certificate bootstrap deadlock"),

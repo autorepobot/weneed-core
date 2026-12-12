@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Batch 2 (2026-10-01): inner-Encryption Direct commit controls of the
+//! Inner-Encryption Direct commit controls of the
 //! async server halves. Deterministic scripted IO proves: prefetched
 //! ciphertext across the Direct boundary stays ordered and complete, the
 //! write transition commits only after the old stack fully drained and

@@ -162,7 +162,7 @@ impl EchoTcpServer {
         let workers_ref = Arc::clone(&workers);
         let join = thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
-            .name("stage14-tcp-echo".to_owned())
+            .name("reverse-tcp-echo".to_owned())
             .spawn(move || {
                 while !stop_flag.load(Ordering::Acquire) {
                     match listener.accept() {
@@ -235,7 +235,7 @@ impl EchoUdpServer {
         let stop_flag = Arc::clone(&stop);
         let join = thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
-            .name("stage14-udp-echo".to_owned())
+            .name("reverse-udp-echo".to_owned())
             .spawn(move || {
                 let mut buf = [0u8; 4096];
                 while !stop_flag.load(Ordering::Acquire) {
@@ -401,7 +401,7 @@ fn build_local_ca_and_leaf(
         0x31,
         &der_seq_vecs(&[
             der_tlv(0x06, &[0x55, 0x04, 0x03]),
-            der_tlv(0x0C, b"Stage14 Reverse Test CA"),
+            der_tlv(0x0C, b"VLESS Reverse Test CA"),
         ]),
     )]);
     let bc_ext = der_seq_vecs(&[
@@ -532,7 +532,7 @@ fn reverse_portal_bridge_e2e_tcp_udp_and_uuid_isolation() {
 
     let forward_uuid = "11111111-1111-4111-8111-111111111111";
     let reverse_uuid = "22222222-2222-4222-8222-222222222222";
-    let api_secret = "stage14-secret-0123456789";
+    let api_secret = "reverse-api-secret-0123456789";
 
     let (portal, bridge, portal_vless_port, portal_socks_port, portal_udp_port, portal_api_port) = {
         let mut started = None;
@@ -680,7 +680,7 @@ fn reverse_portal_bridge_e2e_tcp_udp_and_uuid_isolation() {
     socks5_echo_with_retry(
         portal_socks_port,
         tcp_echo.port,
-        b"stage14-reverse-tcp-ok",
+        b"vless-reverse-tcp-ok",
         Duration::from_secs(6),
     )
     .unwrap();
@@ -701,11 +701,11 @@ fn reverse_portal_bridge_e2e_tcp_udp_and_uuid_isolation() {
     let mut got_udp = false;
     for _ in 0..5 {
         udp_client
-            .send_to(b"stage14-reverse-udp-ok", (Ipv4Addr::LOCALHOST, portal_udp_port))
+            .send_to(b"vless-reverse-udp-ok", (Ipv4Addr::LOCALHOST, portal_udp_port))
             .unwrap();
         let mut rbuf = [0u8; 256];
         if let Ok((n, _)) = udp_client.recv_from(&mut rbuf)
-            && &rbuf[..n] == b"stage14-reverse-udp-ok"
+            && &rbuf[..n] == b"vless-reverse-udp-ok"
         {
             got_udp = true;
             break;

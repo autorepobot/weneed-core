@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Stage 2 Step 12 (`D-5e`) live loopback E2E tests for TCP Fast Open (`dial.tcpFastOpen: true`):
+//! Live loopback E2E tests for TCP Fast Open (`dial.tcpFastOpen: true`):
 //! - `direct` outbound client-speaks-first HTTP/echo roundtrip with deferred TFO
 //! - `direct` outbound server-speaks-first banner protocol (zero deadlock via read-grace)
 //! - `vless` + TLS proxy outbound with `dial.tcpFastOpen: true` (`TfoTls` / `ConnectEx` SYN+ClientHello)

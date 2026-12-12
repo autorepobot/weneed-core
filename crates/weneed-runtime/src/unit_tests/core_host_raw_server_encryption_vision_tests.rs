@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Batch 2 (2026-10-01): Vision×Encryption and mixed-user sessions on the
+//! Vision×Encryption and mixed-user sessions on the
 //! actual shared async server engine (feature `experimental-vless-raw-async`).
 //! A client Core (SOCKS inbound + Vision×Encryption raw outbound) drives the
 //! server Core (`NativeVlessRawServerExperimental`) for both outer

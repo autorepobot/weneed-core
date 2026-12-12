@@ -1120,7 +1120,7 @@ pub(super) fn validate_configured_network_start(
 #[cfg(test)]
 #[allow(
     dead_code,
-    reason = "legacy compatibility helper pending Step 3 retirement"
+    reason = "legacy compatibility helper retained for transition"
 )]
 pub(super) fn spawn_configured_network_with_doh_pool(
     plan: &PreparedDnsPlan,

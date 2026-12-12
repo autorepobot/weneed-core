@@ -588,7 +588,7 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                     }
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "hysteriaRealm unixPath ACL verification failed (L15-02)",
+                        "hysteriaRealm unixPath ACL verification failed",
                     ));
                 }
                 let slot_stop = CancellationToken::new();
@@ -1341,7 +1341,7 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                                     weneed_config_adapter::NativeLogLevel::Error,
                                     "inbound",
                                     &format!(
-                                        "inbound unixPath '{}' ACL/inode verification failed (L15-02); stopping listener",
+                                        "inbound unixPath '{}' ACL/inode verification failed; stopping listener",
                                         w.path.display()
                                     ),
                                 );

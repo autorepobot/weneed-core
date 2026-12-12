@@ -144,7 +144,7 @@ impl<S> EncryptedVlessStream<S> {
 
     /// Read-side Direct committed and every already-decrypted plaintext byte
     /// delivered: the next `read` returns raw carrier bytes. Read-only
-    /// accounting support for the async server driver (batch 2); the sync
+    /// accounting support for the async server driver; the sync
     /// engine never calls this.
     #[cfg(feature = "experimental-vless-raw-async")]
     pub fn direct_raw_read_ready(&self) -> bool {
@@ -153,7 +153,7 @@ impl<S> EncryptedVlessStream<S> {
     }
 
     /// Whether the write side ended AEAD records. Read-only accounting
-    /// support for the async server driver (batch 2); the sync engine never
+    /// support for the async server driver; the sync engine never
     /// calls this.
     #[cfg(feature = "experimental-vless-raw-async")]
     pub const fn is_direct_write(&self) -> bool {

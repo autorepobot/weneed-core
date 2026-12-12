@@ -741,7 +741,7 @@ fn normalize(
         .filter(|scope| scope.scope != FactScope::Selection)
         .all(|scope| scope.completeness != Completeness::Unknown);
     if !complete {
-        return Err("one or more WP01 enumeration scopes are Unknown".into());
+        return Err("one or more network enumeration scopes are Unknown".into());
     }
     let by_scope = |wanted| {
         scopes
@@ -798,7 +798,7 @@ fn normalize(
         let luid = parse_luid(fact)?;
         let raw_addr = fact
             .get("address")
-            .ok_or_else(|| "WP01 address fact has no address".to_owned())?;
+            .ok_or_else(|| "interface address fact has no address".to_owned())?;
         let status = interfaces
             .get(&format!("luid:{luid:016x}"))
             .and_then(|interface| interface.get("oper_status"))
@@ -819,7 +819,7 @@ fn normalize(
         if family == Some("2") {
             let address = raw_addr
                 .parse::<Ipv4Addr>()
-                .map_err(|error| format!("WP01 IPv4 parse failed: {error}"))?;
+                .map_err(|error| format!("interface IPv4 parse failed: {error}"))?;
             if address.is_unspecified() {
                 continue;
             }
@@ -832,7 +832,7 @@ fn normalize(
         } else {
             let address = raw_addr
                 .parse::<Ipv6Addr>()
-                .map_err(|error| format!("WP01 IPv6 parse failed: {error}"))?;
+                .map_err(|error| format!("interface IPv6 parse failed: {error}"))?;
             if address.is_unspecified()
                 || address.is_multicast()
                 || address.is_unicast_link_local()
@@ -953,9 +953,9 @@ fn default_route(
         }
         let metric = fact
             .get("metric")
-            .ok_or_else(|| "WP01 default route has no metric".to_owned())?
+            .ok_or_else(|| "default route fact has no metric".to_owned())?
             .parse::<u32>()
-            .map_err(|error| format!("WP01 route metric parse failed: {error}"))?;
+            .map_err(|error| format!("route metric parse failed: {error}"))?;
         let interface_metric = interfaces
             .get(&format!("luid:{luid:016x}"))
             .and_then(|interface| interface.get("ipv4_metric"))
@@ -1023,10 +1023,10 @@ fn interface_identity(
 fn parse_luid(fact: &BTreeMap<String, String>) -> Result<u64, String> {
     u64::from_str_radix(
         fact.get("luid")
-            .ok_or_else(|| "WP01 fact has no LUID".to_owned())?,
+            .ok_or_else(|| "interface fact has no LUID".to_owned())?,
         16,
     )
-    .map_err(|error| format!("WP01 LUID parse failed: {error}"))
+    .map_err(|error| format!("interface LUID parse failed: {error}"))
 }
 
 fn hash_resolver(facts: &BTreeMap<String, BTreeMap<String, String>>) -> u64 {

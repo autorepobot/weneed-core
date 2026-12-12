@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Separately sampled process roles for the registered batch-2 Vision x
+//! Separately sampled process roles for the registered Vision x
 //! Encryption resource qualification, adapted from the qualified Reality
 //! Vision resource fixture. Control remains responsive while bounded
 //! generator workers continuously exercise the original Core pair. Roles:
@@ -71,7 +71,7 @@ const DOWNLOAD_END: u8 = 0xc3;
 const MAX_CONNECTIONS: usize = 1000;
 const POLL: Duration = Duration::from_millis(100);
 
-/// Registered batch-2 profiles: outer combination x account flow mix.
+/// Registered Vision x Encryption profiles: outer combination x account flow mix.
 fn is_vision(profile: &str) -> bool {
     matches!(profile, "P-EV" | "R-EV")
 }

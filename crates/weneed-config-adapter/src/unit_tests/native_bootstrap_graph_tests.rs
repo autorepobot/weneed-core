@@ -281,7 +281,7 @@ fn bootstrap_graph_accepts_literal_ip_non_edge_l16_01_and_pass_through_outbounds
         "route": {"final": "direct"}
     });
     load_core_config_json(&l16_01.to_string())
-        .expect("dns.rules remote ruleSet reference must follow L16-01 without static cycle");
+        .expect("dns.rules remote ruleSet reference must resolve without static cycle");
 
     // 3. socks4a / socks5 pass-through domains without forced local DNS
     for ver in ["4a", "5"] {

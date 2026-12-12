@@ -76,7 +76,7 @@ impl XhttpH2ApplicationRouter {
         self.application.registry().clone()
     }
 
-    /// Clone the shared packet application so the stage 3 H3 router uses
+    /// Clone the shared packet application so the H3 router uses
     /// the same plan and registry without changing their behavior.
     #[cfg(any(feature = "experimental-h3", feature = "transport-xhttp"))]
     pub fn application_clone(&self) -> XhttpPacketApplication {

@@ -91,15 +91,14 @@ impl PeerKind {
         }
     }
 
-    fn binary(self, root: &Path) -> PathBuf {
-        match self {
-            Self::Xray => root.join("reference/bin/xray.exe"),
-            Self::V2fly => root.join(".build/peers/v2fly/v2ray.exe"),
-            Self::SingBox => {
-                root.join(".build/peers/sing-box/sing-box-1.14.4-windows-amd64/sing-box.exe")
-            }
-            Self::Mihomo => root.join(".build/peers/mihomo/mihomo-windows-amd64-compatible.exe"),
-        }
+    fn binary(self, _root: &Path) -> PathBuf {
+        let (env_key, default_bin) = match self {
+            Self::Xray => ("WENEED_XRAY_BIN", "xray"),
+            Self::V2fly => ("WENEED_V2FLY_BIN", "v2ray"),
+            Self::SingBox => ("WENEED_SING_BOX_BIN", "sing-box"),
+            Self::Mihomo => ("WENEED_MIHOMO_BIN", "mihomo"),
+        };
+        std::env::var_os(env_key).map_or_else(|| PathBuf::from(default_bin), PathBuf::from)
     }
 
     fn version_output(self, root: &Path) -> Result<String, String> {

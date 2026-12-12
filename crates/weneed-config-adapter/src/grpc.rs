@@ -506,7 +506,7 @@ fn parse_native_dual_method_service_name(
     if tun_path == multi_path {
         return Err(invalid(
             path_field,
-            "gRPC Tun and TunMulti paths must be distinct (L03-10)",
+            "gRPC Tun and TunMulti paths must be distinct",
         ));
     }
     Ok((s, Some(tun_path), Some(multi_path)))
@@ -601,7 +601,7 @@ fn parse_native_service_name(
             {
                 return Err(invalid(
                     path_field,
-                    "gRPC Tun and TunMulti paths must be distinct (L03-10)",
+                    "gRPC Tun and TunMulti paths must be distinct",
                 ));
             }
             Ok((String::new(), tun_path, multi_path))

@@ -157,7 +157,7 @@ impl EchoTcpServer {
         let workers_ref = Arc::clone(&workers);
         let join = thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
-            .name("stage16-tcp-echo".to_owned())
+            .name("mux-test-tcp-echo".to_owned())
             .spawn(move || {
                 while !stop_flag.load(Ordering::Acquire) {
                     match listener.accept() {
@@ -232,7 +232,7 @@ impl CountingForwarder {
         let cancel = stop.clone();
         let handle = thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
-            .name("stage16-counting-fwd".to_owned())
+            .name("mux-test-counting-fwd".to_owned())
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -310,7 +310,7 @@ impl UdpPeerRecorder {
         let stop_ref = Arc::clone(&stop);
         let join = thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
-            .name("stage16-udp-recorder".to_owned())
+            .name("mux-test-udp-recorder".to_owned())
             .spawn(move || {
                 let mut buf = vec![0u8; 65_535];
                 while !stop_ref.load(Ordering::Acquire) {

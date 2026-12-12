@@ -814,7 +814,7 @@ pub(super) fn evaluate_inbound_exposure_warnings(
                         *warned = true;
                         warnings.push(ConfigWarning {
                             path: format!("$.inbound[{}].listen", cur.idx),
-                            message: "high severity (L17-01): VLESS inbound with security \"none\" and no decryption is externally reachable outside loopback without restricted accessControl.allow, exposing UUIDs and cleartext traffic".into(),
+                            message: "high severity: VLESS inbound with security \"none\" and no decryption is externally reachable outside loopback without restricted accessControl.allow, exposing UUIDs and cleartext traffic".into(),
                         });
                     }
                     InboundProtocolPlan::AnyTls(_) => {
@@ -836,7 +836,7 @@ pub(super) fn evaluate_inbound_exposure_warnings(
                         if trojan_plan.shadowsocks().is_none() {
                             warnings.push(ConfigWarning {
                                 path: format!("$.inbound[{}].listen", cur.idx),
-                                message: "high severity (L17-01): trojan inbound with security \"none\" and no shadowsocks is externally reachable outside loopback without restricted accessControl.allow, exposing SHA224(password) and traffic".into(),
+                                message: "high severity: trojan inbound with security \"none\" and no shadowsocks is externally reachable outside loopback without restricted accessControl.allow, exposing SHA224(password) and traffic".into(),
                             });
                         } else {
                             warnings.push(ConfigWarning {
@@ -850,7 +850,7 @@ pub(super) fn evaluate_inbound_exposure_warnings(
                         if ss_plan.method() == ShadowsocksMethod::None {
                             warnings.push(ConfigWarning {
                                 path: format!("$.inbound[{}].listen", cur.idx),
-                                message: "high severity (L17-01): shadowsocks inbound with method \"none\" and security \"none\" is externally reachable outside loopback without restricted accessControl.allow, exposing cleartext traffic".into(),
+                                message: "high severity: shadowsocks inbound with method \"none\" and security \"none\" is externally reachable outside loopback without restricted accessControl.allow, exposing cleartext traffic".into(),
                             });
                         } else {
                             warnings.push(ConfigWarning {

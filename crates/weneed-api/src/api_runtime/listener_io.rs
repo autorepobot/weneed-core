@@ -821,7 +821,7 @@ pub(super) fn enforce_unix_acl_tick(phys: &ApiPhysicalListener) -> bool {
             log.emit_runtime(
                 weneed_config_adapter::NativeLogLevel::Error,
                 "api",
-                "unixPath ACL/inode/parent directory verification failed (L15-02); revoking active streams and rejecting requests",
+                "unixPath ACL/inode/parent directory verification failed; revoking active streams and rejecting requests",
             );
         }
         return false;

@@ -1083,7 +1083,7 @@ impl TlsPlan {
 
     /// Consumes this plan to build an H3 outbound skeleton.
     ///
-    /// The stage 3 L1 sink uses the fixed QUIC TLS settings below.
+    /// The H3 outbound sink uses the fixed QUIC TLS settings below.
     /// The server name is required, ALPN is exactly `h3`, and both sides disable 0-RTT.
     ///
     /// # Errors

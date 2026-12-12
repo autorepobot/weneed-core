@@ -55,7 +55,7 @@ impl TempDirGuard {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "weneed-stage17-ech-{label}-{}-{id}",
+            "weneed-ech-test-{label}-{}-{id}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -2492,7 +2492,7 @@ fn doh_dot_and_remote_ruleset_emit_real_browser_fingerprints() {
     type FingerprintAlpnCase<'a> = (&'a str, Option<serde_json::Value>, &'a [&'a [u8]]);
 
     let dir = TempDirGuard::new("fp-doh-dot-rs");
-    let ca = issue_ca("Stage1 FP CA");
+    let ca = issue_ca("TLS Fingerprint Test CA");
     let (leaf_ck, _, _, _) = issue_leaf(&ca, &["fp-target.example"], true);
     let ca_file = dir.0.join("ca.pem");
     let ca_pem = pem_cert(ca.der().as_ref());
@@ -3263,7 +3263,7 @@ fn native_runtime_ech_all_five_fingerprints_hrr_and_retry() {
         }));
     hrr_srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     hrr_srv_cfg.ech_config = Some(hrr_ech);
-    hrr_srv_cfg.hello_retry_request_cookie = Some(b"stage1-runtime-ech-cookie".to_vec());
+    hrr_srv_cfg.hello_retry_request_cookie = Some(b"runtime-ech-hrr-cookie".to_vec());
     let (hrr_proxy_addr, hrr_stop, hrr_join) =
         spawn_http_connect_ech_server(Arc::new(RwLock::new(Arc::new(hrr_srv_cfg))));
 

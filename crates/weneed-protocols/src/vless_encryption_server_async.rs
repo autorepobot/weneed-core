@@ -352,7 +352,7 @@ impl WriterRegistration {
 
 impl<R: AsyncRead + Unpin> EncryptedServerReader<R> {
     /// Installs the inner-layer Direct control of one Vision×Encryption
-    /// session (batch 2). The transition itself is committed here in the IO
+    /// session. The transition itself is committed here in the IO
     /// owner only after the Vision delivery barrier requested it; it never
     /// reaches the transport or any outer Reality TLS.
     pub fn install_direct_control(&mut self, direct: EncryptionDirectControl) {
@@ -492,7 +492,7 @@ impl<W> EncryptedServerWriter<W> {
     }
 
     /// Installs the inner-layer Direct control of one Vision×Encryption
-    /// session (batch 2); see the read half.
+    /// session; see the read half.
     pub fn install_direct_control(&mut self, direct: EncryptionDirectControl) {
         self.direct = Some(direct);
     }
@@ -528,7 +528,7 @@ impl<W> EncryptedServerWriter<W> {
         }
     }
 
-    /// Commits a requested write-side Direct transition (batch 2). The last
+    /// Commits a requested write-side Direct transition. The last
     /// old-layer ciphertext drains through the facade and the transport
     /// flush completes first; Pending, short write, backpressure or a flush
     /// failure leaves the framed mode untouched without re-sealing

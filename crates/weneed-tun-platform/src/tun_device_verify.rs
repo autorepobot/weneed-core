@@ -297,7 +297,7 @@ impl TunDuplicateDeviceTracker {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
-                    "{platform} TUN underlying interface {actual_ifname:?} is duplicated across multiple TUN inbounds (L06-01)"
+                    "{platform} TUN underlying interface {actual_ifname:?} is duplicated across multiple TUN inbounds"
                 ),
             ));
         }
@@ -308,7 +308,7 @@ impl TunDuplicateDeviceTracker {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
-                    "{platform} TUN underlying file descriptor (dev={dev}, ino={ino}) is duplicated across multiple TUN inbounds (L06-01)"
+                    "{platform} TUN underlying file descriptor (dev={dev}, ino={ino}) is duplicated across multiple TUN inbounds"
                 ),
             ));
         }
@@ -508,7 +508,7 @@ mod tests {
             .register("Linux", None, "tun0", None)
             .unwrap_err();
         assert_eq!(dup_ifname.kind(), io::ErrorKind::AlreadyExists);
-        assert!(dup_ifname.to_string().contains("L06-01"));
+        assert!(dup_ifname.to_string().contains("is duplicated across multiple TUN inbounds"));
 
         // Non-char-device FDs (e.g. Darwin utun sockets / non-chr FDs) reject duplicate `(dev, ino)`
         // via dup()'d FD even if label differed.
@@ -519,6 +519,6 @@ mod tests {
             .register("Darwin", None, "utun-alias", Some((10, 1001)))
             .unwrap_err();
         assert_eq!(dup_dev_ino.kind(), io::ErrorKind::AlreadyExists);
-        assert!(dup_dev_ino.to_string().contains("L06-01"));
+        assert!(dup_dev_ino.to_string().contains("is duplicated across multiple TUN inbounds"));
     }
 }

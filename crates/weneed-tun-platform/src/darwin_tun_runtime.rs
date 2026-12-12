@@ -167,7 +167,7 @@ pub(crate) fn resolve_ios_packet_flow_device(
     } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "iOS PacketFlow host interface addresses do not match configured TUN address list (L02-06)",
+            "iOS PacketFlow host interface addresses do not match configured TUN address list",
         ));
     };
 
@@ -175,7 +175,7 @@ pub(crate) fn resolve_ios_packet_flow_device(
     if total_prefixes == 0 {
         return Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
-            "iOS PacketFlow interface has no resolved IPv4 or IPv6 address (L02-06)",
+            "iOS PacketFlow interface has no resolved IPv4 or IPv6 address",
         ));
     }
     if total_prefixes > 8 {
@@ -673,7 +673,7 @@ impl<M: Send + 'static> PreparedDarwinSystemTun<M> {
                             if tun.ipv4_addresses().is_empty() && tun.ipv6_addresses().is_empty() {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidInput,
-                                    "iOS non-utun fileDescriptor requires explicit TUN address (L02-06)",
+                                    "iOS non-utun fileDescriptor requires explicit TUN address",
                                 ));
                             }
                             let fallback_name = format!("utun-fd-{dev_idx}");

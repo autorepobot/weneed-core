@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Stage 2 Step 9 G-12 regression & E2E tests:
+//! VLESS mKCP Vision and native encryption regression & E2E tests:
 //! - VLESS native `encryption`/`decryption` on `mkcp` (plaintext & TLS, 1-RTT & 0-RTT,
 //!   TCP + UDP bidirectional transfer, wrong-key fail-closed, `encryption: none` regression).
 //! - VLESS `flow: "vision"` + native `encryption`/`decryption` (`VisionEncrypted`) across

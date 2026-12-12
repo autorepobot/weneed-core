@@ -102,7 +102,7 @@ pub(super) async fn run_unified_unix_listener(
                                 weneed_config_adapter::NativeLogLevel::Error,
                                 "inbound",
                                 &format!(
-                                    "inbound unixPath '{raw_path}' ACL/inode verification failed (L15-02); stopping listener",
+                                    "inbound unixPath '{raw_path}' ACL/inode verification failed; stopping listener",
                                 ),
                             );
                             drop(stream);

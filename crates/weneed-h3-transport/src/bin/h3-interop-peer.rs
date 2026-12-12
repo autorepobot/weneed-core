@@ -14,7 +14,7 @@
     )
 )]
 
-//! Production H3 interop peer (Stage 2 Batch D test asset).
+//! Production H3 interop peer test utility.
 //!
 //! Field-aligned READY/TERMINAL protocol matching the frozen Go peer (quic-go v0.61.0):
 //! `server <cert.pem> <priv.key>` or `client <127.0.0.1:port> <ca.pem>`.
@@ -108,7 +108,7 @@ async fn run(started: Instant) -> Result<(), H3Error> {
     }
 }
 
-/// Parses the optional Batch E repetition flag (defaults to 1, preserving Stage 2 default wire shape).
+/// Parses the optional concurrent repetition flag (defaults to 1, preserving the single-stream wire shape).
 fn parse_repeats(extra: &[String], flag: &str) -> Result<usize, H3Error> {
     match extra {
         [] => Ok(1),
@@ -237,8 +237,8 @@ async fn run_client(
         ));
     }
     let authority = format!("{SERVER_NAME}:{}", server_address.port());
-    // Batch E (Stage 4): drive N concurrent POST streams on one connection (default 1,
-    // byte-identical to Stage 2); each stream mirrors the bounded `post` steps and checks the contract.
+    // Drive N concurrent POST streams on one connection (default 1 for single-stream
+    // compatibility); each stream mirrors the bounded `post` steps and checks the contract.
     let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..streams {
         let mut send_request = connection.send_request_handle();

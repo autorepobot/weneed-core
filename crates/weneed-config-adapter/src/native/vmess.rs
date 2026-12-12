@@ -730,7 +730,7 @@ pub(super) fn parse_outbound(
             if !has_detour {
                 warnings.push(ConfigWarning {
                     path: addr_path,
-                    message: "high severity (L17-01): VMess outbound with cipher \"none\" or \"zero\" has no encryption on its connection to this potentially public server".into(),
+                    message: "high severity: VMess outbound with cipher \"none\" or \"zero\" has no encryption on its connection to this potentially public server".into(),
                 });
             }
         } else if stream.network() == StreamNetwork::Tcp {

@@ -585,7 +585,7 @@ fn cert_crypto_der_csr_jwk_ocsp_and_ari() {
 
     // 2. localCa load & leaf signing (DNS + wildcard + IP) + ARI CertID
     let ca_key = ManagedSigningKey::generate(CertKeyType::P256).unwrap();
-    let (ca_der, ca_pem) = build_ca_cert_with_key("Stage180 Test CA", &ca_key);
+    let (ca_der, ca_pem) = build_ca_cert_with_key("Certificate Runtime Test CA", &ca_key);
     let validated_ca = validate_and_load_local_ca(&ca_pem, ca_key.pem_str()).unwrap();
     let ocsp_responder = "http://127.0.0.1:9999/ocsp";
     let (leaf_der, _, _, _) = build_leaf_cert_with_aia_ocsp(
@@ -1311,7 +1311,7 @@ fn acme_http01_tls_alpn01_ip_sni_router_ari_and_already_replaced() {
             c2.fetch_sub(1, Ordering::AcqRel);
         });
         let _ = tokio::join!(t1, t2);
-        assert_eq!(max_in_cs.load(Ordering::Acquire), 1, "L06-05 mutex must serialize identical slots");
+        assert_eq!(max_in_cs.load(Ordering::Acquire), 1, "slot mutex must serialize identical slots");
     });
 
     let tmp = TempDirGuard(temp_dir("acme-dual"));

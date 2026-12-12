@@ -1168,8 +1168,8 @@ fn b09_public_plaintext_vless_warns_and_detour_target_acl_does_not_suppress() {
     );
     let plan = parse_ok(&pub_vless);
     assert!(
-        has_warning(&plan, "l17-01") && has_warning(&plan, "vless"),
-        "expected L17-01 warning on public plaintext VLESS: {:?}",
+        has_warning(&plan, "high severity:") && has_warning(&plan, "vless"),
+        "expected plaintext-exposure warning on public VLESS: {:?}",
         plan.warnings()
     );
 
@@ -1185,7 +1185,7 @@ fn b09_public_plaintext_vless_warns_and_detour_target_acl_does_not_suppress() {
         "d",
     );
     let plan_local = parse_ok(&local_vless);
-    assert!(!has_warning(&plan_local, "l17-01"));
+    assert!(!has_warning(&plan_local, "high severity:"));
 
     // 3. Unrestricted public direct inbound -> detour -> plaintext VLESS whose own accessControl
     //    restricts to 127.0.0.1 MUST STILL emit L17-01 warning (target ACL is not checked on detour).
@@ -1213,8 +1213,8 @@ fn b09_public_plaintext_vless_warns_and_detour_target_acl_does_not_suppress() {
     );
     let plan_detour = parse_ok(&detour_masked);
     assert!(
-        has_warning(&plan_detour, "l17-01"),
-        "detour target accessControl must NOT suppress L17-01 public exposure warning: {:?}",
+        has_warning(&plan_detour, "high severity:"),
+        "detour target accessControl must NOT suppress public exposure warning: {:?}",
         plan_detour.warnings()
     );
 }
@@ -2102,7 +2102,7 @@ fn c06_mixed_overlong_password_only_errors_when_socks5_enabled() {
 #[test]
 #[allow(
     clippy::too_many_lines,
-    reason = "covers direct, TLS-detoured, plaintext-detoured, and group-detoured L17-01 warning cases"
+    reason = "covers direct, TLS-detoured, plaintext-detoured, and group-detoured plaintext-exposure warning cases"
 )]
 fn c10_outbound_plaintext_l17_warnings_differentiate_detour_protection() {
     // 1. Plaintext VLESS outbound via TLS-protected detour: first hop protected, final hop exposed.
@@ -2129,7 +2129,7 @@ fn c10_outbound_plaintext_l17_warnings_differentiate_detour_protection() {
     let plan_tls = parse_ok(&via_tls);
     assert!(
         has_warning(&plan_tls, "dial.detour protects the first hop only"),
-        "expected differentiated protected-first-hop L17-01 warning: {:?}",
+        "expected differentiated protected-first-hop exposure warning: {:?}",
         plan_tls.warnings()
     );
 
@@ -2156,7 +2156,7 @@ fn c10_outbound_plaintext_l17_warnings_differentiate_detour_protection() {
     let plan_plain = parse_ok(&via_plain);
     assert!(
         has_warning(&plan_plain, "both first-hop and final-hop traffic are exposed"),
-        "expected both-hops-exposed L17-01 warning: {:?}",
+        "expected both-hops-exposed warning: {:?}",
         plan_plain.warnings()
     );
 
@@ -2212,8 +2212,8 @@ fn c10_outbound_plaintext_l17_warnings_differentiate_detour_protection() {
     );
     let plan_dir = parse_ok(&direct_plain);
     assert!(
-        has_warning(&plan_dir, "l17-01") && !has_warning(&plan_dir, "dial.detour"),
-        "direct plaintext outbound must emit standard L17-01 warning: {:?}",
+        has_warning(&plan_dir, "high severity:") && !has_warning(&plan_dir, "dial.detour"),
+        "direct plaintext outbound must emit standard exposure warning: {:?}",
         plan_dir.warnings()
     );
 }
@@ -2335,7 +2335,7 @@ fn sni_router_to_dns_static_self_loop() {
 #[test]
 fn trust_ca_cert_dirs_warnings_surfaced_end_to_end() {
     let dir = std::env::temp_dir().join(format!(
-        "weneed-step11-glue-b03-{}",
+        "weneed-cross-layer-glue-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);

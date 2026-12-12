@@ -11,7 +11,7 @@
     feature = "transport-tuic"
 ))]
 
-//! Stage 2 Step 13 (`G-24`) end-to-end loopback tests verifying:
+//! End-to-end loopback QUIC flow-control window tests verifying:
 //! 1. Unified QUIC client defaults (`8 MiB / 20 MiB`) on wire Initial Transport Parameters
 //!    across Hysteria 2, TUIC, and XHTTP/H3.
 //! 2. Sustained multi-MB full-duplex transfer across default (`1M->8M / 2.5M->20M`) and custom

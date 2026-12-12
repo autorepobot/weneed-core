@@ -135,7 +135,7 @@ pub(super) fn handle_list_inbounds(
     DispatchOutcome::json(StatusCode::OK, s, cors_headers)
 }
 
-#[allow(clippy::too_many_lines, reason = "central dispatcher for /api/v1/inbounds/* CRUD and L14-01/02/L04-03 controls")]
+#[allow(clippy::too_many_lines, reason = "central dispatcher for /api/v1/inbounds/* CRUD and runtime mutation controls")]
 pub(super) fn handle_inbound_subroute(
     method: &Method,
     path: &str,

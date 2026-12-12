@@ -13,7 +13,7 @@
     feature = "transport-anytls"
 ))]
 
-//! Stage 2 Step 4 runtime wiring end-to-end tests:
+//! Sniff, hijack-DNS, and UoT runtime wiring end-to-end tests:
 //! 1. Online `drive_native_route_steps` across `mixed-in` (SOCKS5 + HTTP CONNECT/Forward),
 //!    `tun-in` (TCP + UDP), and `direct-in` (TCP + UDP):
 //!    - `connectReply: "onDial"` + `sniff` anti-deadlock & lossless prefix replay

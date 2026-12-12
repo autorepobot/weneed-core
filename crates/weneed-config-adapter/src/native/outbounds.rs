@@ -980,11 +980,11 @@ pub(super) fn emit_detour_plaintext_l17_warnings(
             outbound_first_hop_is_encrypted(detour_idx, outbounds, &mut visited);
         let message = if first_hop_encrypted {
             format!(
-                "high severity (L17-01): {proto_label} outbound has no encryption on its connection to this potentially public server; dial.detour protects the first hop only, while the final hop from the detour exit to the target remains unencrypted/unverified"
+                "high severity: {proto_label} outbound has no encryption on its connection to this potentially public server; dial.detour protects the first hop only, while the final hop from the detour exit to the target remains unencrypted/unverified"
             )
         } else {
             format!(
-                "high severity (L17-01): {proto_label} outbound has no encryption on its connection to this potentially public server and its dial.detour (or a strategy group member) includes an unencrypted first hop; both first-hop and final-hop traffic are exposed in cleartext"
+                "high severity: {proto_label} outbound has no encryption on its connection to this potentially public server and its dial.detour (or a strategy group member) includes an unencrypted first hop; both first-hop and final-hop traffic are exposed in cleartext"
             )
         };
         warnings.push(ConfigWarning {

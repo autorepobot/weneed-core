@@ -108,7 +108,7 @@ fn temp_test_dir(tag: &str) -> std::path::PathBuf {
         .as_nanos();
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "weneed-cert-stage6-{tag}-{}-{nanos}-{seq}",
+        "weneed-cert-test-{tag}-{}-{nanos}-{seq}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();

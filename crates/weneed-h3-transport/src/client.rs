@@ -104,7 +104,7 @@ impl H3ClientConnection {
     }
 
     /// Connection close reason (`Some` once either side has closed; `None` while the parent is healthy).
-    /// Used by the Stage 3 packet parent pool as the reuse predicate.
+    /// Used by the H3 packet parent pool as the reuse predicate.
     #[must_use]
     pub fn close_reason(&self) -> Option<quinn::ConnectionError> {
         self.connection.close_reason()

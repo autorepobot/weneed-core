@@ -40,7 +40,7 @@ const UUID: &str = "c4f1f1c1-45f9-4cd1-b19c-b4e68dbab171";
 struct NoDns;
 impl Resolver for NoDns {
     fn lookup(&self, _: &DomainName, _: ResolveQuery) -> Result<Vec<IpAddr>, ResolveError> {
-        Err(ResolveError::failed("local stage18 acceptance forbids DNS"))
+        Err(ResolveError::failed("local lifecycle acceptance forbids DNS"))
     }
 }
 fn policy() -> CoreHostPolicy {
@@ -511,10 +511,10 @@ struct TcpApp {
 impl TcpApp {
     async fn exchange(&mut self, tag: &str, events: &mut Vec<Value>) {
         println!(
-            "STAGE18_TCP {} phase={tag} lease={}",
+            "LIFECYCLE_TCP {} phase={tag} lease={}",
             self.label, self.lease
         );
-        let data = format!("stage18|{}|{tag}|", self.label).into_bytes();
+        let data = format!("lifecycle|{}|{tag}|", self.label).into_bytes();
         tokio::time::timeout(IO, async {
             self.stream.write_all(&data).await.unwrap();
             let mut reply = vec![0; data.len()];
@@ -552,10 +552,10 @@ struct UdpApp {
 impl UdpApp {
     async fn exchange(&mut self, tag: &str, events: &mut Vec<Value>) {
         println!(
-            "STAGE18_UDP {} phase={tag} lease={}",
+            "LIFECYCLE_UDP {} phase={tag} lease={}",
             self.label, self.lease
         );
-        let payload = format!("stage18|{}|{tag}|", self.label).into_bytes();
+        let payload = format!("lifecycle|{}|{tag}|", self.label).into_bytes();
         let datagram = UdpDatagram {
             source: self.source.into(),
             destination: self.target.into(),
@@ -603,7 +603,7 @@ fn event_json(authority: &NetworkAuthority) -> Value {
 }
 
 #[test]
-#[ignore = "stage18 fixed peer local acceptance opt-in"]
+#[ignore = "fixed peer local acceptance opt-in"]
 fn default_executor_and_coverage_isolation() {
     let work = root().join("evidence/local-default");
     fs::create_dir_all(&work).unwrap();
@@ -654,7 +654,7 @@ fn default_executor_and_coverage_isolation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "stage18 fixed peer local acceptance opt-in"]
+#[ignore = "fixed peer local acceptance opt-in"]
 async fn one_core_all_protocols_packet_lifecycle() {
     let run = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -915,7 +915,7 @@ async fn run_lifecycle(work: &Path) {
     );
     peer.stop(work);
     println!(
-        "STAGE18_LOCAL_RESULT {}",
+        "LIFECYCLE_LOCAL_RESULT {}",
         work.join("RESULT.json").display()
     );
 }

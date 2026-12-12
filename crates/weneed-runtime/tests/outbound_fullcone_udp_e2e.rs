@@ -10,7 +10,7 @@
     feature = "transport-tuic"
 ))]
 
-//! Batch 2 A-1 end-to-end Full-Cone multi-target UDP verification across ALL 8 outbound
+//! End-to-end Full-Cone multi-target UDP verification across ALL 8 outbound
 //! protocol categories:
 //! 1. VLESS (`xudp` solo + `xudpMux`, `packetAddr` IP + domain NAT, `native` single-target fallback)
 //! 2. `VMess` (`xudp`, `packetAddr` IP + domain NAT, `native` single-target fallback)

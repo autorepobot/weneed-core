@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Stage 12 (`merged-179`) runtime integration and unit tests:
+//! Proxy Protocol and system-proxy runtime integration and unit tests:
 //! `general.systemProxy`, `proxyProtocol` v1/v2, `http`/`socks` outbounds (incl. H2, 4/4a, `UoT` v1/v2),
 //! `direct` TCP/UDP port-forwarding inbound, and `sniRouter` pre-TLS SNI demultiplexer.
 

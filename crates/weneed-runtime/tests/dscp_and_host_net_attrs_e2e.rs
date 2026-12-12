@@ -4,7 +4,7 @@
 
 #![cfg(all(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
 
-//! Stage 2 Step 8 D-3a & D-3b end-to-end tests:
+//! DSCP and host network attributes end-to-end tests:
 //! 1. D-3a (`dscp` real capture): TUN TCP & TUN UDP IPv4/IPv6 packets stamped with DSCP=46
 //!    match `route.rules` (`dscp: [46]`) while other DSCP values (10, 0) miss; `dscp: None`
 //!    evaluates as `UNKNOWN` (does not match `dscp: [0]` or `dscp: [46]`). Also verifies

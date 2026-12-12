@@ -596,7 +596,7 @@ impl InboundEndpointContext {
                                 weneed_config_adapter::NativeLogLevel::Error,
                                 "inbound",
                                 &format!(
-                                    "inbound `{tag}` invalidated unix trusted proxy ACL on `{}` (L15-02)",
+                                    "inbound `{tag}` invalidated unix trusted proxy ACL on `{}`",
                                     live.1.display()
                                 ),
                             );

@@ -26,8 +26,8 @@
           "alpn": ["h3"],
           "certificates": [
             {
-              "certFile": "D:/certificates/leaf.pem",
-              "keyFile": "D:/certificates/leaf-pkcs8.pem"
+              "certFile": "/path/to/certificates/leaf.pem",
+              "keyFile": "/path/to/certificates/leaf-pkcs8.pem"
             }
           ]
         }

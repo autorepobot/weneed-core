@@ -320,7 +320,7 @@ mod tests {
                 .warnings()
                 .iter()
                 .any(|w| w.message.contains("high severity: NTP detour routes through a TLS/REALITY outbound")),
-            "expected L08-02 warning for Hysteria 2 detour, got {:?}",
+            "expected bootstrap detour warning for Hysteria 2 detour, got {:?}",
             hy2_plan.warnings()
         );
 
@@ -357,7 +357,7 @@ mod tests {
                 .warnings()
                 .iter()
                 .any(|w| w.message.contains("high severity: NTP detour routes through a TLS/REALITY outbound")),
-            "expected L08-02 warning for TUIC group detour, got {:?}",
+            "expected bootstrap detour warning for TUIC group detour, got {:?}",
             tuic_plan.warnings()
         );
     }

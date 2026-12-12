@@ -393,7 +393,7 @@ impl H1ServerResponseStream {
         self.close_callback = Some(Box::new(callback));
     }
 
-    /// Consumes the next stream event for the stage 3 H3 endpoint. Data yields
+    /// Consumes the next stream event for the H3 endpoint. Data yields
     /// bytes and an optional acknowledgement channel. End of stream yields `None`.
     /// Ready and Finish follow the same rules as `next_chunk`.
     ///

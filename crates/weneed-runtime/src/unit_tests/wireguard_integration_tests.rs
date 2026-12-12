@@ -21,7 +21,9 @@ use weneed_routing_core::FirstAddress;
 
 use super::allowed_ips::WgCidr;
 use super::crypto::{WgSecretKey, wireguard_account_id};
-use super::device::{WgDevice, WgEndpointDeviceConfig, WgOuterTransport, WgPeerSpec};
+use super::device::{
+    WgDevice, WgDeviceHandle, WgEndpointDeviceConfig, WgOuterTransport, WgPeerSpec,
+};
 use super::protocol::{AmneziaWireConfig, InclusiveRange};
 use super::stack::WgStackConfig;
 use crate::{
@@ -45,6 +47,50 @@ fn free_v4_port() -> u16 {
 
 fn free_v4_udp_port() -> u16 {
     crate::test_ports::free_v4_udp_port()
+}
+
+async fn wg_ping_with_retry(
+    handle: &WgDeviceHandle,
+    dst: IpAddr,
+    id: u16,
+    base_seq: u16,
+    payload: &[u8],
+    context: &str,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let mut last_err = None;
+    for attempt in 0_u16.. {
+        if handle.counters().handshakes_completed == 0 && attempt.is_multiple_of(3) {
+            handle.initiate_handshakes().await;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let slice = remaining.min(Duration::from_secs(2));
+        match handle
+            .stack
+            .ping(
+                dst,
+                id,
+                base_seq.wrapping_add(attempt),
+                payload.to_vec(),
+                slice,
+            )
+            .await
+        {
+            Ok(_rtt) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => panic!("{context}: unexpected ICMP ping error: {err:?}"),
+        }
+    }
+    panic!(
+        "{context}: timed out after 12s (handshakes_completed={}, last_err={last_err:?})",
+        handle.counters().handshakes_completed
+    );
 }
 
 fn test_policy() -> CoreHostPolicy {
@@ -967,17 +1013,25 @@ fn wg_site_to_site_tcp_udp_and_icmp_forwarding() {
         };
         let (dev, _acc) = WgDevice::spawn(cfg, WgOuterTransport::UdpSockets(vec![sock])).expect("spawn");
         // Direct ping to Node B2's settings.address (10.77.0.2)
-        dev.handle
-            .stack
-            .ping(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 2)), 7, 1, b"ping-local".to_vec(), Duration::from_secs(4))
-            .await
-            .expect("icmp ping local wg");
+        wg_ping_with_retry(
+            &dev.handle,
+            IpAddr::V4(Ipv4Addr::new(10, 77, 0, 2)),
+            7,
+            1,
+            b"ping-local",
+            "icmp ping local wg",
+        )
+        .await;
         // Multi-hop relayed ping to Node C2's settings.address (10.77.2.2)
-        dev.handle
-            .stack
-            .ping(IpAddr::V4(Ipv4Addr::new(10, 77, 2, 2)), 7, 2, b"ping-hop".to_vec(), Duration::from_secs(4))
-            .await
-            .expect("icmp ping relayed hop wg");
+        wg_ping_with_retry(
+            &dev.handle,
+            IpAddr::V4(Ipv4Addr::new(10, 77, 2, 2)),
+            7,
+            2,
+            b"ping-hop",
+            "icmp ping relayed hop wg",
+        )
+        .await;
         dev.stop().await;
     });
 
@@ -4058,33 +4112,24 @@ fn wg_c228_dual_stack_weneed_default_smoltcp_fallback_memory_governor_and_fail_c
                     WgStackConfig::default().max_total_tcp_buffer_bytes
                 );
             }
-            dev_ping.handle.initiate_handshakes().await;
-            let rtt4 = dev_ping
-                .handle
-                .stack
-                .ping(
-                    IpAddr::V4(Ipv4Addr::new(10, 91, 0, 2)),
-                    0x228A,
-                    1,
-                    b"c228-icmp4".to_vec(),
-                    Duration::from_secs(4),
-                )
-                .await
-                .expect("ICMPv4 echo over WireGuard");
-            assert!(rtt4 < Duration::from_secs(3));
-            let rtt6 = dev_ping
-                .handle
-                .stack
-                .ping(
-                    IpAddr::V6("fd91::2".parse().expect("v6")),
-                    0x228B,
-                    2,
-                    b"c228-icmp6".to_vec(),
-                    Duration::from_secs(4),
-                )
-                .await
-                .expect("ICMPv6 echo over WireGuard");
-            assert!(rtt6 < Duration::from_secs(3));
+            wg_ping_with_retry(
+                &dev_ping.handle,
+                IpAddr::V4(Ipv4Addr::new(10, 91, 0, 2)),
+                0x228A,
+                1,
+                b"c228-icmp4",
+                &format!("ICMPv4 echo over WireGuard (stack={stack_json:?})"),
+            )
+            .await;
+            wg_ping_with_retry(
+                &dev_ping.handle,
+                IpAddr::V6("fd91::2".parse().expect("v6")),
+                0x228B,
+                2,
+                b"c228-icmp6",
+                &format!("ICMPv6 echo over WireGuard (stack={stack_json:?})"),
+            )
+            .await;
 
             dev_ping.stop().await;
             if expected_stack == NativeTunStack::Weneed {

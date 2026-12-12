@@ -1461,7 +1461,7 @@ pub(super) fn parse_outbound(
             if !has_detour {
                 warnings.push(ConfigWarning {
                     path: warn_path,
-                    message: "high severity (L17-01): shadowsocks outbound with method \"none\" and security \"none\" transmits unencrypted cleartext to an external server".into(),
+                    message: "high severity: shadowsocks outbound with method \"none\" and security \"none\" transmits unencrypted cleartext to an external server".into(),
                 });
             }
         } else if is_bare {

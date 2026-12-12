@@ -572,7 +572,7 @@ pub(super) fn outbound(
     {
         warnings.push(ConfigWarning {
             path: addr_path,
-            message: "high severity (L17-01): VLESS has no encryption on its connection to this potentially public server".into(),
+            message: "high severity: VLESS has no encryption on its connection to this potentially public server".into(),
         });
     }
     Ok((

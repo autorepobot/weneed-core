@@ -850,7 +850,7 @@ fn append_escape_mirror_commands(
 /// or `escapeMode` prerequisites fail.
 #[allow(
     clippy::too_many_lines,
-    reason = "orchestrates FreeBSD FIB validation, L11-01 diagnostics, resolvconf, capture, escape mirror, and 4-phase teardown"
+    reason = "orchestrates FreeBSD FIB validation, loopback diagnostics, resolvconf, capture, escape mirror, and 4-phase teardown"
 )]
 pub fn build_freebsd_fib_plan(
     tun: &NativeTunPlan,
@@ -893,7 +893,7 @@ pub fn build_freebsd_fib_plan(
             missing.push("::1");
         }
         warnings.push(format!(
-            "L11-01 HIGH: FreeBSD escapeMode \"readOnly\" on non-zero net.my_fibnum={} with escapeRoutingTable={} lacks lo0 loopback route(s) [{}]; local loopback reachability in escape FIB may fail",
+            "HIGH: FreeBSD escapeMode \"readOnly\" on non-zero net.my_fibnum={} with escapeRoutingTable={} lacks lo0 loopback route(s) [{}]; local loopback reachability in escape FIB may fail",
             host.my_fibnum,
             escape_fib,
             missing.join(", ")

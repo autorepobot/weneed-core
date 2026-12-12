@@ -731,7 +731,7 @@ impl<'a> Certificates<'a> {
 
     #[allow(
         clippy::too_many_lines,
-        reason = "certificate provider linker validates standalone challenge collisions, detour/DNS deadlocks, and L16-02 reachability"
+        reason = "certificate provider linker validates standalone challenge collisions, detour/DNS deadlocks, and ACME listener reachability"
     )]
     pub(super) fn finish(
         mut self,
@@ -1194,7 +1194,7 @@ fn validate_standalone_challenges(
 
 #[allow(
     clippy::too_many_lines,
-    reason = "L16-02 reachability verifier checks direct TCP listeners, DNS listeners, API listeners, and sniRouter routing for every ACME name"
+    reason = "ACME reachability verifier checks direct TCP listeners, DNS listeners, API listeners, and sniRouter routing for every ACME name"
 )]
 fn validate_l16_02_inplace_alpn_reachability(
     providers: &BTreeMap<String, ProviderSlot>,

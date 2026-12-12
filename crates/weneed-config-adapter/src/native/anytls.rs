@@ -1191,7 +1191,7 @@ pub(super) fn parse_outbound(
         if potentially_public {
             warnings.push(ConfigWarning {
                 path,
-                message: "high severity (L17-01): AnyTLS has no encryption on its connection to this potentially public server".into(),
+                message: "high severity: AnyTLS has no encryption on its connection to this potentially public server".into(),
             });
         }
     }

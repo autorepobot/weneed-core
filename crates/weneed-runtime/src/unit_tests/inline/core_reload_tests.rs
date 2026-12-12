@@ -1460,7 +1460,7 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
                             "lifecycle": {{"startupTimeoutSecs": 15, "shutdownDrainSecs": 1, "reloadDrainSecs": 0}},
                             "api": {{
                                 "enabled": true,
-                                "secret": "stage5-reload-secret-01234",
+                                "secret": "reload-api-secret-01234",
                                 "protocols": ["weneedHttp"],
                                 "listen": {{"address": "127.0.0.1", "port": {}}}
                             }}
@@ -1528,12 +1528,12 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
         }
     }
 
-    let dir = temp_dir("stage5-post-reload");
+    let dir = temp_dir("post-reload");
     let api_port = free_loopback_port();
     let socks1 = free_loopback_port();
     let socks2 = free_loopback_port();
     let socks3 = free_loopback_port();
-    let sec = "stage5-reload-secret-01234";
+    let sec = "reload-api-secret-01234";
 
     let make_cfg = |sock_p: u16| {
         format!(

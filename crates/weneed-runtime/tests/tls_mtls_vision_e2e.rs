@@ -8,7 +8,7 @@
     feature = "transport-xhttp-h3"
 ))]
 
-//! Batch 2 E2E regression tests covering:
+//! TLS, mTLS, and Vision E2E regression tests covering:
 //! 1. VLESS inbound + outbound `visionPadding` (inherited + per-user override) with plaintext
 //!    and TLS-in-TLS Vision splice roundtrip.
 //! 2. `MultiServerCertResolver` priority (`exact domain > wildcard domain > localCa`) over real
@@ -66,7 +66,7 @@ struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(label: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "weneed_batch2_e2e_{label}_{}_{}",
+            "weneed_mtls_e2e_{label}_{}_{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -886,7 +886,7 @@ fn e2e_live_connection_notes_all_five_stages_via_management_api() {
     let echo = EchoTcpServer::start();
     let socks_port = free_tcp_port();
     let api_port = free_tcp_port();
-    let api_secret = "batch2-notes-secret-012345";
+    let api_secret = "mtls-vision-secret-012345";
 
     let cfg = json!({
         "general": {

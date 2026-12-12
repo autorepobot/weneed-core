@@ -72,7 +72,7 @@ experimental-vision-observation = [
     "weneed-xhttp/experimental-vision-observation",
     "weneed-protocols/experimental-vision-observation",
 ]
-# Stage 3 adds the XHTTP-over-H3 L1 sink. It is disabled by default.
+# Enables the XHTTP-over-H3 outbound/inbound transport sink. Disabled by default.
 # The adapter's H3 capability matrix supplies `H3OutboundSkeleton` and binds H3
 # as the third physical sink under existing L1 semantics (packet-up / legacy downlink).
 experimental-h3 = [

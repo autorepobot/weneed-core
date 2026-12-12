@@ -10,7 +10,7 @@
     feature = "transport-tuic"
 ))]
 
-//! Wave 3B deterministic offline loopback golden test matrix (`S01`–`S08`):
+//! Deterministic offline loopback adaptive UDP NAT test matrix:
 //! - `S01`: Server true Full-Cone EIM port sharing + EIF `DATA_UNMAPPED` unsolicited stranger delivery
 //! - `S02`: Server `EIF` vs `ADF` vs `APDF` filtering matrix through full `CoreInstance`
 //! - `S03`: Server `EIM` vs `ADM` vs `APDM` mapping matrix through full `CoreInstance`
