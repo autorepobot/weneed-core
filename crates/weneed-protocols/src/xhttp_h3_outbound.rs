@@ -535,6 +535,25 @@ impl ClientPlan {
         }
     }
 
+    async fn open_independent_download(
+        &self,
+        parent: &StreamReservation,
+        external: ReservedDownload<'_>,
+        id: &str,
+        dial: &Dial<'_>,
+    ) -> Result<ReadState, VlessRawFailure> {
+        self.carrier.check_parent_identity(parent, None)?;
+        let reader: XhttpDownloadStream = match external {
+            ReservedDownload::Http3 {
+                plan,
+                registry,
+                dial,
+            } => Box::new(Box::pin(plan.dial_paired(registry, &dial, id, Some(parent))).await?),
+            download => Box::pin(download.open(id, dial.deadline, dial.cancel)).await?,
+        };
+        Ok(ReadState::External(reader))
+    }
+
     async fn open(
         &self,
         mut parent: StreamReservation,
@@ -561,9 +580,9 @@ impl ClientPlan {
         .map_err(|error| VlessRawFailure::io(VlessRawPhase::Connect, &io::Error::other(error)))?;
         let packet_preflight = self.stage_packet_preflight(&id, &mut random, &sender)?;
         let external = match external {
-            Some(download) => Some(ReadState::External(
-                Box::pin(download.open(&id, dial.deadline, dial.cancel)).await?,
-            )),
+            Some(download) => {
+                Some(Box::pin(self.open_independent_download(&parent, download, &id, dial)).await?)
+            }
             None => None,
         };
         let needs_h3_download = external.is_none();
@@ -792,8 +811,21 @@ impl DownloadPlan {
         dial: &Dial<'_>,
         session: &str,
     ) -> Result<DownloadIo, VlessRawFailure> {
+        self.dial_paired(registry, dial, session, None).await
+    }
+
+    async fn dial_paired(
+        &self,
+        registry: &ClientRegistry,
+        dial: &Dial<'_>,
+        session: &str,
+        main: Option<&StreamReservation>,
+    ) -> Result<DownloadIo, VlessRawFailure> {
         self.carrier
             .with_parent(registry, dial, async |mut parent| {
+                // A pooled connection can predate an ECH retry or key change.
+                // Validate both selected parents before submitting a GET.
+                self.carrier.check_parent_identity(&parent, main)?;
                 let mut sender = parent.h3_sender()?;
                 let trace = Trace::new(self.mode, &parent);
                 let recv = open_get(

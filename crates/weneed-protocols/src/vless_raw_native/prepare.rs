@@ -690,8 +690,10 @@ impl RawEndpoint {
                 }
                 _ => return Err(unsupported("TCP XHTTP download requires plaintext, TLS, or REALITY")),
             };
-            let ech_gate = match &dl_ech_role {
-                Some(crate::ech_client::EchPairRole::DownloadGate(gate)) => Some(gate.clone()),
+            // H3 has its own TLS carrier. Only a TCP leg without a TLS
+            // client needs the explicit missing-ECH check at reservation.
+            let non_tls_ech_gate = match &dl_ech_role {
+                Some(crate::ech_client::EchPairRole::DownloadGate(gate)) if tcp && tls.is_none() => Some(gate.clone()),
                 _ => None,
             };
             let dl_unix_buffers =
@@ -704,7 +706,7 @@ impl RawEndpoint {
                 tls,
                 reality,
                 managed,
-                ech_gate,
+                non_tls_ech_gate,
             })
         }).transpose()?;
         let (security, reality, tls) = match outbound

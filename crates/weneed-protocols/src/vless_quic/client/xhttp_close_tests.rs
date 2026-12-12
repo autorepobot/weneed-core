@@ -7,6 +7,80 @@ use std::sync::atomic::AtomicUsize;
 use std::task::Poll;
 
 #[tokio::test]
+async fn lifecycle_first_probe_runtime_can_stop_before_registry_shutdown() {
+    let registry = Arc::new(ClientRegistry::new(1, 1));
+    let (_owner, ready) = tokio::sync::watch::channel(Some(tokio::runtime::Handle::current()));
+    registry.bind_owner(ready);
+    let dispatcher = Arc::clone(&registry);
+    let (release, blocked) = oneshot::channel();
+    std::thread::spawn(move || {
+        let probe = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        probe.block_on(async move {
+            dispatcher.tasks.spawn(async move {
+                blocked.await.unwrap();
+            });
+        });
+    })
+    .join()
+    .unwrap();
+    release
+        .send(())
+        .expect("probe exit cancelled a host-owned supervisor");
+    registry.shutdown(Duration::from_secs(5)).await;
+    let s = registry.snapshot();
+    assert_eq!(s.tasks_joined, 1);
+    assert!(s.clean(), "{s:?}");
+}
+
+#[tokio::test]
+async fn lifecycle_supervisor_overrun_still_joins_and_does_not_rearm() {
+    let registry = ClientRegistry::new(1, 1);
+    let (release, blocked) = oneshot::channel();
+    registry.tasks.spawn(async move {
+        blocked.await.unwrap();
+    });
+    let mut first = Box::pin(registry.shutdown(Duration::from_millis(20)));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = &mut first => panic!("shutdown lost its supervisor"),
+            () = async {
+                while registry.snapshot().supervisor_drain_timeouts == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+    })
+    .await
+    .unwrap();
+    drop(first);
+    release.send(()).unwrap();
+    registry.shutdown(Duration::from_secs(10)).await;
+    let s = registry.snapshot();
+    assert_eq!(s.tasks_joined, 1);
+    assert_eq!(s.drain_timeouts, 1);
+    assert_eq!(s.supervisor_drain_timeouts, 1);
+    assert_eq!(s.driver_drain_timeouts, 0);
+    assert_eq!(s.endpoint_idle_timeouts, 0);
+    assert!(!s.clean());
+}
+
+#[tokio::test]
+async fn lifecycle_blocked_driver_records_only_the_driver_phase() {
+    let tasks = Tasks::new(Arc::new(Counters::default()));
+    tasks.spawn(std::future::pending());
+    tasks.drain(Instant::now(), false).await;
+    let s = tasks.counters.snapshot();
+    assert_eq!(s.driver_drain_timeouts, 1);
+    assert_eq!(s.drain_timeouts, 1);
+    assert_eq!(s.forced_drains, 1);
+    assert_eq!(s.tasks_started, s.tasks_joined);
+    assert!(!s.clean());
+}
+
+#[tokio::test]
 async fn unused_registry_stays_empty_across_repeated_shutdown() {
     let registry = ClientRegistry::new(4, 2);
     let initial = registry.snapshot();

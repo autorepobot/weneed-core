@@ -552,7 +552,9 @@ impl CoreOwned {
             );
         }
         if let Some(network) = &self.configured_network {
-            network.cancel();
+            network
+                .cancellation_handle()
+                .cancel_with_deadline(shutdown_started_at.checked_add(self.shutdown_timeout));
         }
         #[cfg(feature = "experimental-vless-raw-async")]
         self.finish_native_raw(&mut cleanup_failures, &mut cleanup_failures_truncated);
@@ -626,7 +628,16 @@ impl CoreOwned {
         self.state_store = None;
         let configured_network = self.configured_network.take().and_then(|network| {
             match catch_unwind(AssertUnwindSafe(|| network.finish())) {
-                Ok(Ok(report)) => Some(report),
+                Ok(Ok(report)) => {
+                    if report.quic_drain().is_some_and(|drain| !drain.clean) {
+                        push_cleanup_failure(
+                            &mut cleanup_failures,
+                            &mut cleanup_failures_truncated,
+                            CoreCleanupFailure::DnsQuicDrain,
+                        );
+                    }
+                    Some(report)
+                }
                 Ok(Err(failure)) => {
                     push_cleanup_failure(
                         &mut cleanup_failures,

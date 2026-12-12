@@ -178,6 +178,14 @@ impl Drop for DelayedUdpProxy {
     }
 }
 
+pub(super) async fn delayed_loopback(
+    address: SocketAddr,
+    delay: Duration,
+) -> (SocketAddr, impl Drop) {
+    let proxy = DelayedUdpProxy::start(address, delay).await;
+    (proxy.proxy_addr, proxy)
+}
+
 #[tokio::test]
 #[allow(
     clippy::too_many_lines,

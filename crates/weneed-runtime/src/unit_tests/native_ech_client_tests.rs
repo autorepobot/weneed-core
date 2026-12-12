@@ -35,6 +35,13 @@ use weneed_routing_core::{DomainName, FirstAddress, ResolveQuery, Resolver};
 
 use crate::config_driven_dns::{prepare_dns_plan_with_remote_and_quic, spawn_configured_network_with_platform};
 use crate::rule_set_fetcher::{FetchOutcome, fetch_group};
+
+#[cfg(all(
+    feature = "transport-xhttp-h3",
+    feature = "experimental-vless-raw-async"
+))]
+#[path = "ech_h3_split_tests.rs"]
+mod ech_h3_split_tests;
 use crate::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy,
     CoreVlessClientConfig, GrpcCorePolicy, GrpcResponsePolicy, PlatformNetwork,
@@ -1673,7 +1680,20 @@ fn ech_dns_transports_dot_doh_doq_doh3() {
         assert!(h3_dns_obs.lock().unwrap().iter().any(|o| o.accepted));
     }
 
-    parts.owner.finish().unwrap();
+    let report = parts.owner.finish().unwrap();
+    #[cfg(feature = "transport-xhttp-h3")]
+    {
+        let drain = report.quic_drain().expect("DNS QUIC shutdown report");
+        assert!(drain.clean, "{drain:?}");
+        assert_eq!(drain.active_connections, 0);
+        assert_eq!(drain.retiring_connections, 0);
+        assert!(drain.peak_retiring_per_pool > 0);
+        assert_eq!(drain.endpoint_idle_timeouts, 0);
+        assert_eq!(drain.driver_drain_timeouts, 0);
+        assert_eq!(drain.supervisor_drain_timeouts, 0);
+    }
+    #[cfg(not(feature = "transport-xhttp-h3"))]
+    assert!(report.quic_drain().is_none());
     stop.store(true, Ordering::Release);
     https_dns_cancel.cancel();
     let _ = rt.block_on(https_dns_task);
@@ -2123,11 +2143,22 @@ fn ech_xhttp_download_public_name_gate() {
 
 #[cfg(all(feature = "transport-quic", feature = "transport-xhttp-h3"))]
 #[test]
+fn ech_quic_outbound_retry_configs() {
+    check_quic_ech_retry(1);
+}
+
+#[cfg(all(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+#[test]
+fn ech_quic_retry_two_slots_one_window() {
+    check_quic_ech_retry(2);
+}
+
+#[cfg(all(feature = "transport-quic", feature = "transport-xhttp-h3"))]
 #[allow(
     clippy::too_many_lines,
     reason = "end-to-end QUIC outbound ECH retry_configs integration test"
 )]
-fn ech_quic_outbound_retry_configs() {
+fn check_quic_ech_retry(capacity: usize) {
     let dir = TempDirGuard::new("quic-ech");
     let ca = issue_ca("QUIC ECH CA");
     let (outer_ck, _, _, _) = issue_leaf(&ca, &["outer-quic.example"], false);
@@ -2209,10 +2240,14 @@ fn ech_quic_outbound_retry_configs() {
     let weneed_config_adapter::StreamSecurityPlan::Tls(tls) = stream.security() else {
         panic!();
     };
+    let allowance = 8 * 1024 * 1024;
+    let budget = weneed_platform_net::quic_memory_budget::QuicMemoryBudget::new(allowance);
     let quic_client =
         crate::vless_quic::client::Client::prepare(stream.quic().unwrap(), tls.raw_client().unwrap())
-            .unwrap();
-    let registry = crate::vless_quic::client::ClientRegistry::new(4, 2);
+            .unwrap()
+            .with_memory_cost(allowance);
+    let registry = crate::vless_quic::client::ClientRegistry::new(capacity, 2)
+        .with_shared_memory_budget(Arc::clone(&budget));
     let platform = permissive_platform();
     let cancel = CancellationToken::new();
     let dial = crate::vless_quic::client::Dial {
@@ -2231,6 +2266,13 @@ fn ech_quic_outbound_retry_configs() {
         let mut out = [0u8; 9];
         established.stream.read_exact(&mut out).await.unwrap();
         assert_eq!(&out, b"quic-ech!");
+        assert_eq!(budget.used_bytes(), allowance);
+        drop(established);
+        registry.shutdown(Duration::from_secs(10)).await;
+        assert_eq!(budget.used_bytes(), 0);
+        let final_state = registry.snapshot();
+        assert!(final_state.clean(), "{final_state:?}");
+        assert_eq!(final_state.connections_established, 1);
     });
     drop(registry);
     ep.close(0u32.into(), b"done");

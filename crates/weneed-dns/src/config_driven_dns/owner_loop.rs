@@ -432,7 +432,16 @@ async fn shutdown_owner_resources(
     }
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
     if let Some(registry) = owner.native_quic.as_ref() {
-        registry.shutdown(Duration::from_secs(2)).await;
+        // Bound both DNS transports together. Their connection-specific
+        // close timers can exceed the former two-second registry limit.
+        let cap = Duration::from_secs(10);
+        let budget = counters.quic_deadline.get().map_or(cap, |end| {
+            end.saturating_duration_since(Instant::now()).min(cap)
+        });
+        registry.shutdown(budget).await;
+        if let Some(snapshot) = registry.shutdown_snapshot() {
+            let _ = counters.quic_drain.set(snapshot);
+        }
     }
     if let Some(disk_cache) = disk_cache
         && let Err(error) =

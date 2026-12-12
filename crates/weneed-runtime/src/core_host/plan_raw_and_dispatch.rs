@@ -1332,7 +1332,7 @@ impl CoreNetworkStarter for ConfiguredCoreNetworkStarter {
         owned.state_store.clone_from(&state_store);
         shared.install_state_store(state_store);
         shared.install_fake_ip_registry(resolver.fake_ip_registry().cloned());
-        shared.install_network_cancellation(&cancellation);
+        shared.install_network_cancellation(&cancellation, owned.shutdown_timeout);
         if self.resolver.set(resolver.clone()).is_err() {
             return Err(CoreStartFailure::ConfiguredResolverInstall);
         }

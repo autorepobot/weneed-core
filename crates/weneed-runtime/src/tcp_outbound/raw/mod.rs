@@ -80,6 +80,8 @@ impl fmt::Display for CoreNativeRawSocksPrepareError {
 impl std::error::Error for CoreNativeRawSocksPrepareError {}
 
 pub(crate) struct RawDispatchBundle {
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    pub(crate) quic_owner: tokio::sync::watch::Sender<Option<tokio::runtime::Handle>>,
     #[cfg(feature = "tun-tcp")]
     pub(crate) udp: Option<Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>>,
     #[cfg(feature = "tun-tcp")]
@@ -161,6 +163,8 @@ impl RawDispatchBundle {
     #[cfg(feature = "tun-tcp")]
     pub(crate) fn clone_for_cohosted_inbounds(&self) -> Self {
         Self {
+            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            quic_owner: self.quic_owner.clone(),
             udp: self.udp.clone(),
             streams: self.streams.clone(),
             dispatcher: Arc::clone(&self.dispatcher),

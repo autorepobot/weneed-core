@@ -550,8 +550,7 @@ impl RawEndpoint {
         facts: &Arc<RawSessionFacts>,
     ) -> Result<ReservedDownload<'a>, VlessRawFailure> {
         let missing = || VlessRawFailure::new(Phase::Connect, Kind::Internal);
-        if leg.tls.is_none()
-            && let Some(gate) = leg.ech_gate.as_ref()
+        if let Some(gate) = leg.non_tls_ech_gate.as_ref()
             && !gate.wait_check_download_async(None, deadline).await
         {
             return Err(VlessRawFailure::tls(

@@ -392,6 +392,7 @@ pub enum CoreCleanupFailure {
         inbound_index: usize,
     },
     /// The configured-network owner did not join normally.
+    DnsQuicDrain,
     ConfiguredNetworkOwner {
         failure: ConfiguredNetworkOwnerFailure,
     },

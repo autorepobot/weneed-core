@@ -90,7 +90,7 @@ pub(super) struct CoreSharedState {
     pub(super) lifecycle: CoreLifecycleState,
     pub(super) shutdown_requested: bool,
     pub(super) shutdown_started_at: Option<Instant>,
-    pub(super) network_cancellation: Option<ConfiguredNetworkCancellation>,
+    pub(super) network_cancellation: Option<(ConfiguredNetworkCancellation, Duration)>,
     #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) server_cancellation: Option<CancellationToken>,
     #[cfg(feature = "experimental-vless-raw-async")]
@@ -492,9 +492,16 @@ impl CoreShared {
                         .effective_shutdown_drain()
                         .is_none_or(|d| d.is_zero()));
             (
-                cancel_network_now
-                    .then(|| state.network_cancellation.clone())
-                    .flatten(),
+                state
+                    .network_cancellation
+                    .as_ref()
+                    .filter(|_| cancel_network_now)
+                    .map(|(handle, timeout)| {
+                        let deadline = state
+                            .shutdown_started_at
+                            .and_then(|at| at.checked_add(*timeout));
+                        (handle.clone(), deadline)
+                    }),
                 cancel_services_now,
             )
         };
@@ -502,20 +509,29 @@ impl CoreShared {
         if cancel_services_now {
             self.cancel_services();
         }
-        if let Some(network_cancellation) = network_cancellation {
-            network_cancellation.cancel();
+        if let Some((handle, deadline)) = network_cancellation {
+            handle.cancel_with_deadline(deadline);
         }
     }
 
-    pub(super) fn install_network_cancellation(&self, cancellation: &ConfiguredNetworkCancellation) {
-        let cancel_now = {
+    pub(super) fn install_network_cancellation(
+        &self,
+        cancellation: &ConfiguredNetworkCancellation,
+        timeout: Duration,
+    ) {
+        let (cancel_now, deadline) = {
             let mut state = lock_recover(&self.state);
             debug_assert!(state.network_cancellation.is_none());
-            state.network_cancellation = Some(cancellation.clone());
-            state.shutdown_requested || self.cancellation.is_cancelled()
+            state.network_cancellation = Some((cancellation.clone(), timeout));
+            (
+                state.shutdown_requested || self.cancellation.is_cancelled(),
+                state
+                    .shutdown_started_at
+                    .and_then(|at| at.checked_add(timeout)),
+            )
         };
         if cancel_now {
-            cancellation.cancel();
+            cancellation.cancel_with_deadline(deadline);
         }
     }
 

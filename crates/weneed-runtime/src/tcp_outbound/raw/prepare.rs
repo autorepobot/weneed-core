@@ -810,7 +810,21 @@ where
     let detour = super::DetourBackendLease::new(detour_backend, detour_shutdown);
     detour.install_into(&detour_hub);
     let icmp_router: Arc<dyn crate::wireguard::WgIcmpRouter> = dispatcher.clone();
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    let quic_owner = {
+        let (owner, ready) = tokio::sync::watch::channel(None);
+        #[cfg(feature = "transport-hysteria2")]
+        hysteria2.bind_owner(&ready);
+        #[cfg(feature = "transport-tuic")]
+        tuic.bind_owner(&ready);
+        if let Some(registry) = &quic {
+            registry.bind_owner(ready);
+        }
+        owner
+    };
     Ok(RawDispatchBundle {
+        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+        quic_owner,
         #[cfg(feature = "tun-tcp")]
         udp,
         #[cfg(feature = "tun-tcp")]

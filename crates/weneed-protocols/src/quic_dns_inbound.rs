@@ -576,6 +576,7 @@ pub enum QuicDnsApplication {
 
 pub struct QuicDnsConfig {
     server: quinn::ServerConfig,
+    shutdown_timeout: Duration,
     limits: Arc<Limits>,
     application: QuicDnsApplication,
     quic: weneed_config_adapter::NativeQuicGeneralPlan,
@@ -771,6 +772,7 @@ impl QuicDnsConfig {
         });
         Ok(Self {
             server,
+            shutdown_timeout: policy.shutdown_timeout(),
             limits,
             application,
             quic,
@@ -845,6 +847,7 @@ impl QuicDnsConfig {
             memory_cost: self.limits.memory_cost,
             ech_cache: ech_cache.clone(),
         });
+        let drivers = crate::vless_quic::ListenerDrivers::new();
         let endpoint = if let Some(cache) = ech_cache {
             let base_sock = if !self.quic.gso || !self.quic.ecn {
                 crate::vless_quic::socket::wrap_std_udp_socket(socket, self.quic)?
@@ -856,7 +859,7 @@ impl QuicDnsConfig {
                 quinn::EndpointConfig::default(),
                 Some(server),
                 peek_sock,
-                Arc::new(quinn::TokioRuntime),
+                drivers.runtime(),
             )?
         } else if !self.quic.gso || !self.quic.ecn {
             let wrapped = crate::vless_quic::socket::wrap_std_udp_socket(socket, self.quic)?;
@@ -864,18 +867,20 @@ impl QuicDnsConfig {
                 quinn::EndpointConfig::default(),
                 Some(server),
                 wrapped,
-                Arc::new(quinn::TokioRuntime),
+                drivers.runtime(),
             )?
         } else {
             quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
                 Some(server),
                 socket,
-                Arc::new(quinn::TokioRuntime),
+                drivers.runtime(),
             )?
         };
         Ok(QuicDnsListener {
             endpoint,
+            drivers,
+            shutdown_timeout: self.shutdown_timeout,
             limits,
             application: self.application.clone(),
         })
@@ -884,6 +889,8 @@ impl QuicDnsConfig {
 
 pub struct QuicDnsListener {
     endpoint: quinn::Endpoint,
+    drivers: crate::vless_quic::ListenerDrivers,
+    shutdown_timeout: Duration,
     limits: Arc<Limits>,
     application: QuicDnsApplication,
 }
@@ -943,9 +950,14 @@ impl QuicDnsListener {
             #[cfg(feature = "transport-xhttp-h3")]
             QuicDnsApplication::Doh3(_) => 0x100,
         };
+        // Keep a tail for the outer listener join; parent shutdown and
+        // endpoint retirement consume the same absolute budget.
+        let permit = self.shutdown_timeout.min(Duration::from_secs(10));
+        let tail = (permit / 4).min(Duration::from_millis(50));
+        let deadline = std::time::Instant::now() + permit.saturating_sub(tail);
         self.endpoint.close(normal.into(), b"DNS listener shutdown");
         parents.shutdown().await;
-        result
+        result.and(self.drivers.finish(self.endpoint, deadline).await)
     }
 }
 
@@ -1973,6 +1985,7 @@ mod quic_dns_edge_tests {
             .expect("DoQ listener shutdown timed out")
             .expect("DoQ listener task panicked")
             .expect("DoQ listener shutdown failed");
+        drop(std::net::UdpSocket::bind(srv_addr).expect("DoQ listener retained its UDP port"));
     }
 
     #[tokio::test(flavor = "current_thread")]

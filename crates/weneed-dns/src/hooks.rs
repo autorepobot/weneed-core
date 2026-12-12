@@ -221,10 +221,29 @@ pub trait DnsQuicStreamReservation: Send {
     >;
 }
 
+/// Terminal transport diagnostics, independent of DNS query timeouts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DnsQuicDrain {
+    pub active_connections: usize,
+    pub retiring_connections: usize,
+    pub peak_retiring_per_pool: usize,
+    pub retirement_waits: usize,
+    pub endpoint_idle_timeouts: usize,
+    pub driver_drain_timeouts: usize,
+    pub supervisor_drain_timeouts: usize,
+    pub forced_drains: usize,
+    pub task_failures: usize,
+    pub worker_budget_exceeded: bool,
+    pub clean: bool,
+}
+
 /// Owner-scoped QUIC connection registry for `DoQ` and `DoH3` DNS resolvers.
 #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
 pub trait DnsQuicRegistry: Send + Sync {
     fn shutdown<'a>(&'a self, grace: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    fn shutdown_snapshot(&self) -> Option<DnsQuicDrain> {
+        None
+    }
     fn as_any(&self) -> &dyn Any;
 }
 

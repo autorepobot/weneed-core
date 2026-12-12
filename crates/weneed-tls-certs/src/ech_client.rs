@@ -59,6 +59,10 @@ impl RetryConfigsSlot {
 #[derive(Clone)]
 pub struct SharedMainEchIdentity(Arc<SharedMainEchInner>);
 
+#[cfg(test)]
+#[path = "ech_identity_tests.rs"]
+mod identity_tests;
+
 struct SharedMainEchInner {
     state: Mutex<MainEchState>,
     cv: Condvar,
@@ -66,7 +70,7 @@ struct SharedMainEchInner {
 }
 
 enum MainEchState {
-    Pending,
+    Pending(usize),
     Authenticated(Option<Box<str>>),
     Failed,
 }
@@ -75,7 +79,7 @@ impl Default for SharedMainEchIdentity {
     fn default() -> Self {
         let (watch, _rx) = tokio::sync::watch::channel(false);
         Self(Arc::new(SharedMainEchInner {
-            state: Mutex::new(MainEchState::Pending),
+            state: Mutex::new(MainEchState::Pending(0)),
             cv: Condvar::new(),
             watch,
         }))
@@ -83,6 +87,51 @@ impl Default for SharedMainEchIdentity {
 }
 
 impl SharedMainEchIdentity {
+    fn begin(&self) -> MainEchAttempt {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *state {
+            MainEchState::Pending(count) => *count += 1,
+            MainEchState::Failed => *state = MainEchState::Pending(1),
+            MainEchState::Authenticated(_) => {}
+        }
+        MainEchAttempt {
+            identity: self.clone(),
+            settled: AtomicBool::new(false),
+        }
+    }
+
+    fn finish_unsuccessful(&self, owned: bool) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let MainEchState::Pending(count) = &mut *state {
+            if owned {
+                *count -= 1;
+            }
+            if *count == 0 {
+                *state = MainEchState::Failed;
+                self.0.watch.send_replace(true);
+                self.0.cv.notify_all();
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn matches_authenticated(&self, public_name: Option<&str>) -> bool {
+        let state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(&*state, MainEchState::Authenticated(name) if name.as_deref() == public_name)
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -100,16 +149,7 @@ impl SharedMainEchIdentity {
     }
 
     pub fn record_failed(&self) {
-        let mut guard = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(&*guard, MainEchState::Pending) {
-            *guard = MainEchState::Failed;
-            let _ = self.0.watch.send(true);
-            self.0.cv.notify_all();
-        }
+        self.finish_unsuccessful(false);
     }
 
     pub fn wait_check_download_sync(
@@ -128,7 +168,7 @@ impl SharedMainEchIdentity {
                     return main_name.as_deref() == public_name;
                 }
                 MainEchState::Failed => return false,
-                MainEchState::Pending => {
+                MainEchState::Pending(_) => {
                     let now = Instant::now();
                     if now >= deadline {
                         return false;
@@ -139,7 +179,7 @@ impl SharedMainEchIdentity {
                         .wait_timeout(guard, deadline.saturating_duration_since(now))
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard = next;
-                    if wait_res.timed_out() && matches!(&*guard, MainEchState::Pending) {
+                    if wait_res.timed_out() && matches!(&*guard, MainEchState::Pending(_)) {
                         return false;
                     }
                 }
@@ -165,7 +205,7 @@ impl SharedMainEchIdentity {
                         return main_name.as_deref() == public_name;
                     }
                     MainEchState::Failed => return false,
-                    MainEchState::Pending => {}
+                    MainEchState::Pending(_) => {}
                 }
             }
             if Instant::now() >= deadline {
@@ -187,6 +227,26 @@ impl SharedMainEchIdentity {
                 );
             }
         }
+    }
+}
+
+/// One live owner of the main identity decision, including cancellation.
+pub struct MainEchAttempt {
+    identity: SharedMainEchIdentity,
+    settled: AtomicBool,
+}
+
+impl MainEchAttempt {
+    fn fail(&self) {
+        if !self.settled.swap(true, Ordering::AcqRel) {
+            self.identity.finish_unsuccessful(true);
+        }
+    }
+}
+
+impl Drop for MainEchAttempt {
+    fn drop(&mut self) {
+        self.fail();
     }
 }
 
@@ -404,6 +464,23 @@ impl PreparedClientEch {
         }
     }
 
+    #[must_use]
+    pub fn begin_main_attempt(&self) -> Option<MainEchAttempt> {
+        match &self.role {
+            Some(EchPairRole::Main(identity)) => Some(identity.begin()),
+            _ => None,
+        }
+    }
+
+    /// Identity required when opening a new request on a pooled connection.
+    #[must_use]
+    pub fn paired_identity(&self) -> Option<&SharedMainEchIdentity> {
+        match &self.role {
+            Some(EchPairRole::DownloadGate(gate) | EchPairRole::Main(gate)) => Some(gate),
+            None => None,
+        }
+    }
+
     /// Synchronously resolves ECH configuration and builds a [`PreparedAttempt`].
     ///
     /// # Errors
@@ -415,14 +492,9 @@ impl PreparedClientEch {
         base: &Arc<ClientConfig>,
         deadline: Instant,
     ) -> io::Result<PreparedAttempt> {
-        let selected = match self.select_sync(deadline) {
-            Ok(selected) => selected,
-            Err(err) => {
-                self.mark_main_failed();
-                return Err(err);
-            }
-        };
-        self.finalize_attempt_sync(base, selected, deadline)
+        let main = self.begin_main_attempt();
+        let selected = self.select_sync(deadline)?;
+        self.finalize_attempt_sync(base, selected, deadline, main)
     }
 
     fn select_sync(&self, deadline: Instant) -> io::Result<Option<(EchConfig, RetryConfigsSlot)>> {
@@ -487,14 +559,10 @@ impl PreparedClientEch {
         deadline: Instant,
         fallback_backend: Option<Arc<dyn crate::live_reload::DnsEchLookupBackend>>,
     ) -> io::Result<PreparedAttempt> {
-        let selected = match self.select_async(deadline, fallback_backend).await {
-            Ok(selected) => selected,
-            Err(err) => {
-                self.mark_main_failed();
-                return Err(err);
-            }
-        };
-        self.finalize_attempt_async(base, selected, deadline).await
+        let main = self.begin_main_attempt();
+        let selected = self.select_async(deadline, fallback_backend).await?;
+        self.finalize_attempt_async(base, selected, deadline, main)
+            .await
     }
 
     async fn select_async(
@@ -663,6 +731,7 @@ impl PreparedClientEch {
         base: &Arc<ClientConfig>,
         selected: Option<(EchConfig, RetryConfigsSlot)>,
         deadline: Instant,
+        main: Option<MainEchAttempt>,
     ) -> io::Result<PreparedAttempt> {
         let (config, retry_slot, public_name) = Self::build_attempt_material(base, selected);
         if let Some(EchPairRole::DownloadGate(gate)) = &self.role
@@ -674,8 +743,7 @@ impl PreparedClientEch {
             config,
             retry_slot,
             public_name,
-            role: self.role.clone(),
-            settled: AtomicBool::new(false),
+            main,
         })
     }
 
@@ -684,6 +752,7 @@ impl PreparedClientEch {
         base: &Arc<ClientConfig>,
         selected: Option<(EchConfig, RetryConfigsSlot)>,
         deadline: Instant,
+        main: Option<MainEchAttempt>,
     ) -> io::Result<PreparedAttempt> {
         let (config, retry_slot, public_name) = Self::build_attempt_material(base, selected);
         if let Some(EchPairRole::DownloadGate(gate)) = &self.role
@@ -697,8 +766,7 @@ impl PreparedClientEch {
             config,
             retry_slot,
             public_name,
-            role: self.role.clone(),
-            settled: AtomicBool::new(false),
+            main,
         })
     }
 
@@ -739,8 +807,7 @@ impl PreparedClientEch {
             config: Arc::new(cloned),
             retry_slot: None,
             public_name,
-            role: self.role.clone(),
-            settled: AtomicBool::new(false),
+            main: self.begin_main_attempt(),
         })
     }
 }
@@ -749,28 +816,30 @@ pub struct PreparedAttempt {
     pub config: Arc<ClientConfig>,
     retry_slot: Option<RetryConfigsSlot>,
     public_name: Option<Box<str>>,
-    role: Option<EchPairRole>,
-    settled: AtomicBool,
+    main: Option<MainEchAttempt>,
 }
 
 impl PreparedAttempt {
+    #[must_use]
+    pub fn public_name(&self) -> Option<&str> {
+        self.public_name.as_deref()
+    }
+
     pub fn take_retry_configs(&self) -> Option<Vec<u8>> {
         self.retry_slot.as_ref().and_then(RetryConfigsSlot::take)
     }
 
     pub fn mark_authenticated(&self) {
-        if !self.settled.swap(true, Ordering::AcqRel)
-            && let Some(EchPairRole::Main(identity)) = &self.role
+        if let Some(main) = &self.main
+            && !main.settled.swap(true, Ordering::AcqRel)
         {
-            identity.record(self.public_name.as_deref());
+            main.identity.record(self.public_name.as_deref());
         }
     }
 
     pub fn mark_failed(&self) {
-        if !self.settled.swap(true, Ordering::AcqRel)
-            && let Some(EchPairRole::Main(identity)) = &self.role
-        {
-            identity.record_failed();
+        if let Some(main) = &self.main {
+            main.fail();
         }
     }
 }

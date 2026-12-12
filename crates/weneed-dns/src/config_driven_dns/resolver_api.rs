@@ -904,7 +904,19 @@ pub struct ConfiguredNetworkCancellation {
 
 impl ConfiguredNetworkCancellation {
     pub fn cancel(&self) {
+        self.cancel_with_deadline(None);
+    }
+
+    /// Publish the first host deadline before waking the DNS owner. The
+    /// owner can begin retiring its transports before anyone joins it.
+    pub fn cancel_with_deadline(&self, deadline: Option<Instant>) {
         if let Some(shared) = self.shared.upgrade() {
+            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            if let Some(end) = deadline {
+                let _ = shared.counters.quic_deadline.set(end);
+            }
+            #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
+            let _ = deadline;
             shared.cancel();
         }
     }
@@ -917,6 +929,12 @@ impl fmt::Debug for ConfiguredNetworkOwner {
 }
 
 impl ConfiguredNetworkOwner {
+    /// Cap DNS transport retirement by the host's remaining shutdown time.
+    pub fn cancel_with_budget(&self, remaining: Duration) {
+        self.cancellation_handle()
+            .cancel_with_deadline(Instant::now().checked_add(remaining));
+    }
+
     pub fn set_log_runtime(&self, log_runtime: Arc<crate::LogRuntime>) {
         let _ = self.control.shared.log_runtime.set(log_runtime);
     }

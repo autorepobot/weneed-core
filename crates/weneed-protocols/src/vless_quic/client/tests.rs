@@ -78,6 +78,10 @@ impl PlatformSocketPolicy for Protected {
 }
 
 fn pair() -> (Client, quinn::Endpoint, Arc<Tasks>) {
+    pair_with_alpn(b"h2")
+}
+
+fn pair_with_alpn(alpn: &[u8]) -> (Client, quinn::Endpoint, Arc<Tasks>) {
     let generated = rcgen::generate_simple_self_signed(vec![NAME.to_owned()]).unwrap();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
@@ -87,7 +91,7 @@ fn pair() -> (Client, quinn::Endpoint, Arc<Tasks>) {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
     config.transport_config(Arc::new(transport_config(false)));
     let core_config = weneed_config_adapter::parse_native_config_json(
@@ -132,7 +136,7 @@ fn pair() -> (Client, quinn::Endpoint, Arc<Tasks>) {
             PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into(),
         )
         .unwrap();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     let config =
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
     let tasks = Arc::new(Tasks::new(Arc::new(Counters::default())));
@@ -168,6 +172,766 @@ async fn exchange(client: &mut Stream, server: &mut Stream) {
     server.write_all(b"pong").await.unwrap();
     client.read_exact(&mut out).await.unwrap();
     assert_eq!(&out, b"pong");
+}
+
+#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+#[tokio::test]
+async fn peer_close_evicts_only_its_own_pooled_session_without_another_lookup() {
+    use crate::quic_shared::QuicMemoryBudget;
+    use crate::vless_quic::pool::{SessionIo, SessionPool};
+
+    let (client, endpoint, tasks) = pair();
+    let pool = SessionPool::new();
+    let authority = NetworkAuthority::default();
+    let memory = QuicMemoryBudget::new(2);
+    let cancel = CancellationToken::new();
+    let remote = endpoint.local_addr().unwrap();
+    let dial = async || {
+        let config = client.config.clone();
+        let lease = authority
+            .commit_candidate(authority.begin_candidate().unwrap())
+            .unwrap();
+        let guard = memory.try_reserve(1).unwrap();
+        let acquire = pool.acquire(
+            Instant::now() + DRAIN,
+            &cancel,
+            |_| None,
+            move |drivers, resources| async move {
+                resources.window.set(guard).unwrap();
+                let socket = UdpSocket::bind((HOST, 0)).unwrap();
+                let endpoint =
+                    quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, drivers)
+                        .unwrap();
+                let conn = endpoint
+                    .connect_with(config, remote, NAME)
+                    .unwrap()
+                    .await
+                    .unwrap();
+                let session = Arc::new(conn.clone());
+                let io = SessionIo {
+                    endpoint,
+                    conn,
+                    code: 0,
+                    released: CancellationToken::new(),
+                    lease,
+                    resources,
+                };
+                Ok((session, io))
+            },
+        );
+        let (session, peer) = tokio::join!(acquire, accept(&endpoint));
+        (session.unwrap(), peer)
+    };
+    tokio::time::timeout(ROUND_TRIP, async {
+        let (old, first) = dial().await;
+        let (new, second) = dial().await;
+        let weak = Arc::downgrade(&old);
+        drop(old);
+        first.close(0u32.into(), b"");
+        while weak.strong_count() != 0 || memory.used_bytes() != 1 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&new), 2);
+        assert!(new.close_reason().is_none());
+        let remaining = Arc::downgrade(&new);
+        drop(new);
+        second.close(0u32.into(), b"");
+        while remaining.strong_count() != 0 || memory.used_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+        pool.shutdown(Instant::now() + DRAIN).await;
+        let released = pool.snapshot();
+        assert!(released.clean(), "{released:?}");
+        assert_eq!(released.connections_established, 2);
+        assert_eq!(authority.snapshot().active_leases, 0);
+    })
+    .await
+    .unwrap();
+    tasks
+        .close_endpoint(
+            endpoint,
+            0,
+            Instant::now() + DRAIN,
+            true,
+            std::future::pending(),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn ech_cancelled_during_admission_or_handshake_releases_the_gate() {
+    use crate::ech_client::{EchPairRole, PreparedClientEch, SharedMainEchIdentity};
+    let silent = tokio::net::UdpSocket::bind((HOST, 0)).await.unwrap();
+    let (mut client, endpoint, tasks) = pair();
+    let platform = PlatformNetwork::default();
+    let base = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    for blocked in [true, false] {
+        let gate = SharedMainEchIdentity::new();
+        client.ech = Some(QuicEchConfig {
+            prepared_ech: PreparedClientEch::gate_only(EchPairRole::Main(gate.clone())),
+            base_tls: Arc::new(base.clone()),
+            transport: Arc::new(transport_config(false)),
+            mode: QuicEchMode::Quic,
+        });
+        let registry = ClientRegistry::new(1, 1);
+        let held = if blocked {
+            let ParentCapacity { live, transport } = registry.reserve_capacity().await.unwrap();
+            drop(live);
+            Some(transport)
+        } else {
+            None
+        };
+        let cancel = CancellationToken::new();
+        let dial = Dial {
+            platform: &platform,
+            remote: silent.local_addr().unwrap(),
+            detour_domain: None,
+            source: None,
+            deadline: Instant::now() + ROUND_TRIP,
+            cancel: &cancel,
+            scope: None,
+        };
+        let mut pending = Box::pin(client.dial(&registry, &dial));
+        let mut data = [0; 4096];
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("unexpected dial completion"),
+            () = async {
+                if blocked {
+                    while registry.snapshot().retirement_waits == 0 { tokio::task::yield_now().await; }
+                } else {
+                    silent.recv_from(&mut data).await.unwrap();
+                }
+            } => {}
+            () = tokio::time::sleep(BOUND) => panic!("dial failed to reach cancellation point"),
+        }
+        if blocked {
+            registry.shutdown(DRAIN).await;
+        } else {
+            cancel.cancel();
+        }
+        assert_eq!(pending.await.err().unwrap().kind, Kind::Cancelled);
+        assert!(
+            !tokio::time::timeout(BOUND, gate.wait_check_download_async(None, dial.deadline))
+                .await
+                .unwrap()
+        );
+        drop(held);
+        registry.shutdown(DRAIN).await;
+        assert!(registry.snapshot().clean());
+    }
+    tasks
+        .close_endpoint(
+            endpoint,
+            0,
+            Instant::now() + DRAIN,
+            true,
+            std::future::pending(),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn window_budget_outlives_the_parent_until_driver_completion() {
+    tokio::time::timeout(ROUND_TRIP, async {
+        let (client, server, server_tasks) = pair();
+        let registry = ClientRegistry::new(2, 1).with_memory_budget(8);
+        let platform = PlatformNetwork::default();
+        let authority = platform.network_authority();
+        let lease = authority
+            .commit_candidate(authority.begin_candidate().unwrap())
+            .unwrap();
+        let drivers = Arc::new(Tasks::new(Arc::clone(&registry.tasks.counters)));
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            UdpSocket::bind((HOST, 0)).unwrap(),
+            drivers.clone(),
+        )
+        .unwrap();
+        let port = endpoint.local_addr().unwrap().port();
+        let (release, parked) = oneshot::channel();
+        drivers.spawn(async move {
+            parked.await.unwrap();
+        });
+        let socket = ClientSocket {
+            endpoint,
+            port,
+            lease,
+            socket: None,
+            #[cfg(feature = "transport-xhttp-h3")]
+            _hopping_guard: None,
+        };
+        let cancel = CancellationToken::new();
+        let dial = Dial {
+            platform: &platform,
+            remote: server.local_addr().unwrap(),
+            source: None,
+            detour_domain: None,
+            deadline: Instant::now() + DRAIN,
+            cancel: &cancel,
+            scope: None,
+        };
+        let ready = registry
+            .launch(ParentLaunchArgs {
+                dial: &dial,
+                client: &client,
+                quinn_config: &client.config,
+                transport: ParentTransport::Dedicated { socket, drivers },
+                capacity: registry.reserve_capacity().await.unwrap(),
+                memory_guard: registry.memory_budget.try_reserve(8),
+                #[cfg(feature = "transport-xhttp-h3")]
+                xmux: None,
+                #[cfg(feature = "transport-xhttp-h3")]
+                shared_sender: None,
+            })
+            .unwrap();
+        let (result, peer) = tokio::join!(ready, accept(&server));
+        let parent = result
+            .unwrap()
+            .unwrap_or_else(|err| panic!("dial failed: {:?}", err.error.kind));
+        let weak = Arc::downgrade(&parent);
+        parent.conn.close(0u32.into(), b"");
+        drop(parent);
+        while weak.strong_count() != 0 || registry.snapshot().retiring_connections == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(registry.capacity.available_permits(), 1);
+        assert_eq!(registry.memory_budget.used_bytes(), 8);
+        let mut unrelated = CapacityRequest::default();
+        assert!(registry.reserve_window(8, &mut unrelated).is_err());
+        assert!(unrelated.wait_window.is_none());
+        release.send(()).unwrap();
+        registry.shutdown(DRAIN).await;
+        assert_eq!(registry.memory_budget.used_bytes(), 0);
+        assert!(registry.snapshot().clean());
+        drop(UdpSocket::bind((HOST, port)).unwrap());
+        drop(peer);
+        server_tasks
+            .close_endpoint(
+                server,
+                0,
+                Instant::now() + DRAIN,
+                true,
+                std::future::pending(),
+            )
+            .await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn window_budget_refuses_unrelated_users_and_only_accepts_its_own_receipt() {
+    let registry = ClientRegistry::new(2, 1).with_memory_budget(8);
+    let mut request = CapacityRequest::default();
+    let first = registry.reserve_window(8, &mut request).unwrap();
+    let mut stranger = CapacityRequest::default();
+    assert!(registry.reserve_window(8, &mut stranger).is_err());
+    assert!(stranger.wait_window.is_none());
+    let (done, released) = oneshot::channel();
+    request.previous = Some(released);
+    assert!(registry.reserve_window(8, &mut request).is_err());
+    let mut waiting = request.wait_window.take().unwrap();
+    assert_eq!(waiting.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    assert_eq!(registry.memory_budget.used_bytes(), 8);
+    drop(first);
+    done.send(()).unwrap();
+    waiting.await.unwrap();
+    let next = registry.reserve_window(8, &mut request).unwrap();
+    registry.memory_budget.set_limit_bytes(4);
+    let (_done, released) = oneshot::channel();
+    request.previous = Some(released);
+    assert!(registry.reserve_window(8, &mut request).is_err());
+    assert!(request.wait_window.is_none());
+    drop(next);
+    assert_eq!(registry.memory_budget.used_bytes(), 0);
+}
+
+#[cfg(feature = "transport-xhttp-h3")]
+#[tokio::test]
+async fn failed_handshake_waiting_for_h3_settings_releases_the_window_after_cleanup() {
+    tokio::time::timeout(ROUND_TRIP, async {
+        let (mut client, endpoint, tasks) = pair_with_alpn(b"h3");
+        client.protocol = Protocol::Http3;
+        client.memory_cost = 8;
+        let registry = ClientRegistry::new(2, 1).with_memory_budget(8);
+        let platform = PlatformNetwork::default();
+        let cancel = CancellationToken::new();
+        let dial = Dial {
+            platform: &platform,
+            remote: endpoint.local_addr().unwrap(),
+            detour_domain: None,
+            source: None,
+            deadline: Instant::now() + DRAIN,
+            cancel: &cancel,
+            scope: None,
+        };
+        let mut attempt = Box::pin(client.dial(&registry, &dial));
+        let peer = tokio::select! {
+            _ = &mut attempt => panic!("parent published before peer SETTINGS"),
+            peer = async {
+                let peer = accept(&endpoint).await;
+                let mut control = peer.accept_uni().await.unwrap();
+                let mut first = [0u8; 1];
+                control.read_exact(&mut first).await.unwrap();
+                (peer, control)
+            } => peer,
+        };
+        assert_eq!(registry.memory_budget.used_bytes(), 8);
+        assert_eq!(registry.capacity.available_permits(), 1);
+        assert!(registry.memory_budget.try_reserve(1).is_none());
+        cancel.cancel();
+        assert_eq!(attempt.await.err().unwrap().kind, Kind::Cancelled);
+        registry.shutdown(DRAIN).await;
+        assert_eq!(registry.memory_budget.used_bytes(), 0);
+        assert_eq!(registry.snapshot().connections_established, 0);
+        assert!(registry.snapshot().clean());
+        drop(peer);
+        tasks
+            .close_endpoint(
+                endpoint,
+                0,
+                Instant::now() + DRAIN,
+                true,
+                std::future::pending(),
+            )
+            .await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_after_close_respects_two_transport_slots() {
+    tokio::time::timeout(ROUND_TRIP, async {
+        let (mut client, endpoint, tasks) = pair();
+        client.memory_cost = 8 * 1024 * 1024;
+        let registry = ClientRegistry::new(2, 1).with_memory_budget(2 * client.memory_cost);
+        let platform = PlatformNetwork::default();
+        let cancel = CancellationToken::new();
+        let remote = endpoint.local_addr().unwrap();
+        let mut times = Vec::new();
+        let mut ports = std::collections::BTreeSet::new();
+        for sequence in 0..12u8 {
+            let dial = Dial {
+                platform: &platform,
+                remote,
+                detour_domain: None,
+                source: None,
+                deadline: Instant::now() + DRAIN,
+                cancel: &cancel,
+                scope: None,
+            };
+            let started = Instant::now();
+            let (ready, upstream) = tokio::try_join!(client.dial(&registry, &dial), async {
+                Ok(accept(&endpoint).await)
+            })
+            .unwrap();
+            let mut stream = ready.stream;
+            let mut peer = accept_stream(&mut stream, &upstream).await;
+            exchange(&mut stream, &mut peer).await;
+            if sequence != 0 {
+                times.push(started.elapsed().as_micros());
+            }
+            let block = vec![sequence; 65536];
+            let mut received = vec![0; block.len()];
+            let (write, read) =
+                tokio::join!(stream.write_all(&block), peer.read_exact(&mut received));
+            write.unwrap();
+            read.unwrap();
+            assert_eq!(received, block);
+            let snapshot = registry.snapshot();
+            assert!(snapshot.connections <= 2);
+            assert_eq!(snapshot.connections_established, usize::from(sequence) + 1);
+            ports.insert(u16::try_from(snapshot.last_local_port).unwrap());
+            let Stream {
+                _reservation: active,
+                ..
+            } = &stream;
+            active
+                .as_ref()
+                .unwrap()
+                .connection()
+                .close(0u32.into(), b"");
+            drop((stream, peer, upstream));
+            while registry.snapshot().active_connections() != 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        registry.shutdown(DRAIN).await;
+        let terminal = registry.snapshot();
+        assert!(terminal.clean(), "{terminal:?}");
+        assert_eq!(registry.memory_budget.used_bytes(), 0);
+        assert_eq!(registry.capacity.available_permits(), 2);
+        assert_eq!(registry.live_capacity.available_permits(), 2);
+        for port in ports {
+            drop(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap());
+        }
+        tasks
+            .close_endpoint(
+                endpoint,
+                0,
+                Instant::now() + DRAIN,
+                true,
+                std::future::pending(),
+            )
+            .await;
+        eprintln!("Reconnect through first echo in microseconds {times:?}");
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+#[tokio::test]
+async fn auxiliary_cleanup_covers_rejected_publication_and_active_stop() {
+    use crate::vless_quic::pool::{SessionIo, SessionPool};
+    let (client, endpoint, tasks) = pair();
+    let remote = endpoint.local_addr().unwrap();
+    for reject in [true, false] {
+        let pool = SessionPool::new();
+        let authority = NetworkAuthority::default();
+        let lease = authority
+            .commit_candidate(authority.begin_candidate().unwrap())
+            .unwrap();
+        let config = client.config.clone();
+        let cancel = CancellationToken::new();
+        let interrupt = cancel.clone();
+        let marker = Arc::new(());
+        let observed = Arc::downgrade(&marker);
+        let (tx, rx) = oneshot::channel();
+        let connect = pool.acquire(
+            Instant::now() + DRAIN,
+            &cancel,
+            |_| None,
+            move |drivers, resources| async move {
+                let socket = UdpSocket::bind((HOST, 0)).unwrap();
+                tx.send(socket.local_addr().unwrap()).unwrap();
+                let endpoint =
+                    quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, drivers)
+                        .unwrap();
+                let conn = endpoint
+                    .connect_with(config, remote, NAME)
+                    .unwrap()
+                    .await
+                    .unwrap();
+                resources.aux.spawn(async move {
+                    std::future::pending::<()>().await;
+                    drop(marker);
+                });
+                if reject {
+                    // Cancel in the final poll after handshake but before admission.
+                    interrupt.cancel();
+                }
+                Ok((
+                    Arc::new(()),
+                    SessionIo {
+                        endpoint,
+                        conn,
+                        code: 0,
+                        released: CancellationToken::new(),
+                        lease,
+                        resources,
+                    },
+                ))
+            },
+        );
+        let (result, peer) = tokio::time::timeout(ROUND_TRIP, async {
+            tokio::join!(connect, accept(&endpoint))
+        })
+        .await
+        .unwrap();
+        if reject {
+            assert_eq!(result.unwrap_err().kind, Kind::Cancelled);
+            assert!(observed.upgrade().is_none());
+        } else {
+            result.unwrap();
+            assert!(observed.upgrade().is_some());
+        }
+        pool.shutdown(Instant::now() + DRAIN).await;
+        let done = pool.snapshot();
+        assert!(done.clean(), "{done:?}");
+        assert_eq!(done.connections_established, usize::from(!reject));
+        assert!(observed.upgrade().is_none());
+        assert_eq!(authority.snapshot().active_leases, 0);
+        drop(UdpSocket::bind(rx.await.unwrap()).unwrap());
+        drop(peer);
+    }
+    tasks
+        .close_endpoint(
+            endpoint,
+            0,
+            Instant::now() + DRAIN,
+            true,
+            std::future::pending(),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn retirement_wait_allows_reuse_and_stops_without_a_transport_slot() {
+    tokio::time::timeout(ROUND_TRIP, async {
+        let (client, endpoint, tasks) = pair();
+        let registry = ClientRegistry::new(2, 1);
+        let platform = PlatformNetwork::default();
+        let cancel = CancellationToken::new();
+        let dial = |remote| Dial {
+            platform: &platform,
+            remote,
+            detour_domain: None,
+            source: None,
+            deadline: Instant::now() + ROUND_TRIP,
+            cancel: &cancel,
+            scope: None,
+        };
+        let first = dial(endpoint.local_addr().unwrap());
+        let (reservation, peer) = tokio::join!(
+            client.with_parent(&registry, &first, async |slot| Ok(slot)),
+            accept(&endpoint)
+        );
+        let existing = reservation.unwrap();
+        // Model a second transport in retirement. It cannot complete until
+        // the test explicitly returns the physical permit.
+        let ParentCapacity { live, transport } = registry.reserve_capacity().await.unwrap();
+        drop(live);
+        let other = UdpSocket::bind((HOST, 0)).unwrap();
+        let next = dial(other.local_addr().unwrap());
+        let mut waiting = Box::pin(client.with_parent(&registry, &next, async |slot| Ok(slot)));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("retiring transport was still occupied"),
+            () = async {
+                while registry.snapshot().retirement_waits == 0 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        let reused = tokio::time::timeout(
+            BOUND,
+            client.with_parent(&registry, &first, async |slot| Ok(slot)),
+        )
+        .await
+        .expect("retirement wait blocked reuse of a live parent")
+        .unwrap();
+        assert!(Arc::ptr_eq(&existing.parent, &reused.parent));
+        drop((existing, reused));
+        let (result, ()) = tokio::join!(waiting, registry.shutdown(DRAIN));
+        assert_eq!(result.err().unwrap().kind, Kind::Cancelled);
+        drop(transport);
+        assert_eq!(registry.capacity.available_permits(), 2);
+        assert_eq!(registry.live_capacity.available_permits(), 2);
+        assert_eq!(registry.snapshot().connections_established, 1);
+        assert!(registry.snapshot().clean());
+        drop(peer);
+        tasks
+            .close_endpoint(
+                endpoint,
+                0,
+                Instant::now() + DRAIN,
+                true,
+                std::future::pending(),
+            )
+            .await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn retirement_wait_rechecks_a_parent_that_regained_stream_capacity() {
+    tokio::time::timeout(ROUND_TRIP, async {
+        let (mut client, endpoint, tasks) = pair();
+        client.max_streams_per_connection = 1;
+        let registry = ClientRegistry::new(2, 1);
+        let platform = PlatformNetwork::default();
+        let cancel = CancellationToken::new();
+        let dial = Dial {
+            platform: &platform,
+            remote: endpoint.local_addr().unwrap(),
+            detour_domain: None,
+            source: None,
+            deadline: Instant::now() + ROUND_TRIP,
+            cancel: &cancel,
+            scope: None,
+        };
+        let reserve = || client.with_parent(&registry, &dial, async |slot| Ok(slot));
+        let (slot, peer) = tokio::join!(reserve(), accept(&endpoint));
+        let slot = slot.unwrap();
+        let parent = Arc::downgrade(&slot.parent);
+        let ParentCapacity { live, transport } = registry.reserve_capacity().await.unwrap();
+        drop(live);
+        let mut waiting = Box::pin(reserve());
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("no free stream or transport yet"),
+            () = async {
+                while registry.snapshot().retirement_waits == 0 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        drop(slot);
+        drop(transport);
+        let reused = waiting.await.unwrap();
+        assert!(Weak::ptr_eq(&parent, &Arc::downgrade(&reused.parent)));
+        assert_eq!(registry.capacity.available_permits(), 1);
+        assert_eq!(registry.live_capacity.available_permits(), 1);
+        drop(reused);
+        registry.shutdown(DRAIN).await;
+        assert_eq!(registry.snapshot().connections_established, 1);
+        assert!(registry.snapshot().clean());
+        drop(peer);
+        tasks
+            .close_endpoint(
+                endpoint,
+                0,
+                Instant::now() + DRAIN,
+                true,
+                std::future::pending(),
+            )
+            .await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn retirement_admission_waits_only_for_owned_transports() {
+    let registry = ClientRegistry::new(1, 1);
+    let platform = PlatformNetwork::default();
+    let cancel = CancellationToken::new();
+    let mut dial = Dial {
+        platform: &platform,
+        remote: SocketAddr::from((HOST, 443)),
+        detour_domain: None,
+        source: None,
+        deadline: Instant::now() + DRAIN,
+        cancel: &cancel,
+        scope: None,
+    };
+    let ParentCapacity { live, transport } = registry.reserve_capacity().await.unwrap();
+    let full = || async {
+        let error = registry.reserve_capacity().await.err().unwrap();
+        assert!(matches!(error.kind, Kind::Io(io::ErrorKind::WouldBlock)));
+    };
+    full().await;
+    assert_eq!(registry.snapshot().retirement_waits, 0);
+    drop(live);
+    let mut waiting = Box::pin(during_establishment(
+        &registry,
+        &dial,
+        registry.reserve_capacity(),
+    ));
+    std::future::poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    // One waiting successor occupies the only live slot. A further dial
+    // must not create an unbounded queue behind the same retiring parent.
+    full().await;
+    cancel.cancel();
+    assert_eq!(waiting.await.err().unwrap().kind, Kind::Cancelled);
+    assert_eq!(registry.live_capacity.available_permits(), 1);
+    assert_eq!(registry.capacity.available_permits(), 0);
+    assert_eq!(registry.snapshot().retirement_waits, 1);
+
+    let fresh = CancellationToken::new();
+    dial.cancel = &fresh;
+    dial.deadline = Instant::now();
+    let error = during_establishment(&registry, &dial, registry.reserve_capacity())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, Kind::Deadline);
+    dial.deadline = Instant::now() + DRAIN;
+    let mut next = Box::pin(during_establishment(
+        &registry,
+        &dial,
+        registry.reserve_capacity(),
+    ));
+    std::future::poll_fn(|cx| {
+        assert!(next.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(transport);
+    let successor = next.await.unwrap();
+    full().await;
+    drop(successor);
+    assert_eq!(registry.capacity.available_permits(), 1);
+    assert_eq!(registry.live_capacity.available_permits(), 1);
+    assert!(registry.snapshot().clean());
+}
+
+#[cfg(all(feature = "transport-xhttp-h3", feature = "experimental-h3"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lifecycle_idle_retirement_respects_quinn_close_then_redial_is_clean() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (client, endpoint, tasks) = pair();
+        let (remote, _relay) = super::quic_window_autotune_tests::delayed_loopback(
+            endpoint.local_addr().unwrap(),
+            Duration::from_millis(240),
+        )
+        .await;
+        let platform = PlatformNetwork::default();
+        let registry = ClientRegistry::new(2, 1);
+        let cancel = CancellationToken::new();
+        let mut dial = Dial {
+            platform: &platform,
+            remote,
+            detour_domain: None,
+            source: None,
+            deadline: Instant::now() + DRAIN,
+            cancel: &cancel,
+            scope: None,
+        };
+        for attempt in 1..=2 {
+            dial.deadline = Instant::now() + DRAIN;
+            let (ready, upstream) = tokio::join!(client.dial(&registry, &dial), accept(&endpoint));
+            let mut ready = ready.unwrap();
+            let mut peer = accept_stream(&mut ready.stream, &upstream).await;
+            exchange(&mut ready.stream, &mut peer).await;
+            drop((ready, peer));
+            if attempt == 1 {
+                while registry.snapshot().connections != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(registry.snapshot().drain_timeouts, 0);
+            } else {
+                registry.shutdown(DRAIN).await;
+            }
+            assert_eq!(registry.snapshot().connections_established, attempt);
+        }
+        let terminal = registry.snapshot();
+        assert!(terminal.clean(), "{terminal:?}");
+        assert_eq!(terminal.forced_drains, 0);
+        drop(
+            UdpSocket::bind((
+                Ipv4Addr::UNSPECIFIED,
+                u16::try_from(terminal.last_local_port).unwrap(),
+            ))
+            .unwrap(),
+        );
+        tasks
+            .close_endpoint(
+                endpoint,
+                0,
+                Instant::now() + DRAIN,
+                true,
+                std::future::pending(),
+            )
+            .await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

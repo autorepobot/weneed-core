@@ -23,8 +23,7 @@ use rustls::ClientConfig;
 use rustls::pki_types::CertificateDer;
 #[cfg(feature = "tun-tcp")]
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
-use tokio::task::JoinSet;
+use tokio::sync::{Semaphore, mpsc};
 use weneed_config_adapter::{
     AddressPlan, DirectDialSources, GeneralQuicLimits, NativeQuicCongestion,
     NativeQuicGeneralPlan, NativeTuicOutboundPlan, TuicUdpEncoding,
@@ -53,7 +52,7 @@ use crate::native_socks_transport::{
 use crate::ntp_sync::{NtpClock, system_now_unix_ms};
 use crate::platform_network::PreparedUdpSocket;
 use crate::quic_shared::{
-    HopDialFn, HoppingUdpSocket, QuicMemoryBudget, QuicMemoryGuard, QuicTransportSpec,
+    HopDialFn, HoppingUdpSocket, QuicMemoryBudget, QuicTransportSpec,
     QuicWindowDefaults, build_transport_config, congestion_factory, sample_hop_destination,
 };
 use crate::raw_tls_config::{cert_not_after_unix_secs, load_client_identity};
@@ -63,6 +62,8 @@ use crate::rule_set_fetcher::{
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 #[cfg(feature = "tun-tcp")]
 use crate::tun_udp_outbound::{TunUdpConnection, TunUdpError};
+use crate::vless_quic::pool::{STOP_BUDGET, SessionIo, SessionPool, SessionResources};
+use crate::vless_quic::{QuicTransportSnapshot, SessionTasks};
 use crate::vless_raw_io::VlessRawUploadEnd;
 use crate::vless_raw_native::VlessRawPrepareError;
 use crate::vless_raw_state::{
@@ -85,33 +86,56 @@ pub struct TuicRegistry {
 }
 
 impl TuicRegistry {
+    pub fn bind_owner(&self, owner: &tokio::sync::watch::Receiver<Option<tokio::runtime::Handle>>) {
+        for (_, ep) in &self.clients {
+            ep.inner.pool.bind_owner(owner.clone());
+        }
+    }
+
     pub fn register(&mut self, outbound_index: usize, endpoint: TuicOutboundEndpoint) {
         self.clients.push((outbound_index, endpoint));
     }
 
     pub async fn shutdown(&self) {
+        self.shutdown_with_budget(STOP_BUDGET).await;
+    }
+
+    pub async fn shutdown_with_budget(&self, budget: Duration) {
+        let deadline = Instant::now() + budget.min(STOP_BUDGET);
+        // Signal every endpoint before waiting for any of them.
         for (_, ep) in &self.clients {
-            ep.shutdown().await;
+            ep.inner.pool.request_stop(deadline);
+        }
+        for (_, ep) in &self.clients {
+            ep.inner.pool.shutdown(deadline).await;
+        }
+    }
+
+    pub fn include_shutdown_stats(&self, snapshot: &mut Option<QuicTransportSnapshot>) {
+        for (_, ep) in &self.clients {
+            snapshot
+                .get_or_insert_default()
+                .include_pool(ep.inner.pool.snapshot());
         }
     }
 }
 
 pub struct ActiveOpGuard {
-    counter: Arc<AtomicU32>,
+    session: Arc<PooledSession>,
 }
 
 impl ActiveOpGuard {
-    fn acquire(counter: &Arc<AtomicU32>) -> Arc<Self> {
-        counter.fetch_add(1, Ordering::AcqRel);
+    fn acquire(session: &Arc<PooledSession>) -> Arc<Self> {
+        session.active_ops.fetch_add(1, Ordering::AcqRel);
         Arc::new(Self {
-            counter: Arc::clone(counter),
+            session: Arc::clone(session),
         })
     }
 }
 
 impl Drop for ActiveOpGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        self.session.active_ops.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -120,13 +144,15 @@ impl Drop for ActiveOpGuard {
 #[derive(Clone)]
 struct CommandWriter {
     conn: quinn::Connection,
+    tasks: std::sync::Weak<SessionTasks>,
     sem: Arc<Semaphore>,
 }
 
 impl CommandWriter {
-    fn new(conn: quinn::Connection) -> Self {
+    fn new(conn: quinn::Connection, tasks: &Arc<SessionTasks>) -> Self {
         Self {
             conn,
+            tasks: Arc::downgrade(tasks),
             sem: Arc::new(Semaphore::new(COMMAND_WRITER_CONCURRENCY)),
         }
     }
@@ -134,7 +160,10 @@ impl CommandWriter {
     fn spawn_send(&self, data: Vec<u8>) {
         let conn = self.conn.clone();
         let sem = Arc::clone(&self.sem);
-        tokio::spawn(async move {
+        let Some(tasks) = self.tasks.upgrade() else {
+            return;
+        };
+        tasks.spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
                 return;
             };
@@ -152,95 +181,33 @@ impl CommandWriter {
     async fn send_await(&self, data: Vec<u8>) -> io::Result<()> {
         let conn = self.conn.clone();
         let sem = Arc::clone(&self.sem);
-        let handle = tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
-                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
-            };
-            tokio::time::timeout(COMMAND_WRITE_DEADLINE, async {
-                let mut send = conn
-                    .open_uni()
-                    .await
-                    .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
-                send.write_all(&data)
-                    .await
-                    .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
-                let _ = send.finish();
-                Ok(())
-            })
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tasks = self.tasks.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+        tasks.spawn(async move {
+            let result = async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                };
+                tokio::time::timeout(COMMAND_WRITE_DEADLINE, async {
+                    let mut send = conn
+                        .open_uni()
+                        .await
+                        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+                    send.write_all(&data)
+                        .await
+                        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+                    let _ = send.finish();
+                    Ok(())
+                })
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            }
+            .await;
+            let _ = tx.send(result);
         });
-        handle
-            .await
+        drop(tasks);
+        rx.await
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?
-    }
-}
-
-struct TuicQuicRuntime {
-    tasks: Mutex<JoinSet<()>>,
-}
-
-impl TuicQuicRuntime {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            tasks: Mutex::new(JoinSet::new()),
-        })
-    }
-
-    fn abort_all(&self) {
-        self.tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .abort_all();
-    }
-
-    async fn drain(&self, timeout: Duration) {
-        let mut tasks = std::mem::take(
-            &mut *self
-                .tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        if tasks.is_empty() {
-            return;
-        }
-        if tokio::time::timeout(timeout, async {
-            while tasks.join_next().await.is_some() {}
-        })
-        .await
-        .is_err()
-        {
-            tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
-        }
-    }
-}
-
-impl std::fmt::Debug for TuicQuicRuntime {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TuicQuicRuntime").finish_non_exhaustive()
-    }
-}
-
-impl quinn::Runtime for TuicQuicRuntime {
-    fn new_timer(&self, i: Instant) -> std::pin::Pin<Box<dyn quinn::AsyncTimer>> {
-        quinn::Runtime::new_timer(&quinn::TokioRuntime, i)
-    }
-
-    fn spawn(&self, future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
-        let mut tasks = self
-            .tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn(future);
-    }
-
-    fn wrap_udp_socket(
-        &self,
-        sock: std::net::UdpSocket,
-    ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
-        quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, sock)
     }
 }
 
@@ -248,13 +215,8 @@ type TuicUdpSessionMap = Arc<Mutex<HashMap<u16, mpsc::Sender<(TuicAddress, Vec<u
 
 pub struct PooledSession {
     conn: quinn::Connection,
-    endpoint: quinn::Endpoint,
+    released: CancellationToken,
     cmd_writer: CommandWriter,
-    driver_tasks: Arc<TuicQuicRuntime>,
-    aux_tasks: Mutex<JoinSet<()>>,
-    _lease: crate::PathLease,
-    hopping_guard: Option<Arc<HoppingUdpSocket>>,
-    _mem_guard: QuicMemoryGuard,
     defrag: Arc<Mutex<UdpFragments>>,
     udp_sessions: TuicUdpSessionMap,
     active_ops: Arc<AtomicU32>,
@@ -263,7 +225,6 @@ pub struct PooledSession {
     tls_auth_gen: Option<(Arc<AtomicU64>, u64)>,
     cert_not_after_unix_secs: Arc<AtomicI64>,
     retired: AtomicBool,
-    closed: AtomicBool,
 }
 
 impl PooledSession {
@@ -283,7 +244,6 @@ impl PooledSession {
 
     fn is_usable(&self, for_udp_native_or_quic: bool, now_secs: i64) -> bool {
         !self.retired.load(Ordering::Acquire)
-            && !self.closed.load(Ordering::Acquire)
             && self.conn.close_reason().is_none()
             && !self.auth_gen_stale()
             && !self.cert_expired(now_secs)
@@ -306,26 +266,11 @@ impl PooledSession {
         }
     }
 
-    fn close_now(&self) {
-        self.retired.store(true, Ordering::Release);
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            if let Some(ref hopper) = self.hopping_guard {
-                hopper.mark_closed();
-            }
-            self.conn.close(CLOSE_ERR_CODE_OK.into(), b"");
-            self.endpoint.close(CLOSE_ERR_CODE_OK.into(), b"");
-        }
-    }
 }
 
 impl Drop for PooledSession {
     fn drop(&mut self) {
-        self.close_now();
-        self.aux_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .abort_all();
-        self.driver_tasks.abort_all();
+        self.released.cancel();
     }
 }
 
@@ -599,8 +544,7 @@ struct EndpointInner {
     static_client_cert_not_after: Option<i64>,
     earliest_peer_not_after: Arc<AtomicI64>,
     ntp_clock: Mutex<Option<Arc<NtpClock>>>,
-    sessions: AsyncMutex<Vec<Arc<PooledSession>>>,
-    stop: CancellationToken,
+    pool: Arc<SessionPool<PooledSession>>,
 }
 
 /// Prepared `protocol: "tuic"` outbound dispatcher endpoint.
@@ -776,8 +720,7 @@ impl TuicOutboundEndpoint {
                 static_client_cert_not_after,
                 earliest_peer_not_after: Arc::new(AtomicI64::new(i64::MAX)),
                 ntp_clock: Mutex::new(ntp_clock),
-                sessions: AsyncMutex::new(Vec::new()),
-                stop: CancellationToken::new(),
+                pool: SessionPool::new(),
             }),
         })
     }
@@ -817,30 +760,12 @@ impl TuicOutboundEndpoint {
     }
 
     pub async fn shutdown(&self) {
-        self.inner.stop.cancel();
-        let sessions: Vec<Arc<PooledSession>> = {
-            let mut guard = self.inner.sessions.lock().await;
-            guard.drain(..).collect()
-        };
-        for session in sessions {
-            session.close_now();
-            let mut aux = std::mem::take(
-                &mut *session
-                    .aux_tasks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            aux.abort_all();
-            while aux.join_next().await.is_some() {}
-            let drivers = Arc::clone(&session.driver_tasks);
-            let _ = tokio::time::timeout(
-                Duration::from_millis(100),
-                session.endpoint.wait_idle(),
-            )
-            .await;
-            drop(session);
-            drivers.drain(Duration::from_secs(1)).await;
-        }
+        self.inner.pool.shutdown(Instant::now() + STOP_BUDGET).await;
+    }
+
+    #[must_use]
+    pub fn transport_snapshot(&self) -> QuicTransportSnapshot {
+        self.inner.pool.snapshot()
     }
 
     async fn get_or_connect(
@@ -850,37 +775,29 @@ impl TuicOutboundEndpoint {
         cancel: &CancellationToken,
         scope: Option<crate::ResolverScope>,
     ) -> Result<Arc<PooledSession>, VlessRawFailure> {
-        let max_open = self.inner.plan.quic().max_open_streams;
-        let mut guard = self.inner.sessions.lock().await;
-        // Prune dead sessions from pool list.
-        guard.retain(|s| !s.closed.load(Ordering::Acquire) && s.conn.close_reason().is_none());
-
-        let now_secs = self.now_unix_secs();
-        if max_open == 0 {
-            if let Some(existing) = guard
-                .iter()
-                .find(|s| s.is_usable(for_udp_native_or_quic, now_secs))
-            {
-                return Ok(Arc::clone(existing));
-            }
-            // Mark any stale primary connections retired so existing streams drain cleanly.
-            for old in guard.iter() {
-                old.retired.store(true, Ordering::Release);
-            }
-        } else if let Some(best) = guard
-            .iter()
-            .filter(|s| {
-                s.is_usable(for_udp_native_or_quic, now_secs)
-                    && s.active_ops.load(Ordering::Acquire) < max_open
-            })
-            .min_by_key(|s| s.active_ops.load(Ordering::Acquire))
-        {
-            return Ok(Arc::clone(best));
-        }
-
-        let session = self.establish_session(deadline, cancel, scope).await?;
-        guard.push(Arc::clone(&session));
-        Ok(session)
+        let ep = self.clone();
+        let dial_cancel = cancel.clone();
+        self.inner
+            .pool
+            .acquire(
+                deadline,
+                cancel,
+                |sessions| {
+                    let now = self.now_unix_secs();
+                    sessions.retain(|s| s.is_usable(for_udp_native_or_quic, now));
+                    let limit = self.inner.plan.quic().max_open_streams;
+                    sessions
+                        .iter()
+                        .filter(|s| limit == 0 || s.active_ops.load(Ordering::Acquire) < limit)
+                        .min_by_key(|s| s.active_ops.load(Ordering::Acquire))
+                        .cloned()
+                },
+                move |drivers, resources| async move {
+                    ep.establish_session(deadline, &dial_cancel, scope, drivers, resources)
+                        .await
+                },
+            )
+            .await
     }
 
     fn build_quinn_client_cfg(
@@ -923,8 +840,10 @@ impl TuicOutboundEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         scope: Option<crate::ResolverScope>,
-    ) -> Result<Arc<PooledSession>, VlessRawFailure> {
-        if self.inner.stop.is_cancelled() || cancel.is_cancelled() {
+        driver_tasks: Arc<SessionTasks>,
+        resources: Arc<SessionResources>,
+    ) -> Result<(Arc<PooledSession>, SessionIo), VlessRawFailure> {
+        if self.inner.pool.stop.is_cancelled() || cancel.is_cancelled() {
             return Err(failure(Phase::Connect, Kind::Cancelled));
         }
 
@@ -966,13 +885,13 @@ impl TuicOutboundEndpoint {
         if chrome_parrot {
             transport.chrome_parrot(true);
         }
-        transport.datagram_receive_buffer_size(Some(dgram_buf));
-        transport.datagram_send_buffer_size(dgram_buf);
+        let cost = crate::vless_quic::configure_datagram_budget(&mut transport, cost, dgram_buf);
         let transport = Arc::new(transport);
 
         let Some(mem_guard) = self.inner.memory_budget.try_reserve(cost) else {
             return Err(failure(Phase::Connect, Kind::Cancelled));
         };
+        let _ = resources.window.set(mem_guard);
 
         let ech_attempt = match &self.inner.ech {
             Some(ech) => Some(
@@ -1068,20 +987,23 @@ impl TuicOutboundEndpoint {
             Arc<dyn quinn::AsyncUdpSocket>,
             Option<Arc<HoppingUdpSocket>>,
         ) = if let Some(hopping) = self.inner.plan.hopping() {
-            let inner_c = Arc::clone(&self.inner);
+            let inner_c = Arc::downgrade(&self.inner);
             let hop_detour_domain = detour_domain.clone();
             let dialer: HopDialFn = Arc::new(move |next_dest| {
-                let inner_d = Arc::clone(&inner_c);
+                let inner_d = inner_c.clone();
                 let auth_d = authority.clone();
                 let hop_domain = hop_detour_domain.clone();
                 Box::pin(async move {
-                    let ep = TuicOutboundEndpoint { inner: inner_d };
+                    let inner = inner_d.upgrade().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::Interrupted, "QUIC endpoint stopped")
+                    })?;
+                    let ep = TuicOutboundEndpoint { inner };
                     let hop_deadline = Instant::now()
                         + ep.inner
                             .platform
                             .connect_timeout()
                             .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT);
-                    let cancel_token = ep.inner.stop.clone();
+                    let cancel_token = ep.inner.pool.stop.clone();
                     #[cfg(feature = "tun-tcp")]
                     if let Some(detour) = ep.inner.platform.detour_dialer() {
                         let (wrapped, _hop_lease) = if let Some(domain) = &hop_domain {
@@ -1133,10 +1055,11 @@ impl TuicOutboundEndpoint {
             (wrapped_sock, None)
         };
 
+        if let Some(hopper) = hopping_guard {
+            let _ = resources.hopper.set(hopper);
+        }
         let sni = self.select_sni_host(&initial_remote);
-        let driver_tasks = TuicQuicRuntime::new();
-        let runtime_dyn: Arc<dyn quinn::Runtime> =
-            Arc::clone(&driver_tasks) as Arc<dyn quinn::Runtime>;
+        let runtime_dyn: Arc<dyn quinn::Runtime> = driver_tasks.clone();
         let endpoint_config = if chrome_parrot {
             quinn::EndpointConfig::chrome_parrot()
         } else {
@@ -1162,6 +1085,7 @@ impl TuicOutboundEndpoint {
             let endpoint_c = endpoint.clone();
             let sni_c = sni.clone();
             let cancel_c = cancel.clone();
+            let path = initial_lease.clone();
             async move {
                 let connecting = endpoint_c
                     .connect_with(cfg, initial_remote, &sni_c)
@@ -1173,6 +1097,7 @@ impl TuicOutboundEndpoint {
                             let c = tokio::select! {
                                 biased;
                                 () = cancel_c.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
+                                () = path.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
                                 res = tokio::time::timeout_at(hs_deadline.into(), connecting_1rtt) => match res {
                                     Ok(Ok(c)) => c,
                                     Ok(Err(_)) => return Err(failure(Phase::Connect, Kind::Tls)),
@@ -1186,6 +1111,7 @@ impl TuicOutboundEndpoint {
                     let c = tokio::select! {
                         biased;
                         () = cancel_c.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
+                        () = path.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
                         res = tokio::time::timeout_at(hs_deadline.into(), connecting) => match res {
                             Ok(Ok(c)) => c,
                             Ok(Err(_)) => return Err(failure(Phase::Connect, Kind::Tls)),
@@ -1205,7 +1131,7 @@ impl TuicOutboundEndpoint {
                 pair
             }
             Err(err) => {
-                if !self.inner.stop.is_cancelled()
+                if !self.inner.pool.stop.is_cancelled()
                     && !cancel.is_cancelled()
                     && Instant::now() < hs_deadline
                     && let (Some(ech_ref), Some(attempt1)) =
@@ -1250,7 +1176,7 @@ impl TuicOutboundEndpoint {
             }
         };
 
-        let cmd_writer = CommandWriter::new(conn.clone());
+        let cmd_writer = CommandWriter::new(conn.clone(), &resources.aux);
         let initial_client_not_after = self.current_client_cert_not_after();
         let cert_not_after = Arc::new(AtomicI64::new(initial_client_not_after.unwrap_or(i64::MAX)));
         let endpoint_not_after = Arc::clone(&self.inner.earliest_peer_not_after);
@@ -1259,7 +1185,7 @@ impl TuicOutboundEndpoint {
         let uuid = self.inner.plan.uuid();
         let password_bytes = self.inner.plan.password().as_bytes().to_vec();
 
-        let mut aux_tasks = JoinSet::new();
+        let aux_tasks = &resources.aux;
 
         if let Some(zrtt) = zero_rtt_accepted {
             let cw = cmd_writer.clone();
@@ -1325,10 +1251,12 @@ impl TuicOutboundEndpoint {
         let uni_conn = conn.clone();
         let uni_defrag = Arc::clone(&defrag);
         let uni_map = Arc::clone(&udp_sessions);
+        let children = Arc::downgrade(aux_tasks);
         aux_tasks.spawn(async move {
-            let mut uni_subtasks = JoinSet::new();
             while let Ok(mut recv) = uni_conn.accept_uni().await {
-                while uni_subtasks.try_join_next().is_some() {}
+                let Some(uni_subtasks) = children.upgrade() else {
+                    break;
+                };
                 let d_ref = Arc::clone(&uni_defrag);
                 let m_ref = Arc::clone(&uni_map);
                 uni_subtasks.spawn(async move {
@@ -1391,15 +1319,19 @@ impl TuicOutboundEndpoint {
             });
         }
 
-        Ok(Arc::new(PooledSession {
-            conn,
+        let released = CancellationToken::new();
+        let io = SessionIo {
             endpoint,
+            conn: conn.clone(),
+            code: CLOSE_ERR_CODE_OK,
+            released: released.clone(),
+            lease: initial_lease,
+            resources,
+        };
+        let session = Arc::new(PooledSession {
+            conn,
+            released,
             cmd_writer,
-            driver_tasks,
-            aux_tasks: Mutex::new(aux_tasks),
-            _lease: initial_lease,
-            hopping_guard,
-            _mem_guard: mem_guard,
             defrag,
             udp_sessions,
             active_ops,
@@ -1408,8 +1340,8 @@ impl TuicOutboundEndpoint {
             tls_auth_gen: auth_gen_snapshot,
             cert_not_after_unix_secs: cert_not_after,
             retired: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-        }))
+        });
+        Ok((session, io))
     }
 
     async fn resolve_initial_server(
@@ -1522,11 +1454,7 @@ impl TuicOutboundEndpoint {
                 (session, pair)
             } else {
                 session.retired.store(true, Ordering::Release);
-                let retry = self.establish_session(deadline, cancel, scope).await?;
-                {
-                    let mut guard = self.inner.sessions.lock().await;
-                    guard.push(Arc::clone(&retry));
-                }
+                let retry = self.get_or_connect(false, deadline, cancel, scope).await?;
                 let pair = retry.conn.open_bi().await.map_err(|e| {
                     VlessRawFailure::io(Phase::Connect, &io::Error::other(e.to_string()))
                 })?;
@@ -1540,7 +1468,7 @@ impl TuicOutboundEndpoint {
                 .await
                 .map_err(|e| VlessRawFailure::io(Phase::Connect, &io::Error::other(e.to_string())))?;
 
-            let op_guard = ActiveOpGuard::acquire(&session.active_ops);
+            let op_guard = ActiveOpGuard::acquire(&session);
             let sid = send.id().index();
             Ok(TuicUploadReady {
                 reader: TuicClientReader {
@@ -1565,6 +1493,7 @@ impl TuicOutboundEndpoint {
         .map_err(|err| crate::vless_raw_state::record_protocol_failure(&err_facts, err, "tuic"))
     }
 
+    #[cfg(feature = "tun-tcp")]
     /// Opens a TUIC UDP connection targeting `target`.
     ///
     /// # Errors
@@ -1580,6 +1509,7 @@ impl TuicOutboundEndpoint {
             .await
     }
 
+    #[cfg(feature = "tun-tcp")]
     /// Opens a TUIC UDP connection with optional multi-target Full-Cone mode.
     ///
     /// # Errors
@@ -1612,13 +1542,9 @@ impl TuicOutboundEndpoint {
                 } else {
                     session.retired.store(true, Ordering::Release);
                     let fresh = self
-                        .establish_session(deadline, cancel, scope)
+                        .get_or_connect(true, deadline, cancel, scope)
                         .await
                         .map_err(|_| TunUdpError::Wire)?;
-                    {
-                        let mut guard = self.inner.sessions.lock().await;
-                        guard.push(Arc::clone(&fresh));
-                    }
                     let aid = fresh.alloc_assoc_id().ok_or(TunUdpError::Wire)?;
                     (fresh, aid)
                 };
@@ -1631,7 +1557,7 @@ impl TuicOutboundEndpoint {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(assoc_id, tx);
-                let op_guard = ActiveOpGuard::acquire(&session.active_ops);
+                let op_guard = ActiveOpGuard::acquire(&session);
                 let dissociated = Arc::new(AtomicBool::new(false));
                 let target_addr =
                     TuicAddress::from_destination(&target_dest).map_err(|_| TunUdpError::Wire)?;
@@ -1696,7 +1622,7 @@ impl TuicOutboundEndpoint {
                         .map_err(|_| TunUdpError::Wire)?;
                 }
                 send.write_all(&init).await.map_err(|_| TunUdpError::Wire)?;
-                let op_guard = ActiveOpGuard::acquire(&session.active_ops);
+                let op_guard = ActiveOpGuard::acquire(&session);
                 let (rd_half, wr_half) = tokio::io::split(QuicBiIo { recv, send });
                 let (reader, writer) = if use_multi {
                     (
@@ -2110,11 +2036,9 @@ impl TuicUdpReader {
     /// Returns an error if the underlying association closes or reading fails.
     pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
         match self {
-            Self::Packet { rx, .. } => rx
-                .recv()
+            Self::Packet { rx, session, .. } => crate::vless_quic::pool::receive_packet(&session.conn, rx)
                 .await
-                .map(|(_, data)| data)
-                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof)),
+                .map(|(_, data)| data),
             Self::UotV2Connect { reader, .. } => reader.recv().await,
             Self::UotMulti { reader, .. } => reader.recv().await.map(|(_, data)| data),
         }
@@ -2127,10 +2051,8 @@ impl TuicUdpReader {
     /// Returns an error if the association closes, reading fails, or the stream is connected `sing-UoTv2`.
     pub async fn recv_with_addr(&mut self) -> io::Result<(Destination, Vec<u8>)> {
         match self {
-            Self::Packet { rx, .. } => loop {
-                let Some((addr, data)) = rx.recv().await else {
-                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-                };
+            Self::Packet { rx, session, .. } => loop {
+                let (addr, data) = crate::vless_quic::pool::receive_packet(&session.conn, rx).await?;
                 if let Some(dest) = addr.to_destination(Network::Udp) {
                     return Ok((dest, data));
                 }

@@ -173,6 +173,22 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+#[test]
+fn quic_drain_deadline_is_published_by_the_first_cancellation_handle() {
+    let fixture = Fixture::new(60, false, 0, false, Duration::ZERO);
+    let (parts, _) = fixture.parts();
+    let shared = &parts.owner.control.shared;
+    let handle = parts.owner.cancellation_handle();
+    let end = Instant::now();
+    handle.cancel_with_deadline(Some(end));
+    assert!(shared.is_cancelled());
+    assert_eq!(shared.counters.quic_deadline.get(), Some(&end));
+    parts.owner.cancel_with_budget(COMMAND_TIMEOUT);
+    parts.owner.finish().unwrap();
+    assert_eq!(shared.counters.quic_deadline.get(), Some(&end));
+}
+
 async fn drain_owner(parts: &ConfiguredNetworkParts, timeout: Duration) -> Result<(), ()> {
     let (drained, drained_receiver) = std_mpsc::sync_channel(1);
     parts

@@ -132,6 +132,10 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                 })
                 .build()?,
         );
+        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+        if !prepared.cohosted_bundle {
+            prepared.bundle.quic_owner.send_replace(Some(runtime.handle().clone()));
+        }
         #[cfg(test)]
         startup_fault(&prepared, RawCoreTestFault::AfterRuntime);
         let frontend_owner = frontend.insert(NativeFrontendTaskOwner::new(
@@ -1797,11 +1801,17 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
         }
         #[cfg(feature = "transport-hysteria2")]
         if let Some(runtime) = runtime.as_ref() {
-            runtime.block_on(prepared.bundle.hysteria2.shutdown());
+            let budget = policy
+                .shutdown_timeout()
+                .saturating_sub(shutdown_started.elapsed());
+            runtime.block_on(prepared.bundle.hysteria2.shutdown_with_budget(budget));
         }
         #[cfg(feature = "transport-tuic")]
         if let Some(runtime) = runtime.as_ref() {
-            runtime.block_on(prepared.bundle.tuic.shutdown());
+            let budget = policy
+                .shutdown_timeout()
+                .saturating_sub(shutdown_started.elapsed());
+            runtime.block_on(prepared.bundle.tuic.shutdown_with_budget(budget));
         }
         if let Some(runtime) = runtime.as_ref() {
             runtime.block_on(prepared.bundle.shutdown_http_h2_pools());
@@ -1850,9 +1860,26 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
     prepared
         .netns_map
         .if_owner(raw_outbound::LinuxNetnsMap::cleanup_all);
+    #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+    let mut pooled = None;
+    #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+    if !prepared.cohosted_bundle {
+        #[cfg(feature = "transport-hysteria2")]
+        prepared.bundle.hysteria2.include_shutdown_stats(&mut pooled);
+        #[cfg(feature = "transport-tuic")]
+        prepared.bundle.tuic.include_shutdown_stats(&mut pooled);
+    }
     drop(prepared);
     observer.update(|s| s.owner_alive = false);
     report.snapshot = observer.snapshot();
+    #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+    if let Some(pooled) = pooled {
+        report
+            .snapshot
+            .quic
+            .get_or_insert_default()
+            .include_pool(pooled);
+    }
     report.shutdown_duration = shutdown_started.elapsed();
     report.shutdown_bound_exceeded = report.shutdown_duration > policy.shutdown_timeout();
     let s = report.snapshot;

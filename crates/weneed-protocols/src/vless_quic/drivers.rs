@@ -19,7 +19,13 @@ use tokio::task::JoinSet;
 
 #[derive(Debug, Default)]
 pub(super) struct Counters {
+    // Shared by the registry and every endpoint it creates. A health probe
+    // may be the first user, but its runtime can disappear before shutdown.
+    owner: std::sync::OnceLock<tokio::sync::watch::Receiver<Option<tokio::runtime::Handle>>>,
     pub(super) connections: AtomicUsize,
+    pub(super) retiring: AtomicUsize,
+    pub(super) peak_retiring: AtomicUsize,
+    pub(super) retirement_waits: AtomicUsize,
     pub(super) connected: AtomicUsize,
     pub(super) streams: AtomicUsize,
     pub(super) opened: AtomicUsize,
@@ -30,7 +36,12 @@ pub(super) struct Counters {
     started: AtomicUsize,
     joined: AtomicUsize,
     pub(super) task_failures: AtomicUsize,
-    pub(super) drain_timeouts: AtomicUsize,
+    pub(super) endpoint_idle_timeouts: AtomicUsize,
+    pub(super) driver_drain_timeouts: AtomicUsize,
+    pub(super) supervisor_drain_timeouts: AtomicUsize,
+    pub(super) path_revocations: AtomicUsize,
+    pub(super) forced_drains: AtomicUsize,
+    pub(super) pool_grace_expirations: AtomicUsize,
     pub(super) h3_driver_failures: AtomicUsize,
 }
 
@@ -38,7 +49,14 @@ pub(super) struct Counters {
 /// the endpoint drivers, connection drivers and connection supervisor tasks.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct QuicTransportSnapshot {
+    /// Owned parents, including handshakes and retiring connections.
     pub connections: usize,
+    /// Parents closed to new traffic whose transport cleanup is still pending.
+    pub retiring_connections: usize,
+    /// Highest simultaneous retirement count in any single registry or pool.
+    pub peak_retiring_per_pool: usize,
+    /// Dial attempts waiting for a retiring parent's transport slot.
+    pub retirement_waits: usize,
     pub connections_established: usize,
     pub streams: usize,
     pub streams_opened: usize,
@@ -49,15 +67,50 @@ pub struct QuicTransportSnapshot {
     pub tasks_started: usize,
     pub tasks_joined: usize,
     pub task_failures: usize,
+    /// Total phase timeouts, not a count of distinct connections.
     pub drain_timeouts: usize,
+    pub endpoint_idle_timeouts: usize,
+    pub driver_drain_timeouts: usize,
+    pub supervisor_drain_timeouts: usize,
+    pub path_revocations: usize,
+    pub forced_drains: usize,
+    /// Exhaustion of the optional short idle grace for pooled transports.
+    pub pool_grace_expirations: usize,
     /// Unexpected completion of an XHTTP/3 connection driver.
     pub h3_driver_failures: usize,
 }
 
 impl QuicTransportSnapshot {
+    /// Includes handshakes. Counter samples may span a concurrent transition.
+    #[must_use]
+    pub const fn active_connections(self) -> usize {
+        self.connections.saturating_sub(self.retiring_connections)
+    }
+
+    #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+    /// Include the terminal driver and supervisor counts of a pooled transport.
+    pub fn include_pool(&mut self, pool: Self) {
+        self.connections += pool.connections;
+        self.retiring_connections += pool.retiring_connections;
+        self.peak_retiring_per_pool = self.peak_retiring_per_pool.max(pool.peak_retiring_per_pool);
+        self.retirement_waits += pool.retirement_waits;
+        self.connections_established += pool.connections_established;
+        self.tasks_started += pool.tasks_started;
+        self.tasks_joined += pool.tasks_joined;
+        self.task_failures += pool.task_failures;
+        self.drain_timeouts += pool.drain_timeouts;
+        self.endpoint_idle_timeouts += pool.endpoint_idle_timeouts;
+        self.driver_drain_timeouts += pool.driver_drain_timeouts;
+        self.supervisor_drain_timeouts += pool.supervisor_drain_timeouts;
+        self.path_revocations += pool.path_revocations;
+        self.forced_drains += pool.forced_drains;
+        self.pool_grace_expirations += pool.pool_grace_expirations;
+    }
+
     #[must_use]
     pub const fn clean(self) -> bool {
         self.connections == 0
+            && self.retiring_connections == 0
             && self.streams == 0
             && self.tasks_started == self.tasks_joined
             && self.workers_started == self.workers_joined
@@ -70,8 +123,14 @@ impl QuicTransportSnapshot {
 
 impl Counters {
     pub(super) fn snapshot(&self) -> QuicTransportSnapshot {
+        let idle = self.endpoint_idle_timeouts.load(Relaxed);
+        let drivers = self.driver_drain_timeouts.load(Relaxed);
+        let supervisors = self.supervisor_drain_timeouts.load(Relaxed);
         QuicTransportSnapshot {
             connections: self.connections.load(Relaxed),
+            retiring_connections: self.retiring.load(Relaxed),
+            peak_retiring_per_pool: self.peak_retiring.load(Relaxed),
+            retirement_waits: self.retirement_waits.load(Relaxed),
             connections_established: self.connected.load(Relaxed),
             streams: self.streams.load(Relaxed),
             streams_opened: self.opened.load(Relaxed),
@@ -82,21 +141,44 @@ impl Counters {
             tasks_started: self.started.load(Relaxed),
             tasks_joined: self.joined.load(Relaxed),
             task_failures: self.task_failures.load(Relaxed),
-            drain_timeouts: self.drain_timeouts.load(Relaxed),
+            drain_timeouts: idle.saturating_add(drivers).saturating_add(supervisors),
+            endpoint_idle_timeouts: idle,
+            driver_drain_timeouts: drivers,
+            supervisor_drain_timeouts: supervisors,
+            path_revocations: self.path_revocations.load(Relaxed),
+            forced_drains: self.forced_drains.load(Relaxed),
+            pool_grace_expirations: self.pool_grace_expirations.load(Relaxed),
             h3_driver_failures: self.h3_driver_failures.load(Relaxed),
         }
     }
 }
 
-pub(super) struct Tasks {
+pub(crate) struct Tasks {
     joins: Mutex<JoinSet<()>>,
+    closed: AtomicBool,
     pub(super) counters: Arc<Counters>,
 }
 
 impl Tasks {
+    pub(crate) fn bind_owner(
+        &self,
+        owner: tokio::sync::watch::Receiver<Option<tokio::runtime::Handle>>,
+    ) {
+        let _ = self.counters.owner.set(owner);
+    }
+
+    pub(super) async fn owner(&self) -> Option<tokio::runtime::Handle> {
+        let Some(owner) = self.counters.owner.get() else {
+            return tokio::runtime::Handle::try_current().ok();
+        };
+        let mut owner = owner.clone();
+        owner.wait_for(Option::is_some).await.ok()?.clone()
+    }
+
     pub(super) fn new(counters: Arc<Counters>) -> Self {
         Self {
             joins: Mutex::new(JoinSet::new()),
+            closed: AtomicBool::new(false),
             counters,
         }
     }
@@ -114,13 +196,24 @@ impl Tasks {
         }
     }
 
-    pub(super) fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
+    pub(crate) fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
         let mut joins = self.lock();
+        if self.closed.load(Relaxed) {
+            return;
+        }
         while let Some(result) = joins.try_join_next() {
             self.record_join(result, false);
         }
+        if let Some(owner) = self.counters.owner.get() {
+            let Some(handle) = owner.borrow().clone() else {
+                self.counters.task_failures.fetch_add(1, Relaxed);
+                return;
+            };
+            joins.spawn_on(future, &handle);
+        } else {
+            joins.spawn(future);
+        }
         self.counters.started.fetch_add(1, Relaxed);
-        joins.spawn(future);
     }
 
     pub(super) fn reap(&self) {
@@ -128,6 +221,21 @@ impl Tasks {
         while let Some(result) = joins.try_join_next() {
             self.record_join(result, false);
         }
+    }
+
+    pub(super) fn abort_pending(&self) {
+        let mut joins = self.lock();
+        self.closed.store(true, Relaxed);
+        joins.abort_all();
+    }
+
+    #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+    pub(super) async fn stop_auxiliary(&self) {
+        // Close admission under the spawn lock before cancelling parents
+        // and nested readers. A normal auxiliary stop is not a forced drain.
+        let mut joins = self.take_supervisors();
+        joins.abort_all();
+        self.join(&mut joins, true).await;
     }
 
     async fn join(&self, joins: &mut JoinSet<()>, aborted: bool) {
@@ -138,22 +246,31 @@ impl Tasks {
 
     /// No caller may start a new task after its owner enters this drain.
     pub(super) async fn drain(&self, deadline: Instant, abort: bool) {
-        let mut joins = std::mem::take(&mut *self.lock());
+        self.drain_until(tokio::time::sleep_until(deadline.into()), abort)
+            .await;
+    }
+
+    pub(super) async fn drain_until(&self, expired: impl Future<Output = ()>, abort: bool) {
+        let mut joins = self.take_supervisors();
         if !abort {
-            if tokio::time::timeout_at(deadline.into(), self.join(&mut joins, false))
-                .await
-                .is_ok()
-            {
-                return;
+            tokio::select! {
+                biased;
+                () = self.join(&mut joins, false) => return,
+                () = expired => {}
             }
-            self.counters.drain_timeouts.fetch_add(1, Relaxed);
+            self.counters.driver_drain_timeouts.fetch_add(1, Relaxed);
+        }
+        if !joins.is_empty() {
+            self.counters.forced_drains.fetch_add(1, Relaxed);
         }
         joins.abort_all();
         self.join(&mut joins, true).await;
     }
 
     pub(super) fn take_supervisors(&self) -> JoinSet<()> {
-        std::mem::take(&mut *self.lock())
+        let mut tasks = self.lock();
+        self.closed.store(true, Relaxed);
+        std::mem::take(&mut *tasks)
     }
 
     pub(super) async fn drain_supervisors(
@@ -171,7 +288,9 @@ impl Tasks {
             {
                 return;
             }
-            self.counters.drain_timeouts.fetch_add(1, Relaxed);
+            self.counters
+                .supervisor_drain_timeouts
+                .fetch_add(1, Relaxed);
             *deadline = None;
         }
         // Each supervisor owns the remaining endpoint and driver joins.
@@ -195,7 +314,7 @@ impl Tasks {
                 () = path_revoked => true,
                 result = tokio::time::timeout_at(deadline.into(), endpoint.wait_idle()) => {
                     if result.is_err() {
-                        self.counters.drain_timeouts.fetch_add(1, Relaxed);
+                        self.counters.endpoint_idle_timeouts.fetch_add(1, Relaxed);
                         true
                     } else {
                         false
@@ -213,6 +332,49 @@ impl Tasks {
 impl fmt::Debug for Tasks {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("QuicTasks").finish_non_exhaustive()
+    }
+}
+
+/// Own the socket driver even when the outer listener task is cancelled.
+pub(crate) struct ListenerDrivers(Arc<Tasks>);
+
+impl ListenerDrivers {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Tasks::new(Arc::new(Counters::default()))))
+    }
+
+    pub(crate) fn runtime(&self) -> Arc<dyn Runtime> {
+        self.0.clone()
+    }
+
+    pub(crate) async fn finish(
+        self,
+        endpoint: quinn::Endpoint,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let reserve = deadline.saturating_duration_since(Instant::now()) / 4;
+        let idle_end = deadline.checked_sub(reserve).unwrap_or(deadline);
+        let expired = tokio::time::timeout_at(idle_end.into(), endpoint.wait_idle())
+            .await
+            .is_err();
+        drop(endpoint);
+        self.0.drain(deadline, expired).await;
+        if expired {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DNS QUIC endpoint idle timeout",
+            ));
+        }
+        if !self.0.counters.snapshot().clean() {
+            return Err(io::Error::other("DNS QUIC driver cleanup failed"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ListenerDrivers {
+    fn drop(&mut self) {
+        self.0.abort_pending();
     }
 }
 

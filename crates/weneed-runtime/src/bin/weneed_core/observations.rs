@@ -40,13 +40,37 @@ pub(super) fn mkcp(snapshot: weneed_runtime::MkcpClientSnapshot) -> Value {
 pub(super) fn quic(snapshot: weneed_runtime::QuicTransportSnapshot) -> Value {
     serde_json::json!({
         "connections":snapshot.connections,"connections_established":snapshot.connections_established,
+        "active_connections":snapshot.active_connections(),
+        "retiring_connections":snapshot.retiring_connections,
+        "peak_retiring_per_pool":snapshot.peak_retiring_per_pool,
+        "retirement_waits":snapshot.retirement_waits,
         "streams":snapshot.streams,"streams_opened":snapshot.streams_opened,
         "last_local_port":snapshot.last_local_port,"tasks_started":snapshot.tasks_started,
         "workers_started":snapshot.workers_started,"workers_joined":snapshot.workers_joined,
         "worker_budget_exceeded":snapshot.worker_budget_exceeded,
         "tasks_joined":snapshot.tasks_joined,"task_failures":snapshot.task_failures,"h3_driver_failures":snapshot.h3_driver_failures,
-        "drain_timeouts":snapshot.drain_timeouts,"clean":snapshot.clean()
+        "drain_timeouts":snapshot.drain_timeouts,"clean":snapshot.clean(),
+        "endpoint_idle_timeouts":snapshot.endpoint_idle_timeouts,
+        "driver_drain_timeouts":snapshot.driver_drain_timeouts,
+        "supervisor_drain_timeouts":snapshot.supervisor_drain_timeouts,
+        "path_revocations":snapshot.path_revocations,"forced_drains":snapshot.forced_drains,
+        "pool_grace_expirations":snapshot.pool_grace_expirations
     })
+}
+
+pub(super) fn dns_quic(report: &weneed_runtime::CoreRunReport) -> Option<Value> {
+    let q = report.configured_network()?.quic_drain()?;
+    Some(json!({
+        "active_connections":q.active_connections,
+        "retiring_connections":q.retiring_connections,
+        "peak_retiring_per_pool":q.peak_retiring_per_pool,
+        "retirement_waits":q.retirement_waits,
+        "endpoint_idle_timeouts":q.endpoint_idle_timeouts,
+        "driver_drain_timeouts":q.driver_drain_timeouts,
+        "supervisor_drain_timeouts":q.supervisor_drain_timeouts,
+        "forced_drains":q.forced_drains,"task_failures":q.task_failures,
+        "worker_budget_exceeded":q.worker_budget_exceeded,"clean":q.clean
+    }))
 }
 
 fn request_end(end: Option<GrpcRequestEnd>, origin: Instant) -> Value {

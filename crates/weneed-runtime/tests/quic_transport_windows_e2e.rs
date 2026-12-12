@@ -22,6 +22,9 @@
 //!    - Chrome Parrot `DoH3` client (`6 MiB / 15 MiB`);
 //!    - `DoQ` server (`65,537 B / 1 MiB`) and `DoH3` server (`128 KiB / 2 MiB`) — asserting ZERO `VarInt::MAX` on wire!
 
+#[path = "support/dns_listener_port.rs"]
+mod dns_listener_port;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
@@ -101,17 +104,6 @@ fn free_v4_udp_port() -> u16 {
         .local_addr()
         .expect("udp addr")
         .port()
-}
-
-fn free_v4_tcp_and_udp_port() -> u16 {
-    for _ in 0..64 {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind tcp");
-        let port = tcp.local_addr().expect("tcp addr").port();
-        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("could not find a free port for both TCP and UDP");
 }
 
 fn der_to_pem(label: &str, der: &[u8]) -> String {
@@ -1249,10 +1241,6 @@ fn g24b_e2e_doq_and_doh3_wire_bounded_windows_client_and_server() {
     let doh3_rustls_cap = UdpCaptureProxy::start(doh3_srv_port);
     let doh3_chrome_cap = UdpCaptureProxy::start(doh3_srv_port);
 
-    let local_doq_rustls = free_v4_tcp_and_udp_port();
-    let local_doh3_rustls = free_v4_tcp_and_udp_port();
-    let local_doh3_chrome = free_v4_tcp_and_udp_port();
-
     let cert_str = pki.cert.to_string_lossy().into_owned();
     let key_str = pki.key.to_string_lossy().into_owned();
     let ca_str = pki.ca.to_string_lossy().into_owned();
@@ -1322,6 +1310,7 @@ fn g24b_e2e_doq_and_doh3_wire_bounded_windows_client_and_server() {
     );
 
     // 2. Live non-Chrome DoQ client -> 256 KiB stream / 1 MiB conn on wire Initial TPs.
+    let (local_doq_rustls, reservation) = dns_listener_port::reserve();
     let doq_rustls_cfg = json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
@@ -1345,9 +1334,11 @@ fn g24b_e2e_doq_and_doh3_wire_bounded_windows_client_and_server() {
         "outbound": [{"tag": "direct", "protocol": "direct"}],
         "route": {"final": "direct"}
     });
+    drop(reservation);
     let _doq_r_cli = start_core(&doq_rustls_cfg.to_string(), &dir.0, 10);
 
     // 3. Live non-Chrome DoH3 client -> 256 KiB stream / 2 MiB conn on wire Initial TPs.
+    let (local_doh3_rustls, reservation) = dns_listener_port::reserve();
     let doh3_rustls_cfg = json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
@@ -1372,9 +1363,11 @@ fn g24b_e2e_doq_and_doh3_wire_bounded_windows_client_and_server() {
         "outbound": [{"tag": "direct", "protocol": "direct"}],
         "route": {"final": "direct"}
     });
+    drop(reservation);
     let _doh3_r_cli = start_core(&doh3_rustls_cfg.to_string(), &dir.0, 10);
 
     // 4. Live Chrome Parrot DoH3 client -> 6 MiB stream / 15 MiB conn fixed on wire Initial TPs.
+    let (local_doh3_chrome, reservation) = dns_listener_port::reserve();
     let doh3_chrome_cfg = json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
@@ -1399,6 +1392,7 @@ fn g24b_e2e_doq_and_doh3_wire_bounded_windows_client_and_server() {
         "outbound": [{"tag": "direct", "protocol": "direct"}],
         "route": {"final": "direct"}
     });
+    drop(reservation);
     let _doh3_c_cli = start_core(&doh3_chrome_cfg.to_string(), &dir.0, 10);
 
     let expected_ip = Ipv4Addr::new(198, 51, 100, 99);

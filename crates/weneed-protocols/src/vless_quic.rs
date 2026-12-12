@@ -16,12 +16,33 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub mod client;
 mod drivers;
+#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+pub(crate) mod pool;
 mod prepare;
+mod retirement;
 #[cfg(feature = "transport-quic")]
 pub mod server;
 pub mod socket;
 
 pub use drivers::QuicTransportSnapshot;
+pub(crate) use drivers::ListenerDrivers;
+#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+pub(crate) use drivers::Tasks as SessionTasks;
+
+/// Configure and reserve both datagram queues from the same size.
+#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+pub(crate) fn configure_datagram_budget(
+    transport: &mut quinn::TransportConfig,
+    window_cost: u64,
+    bytes_per_direction: usize,
+) -> u64 {
+    transport
+        .datagram_receive_buffer_size((bytes_per_direction != 0).then_some(bytes_per_direction));
+    transport.datagram_send_buffer_size(bytes_per_direction);
+    let bytes = u64::try_from(bytes_per_direction).unwrap_or(u64::MAX);
+    window_cost.saturating_add(bytes.saturating_mul(2))
+}
+
 #[cfg(feature = "transport-xhttp-h3")]
 pub use client::StreamReservation;
 #[cfg(feature = "transport-hysteria2")]

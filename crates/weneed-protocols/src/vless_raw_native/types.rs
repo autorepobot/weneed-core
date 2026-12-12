@@ -239,7 +239,7 @@ pub struct XhttpDownloadEndpoint {
     pub(super) tls: Option<PreparedTlsClient>,
     pub(super) reality: Option<Arc<RealityClientConnector>>,
     pub(super) managed: Option<DownloadCarrier>,
-    pub(super) ech_gate: Option<crate::ech_client::SharedMainEchIdentity>,
+    pub(super) non_tls_ech_gate: Option<crate::ech_client::SharedMainEchIdentity>,
 }
 
 #[cfg(feature = "transport-xhttp")]

@@ -11,6 +11,9 @@
     feature = "transport-tuic"
 ))]
 
+#[path = "support/dns_listener_port.rs"]
+mod dns_listener_port;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
@@ -73,17 +76,6 @@ fn free_v4_udp_port() -> u16 {
         .local_addr()
         .expect("udp addr")
         .port()
-}
-
-fn free_v4_tcp_and_udp_port() -> u16 {
-    for _ in 0..64 {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind tcp");
-        let port = tcp.local_addr().expect("tcp addr").port();
-        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("could not find a free port for both TCP and UDP");
 }
 
 fn der_to_pem(label: &str, der: &[u8]) -> String {
@@ -1189,8 +1181,6 @@ fn d6b_e2e_doq_and_doh3_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
     let doh3_srv_port = free_v4_udp_port();
     let doq_cap = UdpCaptureProxy::start(doq_srv_port);
     let doh3_cap = UdpCaptureProxy::start(doh3_srv_port);
-    let local_doq_udp = free_v4_tcp_and_udp_port();
-    let local_doh3_udp = free_v4_tcp_and_udp_port();
 
     let srv_cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -1242,6 +1232,7 @@ fn d6b_e2e_doq_and_doh3_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
     let _srv = start_core(&srv_cfg.to_string(), &dir.0, 10);
 
     // Separate client CoreInstance for DoQ and DoH3 so each resolver exercises its own QUIC handshake.
+    let (local_doq_udp, reservation) = dns_listener_port::reserve();
     let doq_cli_cfg = json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
@@ -1265,8 +1256,10 @@ fn d6b_e2e_doq_and_doh3_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
         "outbound": [{"tag": "direct", "protocol": "direct"}],
         "route": {"final": "direct"}
     });
+    drop(reservation);
     let _doq_cli = start_core(&doq_cli_cfg.to_string(), &dir.0, 10);
 
+    let (local_doh3_udp, reservation) = dns_listener_port::reserve();
     let doh3_cli_cfg = json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
@@ -1291,6 +1284,7 @@ fn d6b_e2e_doq_and_doh3_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
         "outbound": [{"tag": "direct", "protocol": "direct"}],
         "route": {"final": "direct"}
     });
+    drop(reservation);
     let _doh3_cli = start_core(&doh3_cli_cfg.to_string(), &dir.0, 10);
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1321,8 +1315,6 @@ fn d6b_e2e_doq_and_doh3_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
     let pki_ed = write_pki(&dir.0, "dns_ed", "dns-ed.d6b.test", &PKCS_ED25519);
     let ed_doq_port = free_v4_udp_port();
     let ed_cap = UdpCaptureProxy::start(ed_doq_port);
-    let local_ed_chrome = free_v4_tcp_and_udp_port();
-    let local_ed_rustls = free_v4_tcp_and_udp_port();
 
     let ed_srv_cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -1355,6 +1347,7 @@ fn d6b_e2e_doq_and_doh3_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
     });
     let _ed_srv = start_core(&ed_srv_cfg.to_string(), &dir.0, 6);
 
+    let (local_ed_rustls, reservation) = dns_listener_port::reserve();
     let ed_rustls_cfg = json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
@@ -1378,6 +1371,7 @@ fn d6b_e2e_doq_and_doh3_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
         "outbound": [{"tag": "direct", "protocol": "direct"}],
         "route": {"final": "direct"}
     });
+    drop(reservation);
     let _ed_rustls = start_core(&ed_rustls_cfg.to_string(), &dir.0, 6);
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut ed_ok = None;
@@ -1402,6 +1396,7 @@ fn d6b_e2e_doq_and_doh3_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
     // Route Chrome Parrot through a second capture proxy so both rustls and Chrome bypass the
     // in-process 4-tuple DNS self-loop guard and hit the real Ed25519 DoQ server handshake.
     let ed_chrome_cap = UdpCaptureProxy::start(ed_doq_port);
+    let (local_ed_chrome, reservation) = dns_listener_port::reserve();
     let ed_chrome_cfg = json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
@@ -1425,6 +1420,7 @@ fn d6b_e2e_doq_and_doh3_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
         "outbound": [{"tag": "direct", "protocol": "direct"}],
         "route": {"final": "direct"}
     });
+    drop(reservation);
     let _ed_chrome = start_core(&ed_chrome_cfg.to_string(), &dir.0, 4);
     let chrome_res = query_udp_dns_a(local_ed_chrome, "ed.e2e.test");
     assert!(

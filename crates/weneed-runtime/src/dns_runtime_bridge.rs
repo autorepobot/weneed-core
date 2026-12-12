@@ -366,6 +366,23 @@ mod quic_bridge {
     struct RuntimeQuicRegistry(Arc<ClientRegistry>);
 
     impl DnsQuicRegistry for RuntimeQuicRegistry {
+        fn shutdown_snapshot(&self) -> Option<weneed_dns::hooks::DnsQuicDrain> {
+            let q = self.0.snapshot();
+            Some(weneed_dns::hooks::DnsQuicDrain {
+                active_connections: q.active_connections(),
+                retiring_connections: q.retiring_connections,
+                peak_retiring_per_pool: q.peak_retiring_per_pool,
+                retirement_waits: q.retirement_waits,
+                endpoint_idle_timeouts: q.endpoint_idle_timeouts,
+                driver_drain_timeouts: q.driver_drain_timeouts,
+                supervisor_drain_timeouts: q.supervisor_drain_timeouts,
+                forced_drains: q.forced_drains,
+                task_failures: q.task_failures,
+                worker_budget_exceeded: q.worker_budget_exceeded,
+                clean: q.clean(),
+            })
+        }
+
         fn shutdown<'a>(&'a self, grace: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
             Box::pin(async move {
                 self.0.shutdown(grace).await;

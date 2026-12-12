@@ -260,7 +260,8 @@ pub async fn run_owner(
     }
     let shutdown_started = Instant::now();
     stop_request.request();
-    services.cancel_auxiliary();
+    services
+        .cancel_auxiliary_with_deadline(shutdown_started.checked_add(policy.shutdown_timeout()));
     if let Some(monitor) = monitor.as_mut() {
         monitor.stop();
     }
@@ -361,6 +362,11 @@ pub async fn run_owner(
         && !dns_owner_failed
         && !dns_drain_timed_out
         && aux.configured_dns_joined
+        && aux
+            .configured_dns
+            .as_ref()
+            .and_then(weneed_dns::ConfiguredNetworkReport::quic_drain)
+            .is_none_or(|q| q.clean)
         && aux.dns_ingress_clean
         && dns_clean
         && udp.clean()

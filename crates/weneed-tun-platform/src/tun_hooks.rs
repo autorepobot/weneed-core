@@ -218,6 +218,10 @@ pub trait TunRuntimeOwnerServices: Send + 'static {
     fn wait_dns_ingress_finished(&mut self) -> NativeFuture<'_, ()>;
     fn activate_dns_ingress(&mut self);
     fn cancel_auxiliary(&self);
+    /// Signal the auxiliary owners with the original TUN shutdown deadline.
+    fn cancel_auxiliary_with_deadline(&self, _deadline: Option<Instant>) {
+        self.cancel_auxiliary();
+    }
     fn finish_auxiliary(
         self: Box<Self>,
         dns_ingress_exited: bool,

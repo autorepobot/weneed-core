@@ -49,6 +49,16 @@ fn effective_port_mapping_params(plan: Hysteria2RealmPortMappingPlan) -> (Durati
     (timeout, lifetime)
 }
 
+impl Drop for PortMappingGuard {
+    fn drop(&mut self) {
+        // Dial cancellation can drop the rendezvous future before shutdown.
+        self.renew_cancel.cancel();
+        if let Some(task) = self.renew_task.take() {
+            task.abort();
+        }
+    }
+}
+
 impl PortMappingGuard {
     #[must_use]
     pub const fn mapped_addr(&self) -> Option<SocketAddr> {

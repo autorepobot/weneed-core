@@ -82,6 +82,7 @@ impl Error for ConfiguredNetworkOwnerFailure {}
 /// Bounded, non-sensitive aggregate for one configured-network owner.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ConfiguredNetworkReport {
+    pub(super) quic_drain: Option<crate::hooks::DnsQuicDrain>,
     pub(super) commands_admitted: usize,
     pub(super) commands_rejected: usize,
     pub(super) lookups_succeeded: usize,
@@ -127,6 +128,11 @@ macro_rules! report_getter {
 }
 
 impl ConfiguredNetworkReport {
+    #[must_use]
+    pub const fn quic_drain(&self) -> Option<crate::hooks::DnsQuicDrain> {
+        self.quic_drain
+    }
+
     report_getter!(commands_admitted);
     report_getter!(commands_rejected);
     report_getter!(lookups_succeeded);
@@ -164,6 +170,9 @@ impl ConfiguredNetworkReport {
 
 #[derive(Default)]
 pub(super) struct SharedCounters {
+    pub(super) quic_drain: std::sync::OnceLock<crate::hooks::DnsQuicDrain>,
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    pub(super) quic_deadline: std::sync::OnceLock<Instant>,
     pub(super) answer_cache_retained_entries: AtomicUsize,
     pub(super) bootstrap_cache_retained_entries: AtomicUsize,
     pub(super) bootstrap_last_endpoint_sets: AtomicUsize,
@@ -205,6 +214,7 @@ pub(super) struct SharedCounters {
 impl SharedCounters {
     pub(super) fn snapshot(&self) -> ConfiguredNetworkReport {
         ConfiguredNetworkReport {
+            quic_drain: self.quic_drain.get().copied(),
             commands_admitted: self.commands_admitted.load(Ordering::Relaxed),
             commands_rejected: self.commands_rejected.load(Ordering::Relaxed),
             lookups_succeeded: self.lookups_succeeded.load(Ordering::Relaxed),

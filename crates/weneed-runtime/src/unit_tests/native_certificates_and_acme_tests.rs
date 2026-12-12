@@ -11,8 +11,12 @@
     )
 )]
 
+#[cfg(feature = "experimental-vless-raw-async")]
+#[path = "../../tests/support/dns_listener_port.rs"]
+mod dns_listener_port;
+
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1788,14 +1792,7 @@ fn acme_dns01_cloudflare_alidns_acmedns_and_txt_precheck() {
     );
 
     // Local UDP + TCP DNS TXT responder (TCP supports detour-routed RFC 1035 precheck)
-    let (dns_udp, dns_tcp, dns_port) = (0..256)
-        .find_map(|_| {
-            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
-            let port = tcp.local_addr().ok()?.port();
-            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
-            Some((udp, tcp, port))
-        })
-        .expect("bind matching UDP + TCP loopback port for mock DNS");
+    let (dns_port, (dns_tcp, dns_udp)) = dns_listener_port::reserve();
     let _ = dns_udp.set_nonblocking(true);
     let _ = dns_tcp.set_nonblocking(true);
     let txt_records: Arc<Mutex<std::collections::HashMap<String, String>>> =

@@ -1341,6 +1341,7 @@ fn stop_receipt(
     #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
     let quic = serde_json::Value::Null;
     serde_json::json!({"event":"GRPC_CORE_STOP","state":format!("{:?}",report.terminal_state()),"mkcp":mkcp,
+        "dns_quic":observations::dns_quic(report),
         "quic":quic,
         "runtime_failure":report.runtime_failure().map(|failure| format!("{failure:?}")),
         "cleanup_failures":report.cleanup_failures().len(),"shutdown_bound_exceeded":report.shutdown_bound_exceeded(),"pool":pool,

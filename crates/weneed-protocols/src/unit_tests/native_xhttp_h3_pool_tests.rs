@@ -460,6 +460,39 @@ async fn fresh_h3_session_after_idle_parent_close_uses_a_new_quic_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_single_parent_can_redial_as_soon_as_the_peer_closes() {
+    let close = ControlledClose {
+        code: Some(0x100),
+        response_finished: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
+    let server = TestServer::start(Some(close.clone()), Some(b"two"));
+    let client = NativeClient::new(&server);
+    let first = client.send(&[b"one"]).await;
+    bounded("first H3 response", close.response_finished.notified())
+        .await
+        .unwrap();
+    close.release.notify_one();
+    bounded("H3 parent retirement", async {
+        while client.registry.snapshot().active_connections() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let second = client.send(&[b"two"]).await;
+    assert_ne!(first, second);
+    client.shutdown().await;
+    let end = client.registry.snapshot();
+    assert!(end.peak_retiring_per_pool > 0);
+    assert_eq!(end.connections_established, 2);
+    assert_eq!(end.retiring_connections, 0);
+    assert!(end.clean(), "{end:?}");
+    verify_packets(&server, 2, &[(&first, "1", b"one"), (&second, "1", b"two")]);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn h3_pool_shutdown_preserves_driver_failure_after_resources_are_drained() {
     let close = ControlledClose {
         code: Some(0x102),

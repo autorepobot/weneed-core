@@ -556,12 +556,12 @@ fn build_server_transport_config(
         max_concurrent_uni_streams: Some(64),
         congestion_override: Some(factory),
     });
-    if prepared.plan.udp_relay() {
-        transport.datagram_receive_buffer_size(Some(DEFAULT_DATAGRAM_BUFFER_BYTES));
-        transport.datagram_send_buffer_size(DEFAULT_DATAGRAM_BUFFER_BYTES);
+    let datagrams = if prepared.plan.udp_relay() {
+        DEFAULT_DATAGRAM_BUFFER_BYTES
     } else {
-        transport.datagram_receive_buffer_size(None);
-    }
+        0
+    };
+    let cost = crate::vless_quic::configure_datagram_budget(&mut transport, cost, datagrams);
     ((transport, cost), cc_handle)
 }
 
@@ -1346,30 +1346,42 @@ async fn serve_hy2_connection(
     ) as usize;
     let tcp_fut = run_server_tcp_loop(tcp_conn, tcp_ctx, max_streams, tcp_cancel);
 
-    let udp_conn = conn.clone();
-    let udp_ctx = Arc::clone(&ctx);
-    let explicit_udp_idle = prepared
-        .plan
-        .explicit_udp_idle_timeout_secs()
-        .map(|s| Some(Duration::from_secs(s)));
-    let udp_idle_base = dispatcher
-        .effective_stream_timeouts(
-            Some(&prepared.tag),
-            auth_user.control.policy.as_deref(),
-            None,
-        )
-        .map_or(
-            Some(crate::connection_policy::DEFAULT_UDP_IDLE_TIMEOUT),
-            |t| t.udp_idle,
-        );
-    let udp_cancel = session_cancel.clone();
-    let udp_fut = async move {
-        if udp_advertised {
-            run_server_udp_loop(udp_conn, udp_ctx, udp_idle_base, explicit_udp_idle, udp_cancel).await;
-        } else {
-            std::future::pending::<()>().await;
+    #[cfg(feature = "tun-tcp")]
+    let udp_fut = {
+        let udp_conn = conn.clone();
+        let udp_ctx = Arc::clone(&ctx);
+        let explicit_udp_idle = prepared
+            .plan
+            .explicit_udp_idle_timeout_secs()
+            .map(|s| Some(Duration::from_secs(s)));
+        let udp_idle_base = dispatcher
+            .effective_stream_timeouts(
+                Some(&prepared.tag),
+                auth_user.control.policy.as_deref(),
+                None,
+            )
+            .map_or(
+                Some(crate::connection_policy::DEFAULT_UDP_IDLE_TIMEOUT),
+                |t| t.udp_idle,
+            );
+        let udp_cancel = session_cancel.clone();
+        async move {
+            if udp_advertised {
+                run_server_udp_loop(
+                    udp_conn,
+                    udp_ctx,
+                    udp_idle_base,
+                    explicit_udp_idle,
+                    udp_cancel,
+                )
+                .await;
+            } else {
+                std::future::pending::<()>().await;
+            }
         }
     };
+    #[cfg(not(feature = "tun-tcp"))]
+    let udp_fut = std::future::pending::<()>();
 
     let uni_conn = conn.clone();
     let uni_cancel = session_cancel.clone();
@@ -2635,8 +2647,13 @@ mod tests {
         );
         assert_eq!(
             srv_cost,
-            QuicMemoryBudget::connection_cost(20_971_520, 10_000_000),
-            "Hysteria 2 server memory budget must reserve max_conn (20 MiB)"
+            QuicMemoryBudget::connection_cost(20_971_520, 10_000_000)
+                + if prepared.plan.udp_relay() {
+                    2 * 1_048_576
+                } else {
+                    0
+                },
+            "Hysteria 2 must reserve the maximum windows and both enabled datagram queues"
         );
 
         let mut tls_srv = (*prepared.tls.config).clone();

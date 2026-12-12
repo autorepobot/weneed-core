@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, OnceLock, Weak, atomic::Ord
 use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::{HandshakeData, QuicClientConfig};
-use tokio::sync::{Mutex, Semaphore, oneshot, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 #[cfg(feature = "transport-quic")]
 use weneed_config_adapter::QuicPlan;
 use weneed_config_adapter::RawTlsClientPlan;
@@ -18,6 +18,7 @@ use weneed_reality_server_flight::CancellationToken;
 
 use super::drivers::{Counters, Tasks};
 use super::prepare::Workers;
+use super::retirement::Retirement;
 #[cfg(feature = "transport-xhttp-h3")]
 use super::prepare::Queue;
 use super::socket::{PacketProtection, Socket, UdpClientCarrier};
@@ -160,7 +161,6 @@ async fn wait_for_unexpected_dns_stream(conn: &quinn::Connection, protocol: Prot
 }
 
 const IDLE_GRACE: Duration = Duration::from_secs(2);
-const RETIRE_BUDGET: Duration = Duration::from_secs(2);
 #[cfg(feature = "transport-xhttp-h3")]
 const H3_LOGICAL_SESSIONS_PER_PARENT: usize = 32;
 
@@ -175,11 +175,37 @@ struct RegistryDrain {
     workers: Option<Workers>,
 }
 
+// Both limits are the original registry size. Each retiring parent can
+// admit one successor, but that successor cannot create a transport yet.
+struct ParentCapacity {
+    live: OwnedSemaphorePermit,
+    transport: OwnedSemaphorePermit,
+}
+
+#[derive(Default)]
+struct CapacityRequest {
+    waiting: Option<OwnedSemaphorePermit>,
+    granted: Option<ParentCapacity>,
+    retry: Option<Box<crate::ech_client::PreparedAttempt>>,
+    previous: Option<oneshot::Receiver<()>>,
+    wait_window: Option<oneshot::Receiver<()>>,
+}
+
+struct ParentFailure {
+    error: VlessRawFailure,
+    released: Option<oneshot::Receiver<()>>,
+}
+
+type ParentResult = Result<Arc<Parent>, ParentFailure>;
+
+type ParentList<'a> = tokio::sync::MutexGuard<'a, Vec<Weak<Parent>>>;
+
 pub struct ClientRegistry {
     tasks: Tasks,
     shutdown: Mutex<Option<RegistryDrain>>,
     stop: CancellationToken,
     shutdown_deadline: Arc<OnceLock<Instant>>,
+    live_capacity: Arc<Semaphore>,
     capacity: Arc<Semaphore>,
     prepare_capacity: usize,
     workers: SyncMutex<Option<Workers>>,
@@ -266,6 +292,7 @@ impl ClientRegistry {
             shutdown: Mutex::new(None),
             stop: CancellationToken::new(),
             shutdown_deadline: Arc::new(OnceLock::new()),
+            live_capacity: Arc::new(Semaphore::new(max_connections)),
             capacity: Arc::new(Semaphore::new(max_connections)),
             prepare_capacity: max_preparing,
             workers: SyncMutex::new(None),
@@ -296,6 +323,10 @@ impl ClientRegistry {
     pub fn snapshot(&self) -> QuicTransportSnapshot {
         self.tasks.reap();
         self.tasks.counters.snapshot()
+    }
+
+    pub fn bind_owner(&self, owner: watch::Receiver<Option<tokio::runtime::Handle>>) {
+        self.tasks.bind_owner(owner);
     }
 
     /// Spawns a tracked HTTP/3 POST background task tied to this registry's shutdown token.
@@ -357,63 +388,75 @@ impl ClientRegistry {
         dial: &Dial<'_>,
         client: &Client,
         wait_for_pool: bool,
+        request: &mut CapacityRequest,
     ) -> Result<Arc<Parent>, VlessRawFailure> {
-        let Some(quic_ech) = &client.ech else {
+        let mut capacity = self.try_capacity(request)?;
+        let Some(ech) = &client.ech else {
             return self
-                .start_with_config(dial, client, wait_for_pool, &client.config)
+                .start_with_config(
+                    dial,
+                    client,
+                    wait_for_pool,
+                    &client.config,
+                    capacity,
+                    request,
+                )
                 .await;
         };
-        let attempt1 = quic_ech
-            .prepared_ech
-            .resolve_async(&quic_ech.base_tls, dial.deadline)
-            .await
-            .map_err(|err| VlessRawFailure::tls(Phase::Authentication, &err))?;
-        let cfg1 = quic_ech
-            .build_quinn_config(Arc::clone(&attempt1.config))
-            .map_err(|_| VlessRawFailure::new(Phase::Authentication, Kind::Tls))?;
-        match self
-            .start_with_config(dial, client, wait_for_pool, &cfg1)
-            .await
-        {
-            Ok(parent) => {
-                attempt1.mark_authenticated();
-                Ok(parent)
-            }
-            Err(err) => {
-                if !self.stop.is_cancelled()
-                    && !dial.cancel.is_cancelled()
-                    && Instant::now() < dial.deadline
-                    && let Some(retry_bytes) = attempt1.take_retry_configs()
-                {
-                    let attempt2 = match quic_ech
-                        .prepared_ech
-                        .build_retry_attempt(&quic_ech.base_tls, &retry_bytes, dial.deadline)
-                    {
-                        Ok(attempt2) => attempt2,
-                        Err(e) => {
-                            attempt1.mark_failed();
-                            return Err(VlessRawFailure::tls(Phase::Authentication, &e));
-                        }
-                    };
-                    let Ok(cfg2) = quic_ech.build_quinn_config(Arc::clone(&attempt2.config)) else {
-                        attempt2.mark_failed();
-                        return Err(VlessRawFailure::new(Phase::Authentication, Kind::Tls));
-                    };
-                    match self.start_with_config(dial, client, wait_for_pool, &cfg2).await {
-                        Ok(parent) => {
-                            attempt2.mark_authenticated();
-                            Ok(parent)
-                        }
-                        Err(err2) => {
-                            attempt2.mark_failed();
-                            Err(err2)
-                        }
+        let mut attempt = if let Some(retry) = request.retry.take() {
+            *retry
+        } else {
+            ech.prepared_ech
+                .resolve_async(&ech.base_tls, dial.deadline)
+                .await
+                .map_err(|err| VlessRawFailure::tls(Phase::Authentication, &err))?
+        };
+        loop {
+            let config = ech
+                .build_quinn_config(Arc::clone(&attempt.config))
+                .map_err(|_| failure(Phase::Authentication, Kind::Tls))?;
+            let error = match self
+                .start_with_config(dial, client, wait_for_pool, &config, capacity, request)
+                .await
+            {
+                Ok(parent) => {
+                    #[cfg(feature = "transport-xhttp-h3")]
+                    if let Some(name) = attempt.public_name() {
+                        let _ = parent.ech_public_name.set(name.into());
                     }
-                } else {
-                    attempt1.mark_failed();
-                    Err(err)
+                    attempt.mark_authenticated();
+                    return Ok(parent);
                 }
+                Err(error) => error,
+            };
+            if request.wait_window.is_some() {
+                request.retry = Some(Box::new(attempt));
+                return Err(error);
             }
+            if self.stop.is_cancelled()
+                || dial.cancel.is_cancelled()
+                || Instant::now() >= dial.deadline
+            {
+                return Err(error);
+            }
+            // A retry attempt has no retry slot. Build its main-identity
+            // guard before dropping the previous guard, with no failed gap.
+            let Some(bytes) = attempt.take_retry_configs() else {
+                return Err(error);
+            };
+            attempt = ech
+                .prepared_ech
+                .build_retry_attempt(&ech.base_tls, &bytes, dial.deadline)
+                .map_err(|err| VlessRawFailure::tls(Phase::Authentication, &err))?;
+            capacity = match self.try_capacity(request) {
+                Ok(permits) => permits,
+                Err(error) => {
+                    if request.waiting.is_some() {
+                        request.retry = Some(Box::new(attempt));
+                    }
+                    return Err(error);
+                }
+            };
         }
     }
 
@@ -535,18 +578,95 @@ impl ClientRegistry {
         })
     }
 
+    fn try_capacity(
+        &self,
+        request: &mut CapacityRequest,
+    ) -> Result<ParentCapacity, VlessRawFailure> {
+        let busy = || failure(Phase::Connect, Kind::Io(io::ErrorKind::WouldBlock));
+        if request.waiting.is_some() || request.wait_window.is_some() {
+            return Err(busy());
+        }
+        if let Some(permits) = request.granted.take() {
+            return Ok(permits);
+        }
+        let live = Arc::clone(&self.live_capacity)
+            .try_acquire_owned()
+            .map_err(|_| busy())?;
+        let Ok(transport) = Arc::clone(&self.capacity).try_acquire_owned() else {
+            request.waiting = Some(live);
+            return Err(busy());
+        };
+        Ok(ParentCapacity { live, transport })
+    }
+
+    async fn wait_transport(
+        &self,
+        live: OwnedSemaphorePermit,
+    ) -> Result<ParentCapacity, VlessRawFailure> {
+        self.tasks.counters.retirement_waits.fetch_add(1, Relaxed);
+        let transport = Arc::clone(&self.capacity)
+            .acquire_owned()
+            .await
+            .map_err(|_| failure(Phase::Connect, Kind::Cancelled))?;
+        Ok(ParentCapacity { live, transport })
+    }
+
+    #[cfg(all(test, feature = "transport-quic"))]
+    async fn reserve_capacity(&self) -> Result<ParentCapacity, VlessRawFailure> {
+        let mut request = CapacityRequest::default();
+        let result = self.try_capacity(&mut request);
+        if let Some(live) = request.waiting.take() {
+            return self.wait_transport(live).await;
+        }
+        result
+    }
+
+    fn reserve_window(
+        &self,
+        cost: u64,
+        request: &mut CapacityRequest,
+    ) -> Result<crate::quic_shared::QuicMemoryGuard, VlessRawFailure> {
+        let previous = request.previous.take();
+        if let Some(guard) = self.memory_budget.try_reserve(cost) {
+            return Ok(guard);
+        }
+        // Only a retry of the same dial can own this receipt. The predecessor
+        // reserved exactly the same allowance. Never queue behind other users
+        // or wait for a limit increase after a live configuration change.
+        if let Some(mut released) = previous {
+            match released.try_recv() {
+                Ok(()) => {
+                    if let Some(guard) = self.memory_budget.try_reserve(cost) {
+                        return Ok(guard);
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Empty)
+                    if cost.max(1) <= self.memory_budget.limit_bytes()
+                        && self.memory_budget.used_bytes() <= self.memory_budget.limit_bytes() =>
+                {
+                    request.wait_window = Some(released);
+                }
+                Err(_) => {}
+            }
+        }
+        Err(VlessRawFailure::io(
+            Phase::Connect,
+            &io::Error::other("QUIC memory limit exceeded"),
+        ))
+    }
+
     async fn start_with_config(
         &self,
         dial: &Dial<'_>,
         client: &Client,
         wait_for_pool: bool,
         quinn_config: &quinn::ClientConfig,
+        capacity: ParentCapacity,
+        request: &mut CapacityRequest,
     ) -> Result<Arc<Parent>, VlessRawFailure> {
         #[cfg(not(feature = "transport-xhttp-h3"))]
         let _ = wait_for_pool;
-        let capacity = Arc::clone(&self.capacity)
-            .try_acquire_owned()
-            .map_err(|_| failure(Phase::Connect, Kind::Io(io::ErrorKind::WouldBlock)))?;
+        let runtime = self.tasks.owner().await.ok_or_else(|| failure(Phase::Connect, Kind::Cancelled))?;
         #[cfg(feature = "transport-xhttp-h3")]
         let xmux = if let Some(pool) = client.native_xmux.as_ref() {
             Some(pool.new_parent(wait_for_pool).await?)
@@ -554,9 +674,7 @@ impl ClientRegistry {
             None
         };
         #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-        let memory_guard = self.memory_budget.try_reserve(client.memory_cost).ok_or_else(|| {
-            VlessRawFailure::io(Phase::Connect, &io::Error::other("QUIC memory limit exceeded"))
-        })?;
+        let memory_guard = self.reserve_window(client.memory_cost, request)?;
         let queue = self.ensure_prepare_queue(dial)?;
         let purpose = if client.protocol.is_dns() {
             PlatformNetworkPurpose::DnsQuicUdp
@@ -567,6 +685,7 @@ impl ClientRegistry {
             .prepare_transport_inputs(dial, client, &queue, purpose)
             .await?;
         let launched = {
+            let _entered = runtime.enter();
             let _owner = self.worker_lock();
             self.check_lifetime(dial)?;
             #[cfg(feature = "transport-xhttp-h3")]
@@ -629,6 +748,10 @@ impl ClientRegistry {
             })?
         };
         launched.await.map_err(|_| failure(Phase::Authentication, Kind::Internal))?
+            .map_err(|failed| {
+                request.previous = failed.released;
+                failed.error
+            })
     }
 
     #[cfg(feature = "transport-xhttp-h3")]
@@ -654,6 +777,8 @@ impl ClientRegistry {
             return Ok(root.transport(dial.remote));
         }
         let prepared = queue.prepare(dial, purpose, true).await.map_err(platform_error)?;
+        let runtime = self.tasks.owner().await.ok_or_else(|| failure(Phase::Connect, Kind::Cancelled))?;
+        let _entered = runtime.enter();
         let _owner = self.worker_lock();
         self.check_lifetime(dial)?;
         let peers = SharedPeers::default();
@@ -681,9 +806,16 @@ impl ClientRegistry {
                 () = stop.cancelled() => true,
                 () = retired.cancelled() => true,
             };
-            let end = Instant::now() + RETIRE_BUDGET;
-            drivers.close_endpoint(endpoint, close_code, end.min(shutdown_deadline.get().copied().unwrap_or(end)),
-                graceful, lease.cancelled_by(NetworkOwnerKind::QuicParent)).await;
+            Retirement {
+                stop: &stop,
+                shutdown: &shutdown_deadline,
+                lease: &lease,
+                graceful,
+                endpoint_kind: "shared",
+                close_deadline: None,
+            }
+            .close(&drivers, endpoint, close_code)
+            .await;
             drop(closed);
         });
         Ok(root.transport(dial.remote))
@@ -919,7 +1051,7 @@ impl ClientRegistry {
     fn launch(
         &self,
         args: ParentLaunchArgs<'_>,
-    ) -> Result<oneshot::Receiver<Result<Arc<Parent>, VlessRawFailure>>, VlessRawFailure> {
+    ) -> Result<oneshot::Receiver<ParentResult>, VlessRawFailure> {
         let ParentLaunchArgs {
             dial,
             client,
@@ -1096,7 +1228,7 @@ struct ParentLaunchArgs<'a> {
     client: &'a Client,
     quinn_config: &'a quinn::ClientConfig,
     transport: ParentTransport,
-    capacity: tokio::sync::OwnedSemaphorePermit,
+    capacity: ParentCapacity,
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
     memory_guard: Option<crate::quic_shared::QuicMemoryGuard>,
     #[cfg(feature = "transport-xhttp-h3")]
@@ -1110,7 +1242,7 @@ struct ParentLaunchArgs<'a> {
 
 struct ParentSupervisorContext {
     transport: ParentTransport,
-    capacity: tokio::sync::OwnedSemaphorePermit,
+    capacity: ParentCapacity,
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
     memory_guard: Option<crate::quic_shared::QuicMemoryGuard>,
     #[cfg(feature = "transport-xhttp-h3")]
@@ -1251,25 +1383,14 @@ async fn authenticate_parent_connection(
 async fn retire_parent_transport(
     transport: ParentTransport,
     protocol: Protocol,
-    shutdown_deadline: &OnceLock<Instant>,
-    graceful: bool,
-    lease: &PathLease,
+    retirement: Retirement<'_>,
     #[cfg(feature = "transport-xhttp-h3")] completion: Option<quinn::ConnectionDriverCompletion>,
 ) {
-    let retire_deadline = Instant::now() + RETIRE_BUDGET;
-    let deadline =
-        retire_deadline.min(shutdown_deadline.get().copied().unwrap_or(retire_deadline));
     match transport {
         ParentTransport::Dedicated { socket, drivers } => {
             let ClientSocket { endpoint, .. } = socket;
-            drivers
-                .close_endpoint(
-                    endpoint,
-                    protocol.close_code(),
-                    deadline,
-                    graceful,
-                    lease.cancelled_by(NetworkOwnerKind::QuicParent),
-                )
+            retirement
+                .close(&drivers, endpoint, protocol.close_code())
                 .await;
         }
         #[cfg(feature = "transport-xhttp-h3")]
@@ -1293,8 +1414,6 @@ type EstablishedParent = Arc<Parent>;
 fn build_established_parent(
     connection: Handshake,
     ctx: &mut ParentSupervisorContext,
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    memory_guard: Option<crate::quic_shared::QuicMemoryGuard>,
     #[cfg(feature = "transport-xhttp-h3")] pool_limits: Option<native_h3_xmux::ParentLimits>,
 ) -> EstablishedParent {
     let connection_id = ctx.counters.connected.fetch_add(1, Relaxed) + 1;
@@ -1328,8 +1447,8 @@ fn build_established_parent(
         doq_fin_faults: SyncMutex::default(),
         lease: ctx.lease.clone(),
         counters: Arc::clone(&ctx.counters),
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-        _memory_guard: memory_guard,
+        #[cfg(feature = "transport-xhttp-h3")]
+        ech_public_name: OnceLock::new(),
         #[cfg(feature = "transport-xhttp-h3")]
         local_port: ctx.port,
         #[cfg(feature = "transport-xhttp-h3")]
@@ -1370,15 +1489,19 @@ fn build_established_parent(
 async fn run_parent_supervisor(
     connecting: Result<quinn::Connecting, quinn::ConnectError>,
     socket: Option<Arc<Socket>>,
-    send: oneshot::Sender<Result<Arc<Parent>, VlessRawFailure>>,
+    send: oneshot::Sender<ParentResult>,
     mut ctx: ParentSupervisorContext,
 ) {
-    let _active = ConnectionGuard::new(Arc::clone(&ctx.counters));
+    let active = ConnectionGuard::new(Arc::clone(&ctx.counters));
     #[cfg(feature = "transport-xhttp-h3")]
-    let (_pool_permit, pool_limits) = match ctx.xmux.take() {
+    let (pool_permit, pool_limits) = match ctx.xmux.take() {
         Some((permit, limits)) => (permit, Some(limits)),
         None => (None, None),
     };
+    // No Quinn connection exists when connect_with failed synchronously.
+    if connecting.is_err() {
+        drop(ctx.memory_guard.take());
+    }
     let result = authenticate_parent_connection(
         connecting,
         socket.as_deref(),
@@ -1394,26 +1517,14 @@ async fn run_parent_supervisor(
     )
     .await;
     drop(socket);
-    let graceful = match result {
+    let (graceful, close_deadline, failed) = match result {
         Ok(connection) => {
-            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-            let memory_guard = ctx.memory_guard.take();
             #[cfg(feature = "transport-xhttp-h3")]
-            let (parent, driver) = build_established_parent(
-                connection,
-                &mut ctx,
-                memory_guard,
-                pool_limits,
-            );
+            let (parent, driver) = build_established_parent(connection, &mut ctx, pool_limits);
             #[cfg(not(feature = "transport-xhttp-h3"))]
-            let parent = build_established_parent(
-                connection,
-                &mut ctx,
-                #[cfg(feature = "transport-quic")]
-                memory_guard,
-            );
+            let parent = build_established_parent(connection, &mut ctx);
             let _ = send.send(Ok(Arc::clone(&parent)));
-            supervise_established_parent(
+            let graceful = supervise_established_parent(
                 &parent,
                 #[cfg(feature = "transport-xhttp-h3")]
                 driver,
@@ -1422,24 +1533,53 @@ async fn run_parent_supervisor(
                 ctx.protocol,
                 &ctx.stop,
             )
-            .await
+            .await;
+            (graceful, parent.conn.close_deadline(), None)
         }
-        Err(error) => {
-            let _ = send.send(Err(error));
-            false
-        }
+        Err(error) => (false, None, Some((send, error))),
     };
-    let _capacity = ctx.capacity;
+    // No new requests can use this parent. Keep the transport permit until
+    // its driver exits, including on the shared UDP completion path.
+    let _transport = ctx.capacity.transport;
+    // Window ownership follows the actual connection driver, even after
+    // publication fails or the last application reference disappears.
+    let window = ctx.memory_guard.take();
+    drop(ctx.capacity.live);
+    #[cfg(feature = "transport-xhttp-h3")]
+    drop(pool_permit);
+    drop(ctx.tls_meta);
+    drop(ctx.cancel);
+    drop(ctx.authority);
+    let _retiring = active.retire();
+    let release = failed.and_then(|(reply, error)| {
+        let (send, released) = if window.is_some() {
+            let (send, rx) = oneshot::channel();
+            (Some(send), Some(rx))
+        } else {
+            (None, None)
+        };
+        let _ = reply.send(Err(ParentFailure { error, released }));
+        send
+    });
     retire_parent_transport(
         ctx.transport,
         ctx.protocol,
-        &ctx.shutdown_deadline,
-        graceful,
-        &ctx.lease,
+        Retirement {
+            stop: &ctx.stop,
+            shutdown: &ctx.shutdown_deadline,
+            lease: &ctx.lease,
+            graceful,
+            endpoint_kind: if ctx.protocol.is_dns() { "dns" } else { "dedicated" },
+            close_deadline,
+        },
         #[cfg(feature = "transport-xhttp-h3")]
         ctx.completion,
     )
     .await;
+    drop(window);
+    if let Some(release) = release {
+        let _ = release.send(());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1784,6 +1924,9 @@ impl Client {
         packet: bool,
         open: impl AsyncFnOnce(StreamReservation) -> Result<T, VlessRawFailure>,
     ) -> Result<T, VlessRawFailure> {
+        // Cover cancellation before the first handshake, including the
+        // parent table lock and a pending transport or window receipt.
+        let _opening = self.ech.as_ref().and_then(|ech| ech.prepared_ech.begin_main_attempt());
         let admission = if packet { Admission::PacketFlow } else { Admission::Fixed };
         let authority = dial.platform.network_authority();
         let establish = async {
@@ -1817,15 +1960,21 @@ impl Client {
         packet: bool,
         open: impl AsyncFnOnce(StreamReservation, StreamReservation) -> Result<T, VlessRawFailure>,
     ) -> Result<T, VlessRawFailure> {
+        let _opening = self.ech.as_ref().and_then(|ech| ech.prepared_ech.begin_main_attempt());
         let admission = if packet { Admission::PacketFlow } else { Admission::Fixed };
         let authority = dial.platform.network_authority();
         let establish = async {
             let xmux = self.native_xmux.as_ref().ok_or_else(|| failure(Phase::Connect, Kind::Internal))?;
             let (upload, download) = {
-                // No other flow can take the second slot between these reservations.
-                let mut parents = xmux.parents.lock().await;
-                let upload = self.reserve_h3_parent(xmux, &mut parents, registry, dial, admission).await?;
-                let download = self.reserve_h3_parent(xmux, &mut parents, registry, dial, Admission::Fixed).await?;
+                // Keep the list locked across both admissions whenever a
+                // second slot exists. A wait retains the upload reservation.
+                let parents = xmux.parents.lock().await;
+                let (upload, parents) = self
+                    .reserve_locked(parents, registry, dial, admission)
+                    .await?;
+                let (download, _) = self
+                    .reserve_locked(parents, registry, dial, Admission::Fixed)
+                    .await?;
                 (upload, download)
             };
             let upload_path = upload.parent.lease.clone();
@@ -1855,6 +2004,10 @@ impl Client {
         registry: &ClientRegistry,
         dial: &Dial<'_>,
     ) -> Result<StreamReservation, VlessRawFailure> {
+        let _opening = self
+            .ech
+            .as_ref()
+            .and_then(|ech| ech.prepared_ech.begin_main_attempt());
         during_establishment(registry, dial, async {
             let slot = self.reserve(registry, dial, Admission::PacketContinuation).await?;
             dial.platform.network_authority()
@@ -1870,13 +2023,97 @@ impl Client {
         dial: &Dial<'_>,
         admission: Admission,
     ) -> Result<StreamReservation, VlessRawFailure> {
+        let parents = self.parent_list().lock().await;
+        let (slot, _) = self
+            .reserve_locked(parents, registry, dial, admission)
+            .await?;
+        Ok(slot)
+    }
+
+    #[cfg(feature = "transport-xhttp-h3")]
+    pub(crate) fn check_parent_identity(
+        &self,
+        slot: &StreamReservation,
+        main: Option<&StreamReservation>,
+    ) -> Result<(), VlessRawFailure> {
+        let name = slot.parent.ech_public_name.get().map(AsRef::as_ref);
+        if let Some(gate) = self
+            .ech
+            .as_ref()
+            .and_then(|ech| ech.prepared_ech.paired_identity())
+            && (!gate.matches_authenticated(name)
+                || main.is_some_and(|other| {
+                    other.parent.ech_public_name.get().map(AsRef::as_ref) != name
+                }))
+        {
+            return Err(VlessRawFailure::tls(
+                Phase::Authentication,
+                &io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "XHTTP pooled ECH identity changed",
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn parent_list(&self) -> &Mutex<Vec<Weak<Parent>>> {
         #[cfg(feature = "transport-xhttp-h3")]
         if let Some(xmux) = &self.native_xmux {
-            let mut parents = xmux.parents.lock().await;
-            return self.reserve_h3_parent(xmux, &mut parents, registry, dial, admission).await;
+            return &xmux.parents;
+        }
+        &self.parents
+    }
+
+    async fn reserve_locked<'a>(
+        &'a self,
+        mut parents: ParentList<'a>,
+        registry: &ClientRegistry,
+        dial: &Dial<'_>,
+        admission: Admission,
+    ) -> Result<(StreamReservation, ParentList<'a>), VlessRawFailure> {
+        let mut request = CapacityRequest::default();
+        loop {
+            let result = self
+                .try_reserve(&mut parents, registry, dial, admission, &mut request)
+                .await;
+            if let Some(live) = request.waiting.take()
+                && result.is_err()
+            {
+                // A retiring transport may need several PTOs. Leave the list
+                // available to healthy parents and repeat selection on wake.
+                drop(parents);
+                request.granted = Some(registry.wait_transport(live).await?);
+                parents = self.parent_list().lock().await;
+            } else if let Some(released) = request.wait_window.take() {
+                drop(parents);
+                // during_establishment bounds this wait by the original dial
+                // deadline, cancellation, scope invalidation and shutdown.
+                released
+                    .await
+                    .map_err(|_| failure(Phase::Connect, Kind::Cancelled))?;
+                parents = self.parent_list().lock().await;
+            } else {
+                return result.map(|slot| (slot, parents));
+            }
+        }
+    }
+
+    async fn try_reserve(
+        &self,
+        parents: &mut Vec<Weak<Parent>>,
+        registry: &ClientRegistry,
+        dial: &Dial<'_>,
+        admission: Admission,
+        request: &mut CapacityRequest,
+    ) -> Result<StreamReservation, VlessRawFailure> {
+        #[cfg(feature = "transport-xhttp-h3")]
+        if let Some(xmux) = &self.native_xmux {
+            return self
+                .reserve_h3_parent(xmux, parents, registry, dial, admission, request)
+                .await;
         }
         let authority = dial.platform.network_authority();
-        let mut parents = self.parents.lock().await;
         parents.retain(|parent| parent.strong_count() > 0);
         let reusable = parents.iter().filter_map(Weak::upgrade).find_map(|parent| {
             if parent.remote == dial.remote
@@ -1895,7 +2132,7 @@ impl Client {
         let reservation = if let Some(reservation) = reusable {
             reservation
         } else {
-            let parent = registry.start(dial, self, false).await?;
+            let parent = registry.start(dial, self, false, request).await?;
             let reservation = parent
                 .reserve(admission)
                 .ok_or_else(|| failure(Phase::Connect, Kind::Cancelled))?;
@@ -1913,6 +2150,7 @@ impl Client {
         registry: &ClientRegistry,
         dial: &Dial<'_>,
         admission: Admission,
+        request: &mut CapacityRequest,
     ) -> Result<StreamReservation, VlessRawFailure> {
         parents.retain(|parent| parent.strong_count() > 0);
         let authority = dial.platform.network_authority();
@@ -1931,8 +2169,10 @@ impl Client {
             .filter_map(|parent| parent.available_flows(admission).map(|flows| (flows, parent)))
             .collect::<Vec<_>>();
         reusable.sort_by_key(|(flows, _)| *flows);
-        if xmux.prefer_new(reusable.first().map(|(flows, _)| *flows))? {
-            match registry.start(dial, self, false).await {
+        if (reusable.is_empty() || registry.capacity.available_permits() != 0)
+            && xmux.prefer_new(reusable.first().map(|(flows, _)| *flows))?
+        {
+            match registry.start(dial, self, false, request).await {
                 Ok(parent) => return Self::publish_h3_parent(parents, &parent, admission),
                 Err(error)
                     if matches!(error.kind, Kind::Io(io::ErrorKind::WouldBlock)
@@ -1946,7 +2186,14 @@ impl Client {
                 return Ok(reservation);
             }
         }
-        let parent = registry.start(dial, self, admission == Admission::PacketContinuation).await?;
+        let parent = registry
+            .start(
+                dial,
+                self,
+                admission == Admission::PacketContinuation,
+                request,
+            )
+            .await?;
         Self::publish_h3_parent(parents, &parent, admission)
     }
 
@@ -2281,8 +2528,8 @@ struct Parent {
     lease: PathLease,
     counters: Arc<Counters>,
     activity: watch::Sender<Activity>,
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    _memory_guard: Option<crate::quic_shared::QuicMemoryGuard>,
+    #[cfg(feature = "transport-xhttp-h3")]
+    ech_public_name: OnceLock<Box<str>>,
     #[cfg(feature = "transport-xhttp-h3")]
     local_port: u16,
     #[cfg(feature = "transport-xhttp-h3")]
@@ -2591,6 +2838,22 @@ impl ConnectionGuard {
     pub(super) fn new(counters: Arc<Counters>) -> Self {
         counters.connections.fetch_add(1, Relaxed);
         Self(counters)
+    }
+
+    pub(super) fn retire(self) -> RetiringConnection {
+        let count = self.0.retiring.fetch_add(1, Relaxed) + 1;
+        self.0.peak_retiring.fetch_max(count, Relaxed);
+        RetiringConnection { owner: self }
+    }
+}
+
+pub(super) struct RetiringConnection {
+    owner: ConnectionGuard,
+}
+
+impl Drop for RetiringConnection {
+    fn drop(&mut self) {
+        self.owner.0.retiring.fetch_sub(1, Relaxed);
     }
 }
 

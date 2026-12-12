@@ -83,11 +83,15 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
     }
 
     fn cancel_auxiliary(&self) {
+        self.cancel_auxiliary_with_deadline(None);
+    }
+
+    fn cancel_auxiliary_with_deadline(&self, deadline: Option<Instant>) {
         if let Some(svc) = self.cohosted_service.as_ref() {
             svc.request_shutdown();
         }
         if let Some(owner) = self.configured_owner.as_ref() {
-            owner.cancel();
+            owner.cancellation_handle().cancel_with_deadline(deadline);
         }
         if let Some(rs) = self.rule_sets.as_ref() {
             rs.cancel();
@@ -180,9 +184,23 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
             #[cfg(feature = "transport-anytls")]
             bundle.anytls.shutdown().await;
             #[cfg(feature = "transport-hysteria2")]
-            bundle.hysteria2.shutdown().await;
+            bundle
+                .hysteria2
+                .shutdown_with_budget(
+                    policy
+                        .shutdown_timeout()
+                        .saturating_sub(shutdown_started.elapsed()),
+                )
+                .await;
             #[cfg(feature = "transport-tuic")]
-            bundle.tuic.shutdown().await;
+            bundle
+                .tuic
+                .shutdown_with_budget(
+                    policy
+                        .shutdown_timeout()
+                        .saturating_sub(shutdown_started.elapsed()),
+                )
+                .await;
             bundle.detour.cancel();
             for wg_ep in bundle.wireguard_start_order.iter().rev() {
                 wg_ep.stop_and_drain(policy.shutdown_timeout()).await;
@@ -210,6 +228,12 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
             } else {
                 None
             };
+            #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+            let mut quic = quic;
+            #[cfg(feature = "transport-hysteria2")]
+            bundle.hysteria2.include_shutdown_stats(&mut quic);
+            #[cfg(feature = "transport-tuic")]
+            bundle.tuic.include_shutdown_stats(&mut quic);
             #[cfg(feature = "transport-xhttp")]
             let xhttp_tcp_clean = if let Some(registry) = &bundle.xhttp_tasks {
                 let budget = policy
@@ -1052,6 +1076,11 @@ impl PreparedTunCore {
                 &self.bundle.policy_enforcer,
                 self.dns_plan.is_some(),
             )?;
+            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            {
+                let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+                self.bundle.quic_owner.send_replace(Some(runtime));
+            }
             self.bundle.log_runtime.activate()?;
             let monitor = self
                 .source

@@ -496,8 +496,7 @@ fn build_server_transport_config(
     } else {
         HEARTBEAT_DATAGRAM_BUFFER_BYTES
     };
-    transport.datagram_receive_buffer_size(Some(dgram_buf));
-    transport.datagram_send_buffer_size(dgram_buf);
+    let cost = crate::vless_quic::configure_datagram_budget(&mut transport, cost, dgram_buf);
     (transport, cost)
 }
 
@@ -2738,8 +2737,13 @@ mod tests {
         let (srv_transport, srv_cost) = build_server_transport_config(&prepared, 0);
         assert_eq!(
             srv_cost,
-            QuicMemoryBudget::connection_cost(20_971_520, 10_000_000),
-            "TUIC server memory budget must reserve max_conn (20 MiB)"
+            QuicMemoryBudget::connection_cost(20_971_520, 10_000_000)
+                + if prepared.plan.udp_relay() {
+                    2 * 1_048_576
+                } else {
+                    2 * 65_536
+                },
+            "TUIC must reserve the maximum windows and both datagram queues"
         );
 
         let tls_srv = (*prepared.tls.current_config()).clone();
