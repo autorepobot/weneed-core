@@ -134,10 +134,10 @@ impl VlessInboundState {
             Ok(End::Cancelled) => self.raw.sessions_cancelled(),
             Ok(End::Blocked | End::AddressRejected) => self.raw.sessions_blocked(),
             Err(AsyncSocksSessionError::Session(SocksSessionError::Handshake(error))) => {
-                self.raw.handshake_failure(error.to_string())
+                self.raw.handshake_failure(error.to_string());
             }
             Err(AsyncSocksSessionError::Session(SocksSessionError::Dispatch(error))) => {
-                self.raw.dispatch_failure(error.to_string())
+                self.raw.dispatch_failure(error.to_string());
             }
             Err(error) => self.raw.relay_failure(format!("{error:?}")),
         }
@@ -151,5 +151,65 @@ impl Drop for ListenerLease {
             self.0.raw.listener_alive(false);
         }
         self.0.owner_released();
+    }
+}
+
+/// Sample the negotiated TLS stream itself after the last split half drops.
+/// A successful application copy does not prove either close notification.
+pub(super) struct ServerTlsIo<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> {
+    pub stream: crate::reality_async::RustlsAsyncStream<rustls::ServerConnection, IO>,
+    pub observer: RawServerAsyncObserver,
+}
+
+impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Drop for ServerTlsIo<IO> {
+    fn drop(&mut self) {
+        let closure = self.stream.closure_snapshot();
+        if closure.peer_close_notify_at.is_some() {
+            self.observer.close_notify_received();
+        }
+        if closure.local_close_notify_flushed_at.is_some() {
+            self.observer.close_notify_sent();
+        }
+        if closure.local_shutdown_at.is_some() {
+            self.observer.tcp_write_shutdown();
+        }
+    }
+}
+
+impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncRead
+    for ServerTlsIo<IO>
+{
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite
+    for ServerTlsIo<IO>
+{
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }

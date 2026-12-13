@@ -37,7 +37,7 @@ use weneed_reality_server::{RealityServerAuthenticator, RealityServerPolicy};
 use weneed_routing_core::FirstAddress;
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
-    CoreSocksExecutionMode, CoreVlessClientConfig, GrpcCorePolicy, GrpcResponsePolicy,
+    CoreVlessClientConfig, GrpcCorePolicy, GrpcResponsePolicy,
     PlatformNetwork, PlatformNetworkCoverage, RealityClientDeadlinePolicy, SocksHandshakePolicy,
     SocksListenerPolicy, SocksSessionPolicy,
 };
@@ -266,16 +266,14 @@ fn start_native_core_with_budget(cfg: &Value, dir: &Path, establishment_secs: u6
         PlatformNetworkCoverage::all(),
     );
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy(establishment_secs))
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap()
         .start()
         .unwrap()
 }
 
-fn start_mode_core(
+fn start_core_with_client_policy(
     cfg: &Value,
-    mode: CoreSocksExecutionMode,
     establishment_secs: u64,
 ) -> CoreInstance {
     let plan = parse_native_config_json(&cfg.to_string()).unwrap();
@@ -285,7 +283,6 @@ fn start_mode_core(
     );
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy(establishment_secs))
         .with_vless_client(test_vless_client_config())
-        .with_socks_execution_mode(mode)
         .prepare()
         .unwrap()
         .start()
@@ -1103,9 +1100,8 @@ fn xhttp_reality_h2_native_dispatch_encryption_and_fail_closed() {
     ] {
         let socks_port = free_v4_port();
         let enc_val = native_enc("xorpub", rtt, &[&keys.x25519_pub], true);
-        let cli = start_mode_core(
+        let cli = start_core_with_client_policy(
             &make_h2_cli(socks_port, mode, enc_val),
-            CoreSocksExecutionMode::NativeVlessRawExperimental,
             10,
         );
         assert_bidirectional_ok(socks_port, &echo, &format!("h2-async-native-{mode}-{rtt}"), rounds);
@@ -1115,9 +1111,8 @@ fn xhttp_reality_h2_native_dispatch_encryption_and_fail_closed() {
     // A wrong key on the same native H2 path fails closed.
     let wrong_socks = free_v4_port();
     let wrong_enc = native_enc("xorpub", "1rtt", &[&keys.wrong_x25519_pub], false);
-    let wrong_cli = start_mode_core(
+    let wrong_cli = start_core_with_client_policy(
         &make_h2_cli(wrong_socks, "packet-up", wrong_enc),
-        CoreSocksExecutionMode::NativeVlessRawExperimental,
         2,
     );
     assert_fail_closed(wrong_socks, &echo, "h2-async-native-wrong-key");
@@ -1415,7 +1410,7 @@ fn legacy_http_h1_h2_encryption_and_fail_closed() {
         drop((cli, srv));
     }
 
-    // 3. Explicit raw-server/raw-client mode legacy HTTP H1 (`h1`) and H2 (`h2` TLS) — directly exercises `legacy_http_server.rs`
+    // Exercise HTTP/1.1 and HTTP/2 with an explicit client policy.
     for (http_ver, is_tls) in [("h1", false), ("h2", true)] {
         let srv_port = free_v4_port();
         let socks_port = free_v4_port();
@@ -1435,7 +1430,7 @@ fn legacy_http_h1_h2_encryption_and_fail_closed() {
         } else {
             json!({"type": "none"})
         };
-        let srv = start_mode_core(
+        let srv = start_core_with_client_policy(
             &native_server_doc(
                 srv_port,
                 json!({"type": "http", "settings": {"host": [sni], "path": "/compat", "httpVersions": [http_ver]}}),
@@ -1443,10 +1438,9 @@ fn legacy_http_h1_h2_encryption_and_fail_closed() {
                 Some(native_dec("native", &[&keys.x25519_priv], true)),
                 None,
             ),
-            CoreSocksExecutionMode::NativeVlessRawExperimental,
             10,
         );
-        let cli = start_mode_core(
+        let cli = start_core_with_client_policy(
             &native_client_doc(
                 socks_port,
                 srv_port,
@@ -1455,14 +1449,13 @@ fn legacy_http_h1_h2_encryption_and_fail_closed() {
                 Some(native_enc("native", "0rtt", &[&keys.x25519_pub], true)),
                 None,
             ),
-            CoreSocksExecutionMode::NativeVlessRawExperimental,
             10,
         );
         assert_bidirectional_ok(socks_port, &echo, &format!("mode-legacy-{http_ver}-enc"), 2);
 
         // Wrong key on legacy HTTP server
         let wrong_socks = free_v4_port();
-        let wrong_cli = start_mode_core(
+        let wrong_cli = start_core_with_client_policy(
             &native_client_doc(
                 wrong_socks,
                 srv_port,
@@ -1471,7 +1464,6 @@ fn legacy_http_h1_h2_encryption_and_fail_closed() {
                 Some(native_enc("native", "1rtt", &[&keys.wrong_x25519_pub], false)),
                 None,
             ),
-            CoreSocksExecutionMode::NativeVlessRawExperimental,
             2,
         );
         assert_fail_closed(wrong_socks, &echo, &format!("mode-legacy-{http_ver}-wrong-key"));
@@ -1623,11 +1615,11 @@ fn quic_transport_encryption_and_fail_closed() {
         drop((plain_cli, wrong_cli, cli, srv));
     }
 
-    // 2. Explicit raw-server/raw-client mode QUIC — directly exercises `vless_quic/server.rs` encrypted dispatch
+    // Exercise QUIC with an explicit client policy.
     {
         let quic_port = free_v4_udp_port();
         let socks_port = free_v4_port();
-        let srv = start_mode_core(
+        let srv = start_core_with_client_policy(
             &native_server_doc(
                 quic_port,
                 json!({"type": "quic", "settings": {"disablePathMtuDiscovery": true}}),
@@ -1638,10 +1630,9 @@ fn quic_transport_encryption_and_fail_closed() {
                 Some(native_dec("xorpub", &[&keys.x25519_priv], true)),
                 None,
             ),
-            CoreSocksExecutionMode::NativeVlessRawExperimental,
             10,
         );
-        let cli = start_mode_core(
+        let cli = start_core_with_client_policy(
             &native_client_doc(
                 socks_port,
                 quic_port,
@@ -1653,13 +1644,12 @@ fn quic_transport_encryption_and_fail_closed() {
                 Some(native_enc("xorpub", "1rtt", &[&keys.x25519_pub], true)),
                 None,
             ),
-            CoreSocksExecutionMode::NativeVlessRawExperimental,
             10,
         );
         assert_bidirectional_ok(socks_port, &echo, "quic-mode-xorpub-1rtt", 1);
 
         let wrong_socks = free_v4_port();
-        let wrong_cli = start_mode_core(
+        let wrong_cli = start_core_with_client_policy(
             &native_client_doc(
                 wrong_socks,
                 quic_port,
@@ -1671,7 +1661,6 @@ fn quic_transport_encryption_and_fail_closed() {
                 Some(native_enc("xorpub", "1rtt", &[&keys.wrong_x25519_pub], false)),
                 None,
             ),
-            CoreSocksExecutionMode::NativeVlessRawExperimental,
             2,
         );
         assert_fail_closed(wrong_socks, &echo, "quic-mode-wrong-key");

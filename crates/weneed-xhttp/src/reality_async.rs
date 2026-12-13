@@ -1106,10 +1106,8 @@ where
         }
     }
 
-    #[cfg(any(
-        feature = "transport-ws",
-        all(any(test, feature = "test-support"), feature = "experimental-vless-raw-async")
-    ))]
+    #[cfg(any(feature = "transport-ws", feature = "experimental-vless-raw-async"))]
+    #[must_use]
     pub fn closure_snapshot(&self) -> TlsClosureSnapshot {
         self.state.closure
     }

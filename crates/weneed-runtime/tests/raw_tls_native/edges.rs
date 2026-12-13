@@ -56,7 +56,7 @@ pub(super) fn run() -> Result<(), String> {
         }
         "server-tls12" => server_tls12_rejection(&directory, &material),
         "password-tcp-blackhole" => password_tcp_blackhole(&directory, &material),
-        _ => prepare_rejection(&directory, &material, &selected),
+        _ => check_preparation(&directory, &material, &selected),
     }
 }
 
@@ -386,48 +386,24 @@ fn server_tls12_rejection(directory: &Path, material: &Material) -> Result<(), S
 
 #[derive(Clone, Copy)]
 enum ExpectedPrepare {
-    ClientBody,
+    ClientTrust,
     Mixed,
     Mux,
-    ClientMaterial(RawTlsConfigError),
     ServerMaterial(RawTlsConfigError),
 }
 impl ExpectedPrepare {
-    fn matches(self, error: &CorePrepareError) -> bool {
-        match (self, error) {
-            (
-                Self::ClientBody,
-                CorePrepareError::NativeRawSocks(CoreNativeRawSocksPrepareError::Endpoint(
-                    VlessRawPrepareError::Unsupported(
-                        "raw TLS requires empty flow and encryption=none",
-                    ),
+    fn matches(self, result: &Result<PreparedCorePlan, CorePrepareError>) -> bool {
+        match (self, result) {
+            (Self::Mux, Ok(plan)) => plan.status().state() == CoreLifecycleState::Prepared,
+            (Self::Mixed, Err(CorePrepareError::TooManyInbounds { count: 2, limit: 1 }))
+            | (Self::ClientTrust, Err(CorePrepareError::NativeRawSocks(
+                CoreNativeRawSocksPrepareError::Endpoint(VlessRawPrepareError::TlsConfiguration(
+                    RawTlsConfigError::TlsConfiguration,
                 )),
-            )
-            | (
-                Self::Mixed,
-                CorePrepareError::TooManyInbounds {
-                    count: 2, limit: 1,
-                },
-            )
-            | (
-                Self::Mux,
-                CorePrepareError::NativeRawSocks(CoreNativeRawSocksPrepareError::Dispatcher(
-                    TcpDispatcherBuildError::UnsupportedOutboundFeature {
-                        outbound_index: 0,
-                        feature: "mux",
-                    },
-                )),
-            ) => true,
-            (
-                Self::ClientMaterial(expected),
-                CorePrepareError::NativeRawSocks(CoreNativeRawSocksPrepareError::Endpoint(
-                    VlessRawPrepareError::TlsConfiguration(actual),
-                )),
-            )
-            | (
-                Self::ServerMaterial(expected),
-                CorePrepareError::NativeRawSocks(CoreNativeRawSocksPrepareError::InboundTls(actual)),
-            ) => expected == *actual,
+            ))) => true,
+            (Self::ServerMaterial(expected), Err(CorePrepareError::NativeRawSocks(
+                CoreNativeRawSocksPrepareError::InboundTls(actual),
+            ))) => expected == *actual,
             _ => false,
         }
     }
@@ -435,7 +411,7 @@ impl ExpectedPrepare {
 
 #[allow(
     clippy::too_many_lines,
-    reason = "Registered negative configuration variants retain their exact expected category together"
+    reason = "Registered configuration variants retain their expected categories together"
 )]
 fn configure_prepare_case(
     directory: &Path,
@@ -443,7 +419,7 @@ fn configure_prepare_case(
     selected: &str,
     client_address: SocketAddr,
     server_address: SocketAddr,
-) -> Result<(Value, bool, ExpectedPrepare), String> {
+) -> Result<(Value, ExpectedPrepare), String> {
     let is_server = selected.contains("server-") || selected == "prepare-mixed-inbounds";
     let mut config = if is_server {
         server_config(server_address, material)
@@ -463,10 +439,10 @@ fn configure_prepare_case(
                     "publicKeys": ["A".repeat(43)]
                 });
             }
-            // The body boundary must win before any attempt to load trust files.
+            // Supported body modes must still validate the configured trust anchors.
             config["outbound"][0]["security"]["settings"]["trust"] =
                 json!({"caCertFiles": [missing]});
-            ExpectedPrepare::ClientBody
+            ExpectedPrepare::ClientTrust
         }
         "prepare-server-vision" | "prepare-server-decryption" => {
             if selected.ends_with("vision") {
@@ -495,28 +471,18 @@ fn configure_prepare_case(
         "prepare-client-root-missing"
         | "prepare-client-root-empty"
         | "prepare-client-root-oversize" => {
-            let (path, expected) = if selected.ends_with("missing") {
-                (missing, RawTlsConfigError::MaterialRead)
+            let path = if selected.ends_with("missing") {
+                missing
             } else {
                 let path = directory.join("invalid-root.pem");
-                let bytes = if selected.ends_with("empty") {
-                    Vec::new()
-                } else {
-                    vec![b'x'; 1024 * 1024 + 1]
-                };
-                std::fs::write(&path, bytes).map_err(err)?;
-                (
-                    path,
-                    if selected.ends_with("empty") {
-                        RawTlsConfigError::EmptyMaterial
-                    } else {
-                        RawTlsConfigError::MaterialLimit
-                    },
-                )
+                let length = if selected.ends_with("empty") { 0 } else { 1024 * 1024 + 1 };
+                std::fs::write(&path, vec![b'x'; length]).map_err(err)?;
+                path
             };
             config["outbound"][0]["security"]["settings"]["trust"] =
                 json!({"caCertFiles": [path]});
-            ExpectedPrepare::ClientMaterial(expected)
+            // The unified trust verifier exposes one redacted initialization error.
+            ExpectedPrepare::ClientTrust
         }
         "prepare-server-key-missing" => {
             config["inbound"][0]["security"]["settings"]["certificates"][0]["keyFile"] =
@@ -557,13 +523,13 @@ fn configure_prepare_case(
         }
         _ => return Err("unregistered prepare edge".to_owned()),
     };
-    Ok((config, is_server, expected))
+    Ok((config, expected))
 }
 
-fn prepare_rejection(directory: &Path, material: &Material, selected: &str) -> Result<(), String> {
+fn check_preparation(directory: &Path, material: &Material, selected: &str) -> Result<(), String> {
     let (client_reservation, client_address) = listener()?;
     let (server_reservation, server_address) = listener()?;
-    let (config, _server, expected) = configure_prepare_case(
+    let (config, expected) = configure_prepare_case(
         directory,
         material,
         selected,
@@ -575,23 +541,31 @@ fn prepare_rejection(directory: &Path, material: &Material, selected: &str) -> R
         Arc::new(AllowAllSocketPolicy),
         PlatformNetworkCoverage::all(),
     );
-    let plan = parse_native_config_json(&config.to_string()).map_err(err)?;
-    let prepared = ConfiguredCoreInstanceBuilder::new(
-        plan,
-        FirstAddress,
-        platform.clone(),
-        policy(),
-    )
-    .prepare();
-    let failure = match prepared {
-        Ok(prepared) => {
-            drop(prepared);
-            return Err("out-of-scope TLS configuration was prepared".to_owned());
+    let prepare = |doc: &Value| {
+        let plan = parse_native_config_json(&doc.to_string()).map_err(err)?;
+        if matches!(expected, ExpectedPrepare::Mux)
+            && !matches!(plan.outbounds()[0].protocol(),
+                weneed_config_adapter::OutboundProtocolPlan::Vless(vless)
+                    if vless.multiplex().is_some_and(|mux| mux.enabled))
+        {
+            return Err("native multiplex setting was not compiled".to_owned());
         }
-        Err(error) => error,
+        Ok(ConfiguredCoreInstanceBuilder::new(
+            plan, FirstAddress, platform.clone(), policy(),
+        ).prepare())
     };
+    let result = prepare(&config)?;
+    if !expected.matches(&result) {
+        return Err(format!("unexpected preparation result: {result:?}"));
+    }
+    if matches!(expected, ExpectedPrepare::ClientTrust) {
+        let mut repaired = config.clone();
+        repaired["outbound"][0]["security"]["settings"]["trust"] =
+            json!({"caCertFiles": [material.root]});
+        prepare(&repaired)?.map_err(err)?;
+    }
+    let failure = result.err();
     let report = platform.report();
-    let dns = 0usize;
     zero_target(&client_reservation)?;
     zero_target(&server_reservation)?;
     drop(client_reservation);
@@ -599,11 +573,11 @@ fn prepare_rejection(directory: &Path, material: &Material, selected: &str) -> R
     drop(TcpListener::bind(client_address).map_err(err)?);
     drop(TcpListener::bind(server_address).map_err(err)?);
     let evidence = json!({"case":selected,"failure":format!("{failure:?}"),"platform":format!("{report:?}"),
-        "dns_calls":dns,"held_listener_ownership_retained":true,"listeners_rebound":true,"core_started":false});
+        "prepared":failure.is_none(),"held_listener_ownership_retained":true,"listeners_rebound":true,"core_started":false});
     save(&directory.join("observations.json"), &evidence)?;
-    if !expected.matches(&failure) || report != PlatformNetworkReport::default() || dns != 0 {
+    if report != PlatformNetworkReport::default() {
         return Err(format!(
-            "prepare failed at wrong boundary or had network effects: {failure:?}"
+            "configuration preparation had network effects: {report:?}"
         ));
     }
     save(

@@ -657,7 +657,7 @@ impl RawServerAsyncObserver {
     }
 
     pub fn task_joined(&self, result: Result<(), tokio::task::JoinError>) {
-        self.observe_join(result.as_ref().err());
+        self.observe_join(result.err().as_ref());
     }
 
     pub(crate) fn observe_join(&self, error: Option<&tokio::task::JoinError>) {

@@ -418,7 +418,8 @@ fn start_server(observation: SocketAddr) -> Result<CoreInstance, String> {
     let reservation = bind_local()?;
     let address = reservation.local_addr().map_err(failure)?;
     let config = json!({
-        "general": {"schema": {"major": 1, "minor": 0}},
+        // This fixture times immediate cancellation, excluding the configurable grace period.
+        "general": {"schema": {"major": 1, "minor": 0}, "lifecycle": {"shutdownDrainSecs": 0}},
         "inbound": [{
             "tag": "abnormal-server",
             "protocol": "vless",

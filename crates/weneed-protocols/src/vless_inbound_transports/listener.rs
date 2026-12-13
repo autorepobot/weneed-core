@@ -262,7 +262,9 @@ where
     let hs_timeout = dispatcher
         .inbound_handshake_timeout(Some(&prepared.tag))
         .unwrap_or_else(|| policy.handshake().timeout());
-    let Some(deadline) = admitted_at.checked_add(policy.establishment_timeout().max(hs_timeout))
+    // The handshake can have a shorter bound. It never extends the shared
+    // acceptance-to-dispatch budget used by TLS, DNS and the outbound dial.
+    let Some(deadline) = admitted_at.checked_add(policy.establishment_timeout())
     else {
         drop(handshake_guard);
         return Err(SocksSessionError::EstablishmentDeadlineOverflow.into());
@@ -319,7 +321,7 @@ where
                     Some(socket_local.ip()),
                     Some(socket_local),
                 ),
-                Some(deadline),
+                Some(admitted_at + hs_timeout.min(policy.establishment_timeout())),
                 cancellation,
             ))
             .await
@@ -383,7 +385,10 @@ where
                 .as_deref()
                 .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned());
             dispatch_vless_carrier(
-                tls_stream,
+                super::observation::ServerTlsIo {
+                    stream: tls_stream,
+                    observer: prepared.state.raw.clone(),
+                },
                 alpn.as_deref(),
                 VlessCarrierMeta {
                     outer_is_tls13_or_reality: outer_is_tls13,
@@ -429,10 +434,7 @@ where
             let capture = handshake_with_prefix(tcp, &wire_buf, admitted_at, hs_ctx);
             #[cfg(feature = "transport-grpc")]
             let handshake = if matches!(prepared.transport, VmessInboundTransport::Grpc { .. }) {
-                let Some(bound) = admitted_at.checked_add(policy.establishment_timeout()) else {
-                    return Err(SocksSessionError::EstablishmentDeadlineOverflow.into());
-                };
-                let Ok(result) = tokio::time::timeout_at(bound.into(), capture).await else {
+                let Ok(result) = tokio::time::timeout_at(deadline.into(), capture).await else {
                     prepared.state.raw.handshake_failure("gRPC REALITY absolute establishment deadline expired".into());
                     return Err(handshake_read_err(io::ErrorKind::TimedOut));
                 };

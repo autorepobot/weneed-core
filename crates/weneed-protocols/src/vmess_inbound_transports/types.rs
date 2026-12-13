@@ -566,7 +566,7 @@ impl VmessXhttpInbound {
             stop.clone(),
             state.as_ref().map_or(&cfg.raw_observer, |state| &state.raw),
         )?;
-        let lease = state.as_ref().map(|state| state.listener());
+        let lease = state.as_ref().map(crate::vless_inbound_transports::VlessInboundState::listener);
         Ok(Box::pin(async move {
             let _lease = lease;
             let result = crate::xhttp_h3_server::inbound::serve_listeners(started, &stop).await;

@@ -95,3 +95,45 @@ fn stopping_all_vless_slots_joins_parked_handshakes_without_stopping_core() {
     assert!(report.is_clean(), "{report:?}");
     assert!(!control.request_stop_vless_inbound(0));
 }
+
+#[test]
+fn panic_is_attributed_to_the_joined_slot_and_control_does_not_leak_state() {
+    let (plan, addresses) = prepared_pair();
+    let core = plan
+        .with_native_raw_test_fault(crate::core_host_raw_native::RawCoreTestFault::SessionPanic(
+            1,
+        ))
+        .start()
+        .unwrap();
+    let control = core.control();
+    let weak = Arc::downgrade(&lock_recover(&control.shared.state).vless[1].state);
+    let first = TcpStream::connect(addresses[1]).unwrap();
+    wait_for(&control, |c| {
+        c.native_vless_server_snapshots()[1].1.tasks_joined == 1
+    });
+    let snapshots = control.native_vless_server_snapshots();
+    assert_eq!(snapshots[0].1.tasks_started, 0);
+    let failed = &snapshots[1].1;
+    assert_eq!((failed.tasks_finished, failed.task_panics), (1, 1));
+    assert_eq!(
+        (failed.handshakes, failed.active, failed.session_tasks),
+        (0, 0, 0)
+    );
+    drop(first);
+    let sibling = TcpStream::connect(addresses[0]).unwrap();
+    wait_for(&control, |c| {
+        c.native_vless_server_snapshots()[0].1.active == 1
+    });
+    let report = core.shutdown().unwrap();
+    assert_eq!(report.native_raw_socks().unwrap().snapshot.task_panics, 1);
+    let Some(crate::VlessServerCoreReport::Group(group)) = report.native_vless_server() else {
+        panic!("missing per-inbound terminal report");
+    };
+    assert!(!group[0].failed);
+    assert!(group[1].failed);
+    drop((sibling, control));
+    assert!(
+        weak.upgrade().is_none(),
+        "cached reports must not retain the runtime state"
+    );
+}
