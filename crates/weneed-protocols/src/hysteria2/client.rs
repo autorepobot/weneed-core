@@ -529,10 +529,7 @@ impl Hysteria2OutboundEndpoint {
         );
         let transport = Arc::new(transport);
 
-        let Some(mem_guard) = self.inner.memory_budget.try_reserve(cost) else {
-            return Err(failure(Phase::Connect, Kind::Cancelled));
-        };
-        let _ = resources.window.set(mem_guard);
+        resources.reserve_window(&self.inner.memory_budget, cost).await?;
 
         let ech_attempt = match &self.inner.ech {
             Some(ech) => Some(

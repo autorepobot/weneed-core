@@ -263,6 +263,10 @@ struct NativeClient {
 
 impl NativeClient {
     fn new(server: &TestServer) -> Self {
+        Self::with_registry(server, ClientRegistry::new(4, 2))
+    }
+
+    fn with_registry(server: &TestServer, registry: ClientRegistry) -> Self {
         let cfg = serde_json::json!({
             "general":{"schema":{"major":1,"minor":0}},
             "inbound":[{"tag":"local","protocol":"socks","listen":{"address":"127.0.0.1","port":10801}}],
@@ -281,7 +285,7 @@ impl NativeClient {
         assert!(crate::xhttp_h1_outbound::Client::prepare(stream).is_err());
         assert!(crate::xhttp_h2_outbound::UploadPlan::prepare(stream).is_err());
         let counters = Arc::<RawCounters>::default();
-        let registry = Arc::new(ClientRegistry::new(4, 2));
+        let registry = Arc::new(registry);
         use rustls::pki_types::pem::PemObject as _;
         let mut roots = rustls::RootCertStore::empty();
         roots
@@ -461,17 +465,35 @@ async fn fresh_h3_session_after_idle_parent_close_uses_a_new_quic_connection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn h3_single_parent_can_redial_as_soon_as_the_peer_closes() {
+    exercise_h3_replacement(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turnover_shared_h3_redials_with_one_connection_window() {
+    exercise_h3_replacement(true).await;
+}
+
+async fn exercise_h3_replacement(tight: bool) {
     let close = ControlledClose {
         code: Some(0x100),
         response_finished: Arc::new(Notify::new()),
         release: Arc::new(Notify::new()),
     };
     let server = TestServer::start(Some(close.clone()), Some(b"two"));
-    let client = NativeClient::new(&server);
+    let budget = crate::quic_shared::QuicMemoryBudget::new(if tight { u64::MAX } else { 0 });
+    let client = NativeClient::with_registry(
+        &server,
+        ClientRegistry::new(4, 2).with_shared_memory_budget(Arc::clone(&budget)),
+    );
     let first = client.send(&[b"one"]).await;
     bounded("first H3 response", close.response_finished.notified())
         .await
         .unwrap();
+    let cost = budget.used_bytes();
+    assert!(cost > 0);
+    if tight {
+        budget.set_limit_bytes(cost);
+    }
     close.release.notify_one();
     bounded("H3 parent retirement", async {
         while client.registry.snapshot().active_connections() != 0 {
@@ -482,7 +504,11 @@ async fn h3_single_parent_can_redial_as_soon_as_the_peer_closes() {
     .unwrap();
     let second = client.send(&[b"two"]).await;
     assert_ne!(first, second);
+    if tight {
+        assert!(budget.used_bytes() <= cost);
+    }
     client.shutdown().await;
+    assert_eq!(budget.used_bytes(), 0);
     let end = client.registry.snapshot();
     assert!(end.peak_retiring_per_pool > 0);
     assert_eq!(end.connections_established, 2);

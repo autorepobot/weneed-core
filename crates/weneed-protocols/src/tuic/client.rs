@@ -888,10 +888,7 @@ impl TuicOutboundEndpoint {
         let cost = crate::vless_quic::configure_datagram_budget(&mut transport, cost, dgram_buf);
         let transport = Arc::new(transport);
 
-        let Some(mem_guard) = self.inner.memory_budget.try_reserve(cost) else {
-            return Err(failure(Phase::Connect, Kind::Cancelled));
-        };
-        let _ = resources.window.set(mem_guard);
+        resources.reserve_window(&self.inner.memory_budget, cost).await?;
 
         let ech_attempt = match &self.inner.ech {
             Some(ech) => Some(

@@ -19,6 +19,7 @@ use weneed_reality_server_flight::CancellationToken;
 use super::drivers::{Counters, Tasks};
 use super::prepare::Workers;
 use super::retirement::Retirement;
+use super::window::{WindowHandoffs, WindowSource};
 #[cfg(feature = "transport-xhttp-h3")]
 use super::prepare::Queue;
 use super::socket::{PacketProtection, Socket, UdpClientCarrier};
@@ -189,6 +190,7 @@ struct CapacityRequest {
     retry: Option<Box<crate::ech_client::PreparedAttempt>>,
     previous: Option<oneshot::Receiver<()>>,
     wait_window: Option<oneshot::Receiver<()>>,
+    tried_handoff: bool,
 }
 
 struct ParentFailure {
@@ -398,6 +400,14 @@ impl ClientRegistry {
         wait_for_pool: bool,
         request: &mut CapacityRequest,
     ) -> Result<Arc<Parent>, VlessRawFailure> {
+        // A closed connection can still own the last logical slot before its
+        // supervisor runs. Check for that exact replacement before admission.
+        if !self.has_window_room(client.memory_cost)
+            && request.granted.is_none()
+            && self.claim_replacement(client, dial, request)
+        {
+            return Err(failure(Phase::Connect, Kind::Io(io::ErrorKind::WouldBlock)));
+        }
         let mut capacity = self.try_capacity(request)?;
         let Some(ech) = &client.ech else {
             return self
@@ -661,6 +671,34 @@ impl ClientRegistry {
             Phase::Connect,
             &io::Error::other("QUIC memory limit exceeded"),
         ))
+    }
+
+    // A hint for choosing between reuse and opening a transport. The atomic
+    // reservation remains mandatory after every wake, even after a match.
+    fn has_window_room(&self, cost: u64) -> bool {
+        let limit = self.memory_budget.limit_bytes();
+        limit == 0 || cost.max(1) <= limit.saturating_sub(self.memory_budget.used_bytes())
+    }
+
+    fn claim_replacement(
+        &self,
+        client: &Client,
+        dial: &Dial<'_>,
+        request: &mut CapacityRequest,
+    ) -> bool {
+        // A replacement can follow one already closing parent. A failed ECH
+        // attempt has its own exclusive receipt and never takes this path.
+        if request.tried_handoff || request.retry.is_some() || request.previous.is_some() {
+            return false;
+        }
+        request.tried_handoff = true;
+        request.wait_window = client.windows.claim(
+            &self.memory_budget,
+            &self.tasks.counters,
+            client.memory_cost,
+            &ParentRoute::from(dial),
+        );
+        request.wait_window.is_some()
     }
 
     async fn start_with_config(
@@ -1120,6 +1158,12 @@ impl ClientRegistry {
             ParentSupervisorContext {
                 transport,
                 capacity,
+                window_source: client.windows.source(
+                    &self.memory_budget,
+                    &counters,
+                    client.memory_cost,
+                    || ParentRoute::from(dial),
+                ),
                 #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
                 memory_guard,
                 #[cfg(feature = "transport-xhttp-h3")]
@@ -1251,6 +1295,7 @@ struct ParentLaunchArgs<'a> {
 struct ParentSupervisorContext {
     transport: ParentTransport,
     capacity: ParentCapacity,
+    window_source: Option<WindowSource<ParentRoute>>,
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
     memory_guard: Option<crate::quic_shared::QuicMemoryGuard>,
     #[cfg(feature = "transport-xhttp-h3")]
@@ -1525,12 +1570,17 @@ async fn run_parent_supervisor(
     )
     .await;
     drop(socket);
+    let mut handoff = None;
     let (graceful, close_deadline, failed) = match result {
         Ok(connection) => {
             #[cfg(feature = "transport-xhttp-h3")]
             let (parent, driver) = build_established_parent(connection, &mut ctx, pool_limits);
             #[cfg(not(feature = "transport-xhttp-h3"))]
             let parent = build_established_parent(connection, &mut ctx);
+            handoff = ctx
+                .window_source
+                .take()
+                .map(|source| source.publish(&parent.conn));
             let _ = send.send(Ok(Arc::clone(&parent)));
             let graceful = supervise_established_parent(
                 &parent,
@@ -1542,6 +1592,9 @@ async fn run_parent_supervisor(
                 &ctx.stop,
             )
             .await;
+            if let Some(window) = &handoff {
+                window.retire();
+            }
             (graceful, parent.conn.close_deadline(), None)
         }
         Err(error) => (false, None, Some((send, error))),
@@ -1585,6 +1638,9 @@ async fn run_parent_supervisor(
     )
     .await;
     drop(window);
+    if let Some(handoff) = handoff {
+        handoff.released();
+    }
     if let Some(release) = release {
         let _ = release.send(());
     }
@@ -1662,6 +1718,7 @@ pub struct Client {
     name: String,
     protection: PacketProtection,
     parents: Mutex<Vec<Weak<Parent>>>,
+    windows: Arc<WindowHandoffs<ParentRoute>>,
     protocol: Protocol,
     #[cfg(feature = "transport-xhttp-h3")]
     native_xmux: Option<native_h3_xmux::NativeXmux>,
@@ -1682,6 +1739,25 @@ pub struct Dial<'a> {
     pub deadline: Instant,
     pub cancel: &'a CancellationToken,
     pub scope: Option<ResolverScope>,
+}
+
+#[derive(PartialEq)]
+struct ParentRoute {
+    remote: SocketAddr,
+    detour_domain: Option<weneed_routing_core::DomainName>,
+    source: Option<IpAddr>,
+    scope: Option<ResolverScope>,
+}
+
+impl From<&Dial<'_>> for ParentRoute {
+    fn from(dial: &Dial<'_>) -> Self {
+        Self {
+            remote: dial.remote,
+            detour_domain: dial.detour_domain.clone(),
+            source: dial.source,
+            scope: dial.scope,
+        }
+    }
 }
 
 #[cfg(feature = "transport-quic")]
@@ -1792,6 +1868,7 @@ impl Client {
             name: tls.server_name().to_owned(),
             protection,
             parents: Mutex::new(Vec::new()),
+            windows: Arc::default(),
             protocol: Protocol::Vless,
             #[cfg(feature = "transport-xhttp-h3")]
             native_xmux: None,
@@ -1873,6 +1950,7 @@ impl Client {
             name,
             protection: PacketProtection::unwrapped(),
             parents: Mutex::new(Vec::new()),
+            windows: Arc::default(),
             protocol: Protocol::Http3,
             native_xmux: None,
             hopping: None,
@@ -2093,8 +2171,11 @@ impl Client {
                 drop(parents);
                 request.granted = Some(registry.wait_transport(live).await?);
                 parents = self.parent_list().lock().await;
-            } else if let Some(released) = request.wait_window.take() {
+            } else if let Some(released) = request.wait_window.take()
+                && result.is_err()
+            {
                 drop(parents);
+                registry.tasks.counters.retirement_waits.fetch_add(1, Relaxed);
                 // during_establishment bounds this wait by the original dial
                 // deadline, cancellation, scope invalidation and shutdown.
                 released
@@ -2177,7 +2258,9 @@ impl Client {
             .filter_map(|parent| parent.available_flows(admission).map(|flows| (flows, parent)))
             .collect::<Vec<_>>();
         reusable.sort_by_key(|(flows, _)| *flows);
-        if (reusable.is_empty() || registry.capacity.available_permits() != 0)
+        if (reusable.is_empty()
+            || (registry.capacity.available_permits() != 0
+                && registry.has_window_room(self.memory_cost)))
             && xmux.prefer_new(reusable.first().map(|(flows, _)| *flows))?
         {
             match registry.start(dial, self, false, request).await {
@@ -2510,6 +2593,7 @@ impl PreparedDnsQuic {
             name: self.name.clone(),
             protection: PacketProtection::unwrapped(),
             parents: Mutex::new(Vec::new()),
+            windows: Arc::default(),
             protocol: self.protocol,
             #[cfg(feature = "transport-xhttp-h3")]
             native_xmux: None,

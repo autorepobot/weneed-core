@@ -116,6 +116,7 @@ fn pair_with_alpn(alpn: &[u8]) -> (Client, quinn::Endpoint, Arc<Tasks>) {
         name: NAME.to_owned(),
         protection: PacketProtection::new(plan.quic().unwrap()),
         parents: Mutex::new(Vec::new()),
+        windows: Arc::default(),
         protocol: Protocol::Vless,
         #[cfg(feature = "transport-xhttp-h3")]
         native_xmux: None,
@@ -177,13 +178,24 @@ async fn exchange(client: &mut Stream, server: &mut Stream) {
 #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
 #[tokio::test]
 async fn peer_close_evicts_only_its_own_pooled_session_without_another_lookup() {
+    exercise_pooled_replacement(2).await;
+}
+
+#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+#[tokio::test]
+async fn turnover_pooled_session_can_replace_a_closed_peer_under_one_window() {
+    exercise_pooled_replacement(1).await;
+}
+
+#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+async fn exercise_pooled_replacement(windows: u64) {
     use crate::quic_shared::QuicMemoryBudget;
     use crate::vless_quic::pool::{SessionIo, SessionPool};
 
     let (client, endpoint, tasks) = pair();
     let pool = SessionPool::new();
     let authority = NetworkAuthority::default();
-    let memory = QuicMemoryBudget::new(2);
+    let memory = QuicMemoryBudget::new(windows);
     let cancel = CancellationToken::new();
     let remote = endpoint.local_addr().unwrap();
     let dial = async || {
@@ -191,13 +203,13 @@ async fn peer_close_evicts_only_its_own_pooled_session_without_another_lookup() 
         let lease = authority
             .commit_candidate(authority.begin_candidate().unwrap())
             .unwrap();
-        let guard = memory.try_reserve(1).unwrap();
+        let budget = Arc::clone(&memory);
         let acquire = pool.acquire(
             Instant::now() + DRAIN,
             &cancel,
             |_| None,
             move |drivers, resources| async move {
-                resources.window.set(guard).unwrap();
+                resources.reserve_window(&budget, 1).await?;
                 let socket = UdpSocket::bind((HOST, 0)).unwrap();
                 let endpoint =
                     quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, drivers)
@@ -224,10 +236,17 @@ async fn peer_close_evicts_only_its_own_pooled_session_without_another_lookup() 
     };
     tokio::time::timeout(ROUND_TRIP, async {
         let (old, first) = dial().await;
+        if windows == 1 {
+            first.close(0u32.into(), b"");
+            old.closed().await;
+        }
         let (new, second) = dial().await;
+        assert!(memory.used_bytes() <= windows);
         let weak = Arc::downgrade(&old);
         drop(old);
-        first.close(0u32.into(), b"");
+        if windows == 2 {
+            first.close(0u32.into(), b"");
+        }
         while weak.strong_count() != 0 || memory.used_bytes() != 1 {
             tokio::task::yield_now().await;
         }
@@ -340,7 +359,8 @@ async fn ech_cancelled_during_admission_or_handshake_releases_the_gate() {
 #[tokio::test]
 async fn window_budget_outlives_the_parent_until_driver_completion() {
     tokio::time::timeout(ROUND_TRIP, async {
-        let (client, server, server_tasks) = pair();
+        let (mut client, server, server_tasks) = pair();
+        client.memory_cost = 8;
         let registry = ClientRegistry::new(2, 1).with_memory_budget(8);
         let platform = PlatformNetwork::default();
         let authority = platform.network_authority();
@@ -407,7 +427,10 @@ async fn window_budget_outlives_the_parent_until_driver_completion() {
         let mut unrelated = CapacityRequest::default();
         assert!(registry.reserve_window(8, &mut unrelated).is_err());
         assert!(unrelated.wait_window.is_none());
+        let receipt = check_turnover_while_driver_is_parked(&client, &registry, &dial).await;
         release.send(()).unwrap();
+        receipt.await.unwrap();
+        assert_eq!(registry.memory_budget.used_bytes(), 0);
         registry.shutdown(DRAIN).await;
         assert_eq!(registry.memory_budget.used_bytes(), 0);
         assert!(registry.snapshot().clean());
@@ -425,6 +448,60 @@ async fn window_budget_outlives_the_parent_until_driver_completion() {
     })
     .await
     .unwrap();
+}
+
+async fn check_turnover_while_driver_is_parked(
+    client: &Client,
+    registry: &ClientRegistry,
+    dial: &Dial<'_>,
+) -> oneshot::Receiver<()> {
+    let claim = |client: &Client, dial: &Dial<'_>| {
+        let mut request = CapacityRequest::default();
+        assert!(!registry.has_window_room(client.memory_cost));
+        registry.claim_replacement(client, dial, &mut request);
+        request.wait_window
+    };
+    let mut other_route = Dial {
+        platform: dial.platform,
+        remote: dial.remote,
+        detour_domain: None,
+        source: Some(HOST.into()),
+        deadline: dial.deadline,
+        cancel: dial.cancel,
+        scope: dial.scope,
+    };
+    assert!(claim(client, &other_route).is_none());
+    let stranger = ClientRegistry::new(2, 1)
+        .with_shared_memory_budget(Arc::clone(&registry.memory_budget));
+    assert!(!stranger.claim_replacement(client, dial, &mut CapacityRequest::default()));
+    other_route.source = None;
+    registry.memory_budget.set_limit_bytes(4);
+    assert!(claim(client, dial).is_none());
+    registry.memory_budget.set_limit_bytes(8);
+
+    let interrupt = CancellationToken::new();
+    other_route.cancel = &interrupt;
+    let mut waiting = Box::pin(client.dial(registry, &other_route));
+    tokio::select! {
+        biased;
+        _ = &mut waiting => panic!("replacement escaped a live driver"),
+        () = async {
+            while registry.snapshot().retirement_waits == 0 {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    assert!(client.parent_list().try_lock().is_ok());
+    assert_eq!(registry.capacity.available_permits(), 1);
+    assert_eq!(registry.live_capacity.available_permits(), 2);
+    assert_eq!(registry.memory_budget.used_bytes(), 8);
+    assert!(claim(client, dial).is_none(), "two waiters claimed one window");
+    interrupt.cancel();
+    assert_eq!(waiting.await.err().unwrap().kind, Kind::Cancelled);
+    let mut next = claim(client, dial).expect("cancelled claimant kept the receipt");
+    assert_eq!(next.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    assert!(registry.memory_budget.try_reserve(1).is_none());
+    next
 }
 
 #[tokio::test]
@@ -510,10 +587,28 @@ async fn failed_handshake_waiting_for_h3_settings_releases_the_window_after_clea
 
 #[tokio::test]
 async fn reconnect_after_close_respects_two_transport_slots() {
+    exercise_reconnect(2, 2).await;
+}
+
+#[tokio::test]
+async fn turnover_replaces_a_closed_parent_with_only_one_window() {
+    exercise_reconnect(2, 1).await;
+}
+
+#[tokio::test]
+async fn turnover_observes_close_before_the_last_live_slot_is_returned() {
+    exercise_reconnect(1, 1).await;
+}
+
+async fn exercise_reconnect(slots: usize, windows: u64) {
     tokio::time::timeout(ROUND_TRIP, async {
         let (mut client, endpoint, tasks) = pair();
         client.memory_cost = 8 * 1024 * 1024;
-        let registry = ClientRegistry::new(2, 1).with_memory_budget(2 * client.memory_cost);
+        if windows == 1 {
+            client.max_streams_per_connection = 1;
+        }
+        let budget = windows * client.memory_cost;
+        let registry = ClientRegistry::new(slots, 1).with_memory_budget(budget);
         let platform = PlatformNetwork::default();
         let cancel = CancellationToken::new();
         let remote = endpoint.local_addr().unwrap();
@@ -536,6 +631,12 @@ async fn reconnect_after_close_respects_two_transport_slots() {
             .unwrap();
             let mut stream = ready.stream;
             let mut peer = accept_stream(&mut stream, &upstream).await;
+            if windows == 1 && slots == 2 && sequence == 0 {
+                let denied = client.dial(&registry, &dial).await.err().unwrap();
+                assert_eq!(denied.kind, Kind::Io(io::ErrorKind::Other));
+                assert_eq!(registry.snapshot().retirement_waits, 0);
+                assert!(upstream.close_reason().is_none());
+            }
             exchange(&mut stream, &mut peer).await;
             if sequence != 0 {
                 times.push(started.elapsed().as_micros());
@@ -548,20 +649,26 @@ async fn reconnect_after_close_respects_two_transport_slots() {
             read.unwrap();
             assert_eq!(received, block);
             let snapshot = registry.snapshot();
-            assert!(snapshot.connections <= 2);
+            assert!(snapshot.connections <= slots);
+            assert!(registry.memory_budget.used_bytes() <= budget);
             assert_eq!(snapshot.connections_established, usize::from(sequence) + 1);
             ports.insert(u16::try_from(snapshot.last_local_port).unwrap());
             let Stream {
                 _reservation: active,
                 ..
             } = &stream;
-            active
-                .as_ref()
-                .unwrap()
-                .connection()
-                .close(0u32.into(), b"");
+            let conn = active.as_ref().unwrap().connection();
+            if windows == 1 && sequence % 2 == 1 {
+                upstream.close(0u32.into(), b"");
+                conn.closed().await;
+            } else {
+                conn.close(0u32.into(), b"");
+            }
             drop((stream, peer, upstream));
-            while registry.snapshot().active_connections() != 0 {
+            // Also exercise the interval before the supervisor observes close.
+            while (windows == 2 || sequence % 3 == 0)
+                && registry.snapshot().active_connections() != 0
+            {
                 tokio::task::yield_now().await;
             }
         }
@@ -569,8 +676,8 @@ async fn reconnect_after_close_respects_two_transport_slots() {
         let terminal = registry.snapshot();
         assert!(terminal.clean(), "{terminal:?}");
         assert_eq!(registry.memory_budget.used_bytes(), 0);
-        assert_eq!(registry.capacity.available_permits(), 2);
-        assert_eq!(registry.live_capacity.available_permits(), 2);
+        assert_eq!(registry.capacity.available_permits(), slots);
+        assert_eq!(registry.live_capacity.available_permits(), slots);
         for port in ports {
             drop(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap());
         }
@@ -1144,6 +1251,7 @@ async fn quic_reports_late_protect_and_joins_it_before_stop_returns() {
             name: client.name.clone(),
             protection: client.protection.clone(),
             parents: Mutex::new(Vec::new()),
+            windows: Arc::default(),
             protocol: Protocol::Vless,
             #[cfg(feature = "transport-xhttp-h3")]
             native_xmux: None,

@@ -13,9 +13,10 @@ use weneed_reality_server_flight::CancellationToken;
 
 use super::drivers::{Counters, QuicTransportSnapshot, Tasks};
 use super::retirement::Retirement;
+use super::window::{WindowHandoffs, WindowSource};
 use crate::PathLease;
 use crate::network_causal::NetworkOwnerKind;
-use crate::quic_shared::{HoppingUdpSocket, QuicMemoryGuard};
+use crate::quic_shared::{HoppingUdpSocket, QuicMemoryBudget, QuicMemoryGuard};
 use crate::vless_raw_state::{
     VlessRawFailure as Failure, VlessRawFailureKind as Kind, VlessRawPhase as Phase,
 };
@@ -54,6 +55,7 @@ struct Drain {
 
 pub(crate) struct SessionPool<S> {
     sessions: Mutex<Vec<Arc<S>>>,
+    windows: Arc<WindowHandoffs<()>>,
     dial: Arc<AsyncMutex<()>>,
     supervisors: Tasks,
     shutdown: AsyncMutex<Option<Drain>>,
@@ -67,17 +69,50 @@ struct DriverGuard(Arc<Tasks>);
 /// pre-authentication tasks or refund a live driver's window reservation.
 pub(crate) struct SessionResources {
     pub(crate) aux: Arc<Tasks>,
+    windows: Arc<WindowHandoffs<()>>,
+    // Keep the reservation accessible to connection observers through auth.
     pub(crate) window: OnceLock<QuicMemoryGuard>,
+    window_source: Mutex<Option<WindowSource<()>>>,
     pub(crate) hopper: OnceLock<Arc<HoppingUdpSocket>>,
 }
 
 impl SessionResources {
-    fn new(counters: &Arc<Counters>) -> Arc<Self> {
+    fn new(counters: &Arc<Counters>, windows: &Arc<WindowHandoffs<()>>) -> Arc<Self> {
         Arc::new(Self {
             aux: Arc::new(Tasks::new(Arc::clone(counters))),
+            windows: Arc::clone(windows),
             window: OnceLock::new(),
+            window_source: Mutex::default(),
             hopper: OnceLock::new(),
         })
+    }
+
+    fn window_source(&self) -> MutexGuard<'_, Option<WindowSource<()>>> {
+        self.window_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) async fn reserve_window(
+        &self,
+        budget: &Arc<QuicMemoryBudget>,
+        cost: u64,
+    ) -> Result<(), Failure> {
+        let counters = &self.aux.counters;
+        // Attempt::publish bounds this one wait by the existing deadline,
+        // stop token, caller lifetime and cancellation. Hits bypass it.
+        if let Some(released) = self.windows.claim(budget, counters, cost, &()) {
+            counters.retirement_waits.fetch_add(1, Relaxed);
+            released.await.map_err(|_| failure(Kind::Cancelled))?;
+        }
+        let guard = budget
+            .try_reserve(cost)
+            .ok_or_else(|| failure(Kind::Cancelled))?;
+        self.window.set(guard).map_err(|_| failure(Kind::Internal))?;
+        if let Some(source) = self.windows.source(budget, counters, cost, || ()) {
+            *self.window_source() = Some(source);
+        }
+        Ok(())
     }
 
     fn stop_hopping(&self) {
@@ -106,6 +141,7 @@ impl<S: Send + Sync + 'static> SessionPool<S> {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             sessions: Mutex::new(Vec::new()),
+            windows: Arc::default(),
             dial: Arc::new(AsyncMutex::new(())),
             supervisors: Tasks::new(Arc::new(Counters::default())),
             shutdown: AsyncMutex::new(None),
@@ -193,7 +229,7 @@ impl<S: Send + Sync + 'static> SessionPool<S> {
                 cancel: cancel.clone(),
                 deadline,
                 shutdown: Arc::clone(&self.deadline),
-                resources: SessionResources::new(&self.supervisors.counters),
+                resources: SessionResources::new(&self.supervisors.counters, &self.windows),
                 drivers: DriverGuard(Arc::new(Tasks::new(Arc::clone(&self.supervisors.counters)))),
             };
             self.supervisors.spawn(async move {
@@ -202,10 +238,18 @@ impl<S: Send + Sync + 'static> SessionPool<S> {
                     Arc::clone(&attempt.resources),
                 );
                 if let Some((attempt, io, session)) = attempt.publish(future, tx).await {
+                    let handoff = attempt
+                        .resources
+                        .window_source()
+                        .take()
+                        .map(|source| source.publish(&io.conn));
                     drop(permit);
                     let pool = attempt.pool;
                     drop(attempt.cancel);
                     io.run(&attempt.drivers.0, &attempt.stop, &attempt.shutdown, || {
+                        if let Some(handoff) = &handoff {
+                            handoff.retire();
+                        }
                         // The peer may close without another lookup. Evict only
                         // this entry and let existing readers keep their Arcs.
                         if let (Some(pool), Some(closed)) = (pool.upgrade(), session.upgrade()) {
@@ -213,6 +257,15 @@ impl<S: Send + Sync + 'static> SessionPool<S> {
                         }
                     })
                     .await;
+                    // SessionIo has now joined the drivers. An unexpected
+                    // extra owner must cancel the receipt instead of reporting
+                    // a release while the reservation is still charged.
+                    if let Some(handoff) = handoff
+                        && let Some(resources) = Arc::into_inner(attempt.resources)
+                    {
+                        drop(resources);
+                        handoff.released();
+                    }
                 }
             });
         }

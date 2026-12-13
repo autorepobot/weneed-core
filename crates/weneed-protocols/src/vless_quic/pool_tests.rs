@@ -199,8 +199,26 @@ async fn auxiliary_children_finish_before_driver_and_failure_reply() {
 }
 
 #[tokio::test]
+async fn turnover_session_window_remains_observable_until_its_last_owner_exits() {
+    let counters = Arc::new(Counters::default());
+    let windows = Arc::default();
+    let resources = SessionResources::new(&counters, &windows);
+    let budget = QuicMemoryBudget::new(16);
+    resources.reserve_window(&budget, 8).await.unwrap();
+    let guard = resources.window.get().unwrap();
+    let observer = Arc::clone(&resources);
+    assert!(std::ptr::eq(guard, observer.window.get().unwrap()));
+    assert!(resources.reserve_window(&budget, 8).await.is_err());
+    assert_eq!(budget.used_bytes(), 8);
+    assert!(Arc::into_inner(resources).is_none());
+    assert_eq!(budget.used_bytes(), 8);
+    drop(observer);
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[tokio::test]
 async fn auxiliary_shutdown_rejects_late_children_and_counts_panic_once() {
-    let resources = SessionResources::new(&Arc::new(Counters::default()));
+    let resources = SessionResources::new(&Arc::new(Counters::default()), &Arc::default());
     let (tx, rx) = oneshot::channel();
     resources.aux.spawn(async move {
         tx.send(()).unwrap();

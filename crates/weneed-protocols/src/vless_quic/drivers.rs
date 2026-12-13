@@ -57,7 +57,7 @@ pub struct QuicTransportSnapshot {
     pub retiring_connections: usize,
     /// Highest simultaneous retirement count in any single registry or pool.
     pub peak_retiring_per_pool: usize,
-    /// Dial attempts waiting for a retiring parent's transport slot.
+    /// Waits for a retiring parent's transport slot or window release.
     pub retirement_waits: usize,
     pub connections_established: usize,
     pub streams: usize,

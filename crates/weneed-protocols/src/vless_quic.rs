@@ -23,6 +23,7 @@ mod retirement;
 #[cfg(feature = "transport-quic")]
 pub mod server;
 pub mod socket;
+mod window;
 
 pub use drivers::QuicTransportSnapshot;
 pub(crate) use drivers::ListenerDrivers;
