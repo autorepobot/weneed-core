@@ -136,6 +136,7 @@ struct EchoStats {
     stop: AtomicBool,
     hits: AtomicUsize,
     replies: AtomicUsize,
+    windows_connreset: AtomicUsize,
     failure: OnceLock<String>,
 }
 
@@ -148,9 +149,9 @@ struct EchoUdpServer {
 impl EchoUdpServer {
     fn start(bind_ip: IpAddr) -> Self {
         let socket = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).unwrap());
-        socket
-            .set_read_timeout(Some(Duration::from_millis(25)))
-            .unwrap();
+        // On Windows a datagram can be lost at the end of a timed recv_from;
+        // keep polling non-blocking and wake the thread explicitly on stop.
+        socket.set_nonblocking(true).unwrap();
         let sock = Arc::clone(&socket);
         let stats = Arc::new(EchoStats::default());
         let worker = Arc::clone(&stats);
@@ -164,7 +165,12 @@ impl EchoUdpServer {
                 match sock.recv_from(&mut buf) {
                     Ok((n, peer)) => {
                         worker.hits.fetch_add(1, Ordering::AcqRel);
-                        let sent = sock.send_to(&buf[..n], peer);
+                        let sent = loop {
+                            match sock.send_to(&buf[..n], peer) {
+                                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                                other => break other,
+                            }
+                        };
                         if !matches!(sent, Ok(len) if len == n) {
                             let _ = worker
                                 .failure
@@ -173,13 +179,22 @@ impl EchoUdpServer {
                         }
                         worker.replies.fetch_add(1, Ordering::Release);
                     }
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::WouldBlock
-                                | io::ErrorKind::TimedOut
-                                | io::ErrorKind::Interrupted
-                        ) => {}
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::park_timeout(Duration::from_millis(1));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) if cfg!(windows) && err.raw_os_error() == Some(10054) => {
+                        let replies = worker.replies.load(Ordering::Acquire);
+                        let resets = worker.windows_connreset.load(Ordering::Acquire);
+                        if replies > 0 && resets < replies {
+                            worker.windows_connreset.fetch_add(1, Ordering::AcqRel);
+                        } else {
+                            let _ = worker.failure.set(format!(
+                                "unexpected Windows WSAECONNRESET(10054): {err:?}, replies={replies}, resets={resets}"
+                            ));
+                            break;
+                        }
+                    }
                     Err(err) => {
                         let _ = worker.failure.set(format!("recv_from: {err:?}"));
                         break;
@@ -204,7 +219,12 @@ impl EchoUdpServer {
 
     fn stop_and_join(&mut self) -> thread::Result<()> {
         self.stats.stop.store(true, Ordering::Release);
-        self.handle.take().map_or(Ok(()), thread::JoinHandle::join)
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            handle.join()
+        } else {
+            Ok(())
+        }
     }
 
     fn finish_single_echo(&mut self) {
