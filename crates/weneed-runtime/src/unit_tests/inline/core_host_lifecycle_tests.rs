@@ -2129,17 +2129,9 @@ fn shutdown_drain_secs_rejects_new_connections_and_drains_inflight_sessions() {
         }
     });
 
-    let reserve_port = || -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
-
     let start_native_core = |drain_secs: u64| -> (CoreInstance, SocketAddr, SocketAddr) {
-        let api_port = reserve_port();
-        let socks_port = reserve_port();
+        let api_port = crate::test_ports::free_v4_tcp_port();
+        let socks_port = crate::test_ports::free_v4_tcp_port();
         let cfg_json = serde_json::json!({
             "general": {
                 "schema": {"major": 1, "minor": 0},

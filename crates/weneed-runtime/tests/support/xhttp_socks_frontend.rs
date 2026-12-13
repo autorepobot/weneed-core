@@ -78,7 +78,7 @@ fn password_fragmentation_and_combined_pipeline_preserve_one_native_xhttp_sessio
         let (peer, address) = super::duplex::server(version);
         for combined in [false, true] {
             let (echo, delivered, target) = super::duplex::target(false);
-            let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
             let socks = reservation.local_addr().unwrap();
             let mut cfg = super::duplex::client(version, address, socks);
             credentials(&mut cfg);
@@ -172,7 +172,7 @@ fn auth_command_and_route_rejections_never_submit_a_prefix_or_dial() {
     for version in ["h1", "h2"] {
         let sentinel = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         sentinel.set_nonblocking(true).unwrap();
-        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
         let socks = reservation.local_addr().unwrap();
         let mut cfg = super::duplex::client(version, sentinel.local_addr().unwrap(), socks);
         credentials(&mut cfg);
@@ -293,7 +293,7 @@ fn xhttp_socks_reset_after_bidirectional_data_retires_only_the_failed_session() 
     };
     for version in ["h1", "h2"] {
         let (peer, address) = super::duplex::server(version);
-        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
         let socks = reservation.local_addr().unwrap();
         let prepared = prepare_core(&super::duplex::client(version, address, socks));
         drop(reservation);
@@ -373,7 +373,7 @@ fn refused_physical_xhttp_connection_keeps_the_socks_prefix_local() {
     for version in ["h1", "h2"] {
         let remote = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = remote.local_addr().unwrap();
-        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
         let socks = reservation.local_addr().unwrap();
         let mut cfg = super::duplex::client(version, address, socks);
         cfg["general"]["connectionPolicy"] =
@@ -440,7 +440,7 @@ fn xhttp_establishment_deadline_remains_anchored_to_socks_admission() {
     for version in ["h1", "h2"] {
         let remote = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = remote.local_addr().unwrap();
-        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
         let socks = reservation.local_addr().unwrap();
         let mut cfg = super::duplex::client(version, address, socks);
         cfg["outbound"][0]["security"] =
@@ -528,7 +528,7 @@ async fn an_unknown_vless_account_after_socks_success_never_emits_a_second_reply
             Err(DialError::new("unverified account attempted a target dial"))
         }
     }
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks = reservation.local_addr().unwrap();
     let mut cfg = config(socks, &json!({"uuid":UUID}));
     let template = parse_native_config_json(&cfg.to_string()).unwrap();

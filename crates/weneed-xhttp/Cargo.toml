@@ -14,6 +14,7 @@ default = []
 test-support = ["weneed-platform-net/test-support", "weneed-tls-certs/test-support", "dep:rcgen", "dep:serde_json"]
 transport-ws = ["experimental-vless-raw-async", "weneed-platform-net/transport-ws"]
 transport-httpupgrade = ["experimental-vless-raw-async", "weneed-platform-net/transport-httpupgrade"]
+transport-legacy-http = ["experimental-vless-raw-async", "weneed-platform-net/transport-legacy-http"]
 transport-grpc = ["experimental-vless-raw-async", "weneed-platform-net/transport-grpc"]
 transport-mkcp = ["experimental-vless-raw-async", "weneed-platform-net/transport-mkcp"]
 transport-quic = [

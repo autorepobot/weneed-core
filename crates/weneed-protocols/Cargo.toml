@@ -42,6 +42,7 @@ transport-grpc = [
 transport-legacy-http = [
     "experimental-vless-raw-async",
     "weneed-platform-net/transport-legacy-http",
+    "weneed-xhttp/transport-legacy-http",
 ]
 transport-xhttp = [
     "experimental-vless-raw-async",

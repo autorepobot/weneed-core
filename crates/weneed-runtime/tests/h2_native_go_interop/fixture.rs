@@ -234,7 +234,7 @@ fn start_sync_core(
     mode: &str,
     server_address: SocketAddr,
 ) -> Result<(CoreInstance, SocketAddr), String> {
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     let socks_address = socks_reservation.local_addr().map_err(display_error)?;
     let plan = parse_native_config_json(&client_json(mode, socks_address, server_address))
         .map_err(display_error)?;
@@ -257,7 +257,7 @@ fn start_native_core(
     mode: &str,
     server_address: SocketAddr,
 ) -> Result<(CoreInstance, SocketAddr), String> {
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     let socks_address = socks_reservation.local_addr().map_err(display_error)?;
     let plan = parse_native_config_json(&client_json(mode, socks_address, server_address))
         .map_err(display_error)?;
@@ -530,7 +530,7 @@ fn run_selected(peer: Peer, mode: &str, execution: Execution) -> Result<(), Stri
     let observation_address = observation.address;
     let target = spawn_process_target(&dir, started)?;
     let target_address = target.address();
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     let server_address = reservation.local_addr().map_err(display_error)?;
     let config_path = dir.join("server.json");
     write_server_config(&config_path, mode, server_address, observation_address)?;

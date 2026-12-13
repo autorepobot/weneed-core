@@ -59,11 +59,7 @@ impl Drop for TempDirGuard {
 }
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 fn encode_pem(label: &str, der: &[u8]) -> String {
@@ -115,11 +111,11 @@ struct EchoTcpServer {
 
 impl EchoTcpServer {
     fn start() -> Self {
-        Self::start_on(Ipv4Addr::LOCALHOST, 0)
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        Self::from_listener(Ipv4Addr::LOCALHOST, listener)
     }
 
-    fn start_on(bind_ip: Ipv4Addr, port: u16) -> Self {
-        let listener = TcpListener::bind((bind_ip, port)).unwrap();
+    fn from_listener(bind_ip: Ipv4Addr, listener: TcpListener) -> Self {
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -509,15 +505,16 @@ fn direct_outbound_tfo_multi_ip_happy_eyeballs_races_past_dead_primary() {
     // Reserve an unused port on 127.0.0.1 (dead primary) and bind the live echo server on
     // 127.0.0.2 with that exact port so Happy Eyeballs races [127.0.0.1:port, 127.0.0.2:port].
     let secondary_ip = Ipv4Addr::new(127, 0, 0, 2);
-    let (echo, target_port) = loop {
-        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        if TcpListener::bind((secondary_ip, port)).is_ok() {
-            let server = EchoTcpServer::start_on(secondary_ip, port);
-            break (server, port);
-        }
-    };
+    let (_primary, echo) = (0..128)
+        .find_map(|_| {
+            let primary = tokio::net::TcpSocket::new_v4().unwrap();
+            primary.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            let port = primary.local_addr().unwrap().port();
+            let listener = TcpListener::bind((secondary_ip, port)).ok()?;
+            Some((primary, EchoTcpServer::from_listener(secondary_ip, listener)))
+        })
+        .expect("no port available on both loopback addresses");
+    let target_port = echo.port;
     let socks_port = free_v4_port();
     let domain = "tfo-he.loopback.test";
 

@@ -555,7 +555,7 @@ fn artifact_dir() -> PathBuf {
 }
 
 fn reserve_local_address() -> Result<SocketAddr, String> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let listener = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     listener.local_addr().map_err(display_error)
 }
 

@@ -29,6 +29,8 @@ pub(super) struct Counters {
     pub(super) connected: AtomicUsize,
     pub(super) streams: AtomicUsize,
     pub(super) opened: AtomicUsize,
+    #[cfg(all(feature = "transport-xhttp-h3", feature = "test-support"))]
+    pub(super) h3_get_attempts: AtomicUsize,
     pub(super) last_local_port: AtomicUsize,
     pub(super) workers_started: AtomicUsize,
     pub(super) workers_joined: AtomicUsize,

@@ -59,11 +59,7 @@ impl Drop for TempDirGuard {
 }
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 fn pem_encode(label: &str, der: &[u8]) -> String {
@@ -264,6 +260,9 @@ impl Drop for EchoTcpServer {
     }
 }
 
+const FALLBACK_REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: real.d32a.test\r\n\r\n";
+const FALLBACK_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+
 struct CamouflageTlsServer {
     port: u16,
     hits: Arc<AtomicUsize>,
@@ -312,15 +311,11 @@ impl CamouflageTlsServer {
                                     return;
                                 };
                                 let mut tls = StreamOwned::new(conn, stream);
-                                let mut buf = [0u8; 1024];
-                                if let Ok(n) = tls.read(&mut buf)
-                                    && n > 0
-                                    && buf[..n].starts_with(b"GET ")
+                                let mut buf = [0; FALLBACK_REQUEST.len()];
+                                if tls.read_exact(&mut buf).is_ok() && buf == FALLBACK_REQUEST
                                 {
                                     hits_flag.fetch_add(1, Ordering::AcqRel);
-                                    let _ = tls.write_all(
-                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK",
-                                    );
+                                    let _ = tls.write_all(FALLBACK_RESPONSE);
                                     let _ = tls.flush();
                                 }
                             }));
@@ -590,16 +585,9 @@ fn public_reality_authenticated_vs_fallback_keylog_zero_leak_e2e() {
         )
         .unwrap();
         let mut tls = StreamOwned::new(conn, tcp);
-        if tls
-            .write_all(b"GET / HTTP/1.1\r\nHost: real.d32a.test\r\n\r\n")
-            .is_ok()
-            && tls.flush().is_ok()
-        {
-            let mut rsp = vec![0u8; 64];
-            if let Ok(n) = tls.read(&mut rsp)
-                && n > 0
-                && rsp[..n].starts_with(b"HTTP/1.1 200 OK")
-            {
+        if tls.write_all(FALLBACK_REQUEST).is_ok() && tls.flush().is_ok() {
+            let mut rsp = [0; FALLBACK_RESPONSE.len()];
+            if tls.read_exact(&mut rsp).is_ok() && rsp == FALLBACK_RESPONSE {
                 fallback_ok = true;
                 break;
             }

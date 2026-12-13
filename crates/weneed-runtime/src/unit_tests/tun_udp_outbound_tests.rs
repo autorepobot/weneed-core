@@ -424,9 +424,10 @@ async fn authority_stop_wakes_waiting_raw_receive() {
 
 #[tokio::test]
 async fn raw_proxy_failure_and_pre_cancel_create_no_retained_lease() {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let server = listener.local_addr().unwrap();
-    drop(listener);
+    // Keep the port bound without listening so another test cannot accept this dial.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let server = socket.local_addr().unwrap();
     let network = platform();
     let authority = network.network_authority().clone();
     let audit = network.clone();

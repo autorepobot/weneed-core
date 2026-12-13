@@ -9,7 +9,7 @@
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,20 +52,12 @@ impl Drop for TempDirGuard {
 }
 
 fn free_v4_tcp_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 #[cfg(feature = "transport-mkcp")]
 fn free_v4_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_udp_port()
 }
 
 fn encode_pem(label: &str, der: &[u8]) -> String {

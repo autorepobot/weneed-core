@@ -1058,44 +1058,55 @@ mod tests {
 
     #[test]
     fn host_network_attributes_concurrent_updates_never_poison_cache_generation() {
+        const READERS: usize = 4;
+        struct StopReaders<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for StopReaders<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
         let guard = HostEnvTestGuard::new();
-
-        let provider = Arc::new(RuntimeHostNetworkEnvProvider::new());
+        let provider = RuntimeHostNetworkEnvProvider::new();
         let _ = provider.snapshot();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut readers = Vec::new();
-        for _ in 0..4 {
-            let p = Arc::clone(&provider);
-            let s = Arc::clone(&stop);
-            readers.push(std::thread::spawn(move || {
-                while !s.load(Ordering::Relaxed) {
-                    let _ = p.snapshot();
-                }
-            }));
-        }
-
-        for idx in 0..200_u32 {
-            let ssid = format!("RaceNet-{idx}");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // Signal readers before the scope joins them even if the writer unwinds.
+            let _stop = StopReaders(&stop);
+            let (started, ready) = std::sync::mpsc::channel();
+            for _ in 0..READERS {
+                let started = started.clone();
+                let (provider, stop) = (&provider, &stop);
+                scope.spawn(move || {
+                    let _ = provider.snapshot();
+                    started.send(()).unwrap();
+                    drop(started);
+                    while !stop.load(Ordering::Acquire) {
+                        let _ = provider.snapshot();
+                    }
+                });
+            }
+            drop(started);
+            for _ in 0..READERS {
+                ready.recv().expect("reader exited before taking a snapshot");
+            }
+            for idx in 0..200_u32 {
+                guard.set_override(HostNetworkAttributesOverride {
+                    network_type: Some(HostNetworkType::Wifi),
+                    wifi_ssid: Some(format!("RaceNet-{idx}").into_boxed_str()),
+                    wifi_bssid: None,
+                    network_is_expensive: Some(idx % 2 == 0),
+                    network_is_constrained: Some(false),
+                });
+            }
             guard.set_override(HostNetworkAttributesOverride {
-                network_type: Some(HostNetworkType::Wifi),
-                wifi_ssid: Some(ssid.into_boxed_str()),
-                wifi_bssid: None,
-                network_is_expensive: Some(idx % 2 == 0),
-                network_is_constrained: Some(false),
+                network_type: Some(HostNetworkType::Cellular),
+                wifi_ssid: Some(Box::from("FinalNet")),
+                wifi_bssid: Some(Box::from("11:22:33:44:55:66")),
+                network_is_expensive: Some(true),
+                network_is_constrained: Some(true),
             });
-        }
-        guard.set_override(HostNetworkAttributesOverride {
-            network_type: Some(HostNetworkType::Cellular),
-            wifi_ssid: Some(Box::from("FinalNet")),
-            wifi_bssid: Some(Box::from("11:22:33:44:55:66")),
-            network_is_expensive: Some(true),
-            network_is_constrained: Some(true),
         });
-
-        stop.store(true, Ordering::Relaxed);
-        for h in readers {
-            h.join().expect("reader thread should join cleanly");
-        }
 
         // After writers settle, the cache must serve the final generation immediately, never stale data.
         let final_snap = provider.snapshot();

@@ -24,7 +24,7 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,32 +83,15 @@ fn test_platform() -> PlatformNetwork {
 }
 
 fn free_tcp_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 fn free_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_udp_port()
 }
 
 fn free_tcp_udp_port() -> u16 {
-    for _ in 0..1024 {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        if let Ok(udp) = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
-            drop(udp);
-            drop(tcp);
-            return port;
-        }
-    }
-    panic!("failed to reserve shared TCP/UDP loopback port");
+    weneed_protocols::test_ports::free_v4_tcp_udp_port()
 }
 
 struct TempDirGuard(PathBuf);

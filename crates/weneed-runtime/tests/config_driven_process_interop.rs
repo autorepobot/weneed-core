@@ -1023,10 +1023,10 @@ struct DeterministicTcpDnsFixture {
 
 impl DeterministicTcpDnsFixture {
     fn spawn(expected_domain: &'static str, answer: [u8; 4]) -> Result<Self, String> {
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(display_error)?;
+        let (listener, udp_probe) = weneed_protocols::test_ports::reserve_v4_tcp_udp()
+            .map_err(display_error)?;
         listener.set_nonblocking(true).map_err(display_error)?;
         let address = listener.local_addr().map_err(display_error)?;
-        let udp_probe = UdpSocket::bind(address).map_err(display_error)?;
         udp_probe.set_nonblocking(true).map_err(display_error)?;
         let accepted_connections = Arc::new(AtomicUsize::new(0));
         let framed_queries = Arc::new(AtomicUsize::new(0));
@@ -5010,9 +5010,8 @@ fn loopback_listener() -> Result<(TcpListener, SocketAddr), String> {
 }
 
 fn unused_port() -> Result<u16, String> {
-    let (listener, address) = loopback_listener()?;
-    drop(listener);
-    Ok(address.port())
+    let listener = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
+    Ok(listener.local_addr().map_err(display_error)?.port())
 }
 
 fn assert_tcp_listener_released(address: SocketAddr, name: &str) -> Result<(), String> {

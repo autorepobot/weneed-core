@@ -163,7 +163,7 @@ fn start_fallback_go_peer(
     dir: &Path,
     observation_address: SocketAddr,
 ) -> Result<(SocketAddr, PathBuf, ManagedXray, ManagedXray), String> {
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     let server_address = reservation.local_addr().map_err(display_error)?;
     let config_path = dir.join("server.json");
     fs::write(
@@ -299,7 +299,7 @@ pub(crate) fn run(peer: Peer, mode: &str) -> Result<(), String> {
     let (server_address, _config_path, _preflight, mut server) =
         start_fallback_go_peer(&binary, mode, &dir, observation_address)?;
     let server_pid = server.pid();
-    let socks_hold = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let socks_hold = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     let socks_address = socks_hold.local_addr().map_err(display_error)?;
     let json = fallback_client_json(mode, socks_address, server_address)?;
     fs::write(dir.join("client-common.json"), &json).map_err(display_error)?;

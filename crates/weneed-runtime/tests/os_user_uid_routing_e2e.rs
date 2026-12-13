@@ -45,19 +45,11 @@ impl Drop for TempDirGuard {
 }
 
 fn free_tcp_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 fn free_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_udp_port()
 }
 
 fn test_policy() -> CoreHostPolicy {

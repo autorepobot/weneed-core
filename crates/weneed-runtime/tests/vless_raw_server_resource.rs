@@ -80,7 +80,7 @@ fn core_policy() -> CoreHostPolicy {
 }
 
 fn free_port() -> Result<u16, String> {
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(err)?;
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(err)?;
     Ok(reservation.local_addr().map_err(err)?.port())
 }
 

@@ -46,7 +46,7 @@ pub(super) fn target(banner: bool) -> (SocketAddr, Arc<AtomicUsize>, thread::Joi
 }
 
 pub(super) fn server(version: &str) -> (weneed_runtime::CoreInstance, SocketAddr) {
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let address = reservation.local_addr().unwrap();
     let cfg = json!({
         "general":{"schema":{"major":1,"minor":0}},
@@ -144,7 +144,7 @@ async fn direct_endpoint(version: &str, banner: bool) {
 fn socks_endpoint(version: &str, banner: bool, pipelined: bool) {
     let (server, address) = server(version);
     let (echo, received, target) = target(banner);
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks = reservation.local_addr().unwrap();
     let prepared = prepare_core(&client(version, address, socks));
     drop(reservation);

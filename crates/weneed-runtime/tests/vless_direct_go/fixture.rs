@@ -105,7 +105,7 @@ fn validate_entry(
     Ok(())
 }
 fn bind() -> Result<TcpListener, String> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(err)?;
+    let listener = weneed_protocols::test_ports::reserve_v4_tcp().map_err(err)?;
     let port = listener.local_addr().map_err(err)?.port();
     if [10808, 10812, 10814].contains(&port) {
         return Err("protected port selected".into());

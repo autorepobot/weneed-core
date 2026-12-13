@@ -16,7 +16,7 @@ use crate::system_proxy::{
 )]
 fn wsb_live_windows_control_plane_verify() {
     use std::io::{Read as _, Write as _};
-    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    use std::net::{Ipv4Addr, UdpSocket};
     use std::os::windows::io::AsHandle as _;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -53,9 +53,7 @@ fn wsb_live_windows_control_plane_verify() {
     let dir = std::env::temp_dir().join(format!("weneed-wsb-{uniq}"));
     std::fs::create_dir_all(&dir).unwrap();
 
-    let http_probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let http_port = http_probe.local_addr().unwrap().port();
-    drop(http_probe);
+    let http_port = crate::test_ports::free_v4_tcp_port();
 
     let ntp_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let ntp_port = ntp_sock.local_addr().unwrap().port();

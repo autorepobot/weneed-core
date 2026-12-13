@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
-use weneed_protocols::native_socks_transport::{NativeSocksWrite, NativeStreamingWrite};
+use weneed_protocols::native_socks_transport::{
+    NativeSocksRead, NativeSocksWrite, NativeStreamingWrite,
+};
 use weneed_protocols::socks_raw_async_session::{RawUploadReady, VlessRawUploadReady};
 use weneed_protocols::vless_quic::client::ClientRegistry;
 use weneed_protocols::vless_raw_native::RawEndpoint;
@@ -27,6 +29,7 @@ struct ObservedRequest {
 struct Observed {
     handshakes: Mutex<Vec<bool>>,
     connections: Mutex<Vec<quinn::Connection>>,
+    heads: AtomicUsize,
     requests: Mutex<Vec<ObservedRequest>>,
     errors: Mutex<Vec<String>>,
 }
@@ -107,25 +110,36 @@ async fn serve(connection: quinn::Connection, seen: Arc<Observed>) {
                 break;
             }
         };
-        // Drain the request receive half to QUIC FIN for both GET and POST so
-        // dropping the stream does not emit STOP_SENDING(0) before the client's
-        // first-request finish (which writes an HTTP/3 GREASE frame) completes.
-        let mut body = Vec::new();
-        loop {
-            match stream.recv_data().await {
-                Ok(Some(mut part)) => {
-                    body.extend_from_slice(&part.copy_to_bytes(part.remaining()));
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    seen.errors
-                        .lock()
-                        .unwrap()
-                        .push(format!("h3 recv_data: {error}"));
-                    break;
-                }
+        // Observe HEADERS independently of FIN, even for a cancelled request.
+        seen.heads.fetch_add(1, Ordering::Relaxed);
+        // Read through the client's optional GREASE frame before dropping the
+        // receive half. DATA EOF alone can also indicate trailing HEADERS.
+        let receive = async {
+            let mut body = Vec::new();
+            while let Some(mut part) = stream
+                .recv_data()
+                .await
+                .map_err(|e| format!("h3 recv_data: {e}"))?
+            {
+                body.extend_from_slice(&part.copy_to_bytes(part.remaining()));
             }
-        }
+            if stream
+                .recv_trailers()
+                .await
+                .map_err(|e| format!("h3 trailers: {e}"))?
+                .is_some()
+            {
+                return Err("unexpected request trailers".to_owned());
+            }
+            Ok(body)
+        };
+        let body = match receive.await {
+            Ok(body) => body,
+            Err(error) => {
+                seen.errors.lock().unwrap().push(error);
+                return;
+            }
+        };
         let inherited = request
             .headers()
             .get("x-inherited")
@@ -142,9 +156,15 @@ async fn serve(connection: quinn::Connection, seen: Arc<Observed>) {
             body,
         });
         let response = Response::builder().status(StatusCode::OK).body(()).unwrap();
-        if stream.send_response(response).await.is_ok() {
-            let _ = stream.finish().await;
+        stream.send_response(response).await.unwrap();
+        if request.method() == http::Method::GET {
+            // A plain VLESS response header followed by one application byte.
+            stream
+                .send_data(Bytes::from_static(b"\x00\x00!"))
+                .await
+                .unwrap();
         }
+        stream.finish().await.unwrap();
     }
 }
 
@@ -187,11 +207,20 @@ impl Leg {
         self.endpoint.local_addr().unwrap().port()
     }
 
-    async fn finish(self) {
+    async fn finish(self, expected: usize) {
         self.endpoint.close(0x100u32.into(), b"");
         self.seen.connections.lock().unwrap().clear();
         self.listener.await.unwrap();
         self.endpoint.wait_idle().await;
+        // Check again after every server task has joined, including late arrivals.
+        let heads = self.seen.heads.load(Ordering::Relaxed);
+        let complete = self.seen.requests.lock().unwrap().len();
+        assert_eq!(
+            (heads, complete),
+            (expected, expected),
+            "{:?}",
+            self.seen.errors.lock().unwrap()
+        );
     }
 }
 
@@ -271,14 +300,17 @@ impl Pair {
 
     fn diagnostic_summary(&self) -> String {
         format!(
-            "registry={:?}, upload(handshakes={:?}, conns={}, reqs={}, errors={:?}), download(handshakes={:?}, conns={}, reqs={}, errors={:?})",
+            "registry={:?}, GET attempts={}, upload(handshakes={:?}, conns={}, heads={}, reqs={}, errors={:?}), download(handshakes={:?}, conns={}, heads={}, reqs={}, errors={:?})",
             self.registry.snapshot(),
+            self.registry.h3_get_attempts(),
             *self.upload.seen.handshakes.lock().unwrap(),
             self.upload.seen.connections.lock().unwrap().len(),
+            self.upload.seen.heads.load(Ordering::Relaxed),
             self.upload.seen.requests.lock().unwrap().len(),
             *self.upload.seen.errors.lock().unwrap(),
             *self.download.seen.handshakes.lock().unwrap(),
             self.download.seen.connections.lock().unwrap().len(),
+            self.download.seen.heads.load(Ordering::Relaxed),
             self.download.seen.requests.lock().unwrap().len(),
             *self.download.seen.errors.lock().unwrap(),
         )
@@ -304,11 +336,21 @@ impl Pair {
                 );
                 (error, diag)
             })?;
-        let RawUploadReady::Vless(VlessRawUploadReady { mut writer, .. }) = ready else {
+        let RawUploadReady::Vless(VlessRawUploadReady {
+            mut reader, mut writer, ..
+        }) = ready else {
             panic!("expected a split VLESS upload")
         };
         assert_eq!(writer.write(data).await.unwrap(), data.len());
         writer.finish_upload().await.unwrap();
+        tokio::time::timeout(BOUND, async {
+            let mut byte = [0];
+            assert_eq!(reader.read(&mut byte).await.unwrap(), 1);
+            assert_eq!(&byte, b"!");
+            assert_eq!(reader.read(&mut byte).await.unwrap(), 0);
+        })
+        .await
+        .expect("split GET response stalled");
         Ok(())
     }
 
@@ -326,14 +368,10 @@ impl Pair {
             .kind
     }
 
-    async fn verify(&self, data: &[&[u8]]) {
-        tokio::time::timeout(BOUND, async {
-            while self.download.seen.requests.lock().unwrap().len() < data.len() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+    fn verify(&self, data: &[&[u8]]) {
+        // A rejected attempt must not submit a GET, even if no HEADERS reached the server.
+        assert_eq!(self.registry.h3_get_attempts(), data.len());
+        assert_eq!(self.download.seen.heads.load(Ordering::Relaxed), data.len());
         let uploads = self.upload.seen.requests.lock().unwrap();
         let downloads = self.download.seen.requests.lock().unwrap();
         assert_eq!(uploads.len(), 2 * data.len());
@@ -357,15 +395,19 @@ impl Pair {
         assert!(
             downloads
                 .iter()
-                .all(|r| r.method == http::Method::GET && r.inherited)
+                .all(|r| r.method == http::Method::GET && r.inherited && r.body.is_empty())
         );
     }
 
-    async fn finish(self) {
+    async fn finish(self, data: &[&[u8]]) {
+        self.verify(data);
         self.registry.shutdown(BOUND).await;
         let snapshot = self.registry.snapshot();
         assert!(snapshot.clean(), "{snapshot:?}");
-        tokio::join!(self.upload.finish(), self.download.finish());
+        tokio::join!(
+            self.upload.finish(2 * data.len()),
+            self.download.finish(data.len())
+        );
     }
 }
 
@@ -373,10 +415,9 @@ impl Pair {
 async fn ech_h3_split_cold_start_authenticates_before_download() {
     let pair = Pair::new(false);
     pair.send_ok(b"first").await;
-    pair.verify(&[b"first"]).await;
     assert_eq!(*pair.upload.seen.handshakes.lock().unwrap(), [true]);
     assert_eq!(*pair.download.seen.handshakes.lock().unwrap(), [true]);
-    pair.finish().await;
+    pair.finish(&[b"first"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -384,10 +425,9 @@ async fn ech_h3_split_hot_parent_reuses_authenticated_identity() {
     let pair = Pair::new(false);
     pair.send_ok(b"first").await;
     pair.send_ok(b"next").await;
-    pair.verify(&[b"first", b"next"]).await;
     assert_eq!(pair.registry.snapshot().connections_established, 2);
     assert_eq!(*pair.download.seen.handshakes.lock().unwrap(), [true]);
-    pair.finish().await;
+    pair.finish(&[b"first", b"next"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -399,15 +439,14 @@ async fn ech_h3_split_refuses_mismatched_download_name_before_get() {
     );
     assert_eq!(*pair.upload.seen.handshakes.lock().unwrap(), [true]);
     assert_eq!(*pair.download.seen.handshakes.lock().unwrap(), [false]);
-    pair.verify(&[]).await;
-    pair.finish().await;
+    pair.finish(&[]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ech_h3_split_retry_name_drift_rejects_cached_download() {
     let pair = Pair::new(false);
     pair.send_ok(b"first").await;
-    pair.verify(&[b"first"]).await;
+    pair.verify(&[b"first"]);
     pair.upload
         .endpoint
         .set_server_config(Some(pair.rotated.server(&pair.upload.seen)));
@@ -428,6 +467,5 @@ async fn ech_h3_split_retry_name_drift_rejects_cached_download() {
         [true, false, true]
     );
     assert_eq!(*pair.download.seen.handshakes.lock().unwrap(), [true]);
-    pair.verify(&[b"first"]).await;
-    pair.finish().await;
+    pair.finish(&[b"first"]).await;
 }

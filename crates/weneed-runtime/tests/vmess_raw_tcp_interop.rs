@@ -705,14 +705,14 @@ fn run_case(root: &Path, peer: PeerKind, security: &str, target_kind: TargetKind
         return json!({"case": name, "valid": false, "error": display_error(error)});
     }
     let outcome = (|| -> Result<Value, String> {
-        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+        let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
         let server_address = reservation.local_addr().map_err(display_error)?;
         drop(reservation);
         let mut server = PeerProcess::spawn(peer, &workspace_root(), &case_dir, server_address)?;
         let operation = (|| -> Result<Value, String> {
             let mut target = EchoTarget::spawn(&case_dir, target_kind.require_peer_eof())?;
             let socks_reservation =
-                TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+                weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
             let socks_address = socks_reservation.local_addr().map_err(display_error)?;
             let config = client_config(socks_address, server_address, security);
             save_json(&case_dir.join("client.json"), &config)?;

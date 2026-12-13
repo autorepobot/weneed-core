@@ -394,7 +394,7 @@ fn prepare_case() -> Result<GoOwners, String> {
     let observation_address = observation
         .as_ref()
         .map_or(SocketAddr::from((Ipv4Addr::LOCALHOST, 1)), |o| o.address);
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(err)?;
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(err)?;
     let server_addr = reservation.local_addr().map_err(err)?;
     let config_path = directory.join("server.json");
     save(
@@ -460,7 +460,7 @@ fn run() -> Result<(), String> {
             &directory,
         );
     }
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(err)?;
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(err)?;
     let socks_addr = reservation.local_addr().map_err(err)?;
     let config = client(socks_addr, server_addr, &security, &body, encryption_client.as_ref());
     save(&directory.join("client.json"), &config)?;

@@ -147,7 +147,7 @@ fn configured_dns_resolves_vless_domain_in_complete_core_owner_tree() {
     let target_addr = target.local_addr().unwrap();
     let target_worker = thread::spawn(move || run_target(&target));
     let (server, resolver_cancelled, dialer_cancelled) = start_server("", observation_addr);
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks_addr = socks_reservation.local_addr().unwrap();
     let core = start_configured_core(socks_reservation, server.local_addr(), server.public_key());
 
@@ -192,7 +192,7 @@ fn core_shutdown_cancels_reality_establishment_without_socks_success() {
     let stalled_reality_worker =
         thread::spawn(move || run_stalled_reality_peer(&stalled_reality, &handshake_started_tx));
 
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks_addr = socks_reservation.local_addr().unwrap();
     let core = start_core(
         "",
@@ -256,10 +256,10 @@ fn core_shutdown_cancels_reality_establishment_without_socks_success() {
 
 #[test]
 fn remote_refusal_returns_general_failure_and_releases_every_owner() {
-    let refused_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let refused_reservation = tokio::net::TcpSocket::new_v4().unwrap();
+    refused_reservation.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
     let refused_addr = refused_reservation.local_addr().unwrap();
-    drop(refused_reservation);
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks_addr = socks_reservation.local_addr().unwrap();
     let core = start_core(
         "",
@@ -277,6 +277,7 @@ fn remote_refusal_returns_general_failure_and_releases_every_owner() {
     assert_eq!(report.platform().connects_completed(), 0);
     assert_eq!(report.platform().failures(), 1);
     drop(TcpListener::bind(socks_addr).unwrap());
+    drop(refused_reservation);
     drop(TcpListener::bind(refused_addr).unwrap());
 }
 
@@ -287,7 +288,7 @@ fn silent_reality_peer_hits_its_fixed_deadline_without_socks_success() {
     let (handshake_started_tx, handshake_started_rx) = mpsc::sync_channel(1);
     let stalled_reality_worker =
         thread::spawn(move || run_stalled_reality_peer(&stalled_reality, &handshake_started_tx));
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks_addr = socks_reservation.local_addr().unwrap();
     let core = start_core_with_security(
         "",
@@ -322,7 +323,7 @@ fn malformed_tls_peer_returns_general_failure_without_vless_commit() {
     let (first_flight_tx, first_flight_rx) = mpsc::sync_channel(1);
     let malformed_tls_worker =
         thread::spawn(move || run_malformed_tls_peer(&malformed_tls, &first_flight_tx));
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks_addr = socks_reservation.local_addr().unwrap();
     let core = start_core(
         "",
@@ -353,7 +354,7 @@ fn vless_rejection_after_upload_ready_closes_after_one_socks_success() {
     let target_addr = target.local_addr().unwrap();
     let (server, resolver_cancelled, dialer_cancelled) =
         start_server_with_client_id("", observation_addr, REJECTING_VLESS_UUID);
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks_addr = socks_reservation.local_addr().unwrap();
     let core = start_core(
         "",
@@ -413,7 +414,7 @@ fn active_session_reset_keeps_sibling_and_shared_h2_parent_alive() {
     });
 
     let (server, resolver_cancelled, dialer_cancelled) = start_server("", observation_addr);
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks_addr = socks_reservation.local_addr().unwrap();
     let core = start_core(
         "",
@@ -468,7 +469,7 @@ fn concurrent_vless_sessions_share_one_parent_and_release_every_resource() {
     let target_addr = target.local_addr().unwrap();
     let target_worker = spawn_concurrent_echo_target(target, SESSIONS);
     let (server, resolver_cancelled, dialer_cancelled) = start_server("", observation_addr);
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks_addr = socks_reservation.local_addr().unwrap();
     let core = start_core(
         "",
@@ -553,9 +554,7 @@ fn start_server_with_client_id(
     Arc<AtomicBool>,
     Arc<AtomicBool>,
 ) {
-    let public_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let public_port = public_reservation.local_addr().unwrap().port();
-    drop(public_reservation);
+    let public_port = weneed_protocols::test_ports::free_v4_tcp_port();
     let server_plan = parse_native_config_json(&server_json_with_client_id(
         flow,
         public_port,
@@ -822,7 +821,7 @@ fn run_case(flow: &str) {
 
     let (server, resolver_cancelled, dialer_cancelled) = start_server(flow, observation_addr);
 
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let core = start_core(
         flow,
         socks_reservation,

@@ -53,23 +53,15 @@ impl Drop for TempDirGuard {
 }
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 fn free_v4_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_udp_port()
 }
 
 fn free_v6_udp_port() -> Option<u16> {
-    let recv_udp = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).ok()?;
+    let recv_udp = weneed_protocols::test_ports::reserve_v6_udp().ok()?;
     let port = recv_udp.local_addr().ok()?.port();
     let _ = recv_udp.set_read_timeout(Some(Duration::from_millis(150)));
     let send_sock = socket2::Socket::new(
@@ -95,7 +87,7 @@ fn free_v6_udp_port() -> Option<u16> {
 }
 
 fn free_v6_bind_only_udp_port() -> Option<u16> {
-    UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
+    weneed_protocols::test_ports::reserve_v6_udp()
         .ok()
         .and_then(|s| s.local_addr().ok())
         .map(|a| a.port())

@@ -221,7 +221,7 @@ fn prepare_core(config: &Value) -> weneed_runtime::PreparedCorePlan {
 }
 
 fn run_case(encrypted: bool, pipelined: bool, fault: Response) {
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks = reservation.local_addr().unwrap();
     let (crypto, settings) = if encrypted {
         let (crypto, fields) = encryption();

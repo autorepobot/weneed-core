@@ -203,11 +203,13 @@ impl GoPeer {
         let observation = if case.transport == Transport::H2 {
             Some(ObservationTarget::spawn(false)?)
         } else { None };
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+        let (tcp, udp) = if case.transport.is_udp() {
+            let (tcp, udp) = weneed_protocols::test_ports::reserve_v4_tcp_udp().map_err(display_error)?;
+            (tcp, Some(udp))
+        } else {
+            (weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?, None)
+        };
         let address = tcp.local_addr().map_err(display_error)?;
-        let udp = if case.transport.is_udp() {
-            Some(UdpSocket::bind(address).map_err(display_error)?)
-        } else { None };
         let config = match &observation {
             Some(observation) => server_json(StreamingCase {
                 name: "r2-1-go-duplex", peer: PeerKind::Xray, flow: "", mode: "packet-up",
@@ -269,7 +271,7 @@ fn tls_server_json(case: Case, address: SocketAddr, certs: &Path) -> String {
 }
 
 fn start_client(case: Case, physical: SocketAddr, certs: &Path) -> Result<CoreInstance, String> {
-    let hold = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let hold = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     let local = hold.local_addr().map_err(display_error)?;
     let config = client_outbound(case, physical, local, certs)?;
     let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), PlatformNetworkCoverage::all());

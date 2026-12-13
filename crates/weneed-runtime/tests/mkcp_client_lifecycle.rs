@@ -4,7 +4,7 @@
 
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -199,7 +199,7 @@ fn client_drivers_join_with_the_same_host_and_native_runtime_running() {
         .unwrap();
     let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     peer.set_read_timeout(Some(SHORT)).unwrap();
-    let reserve = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let reserve = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let plan = config(
         reserve.local_addr().unwrap().port(),
         peer.local_addr().unwrap().port(),

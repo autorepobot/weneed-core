@@ -6,7 +6,7 @@ use super::{fixed, runtime_api::*};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -28,7 +28,7 @@ pub(super) fn save(path: &Path, value: &Value) -> Result<(), String> {
     fs::write(path, serde_json::to_vec_pretty(value).map_err(err)?).map_err(err)
 }
 pub(super) fn listener() -> Result<(TcpListener, SocketAddr), String> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(err)?;
+    let listener = weneed_protocols::test_ports::reserve_v4_tcp().map_err(err)?;
     let address = listener.local_addr().map_err(err)?;
     Ok((listener, address))
 }

@@ -604,7 +604,7 @@ async fn normal_entry_mixed_direct_raw_and_block_preserves_final_complete_frame_
 #[tokio::test]
 async fn tuic_tun_core_tcp_and_udp_roundtrip_and_clean_shutdown() {
     use std::io::{Read as _, Write as _};
-    use std::net::{TcpListener, UdpSocket};
+    use std::net::TcpListener;
     use base64ct::{Base64, Encoding};
     use weneed_config_adapter::parse_native_config_json;
     use crate::{
@@ -667,9 +667,7 @@ async fn tuic_tun_core_tcp_and_udp_roundtrip_and_clean_shutdown() {
     });
 
     let echo = Echo::start().await;
-    let tuic_probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let tuic_port = tuic_probe.local_addr().unwrap().port();
-    drop(tuic_probe);
+    let tuic_port = crate::test_ports::free_v4_udp_port();
 
     let tuic_uuid = "11111111-1111-4111-8111-111111111111";
     let tuic_pass = "tun-tuic-secret-221";

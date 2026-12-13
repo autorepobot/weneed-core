@@ -18,6 +18,7 @@ use http::{
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use weneed_config_adapter::{LegacyHttpPlan, LegacyHttpVersions};
 use weneed_reality_server_flight::CancellationToken;
+use weneed_xhttp::http_authority::host_matches_authority;
 
 use crate::prefixed_io::PrefixedIo;
 use crate::raw_server_async_session::select_establishment;
@@ -275,7 +276,7 @@ pub fn validate_h2_request(
         if !plan
             .inbound_hosts()
             .iter()
-            .any(|expected| crate::http_upgrade::host_matches_authority(expected, actual))
+            .any(|expected| host_matches_authority(expected, actual))
         {
             return StatusCode::NOT_FOUND;
         }
@@ -501,7 +502,7 @@ fn h1_request_status(head: &str, plan: &LegacyHttpPlan) -> StatusCode {
         if !plan
             .inbound_hosts()
             .iter()
-            .any(|expected| crate::http_upgrade::host_matches_authority(expected, actual))
+            .any(|expected| host_matches_authority(expected, actual))
         {
             return StatusCode::NOT_FOUND;
         }
@@ -619,6 +620,19 @@ mod tests {
             .unwrap()
             .clone();
         (inbound, outbound)
+    }
+
+    #[test]
+    fn native_http_validates_host_independently_of_upgrade() {
+        let (plan, _) = plans();
+        for (host, status) in [
+            ("STREAM.TEST:8443", StatusCode::OK),
+            ("different.test", StatusCode::NOT_FOUND),
+            ("stream.test:invalid", StatusCode::NOT_FOUND),
+        ] {
+            let head = format!("PUT /path?x=1 HTTP/1.1\r\nHost: {host}");
+            assert_eq!(h1_request_status(&head, &plan), status, "{host}");
+        }
     }
 
     #[tokio::test]

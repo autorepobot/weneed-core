@@ -325,6 +325,14 @@ impl ClientRegistry {
         self.tasks.counters.snapshot()
     }
 
+    /// Counts GET attempts before any asynchronous write or server observation.
+    #[cfg(all(feature = "transport-xhttp-h3", feature = "test-support"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn h3_get_attempts(&self) -> usize {
+        self.tasks.counters.h3_get_attempts.load(Relaxed)
+    }
+
     pub fn bind_owner(&self, owner: watch::Receiver<Option<tokio::runtime::Handle>>) {
         self.tasks.bind_owner(owner);
     }
@@ -2756,6 +2764,13 @@ impl StreamReservation {
                 b"repeated missing DNS response FIN",
             );
         }
+    }
+
+    #[cfg(feature = "transport-xhttp-h3")]
+    pub(crate) fn submit_h3_get(&mut self) {
+        #[cfg(feature = "test-support")]
+        self.parent.counters.h3_get_attempts.fetch_add(1, Relaxed);
+        self.submit_h3_request();
     }
 
     #[cfg(feature = "transport-xhttp-h3")]

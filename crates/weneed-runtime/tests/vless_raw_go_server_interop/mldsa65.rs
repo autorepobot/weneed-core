@@ -19,9 +19,9 @@ const ACK: &[u8] = b"downlink-received-exact";
 const PROTECTED: [u16; 3] = [10808, 10812, 10814];
 
 fn local_listener() -> Result<TcpListener, String> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(err)?;
+    let listener = weneed_protocols::test_ports::reserve_v4_tcp().map_err(err)?;
     if PROTECTED.contains(&listener.local_addr().map_err(err)?.port()) {
-        return Err("ephemeral allocation selected a protected port".to_owned());
+        return Err("test allocation selected a protected port".to_owned());
     }
     Ok(listener)
 }

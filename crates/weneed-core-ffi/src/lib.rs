@@ -850,7 +850,15 @@ mod ffi_boundary_tests {
     )]
     fn host_network_attributes_ffi_roundtrip_and_boundary_validation() {
         static HOST_FFI_LOCK: Mutex<()> = Mutex::new(());
+        struct ResetHostAttributes;
+        impl Drop for ResetHostAttributes {
+            fn drop(&mut self) {
+                weneed_runtime::clear_host_network_attributes_override();
+            }
+        }
+
         let _guard = lock(&HOST_FFI_LOCK);
+        let _reset = ResetHostAttributes;
         assert_eq!(weneed_core_clear_host_network_attributes(), OK);
 
         // Null and misaligned pointers fail closed.

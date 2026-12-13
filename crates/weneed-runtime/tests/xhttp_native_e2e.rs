@@ -62,19 +62,11 @@ impl Drop for TempDirGuard {
 }
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 fn free_v4_udp_port() -> u16 {
-    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_udp_port()
 }
 
 fn pem_encode(label: &str, der: &[u8]) -> String {
@@ -384,7 +376,8 @@ impl H1HeadCaptureServer {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
                             let mut buf = Vec::new();
                             let mut chunk = [0u8; 2048];
-                            while let Ok(n) = stream.read(&mut chunk) {
+                            while buf.len() < 32 * 1024 {
+                                let Ok(n) = stream.read(&mut chunk) else { break };
                                 if n == 0 {
                                     break;
                                 }
@@ -393,10 +386,11 @@ impl H1HeadCaptureServer {
                                     break;
                                 }
                             }
-                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                let head = String::from_utf8_lossy(&buf[..pos + 2]).into_owned();
-                                captured_ref.lock().unwrap().push(head);
-                            }
+                            let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                                continue;
+                            };
+                            let head = String::from_utf8_lossy(&buf[..pos + 2]).into_owned();
+                            captured_ref.lock().unwrap().push(head);
                             let _ = stream.write_all(
                                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                             );
@@ -446,6 +440,7 @@ fn send_http1_raw(port: u16, head: &str, body: &[u8]) -> (u16, String) {
             break;
         }
     }
+    assert!(resp.windows(4).any(|w| w == b"\r\n\r\n"), "incomplete HTTP response head");
     let text = String::from_utf8_lossy(&resp).into_owned();
     let status = text
         .lines()

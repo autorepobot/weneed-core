@@ -639,7 +639,7 @@ impl H1ProcessPeer {
             None
         };
         let observation_addr = observation.as_ref().map(ObservationTarget::address);
-        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+        let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
         let server_addr = reservation.local_addr().map_err(display_error)?;
         let config_path = case_dir.join("server.json");
         let config = h1_go_server_json(security, encrypted, server_addr, observation_addr);
@@ -705,7 +705,7 @@ impl H1GoClient {
         );
         let case_dir = interop_root().join("runtime").join(case_name);
         fs::create_dir_all(&case_dir).map_err(display_error)?;
-        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+        let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
         let socks_addr = reservation.local_addr().map_err(display_error)?;
         let config_path = case_dir.join("client.json");
         let config = h1_go_client_json(security, encrypted, socks_addr, server_addr);
@@ -765,7 +765,7 @@ impl PlainProcessPeer {
         fs::create_dir_all(&case_dir).map_err(display_error)?;
         let observation = ObservationTarget::spawn(case.mldsa65)?;
         let observation_addr = observation.address();
-        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+        let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
         let server_addr = reservation.local_addr().map_err(display_error)?;
         let config_path = case_dir.join("server.json");
         let config = server_json(case, server_addr, observation_addr, None);
@@ -988,7 +988,7 @@ fn run_rust_h1_client_to_go_server(
     let target_addr = target.address();
     let peer = H1ProcessPeer::spawn(peer_kind, security, encrypted)?;
     let server_addr = peer.server_addr();
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     let socks = reservation.local_addr().map_err(display_error)?;
     let plan = h1_rust_client_outbound(security, encrypted, server_addr, socks.port())?;
     let purpose = if security == H1InteropSecurity::Reality {
@@ -1260,12 +1260,12 @@ fn run_streaming_case(case: StreamingCase) -> Result<(), String> {
     let observation_addr = observation.address();
     let target = TargetFixture::spawn(b"process-uplink", b"xhttp-ready", b"process-downlink")?;
     let target_addr = target.address();
-    let server_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let server_reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     let server_addr = server_reservation.local_addr().map_err(display_error)?;
     let vision_inner_reservation = if case.flow.is_empty() {
         None
     } else {
-        Some(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?)
+        Some(weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?)
     };
     let vision_inner_addr = vision_inner_reservation
         .as_ref()
@@ -1292,7 +1292,7 @@ fn run_streaming_case(case: StreamingCase) -> Result<(), String> {
     )?;
     wait_for_server_ready(server_addr, &mut server)?;
 
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     let socks_addr = socks_reservation.local_addr().map_err(display_error)?;
     let (core, client_config_redacted_sha256) = start_core(
         case,
@@ -1358,7 +1358,7 @@ fn run_packet_downgrade_case(case: StreamingCase) -> Result<(), String> {
     let downlink = b"packet-downlink";
     let target = TargetFixture::spawn(uplink, initial_downlink, downlink)?;
     let target_addr = target.address();
-    let socks_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     let socks_addr = socks_reservation.local_addr().map_err(display_error)?;
     let (core, client_config_redacted_sha256) = start_core(
         case,

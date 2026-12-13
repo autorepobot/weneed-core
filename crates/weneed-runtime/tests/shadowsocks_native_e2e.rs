@@ -76,31 +76,16 @@ fn json_str(s: &str) -> String {
 }
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 #[cfg(feature = "tun-tcp")]
 fn free_v4_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_udp_port()
 }
 
 fn free_v4_tcp_udp_port() -> u16 {
-    for _ in 0..1024 {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("failed to allocate dual TCP+UDP port");
+    weneed_protocols::test_ports::free_v4_tcp_udp_port()
 }
 
 fn encode_pem(label: &str, der: &[u8]) -> String {
@@ -144,7 +129,7 @@ fn build_test_pki(sans: &[&str]) -> TestPki {
 
 #[cfg(any(feature = "transport-quic", feature = "transport-mkcp"))]
 fn reserve_v4_udp_port() -> (u16, UdpSocket) {
-    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let sock = weneed_protocols::test_ports::reserve_v4_udp();
     let port = sock.local_addr().unwrap().port();
     (port, sock)
 }
@@ -1905,9 +1890,9 @@ fn anti_replay_padding_and_active_probe_defenses() {
     c_ok.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     c_ok.write_all(&replay_wire).unwrap();
     c_ok.flush().unwrap();
-    let mut buf = [0u8; 64];
-    let n = c_ok.read(&mut buf).unwrap();
-    assert!(n >= 16, "expected SS-2022 response header+chunk, got {n}");
+    let mut prefix = [0; 16];
+    c_ok.read_exact(&mut prefix)
+        .expect("expected SS-2022 response prefix");
     drop(c_ok);
 
     // Exact replay on bare TCP must fail with TCP RST (`SO_LINGER(0)` -> ConnectionReset).

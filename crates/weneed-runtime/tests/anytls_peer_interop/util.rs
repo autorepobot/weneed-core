@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use std::fmt::Display;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) fn err(error: impl Display) -> String {
@@ -23,7 +23,7 @@ pub(crate) fn unix_millis() -> u128 {
 }
 
 pub(crate) fn reserve_ipv4() -> Result<(TcpListener, SocketAddr), String> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(err)?;
+    let listener = weneed_protocols::test_ports::reserve_v4_tcp().map_err(err)?;
     let address = listener.local_addr().map_err(err)?;
     Ok((listener, address))
 }

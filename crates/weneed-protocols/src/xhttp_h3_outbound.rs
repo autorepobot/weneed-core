@@ -874,13 +874,36 @@ async fn open_get(
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "XHTTP/H3 download head exceeds a header limit"));
     }
-    slot.submit_h3_request();
-    let (mut send, recv) = send_request(sender, request, trace, "download")
-        .await?
-        .split();
-    send.finish().await.map_err(stream_error)?;
+    slot.submit_h3_get();
+    let stream = send_request(sender, request, trace, "download").await?;
+    finish_get(stream).await
+}
+
+async fn finish_get(stream: RequestStream) -> io::Result<RecvStream> {
+    let (mut send, recv) = stream.split();
+    // HEADERS are already submitted. A peer can stop this bodyless request
+    // while h3 writes GREASE, without cancelling its response (RFC 9114 Section 4.1).
+    match send.finish().await {
+        Ok(()) => {}
+        Err(h3::error::StreamError::RemoteTerminate { code, .. })
+            if is_no_error_or_unknown(code) => {}
+        Err(error) => return Err(stream_error(error)),
+    }
     // A peer may defer its response headers until the VLESS request arrives.
     Ok(recv)
+}
+
+fn is_no_error_or_unknown(code: h3::error::Code) -> bool {
+    use h3::error::Code;
+
+    // RFC 9114 Section 8 gives unknown codes (including zero and reserved codes)
+    // H3_NO_ERROR semantics. Keep the HTTP/3, QPACK and datagram errors fatal.
+    let http_errors = Code::H3_GENERAL_PROTOCOL_ERROR.value()..=Code::H3_VERSION_FALLBACK.value();
+    let qpack_errors =
+        Code::QPACK_DECOMPRESSION_FAILED.value()..=Code::QPACK_DECODER_STREAM_ERROR.value();
+    code != Code::H3_DATAGRAM_ERROR
+        && !http_errors.contains(&code.value())
+        && !qpack_errors.contains(&code.value())
 }
 
 async fn send_request(
@@ -1627,6 +1650,10 @@ impl AsyncWrite for ClientIo {
         self.poll_post(cx, Direction::Write)
     }
 }
+
+#[cfg(test)]
+#[path = "unit_tests/xhttp_h3_early_response_tests.rs"]
+mod early_response_tests;
 
 #[cfg(test)]
 #[path = "unit_tests/native_xhttp_h3_pool_tests.rs"]

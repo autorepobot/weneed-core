@@ -72,11 +72,7 @@ impl Drop for TempDirGuard {
 }
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 fn json_str(s: &str) -> String {
@@ -486,13 +482,10 @@ fn spawn_padded_decoy_target(listener: TcpListener) -> (RootCertStore, thread::J
                 let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
                 let conn = ServerConnection::new(cfg).unwrap();
                 let mut stream = StreamOwned::new(conn, tcp);
-                let mut buf = [0u8; 64];
-                match stream.read(&mut buf) {
-                    Ok(n) if n > 0 && &buf[..n] == b"fallback-probe" => {
-                        let _ = stream.write_all(b"fallback-ack");
-                        let _ = stream.flush();
-                    }
-                    _ => {}
+                let mut probe = [0; b"fallback-probe".len()];
+                if stream.read_exact(&mut probe).is_ok() && &probe == b"fallback-probe" {
+                    let _ = stream.write_all(b"fallback-ack");
+                    let _ = stream.flush();
                 }
             });
         }

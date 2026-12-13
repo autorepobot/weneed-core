@@ -68,19 +68,11 @@ impl Drop for TempDirGuard {
 }
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 fn free_v4_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_udp_port()
 }
 
 fn encode_pem(label: &str, der: &[u8]) -> String {
@@ -326,7 +318,8 @@ impl StaticHttpServer {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
                             let mut head = Vec::new();
                             let mut chunk = [0u8; 1024];
-                            while let Ok(n) = stream.read(&mut chunk) {
+                            while head.len() < 16 * 1024 {
+                                let Ok(n) = stream.read(&mut chunk) else { break };
                                 if n == 0 {
                                     break;
                                 }
@@ -334,6 +327,9 @@ impl StaticHttpServer {
                                 if head.windows(4).any(|w| w == b"\r\n\r\n") {
                                     break;
                                 }
+                            }
+                            if head.len() > 16 * 1024 || !head.ends_with(b"\r\n\r\n") {
+                                continue;
                             }
                             let rsp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

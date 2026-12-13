@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +33,7 @@ use weneed_routing_core::FirstAddress;
 
 use crate::anytls_client::{AnyTlsClient, AnyTlsClientOptions, AnyTlsConnection};
 use crate::cert_crypto::{SanEntry, sign_local_ca_leaf, validate_and_load_local_ca};
+use crate::fallback_capture::{CaptureTcpServer, ProxyHeader};
 use crate::native_socks_transport::NativeSocksRead;
 use crate::reality_async::RustlsAsyncStream;
 use crate::vless_raw_state::{RawCounters, RawSessionFacts, VlessRawFailure};
@@ -350,100 +351,6 @@ impl EchoUdpServer {
 impl Drop for EchoUdpServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-struct CaptureTcpServer {
-    port: u16,
-    captured: Arc<Mutex<Vec<Vec<u8>>>>,
-    total_bytes: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-impl CaptureTcpServer {
-    fn start(reply: &'static [u8]) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let total_bytes = Arc::new(AtomicUsize::new(0));
-        let stop_flag = Arc::clone(&stop);
-        let cap_ref = Arc::clone(&captured);
-        let bytes_ref = Arc::clone(&total_bytes);
-        let join = thread::Builder::new()
-            .name("anytls-fallback-capture".to_owned())
-            .spawn(move || {
-                let mut workers = Vec::new();
-                while !stop_flag.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let cap = Arc::clone(&cap_ref);
-                            let tot = Arc::clone(&bytes_ref);
-                            let h = thread::spawn(move || {
-                                let _ = stream.set_nonblocking(false);
-                                let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-                                let mut buf = Vec::new();
-                                let mut tmp = [0u8; 2048];
-                                loop {
-                                    match stream.read(&mut tmp) {
-                                        Ok(0) => break,
-                                        Ok(n) => {
-                                            buf.extend_from_slice(&tmp[..n]);
-                                            tot.fetch_add(n, Ordering::AcqRel);
-                                            if buf.len() >= 12 {
-                                                let _ = stream.write_all(reply);
-                                                let _ = stream.flush();
-                                                break;
-                                            }
-                                        }
-                                        Err(e)
-                                            if matches!(
-                                                e.kind(),
-                                                std::io::ErrorKind::WouldBlock
-                                                    | std::io::ErrorKind::TimedOut
-                                            ) =>
-                                        {
-                                            break;
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                                if !buf.is_empty() {
-                                    cap.lock().unwrap().push(buf);
-                                }
-                            });
-                            workers.push(h);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(8));
-                        }
-                        Err(_) => break,
-                    }
-                }
-                for h in workers {
-                    let _ = h.join();
-                }
-            })
-            .unwrap();
-        Self {
-            port,
-            captured,
-            total_bytes,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Drop for CaptureTcpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
         if let Some(h) = self.join.take() {
             let _ = h.join();
         }
@@ -1369,11 +1276,20 @@ fn anytls_native_group3_padding_scheme_and_malformed_update() {
     reason = "end-to-end AnyTLS fallback routing, PROXY protocol, and auth discrimination test"
 )]
 fn anytls_native_group4_fallbacks_and_auth_discrimination() {
+    const APP: &[u8] = b"GET /App?foo=bar HTTP/1.1\r\nHost: fb.test\r\n\r\n";
+    const OTHER: &[u8] = b"GET /other HTTP/1.1\r\nHost: fb.test\r\n\r\n";
+    const APP_REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\napp";
+    const V1_REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nv1";
+    const DEFAULT_REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ndef";
+
     let dir = TempDirGuard::new("g4");
     let pki = build_test_pki(&["fb.test"], None);
-    let cap_app = CaptureTcpServer::start(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\napp");
-    let cap_v1 = CaptureTcpServer::start(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nv1");
-    let cap_def = CaptureTcpServer::start(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ndef");
+    let real_digest = anytls_password_sha256("real-fb-pw");
+    let mut forged = [0x5Au8; 56];
+    forged[..8].copy_from_slice(&real_digest[..8]);
+    let cap_app = CaptureTcpServer::start(ProxyHeader::V2, APP, APP_REPLY);
+    let cap_v1 = CaptureTcpServer::start(ProxyHeader::V1, OTHER, V1_REPLY);
+    let cap_def = CaptureTcpServer::start(ProxyHeader::None, &forged, DEFAULT_REPLY);
     let srv_port = free_v4_port();
 
     let srv = start_core(
@@ -1411,29 +1327,24 @@ fn anytls_native_group4_fallbacks_and_auth_discrimination() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        async fn read_tls_best_effort(
+        async fn assert_fallback_reply(
             tls: &mut RustlsAsyncStream<rustls::ClientConnection>,
-        ) -> Vec<u8> {
+            expected: &[u8],
+        ) {
             let mut reply = Vec::new();
-            let mut tmp = [0u8; 1024];
-            loop {
-                match tls.read(&mut tmp).await {
-                    Ok(0) => break,
-                    Ok(n) => reply.extend_from_slice(&tmp[..n]),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::UnexpectedEof
-                                | std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::BrokenPipe
-                        ) =>
-                    {
-                        break;
-                    }
-                    Err(e) => panic!("unexpected tls read err: {e}"),
-                }
+            let result = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut reply))
+                .await
+                .expect("fallback response stalled");
+            // The relay can close without a TLS close_notify after a complete reply.
+            if let Err(error) = result {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ), "fallback TLS read failed: {error}");
             }
-            reply
+            assert_eq!(reply, expected);
         }
 
         let tls_cfg = tls_client_config_for_ca(pki.ca_der.clone(), &[b"http/1.1"]);
@@ -1441,48 +1352,29 @@ fn anytls_native_group4_fallbacks_and_auth_discrimination() {
         // 4a. Fast-path 8B mismatch + HTTP path `/App` match + PROXY v2 lossless replay
         {
             let mut tls = tls_connect_loopback(srv_port, Arc::clone(&tls_cfg), "fb.test").await;
-            let http_req = b"GET /App?foo=bar HTTP/1.1\r\nHost: fb.test\r\n\r\n";
-            tls.write_all(http_req).await.unwrap();
+            tls.write_all(APP).await.unwrap();
             tls.flush().await.unwrap();
-            let reply = read_tls_best_effort(&mut tls).await;
-            assert!(String::from_utf8_lossy(&reply).ends_with("app"));
-            let captured = cap_app.captured.lock().unwrap();
-            assert_eq!(captured.len(), 1);
-            assert!(captured[0].starts_with(b"\x0D\x0A\x0D\x0A\x00\x0D\x0AQUIT\x0A"));
-            assert!(captured[0].windows(http_req.len()).any(|w| w == http_req));
+            assert_fallback_reply(&mut tls, APP_REPLY).await;
         }
 
         // 4b. Path miss -> ALPN/SNI PROXY v1 fallback lossless replay
         {
             let mut tls = tls_connect_loopback(srv_port, Arc::clone(&tls_cfg), "fb.test").await;
-            let http_req = b"GET /other HTTP/1.1\r\nHost: fb.test\r\n\r\n";
-            tls.write_all(http_req).await.unwrap();
+            tls.write_all(OTHER).await.unwrap();
             tls.flush().await.unwrap();
-            let reply = read_tls_best_effort(&mut tls).await;
-            assert!(String::from_utf8_lossy(&reply).ends_with("v1"));
-            let captured = cap_v1.captured.lock().unwrap();
-            let txt = String::from_utf8_lossy(&captured[0]);
-            assert!(txt.starts_with("PROXY TCP4 127.0.0.1 127.0.0.1 "));
-            assert!(txt.ends_with("GET /other HTTP/1.1\r\nHost: fb.test\r\n\r\n"));
+            assert_fallback_reply(&mut tls, V1_REPLY).await;
         }
 
         // 4c. 8B bucket collision + 32B digest mismatch falls back to default (lossless 56B)
         {
             let def_cfg = tls_client_config_for_ca(pki.ca_der.clone(), &[]);
             let mut tls = tls_connect_loopback(srv_port, def_cfg, "fb.test").await;
-            let real_digest = anytls_password_sha256("real-fb-pw");
-            let mut forged = vec![0x5Au8; 56];
-            forged[..8].copy_from_slice(&real_digest[..8]);
             tls.write_all(&forged).await.unwrap();
             tls.flush().await.unwrap();
-            let reply = read_tls_best_effort(&mut tls).await;
-            assert!(String::from_utf8_lossy(&reply).ends_with("def"));
-            let captured = cap_def.captured.lock().unwrap();
-            assert_eq!(captured.last().unwrap().as_slice(), forged.as_slice());
+            assert_fallback_reply(&mut tls, DEFAULT_REPLY).await;
         }
 
         // 4d. Disabled & expired known credentials fail closed without forwarding to fallback
-        let pre_def_bytes = cap_def.total_bytes.load(Ordering::Acquire);
         for bad_pw in [b"disabled-fb-pw".as_slice(), b"expired-fb-pw".as_slice()] {
             let mut tls = tls_connect_loopback(srv_port, Arc::clone(&tls_cfg), "fb.test").await;
             let auth = authentication(bad_pw, &[0u8; 8]).unwrap();
@@ -1492,11 +1384,13 @@ fn anytls_native_group4_fallbacks_and_auth_discrimination() {
             let res = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf)).await;
             assert!(matches!(res, Ok(Ok(0) | Err(_))));
         }
-        assert_eq!(cap_def.total_bytes.load(Ordering::Acquire), pre_def_bytes);
-        assert_eq!(cap_v1.captured.lock().unwrap().len(), 1);
     });
 
-    let _ = srv.shutdown();
+    // No additional fallback connection is allowed, including queued accepts.
+    srv.shutdown().unwrap();
+    cap_app.finish();
+    cap_v1.finish();
+    cap_def.finish();
 }
 
 #[test]
@@ -1527,15 +1421,15 @@ fn anytls_native_group5_udp_relay_disabled() {
     let udp_echo = EchoUdpServer::start();
     #[cfg(feature = "tun-tcp")]
     let udp_in_port = free_v4_udp_port();
-    let mut g5_inbounds = vec![
+    let g5_inbounds = [
         json!({"tag": "s", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": socks_port}, "settings": {"versions": ["5"], "udpRelay": false}}),
+        #[cfg(feature = "tun-tcp")]
+        json!({
+            "tag": "u-in", "protocol": "direct",
+            "listen": {"address": "127.0.0.1", "port": udp_in_port, "networks": ["udp"]},
+            "settings": {"overrideAddress": "127.0.0.1", "overridePort": udp_echo.port, "udpTimeoutSecs": 5}
+        }),
     ];
-    #[cfg(feature = "tun-tcp")]
-    g5_inbounds.push(json!({
-        "tag": "u-in", "protocol": "direct",
-        "listen": {"address": "127.0.0.1", "port": udp_in_port, "networks": ["udp"]},
-        "settings": {"overrideAddress": "127.0.0.1", "overridePort": udp_echo.port, "udpTimeoutSecs": 5}
-    }));
 
     let cli = start_core(
         &json!({
@@ -2610,16 +2504,16 @@ fn anytls_native_group10_full_core_linkage() {
         .to_string(),
         &dir.0,
     );
-    let mut cli_dns_inbounds = vec![
+    let cli_dns_inbounds = [
         json!({"tag": "dns-in", "protocol": "dns", "listen": {"address": "127.0.0.1", "port": dns_in_port}}),
         json!({"tag": "s-dns", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": dns_socks_port}, "settings": {"versions": ["5"], "udpRelay": false}}),
+        #[cfg(feature = "tun-tcp")]
+        json!({
+            "tag": "dns-udp-in", "protocol": "direct",
+            "listen": {"address": "127.0.0.1", "port": dns_udp_relay_port, "networks": ["udp"]},
+            "settings": {"overrideAddress": "127.0.0.1", "overridePort": mock_dns_udp_port, "udpTimeoutSecs": 5}
+        }),
     ];
-    #[cfg(feature = "tun-tcp")]
-    cli_dns_inbounds.push(json!({
-        "tag": "dns-udp-in", "protocol": "direct",
-        "listen": {"address": "127.0.0.1", "port": dns_udp_relay_port, "networks": ["udp"]},
-        "settings": {"overrideAddress": "127.0.0.1", "overridePort": mock_dns_udp_port, "udpTimeoutSecs": 5}
-    }));
     let cli_dns = start_core(
         &json!({
             "general": {"schema": {"major": 1, "minor": 0}},

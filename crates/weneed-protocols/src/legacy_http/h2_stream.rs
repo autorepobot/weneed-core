@@ -19,7 +19,7 @@ use http::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use weneed_config_adapter::LegacyHttpPlan;
 
-use crate::grpc_activity::{H2ActivityIo, H2Keepalive, H2ReadRole};
+use weneed_xhttp::grpc_activity::{H2ActivityIo, H2Keepalive, H2ReadRole};
 use crate::vless_raw_io::RawIo;
 
 const MAX_DATA: usize = 16 * 1024;

@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+#[cfg(feature = "tun-tcp")]
+use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "tun-tcp")]
 use std::sync::atomic::AtomicUsize;
@@ -15,19 +17,21 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(any(
+#[cfg(all(
     feature = "transport-legacy-http",
     feature = "transport-grpc",
     feature = "transport-xhttp",
     feature = "transport-xhttp-h3",
+    feature = "transport-mkcp",
     feature = "transport-quic"
 ))]
 use base64ct::{Base64, Encoding};
-#[cfg(any(
+#[cfg(all(
     feature = "transport-legacy-http",
     feature = "transport-grpc",
     feature = "transport-xhttp",
     feature = "transport-xhttp-h3",
+    feature = "transport-mkcp",
     feature = "transport-quic"
 ))]
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair};
@@ -80,10 +84,6 @@ fn free_v4_port() -> u16 {
     crate::test_ports::free_v4_tcp_port()
 }
 
-fn free_v4_udp_port() -> u16 {
-    crate::test_ports::free_v4_udp_port()
-}
-
 fn test_policy() -> CoreHostPolicy {
     let poll = Duration::from_millis(15);
     let session = SocksSessionPolicy::new(
@@ -105,6 +105,13 @@ fn test_policy() -> CoreHostPolicy {
 }
 
 fn start_core(cfg_json: &str, dir: &Path) -> CoreInstance {
+    prepare_core(cfg_json, dir).unwrap().start().unwrap()
+}
+
+fn prepare_core(
+    cfg_json: &str,
+    dir: &Path,
+) -> Result<crate::PreparedCorePlan, crate::CorePrepareError> {
     struct NoDns;
     impl weneed_routing_core::Resolver for NoDns {
         fn lookup(
@@ -123,20 +130,17 @@ fn start_core(cfg_json: &str, dir: &Path) -> CoreInstance {
     );
     let policy = test_policy();
     let client_cfg = CoreVlessClientConfig::standard(None).unwrap();
-    let prepared = if plan.dns().is_some() {
+    if plan.dns().is_some() {
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, policy)
             .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .with_vless_client(client_cfg)
             .prepare()
-            .unwrap()
     } else {
         CoreInstanceBuilder::new(plan, NoDns, FirstAddress, platform, policy)
             .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .with_vless_client(client_cfg)
             .prepare()
-            .unwrap()
-    };
-    prepared.start().unwrap()
+    }
 }
 
 struct EchoTcpServer {
@@ -685,7 +689,7 @@ fn vmess_packet_addr_domain_without_fake_ip() {
     let udp_echo = EchoUdpServer::start();
 
     let vm_port = free_v4_port();
-    let cli_udp_port = free_v4_udp_port();
+    let cli_udp_port = crate::test_ports::free_v4_udp_port();
 
     let srv_cfg = json!({
         "dns": {
@@ -747,11 +751,12 @@ fn vmess_packet_addr_domain_without_fake_ip() {
     assert!(udp_echo.hits.load(Ordering::Acquire) >= 1);
 }
 
-#[cfg(any(
+#[cfg(all(
     feature = "transport-legacy-http",
     feature = "transport-grpc",
     feature = "transport-xhttp",
     feature = "transport-xhttp-h3",
+    feature = "transport-mkcp",
     feature = "transport-quic"
 ))]
 struct CarrierTestPki {
@@ -760,11 +765,12 @@ struct CarrierTestPki {
     server_key: String,
 }
 
-#[cfg(any(
+#[cfg(all(
     feature = "transport-legacy-http",
     feature = "transport-grpc",
     feature = "transport-xhttp",
     feature = "transport-xhttp-h3",
+    feature = "transport-mkcp",
     feature = "transport-quic"
 ))]
 fn encode_test_pem(label: &str, der: &[u8]) -> String {
@@ -780,11 +786,12 @@ fn encode_test_pem(label: &str, der: &[u8]) -> String {
     out
 }
 
-#[cfg(any(
+#[cfg(all(
     feature = "transport-legacy-http",
     feature = "transport-grpc",
     feature = "transport-xhttp",
     feature = "transport-xhttp-h3",
+    feature = "transport-mkcp",
     feature = "transport-quic"
 ))]
 fn build_carrier_test_pki(sni: &str) -> CarrierTestPki {
@@ -807,7 +814,7 @@ fn build_carrier_test_pki(sni: &str) -> CarrierTestPki {
     }
 }
 
-#[cfg(any(
+#[cfg(all(
     feature = "transport-legacy-http",
     feature = "transport-grpc",
     feature = "transport-xhttp",
@@ -825,7 +832,45 @@ struct W2wCarrierCase<'a> {
     ca_pem: Option<&'a str>,
 }
 
-#[cfg(any(
+#[cfg(all(
+    feature = "transport-legacy-http",
+    feature = "transport-grpc",
+    feature = "transport-xhttp",
+    feature = "transport-xhttp-h3",
+    feature = "transport-mkcp",
+    feature = "transport-quic"
+))]
+fn verify_carrier_tcp_echo(label: &str, socks_port: u16, echo_port: u16) {
+    // Interactive single-chunk TCP roundtrip without half-close (catches buffered gRPC/H2 writes)
+    let mut probe_stream = socks5_tcp_connect(socks_port, Ipv4Addr::LOCALHOST, echo_port);
+    let small_probe = format!("vmess-single-chunk-probe-{label}");
+    probe_stream.write_all(small_probe.as_bytes()).unwrap();
+    let _ = probe_stream.flush();
+    let mut small_echoed = vec![0u8; small_probe.len()];
+    probe_stream
+        .read_exact(&mut small_echoed)
+        .unwrap_or_else(|err| panic!("{label}: interactive TCP probe read_exact failed: {err:?}"));
+    assert_eq!(small_echoed, small_probe.as_bytes(), "TCP probe echo mismatch on {label}");
+    drop(probe_stream);
+
+    // TCP roundtrip
+    let payload: Vec<u8> = (0..32_768usize).map(|i| u8::try_from((i * 17 + 3) & 0xff).unwrap()).collect();
+    let mut s = socks5_tcp_connect(socks_port, Ipv4Addr::LOCALHOST, echo_port);
+    let mut write_clone = s.try_clone().unwrap();
+    let send_data = payload.clone();
+    let writer = thread::spawn(move || {
+        write_clone.write_all(&send_data).unwrap();
+        let _ = write_clone.flush();
+    });
+    let mut echoed = vec![0u8; payload.len()];
+    s.read_exact(&mut echoed)
+        .unwrap_or_else(|err| panic!("{label}: TCP read_exact failed: {err:?}"));
+    writer.join().unwrap();
+    assert_eq!(echoed, payload, "TCP echo mismatch on {label}");
+    drop(s);
+}
+
+#[cfg(all(
     feature = "transport-legacy-http",
     feature = "transport-grpc",
     feature = "transport-xhttp",
@@ -854,7 +899,25 @@ fn run_w2w_carrier_roundtrip(label: &str, case: &W2wCarrierCase<'_>) {
         "route": { "final": "direct" }
     })
     .to_string();
-    let _srv = start_core(&srv_cfg, &dir.0);
+    let prepared = prepare_core(&srv_cfg, &dir.0);
+    // These carriers require a UDP listener even for a TCP payload. Without
+    // tun-tcp, the native runtime must reject that listener during preparation.
+    #[cfg(not(feature = "tun-tcp"))]
+    if case.is_udp_carrier {
+        assert!(
+            matches!(
+                prepared,
+                Err(crate::CorePrepareError::NativeRawSocks(
+                    crate::CoreNativeRawSocksPrepareError::Unsupported(
+                        "direct UDP inbound requires tun-tcp feature"
+                    )
+                ))
+            ),
+            "{label}: unexpected UDP listener admission"
+        );
+        return;
+    }
+    let _srv = prepared.unwrap().start().unwrap();
     if case.is_udp_carrier {
         // QUIC/mKCP bind asynchronously without TCP accept readiness; brief yield avoids cold packet loss.
         thread::sleep(Duration::from_millis(80));
@@ -864,24 +927,26 @@ fn run_w2w_carrier_roundtrip(label: &str, case: &W2wCarrierCase<'_>) {
     #[cfg(feature = "tun-tcp")]
     let udp_echo = EchoUdpServer::start();
     #[cfg(feature = "tun-tcp")]
-    let udp_in_port = free_v4_udp_port();
-    let mut inbounds = vec![json!({
-        "tag": "socks-in",
-        "protocol": "socks",
-        "listen": { "address": "127.0.0.1", "port": socks_port },
-        "settings": { "versions": ["5"], "udpRelay": false }
-    })];
-    #[cfg(feature = "tun-tcp")]
-    inbounds.push(json!({
-        "tag": "udp-in",
-        "protocol": "direct",
-        "listen": { "address": "127.0.0.1", "port": udp_in_port, "networks": ["udp"] },
-        "settings": {
-            "overrideAddress": "127.0.0.1",
-            "overridePort": udp_echo.port,
-            "udpTimeoutSecs": 5
-        }
-    }));
+    let udp_in_port = crate::test_ports::free_v4_udp_port();
+    let inbounds = [
+        json!({
+            "tag": "socks-in",
+            "protocol": "socks",
+            "listen": { "address": "127.0.0.1", "port": socks_port },
+            "settings": { "versions": ["5"], "udpRelay": false }
+        }),
+        #[cfg(feature = "tun-tcp")]
+        json!({
+            "tag": "udp-in",
+            "protocol": "direct",
+            "listen": { "address": "127.0.0.1", "port": udp_in_port, "networks": ["udp"] },
+            "settings": {
+                "overrideAddress": "127.0.0.1",
+                "overridePort": udp_echo.port,
+                "udpTimeoutSecs": 5
+            }
+        }),
+    ];
     let cli_cfg = json!({
         "general": { "schema": { "major": 1, "minor": 0 } },
         "inbound": inbounds,
@@ -898,33 +963,7 @@ fn run_w2w_carrier_roundtrip(label: &str, case: &W2wCarrierCase<'_>) {
     .to_string();
     let _cli = start_core(&cli_cfg, &dir.0);
 
-    // Interactive single-chunk TCP roundtrip without half-close (catches buffered gRPC/H2 writes)
-    let mut probe_stream = socks5_tcp_connect(socks_port, Ipv4Addr::LOCALHOST, tcp_echo.port);
-    let small_probe = format!("vmess-single-chunk-probe-{label}");
-    probe_stream.write_all(small_probe.as_bytes()).unwrap();
-    let _ = probe_stream.flush();
-    let mut small_echoed = vec![0u8; small_probe.len()];
-    probe_stream
-        .read_exact(&mut small_echoed)
-        .unwrap_or_else(|err| panic!("{label}: interactive TCP probe read_exact failed: {err:?}"));
-    assert_eq!(small_echoed, small_probe.as_bytes(), "TCP probe echo mismatch on {label}");
-    drop(probe_stream);
-
-    // TCP roundtrip
-    let payload: Vec<u8> = (0..32_768usize).map(|i| u8::try_from((i * 17 + 3) & 0xff).unwrap()).collect();
-    let mut s = socks5_tcp_connect(socks_port, Ipv4Addr::LOCALHOST, tcp_echo.port);
-    let mut write_clone = s.try_clone().unwrap();
-    let send_data = payload.clone();
-    let writer = thread::spawn(move || {
-        write_clone.write_all(&send_data).unwrap();
-        let _ = write_clone.flush();
-    });
-    let mut echoed = vec![0u8; payload.len()];
-    s.read_exact(&mut echoed)
-        .unwrap_or_else(|err| panic!("{label}: TCP read_exact failed: {err:?}"));
-    writer.join().unwrap();
-    assert_eq!(echoed, payload, "TCP echo mismatch on {label}");
-    drop(s);
+    verify_carrier_tcp_echo(label, socks_port, tcp_echo.port);
 
     // UDP roundtrip
     #[cfg(feature = "tun-tcp")]
@@ -1020,7 +1059,7 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
         cli_security: tls_out(&["h2"]),
         ca_pem: Some(&pki.ca),
     });
-    let xhttp_h3_port = free_v4_udp_port();
+    let xhttp_h3_port = crate::test_ports::free_v4_udp_port();
     run_w2w_carrier_roundtrip("xhttp-h3", &W2wCarrierCase {
         is_udp_carrier: true,
         srv_port: xhttp_h3_port,
@@ -1030,7 +1069,7 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
         cli_security: tls_out(&["h3"]),
         ca_pem: Some(&pki.ca),
     });
-    let (mkcp_port, quic_port) = (free_v4_udp_port(), free_v4_udp_port());
+    let mkcp_port = crate::test_ports::free_v4_udp_port();
     run_w2w_carrier_roundtrip("mkcp", &W2wCarrierCase {
         is_udp_carrier: true,
         srv_port: mkcp_port,
@@ -1040,6 +1079,7 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
         cli_security: json!({ "type": "none" }),
         ca_pem: None,
     });
+    let quic_port = crate::test_ports::free_v4_udp_port();
     run_w2w_carrier_roundtrip("quic", &W2wCarrierCase {
         is_udp_carrier: true,
         srv_port: quic_port,
@@ -1054,9 +1094,9 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
     #[cfg(feature = "tun-tcp")]
     {
         let dir = TempDirGuard::new("mkcp-muxcool-xudp");
-        let mkcp_mux_port = free_v4_udp_port();
+        let mkcp_mux_port = crate::test_ports::free_v4_udp_port();
         let socks_port = free_v4_port();
-        let udp_in_port = free_v4_udp_port();
+        let udp_in_port = crate::test_ports::free_v4_udp_port();
         let tcp_echo = EchoTcpServer::start();
         let udp_echo = EchoUdpServer::start();
         let srv_cfg = json!({

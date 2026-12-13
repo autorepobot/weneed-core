@@ -63,19 +63,11 @@ impl Drop for TempDirGuard {
 }
 
 fn free_v4_tcp_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind tcp")
-        .local_addr()
-        .expect("tcp addr")
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 fn free_v4_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind udp")
-        .local_addr()
-        .expect("udp addr")
-        .port()
+    weneed_protocols::test_ports::free_v4_udp_port()
 }
 
 fn der_to_pem(label: &str, der: &[u8]) -> String {

@@ -3,12 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-// Range 18000..32000 sits below OS ephemeral port ranges on Linux (32768+),
-// Windows/macOS/FreeBSD (49152+), preventing concurrent `bind(0)` calls from
-// colliding with reserved test listener ports before `Core::start()`.
+// Stay below the usual ephemeral ranges. Only a live socket reserves a port.
+// Port numbers alone can still be claimed by other processes before startup.
 const BASE: u16 = 18_000;
 const SPAN: u16 = 14_000;
 static NEXT_OFFSET: AtomicUsize = AtomicUsize::new(0);
@@ -67,12 +66,33 @@ pub fn free_v6_tcp_port() -> u16 {
 /// Panics if the test range is exhausted or the bound address is unavailable.
 #[must_use]
 pub fn reserve_v4_udp() -> UdpSocket {
+    reserve_udp(Ipv4Addr::LOCALHOST.into()).expect("test IPv4 UDP port")
+}
+
+/// Reserves a socket for fixtures that probe IPv6 loopback support.
+///
+/// # Errors
+/// Returns a bind error if IPv6 is unavailable or the test range is exhausted.
+pub fn reserve_v6_udp() -> std::io::Result<UdpSocket> {
+    reserve_udp(Ipv6Addr::LOCALHOST.into())
+}
+
+fn reserve_udp(address: IpAddr) -> std::io::Result<UdpSocket> {
     for _ in 0..SPAN {
-        if let Ok(socket) = UdpSocket::bind((Ipv4Addr::LOCALHOST, next_candidate())) {
-            return socket;
+        match UdpSocket::bind((address, next_candidate())) {
+            Ok(socket) => return Ok(socket),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ) => {}
+            Err(e) => return Err(e),
         }
     }
-    panic!("test IPv4 UDP range exhausted");
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrNotAvailable,
+        format!("test UDP range exhausted on {address}"),
+    ))
 }
 
 /// Finds an IPv4 UDP port for loopback tests.
@@ -82,6 +102,15 @@ pub fn reserve_v4_udp() -> UdpSocket {
 #[must_use]
 pub fn free_v4_udp_port() -> u16 {
     reserve_v4_udp().local_addr().unwrap().port()
+}
+
+/// Finds an IPv6 UDP port for loopback tests.
+///
+/// # Panics
+/// Panics if the test range is exhausted or the bound address is unavailable.
+#[must_use]
+pub fn free_v6_udp_port() -> u16 {
+    reserve_v6_udp().unwrap().local_addr().unwrap().port()
 }
 
 #[test]
@@ -100,19 +129,43 @@ fn test_reservations_survive_parallel_ephemeral_binds() {
     let _rebound_udp = UdpSocket::bind(udp_addr).unwrap();
 }
 
+/// Keeps the same loopback port bound on both TCP and UDP.
+///
+/// # Errors
+/// Returns an address error if no dual reservation is available.
+pub fn reserve_v4_tcp_udp() -> std::io::Result<(TcpListener, UdpSocket)> {
+    for _ in 0..SPAN {
+        let addr = (Ipv4Addr::LOCALHOST, next_candidate());
+        if let Ok(tcp) = TcpListener::bind(addr)
+            && let Ok(udp) = UdpSocket::bind(addr)
+        {
+            return Ok((tcp, udp));
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrNotAvailable,
+        "test TCP/UDP range exhausted",
+    ))
+}
+
 /// Finds a loopback port available for both IPv4 TCP and UDP.
 ///
 /// # Panics
 /// Panics if the test range is exhausted or the bound address is unavailable.
 #[must_use]
 pub fn free_v4_tcp_udp_port() -> u16 {
-    for _ in 0..SPAN {
-        let port = next_candidate();
-        if let Ok(_tcp) = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            && UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-        {
-            return port;
-        }
-    }
-    panic!("failed to allocate a port available on both TCP and UDP");
+    reserve_v4_tcp_udp().unwrap().0.local_addr().unwrap().port()
+}
+
+#[test]
+fn paired_reservations_hold_both_protocols_on_distinct_ports() {
+    let (tcp, udp) = reserve_v4_tcp_udp().unwrap();
+    let (other_tcp, other_udp) = reserve_v4_tcp_udp().unwrap();
+    let first = tcp.local_addr().unwrap();
+    let second = other_tcp.local_addr().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(udp.local_addr().unwrap(), first);
+    assert_eq!(other_udp.local_addr().unwrap(), second);
+    assert!((BASE..BASE + SPAN).contains(&first.port()));
+    assert!((BASE..BASE + SPAN).contains(&second.port()));
 }

@@ -21,7 +21,7 @@ async fn run_stream_response(fault: Response, pipelined: bool) {
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks = reservation.local_addr().unwrap();
     let mut cfg = config(socks, &json!({"uuid":UUID}));
     let out = &mut cfg["outbound"][0];

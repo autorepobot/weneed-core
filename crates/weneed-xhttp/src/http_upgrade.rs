@@ -13,6 +13,7 @@ use http::uri::{Authority, PathAndQuery};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use weneed_config_adapter::{HttpUpgradeEarlyData, HttpUpgradeEarlyDataPlacement, HttpUpgradePlan};
 
+pub use crate::http_authority::host_matches_authority;
 use crate::prefixed_io::PrefixedIo;
 
 const HEADER_LIMIT: usize = 32 * 1024;
@@ -334,47 +335,6 @@ fn append_inbound_response_headers(output: &mut String, plan: &HttpUpgradePlan) 
         }
     }
     output.push_str("\r\n");
-}
-
-#[must_use]
-pub fn host_matches_authority(expected: &str, actual: &str) -> bool {
-    let Some((actual_host, actual_port)) = parse_host_authority(actual) else {
-        return false;
-    };
-    let Some((expected_host, expected_port)) = parse_host_authority(expected) else {
-        return false;
-    };
-    if expected_port.is_some() && expected_port != actual_port {
-        return false;
-    }
-    match (
-        expected_host.parse::<std::net::IpAddr>(),
-        actual_host.parse::<std::net::IpAddr>(),
-    ) {
-        (Ok(expected), Ok(actual)) => expected == actual,
-        _ => expected_host.eq_ignore_ascii_case(&actual_host),
-    }
-}
-
-fn parse_host_authority(value: &str) -> Option<(String, Option<u16>)> {
-    if value.is_empty() || value.contains('@') {
-        return None;
-    }
-    let authority = value.parse::<Authority>().ok()?;
-    let host = authority.host().trim_matches(['[', ']']);
-    if host.is_empty() {
-        return None;
-    }
-    let has_port = if value.starts_with('[') {
-        value.split_once(']')?.1.starts_with(':')
-    } else {
-        value.contains(':')
-    };
-    let port = authority.port_u16();
-    if has_port && port.is_none() {
-        return None;
-    }
-    Some((host.to_owned(), port))
 }
 
 fn split_target(target: &str) -> (&str, Option<&str>) {

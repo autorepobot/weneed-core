@@ -184,7 +184,8 @@ fn tuic_accounts_live_crud_redaction_and_isolation() {
     reason = "end-to-end TUIC multi-listen ACL and IP SAN selection test"
 )]
 fn tuic_multi_listen_acl_and_local_ip_san_selection() {
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+    use crate::test_ports::{free_v4_tcp_port, free_v4_udp_port};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::time::Duration;
 
     use base64ct::{Base64, Encoding};
@@ -205,19 +206,10 @@ fn tuic_multi_listen_acl_and_local_ip_san_selection() {
         )
     }
 
-    let p0 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port_denied = p0.local_addr().unwrap().port();
-    drop(p0);
-    let p1 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port_allowed = p1.local_addr().unwrap().port();
-    drop(p1);
-
-    let s_blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let socks_blocked = s_blocked.local_addr().unwrap();
-    drop(s_blocked);
-    let s_ok = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let socks_ok = s_ok.local_addr().unwrap();
-    drop(s_ok);
+    let port_denied = free_v4_udp_port();
+    let port_allowed = free_v4_udp_port();
+    let socks_blocked = SocketAddr::from((Ipv4Addr::LOCALHOST, free_v4_tcp_port()));
+    let socks_ok = SocketAddr::from((Ipv4Addr::LOCALHOST, free_v4_tcp_port()));
 
     let tcp_echo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let tcp_echo_addr = tcp_echo.local_addr().unwrap();

@@ -73,7 +73,7 @@ fn peer_for_pair(peer: PeerKind, order: Order, repeat: usize) -> Result<H1Proces
             case_dir.display()
         )
     })?;
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     let server_addr = reservation.local_addr().map_err(display_error)?;
     let config = h1_go_server_json(H1InteropSecurity::Plain, false, server_addr, None);
     let config_path = case_dir.join("server.json");
@@ -217,7 +217,7 @@ fn run_pair(peer_kind: PeerKind, order: Order, repeat: usize) -> Result<(), Stri
     let mut peer = peer_for_pair(peer_kind, order, repeat)?;
     let pid = peer.server.pid();
     let server = peer.server_addr();
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
+    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
     let socks = reservation.local_addr().map_err(display_error)?;
     let config = core_config(socks, server);
     let config_hash = redacted_config_sha256(&config);

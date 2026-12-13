@@ -57,6 +57,7 @@ fn accounts_crud_redaction_and_live_kick() {
     reason = "end-to-end Hysteria 2 loopback TCP/UDP Gecko relay test"
 )]
 fn loopback_gecko_tcp_udp_and_masquerade() {
+    use crate::test_ports::{free_v4_tcp_port, free_v4_udp_port};
     use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
     use std::time::Duration;
 
@@ -78,17 +79,9 @@ fn loopback_gecko_tcp_udp_and_masquerade() {
         )
     }
 
-    let probe_hy2 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let hy2_addr = probe_hy2.local_addr().unwrap();
-    drop(probe_hy2);
-
-    let probe_socks = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let socks_addr = probe_socks.local_addr().unwrap();
-    drop(probe_socks);
-
-    let probe_direct_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let direct_udp_addr = probe_direct_udp.local_addr().unwrap();
-    drop(probe_direct_udp);
+    let hy2_port = free_v4_udp_port();
+    let socks_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_v4_tcp_port()));
+    let direct_udp_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_v4_udp_port()));
 
     // Echo TCP target
     let tcp_echo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -123,7 +116,7 @@ fn loopback_gecko_tcp_udp_and_masquerade() {
             "inbound": [{
                 "tag": "hy2-in",
                 "protocol": "hysteria2",
-                "listen": {"address": "127.0.0.1", "port": hy2_addr.port(), "networks": ["udp"]},
+                "listen": {"address": "127.0.0.1", "port": hy2_port, "networks": ["udp"]},
                 "security": {
                     "type": "tls",
                     "settings": {"certificates": [{"cert": cert_pem, "key": key_pem}]}
@@ -172,7 +165,7 @@ fn loopback_gecko_tcp_udp_and_masquerade() {
             "outbound": [{
                 "tag": "hy2-out",
                 "protocol": "hysteria2",
-                "server": {"address": "127.0.0.1", "port": hy2_addr.port()},
+                "server": {"address": "127.0.0.1", "port": hy2_port},
                 "security": {
                     "type": "tls",
                     "settings": {"serverName": "hy2.test", "trust": {"caCerts": [cert_pem]}}
@@ -274,7 +267,8 @@ fn loopback_gecko_tcp_udp_and_masquerade() {
     reason = "end-to-end Hysteria 2 multi-listen ACL, IP SAN, and port hopping test"
 )]
 fn multi_listen_acl_local_ip_san_and_local_port_hopping() {
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+    use crate::test_ports::{free_v4_tcp_port, free_v4_udp_port};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::time::Duration;
 
     use base64ct::{Base64, Encoding};
@@ -295,19 +289,10 @@ fn multi_listen_acl_local_ip_san_and_local_port_hopping() {
         )
     }
 
-    let p0 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port_denied = p0.local_addr().unwrap().port();
-    drop(p0);
-    let p1 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port_allowed = p1.local_addr().unwrap().port();
-    drop(p1);
-
-    let s_blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let socks_blocked = s_blocked.local_addr().unwrap();
-    drop(s_blocked);
-    let s_ok = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let socks_ok = s_ok.local_addr().unwrap();
-    drop(s_ok);
+    let port_denied = free_v4_udp_port();
+    let port_allowed = free_v4_udp_port();
+    let socks_blocked = SocketAddr::from((Ipv4Addr::LOCALHOST, free_v4_tcp_port()));
+    let socks_ok = SocketAddr::from((Ipv4Addr::LOCALHOST, free_v4_tcp_port()));
 
     let tcp_echo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let tcp_echo_addr = tcp_echo.local_addr().unwrap();

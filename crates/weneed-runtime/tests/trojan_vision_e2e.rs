@@ -60,11 +60,7 @@ impl Drop for TempDirGuard {
 }
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 fn json_str(s: &str) -> String {
@@ -474,86 +470,8 @@ impl Drop for EchoUdpServer {
     }
 }
 
-struct CaptureTcpServer {
-    port: u16,
-    captured: Arc<Mutex<Vec<Vec<u8>>>>,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-impl CaptureTcpServer {
-    fn start(min_capture: usize, reply: &'static [u8]) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let stop_flag = Arc::clone(&stop);
-        let cap_flag = Arc::clone(&captured);
-        let join = thread::Builder::new()
-            .name("c218-fb-capture".to_owned())
-            .spawn(move || {
-                let mut workers = Vec::new();
-                while !stop_flag.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            if stop_flag.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let cap = Arc::clone(&cap_flag);
-                            let h = thread::spawn(move || {
-                                let _ = stream.set_nonblocking(false);
-                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                                let mut buf = Vec::new();
-                                let mut tmp = [0u8; 2048];
-                                loop {
-                                    match stream.read(&mut tmp) {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(n) => {
-                                            buf.extend_from_slice(&tmp[..n]);
-                                            if buf.len() >= min_capture {
-                                                let _ = stream.write_all(reply);
-                                                let _ = stream.flush();
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                if !buf.is_empty() {
-                                    cap.lock().unwrap().push(buf);
-                                }
-                            });
-                            workers.push(h);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(8));
-                        }
-                        Err(_) => break,
-                    }
-                }
-                for h in workers {
-                    let _ = h.join();
-                }
-            })
-            .unwrap();
-        Self {
-            port,
-            captured,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Drop for CaptureTcpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
+#[path = "../src/unit_tests/fallback_capture.rs"]
+mod fallback_capture;
 
 struct TlsRecordWireTap {
     listen_port: u16,
@@ -1255,6 +1173,8 @@ fn trojan_vision_xudp_standalone_and_xudp_mux_full_cone() {
     reason = "sequential E2E test verifying Trojan Vision mixed accounts, pre-dial gates, fallbacks, and live user patching"
 )]
 fn trojan_vision_mixed_accounts_predial_gates_fallbacks_and_live_patch() {
+    const FALLBACK_REQUEST: &[u8] = b"GET /probe HTTP/1.1\r\nHost: trojan.test\r\n\r\n";
+    const FALLBACK_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nFB";
     let dir = TempDirGuard::new("t3");
     let pki = build_test_pki(&["trojan.test"]);
     let ca_path = dir.0.join("ca.crt");
@@ -1273,7 +1193,11 @@ fn trojan_vision_mixed_accounts_predial_gates_fallbacks_and_live_patch() {
     let pw_pln = "mixed-plain-user-pw";
     let api_secret = "c218-test-api-secret";
 
-    let fb_srv = CaptureTcpServer::start(20, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nFB");
+    let fb_srv = fallback_capture::CaptureTcpServer::start(
+        fallback_capture::ProxyHeader::None,
+        FALLBACK_REQUEST,
+        FALLBACK_RESPONSE,
+    );
     let guarded_tcp = EchoTcpServer::start();
     let plain_tcp = EchoTcpServer::start();
     let guarded_udp = EchoUdpServer::start(b"G:");
@@ -1419,14 +1343,11 @@ fn trojan_vision_mixed_accounts_predial_gates_fallbacks_and_live_patch() {
     // 3e. HTTP probe hits fallbacks
     {
         let mut s = raw_tls_connect(trj_port, Arc::clone(&tls13_cfg), "trojan.test");
-        s.write_all(b"GET /probe HTTP/1.1\r\nHost: trojan.test\r\n\r\n")
-            .unwrap();
+        s.write_all(FALLBACK_REQUEST).unwrap();
         s.flush().unwrap();
-        let mut rsp = [0u8; 64];
-        let n = s.read(&mut rsp).unwrap();
-        assert!(std::str::from_utf8(&rsp[..n]).unwrap().contains("FB"));
-        let caps = fb_srv.captured.lock().unwrap();
-        assert!(!caps.is_empty());
+        let mut rsp = [0; FALLBACK_RESPONSE.len()];
+        s.read_exact(&mut rsp).unwrap();
+        assert_eq!(rsp, FALLBACK_RESPONSE);
     }
 
     // 3f. Live API PATCH: active Vision session is torn down on flow/password change, and new password updates sync_marker
@@ -1479,13 +1400,14 @@ fn trojan_vision_mixed_accounts_predial_gates_fallbacks_and_live_patch() {
         pkt.extend_from_slice(f.bytes());
         s.write_all(&pkt).unwrap();
         s.flush().unwrap();
-        let mut rsp = [0u8; 256];
-        let n = s.read(&mut rsp).unwrap();
-        assert!(n > 20, "expected Vision response frame after password+flow rotation");
+        let mut prefix = [0; 21];
+        s.read_exact(&mut prefix)
+            .expect("expected Vision response frame after password+flow rotation");
     }
 
     let _ = cli.shutdown();
-    let _ = srv.shutdown();
+    srv.shutdown().unwrap();
+    fb_srv.finish();
 }
 
 #[test]

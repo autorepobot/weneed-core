@@ -3247,9 +3247,7 @@ fn wg_pure_client_ipv6_without_bind_address6_and_workers_and_udp_noise() {
             }
         });
 
-        let srv_udp_probe = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).expect("v6 udp probe");
-        let wg_srv_port = srv_udp_probe.local_addr().expect("srv udp6 addr").port();
-        drop(srv_udp_probe);
+        let wg_srv_port = crate::test_ports::free_v6_udp_port();
 
         let spy_sock = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).expect("v6 spy udp");
         let spy_port = spy_sock.local_addr().expect("spy6 addr").port();

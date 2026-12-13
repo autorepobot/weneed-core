@@ -119,11 +119,17 @@ pub mod xhttp_mtls_auth;
 pub mod native_frontend_owner;
 #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
 pub mod quic_shared;
+#[cfg(any(feature = "transport-legacy-http", feature = "transport-httpupgrade"))]
+pub mod http_authority;
 #[cfg(feature = "transport-httpupgrade")]
 pub mod http_upgrade;
 #[cfg(feature = "transport-grpc")]
 pub mod grpc_wire;
-#[cfg(any(feature = "transport-grpc", feature = "transport-xhttp"))]
+#[cfg(any(
+    feature = "transport-grpc",
+    feature = "transport-xhttp",
+    feature = "transport-legacy-http"
+))]
 pub mod grpc_activity;
 pub mod sing_mux;
 pub mod tcp_http_header;

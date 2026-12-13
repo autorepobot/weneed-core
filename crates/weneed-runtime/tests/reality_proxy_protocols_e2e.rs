@@ -71,11 +71,7 @@ impl Drop for TempDirGuard {
 }
 
 fn free_v4_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
 fn pem_encode(label: &str, der: &[u8]) -> String {
@@ -406,15 +402,13 @@ impl CamouflageTlsServer {
                                 let mut tls = StreamOwned::new(conn, stream);
                                 let mut req = Vec::new();
                                 let mut tmp = [0u8; 2048];
-                                while let Ok(n) = tls.read(&mut tmp) {
-                                    if n == 0 {
-                                        break;
+                                loop {
+                                    let Ok(n) = tls.read(&mut tmp) else { return };
+                                    if n == 0 || req.len() + n > 16 * 1024 {
+                                        return;
                                     }
                                     req.extend_from_slice(&tmp[..n]);
                                     if req.windows(4).any(|w| w == b"\r\n\r\n") {
-                                        break;
-                                    }
-                                    if req.len() > 16 * 1024 {
                                         break;
                                     }
                                 }

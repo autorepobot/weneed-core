@@ -55,7 +55,7 @@ fn free_v4_ports<const N: usize>() -> [u16; N] {
         if ports.len() == N {
             break;
         }
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tcp = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
         let port = tcp.local_addr().unwrap().port();
         if ports.contains(&port) {
             rejected.push(tcp);

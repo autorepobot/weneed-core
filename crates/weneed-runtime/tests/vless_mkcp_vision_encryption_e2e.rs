@@ -81,7 +81,7 @@ fn free_tcp_port() -> u16 {
     static USED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
     let mut held = Vec::new();
     for _ in 0..1024 {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tcp = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
         let port = tcp.local_addr().unwrap().port();
         if let Ok(udp) = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
             let mut used = USED
@@ -101,11 +101,7 @@ fn free_tcp_port() -> u16 {
 }
 
 fn free_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    weneed_protocols::test_ports::free_v4_udp_port()
 }
 
 fn pem_encode(label: &str, der: &[u8]) -> String {

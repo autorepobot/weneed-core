@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +30,7 @@ use weneed_reality_server::{RealityServerAuthenticator, RealityServerPolicy};
 use weneed_routing_core::FirstAddress;
 
 use crate::cert_crypto::{SanEntry, sign_local_ca_leaf, validate_and_load_local_ca};
+use crate::fallback_capture::{CaptureTcpServer, ProxyHeader};
 use crate::reality_async::RustlsAsyncStream;
 #[cfg(feature = "tun-tcp")]
 use crate::trojan_protocol::{
@@ -107,12 +108,7 @@ fn reserve_v4_udp_port() -> (u16, std::net::UdpSocket) {
     (port, sock)
 }
 
-#[cfg(any(
-    feature = "tun-tcp",
-    feature = "transport-quic",
-    feature = "transport-mkcp",
-    feature = "transport-xhttp-h3"
-))]
+#[cfg(feature = "tun-tcp")]
 fn free_v4_udp_port() -> u16 {
     reserve_v4_udp_port().0
 }
@@ -435,105 +431,6 @@ impl EchoUdpServer {
 impl Drop for EchoUdpServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-struct CaptureTcpServer {
-    port: u16,
-    captured: Arc<Mutex<Vec<Vec<u8>>>>,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-impl CaptureTcpServer {
-    fn start(reply: &'static [u8], expected_marker: &'static [u8]) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let stop_flag = Arc::clone(&stop);
-        let cap_ref = Arc::clone(&captured);
-        let join = thread::Builder::new()
-            .name("trojan-fallback-capture".to_owned())
-            .spawn(move || {
-                let mut workers = Vec::new();
-                while !stop_flag.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let cap = Arc::clone(&cap_ref);
-                            let h = thread::spawn(move || {
-                                let _ = stream.set_nonblocking(false);
-                                let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
-                                let mut buf = Vec::new();
-                                let mut tmp = [0u8; 2048];
-                                let mut should_reply = false;
-                                loop {
-                                    match stream.read(&mut tmp) {
-                                        Ok(0) => break,
-                                        Ok(n) => {
-                                            buf.extend_from_slice(&tmp[..n]);
-                                            let complete = expected_marker.is_empty()
-                                                || buf
-                                                    .windows(expected_marker.len())
-                                                    .any(|w| w == expected_marker);
-                                            if complete {
-                                                should_reply = true;
-                                                break;
-                                            }
-                                        }
-                                        Err(e)
-                                            if matches!(
-                                                e.kind(),
-                                                std::io::ErrorKind::WouldBlock
-                                                    | std::io::ErrorKind::TimedOut
-                                            ) =>
-                                        {
-                                            should_reply = !buf.is_empty() && !reply.is_empty();
-                                            break;
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                                // Publish captured bytes before replying so the client
-                                // cannot observe the reply before `captured` is populated.
-                                if !buf.is_empty() {
-                                    cap.lock().unwrap().push(buf);
-                                }
-                                if should_reply {
-                                    let _ = stream.write_all(reply);
-                                    let _ = stream.flush();
-                                }
-                            });
-                            workers.push(h);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(8));
-                        }
-                        Err(_) => break,
-                    }
-                }
-                for h in workers {
-                    let _ = h.join();
-                }
-            })
-            .unwrap();
-        Self {
-            port,
-            captured,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Drop for CaptureTcpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
         if let Some(h) = self.join.take() {
             let _ = h.join();
         }
@@ -1098,22 +995,28 @@ fn trojan_native_group2_native_udp_full_cone_and_bounds() {
     reason = "end-to-end Trojan fallback routing, fast-fail, and PROXY protocol test"
 )]
 fn trojan_native_group3_fallbacks_fast_fail_and_proxy_protocol() {
+    const RAW: &[u8] = b"XYZ-RAW-FALLBACK";
+    const PATH_REQUEST: &[u8] = b"GET /api HTTP/1.1\r\n\r\n";
     let dir = TempDirGuard::new("g3");
     let pki = build_test_pki(&["fb.trojan.test", "other.trojan.test"], None);
     let cert_j = json_str(&pki.srv_cert_pem);
     let key_j = json_str(&pki.srv_key_pem);
 
+    let payload2 = format!("{}\r\nGET /miss HTTP/1.1\r\n\r\n", "ab".repeat(28));
     let fb_default = CaptureTcpServer::start(
+        ProxyHeader::None,
+        RAW,
         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nDF",
-        b"XYZ-RAW-FALLBACK",
     );
     let fb_alpn = CaptureTcpServer::start(
+        ProxyHeader::V1,
+        payload2.as_bytes(),
         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nAL",
-        b"GET /miss HTTP/1.1\r\n\r\n",
     );
     let fb_path = CaptureTcpServer::start(
+        ProxyHeader::V2,
+        PATH_REQUEST,
         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nPT",
-        b"GET /api HTTP/1.1\r\n\r\n",
     );
 
     let srv_port = free_v4_port();
@@ -1162,7 +1065,7 @@ fn trojan_native_group3_fallbacks_fast_fail_and_proxy_protocol() {
             "fb.trojan.test",
         )
         .await;
-        s1.write_all(b"GET /api HTTP/1.1\r\n\r\n").await.unwrap();
+        s1.write_all(PATH_REQUEST).await.unwrap();
         s1.flush().await.unwrap();
         let mut resp1 = Vec::with_capacity(64);
         let mut tmp1 = [0u8; 64];
@@ -1193,8 +1096,6 @@ fn trojan_native_group3_fallbacks_fast_fail_and_proxy_protocol() {
             "other.trojan.test",
         )
         .await;
-        let wrong_hash = "ab".repeat(28);
-        let payload2 = format!("{wrong_hash}\r\nGET /miss HTTP/1.1\r\n\r\n");
         s2.write_all(payload2.as_bytes()).await.unwrap();
         s2.flush().await.unwrap();
         let mut resp2 = Vec::with_capacity(64);
@@ -1221,7 +1122,7 @@ fn trojan_native_group3_fallbacks_fast_fail_and_proxy_protocol() {
             "fb.trojan.test",
         )
         .await;
-        s3.write_all(b"XYZ-RAW-FALLBACK").await.unwrap();
+        s3.write_all(RAW).await.unwrap();
         s3.flush().await.unwrap();
         let mut resp3 = Vec::with_capacity(64);
         let mut tmp3 = [0u8; 64];
@@ -1241,31 +1142,10 @@ fn trojan_native_group3_fallbacks_fast_fail_and_proxy_protocol() {
         assert!(String::from_utf8_lossy(&resp3).ends_with("DF"));
     });
 
-    // Verify PROXY v2 signature on path fallback, PROXY v1 on ALPN fallback, and exact replay bytes.
-    let cap_path = fb_path.captured.lock().unwrap();
-    assert!(!cap_path.is_empty());
-    assert!(cap_path[0].starts_with(b"\r\n\r\n\x00\r\nQUIT\n"));
-    assert!(
-        cap_path[0]
-            .windows(b"GET /api HTTP/1.1".len())
-            .any(|w| w == b"GET /api HTTP/1.1")
-    );
-
-    let cap_alpn = fb_alpn.captured.lock().unwrap();
-    assert!(!cap_alpn.is_empty());
-    let text_alpn = String::from_utf8_lossy(&cap_alpn[0]);
-    assert!(text_alpn.starts_with("PROXY TCP4 "));
-    assert!(text_alpn.contains("GET /miss HTTP/1.1"));
-
-    let cap_def = fb_default.captured.lock().unwrap();
-    assert!(!cap_def.is_empty());
-    assert!(
-        cap_def[0]
-            .windows(b"XYZ-RAW-FALLBACK".len())
-            .any(|w| w == b"XYZ-RAW-FALLBACK")
-    );
-
-    let _ = srv.shutdown();
+    srv.shutdown().unwrap();
+    fb_path.finish();
+    fb_alpn.finish();
+    fb_default.finish();
 }
 
 #[allow(

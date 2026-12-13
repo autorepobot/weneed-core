@@ -807,6 +807,9 @@ mod native_tun_stack_tests;
 #[path = "unit_tests/anytls_native_tests.rs"]
 mod anytls_native_tests;
 #[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[path = "unit_tests/fallback_capture.rs"]
+mod fallback_capture;
+#[cfg(all(test, feature = "experimental-vless-raw-async"))]
 #[path = "unit_tests/trojan_native_tests.rs"]
 mod trojan_native_tests;
 
