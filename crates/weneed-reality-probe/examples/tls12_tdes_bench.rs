@@ -7,6 +7,8 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+mod bench_support;
+
 use aws_lc_rs::{cipher, hmac, iv::FixedLength};
 use rustls::crypto::aws_lc_rs::cipher_suite;
 use rustls::crypto::cipher::{
@@ -197,7 +199,7 @@ fn calibrate_cases(cases: &mut [Case], target: Duration) {
             0
         };
         let public_sha1_compressions = if cbc_work {
-            (c.record.len() - 15).div_ceil(64) + 1
+            (c.record.len() - 7).div_ceil(64) + 1
         } else {
             0
         };
@@ -222,7 +224,12 @@ fn main() {
     );
     let global = Instant::now();
     let build = option_env!("CBC_BENCH_BUILD_PROFILE").unwrap_or("not-labelled");
-    println!("{{\"event\":\"config\",\"profile\":\"{build}\",\"samples\":{samples},\"target_sample_ms\":{sample_ms},\"key_setup_timed\":false,\"fixture_generation_timed\":false,\"ciphertext_reset_copy_timed\":true,\"external_buffer_allocation_timed\":false,\"internal_algorithm_work_included\":true,\"network\":false,\"aes_hardware\":{},\"pclmulqdq\":{},\"avx2\":{},\"sha_hardware\":{},\"logical_parallelism\":{}}}",std::is_x86_feature_detected!("aes"),std::is_x86_feature_detected!("pclmulqdq"),std::is_x86_feature_detected!("avx2"),std::is_x86_feature_detected!("sha"),std::thread::available_parallelism().unwrap().get());
+    let cpu = bench_support::detect_cpu_crypto_features();
+    let parallelism = std::thread::available_parallelism().unwrap().get();
+    println!(
+        "{{\"event\":\"config\",\"profile\":\"{build}\",\"samples\":{samples},\"target_sample_ms\":{sample_ms},\"key_setup_timed\":false,\"fixture_generation_timed\":false,\"ciphertext_reset_copy_timed\":true,\"external_buffer_allocation_timed\":false,\"internal_algorithm_work_included\":true,\"network\":false,\"target_arch\":\"{}\",\"aes_hardware\":{},\"pclmulqdq\":{},\"avx2\":{},\"sha_hardware\":{},\"logical_parallelism\":{parallelism}}}",
+        cpu.target_arch, cpu.aes_hardware, cpu.pclmulqdq, cpu.avx2, cpu.sha_hardware
+    );
     let mut cases = Vec::new();
     for n in [64, 1024, 16384] {
         for bits in [192] {

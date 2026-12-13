@@ -269,7 +269,7 @@ fn raw_client(
     };
     json!({"general":{"schema":{"major":1,"minor":0},"lifecycle":{"shutdownDrainSecs":0}},
         "inbound":[{"tag":"local","listen":{"address":"127.0.0.1","port":address.port()},
-        "protocol":"socks","settings":{"versions":["5"]}}],
+        "protocol":"socks","settings":{"versions":["5"],"udpRelay":false}}],
         "outbound":[{"tag":"raw","protocol":"vless","server":{"address":"127.0.0.1","port":server.port()},
         "settings":settings,"transport":{"type":"tcp"},"security":security}],
         "route":{"final":"raw"}})
@@ -759,7 +759,7 @@ fn linux_dd_default_and_explicit_sync_freedom_exact_and_shutdown() {
                 let address = free_address()?;
                 let config = json!({"general":{"schema":{"major":1,"minor":0},"lifecycle":{"shutdownDrainSecs":0}},
                 "inbound":[{"tag":"local","listen":{"address":"127.0.0.1","port":address.port()},
-                "protocol":"socks","settings":{"versions":["5"]}}],
+                "protocol":"socks","settings":{"versions":["5"],"udpRelay":false}}],
                 "outbound":[{"tag":"direct","protocol":"direct"}],
                 "route":{"final":"direct"}});
                 let platform = PlatformNetwork::new(
