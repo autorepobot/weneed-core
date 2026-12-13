@@ -349,10 +349,18 @@ struct MockSocks5TcpUdpRelay {
     udp_packets_relayed: Arc<std::sync::atomic::AtomicUsize>,
     stop: Arc<AtomicBool>,
     tcp_worker: Option<thread::JoinHandle<()>>,
-    _udp_worker: SocketWorker,
+    udp_worker: Option<SocketWorker>,
+    _udp_binding: UdpSocket,
 }
 
 impl MockSocks5TcpUdpRelay {
+    fn finish_udp(&mut self) {
+        let worker = self.udp_worker.take().expect("active UDP relay");
+        if let Err(error) = worker.finish() {
+            std::panic::resume_unwind(error);
+        }
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "in-process mock SOCKS5 TCP and UDP ASSOCIATE relay for WireGuard detour tests"
@@ -364,6 +372,9 @@ impl MockSocks5TcpUdpRelay {
 
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind s5 udp");
         let udp_port = udp.local_addr().expect("s5 udp addr").port();
+        // Only the worker performs I/O. Keep this binding and the TCP
+        // association alive until all three nodes have stopped.
+        let udp_binding = udp.try_clone().expect("retain UDP relay binding");
 
         let stop = Arc::new(AtomicBool::new(false));
         let packets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -500,7 +511,8 @@ impl MockSocks5TcpUdpRelay {
             udp_packets_relayed: packets,
             stop,
             tcp_worker: Some(j_tcp),
-            _udp_worker: udp_worker,
+            udp_worker: Some(udp_worker),
+            _udp_binding: udp_binding,
         }
     }
 }
@@ -1276,7 +1288,7 @@ fn wg_dual_dns_decoupling_and_fakeip_isolation() {
 )]
 fn wg_dial_detour_all_directions() {
     let tcp_echo = EchoTcpServer::start();
-    let s5_relay = MockSocks5TcpUdpRelay::start();
+    let mut s5_relay = MockSocks5TcpUdpRelay::start();
 
     let (sk_out_cli, pk_out_cli, _) = key_pair(15);
     let (sk_out_srv, pk_out_srv, _) = key_pair(25);
@@ -1441,6 +1453,9 @@ fn wg_dial_detour_all_directions() {
     // 3. WireGuard-in-WireGuard (`wg-inner` with `dial.detour: "wg-outer"`)
     socks5_echo_with_retry(s_inner_port, "127.0.0.1", tcp_echo.port, b"wg-in-wg-ok");
 
+    // Finish any in-flight return datagram before the client closes its
+    // association. A reset during the exchanges is still a test failure.
+    s5_relay.finish_udp();
     assert!(node_a.shutdown().expect("shut a").is_clean());
     assert!(node_b.shutdown().expect("shut b").is_clean());
     assert!(node_c.shutdown().expect("shut c").is_clean());
