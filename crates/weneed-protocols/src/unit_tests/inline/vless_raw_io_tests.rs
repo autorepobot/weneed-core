@@ -391,6 +391,116 @@ async fn dropped_pending_response_read_retains_prefix_without_replay() {
     assert_eq!(counters.io.values().0, 0);
 }
 
+#[cfg(feature = "transport-xhttp")]
+mod response_cancellation {
+    use super::*;
+    use crate::native_socks_relay::{
+        SocksRelayContext, relay_streaming_directions_with_policy_dyn,
+    };
+    use crate::native_socks_transport::NativeFrontendReport;
+    use crate::socks_raw_async_session::{
+        AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination,
+    };
+    use crate::{SocksRelayDirection, SocksRelayOperation, SocksSessionError};
+
+    struct CancelOnRead {
+        reader: RawReader,
+        prior_error: Option<io::Error>,
+    }
+
+    impl NativeSocksRead for CancelOnRead {
+        async fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            // The relay has already polled its cancellation arm. Deliver
+            // cancellation before the raw reader checks the response header.
+            self.reader.facts.cancellation.cancel();
+            if let Some(error) = self.prior_error.take() {
+                return Err(error);
+            }
+            self.reader.read(output).await
+        }
+    }
+
+    async fn exercise(prior_error: Option<io::Error>) {
+        let expected_error = prior_error.as_ref().map(io::Error::kind);
+        let (mut reader, mut writer, _peer, facts, _) = pair().await;
+        let admitted_at = Instant::now();
+        reader.set_response_deadline(admitted_at + Duration::from_secs(5));
+        let mut reader = CancelOnRead {
+            reader,
+            prior_error,
+        };
+        let mut report = AsyncRawSocksSessionReport::new_report();
+        let mut upload = tokio::io::empty();
+        let mut download = tokio::io::sink();
+        let relay = relay_streaming_directions_with_policy_dyn(
+            &mut upload,
+            &mut download,
+            &mut reader,
+            &mut writer,
+            &[],
+            SocksRelayContext {
+                admitted_at,
+                cancellation: &facts.cancellation,
+                observer: &(),
+                policy: None,
+            },
+            &mut report,
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), Box::pin(relay))
+            .await
+            .expect("response cancellation must not wait for the header deadline");
+        assert!(facts.cancellation.is_cancelled());
+        assert!(report.upload_end.is_some());
+        if let Some(kind) = expected_error {
+            assert_eq!(
+                result,
+                Err(SocksSessionError::RelayIo {
+                    direction: SocksRelayDirection::Downlink,
+                    operation: SocksRelayOperation::Read,
+                    kind,
+                })
+            );
+            assert!(report.timings.cancellation_observed.is_none());
+        } else {
+            let first = facts.snapshot().first_failure.unwrap();
+            assert_eq!(first.phase, VlessRawPhase::ResponseHeader);
+            assert_eq!(first.kind, VlessRawFailureKind::Cancelled);
+            assert_eq!(result, Ok(AsyncRawSocksSessionTermination::Cancelled));
+            assert!(report.timings.cancellation_observed.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_inside_response_poll_terminates_the_relay_as_cancelled() {
+        exercise(None).await;
+    }
+
+    #[tokio::test]
+    async fn late_cancel_does_not_relabel_prior_response_errors() {
+        for error in [
+            io::Error::from(io::ErrorKind::ConnectionReset),
+            io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "outbound ResponseHeader: Cancelled",
+            ),
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                VlessRawFailure::new(VlessRawPhase::ResponseHeader, VlessRawFailureKind::Deadline),
+            ),
+            io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                VlessRawFailure::new(VlessRawPhase::Read, VlessRawFailureKind::Cancelled),
+            ),
+            io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                VlessRawFailure::new(VlessRawPhase::ResponseHeader, VlessRawFailureKind::Cancelled),
+            ),
+        ] {
+            exercise(Some(error)).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn bad_version_fails_before_waiting_for_an_addons_length() {
     let (mut reader, mut writer, mut peer, facts, counters) = pair().await;

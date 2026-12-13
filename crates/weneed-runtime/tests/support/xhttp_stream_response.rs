@@ -100,7 +100,26 @@ async fn run_stream_response(fault: Response, pipelined: bool) {
     let [record] = results.as_slice() else {
         panic!("expected exactly one SOCKS result")
     };
-    let report = &record.report;
+    assert_stream_report(&record.report, fault, pipelined);
+    let terminal = cl.shutdown().unwrap();
+    assert_eq!(terminal.dispatcher().established(), 1);
+    assert!(terminal.native_raw_socks().unwrap().resource_cleanup_clean);
+    tokio::time::timeout(WAIT, driver)
+        .await
+        .expect("H2 parent remained live")
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(15), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+fn assert_stream_report(
+    report: &weneed_runtime::AsyncRawSocksSessionReport,
+    fault: Response,
+    pipelined: bool,
+) {
     assert_eq!(
         report.connect_reply,
         Some(weneed_socks_wire::SocksReplyCode::Succeeded)
@@ -139,22 +158,19 @@ async fn run_stream_response(fault: Response, pipelined: bool) {
                 _ => VlessRawFailureKind::UnexpectedAddons,
             };
             assert_eq!(error.kind, kind);
+            assert!(report.timings.cancellation_observed.is_none());
         }
         Response::Eof => assert!(report.io.first_failure.is_some()),
-        Response::Cancel => assert!(report.timings.cancellation_observed.is_some()),
+        Response::Cancel => {
+            assert_eq!(
+                report.result,
+                Ok(weneed_runtime::AsyncRawSocksSessionTermination::Cancelled),
+                "stream cancellation did not reach the relay: {:?}",
+                report.io.first_failure
+            );
+            assert!(report.timings.cancellation_observed.is_some());
+        }
     }
-    let terminal = cl.shutdown().unwrap();
-    assert_eq!(terminal.dispatcher().established(), 1);
-    assert!(terminal.native_raw_socks().unwrap().resource_cleanup_clean);
-    tokio::time::timeout(WAIT, driver)
-        .await
-        .expect("H2 parent remained live")
-        .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(15), listener.accept())
-            .await
-            .is_err()
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

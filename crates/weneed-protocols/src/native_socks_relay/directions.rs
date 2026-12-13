@@ -83,6 +83,19 @@ pub(super) fn classify_upstream_error(
     error: &io::Error,
     session_error: SocksSessionError,
 ) -> DirectionRelayError {
+    // A raw response read can observe cancellation inside the same poll
+    // after the relay's outer cancellation branch returned Pending. Only
+    // that typed result is evidence. Header errors also cancel on cleanup.
+    #[cfg(feature = "transport-xhttp")]
+    if error.kind() == io::ErrorKind::ConnectionAborted
+        && let Some(failure) = error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<crate::vless_raw_state::VlessRawFailure>())
+        && failure.phase == crate::vless_raw_state::VlessRawPhase::ResponseHeader
+        && failure.kind == crate::vless_raw_state::VlessRawFailureKind::Cancelled
+    {
+        return DirectionRelayError::Cancelled(session_error);
+    }
     if is_typed_transport_cancellation(error) {
         DirectionRelayError::Cancelled(session_error)
     } else {
