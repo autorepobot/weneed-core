@@ -9,11 +9,6 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
-    inputs:
-      integration-tests:
-        description: Run runtime integration tests on native runners
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -28,7 +23,6 @@ env:
   CARGO_BUILD_JOBS: '2'
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
-  FULL_TESTS: ${{ inputs.integration-tests && 'true' || 'false' }}
 
 jobs:
   windows:
@@ -73,12 +67,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo check --locked --workspace --all-targets --features weneed-runtime/production --target $env:TARGET
           cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target $env:TARGET -- -D warnings
-          cargo test --locked --workspace --lib --features weneed-runtime/production --target $env:TARGET
-          if ($env:FULL_TESTS -eq 'true') {
-            cargo test --locked -p weneed-runtime --tests --features production --target $env:TARGET
-          }
+          cargo test --locked --workspace --lib --tests --features weneed-runtime/production --target $env:TARGET
           cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target $env:TARGET
           $binary = "target/$env:TARGET/release/weneed-core.exe"
           & $binary --version
@@ -131,12 +121,8 @@ jobs:
               sudo ifconfig lo0 inet "$ip" netmask 255.255.255.255 alias
             fi
           done
-          cargo check --locked --workspace --all-targets --features weneed-runtime/production --target "$TARGET"
           cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
-          cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
-          if [[ $FULL_TESTS == true ]]; then
-            cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
-          fi
+          cargo test --locked --workspace --lib --tests --features weneed-runtime/production --target "$TARGET"
           cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target "$TARGET"
           binary="target/$TARGET/release/weneed-core"
           lipo "$binary" -verify_arch '${{ matrix.arch }}'
@@ -219,11 +205,7 @@ jobs:
           fi
           cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
           if [[ -z $TRIPLE ]]; then
-            cargo check --locked --workspace --all-targets --features weneed-runtime/production --target "$TARGET"
-            cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
-            if [[ $FULL_TESTS == true ]]; then
-              cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
-            fi
+            cargo test --locked --workspace --lib --tests --features weneed-runtime/production --target "$TARGET"
           fi
           cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target "$TARGET"
           binary="target/$TARGET/release/weneed-core"
@@ -269,7 +251,7 @@ jobs:
         run: |
           docker run --rm -i -v "$PWD:/src" -w /src \
             -e RUST_VERSION -e TARGET -e ARCH -e ALPINE_TARGET -e MACHINE \
-            -e FULL_TESTS -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
+            -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
             -e CARGO_PROFILE_TEST_DEBUG -e CARGO_TERM_COLOR \
             alpine:3.25 sh -se <<'BUILD'
           apk add --no-cache "rust~$RUST_VERSION" "cargo~$RUST_VERSION" \
@@ -347,11 +329,7 @@ jobs:
           fi
           cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$ALPINE_TARGET" -- -D warnings
           if [ "$host" = "$ALPINE_TARGET" ]; then
-            cargo check --locked --workspace --all-targets --features weneed-runtime/production --target "$ALPINE_TARGET"
-            cargo test --locked --workspace --lib --features weneed-runtime/production --target "$ALPINE_TARGET"
-            if [ "$FULL_TESTS" = true ]; then
-              cargo test --locked -p weneed-runtime --tests --features production --target "$ALPINE_TARGET"
-            fi
+            cargo test --locked --workspace --lib --tests --features weneed-runtime/production --target "$ALPINE_TARGET"
           fi
           cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target "$ALPINE_TARGET"
           binary="target/$ALPINE_TARGET/release/weneed-core"
@@ -406,7 +384,7 @@ jobs:
           sync: scp
           mem: 12288
           cpu: 3
-          envs: RUST_VERSION CARGO_TERM_COLOR CARGO_BUILD_JOBS CARGO_INCREMENTAL CARGO_PROFILE_TEST_DEBUG FULL_TESTS TARGET CPU LAYOUT RELEASE MACHINE
+          envs: RUST_VERSION CARGO_TERM_COLOR CARGO_BUILD_JOBS CARGO_INCREMENTAL CARGO_PROFILE_TEST_DEBUG TARGET CPU LAYOUT RELEASE MACHINE
           prepare: pkg install -y curl cmake ninja pkgconf python3 git perl5
           run: |
             set -eu
@@ -490,11 +468,7 @@ jobs:
             rustup component add clippy
             cargo clippy "$@" --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
             if [ "$TARGET" = "$host" ]; then
-              cargo check "$@" --locked --workspace --all-targets --features weneed-runtime/production --target "$TARGET"
-              CARGO_BUILD_JOBS=1 cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
-              if [ "$FULL_TESTS" = true ]; then
-                CARGO_BUILD_JOBS=1 cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
-              fi
+              CARGO_BUILD_JOBS=1 cargo test --locked --workspace --lib --tests --features weneed-runtime/production --target "$TARGET"
             fi
             cargo build "$@" --locked --release -p weneed-runtime --bin weneed-core --features production --target "$TARGET"
             binary="target/$TARGET/release/weneed-core"
