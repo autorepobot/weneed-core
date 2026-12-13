@@ -221,60 +221,42 @@ pub(super) fn session(record: &CoreNativeRawSocksSessionRecord) -> Value {
 }
 
 #[cfg(feature = "transport-ws")]
-fn count_ws_retirements<'a>(
-    snapshots: impl Iterator<Item = &'a weneed_runtime::WsClosureSnapshot>,
-) -> Value {
-    use std::collections::BTreeMap;
-    let mut count = 0_usize;
-    let mut protocol = 0_usize;
-    let mut pending = 0_usize;
-    let mut groups = BTreeMap::<(String, String, String, String, Option<i32>), usize>::new();
-    for snapshot in snapshots {
-        count += 1;
-        protocol += usize::from(snapshot.protocol_closed_at.is_some());
-        pending += usize::from(snapshot.protocol_closed_at.is_some() && snapshot.outcome.is_none());
-        if let Some(outcome) = snapshot.outcome {
-            let operation = snapshot
-                .retirement_operation
-                .map_or_else(|| "Unobserved".to_owned(), |value| format!("{value:?}"));
-            let kind = snapshot
-                .retirement_error
-                .as_ref()
-                .map_or_else(|| "None".to_owned(), |error| format!("{:?}", error.kind));
-            let source = snapshot
-                .retirement_error
-                .as_ref()
-                .map_or_else(|| "None".to_owned(), |error| format!("{:?}", error.source));
-            let os = snapshot
-                .retirement_error
-                .as_ref()
-                .and_then(|error| error.raw_os_error);
-            *groups
-                .entry((format!("{outcome:?}"), operation, kind, source, os))
-                .or_default() += 1;
-        }
-    }
-    let completed: usize = groups.values().sum();
-    json!({"records_with_ws_snapshot":count,"protocol_closed":protocol,"retirement_completed":completed,
-        "retirement_pending":pending,"retirement_not_started":count-completed-pending,
-        "groups":groups.into_iter().map(|((outcome,operation,kind,source,os),count)|json!({
-            "outcome":outcome,"operation":operation,"kind":kind,"source":source,"raw_os_error":os,"count":count
-        })).collect::<Vec<_>>(),
-        "scope":"drained bounded WS records; independent of business failed_records; no physical FIN/RST claim"})
+fn retirement_groups(groups: &[(weneed_runtime::WsRetirementGroup, usize)]) -> Vec<Value> {
+    let groups = groups
+        .iter()
+        .map(|(key, count)| {
+            let outcome = format!("{:?}", key.outcome);
+            let operation = key
+                .operation
+                .map_or_else(|| "Unobserved".to_owned(), |op| format!("{op:?}"));
+            let kind = key
+                .error_kind
+                .map_or_else(|| "None".to_owned(), |kind| format!("{kind:?}"));
+            let source = key
+                .error_source
+                .map_or_else(|| "None".to_owned(), |source| format!("{source:?}"));
+            ((outcome, operation, kind, source, key.raw_os_error), *count)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    groups.into_iter().map(|((outcome, operation, kind, source, os), count)| json!({
+        "outcome":outcome,"operation":operation,"kind":kind,"source":source,"raw_os_error":os,"count":count
+    })).collect()
 }
 
-pub(super) fn retirement_counts(records: &[CoreNativeRawSocksSessionRecord]) -> Value {
+pub(super) fn retirement_counts(totals: &weneed_runtime::CoreSessionTotals) -> Value {
     #[cfg(feature = "transport-ws")]
     {
-        count_ws_retirements(
-            records
-                .iter()
-                .filter_map(|record| record.report.io.ws_closure.as_ref()),
-        )
+        let ws = &totals.ws;
+        json!({"records_with_ws_snapshot":ws.observed, "protocol_closed":ws.protocol_closed,
+            "retirement_completed":ws.completed, "retirement_pending":ws.pending,
+            "retirement_not_started":ws.observed.saturating_sub(ws.completed).saturating_sub(ws.pending),
+            "groups":retirement_groups(ws.outcomes.groups()),
+            "ungrouped_retirements":ws.outcomes.ungrouped(),
+            "scope":"all WS observations in this generation, independent of business failures"})
     }
     #[cfg(not(feature = "transport-ws"))]
     {
-        let _ = records;
+        let _ = totals;
         Value::Null
     }
 }
@@ -358,39 +340,19 @@ mod tests {
 
     #[cfg(feature = "transport-ws")]
     #[test]
-    fn retirement_counts_keep_shutdown_errors_and_pending_independent() {
-        use weneed_runtime::{
-            WsClosureSnapshot, WsFailureOperation, WsRetirementError, WsRetirementErrorSource,
-            WsRetirementOutcome,
+    fn retirement_receipt_keeps_operation_and_os_error() {
+        use weneed_runtime::{WsFailureOperation, WsRetirementErrorSource, WsRetirementGroup, WsRetirementOutcome};
+        let group = WsRetirementGroup {
+            outcome: WsRetirementOutcome::IoError,
+            operation: Some(WsFailureOperation::CarrierShutdown),
+            error_kind: Some(std::io::ErrorKind::ConnectionReset),
+            error_source: Some(WsRetirementErrorSource::Io),
+            raw_os_error: Some(10054),
         };
-        let now = Instant::now();
-        let failed = WsClosureSnapshot {
-            protocol_closed_at: Some(now),
-            retired_at: Some(now),
-            outcome: Some(WsRetirementOutcome::IoError),
-            retirement_operation: Some(WsFailureOperation::CarrierShutdown),
-            retirement_error: Some(WsRetirementError {
-                kind: std::io::ErrorKind::ConnectionReset,
-                raw_os_error: Some(10054),
-                source: WsRetirementErrorSource::Io,
-                message: String::new(),
-            }),
-            ..WsClosureSnapshot::default()
-        };
-        let pending = WsClosureSnapshot {
-            protocol_closed_at: Some(now),
-            retirement_operation: Some(WsFailureOperation::CarrierShutdown),
-            ..WsClosureSnapshot::default()
-        };
-        let unstarted = WsClosureSnapshot::default();
-        let result = count_ws_retirements([&failed, &pending, &unstarted].into_iter());
-        assert_eq!(result["protocol_closed"], 2);
-        assert_eq!(result["retirement_completed"], 1);
-        assert_eq!(result["retirement_pending"], 1);
-        assert_eq!(result["retirement_not_started"], 1);
-        assert_eq!(result["groups"][0]["operation"], "CarrierShutdown");
-        assert_eq!(result["groups"][0]["raw_os_error"], 10054);
-        assert_eq!(result["groups"][0]["count"], 1);
+        let groups = retirement_groups(&[(group, 1)]);
+        assert_eq!(groups[0]["operation"], "CarrierShutdown");
+        assert_eq!(groups[0]["raw_os_error"], 10054);
+        assert_eq!(groups[0]["count"], 1);
     }
 
     #[test]

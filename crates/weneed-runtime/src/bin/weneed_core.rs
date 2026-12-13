@@ -30,7 +30,7 @@ use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreControl, CoreHostPolicy,
     CoreInstanceBuilder, CorePrepareError, CoreReloadError, CoreReloadHost, CoreReloadOptions,
     CoreRunReport, CoreVlessClientConfig, GrpcCorePolicy,
-    GrpcResponseCompletion, GrpcResponsePolicy, PlatformNetwork, PlatformNetworkCoverage,
+    GrpcResponsePolicy, PlatformNetwork, PlatformNetworkCoverage,
     PlatformNetworkPurpose, PreparedCorePlan, SocksHandshakePolicy, SocksListenerPolicy,
     SocksSessionPolicy, VlessServerCoreReport,
 };
@@ -231,7 +231,7 @@ fn print_cli_info(argument: Option<&str>) -> bool {
     match argument {
         None | Some("-h" | "--help") => {
             println!(
-                "Weneed Core\n\nUsage: weneed-core [--config] <core-config.json> [OPTIONS]\n\n  --check\n  --tun-legacy-missing-status\n  --reality-root <CA.pem>\n  --wintun-dll <wintun.dll>\n  --wintun-helper <windows-tun-network.ps1>\n  -h, --help\n  -V, --version\n\nType snapshot for read-only counters, reload [path] to atomically hot-reload config, or stop-inbound <index> to request a stop by zero-based config index. Press Enter or send EOF to stop the Core."
+                "Weneed Core\n\nUsage: weneed-core [--config] <core-config.json> [OPTIONS]\n\n  --check\n  --session-record-capacity <0..4096>  Retain per-session diagnostics (default 0)\n  --tun-legacy-missing-status\n  --reality-root <CA.pem>\n  --wintun-dll <wintun.dll>\n  --wintun-helper <windows-tun-network.ps1>\n  -h, --help\n  -V, --version\n\nType snapshot for read-only counters, reload [path] to atomically hot-reload config, or stop-inbound <index> to request a stop by zero-based config index. Press Enter or send EOF to stop the Core."
             );
         }
         Some("-V" | "--version") => {
@@ -243,7 +243,8 @@ fn print_cli_info(argument: Option<&str>) -> bool {
 }
 
 #[derive(Clone, Default)]
-struct WindowsTunCliArgs {
+struct CliStartupOptions {
+    session_record_capacity: usize,
     #[cfg(all(windows, feature = "tun-tcp"))]
     wintun_dll: Option<String>,
     #[cfg(all(windows, feature = "tun-tcp"))]
@@ -255,7 +256,7 @@ struct CliState {
     config_path: PathBuf,
     response: GrpcResponsePolicy,
     root: Option<String>,
-    tun_args: WindowsTunCliArgs,
+    startup_options: CliStartupOptions,
     shutdown_requested: bool,
 }
 
@@ -378,7 +379,7 @@ fn prepare_from_json_text(
     directory: &Path,
     response: GrpcResponsePolicy,
     root: Option<&str>,
-    tun_args: &WindowsTunCliArgs,
+    startup_options: &CliStartupOptions,
 ) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), CliLoadError> {
     let configuration = load_core_config_json_at(text, directory)
         .map_err(|e| CliLoadError::InvalidConfig(e.to_string()))?;
@@ -389,21 +390,21 @@ fn prepare_from_json_text(
         .collect::<Vec<_>>();
     let lifecycle = configuration.lifecycle();
     let dependencies = client_dependencies(root).map_err(|e| CliLoadError::Other(e.to_string()))?;
-    let policy = build_cli_core_host_policy(&configuration, response)?;
+    let policy = build_cli_core_host_policy(&configuration, response)?
+        .with_session_record_capacity(startup_options.session_record_capacity)
+        .map_err(|e| CliLoadError::Other(e.to_string()))?;
     let coverage = build_cli_platform_coverage(configuration.is_native());
     let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), coverage);
-    #[cfg(not(all(windows, feature = "tun-tcp")))]
-    let _ = tun_args;
     #[cfg(all(windows, feature = "tun-tcp"))]
     let windows_tun = if configuration.tuns().is_empty() {
         None
     } else {
         let mut opts = weneed_runtime::WindowsSystemTunOptions::new()
             .with_config_dir(directory.to_path_buf());
-        if let Some(dll) = tun_args.wintun_dll.as_deref() {
+        if let Some(dll) = startup_options.wintun_dll.as_deref() {
             opts = opts.with_wintun_dll_path(PathBuf::from(dll));
         }
-        if let Some(helper) = tun_args.wintun_helper.as_deref() {
+        if let Some(helper) = startup_options.wintun_helper.as_deref() {
             opts = opts.with_helper_script_path(PathBuf::from(helper));
         }
         Some(opts)
@@ -499,7 +500,7 @@ fn prepare_from_file(
     path: &Path,
     response: GrpcResponsePolicy,
     root: Option<&str>,
-    tun_args: &WindowsTunCliArgs,
+    startup_options: &CliStartupOptions,
 ) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), String> {
     let abs_path = std::path::absolute(path).map_err(|e| e.to_string())?;
     let source = bounded_file(&abs_path).map_err(|e| e.to_string())?;
@@ -507,7 +508,7 @@ fn prepare_from_file(
         .parent()
         .ok_or_else(|| "configuration path requires a directory".to_owned())?;
     let text = std::str::from_utf8(&source).map_err(|e| e.to_string())?;
-    prepare_from_json_text(text, directory, response, root, tun_args)
+    prepare_from_json_text(text, directory, response, root, startup_options)
         .map_err(CliLoadError::into_message)
 }
 
@@ -520,19 +521,19 @@ fn load_api_reload_candidate(
     inline_json: Option<&str>,
     response: GrpcResponsePolicy,
     root: Option<&str>,
-    tun_args: &WindowsTunCliArgs,
+    startup_options: &CliStartupOptions,
 ) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), CliLoadError> {
     let abs = std::path::absolute(config_path).map_err(|e| CliLoadError::Other(e.to_string()))?;
     let dir = abs
         .parent()
         .ok_or_else(|| CliLoadError::Other("configuration path requires a directory".to_owned()))?;
     if let Some(inline_json) = inline_json {
-        return prepare_from_json_text(inline_json, dir, response, root, tun_args);
+        return prepare_from_json_text(inline_json, dir, response, root, startup_options);
     }
     let bytes = bounded_file(&abs).map_err(|e| CliLoadError::Other(e.to_string()))?;
     let text =
         std::str::from_utf8(&bytes).map_err(|e| CliLoadError::InvalidConfig(e.to_string()))?;
-    prepare_from_json_text(text, dir, response, root, tun_args)
+    prepare_from_json_text(text, dir, response, root, startup_options)
 }
 
 impl weneed_runtime::api_runtime::ApiReloadCallback for CliApiReloadCallback {
@@ -554,7 +555,7 @@ impl weneed_runtime::api_runtime::ApiReloadCallback for CliApiReloadCallback {
         let config_path = guard.config_path.clone();
         let response = guard.response;
         let root = guard.root.clone();
-        let tun_args = guard.tun_args.clone();
+        let startup_options = guard.startup_options.clone();
         let Some(host) = guard.host.as_mut() else {
             return Err(ApiReloadFailure::Unavailable);
         };
@@ -572,7 +573,7 @@ impl weneed_runtime::api_runtime::ApiReloadCallback for CliApiReloadCallback {
                     request.inline_config_json.as_deref(),
                     response,
                     root.as_deref(),
-                    &tun_args,
+                    &startup_options,
                 );
                 match prepared_res {
                     Ok((plan, lc, warns)) => {
@@ -637,7 +638,7 @@ struct ParsedCliOptions {
     system_proxy_reg_key: Option<String>,
     dhcp_test_override: Option<String>,
     mdns_test_override: Option<String>,
-    tun_args: WindowsTunCliArgs,
+    startup_options: CliStartupOptions,
 }
 
 fn parse_cli_options(tail: &[String]) -> Result<ParsedCliOptions, Box<dyn std::error::Error>> {
@@ -647,6 +648,7 @@ fn parse_cli_options(tail: &[String]) -> Result<ParsedCliOptions, Box<dyn std::e
     let mut system_proxy_reg_key: Option<String> = None;
     let mut dhcp_test_override: Option<String> = None;
     let mut mdns_test_override: Option<String> = None;
+    let mut session_record_capacity = None;
     let mut wintun_dll: Option<String> = None;
     let mut wintun_helper: Option<String> = None;
     let mut options = tail.iter();
@@ -688,6 +690,13 @@ fn parse_cli_options(tail: &[String]) -> Result<ParsedCliOptions, Box<dyn std::e
                         .clone(),
                 );
             }
+            "--session-record-capacity" if session_record_capacity.is_none() => {
+                let capacity = options.next()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|&value| value <= CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+                    .ok_or("--session-record-capacity requires an integer from 0 to 4096")?;
+                session_record_capacity = Some(capacity);
+            }
             "--wintun-dll" if wintun_dll.is_none() => {
                 wintun_dll = Some(
                     options
@@ -716,7 +725,8 @@ fn parse_cli_options(tail: &[String]) -> Result<ParsedCliOptions, Box<dyn std::e
         system_proxy_reg_key,
         dhcp_test_override,
         mdns_test_override,
-        tun_args: WindowsTunCliArgs {
+        startup_options: CliStartupOptions {
+            session_record_capacity: session_record_capacity.unwrap_or(0),
             #[cfg(all(windows, feature = "tun-tcp"))]
             wintun_dll,
             #[cfg(all(windows, feature = "tun-tcp"))]
@@ -837,7 +847,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &path,
         opts.response,
         opts.root.as_deref(),
-        &opts.tun_args,
+        &opts.startup_options,
     )
     .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
     for warning in warnings {
@@ -881,7 +891,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             config_path: path,
             response: opts.response,
             root: opts.root,
-            tun_args: opts.tun_args,
+            startup_options: opts.startup_options,
             shutdown_requested: false,
         }),
         changed: Condvar::new(),
@@ -1104,6 +1114,7 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
     #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
     let quic_memory = serde_json::Value::Null;
     let snapshot = control.native_raw_socks_snapshot();
+    let storage = control.native_raw_socks_memory_snapshot();
     #[cfg(feature = "transport-mkcp")]
     let mkcp = snapshot
         .as_ref()
@@ -1121,16 +1132,11 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
     let servers = build_snapshot_servers(&control);
     let resource_reload = reload_snap.resource_reload;
     let groups = build_snapshot_groups(&control);
-    let listener_addrs: Vec<String> = reload_snap
-        .listener_addrs
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    let api_listener_addrs: Vec<String> = reload_snap
-        .api_listener_addrs
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    let addresses = |items: &[std::net::SocketAddr]| {
+        items.iter().map(ToString::to_string).collect::<Vec<_>>()
+    };
+    let listener_addrs = addresses(&reload_snap.listener_addrs);
+    let api_listener_addrs = addresses(&reload_snap.api_listener_addrs);
     let ntp = control.ntp_snapshot();
     let route_mode = control.route_mode_snapshot();
     writeln!(
@@ -1155,6 +1161,11 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
                 "syncCount": ntp.sync_count, "failureCount": ntp.failure_count,
             },
             "reports_completed":snapshot.as_ref().map(|snapshot|snapshot.reports_completed),
+            "session_record_capacity":storage.as_ref().map(|memory|memory.queue_limit),
+            "records_queued":storage.as_ref().map(|memory|memory.queue_len),
+            "record_storage_bytes":storage.as_ref().map(|memory|memory.queue_capacity_bytes),
+            "record_string_capacity_bytes":storage.as_ref().map(|memory|memory.queue_string_capacity_bytes),
+            "records_dropped":snapshot.as_ref().map(|snapshot|snapshot.records_dropped),
             "active":snapshot.as_ref().map(|snapshot|snapshot.active),
             "raw_io":snapshot.as_ref().map(|snapshot|snapshot.raw_io),
             "servers":servers, "mkcp":mkcp, "quic":quic,
@@ -1265,28 +1276,20 @@ fn stop_receipt(
     report: &CoreRunReport,
     core_started_at: Instant,
 ) -> serde_json::Value {
+    let totals = control.native_session_totals().unwrap_or_default();
+    let snapshot = report.native_raw_socks().map(|raw| &raw.snapshot);
+    let storage = control.native_raw_socks_memory_snapshot();
     let records = control.drain_native_raw_socks_sessions();
-    // The runtime queue is already bounded. Serialize one metadata record at
-    // a time instead of allocating another aggregate history or payload log.
-    for record in &records {
-        println!("{}", observations::session(record));
+    let drained = records.len();
+    for record in records {
+        println!("{}", observations::session(&record));
     }
-    let reality_records = records
+    let observed_first_failures: std::collections::BTreeMap<_, _> = totals
+        .first_failures
+        .groups()
         .iter()
-        .map(|record| &record.report.io)
-        .filter(|io| {
-            io.security == Some(weneed_runtime::VlessRawSecurity::Reality)
-                && io.authenticated_at.is_some()
-        })
-        .collect::<Vec<_>>();
-    let mut observed_first_failures = std::collections::BTreeMap::<String, usize>::new();
-    for record in &records {
-        if let Some(failure) = record.report.io.first_failure {
-            *observed_first_failures
-                .entry(format!("{:?}/{:?}", failure.phase, failure.kind))
-                .or_default() += 1;
-        }
-    }
+        .map(|((phase, kind), count)| (format!("{phase:?}/{kind:?}"), *count))
+        .collect();
     let server_raw = control.native_vless_server_snapshots().iter().map(|(index,s)|serde_json::json!({
         "inbound_index":index,"active":s.active,"handshakes":s.handshakes,"raw_io":s.raw_io,"session_tasks":s.session_tasks,
         "first_negotiated_alpn":s.first_negotiated_alpn.as_deref().map(|value| String::from_utf8_lossy(value)),
@@ -1336,36 +1339,40 @@ fn stop_receipt(
         "cleanup_failures":report.cleanup_failures().len(),"shutdown_bound_exceeded":report.shutdown_bound_exceeded(),"pool":pool,
         "xhttp_clients":xhttp_clients,
         "server":report.native_vless_server().map(server_receipt),"server_raw":server_raw,
-        "drained_records":records.len(),"observed_status_ok":records.iter().filter(|r|r.report.io.grpc_response_completion==Some(GrpcResponseCompletion::GrpcStatusOk)).count(),
-        "observed_legacy_missing_status":records.iter().filter(|r|r.report.io.grpc_response_completion==Some(GrpcResponseCompletion::LegacyMissingStatus)).count(),
-        "failed_records":records.iter().filter(|r|r.report.result.is_err()).count(),
+        "reports_completed":snapshot.map_or(0, |s|s.reports_completed),
+        "session_record_capacity":storage.as_ref().map(|memory|memory.queue_limit),
+        "drained_records":drained,
+        "records_dropped":snapshot.map(|s|s.records_dropped),
+        "failed_records":snapshot.map_or(0, |s|s.session_errors),
+        "observed_status_ok":totals.grpc_status_ok,
+        "observed_legacy_missing_status":totals.grpc_legacy_missing_status,
         "observed_first_failures":observed_first_failures,
-        "observed_ws_retirements":observations::retirement_counts(&records),
+        "ungrouped_first_failures":totals.first_failures.ungrouped(),
+        "observed_ws_retirements":observations::retirement_counts(&totals),
         "observed_request_end":{
-            "local_end_submitted":records.iter().filter(|record|matches!(record.report.io.grpc_request_end,Some(weneed_runtime::GrpcRequestEnd::LocalEndSubmitted{..}))).count(),
-            "peer_stopped_after_complete_response":records.iter().filter(|record|matches!(record.report.io.grpc_request_end,Some(weneed_runtime::GrpcRequestEnd::PeerStoppedAfterCompleteResponse{..}))).count(),
-            "unobserved":records.iter().filter(|record|record.report.io.grpc_parent_generation.is_some()&&record.report.io.grpc_request_end.is_none()).count()
+            "local_end_submitted":totals.grpc_local_end_submitted,
+            "peer_stopped_after_complete_response":totals.grpc_peer_stopped_after_response,
+            "unobserved":totals.grpc_request_end_unobserved
         },
         "observed_reality_carriers":{
-            "records":reality_records.len(),
-            "tls13":reality_records.iter().filter(|io|io.negotiated_tls_version==Some(0x0304)).count(),
-            "alpn_absent":reality_records.iter().filter(|io|io.negotiated_alpn_escaped.is_none()).count(),
-            "alpn_h2":reality_records.iter().filter(|io|io.negotiated_alpn_escaped.as_deref()==Some("h2")).count(),
-            "other_explicit_alpn":reality_records.iter().filter(|io|io.negotiated_alpn_escaped.as_deref().is_some_and(|value|value!="h2")).count(),
-            "scope":"drained authenticated RPC records sharing actual parent facts; not one new handshake per RPC"
+            "records":totals.reality_authenticated,
+            "tls13":totals.reality_tls13,
+            "alpn_absent":totals.reality_alpn_absent,
+            "alpn_h2":totals.reality_alpn_h2,
+            "other_explicit_alpn":totals.reality_other_alpn,
+            "scope":"authenticated sessions in this generation can share physical parent facts"
         },
         "observed_encryption_handshake_modes":{
-            "one_rtt":records.iter().filter(|r|r.report.io.encryption_handshake_mode==Some(weneed_runtime::VlessRawEncryptionHandshake::OneRtt)).count(),
-            "zero_rtt":records.iter().filter(|r|r.report.io.encryption_handshake_mode==Some(weneed_runtime::VlessRawEncryptionHandshake::ZeroRtt)).count()
+            "one_rtt":totals.encryption_one_rtt,
+            "zero_rtt":totals.encryption_zero_rtt
         },
         "observed_encryption_direct":{
-            "read_committed":records.iter().filter(|r|r.report.io.encryption_direct_read_committed).count(),
-            "write_committed":records.iter().filter(|r|r.report.io.encryption_direct_write_committed).count(),
-            "read_bytes":records.iter().map(|r|r.report.io.encryption_direct_read_bytes).sum::<u64>(),
-            "write_accepted_bytes":records.iter().map(|r|r.report.io.encryption_direct_write_accepted_bytes).sum::<u64>()
+            "read_committed":totals.encryption_direct_reads,
+            "write_committed":totals.encryption_direct_writes,
+            "read_bytes":totals.encryption_direct_read_bytes,
+            "write_accepted_bytes":totals.encryption_direct_write_accepted_bytes
         },
-        "records_dropped":report.native_raw_socks().map(|raw|raw.snapshot.records_dropped),
-        "observations_scope":"drained bounded records; parent authentication timestamps are shared parent facts"})
+        "observations_scope":"all completed sessions of the stopped generation, independent of retained details"})
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -1574,7 +1581,7 @@ fn execute_core_reload(
     let target_path = req.path_arg.unwrap_or_else(|| guard.config_path.clone());
     let response = guard.response;
     let root = guard.root.clone();
-    let tun_args = guard.tun_args.clone();
+    let startup_options = guard.startup_options.clone();
     let Some(host) = guard.host.as_mut() else {
         return Ok(false);
     };
@@ -1586,7 +1593,7 @@ fn execute_core_reload(
             discard_runtime_mutations: req.discard_mutations,
             is_signal_reload: req.is_signal_reload,
         },
-        || match prepare_from_file(&target_path, response, root.as_deref(), &tun_args) {
+        || match prepare_from_file(&target_path, response, root.as_deref(), &startup_options) {
             Ok((plan, lc, warns)) => {
                 warnings_out = warns;
                 Ok((plan, lc))
@@ -1668,6 +1675,22 @@ mod cli_signal_reload_tests {
         assert!(parse_cli_options(&["--unknown-option".into(), "value".into()]).is_err());
     }
 
+    #[test]
+    fn session_recording_is_explicit_bounded_and_unique() {
+        let options = parse_cli_options(&[]).unwrap();
+        assert_eq!(options.startup_options.session_record_capacity, 0);
+        let flag = "--session-record-capacity";
+        for count in [0, 1, 7, CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY] {
+            let parsed = parse_cli_options(&[flag.into(), count.to_string()]).unwrap();
+            assert_eq!(parsed.startup_options.session_record_capacity, count);
+        }
+        for invalid in ["", "-1", "4097", "4294967296", "invalid"] {
+            assert!(parse_cli_options(&[flag.into(), invalid.into()]).is_err());
+        }
+        assert!(parse_cli_options(&[flag.into()]).is_err());
+        assert!(parse_cli_options(&[flag.into(), "0".into(), flag.into(), "1".into()]).is_err());
+    }
+
     fn minimal_native_socks_json(port: u16) -> String {
         serde_json::json!({
             "general": {"schema": {"major": 1, "minor": 0}},
@@ -1742,12 +1765,12 @@ mod cli_signal_reload_tests {
         std::fs::write(&cfg_path, minimal_native_socks_json(port1)).unwrap();
         std::fs::write(&bad_path, "{ not valid json").unwrap();
 
-        let tun_args = WindowsTunCliArgs::default();
+        let startup_options = CliStartupOptions::default();
         let (prepared, lifecycle, _warns) = prepare_from_file(
             &cfg_path,
             GrpcResponsePolicy::Strict,
             None,
-            &tun_args,
+            &startup_options,
         )
         .unwrap();
         let core = prepared.start().unwrap();
@@ -1757,7 +1780,7 @@ mod cli_signal_reload_tests {
                 config_path: cfg_path.clone(),
                 response: GrpcResponsePolicy::Strict,
                 root: None,
-                tun_args,
+                startup_options,
                 shutdown_requested: false,
             }),
             changed: Condvar::new(),
@@ -1854,12 +1877,12 @@ mod cli_signal_reload_tests {
         }"#;
         std::fs::write(&legacy_path, legacy_json).unwrap();
 
-        let tun_args = WindowsTunCliArgs::default();
+        let startup_options = CliStartupOptions::default();
         let Err(err) = prepare_from_file(
             &legacy_path,
             GrpcResponsePolicy::Strict,
             None,
-            &tun_args,
+            &startup_options,
         ) else {
             panic!("CLI must reject retired legacy compatibility JSON");
         };
@@ -1911,12 +1934,12 @@ mod cli_signal_reload_tests {
         let port2 = alloc_free_port();
         std::fs::write(&cfg_path, minimal_native_socks_json(port1)).unwrap();
 
-        let tun_args = WindowsTunCliArgs::default();
+        let startup_options = CliStartupOptions::default();
         let (prepared, lifecycle, _warns) = prepare_from_file(
             &cfg_path,
             GrpcResponsePolicy::Strict,
             None,
-            &tun_args,
+            &startup_options,
         )
         .unwrap();
         let core = prepared.start().unwrap();
@@ -1926,7 +1949,7 @@ mod cli_signal_reload_tests {
                 config_path: cfg_path.clone(),
                 response: GrpcResponsePolicy::Strict,
                 root: None,
-                tun_args,
+                startup_options,
                 shutdown_requested: false,
             }),
             changed: Condvar::new(),

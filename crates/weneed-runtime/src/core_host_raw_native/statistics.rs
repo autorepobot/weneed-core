@@ -255,4 +255,52 @@ mod tests {
         assert_eq!(counts.groups()[0], (0, 2));
         assert_eq!(counts.ungrouped(), 5);
     }
+    #[cfg(feature = "transport-ws")]
+    #[test]
+    fn retirement_counts_keep_shutdown_errors_and_pending_independent() {
+        use crate::{
+            WsClosureSnapshot, WsFailureOperation, WsRetirementError, WsRetirementErrorSource,
+            WsRetirementOutcome,
+        };
+        let now = std::time::Instant::now();
+        let failed = WsClosureSnapshot {
+            protocol_closed_at: Some(now),
+            retired_at: Some(now),
+            outcome: Some(WsRetirementOutcome::IoError),
+            retirement_operation: Some(WsFailureOperation::CarrierShutdown),
+            retirement_error: Some(WsRetirementError {
+                kind: std::io::ErrorKind::ConnectionReset,
+                raw_os_error: Some(10054),
+                source: WsRetirementErrorSource::Io,
+                message: String::new(),
+            }),
+            ..WsClosureSnapshot::default()
+        };
+        let pending = WsClosureSnapshot {
+            protocol_closed_at: Some(now),
+            retirement_operation: Some(WsFailureOperation::CarrierShutdown),
+            ..WsClosureSnapshot::default()
+        };
+        let unstarted = WsClosureSnapshot::default();
+        let mut totals = CoreSessionTotals::default();
+        for snapshot in [failed, pending, unstarted] {
+            let io = VlessRawIoSnapshot {
+                ws_closure: Some(snapshot),
+                ..Default::default()
+            };
+            totals.record(SessionSample::capture(&io));
+        }
+        assert_eq!(totals.ws.observed, 3);
+        assert_eq!(totals.ws.protocol_closed, 2);
+        assert_eq!(totals.ws.completed, 1);
+        assert_eq!(totals.ws.pending, 1);
+        let groups = totals.ws.outcomes.groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].0.operation,
+            Some(WsFailureOperation::CarrierShutdown)
+        );
+        assert_eq!(groups[0].0.raw_os_error, Some(10054));
+        assert_eq!(groups[0].1, 1);
+    }
 }
