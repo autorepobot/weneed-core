@@ -1053,6 +1053,7 @@ impl DeterministicTcpDnsFixture {
                     return Ok(());
                 }
                 worker_accepted.fetch_add(1, Ordering::AcqRel);
+                stream.set_nonblocking(false).map_err(display_error)?;
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
                     .map_err(display_error)?;

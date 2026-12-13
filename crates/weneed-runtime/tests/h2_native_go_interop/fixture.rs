@@ -1177,7 +1177,8 @@ fn run_observation_connection(
     mut socket: TcpStream,
     stop: &AtomicBool,
 ) -> ObservationConnectionOutcome {
-    if socket.set_read_timeout(Some(OBSERVATION_IO_POLL)).is_err()
+    if socket.set_nonblocking(false).is_err()
+        || socket.set_read_timeout(Some(OBSERVATION_IO_POLL)).is_err()
         || socket.set_write_timeout(Some(OBSERVATION_IO_POLL)).is_err()
     {
         return ObservationConnectionOutcome::Failed;

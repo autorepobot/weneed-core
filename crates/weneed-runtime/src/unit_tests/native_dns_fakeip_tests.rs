@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use weneed_config_adapter::parse_native_config_json;
+use weneed_platform_net::test_support::SocketWorker;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{
     Destination, DomainName, FirstAddress, Host, IngressContext, Network, ResolveQuery, Resolver,
@@ -462,6 +463,71 @@ fn fakeip_persistence_restart_route_reverse_lookup_and_internal_bypass() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[derive(Debug, Default)]
+struct TcpDnsProgress {
+    accepted: usize,
+    lengths_read: usize,
+    queries_read: usize,
+    replies_written: usize,
+}
+
+fn answer_tcp_dns(
+    mut stream: std::net::TcpStream,
+    progress: &mut TcpDnsProgress,
+) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    // Accepted streams can inherit the listener's nonblocking mode.
+    stream.set_nonblocking(false)?;
+    let timeout = Some(Duration::from_secs(2));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    let mut length = [0; 2];
+    stream.read_exact(&mut length)?;
+    progress.lengths_read += 1;
+    let size = usize::from(u16::from_be_bytes(length));
+    if !(12..=usize::from(u16::MAX) - 16).contains(&size) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid DNS query length {size}"),
+        ));
+    }
+    let mut response = vec![0; size];
+    stream.read_exact(&mut response)?;
+    progress.queries_read += 1;
+    response[2] = 0x81;
+    response[3] = 0xa0; // AD=1
+    response[6..8].copy_from_slice(&1u16.to_be_bytes());
+    response[8..12].fill(0);
+    response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 42]);
+    stream.write_all(&u16::try_from(response.len()).unwrap().to_be_bytes())?;
+    stream.write_all(&response)?;
+    progress.replies_written += 1;
+    Ok(())
+}
+
+fn tcp_dns_peer(listener: std::net::TcpListener) -> SocketWorker<TcpDnsProgress> {
+    listener.set_nonblocking(true).unwrap();
+    SocketWorker::spawn("dns-tcp-fallback", move |stop| {
+        let mut progress = TcpDnsProgress::default();
+        while !stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, peer)) => {
+                    progress.accepted += 1;
+                    answer_tcp_dns(stream, &mut progress).unwrap_or_else(|error| {
+                        panic!("DNS TCP peer {peer}: {error:?}, {progress:?}")
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::park_timeout(Duration::from_millis(2));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => panic!("DNS TCP accept: {error:?}, {progress:?}"),
+            }
+        }
+        progress
+    })
+}
+
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -491,17 +557,14 @@ fn dhcp_loop_filter_and_tc_fallback_plus_mdns_cache_flush() {
             Some((udp, tcp, addr))
         })
         .expect("bind matching UDP + TCP loopback port for mock DNS");
-    let stop = Arc::new(AtomicBool::new(false));
     let udp_hits = Arc::new(AtomicUsize::new(0));
-    let tcp_hits = Arc::new(AtomicUsize::new(0));
+    let tcp = tcp_dns_peer(tcp_listener);
     udp_sock
         .set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();
-    tcp_listener.set_nonblocking(true).unwrap();
 
-    let stop_u = Arc::clone(&stop);
     let uh = Arc::clone(&udp_hits);
-    let u_thread = thread::spawn(move || {
+    let udp = SocketWorker::spawn("dns-truncated", move |stop_u| {
         let mut buf = [0u8; 512];
         while !stop_u.load(Ordering::Acquire) {
             let Ok((len, peer)) = udp_sock.recv_from(&mut buf) else {
@@ -519,46 +582,13 @@ fn dhcp_loop_filter_and_tc_fallback_plus_mdns_cache_flush() {
         }
     });
 
-    let stop_t = Arc::clone(&stop);
-    let th = Arc::clone(&tcp_hits);
-    let t_thread = thread::spawn(move || {
-        use std::io::{Read, Write};
-        while !stop_t.load(Ordering::Acquire) {
-            let Ok((mut stream, _)) = tcp_listener.accept() else {
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            };
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut lbuf = [0u8; 2];
-            if stream.read_exact(&mut lbuf).is_err() {
-                continue;
-            }
-            let qlen = usize::from(u16::from_be_bytes(lbuf));
-            let mut q = vec![0u8; qlen];
-            if stream.read_exact(&mut q).is_err() {
-                continue;
-            }
-            th.fetch_add(1, Ordering::AcqRel);
-            let mut resp = q.clone();
-            resp[2] = 0x81;
-            resp[3] = 0xa0; // AD=1
-            resp[6..8].copy_from_slice(&1u16.to_be_bytes());
-            resp[8..12].fill(0);
-            resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 42]);
-            let rlen = u16::try_from(resp.len()).unwrap().to_be_bytes();
-            let _ = stream.write_all(&rlen);
-            let _ = stream.write_all(&resp);
-        }
-    });
-
     // 3. mDNS mock responder returning ID=0, AD=1, cache-flush class 0x8001
     let mdns_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mdns_addr = mdns_sock.local_addr().unwrap();
     mdns_sock
         .set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();
-    let stop_m = Arc::clone(&stop);
-    let m_thread = thread::spawn(move || {
+    let mdns = SocketWorker::spawn("mdns-flush", move |stop_m| {
         let mut buf = [0u8; 512];
         while !stop_m.load(Ordering::Acquire) {
             let Ok((len, peer)) = mdns_sock.recv_from(&mut buf) else {
@@ -603,10 +633,19 @@ fn dhcp_loop_filter_and_tc_fallback_plus_mdns_cache_flush() {
     });
     let parts = spawn_configured_network_with_platform(&prepared, platform.clone()).unwrap();
     let dhcp_dom = DomainName::new("tc-fallback.example").unwrap();
-    let ips = parts.resolver.lookup(&dhcp_dom, ResolveQuery::IPV4).unwrap();
+    let lookup = parts.resolver.lookup(&dhcp_dom, ResolveQuery::IPV4);
+    let progress = tcp.finish().unwrap();
+    udp.finish().unwrap();
+    let truncated = udp_hits.load(Ordering::Acquire);
+    let ips = lookup.unwrap_or_else(|error| {
+        panic!("DHCP fallback at {mock_addr}: {error:?}, UDP queries={truncated}, {progress:?}")
+    });
     assert_eq!(ips, vec!["127.0.0.42".parse::<IpAddr>().unwrap()]);
-    assert_eq!(udp_hits.load(Ordering::Acquire), 1);
-    assert_eq!(tcp_hits.load(Ordering::Acquire), 1);
+    assert_eq!(truncated, 1);
+    assert_eq!(progress.accepted, 1, "{progress:?}");
+    assert_eq!(progress.lengths_read, 1, "{progress:?}");
+    assert_eq!(progress.queries_read, 1, "{progress:?}");
+    assert_eq!(progress.replies_written, 1, "{progress:?}");
 
     let mdns_dom = DomainName::new("printer.local").unwrap();
     let mdns_ips = parts.resolver.lookup(&mdns_dom, ResolveQuery::IPV4).unwrap();
@@ -669,10 +708,7 @@ fn dhcp_loop_filter_and_tc_fallback_plus_mdns_cache_flush() {
 
     drop(rt);
     parts.owner.finish().unwrap();
-    stop.store(true, Ordering::Release);
-    let _ = u_thread.join();
-    let _ = t_thread.join();
-    let _ = m_thread.join();
+    mdns.finish().unwrap();
 }
 
 #[test]

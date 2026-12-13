@@ -37,6 +37,8 @@ pub mod process_info;
 #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
 pub mod quic_memory_budget;
 pub mod system_proxy;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod tun_subnets;
 
 pub use weneed_transport_core::diag_observe as h2_diag_observe;

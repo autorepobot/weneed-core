@@ -385,6 +385,7 @@ fn run_target(listener: &TcpListener, case: Case, observed: &AtomicUsize, stop: 
         };
         report.connections += 1;
         if report.connections != 1 { return Err("target saw a duplicate connection / outer establish replay".to_owned()); }
+        socket.set_nonblocking(false).map_err(display_error)?;
         socket.set_read_timeout(Some(OBSERVATION_IO_POLL)).map_err(display_error)?;
         socket.set_write_timeout(Some(D_IO)).map_err(display_error)?;
         if case.banner { socket.write_all(D_BANNER).map_err(display_error)?; }

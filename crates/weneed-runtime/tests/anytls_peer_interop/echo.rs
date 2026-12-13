@@ -163,6 +163,7 @@ fn echo_connection(
     stop: Arc<AtomicBool>,
     echoed_bytes: Arc<AtomicUsize>,
 ) -> Result<(), String> {
+    socket.set_nonblocking(false).map_err(err)?;
     socket.set_read_timeout(Some(READ_POLL)).map_err(err)?;
     socket.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(err)?;
     let started = Instant::now();

@@ -840,18 +840,23 @@ async fn tun_udp_default_300s_zero_unlimited_rate_limit_outbound_min_non_zero_an
     let echo = UdpEchoServer::start();
     let tcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let tcp_echo_addr = tcp_listener.local_addr().unwrap();
-    let tcp_stop = Arc::new(AtomicBool::new(false));
-    let tcp_stop_bg = Arc::clone(&tcp_stop);
-    let tcp_thread = thread::spawn(move || {
-        tcp_listener.set_nonblocking(true).unwrap();
-        let mut conns = Vec::new();
-        while !tcp_stop_bg.load(Ordering::Acquire) {
-            if let Ok((mut s, _)) = tcp_listener.accept() {
-                let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
-                let _ = s.write_all(b"hi");
-                conns.push(s);
+    tcp_listener.set_nonblocking(true).unwrap();
+    let tcp_thread = weneed_platform_net::test_support::SocketWorker::spawn("tun-idle", move |stop| {
+        let mut connections = Vec::new();
+        while !stop.load(Ordering::Acquire) {
+            match tcp_listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                    stream.write_all(b"hi").unwrap();
+                    connections.push(stream);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::park_timeout(Duration::from_millis(10));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => panic!("TUN idle TCP accept: {error:?}"),
             }
-            thread::sleep(Duration::from_millis(10));
         }
     });
 
@@ -1008,8 +1013,7 @@ async fn tun_udp_default_300s_zero_unlimited_rate_limit_outbound_min_non_zero_an
 
     let _ = core_tcp.stop().await;
     let _ = core.stop().await;
-    tcp_stop.store(true, Ordering::Release);
-    let _ = tcp_thread.join();
+    tcp_thread.finish().unwrap();
 }
 
 fn encode_mux_cool_udp_new(

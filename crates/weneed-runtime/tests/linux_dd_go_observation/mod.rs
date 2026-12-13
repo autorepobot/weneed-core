@@ -380,6 +380,7 @@ fn accept_loop(
             reap(&mut workers, shared, false);
             match listener.accept() {
                 Ok((socket, _)) => {
+                    socket.set_nonblocking(false).map_err(err)?;
                     socket.set_read_timeout(Some(POLL)).map_err(err)?;
                     socket.set_write_timeout(Some(POLL)).map_err(err)?;
                     let retained = socket.try_clone().map_err(err)?;
