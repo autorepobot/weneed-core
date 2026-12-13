@@ -15,7 +15,7 @@ use weneed_routing_core::FirstAddress;
 use super::{CoreReloadError, CoreReloadHost, CoreReloadOptions};
 use crate::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy,
-    CoreSocksExecutionMode, CoreStartFailure, PlatformNetwork, PlatformNetworkCoverage,
+    CoreStartFailure, PlatformNetwork, PlatformNetworkCoverage,
     SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
     config_driven_dns::ConfiguredNetworkSpawnError,
 };
@@ -133,7 +133,6 @@ fn reload_preserves_state_store_across_disjoint_and_same_ports_while_blocking_ex
             PlatformNetworkCoverage::all(),
         );
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .map(|p| (p, lc))
     };
@@ -432,11 +431,9 @@ fn api_same_port_reload_boot_id_and_secret_rotation_revocation() {
         );
         let builder_res = if plan.dns().is_some() {
             ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-                .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
                 .prepare()
         } else {
             crate::CoreInstanceBuilder::new(plan, NoDns, FirstAddress, platform, test_policy())
-                .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
                 .prepare()
         };
         builder_res.map(|p| (p, lc))
@@ -605,7 +602,6 @@ fn socks_accounts_and_auth_mode_follow_api_changes_and_signal_reload() {
             PlatformNetworkCoverage::all(),
         );
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .map(|p| (p, lc))
     };
@@ -822,7 +818,6 @@ fn inbounds_user_crud_kick_auth_mode_redaction_and_signal_diff() {
             PlatformNetworkCoverage::all(),
         );
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .map(|p| (p, lc))
     };
@@ -1085,7 +1080,6 @@ fn vless_live_users_redaction_and_immediate_kick() {
             PlatformNetworkCoverage::all(),
         );
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .map(|p| (p, lc))
     };
@@ -1486,7 +1480,6 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
                         PlatformNetworkCoverage::all(),
                     );
                     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-                        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
                         .prepare()
                         .map(|p| (p, lc))
                 },
@@ -1560,7 +1553,6 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
             PlatformNetworkCoverage::all(),
         );
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .map(|p| (p, lc))
     };
@@ -1671,7 +1663,6 @@ fn prepare_fake_ip_core(
     let platform =
         PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), PlatformNetworkCoverage::all());
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .map(|p| (p, lc))
 }

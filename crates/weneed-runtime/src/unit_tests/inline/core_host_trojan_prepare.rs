@@ -13,7 +13,7 @@ impl weneed_routing_core::Resolver for NoDns {
     }
 }
 #[test]
-fn maintainer_trojan_config_selects_its_supported_executor() {
+fn trojan_preparation_validates_the_listener_without_opening_sockets() {
     let json = r#"{
         "general":{"schema":{"major":1,"minor":0}},
         "inbound":[{"tag":"local","protocol":"socks","listen":{"address":"127.0.0.1","port":1080},"settings":{"versions":["5"],"udpRelay":false}}],
@@ -28,34 +28,25 @@ fn maintainer_trojan_config_selects_its_supported_executor() {
     let session =
         crate::SocksSessionPolicy::new(handshake, std::time::Duration::from_secs(30), poll)
             .unwrap();
-    let listener = crate::SocksListenerPolicy::new(
-        64,
-        64,
-        poll,
-        std::time::Duration::from_secs(8),
-        session,
-    )
-    .unwrap();
-    let policy =
-        CoreHostPolicy::new(1, listener, poll, poll, std::time::Duration::from_secs(15))
+    let listener =
+        crate::SocksListenerPolicy::new(64, 64, poll, std::time::Duration::from_secs(8), session)
             .unwrap();
+    let policy =
+        CoreHostPolicy::new(1, listener, poll, poll, std::time::Duration::from_secs(15)).unwrap();
+    let platform = crate::PlatformNetwork::default();
     let prepared = CoreInstanceBuilder::new(
         config,
         NoDns,
         weneed_routing_core::FirstAddress,
-        crate::PlatformNetwork::default(),
+        platform.clone(),
         policy,
     )
-    .prepare();
-    let explicit = CoreInstanceBuilder::new(
-        weneed_config_adapter::parse_native_config_json(json).unwrap(),
-        NoDns,
-        weneed_routing_core::FirstAddress,
-        crate::PlatformNetwork::default(),
-        policy,
-    )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
-    .prepare();
-    assert_eq!(prepared.unwrap().status().socks_execution_mode(), CoreSocksExecutionMode::default());
-    assert_eq!(explicit.unwrap().status().socks_execution_mode(), CoreSocksExecutionMode::default());
+    .prepare()
+    .unwrap();
+    assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
+    assert_eq!(
+        prepared.listener_addrs(),
+        &["127.0.0.1:1080".parse::<std::net::SocketAddr>().unwrap()]
+    );
+    assert_eq!(platform.report(), crate::PlatformNetworkReport::default());
 }

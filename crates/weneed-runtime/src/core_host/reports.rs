@@ -4,7 +4,7 @@
 use super::CoreNativeRawSocksReport;
 use super::{
     Arc, ConfiguredNetworkOwnerFailure, ConfiguredNetworkReport, ConfiguredNetworkSpawnError,
-    CoreLifecycleState, CoreSocksExecutionMode, Duration, Error, PlatformNetworkReport,
+    CoreLifecycleState, Duration, Error, PlatformNetworkReport,
     TcpDispatchError, TcpDispatcherReport,
     fmt, io,
 };
@@ -359,12 +359,6 @@ pub struct CoreRunReport {
 }
 
 impl CoreRunReport {
-
-    /// Return the explicit mode used by this Core generation.
-    #[must_use]
-    pub const fn socks_execution_mode(&self) -> CoreSocksExecutionMode {
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    }
     /// Return the immutable terminal lifecycle phase.
     #[must_use]
     pub const fn terminal_state(&self) -> CoreLifecycleState {
@@ -456,11 +450,6 @@ pub struct CoreStatus {
 }
 
 impl CoreStatus {
-    /// Return the selected execution mode; runtime failures never change it.
-    #[must_use]
-    pub const fn socks_execution_mode(self) -> CoreSocksExecutionMode {
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    }
     /// Return the current lifecycle phase.
     #[must_use]
     pub const fn state(self) -> CoreLifecycleState {

@@ -65,7 +65,6 @@ fn configured_server(value: &serde_json::Value, platform: PlatformNetwork) -> Pr
         platform,
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .unwrap()
 }

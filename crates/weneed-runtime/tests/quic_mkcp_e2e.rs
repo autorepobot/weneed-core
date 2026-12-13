@@ -22,7 +22,7 @@ use weneed_config_adapter::load_core_config_json_at;
 use weneed_routing_core::FirstAddress;
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
-    CoreSocksExecutionMode, GrpcCorePolicy, GrpcResponsePolicy, PlatformNetwork,
+    GrpcCorePolicy, GrpcResponsePolicy, PlatformNetwork,
     PlatformNetworkCoverage, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
 
@@ -242,7 +242,6 @@ fn start_core(cfg_json: &str, dir: &Path, establishment_secs: u64) -> CoreInstan
         PlatformNetworkCoverage::all(),
     );
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy(establishment_secs))
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap()
         .start()

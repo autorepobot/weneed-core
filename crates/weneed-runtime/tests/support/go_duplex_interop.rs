@@ -10,7 +10,7 @@ use super::*;
 use std::net::UdpSocket;
 #[cfg(feature = "transport-xhttp-h3")]
 use weneed_protocols::vless_quic::client::peer_probe::PeerProbe;
-use weneed_runtime::{CoreControl, CoreSocksExecutionMode};
+use weneed_runtime::CoreControl;
 
 const D_IO: Duration = Duration::from_secs(10);
 const D_TARGET: Duration = Duration::from_secs(90);
@@ -278,8 +278,8 @@ fn start_client(case: Case, physical: SocketAddr, certs: &Path) -> Result<CoreIn
     let prepared = CoreInstanceBuilder::new(config, NeverResolver, FirstAddress, platform, core_policy())
         .with_vless_client(client_security())
         .prepare().map_err(display_error)?;
-    if prepared.status().socks_execution_mode() != CoreSocksExecutionMode::NativeVlessRawExperimental {
-        return Err("unexpected execution path for native XHTTP client".into());
+    if prepared.listener_addrs() != [local] {
+        return Err("unexpected XHTTP client listener".into());
     }
     drop(hold);
     prepared.start().map_err(display_error)
@@ -558,7 +558,7 @@ fn run_case(case: Case, binary: &Path, certs: &Path, directory: &Path) -> Result
         || counts.pipeline_bytes != counts.pipeline_committed || (case.pipelined && counts.pipeline_committed == 0)
         || !matches!(record.report.upload_end, Some(weneed_runtime::VlessRawUploadEnd::XhttpPacketUploadsDrained { .. }))
         || record.report.timings.downlink_eof.is_some() != (case.close == CloseOrder::TargetFirst)
-        || !record.report.protocol_session_id.as_deref().is_some_and(|id| !id.is_empty()) || record.report.protocol_session_id_omitted
+        || record.report.protocol_session_id.as_deref().is_none_or(str::is_empty) || record.report.protocol_session_id_omitted
         || record.report.connect_reply != Some(weneed_socks_wire::SocksReplyCode::Succeeded)
     { return Err(format!("native SOCKS dispatch, bytes, or retirement failed: {detail}")); }
     if case.transport.is_udp() {

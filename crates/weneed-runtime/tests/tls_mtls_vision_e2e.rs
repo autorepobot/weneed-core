@@ -52,7 +52,7 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::FirstAddress;
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
-    CoreSocksExecutionMode, CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage,
+    CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage,
     SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
 use weneed_tls_certs::live_reload::{LiveReloadRegistry, enter_prepare_scope};
@@ -191,7 +191,6 @@ fn start_core(cfg_json: &str, dir: &Path) -> CoreInstance {
     let policy = test_policy();
     let client_cfg = CoreVlessClientConfig::standard(None).unwrap();
     let prepared = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, policy)
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .with_vless_client(client_cfg)
         .prepare()
         .unwrap();

@@ -376,7 +376,6 @@ fn run() -> Result<(), String> {
     );
     let prepared =
         CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, core_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .map_err(|error| format!("Rust server prepare: {error}"))?;
     let core = prepared

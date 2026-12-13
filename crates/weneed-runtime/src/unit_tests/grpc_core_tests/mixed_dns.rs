@@ -272,7 +272,6 @@ fn configured_start(value: &Value, listener: TcpListener) -> CoreInstance {
         platform(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .unwrap();
     drop(listener);
@@ -409,7 +408,6 @@ fn mixed_scope_configured_route_answer_cannot_publish_after_resolver_view_change
         platform(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .with_network_notifications(source.clone())
     .prepare()
     .unwrap();
@@ -683,7 +681,6 @@ fn mixed_scope_native_direct_raw_keep_valid_old_address_and_retire_only_removed_
         platform(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .with_network_notifications(source.clone())
     .prepare()
     .unwrap();
@@ -718,7 +715,6 @@ fn mixed_scope_native_direct_raw_keep_valid_old_address_and_retire_only_removed_
         platform(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .with_network_notifications(other_source)
     .prepare()
     .unwrap();
@@ -816,8 +812,7 @@ fn mixed_dns_configured_native_start_failure_rolls_back_and_repeated_stop_joins_
             FirstAddress,
             platform(),
             policy(),
-        )
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental);
+        );
         let prepared = if notifications {
             builder.with_network_notifications(source).prepare()
         } else {
@@ -888,8 +883,7 @@ fn mixed_dns_configured_native_start_failure_rolls_back_and_repeated_stop_joins_
             FirstAddress,
             platform(),
             policy(),
-        )
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental);
+        );
         let prepared = if notifications {
             builder.with_network_notifications(source).prepare()
         } else {

@@ -26,7 +26,7 @@ use weneed_protocols::reality_h2_peer::{
 };
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy,
-    CoreInstance, CoreInstanceBuilder, CoreRunReport, CoreSocksExecutionMode,
+    CoreInstance, CoreInstanceBuilder, CoreRunReport,
     CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose,
     RealityClientDeadlinePolicy, RealityServerExecutionLimits,
     SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
@@ -167,10 +167,6 @@ fn configured_dns_resolves_vless_domain_in_complete_core_owner_tree() {
     assert_eq!(network.lookups_succeeded(), 1);
     assert_eq!(network.lookups_failed(), 0);
     assert_eq!(network.udp_queries(), 0);
-    assert_eq!(
-        core_report.socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
     let raw = core_report.native_raw_socks().unwrap();
     assert!(raw.resource_cleanup_clean, "{raw:?}");
     assert_eq!(raw.snapshot.accepted, 1);
@@ -232,10 +228,6 @@ fn core_shutdown_cancels_reality_establishment_without_socks_success() {
         "{shutdown_elapsed:?}"
     );
     assert!(!core_report.shutdown_bound_exceeded(), "{core_report:?}");
-    assert_eq!(
-        core_report.socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
     let raw = core_report.native_raw_socks().unwrap();
     assert!(raw.resource_cleanup_clean, "{raw:?}");
     assert_eq!(raw.snapshot.accepted, 1);
@@ -372,10 +364,6 @@ fn vless_rejection_after_upload_ready_closes_after_one_socks_success() {
     observation_worker.join().unwrap().unwrap();
 
     assert!(core_report.is_clean(), "{core_report:?}");
-    assert_eq!(
-        core_report.socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
     assert_eq!(core_report.dispatcher().established(), 1);
     assert_eq!(core_report.dispatcher().failed(), 0);
     let raw = core_report.native_raw_socks().unwrap();
@@ -503,10 +491,6 @@ fn concurrent_vless_sessions_share_one_parent_and_release_every_resource() {
     observation_worker.join().unwrap().unwrap();
 
     assert!(core_report.is_clean(), "{core_report:?}");
-    assert_eq!(
-        core_report.socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
     assert_eq!(core_report.dispatcher().dispatched(), SESSIONS);
     assert_eq!(core_report.dispatcher().established(), SESSIONS);
     assert_eq!(core_report.dispatcher().failed(), 0);
@@ -782,10 +766,6 @@ fn is_connection_close(kind: io::ErrorKind) -> bool {
 
 fn assert_active_session_isolation(core: &CoreRunReport, server: &ConfigDrivenRealityH2RunReport) {
     assert!(core.is_clean(), "{core:?}");
-    assert_eq!(
-        core.socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
     let raw = core.native_raw_socks().unwrap();
     assert!(raw.resource_cleanup_clean, "{raw:?}");
     assert_eq!(raw.snapshot.accepted, 2, "{core:?}");
@@ -842,10 +822,6 @@ fn run_case(flow: &str) {
     );
     assert_eq!(exchange.downlink, b"core-vless-downlink");
     assert!(core_report.is_clean(), "{core_report:?}");
-    assert_eq!(
-        core_report.socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
     assert_eq!(core_report.dispatcher().established(), 1);
     assert_eq!(core_report.platform().connects_completed(), 1);
     let raw = core_report.native_raw_socks().unwrap();
@@ -919,10 +895,6 @@ fn assert_failed_establishment_cleanup(
     platform_failures: usize,
 ) {
     assert!(report.is_clean(), "{report:?}");
-    assert_eq!(
-        report.socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
     assert_eq!(report.dispatcher().dispatched(), 1);
     assert_eq!(report.dispatcher().established(), 0);
     assert_eq!(report.dispatcher().failed(), 1);

@@ -47,7 +47,7 @@ use crate::ntp_sync::{NtpClock, system_now_unix_ms};
 use crate::vmess_accounts::{VmessAuthOutcome, VmessHeaderAuthOutcome, VmessInboundRuntime};
 use crate::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
-    CoreInstanceBuilder, CoreSocksExecutionMode, CoreVlessClientConfig, GrpcCorePolicy,
+    CoreInstanceBuilder, CoreVlessClientConfig, GrpcCorePolicy,
     GrpcResponsePolicy, PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy,
     SocksListenerPolicy, SocksSessionPolicy,
 };
@@ -132,12 +132,10 @@ fn prepare_core(
     let client_cfg = CoreVlessClientConfig::standard(None).unwrap();
     if plan.dns().is_some() {
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, policy)
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .with_vless_client(client_cfg)
             .prepare()
     } else {
         CoreInstanceBuilder::new(plan, NoDns, FirstAddress, platform, policy)
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .with_vless_client(client_cfg)
             .prepare()
     }

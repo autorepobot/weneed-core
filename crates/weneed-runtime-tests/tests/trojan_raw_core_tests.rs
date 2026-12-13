@@ -7,7 +7,7 @@ use weneed_runtime::trojan_protocol::{
 };
 use weneed_runtime::{
     AllowAllSocketPolicy, CoreHostPolicy, CoreInstance, CoreInstanceBuilder,
-    CoreSocksExecutionMode, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose,
+    PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose,
     SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
 use std::fmt::Write as _;
@@ -209,7 +209,6 @@ fn start_core(config: CoreConfigPlan, reservation: TcpListener) -> CoreInstance 
         PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::TrojanRawTcp),
     );
     let core = CoreInstanceBuilder::new(config, NoLocalDns, FirstAddress, platform, policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap()
         .start()

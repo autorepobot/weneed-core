@@ -419,7 +419,6 @@ fn start_client(
     );
     let prepared = CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, client_policy())
         .with_vless_client(raw_reality_client_config())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
     drop(reservation);
@@ -692,7 +691,6 @@ fn reality_server_core_prepare_defers_socket_creating_resolver_until_start() {
     let prepared = CoreInstanceBuilder::new(
         plan, resolver, FirstAddress, PlatformNetwork::default(), client_policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare().unwrap();
     assert_no_resolver_socket(&probe, &calls);
     drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());

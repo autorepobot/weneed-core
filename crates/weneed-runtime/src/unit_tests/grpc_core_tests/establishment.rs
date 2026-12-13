@@ -38,7 +38,6 @@ fn grpc_core_reality_partial_clienthello_respects_original_core_budget_and_relea
     let plan = parse_native_config_json(&server_value.to_string()).unwrap();
     let prepared =
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform(), short_server_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .unwrap();
     drop(server_listener);

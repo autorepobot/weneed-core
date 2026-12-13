@@ -31,7 +31,7 @@ use crate::cert_crypto::{
 use crate::cert_manager::TlsAlpn01Coordinator;
 use crate::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstanceBuilder,
-    CoreSocksExecutionMode, PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy,
+    PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy,
     SocksListenerPolicy, SocksSessionPolicy,
 };
 
@@ -83,7 +83,6 @@ fn start_native_core(cfg_json: &str, dir: &std::path::Path) -> crate::CoreInstan
     let plan = load_core_config_json_at(cfg_json, dir).unwrap();
     let builder = if plan.dns().is_some() {
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, default_platform(), test_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .unwrap()
     } else {
@@ -98,7 +97,6 @@ fn start_native_core(cfg_json: &str, dir: &std::path::Path) -> crate::CoreInstan
             }
         }
         CoreInstanceBuilder::new(plan, NoDns, FirstAddress, default_platform(), test_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .unwrap()
     };

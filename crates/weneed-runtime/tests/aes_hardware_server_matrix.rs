@@ -36,7 +36,7 @@ use weneed_reality_server_runtime::{
 use weneed_routing_core::FirstAddress;
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
-    CoreSocksExecutionMode, CoreVlessClientConfig, EstablishedRealityClient, GrpcCorePolicy,
+    CoreVlessClientConfig, EstablishedRealityClient, GrpcCorePolicy,
     GrpcResponsePolicy, PlatformNetwork, PlatformNetworkCoverage, RealityClientConnector,
     RealityClientDeadlinePolicy, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
@@ -144,7 +144,6 @@ fn start_core(cfg_json: &str, dir: &Path) -> CoreInstance {
     );
     let client_cfg = CoreVlessClientConfig::standard(None).unwrap();
     let prepared = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .with_vless_client(client_cfg)
         .prepare()
         .unwrap();

@@ -4,7 +4,7 @@
 //! Real Core/SOCKS -> original VLESS inbound codec -> distinct TCP target.
 //! Fixture forwarding threads are peer/target resources, never client owners.
 use weneed_runtime::{
-    AllowAllSocketPolicy, AsyncRawSocksSessionTermination, CoreHostPolicy, CoreInstance, CoreInstanceBuilder, CoreLifecycleState, CoreNativeRawSocksSessionRecord, CoreSocksExecutionMode, CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose, PlatformNetworkReport, PreparedCorePlan, RawAcknowledgement, RealityClientDeadlinePolicy, RealityServer, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy, VlessInboundRuntime, VlessRawFailureKind, VlessRawPhase, VlessRawUploadEnd, VlessRuntimeError, VlessTransport,
+    AllowAllSocketPolicy, AsyncRawSocksSessionTermination, CoreHostPolicy, CoreInstance, CoreInstanceBuilder, CoreLifecycleState, CoreNativeRawSocksSessionRecord, CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose, PlatformNetworkReport, PreparedCorePlan, RawAcknowledgement, RealityClientDeadlinePolicy, RealityServer, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy, VlessInboundRuntime, VlessRawFailureKind, VlessRawPhase, VlessRawUploadEnd, VlessRuntimeError, VlessTransport,
 };
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -83,7 +83,6 @@ fn prepare_plan(plan: CoreConfigPlan) -> PreparedCorePlan {
         PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::VlessRawTcp),
     );
     CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap()
 }
@@ -609,7 +608,6 @@ fn raw_reality_client_config() -> CoreVlessClientConfig {
     );
     let prepared = CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, policy())
         .with_vless_client(raw_reality_client_config())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
     assert_eq!(prepared.control().native_raw_socks_snapshot(), None);
@@ -733,7 +731,6 @@ fn raw_core_prepare_aliases_and_rejections_have_zero_socket_effects() {
             platform.clone(),
             policy(),
         )
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
         assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
@@ -793,7 +790,6 @@ fn raw_core_prepare_aliases_and_rejections_have_zero_socket_effects() {
         let prepared = CoreInstanceBuilder::new(
             plan, NoLocalDns, FirstAddress, platform.clone(), policy(),
         )
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
         assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
@@ -804,14 +800,13 @@ fn raw_core_prepare_aliases_and_rejections_have_zero_socket_effects() {
         let plan = parse_native_config_json(&value.to_string()).unwrap();
         assert!(
             CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform.clone(), policy())
-                .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
                 .prepare()
                 .is_err()
         );
         assert_eq!(platform.report(), PlatformNetworkReport::default());
     }
-    // Native VLESS configs auto-select NativeVlessRawExperimental cleanly with zero socket effects.
-    let auto_prepared = CoreInstanceBuilder::new(
+    // Prepare validates the native VLESS plan without opening sockets.
+    let prepared = CoreInstanceBuilder::new(
         config(addr, addr, false),
         NoLocalDns,
         FirstAddress,
@@ -820,9 +815,9 @@ fn raw_core_prepare_aliases_and_rejections_have_zero_socket_effects() {
     )
     .prepare()
     .unwrap();
-    assert_eq!(auto_prepared.status().state(), CoreLifecycleState::Prepared);
+    assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
     assert_eq!(platform.report(), PlatformNetworkReport::default());
-    drop(auto_prepared);
+    drop(prepared);
 }
 
 fn socks_request(socket: &mut TcpStream, domain: &str, port: u16) -> [u8; 10] {
@@ -1216,7 +1211,6 @@ fn raw_core_mixed_direct_raw_blackhole_real_entry_and_half_close() {
         platform.clone(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .unwrap();
     assert_eq!(platform.report(), PlatformNetworkReport::default());

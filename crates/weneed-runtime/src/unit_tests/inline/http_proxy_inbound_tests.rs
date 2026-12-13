@@ -15,7 +15,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use weneed_config_adapter::load_core_config_json_at;
 
 use crate::{
-    AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreSocksExecutionMode,
+    AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy,
     PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy, SocksListenerPolicy,
     SocksSessionPolicy,
 };
@@ -323,7 +323,6 @@ fn native_multi_inbound_http_mixed_ipv4_ipv6_and_tls_alpn_sni() {
         platform,
         test_policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .unwrap()
     .start()
@@ -583,7 +582,6 @@ fn http_skip_auth_ips_sing_uot_and_connect_reply_on_route() {
         platform,
         test_policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .unwrap()
     .start()
@@ -708,7 +706,6 @@ fn standalone_http_inbound_udp_relay_default_true_relays_sing_uot_and_false_reje
         platform,
         test_policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .unwrap()
     .start()

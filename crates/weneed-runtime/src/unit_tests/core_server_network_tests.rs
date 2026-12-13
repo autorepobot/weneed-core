@@ -17,7 +17,6 @@ fn configured_builder_without_dns_keeps_the_existing_server_entry() {
     let plan = parse_native_config_json(&plain_server_json(port)).unwrap();
     let platform = server_platform();
     let prepared = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform.clone(), policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare().unwrap();
     assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
     assert_eq!(platform.report(), PlatformNetworkReport::default());

@@ -18,7 +18,6 @@ fn start_core(observation: SocketAddr, active: usize, handshakes: usize) -> Core
     .unwrap();
     CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, server_platform(),
         bounded_policy(active, handshakes))
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare().unwrap().start().unwrap()
 }
 

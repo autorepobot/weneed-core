@@ -22,7 +22,7 @@ use crate::{
 
 use super::{
     ConfiguredCoreInstanceBuilder, CoreControl, CoreHostPolicy, CoreHostPolicyError,
-    CoreInstanceBuilder, CoreLifecycleState, CorePrepareError, CoreSocksExecutionMode,
+    CoreInstanceBuilder, CoreLifecycleState, CorePrepareError,
     CoreStartFailure, CoreSupervisorSpawner, CoreSupervisorTask, CoreVlessClientConfig,
     CoreWaitError, PreparedCorePlan,
 };
@@ -345,14 +345,11 @@ fn vmess_config(addrs: &[SocketAddr], tags: &[&str]) -> CoreConfigPlan {
 }
 
 #[test]
-fn complete_vmess_prepare_selects_native_raw_without_dns_or_socket_effects() {
+fn vmess_preparation_preserves_the_listener_without_dns_or_socket_effects() {
     let listener = "127.0.0.1:1080".parse().unwrap();
     let platform = PlatformNetwork::default();
     let prepared = prepare(vmess_config(&[listener], &["local"]), platform.clone()).unwrap();
-    assert_eq!(
-        prepared.status().socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
+    assert_eq!(prepared.listener_addrs(), &[listener]);
     assert_eq!(platform.report(), PlatformNetworkReport::default());
 }
 
@@ -391,10 +388,6 @@ fn default_core_prepares_native_without_socket_effects() {
     )
     .prepare()
     .unwrap();
-    assert_eq!(
-        prepared.status().socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
     assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
     assert!(
         policy.descriptors().is_empty(),
@@ -429,7 +422,7 @@ fn native_plain_h1_prepares_its_packet_endpoint_without_effects() {
     assert!(!crate::xhttp_h2_outbound::uses_native_upload(outbound));
     crate::xhttp_h1_packet_outbound::Client::prepare(outbound.stream().unwrap()).unwrap();
     let prepared = prepare_xhttp(configuration, NeverResolver, platform.clone(), Some(client)).unwrap();
-    assert_eq!(prepared.status().socks_execution_mode(), CoreSocksExecutionMode::NativeVlessRawExperimental);
+    assert_eq!(prepared.listener_addrs(), &[listener]);
     assert!(
         policy.descriptors().is_empty(),
         "expected no descriptors, got: {:?}",
@@ -514,10 +507,6 @@ fn native_rollback_preserves_the_first_authoritative_shutdown_instant() {
     shared.observe_native_rollback_start(first);
     shared.observe_native_rollback_start(later);
     assert_eq!(shared.begin_stopping(), first);
-    assert_eq!(
-        shared.status().socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
     assert!(shared.native_raw_socks_snapshot().is_none());
     assert!(
         shared.drain_native_raw_socks_sessions().is_empty(),
@@ -1414,7 +1403,7 @@ fn vless_endpoint_prepares_before_effects_and_shuts_down_after_listeners() {
 
     // The native builder supplies the standard client profile when no overrides are given.
     let standard = prepare_xhttp(vless_config(listener), NeverResolver, platform.clone(), None).unwrap();
-    assert_eq!(standard.status().socks_execution_mode(), CoreSocksExecutionMode::NativeVlessRawExperimental);
+    assert_eq!(standard.listener_addrs(), &[listener]);
     drop(standard);
     let uncovered = PlatformNetwork::new(
         Arc::new(RecordingPolicy::default()),
@@ -2045,7 +2034,6 @@ fn shutdown_drain_secs_rejects_new_connections_and_drains_inflight_sessions() {
             platform,
             policy,
         )
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap()
         .start()

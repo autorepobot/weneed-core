@@ -280,7 +280,6 @@ fn start_server(security: &str, body: &str, sessions: usize) -> Result<ServerFix
             .with(PlatformNetworkPurpose::RealityTcp),
     );
     let core = CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, core_policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .map_err(err)?
         .start()

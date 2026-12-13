@@ -196,7 +196,6 @@ fn mixed_routing_resolved_direct_reuses_route_lookup_within_one_request() {
         platform(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .expect("native route DNS and Direct must share the request resolution");
     drop(client_listener);
@@ -246,7 +245,6 @@ fn mixed_configured_raw_only_uses_owned_hosts_resolver_for_proxy_node() {
         platform(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .expect("configured RAW-only Core must create its configured DNS owner");
     let raw = raw_server(&raw_server_value(raw_address), raw_listener);

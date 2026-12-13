@@ -17,7 +17,7 @@ use weneed_network_source::{SocketProcessOwner, SocketTransport, find_socket_pro
 use weneed_routing_core::FirstAddress;
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
-    CoreSocksExecutionMode, CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage,
+    CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage,
     SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
 
@@ -74,7 +74,6 @@ fn start_core(cfg_json: &str, dir: &Path) -> (CoreInstance, usize) {
     let policy = test_policy();
     let client_cfg = CoreVlessClientConfig::standard(None).unwrap();
     let prepared = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, policy)
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .with_vless_client(client_cfg)
         .prepare()
         .unwrap();

@@ -31,7 +31,7 @@ use crate::vless_reverse::{
 };
 use crate::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstanceBuilder,
-    CoreReloadHost, CoreReloadOptions, CoreSocksExecutionMode, CoreVlessClientConfig,
+    CoreReloadHost, CoreReloadOptions, CoreVlessClientConfig,
     PlatformNetwork, PlatformNetworkCoverage, PreparedCorePlan, SocksHandshakePolicy,
     SocksListenerPolicy, SocksSessionPolicy,
 };
@@ -108,16 +108,14 @@ fn prepare_native_core_plan(
             FirstAddress,
             default_platform(),
             test_policy(),
-        )
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental);
+        );
         if let Some(client) = vless_client {
             builder = builder.with_vless_client(client);
         }
         builder.prepare()?
     } else {
         let mut builder =
-            CoreInstanceBuilder::new(plan, NoDns, FirstAddress, default_platform(), test_policy())
-                .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental);
+            CoreInstanceBuilder::new(plan, NoDns, FirstAddress, default_platform(), test_policy());
         if let Some(client) = vless_client {
             builder = builder.with_vless_client(client);
         }

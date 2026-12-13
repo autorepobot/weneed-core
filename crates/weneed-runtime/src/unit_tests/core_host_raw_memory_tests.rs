@@ -566,7 +566,7 @@ fn memory_full_capacity_whole_call_diagnostic_preserves_records() {
 )]
 fn memory_real_core_shutdown_retains_records_for_control_and_repeated_drain() -> io::Result<()> {
     use crate::{
-        AllowAllSocketPolicy, CoreInstanceBuilder, CoreSocksExecutionMode, PlatformNetworkCoverage,
+        AllowAllSocketPolicy, CoreInstanceBuilder, PlatformNetworkCoverage,
         PlatformNetworkPurpose, RealityClientDeadlinePolicy, SocksHandshakePolicy,
         SocksListenerPolicy, SocksSessionPolicy,
     };
@@ -621,7 +621,6 @@ fn memory_real_core_shutdown_retains_records_for_control_and_repeated_drain() ->
     );
     let prepared = CoreInstanceBuilder::new(config, NoResolver, FirstAddress, network, policy)
         .with_vless_client(client)
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .map_err(io::Error::other)?;
     let control = prepared.control();

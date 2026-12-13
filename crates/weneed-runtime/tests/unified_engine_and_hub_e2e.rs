@@ -35,7 +35,7 @@ use weneed_config_adapter::load_core_config_json_at;
 use weneed_routing_core::FirstAddress;
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
-    CoreSocksExecutionMode, CoreVlessClientConfig, GrpcCorePolicy, GrpcResponsePolicy,
+    CoreVlessClientConfig, GrpcCorePolicy, GrpcResponsePolicy,
     PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy, SocksListenerPolicy,
     SocksSessionPolicy,
 };
@@ -137,9 +137,7 @@ fn test_policy() -> CoreHostPolicy {
         })
 }
 
-/// Exercise the default builder without an explicit execution override.
 fn start_default_core(cfg_json: &str, dir: &Path) -> CoreInstance {
-    assert_eq!(CoreSocksExecutionMode::default(), CoreSocksExecutionMode::NativeVlessRawExperimental);
     let plan = load_core_config_json_at(cfg_json, dir).unwrap();
     let platform = PlatformNetwork::new(
         Arc::new(AllowAllSocketPolicy),

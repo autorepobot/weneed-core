@@ -14,7 +14,7 @@ use weneed_reality_server_flight::CancellationToken;
 use crate::network_authority::*;
 use crate::tun_core::PreparedTunCore;
 use crate::{
-    AllowAllSocketPolicy, CoreHostPolicy, CoreInstanceBuilder, CoreSocksExecutionMode,
+    AllowAllSocketPolicy, CoreHostPolicy, CoreInstanceBuilder,
     PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose, SocksHandshakePolicy,
     SocksListenerPolicy, SocksSessionPolicy,
 };
@@ -604,7 +604,7 @@ fn event_json(authority: &NetworkAuthority) -> Value {
 
 #[test]
 #[ignore = "fixed peer local acceptance opt-in"]
-fn default_executor_and_coverage_isolation() {
+fn protocol_preparation_and_coverage_isolation() {
     let work = root().join("evidence/local-default");
     fs::create_dir_all(&work).unwrap();
     let values = socks_config(
@@ -631,25 +631,21 @@ fn default_executor_and_coverage_isolation() {
             assert_eq!(coverage.supports(other), purpose == other);
         }
     }
+    let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), PlatformNetworkCoverage::all());
     let prepared = CoreInstanceBuilder::new(
         parse_native_config_json(&values.to_string()).unwrap(),
         NoDns,
         FirstAddress,
-        PlatformNetwork::new(
-            Arc::new(AllowAllSocketPolicy),
-            PlatformNetworkCoverage::all(),
-        ),
+        platform.clone(),
         policy(),
     )
     .prepare()
     .unwrap();
-    assert_eq!(
-        prepared.status().socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
+    assert_eq!(prepared.status().state(), crate::CoreLifecycleState::Prepared);
+    assert_eq!(platform.report(), crate::PlatformNetworkReport::default());
     save(
         &work.join("RESULT.json"),
-        &json!({"passed":true,"default_executor":"NativeVlessRawExperimental","coverage_pairwise_isolated":true,"new_sockets":0,"scope":"pure normal builder preparation"}),
+        &json!({"passed":true,"listeners_prepared":prepared.listener_addrs().len(),"coverage_pairwise_isolated":true,"new_sockets":platform.report().sockets_created(),"scope":"pure normal builder preparation"}),
     );
 }
 

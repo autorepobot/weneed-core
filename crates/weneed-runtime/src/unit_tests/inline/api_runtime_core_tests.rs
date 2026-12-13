@@ -280,7 +280,7 @@ async fn h2_grpc_call(
 fn grpc_stats_and_management_h2c_and_tls_and_read_only_and_stream_revocation() {
     use crate::{
         AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy,
-        CoreSocksExecutionMode, PlatformNetwork, PlatformNetworkCoverage,
+        PlatformNetwork, PlatformNetworkCoverage,
         SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
     };
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair};
@@ -343,7 +343,6 @@ fn grpc_stats_and_management_h2c_and_tls_and_read_only_and_stream_revocation() {
     let policy = CoreHostPolicy::new(8, lp_pol, poll, poll, Duration::from_secs(8)).unwrap();
     let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), PlatformNetworkCoverage::all());
     let inst = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, policy)
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap()
         .start()

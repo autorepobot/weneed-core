@@ -184,7 +184,6 @@ impl Mixed {
             network(),
             group_policy(),
         )
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
         assert!(
@@ -411,18 +410,11 @@ fn client(server: SocketAddr, certificates: &Certificates, carrier: Carrier<'_>)
         network(),
         policy(),
     );
-    let prepared = match carrier {
-        Carrier::Ws => builder.prepare().unwrap(),
-        Carrier::Raw => builder
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
-            .prepare()
-            .unwrap(),
-        Carrier::Reality(_) => builder
-            .with_vless_client(dependencies())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
-            .prepare()
-            .unwrap(),
+    let builder = match carrier {
+        Carrier::Ws | Carrier::Raw => builder,
+        Carrier::Reality(_) => builder.with_vless_client(dependencies()),
     };
+    let prepared = builder.prepare().unwrap();
     drop(reserve);
     prepared.start().unwrap()
 }

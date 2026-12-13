@@ -515,7 +515,7 @@ pub use core_host::{
     ConfiguredCoreInstanceBuilder, CoreCleanupFailure, CoreControl, CoreHostPolicy,
     CoreHostPolicyError, CoreInstance, CoreInstanceBuilder, CoreLifecycleState,
     CorePrepareError, CoreRunReport, CoreRuntimeFailure,
-    CoreSocksExecutionMode, CoreStartError, CoreStartFailure, CoreStatus, CoreVlessClientConfig,
+    CoreStartError, CoreStartFailure, CoreStatus, CoreVlessClientConfig,
     CoreVlessEndpointStartFailure,
     CoreWaitError, DrainOutcome, PreparedCorePlan,
 };

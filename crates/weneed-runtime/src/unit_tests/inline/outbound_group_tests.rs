@@ -2100,7 +2100,7 @@ fn shutdown_drains_inflight_raw_health_probe_before_native_raw_cleanup_audit() {
 
     use crate::{
         AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy,
-        CoreSocksExecutionMode, PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy,
+        PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy,
         SocksListenerPolicy, SocksSessionPolicy,
     };
     use weneed_config_adapter::load_core_config_json;
@@ -2171,7 +2171,6 @@ fn shutdown_drains_inflight_raw_health_probe_before_native_raw_cleanup_audit() {
             PlatformNetworkCoverage::all(),
         );
         let core = ConfiguredCoreInstanceBuilder::new(config, FirstAddress, platform, policy)
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .unwrap()
             .start()

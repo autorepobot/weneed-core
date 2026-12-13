@@ -61,7 +61,6 @@ fn xhttp_listeners_support_indexed_shutdown_with_only_the_xhttp_feature() {
         .with(PlatformNetworkPurpose::FreedomUdp);
     let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), coverage);
     let prepared = CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, limits)
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
     drop((first, second));

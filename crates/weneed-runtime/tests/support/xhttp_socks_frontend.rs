@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use weneed_routing_core::{DomainName, ResolveError, ResolveQuery, Resolver};
-use weneed_runtime::{CoreInstanceBuilder, CoreSocksExecutionMode};
+use weneed_runtime::CoreInstanceBuilder;
 
 struct CountResolver(Arc<AtomicUsize>);
 
@@ -189,7 +189,6 @@ fn auth_command_and_route_rejections_never_submit_a_prefix_or_dial() {
             platform.clone(),
             host_policy(),
         )
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
         drop(reservation);

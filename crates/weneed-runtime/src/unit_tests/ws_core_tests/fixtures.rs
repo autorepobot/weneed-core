@@ -542,10 +542,8 @@ pub(super) fn start_server(
         value["inbound"][0]["transport"]["settings"]["path"] = json!("/ws-core");
     }
     let plan = parse_native_config_json(&value.to_string()).unwrap();
-    // No explicit execution override: selecting WS in formal configuration
-    // must choose the shared WS server engine at the default public entry.
+    // The shared server owner is published only after a successful start.
     let prepared = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform(), policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
     assert_eq!(prepared.control().native_vless_server_snapshot(), None);
@@ -565,7 +563,6 @@ pub(super) fn start_client_value(value: &Value) -> CoreInstance {
 pub(super) fn start_server_value(value: &Value) -> CoreInstance {
     let plan = parse_native_config_json(&value.to_string()).unwrap();
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform(), policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap()
         .start()
@@ -974,10 +971,6 @@ fn finish_client_with_peer(
     wait_client(&control, case.sessions());
     let address = core.listener_addrs()[0];
     let report = core.shutdown().unwrap();
-    assert_eq!(
-        report.socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
     assert!(report.cleanup_failures().is_empty(), "{report:?}");
     assert!(!report.shutdown_bound_exceeded(), "{report:?}");
     let raw = report.native_raw_socks().unwrap();
@@ -1340,10 +1333,6 @@ fn finish_server_with_peer(
         snapshot.tasks_joined,
         report.configured_network(),
         report.platform()
-    );
-    assert_eq!(
-        report.socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
     );
     assert!(report.cleanup_failures().is_empty(), "{report:?}");
     assert!(!report.shutdown_bound_exceeded(), "{report:?}");

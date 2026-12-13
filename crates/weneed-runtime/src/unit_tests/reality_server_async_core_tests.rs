@@ -191,7 +191,6 @@ fn reality_core_observation_platform_denial_prevents_target_connection() {
     ))
     .unwrap();
     let prepared = CoreInstanceBuilder::new(plan,NoLocalDns,FirstAddress,traced_platform(&trace),bounded_policy(2,2))
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare().unwrap();
     assert!(trace.calls.lock().unwrap().is_empty());
     let core = prepared.start().unwrap();
@@ -239,7 +238,7 @@ fn reality_core_configured_domain_preserves_freedom_source_and_protection() {
     let trace = Arc::new(ProtectionTrace {calls: std::sync::Mutex::new(Vec::new()),deny_observation: false});
     let prepared = ConfiguredCoreInstanceBuilder::new(weneed_config_adapter::parse_native_config_json(&value.to_string()).unwrap(),
         FirstAddress,traced_platform(&trace),bounded_policy(3,2))
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental).prepare().unwrap();
+        .prepare().unwrap();
     assert!(trace.calls.lock().unwrap().is_empty());
     let core = prepared.start().unwrap();
     let control = core.control();
@@ -308,7 +307,6 @@ fn reality_core_mixed_plain_vision_selects_async_and_encryption_vision_also_sele
         }
         let core = CoreInstanceBuilder::new(weneed_config_adapter::parse_native_config_json(&config.to_string()).unwrap(),
             NoLocalDns,FirstAddress,server_platform(),bounded_policy(3,2))
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare().unwrap().start().unwrap();
         let control = core.control();
         // VLESS Encryption with any flow mix, including Vision+Encryption

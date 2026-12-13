@@ -36,7 +36,7 @@ fn core_vless_server_prepare_checks_coverage_dns_owner_and_source_shape() {
     let denied = Arc::new(DenyPolicy(std::sync::atomic::AtomicUsize::new(0)));
     let platform = PlatformNetwork::new(Arc::clone(&denied), PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp));
     let result = CoreInstanceBuilder::new(parse_native_config_json(&plain_server_json(port)).unwrap(), NoLocalDns, FirstAddress, platform.clone(), policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental).prepare();
+        .prepare();
     assert!(result.is_ok(), "custom policy must be applied at the actual socket, not rejected at prepare");
     drop(result);
     assert_eq!(denied.0.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -46,7 +46,7 @@ fn core_vless_server_prepare_checks_coverage_dns_owner_and_source_shape() {
     for text in [plain_server_json(port), reality_server_json(port, SocketAddr::from((Ipv4Addr::LOCALHOST, 4321)))] {
         let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), PlatformNetworkCoverage::none());
         let result = CoreInstanceBuilder::new(parse_native_config_json(&text).unwrap(), NoLocalDns, FirstAddress, platform.clone(), policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental).prepare();
+            .prepare();
         assert!(matches!(result, Err(CorePrepareError::NativeRawSocks(
             CoreNativeRawSocksPrepareError::Dispatcher(TcpDispatcherBuildError::PlatformCoverage(_))
         ))), "{result:?}");
@@ -57,12 +57,12 @@ fn core_vless_server_prepare_checks_coverage_dns_owner_and_source_shape() {
     let mut value: serde_json::Value = serde_json::from_str(&plain_server_json(port)).unwrap();
     value["dns"] = serde_json::json!({"resolvers":[{"tag":"hosts","type":"hosts","settings":{"entries":{"server.raw.test":"127.0.0.1"}}}],"final":"hosts"});
     let result = CoreInstanceBuilder::new(parse_native_config_json(&value.to_string()).unwrap(), NoLocalDns, FirstAddress, server_platform(), policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental).prepare();
+        .prepare();
     assert!(matches!(result, Err(CorePrepareError::ConfiguredDnsOwnerRequired)));
     value.as_object_mut().unwrap().remove("dns");
     value["outbound"][0]["dial"] = serde_json::json!({"bindAddress4":"127.0.0.1"});
     let result = CoreInstanceBuilder::new(parse_native_config_json(&value.to_string()).unwrap(), NoLocalDns, FirstAddress, server_platform(), policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental).prepare();
+        .prepare();
     assert!(result.is_ok(), "literal source binding is owned by the server network");
     drop(result);
     value["outbound"][0]["dial"] = serde_json::json!({"bindAddress4":"origin"});
@@ -82,7 +82,10 @@ fn native_core_accepts_socks_and_mixed_vless_within_listener_bounds() {
     let plan = parse_native_config_json(&socks).unwrap();
     let prepared = CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, server_platform(), policy())
         .prepare().unwrap();
-    assert_eq!(prepared.status().socks_execution_mode(), CoreSocksExecutionMode::default());
+    assert_eq!(
+        prepared.listener_addrs(),
+        &[SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
+    );
     drop(prepared);
 
     let port2 = free_port();
@@ -124,34 +127,39 @@ fn native_core_accepts_socks_and_mixed_vless_within_listener_bounds() {
 }
 
 #[test]
-fn native_vless_server_and_client_default_to_the_same_engine() {
+fn vless_server_and_socks_client_release_the_same_listener_on_shutdown() {
     let port = free_port();
     let plan = parse_native_config_json(&plain_server_json(port)).unwrap();
     let prepared =
         CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, server_platform(), policy())
             .prepare()
             .unwrap();
-    assert_eq!(
-        prepared.status().socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental,
-        "native VLESS server config auto-dispatches on the native async engine"
-    );
-    drop(prepared);
+    let server = prepared.start().unwrap();
+    assert!(server.control().native_vless_server_snapshot().is_some());
+    let terminal = server.shutdown().unwrap();
+    assert!(terminal.is_clean(), "{terminal:?}");
+    assert!(terminal.native_vless_server().is_some());
     let plan = parse_native_config_json(&format!(r#"{{"inbound":[{{"tag":"socks","protocol":"socks","listen":{{"address":"127.0.0.1","port":{port}}}}}],"outbound":[{{"tag":"proxy","protocol":"vless","server":{{"address":"127.0.0.1","port":443}},"settings":{{"uuid":"{UUID}"}}}}],"route":{{"final":"proxy"}}}}"#)).unwrap();
-    let client = CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, server_platform(), policy())
-        .prepare().unwrap();
-    assert_eq!(client.status().socks_execution_mode(), CoreSocksExecutionMode::default());
+    let client =
+        CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, server_platform(), policy())
+            .prepare()
+            .unwrap();
+    let client = client.start().unwrap();
+    assert!(client.control().native_raw_socks_snapshot().is_some());
+    let terminal = client.shutdown().unwrap();
+    assert!(terminal.is_clean(), "{terminal:?}");
+    assert!(terminal.native_raw_socks().is_some());
+    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
 }
 
 #[test]
-fn core_vless_server_raw_client_mode_unaffected() {
+fn vless_raw_client_prepares_the_configured_listener() {
     let port = free_port();
     let socks = format!(
         r#"{{"general":{{"schema":{{"major":1,"minor":0}}}},"inbound":[{{"tag":"local","protocol":"socks","listen":{{"address":"127.0.0.1","port":{port}}},"settings":{{"versions":["5"]}}}}],"outbound":[{{"tag":"raw","protocol":"vless","server":{{"address":"127.0.0.1","port":1}},"settings":{{"uuid":"{UUID}"}},"transport":{{"type":"tcp"}},"security":{{"type":"none"}}}}],"route":{{"final":"raw"}}}}"#
     );
     let plan = parse_native_config_json(&socks).unwrap();
     let prepared = CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, server_platform(), policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
     assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);

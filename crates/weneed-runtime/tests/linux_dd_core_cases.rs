@@ -25,7 +25,7 @@ use fixture::{CoreOwner, IO, err};
 use inner::{AppSocket, TlsConfigs, WireTotals};
 use runtime_api::{
     AllowAllSocketPolicy, AsyncRawSocksSessionTermination, CoreControl, CoreInstanceBuilder,
-    CoreLifecycleState, CoreRunReport, CoreSocksExecutionMode, PlatformNetwork,
+    CoreLifecycleState, CoreRunReport, PlatformNetwork,
     PlatformNetworkCoverage, PlatformNetworkPurpose, RawServerAsyncSnapshot, RawServerExecution,
     VlessRawBodyMode, VlessRawSecurity, VlessRawUploadEnd, VlessServerCoreReport,
 };
@@ -276,10 +276,8 @@ fn raw_client(
         "route":{"final":"raw"}})
 }
 
-fn mode(owner: &CoreOwner, expected: CoreSocksExecutionMode) {
-    let status = owner.control.status();
-    assert_eq!(status.state(), CoreLifecycleState::Running);
-    assert_eq!(status.socks_execution_mode(), expected);
+fn assert_running(owner: &CoreOwner) {
+    assert_eq!(owner.control.status().state(), CoreLifecycleState::Running);
 }
 
 fn eof(socket: &mut TcpStream) -> Result<(), String> {
@@ -558,11 +556,8 @@ fn linux_dd_tls_none_dual_core_directional_halfcloses() {
         let mut server = CoreOwner::start(&server_config, true, &material_dir)?;
         let client_config = fixture::client_config(free_address()?, server.address, &credentials);
         let mut client = CoreOwner::start(&client_config, false, &material_dir)?;
-        mode(
-            &server,
-            CoreSocksExecutionMode::NativeVlessRawExperimental,
-        );
-        mode(&client, CoreSocksExecutionMode::NativeVlessRawExperimental);
+        assert_running(&server);
+        assert_running(&client);
         let outcomes = [
             directional_exchange(client.address, false)?,
             directional_exchange(client.address, true)?,
@@ -603,11 +598,8 @@ fn linux_dd_reality_none_and_vision_dual_core_directional_halfcloses() {
                 let client_config =
                     raw_client(free_address()?, server.address, true, vision, fixture::UUID);
                 let mut client = CoreOwner::start(&client_config, false, &material_dir)?;
-                mode(
-                    &server,
-                    CoreSocksExecutionMode::NativeVlessRawExperimental,
-                );
-                mode(&client, CoreSocksExecutionMode::NativeVlessRawExperimental);
+                assert_running(&server);
+                assert_running(&client);
                 let outcomes = [
                     directional_exchange(client.address, false)?,
                     directional_exchange(client.address, true)?,
@@ -707,14 +699,11 @@ fn linux_dd_reality_mixed_users_overlap_exact_and_shutdown() {
                     &material_dir,
                 )?,
             ];
-            mode(
-                &server,
-                CoreSocksExecutionMode::NativeVlessRawExperimental,
-            );
+            assert_running(&server);
             let mut peers = Vec::new();
             let mut sockets = Vec::new();
             for client in &clients {
-                mode(client, CoreSocksExecutionMode::NativeVlessRawExperimental);
+                assert_running(client);
                 let (target, peer) = mixed_target()?;
                 peers.push(peer);
                 let mut socket = fixture::socks(client.address, target, false, UP)?;
@@ -784,14 +773,14 @@ fn clean_report(report: &CoreRunReport) {
 }
 
 #[test]
-fn linux_dd_default_and_explicit_native_freedom_exact_and_shutdown() {
+fn native_freedom_preserves_both_half_close_orders_across_restart() {
     bounded_case(
-        "linux_dd_default_and_explicit_native_freedom_exact_and_shutdown",
+        "native_freedom_preserves_both_half_close_orders_across_restart",
         || {
             let directory = case_directory("native-freedom")?;
             let mut outcomes = Vec::new();
-            for explicit in [false, true] {
-                let address = free_address()?;
+            let address = free_address()?;
+            for download_first in [false, true] {
                 let config = json!({"general":{"schema":{"major":1,"minor":0},"lifecycle":{"shutdownDrainSecs":0}},
                 "inbound":[{"tag":"local","listen":{"address":"127.0.0.1","port":address.port()},
                 "protocol":"socks","settings":{"versions":["5"],"udpRelay":false}}],
@@ -808,33 +797,19 @@ fn linux_dd_default_and_explicit_native_freedom_exact_and_shutdown() {
                     platform.clone(),
                     fixture::policy(),
                 );
-                let builder = if explicit {
-                    builder.with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
-                } else {
-                    builder
-                };
                 let prepared = builder.prepare().map_err(err)?;
-                assert_eq!(
-                    prepared.status().socks_execution_mode(),
-                    CoreSocksExecutionMode::NativeVlessRawExperimental
-                );
                 assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
                 let core = prepared.start().map_err(err)?;
-                assert_eq!(
-                    core.status().socks_execution_mode(),
-                    CoreSocksExecutionMode::NativeVlessRawExperimental
-                );
                 assert_eq!(core.status().state(), CoreLifecycleState::Running);
-                let exchange = directional_exchange(address, false)?;
+                let exchange = directional_exchange(address, download_first)?;
                 let report = core.shutdown().map_err(err)?;
                 clean_report(&report);
-                assert_eq!(report.socks_execution_mode(), CoreSocksExecutionMode::NativeVlessRawExperimental);
                 assert_eq!(report.dispatcher().established(), 1);
                 assert_eq!(report.dispatcher().failed(), 0);
                 let counters = &report.native_raw_socks().unwrap().snapshot;
                 assert_eq!((counters.active, counters.handshakes), (0, 0));
                 drop(TcpListener::bind(address).map_err(err)?);
-                outcomes.push(json!({"explicit":explicit,"exchange":exchange,"listener_rebound":true,"report":format!("{report:?}")}));
+                outcomes.push(json!({"download_first":download_first,"exchange":exchange,"listener_rebound":true,"report":format!("{report:?}")}));
             }
             fixture::save(
                 &directory.join("result.json"),

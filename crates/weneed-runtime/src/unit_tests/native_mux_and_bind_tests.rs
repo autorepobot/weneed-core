@@ -39,7 +39,7 @@ use crate::tun_core::PreparedTunCore;
 use crate::vless_reverse::{MUX_OPT_DATA, MuxAddr, MuxFrame, MuxNet, MuxStatus, MuxTarget};
 use crate::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstanceBuilder,
-    CoreSocksExecutionMode, CoreVlessClientConfig, GrpcCorePolicy, GrpcResponsePolicy,
+    CoreVlessClientConfig, GrpcCorePolicy, GrpcResponsePolicy,
     PlatformNetwork, PlatformNetworkCoverage, PreparedCorePlan,
     SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
@@ -109,8 +109,7 @@ fn prepare_native_core_plan(
             FirstAddress,
             permissive_platform(),
             test_policy(),
-        )
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental);
+        );
         if let Some(client) = vless_client {
             builder = builder.with_vless_client(client);
         }
@@ -122,8 +121,7 @@ fn prepare_native_core_plan(
             FirstAddress,
             permissive_platform(),
             test_policy(),
-        )
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental);
+        );
         if let Some(client) = vless_client {
             builder = builder.with_vless_client(client);
         }

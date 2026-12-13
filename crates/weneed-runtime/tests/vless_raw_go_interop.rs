@@ -475,8 +475,7 @@ fn run() -> Result<(), String> {
         PlatformNetworkCoverage::none().with(purpose),
     );
     let mut builder =
-        CoreInstanceBuilder::new(plan, fixed::NeverResolver, FirstAddress, platform, policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental);
+        CoreInstanceBuilder::new(plan, fixed::NeverResolver, FirstAddress, platform, policy());
     if security == "reality" {
         builder = builder.with_vless_client(security_inputs());
     }

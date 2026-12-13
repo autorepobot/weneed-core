@@ -25,7 +25,7 @@ use weneed_config_adapter::parse_native_config_json;
 use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
 use weneed_runtime::{
     AllowAllSocketPolicy, CoreHostPolicy, CoreInstanceBuilder, CoreNativeRawSocksSessionRecord,
-    CoreRunReport, CoreSocksExecutionMode, PlatformNetwork, PlatformNetworkCoverage,
+    CoreRunReport, PlatformNetwork, PlatformNetworkCoverage,
     PlatformNetworkPurpose, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
     VlessRawBodyMode, VlessRawUploadEnd,
 };
@@ -650,9 +650,6 @@ fn validate_core(
     report: &CoreRunReport,
     records: &[CoreNativeRawSocksSessionRecord],
 ) -> Result<(), String> {
-    if report.socks_execution_mode() != CoreSocksExecutionMode::NativeVlessRawExperimental {
-        return Err(format!("VMess terminal report did not use the native frontend: {report:?}"));
-    }
     if !report.is_clean() {
         return Err(format!("Core report is not clean: {report:?}"));
     }
@@ -730,9 +727,8 @@ fn run_case(root: &Path, peer: PeerKind, security: &str, target_kind: TargetKind
             )
             .prepare()
             .map_err(display_error)?;
-            let selected = prepared.status().socks_execution_mode();
-            if selected != CoreSocksExecutionMode::NativeVlessRawExperimental {
-                return Err(format!("unexpected default VMess frontend: {selected:?}"));
+            if prepared.listener_addrs() != [socks_address] {
+                return Err(format!("unexpected VMess listener: {:?}", prepared.listener_addrs()));
             }
             drop(socks_reservation);
             let core = prepared.start().map_err(display_error)?;
@@ -753,8 +749,8 @@ fn run_case(root: &Path, peer: PeerKind, security: &str, target_kind: TargetKind
             let records = control.drain_native_raw_socks_sessions();
             let core_document = match &core_result {
                 Ok(report) => json!({
-                    "selected_mode": format!("{selected:?}"),
-                    "terminal_mode": format!("{:?}", report.socks_execution_mode()),
+                    "listener": socks_address,
+                    "terminal_state": format!("{:?}", report.terminal_state()),
                     "clean": report.is_clean(),
                     "native_clean": report.native_raw_socks().map(|raw| raw.clean),
                     "resource_cleanup_clean": report.native_raw_socks().map(|raw| raw.resource_cleanup_clean),
@@ -788,7 +784,7 @@ fn run_case(root: &Path, peer: PeerKind, security: &str, target_kind: TargetKind
                 "peer": peer.label(),
                 "security": security,
                 "target": target_kind.label(),
-                "selected_mode": format!("{selected:?}"),
+                "listener": socks_address,
                 "payload_bytes_each_direction": PAYLOAD_LEN,
                 "first_packet_bytes": FIRST_PACKET_LEN,
                 "upload_eof_before_download_complete": true,

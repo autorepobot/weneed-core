@@ -286,7 +286,6 @@ fn grpc_core_coexistence_rpc_inbound_and_core_cancellation_keep_their_actual_sco
         parse_native_config_json(&group_config(addresses, &certificates).to_string()).unwrap();
     let prepared =
         ConfiguredCoreInstanceBuilder::new(server_plan, FirstAddress, platform(), group_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .unwrap();
     drop(reservations);
@@ -517,7 +516,6 @@ fn grpc_core_security_prepare_failure_and_occupied_start_roll_back_without_liste
     });
     let plan = parse_native_config_json(&value.to_string()).unwrap();
     let result = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform(), group_policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare();
     assert!(
         matches!(
@@ -553,7 +551,6 @@ fn grpc_core_security_prepare_failure_and_occupied_start_roll_back_without_liste
     let plan = parse_native_config_json(&value.to_string()).unwrap();
     let prepared =
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform(), group_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .unwrap();
     let control = prepared.control();

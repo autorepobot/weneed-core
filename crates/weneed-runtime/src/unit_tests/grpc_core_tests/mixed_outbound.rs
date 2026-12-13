@@ -89,7 +89,6 @@ fn raw_server(value: &Value, listener: TcpListener) -> CoreInstance {
         platform(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .unwrap();
     drop(listener);
@@ -369,7 +368,6 @@ fn mixed_core_without_grpc_direct_raw_blackhole_has_real_entry_and_half_close() 
         platform(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .expect("Direct/RAW/Blackhole assembly must not depend on a gRPC outbound");
     assert_eq!(calls.load(Ordering::Acquire), 0);

@@ -5,7 +5,7 @@
 use super::*;
 use weneed_runtime::{
     AllowAllSocketPolicy, CoreHostPolicy, CoreInstance, CoreInstanceBuilder,
-    CoreSocksExecutionMode, CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage,
+    CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage,
     PlatformNetworkPurpose, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
     VlessRawFailureKind,
 };
@@ -48,7 +48,6 @@ fn start_core_with_total(server: SocketAddr, key: [u8; 32], total: Duration) -> 
     let prepared =
         CoreInstanceBuilder::new(plan, NeverRoutingResolver, FirstAddress, platform, policy)
             .with_vless_client(client)
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .unwrap();
     drop(reservation);

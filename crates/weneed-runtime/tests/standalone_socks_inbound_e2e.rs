@@ -15,7 +15,7 @@ use weneed_config_adapter::parse_native_config_json;
 use weneed_routing_core::FirstAddress;
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
-    CoreSocksExecutionMode, PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy,
+    PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy,
     SocksListenerPolicy, SocksSessionPolicy,
 };
 
@@ -131,11 +131,7 @@ fn standalone_native_socks_bind_relays_passive_peer() {
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, test_platform(), test_policy())
             .prepare()
             .unwrap();
-    assert_eq!(
-        prepared.status().socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental,
-        "BIND listeners use the native SOCKS frontend"
-    );
+    assert_eq!(prepared.listener_addrs()[0].port(), socks_port);
 
     let core = prepared.start().unwrap();
     let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port)).unwrap();
@@ -223,11 +219,7 @@ fn standalone_native_socks_accept_proxy_protocol_enforced_positive_and_negative(
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, test_platform(), test_policy())
             .prepare()
             .unwrap();
-    assert_eq!(
-        prepared.status().socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental,
-        "PROXY protocol listeners use the native SOCKS frontend"
-    );
+    assert_eq!(prepared.listener_addrs()[0].port(), socks_port);
 
     let core = prepared.start().unwrap();
 
@@ -289,11 +281,7 @@ fn standalone_native_socks_serves_and_drains_all_ports() {
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, test_platform(), test_policy())
             .prepare()
             .unwrap();
-    assert_eq!(
-        prepared.status().socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental,
-        "multi-port listeners use the native SOCKS frontend"
-    );
+    assert_eq!(prepared.listener_addrs().len(), 2);
 
     let core = prepared.start().unwrap();
     for (idx, port) in [p1, p2].into_iter().enumerate() {
@@ -328,10 +316,7 @@ fn standalone_socks_plain_wildcard_socket_options_and_host_selection_share_nativ
     )
     .prepare()
     .unwrap();
-    assert_eq!(
-        prep_any.status().socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
+    assert_eq!(prep_any.listener_addrs()[0].port(), p_any);
 
     // 2. Non-default socketOptions (tcpNoDelay)
     let p_opt = free_tcp_port();
@@ -353,10 +338,7 @@ fn standalone_socks_plain_wildcard_socket_options_and_host_selection_share_nativ
     )
     .prepare()
     .unwrap();
-    assert_eq!(
-        prep_opt.status().socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
+    assert_eq!(prep_opt.listener_addrs()[0].port(), p_opt);
 
     // 3. hostSelection address expression
     let p_hs = free_tcp_port();
@@ -378,10 +360,13 @@ fn standalone_socks_plain_wildcard_socket_options_and_host_selection_share_nativ
     )
     .prepare()
     .unwrap();
+    // Host selection expands against live interfaces only at start.
     assert_eq!(
-        prep_hs.status().socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
+        prep_hs.status().state(),
+        weneed_runtime::CoreLifecycleState::Prepared
     );
+    assert_eq!(prep_hs.listener_addrs(), [] as [std::net::SocketAddr; 0]);
+    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, p_hs)).unwrap());
 
     // Plain single-port loopback SOCKS uses the same owner.
     let p_plain = free_tcp_port();
@@ -403,10 +388,7 @@ fn standalone_socks_plain_wildcard_socket_options_and_host_selection_share_nativ
     )
     .prepare()
     .unwrap();
-    assert_eq!(
-        prep_plain.status().socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
+    assert_eq!(prep_plain.listener_addrs()[0].port(), p_plain);
     let core = prep_plain.start().unwrap();
     let (echo_addr, echo_handle) = start_echo_server();
     let client = TcpStream::connect((Ipv4Addr::LOCALHOST, p_plain)).unwrap();

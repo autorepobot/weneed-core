@@ -149,12 +149,10 @@ fn start_vision_client(server: SocketAddr, rtt: &str, reality: bool, id: &str) -
     let prepared = if reality {
         CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, policy())
             .with_vless_client(reality_client_core_config())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .unwrap()
     } else {
         CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .unwrap()
     };
@@ -722,12 +720,10 @@ fn encrypted_vision_core_wrong_key_rejected_then_same_core_recovers() {
             let prepared = if reality {
                 CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, policy())
                     .with_vless_client(reality_client_core_config())
-                    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
                     .prepare()
                     .unwrap()
             } else {
                 CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, policy())
-                    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
                     .prepare()
                     .unwrap()
             };

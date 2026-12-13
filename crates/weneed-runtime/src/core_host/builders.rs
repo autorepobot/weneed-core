@@ -45,7 +45,7 @@ use super::tun_plans::prepare_linux_tun_plan;
 #[cfg(all(windows, feature = "tun-tcp"))]
 use super::tun_plans::prepare_windows_tun_plan;
 use super::{
-    CoreLifecycleState, CorePrepareError, CoreSocksExecutionMode, PreparedCorePlan,
+    CoreLifecycleState, CorePrepareError, PreparedCorePlan,
     pending_network_authority, prepare_outbound_socket_budget,
 };
 
@@ -181,12 +181,6 @@ impl<R, S> CoreInstanceBuilder<R, S> {
     #[must_use]
     pub fn with_vless_client(mut self, vless_client: CoreVlessClientConfig) -> Self {
         self.vless_client = Some(vless_client);
-        self
-    }
-
-    /// Compatibility setter for callers that explicitly select the native runtime.
-    #[must_use]
-    pub const fn with_socks_execution_mode(self, CoreSocksExecutionMode::NativeVlessRawExperimental: CoreSocksExecutionMode) -> Self {
         self
     }
 
@@ -643,12 +637,6 @@ impl<S> ConfiguredCoreInstanceBuilder<S> {
     #[must_use]
     pub fn with_vless_client(mut self, vless_client: CoreVlessClientConfig) -> Self {
         self.vless_client = Some(vless_client);
-        self
-    }
-
-    /// Compatibility setter for callers that explicitly select the native runtime.
-    #[must_use]
-    pub const fn with_socks_execution_mode(self, CoreSocksExecutionMode::NativeVlessRawExperimental: CoreSocksExecutionMode) -> Self {
         self
     }
 

@@ -292,7 +292,6 @@ impl ServerOwner {
                 PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp)
                     .with(PlatformNetworkPurpose::RealityTcp));
             let prepared = CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, core_policy())
-                .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
                 .prepare().map_err(err)?;
             let core = prepared.start().map_err(err)?;
             let template = RealityCertificateTemplate::generate_with_mldsa65_seed(&SEED).map_err(err)?;

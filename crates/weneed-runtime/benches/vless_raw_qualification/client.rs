@@ -9,7 +9,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use weneed_config_adapter::parse_native_config_json;
 use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
-use weneed_runtime::{PreparedCorePlan,SocksSessionPolicy,SocksHandshakePolicy,SocksListenerPolicy,CoreHostPolicy,PlatformNetworkPurpose,PlatformNetwork,AllowAllSocketPolicy,PlatformNetworkCoverage,CoreInstanceBuilder,CoreSocksExecutionMode,RealityClientDeadlinePolicy,CoreVlessClientConfig,CoreControl,CoreNativeRawSocksSessionRecord,AsyncRawSocksSessionTermination,CoreInstance};
+use weneed_runtime::{PreparedCorePlan,SocksSessionPolicy,SocksHandshakePolicy,SocksListenerPolicy,CoreHostPolicy,PlatformNetworkPurpose,PlatformNetwork,AllowAllSocketPolicy,PlatformNetworkCoverage,CoreInstanceBuilder,RealityClientDeadlinePolicy,CoreVlessClientConfig,CoreControl,CoreNativeRawSocksSessionRecord,AsyncRawSocksSessionTermination,CoreInstance};
 
 struct NoDns;
 impl Resolver for NoDns {
@@ -102,8 +102,7 @@ fn prepare(config: &Config) -> io::Result<PreparedCorePlan> {
         Arc::new(AllowAllSocketPolicy),
         PlatformNetworkCoverage::none().with(purpose),
     );
-    let mut builder = CoreInstanceBuilder::new(plan, NoDns, FirstAddress, platform, policy)
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental);
+    let mut builder = CoreInstanceBuilder::new(plan, NoDns, FirstAddress, platform, policy);
     if config.security == "reality" {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let roots = webpki_roots::TLS_SERVER_ROOTS

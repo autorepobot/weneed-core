@@ -641,7 +641,6 @@ fn start_reality(server: SocketAddr, public_key: &str) -> CoreInstance {
     );
     let prepared = CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, policy())
         .with_vless_client(raw_reality_client_config())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
     assert_eq!(prepared.control().native_raw_socks_snapshot(), None);

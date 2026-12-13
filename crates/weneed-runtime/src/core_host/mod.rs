@@ -41,14 +41,6 @@ pub use weneed_protocols::policy_types::{
 };
 const MAX_CORE_CLEANUP_FAILURES: usize = MAX_CORE_INBOUNDS * 3 + 1;
 
-/// Execution policy for one Core generation.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum CoreSocksExecutionMode {
-    /// Run proxy inbounds on the shared Tokio runtime.
-    #[default]
-    NativeVlessRawExperimental,
-}
-
 /// Public lifecycle phase for one Core Host generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoreLifecycleState {
@@ -375,5 +367,5 @@ mod server_cancellation_tests;
 mod lifecycle_tests;
 
 #[cfg(test)]
-#[path = "../unit_tests/inline/core_host_maintainer_trojan_default_selection.rs"]
-mod maintainer_trojan_default_selection;
+#[path = "../unit_tests/inline/core_host_trojan_prepare.rs"]
+mod trojan_prepare_tests;

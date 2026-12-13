@@ -50,10 +50,7 @@ impl Fixture {
             CoreInstanceBuilder::new(cfg, NoLocalDns, FirstAddress, platform.clone(), policy)
                 .prepare()
                 .unwrap();
-        assert_eq!(
-            prepared.status().socks_execution_mode(),
-            CoreSocksExecutionMode::NativeVlessRawExperimental
-        );
+        assert_eq!(prepared.listener_addrs(), &[address]);
         Self {
             prepared,
             reservation,

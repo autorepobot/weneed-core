@@ -41,7 +41,7 @@ use crate::trojan_protocol::{
 use crate::trojan_protocol::{Address, Command, Destination, encode_request_header};
 use crate::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
-    CoreInstanceBuilder, CoreReloadHost, CoreReloadOptions, CoreSocksExecutionMode,
+    CoreInstanceBuilder, CoreReloadHost, CoreReloadOptions,
     CoreVlessClientConfig, GrpcCorePolicy, GrpcResponsePolicy, PlatformNetwork,
     PlatformNetworkCoverage, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
@@ -281,13 +281,11 @@ fn prepare_core(
     let client_cfg = CoreVlessClientConfig::standard(None).unwrap();
     let prepared = if plan.dns().is_some() {
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, policy)
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .with_vless_client(client_cfg)
             .prepare()
             .unwrap()
     } else {
         CoreInstanceBuilder::new(plan, NoDns, FirstAddress, platform, policy)
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .with_vless_client(client_cfg)
             .prepare()
             .unwrap()
@@ -343,7 +341,6 @@ where
     let policy = test_policy();
     let client_cfg = CoreVlessClientConfig::standard(None).unwrap();
     CoreInstanceBuilder::new(plan, resolver, FirstAddress, platform, policy)
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .with_vless_client(client_cfg)
         .prepare()
         .unwrap()

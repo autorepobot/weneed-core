@@ -33,7 +33,6 @@ fn grpc_server() -> CoreInstance {
         platform(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .unwrap();
     drop(reservation);

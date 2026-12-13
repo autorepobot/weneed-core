@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Real dual-Core acceptance for the async VLESS Encryption raw server
-//! engine: a client Core (SOCKS
-//! inbound + encrypted VLESS raw outbound, `NativeVlessRawExperimental`)
+//! engine. A client Core with a SOCKS inbound and encrypted VLESS outbound runs
 //! against the actual server Core on the shared native runtime for
 //! both outer combinations (no outer TLS, Reality). Covers client-first,
 //! server-first, SOCKS pipeline preread, exact bidirectional bytes across
@@ -211,12 +210,10 @@ pub(super) fn start_client(server: SocketAddr, rtt: &str, reality: bool) -> Core
     let prepared = if reality {
         CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, policy())
             .with_vless_client(reality_client_core_config())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .unwrap()
     } else {
         CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .unwrap()
     };

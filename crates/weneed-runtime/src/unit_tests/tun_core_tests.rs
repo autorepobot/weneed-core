@@ -25,7 +25,7 @@ use weneed_tun_tcp::{FlowAbort, MemoryPacketIo, PacketIo, TunTcpConfig, TunTcpHa
 use crate::tun_core::{PreparedTunCore, TunCore, TunFlowOutcome};
 use crate::{
     AllowAllSocketPolicy, AsyncRawSocksSessionTermination, CoreHostPolicy, CoreInstance,
-    CoreInstanceBuilder, CoreSocksExecutionMode, PlatformNetwork, PlatformNetworkCoverage,
+    CoreInstanceBuilder, PlatformNetwork, PlatformNetworkCoverage,
     PlatformNetworkPurpose, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
 
@@ -260,7 +260,6 @@ fn raw_server() -> CoreInstance {
         platform(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .unwrap();
     drop(reservation);

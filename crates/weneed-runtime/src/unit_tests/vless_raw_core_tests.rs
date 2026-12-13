@@ -3,7 +3,7 @@
 
 //! Native raw Core whitebox fault controls; public socket controls use a separate test target.
 use crate::{
-    AllowAllSocketPolicy, CoreHostPolicy, CoreInstance, CoreInstanceBuilder, CoreSocksExecutionMode, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose, PreparedCorePlan, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy, VlessInboundRuntime,
+    AllowAllSocketPolicy, CoreHostPolicy, CoreInstance, CoreInstanceBuilder, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose, PreparedCorePlan, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy, VlessInboundRuntime,
 };
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -63,7 +63,6 @@ fn prepare_plan(plan: CoreConfigPlan) -> PreparedCorePlan {
         PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::VlessRawTcp),
     );
     CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform, policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap()
 }
