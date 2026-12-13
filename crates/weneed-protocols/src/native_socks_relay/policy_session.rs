@@ -100,12 +100,14 @@ impl AsyncPolicyMonitor {
     }
 
     pub fn record_activity(&self) {
+        // Concurrent reads can only extend the idle deadline. The existing
+        // timer rereads the timestamp when it fires, so ordinary traffic need
+        // not wake the relay. EOF can shorten the budget and still notifies.
         self.last_activity_ns
-            .store(self.elapsed_ns(), Ordering::Release);
+            .fetch_max(self.elapsed_ns(), Ordering::Release);
         if let Some(admitted) = &self.admitted {
             admitted.touch_activity();
         }
-        self.notify.notify_waiters();
     }
 
     pub fn record_eof(&self, direction: SocksRelayDirection) {

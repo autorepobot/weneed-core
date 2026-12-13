@@ -17,6 +17,52 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use weneed_socks_wire::SocksReplyCode;
 
+#[tokio::test(flavor = "current_thread")]
+async fn ordinary_activity_extends_idle_without_waking_the_relay_but_eof_wakes_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let mut policy = AsyncPolicyMonitor::new(
+        None,
+        Some(crate::connection_policy::EffectiveStreamTimeouts {
+            conn_idle: Some(Duration::from_secs(5)),
+            uplink_only: Some(Duration::ZERO),
+            downlink_only: None,
+            udp_idle: None,
+            buffer_bytes: ASYNC_SOCKS_RELAY_BUFFER_BYTES,
+            live_counters: None,
+        }),
+    );
+    // A fresh read must keep the relay alive past the original idle deadline.
+    policy.started_at -= Duration::from_secs(10);
+    policy.record_activity();
+    let flag = Arc::new(WakeFlag::default());
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut wait = std::pin::pin!(policy.wait_cancelled_or_timed_out());
+    assert!(wait.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+    for _ in 0..64 {
+        policy.record_activity();
+    }
+    assert!(!flag.0.load(Ordering::Acquire));
+
+    // EOF can shorten the deadline. Subsequent traffic cannot extend that budget.
+    policy.record_eof(crate::SocksRelayDirection::Downlink);
+    assert!(flag.0.load(Ordering::Acquire));
+    policy.record_activity();
+    tokio::time::timeout(Duration::from_secs(1), wait)
+        .await
+        .unwrap();
+}
+
 #[derive(Default)]
 struct FixtureData {
     uploaded: Vec<u8>,
