@@ -9,6 +9,7 @@
 //!    match `route.rules` (`dscp: [46]`) while other DSCP values (10, 0) miss; `dscp: None`
 //!    evaluates as `UNKNOWN` (does not match `dscp: [0]` or `dscp: [46]`). Also verifies
 //!    UDP route-bucket caching separates packets carrying different DSCP markings.
+//!    A rejected request must produce a matching ICMP Port Unreachable response.
 //! 2. Host attributes (`wifiSsid`, `wifiBssid`, `networkIsExpensive`, `networkIsConstrained`, `networkType`):
 //!    `set_host_network_attributes_override` and `clear_host_network_attributes_override`
 //!    immediately drive BOTH `route.rules` and `dns.rules` (bypassing `HOST_ENV_CACHE_TTL`),
@@ -16,8 +17,8 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -130,49 +131,99 @@ impl Drop for EchoTcpServer {
     }
 }
 
+#[derive(Debug, Default)]
+struct EchoStats {
+    stop: AtomicBool,
+    hits: AtomicUsize,
+    replies: AtomicUsize,
+    failure: OnceLock<String>,
+}
+
 struct EchoUdpServer {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
+    socket: Arc<UdpSocket>,
+    stats: Arc<EchoStats>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl EchoUdpServer {
     fn start(bind_ip: IpAddr) -> Self {
-        let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(25))).unwrap();
-        let addr = sock.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
+        let socket = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).unwrap());
+        socket
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        let sock = Arc::clone(&socket);
+        let stats = Arc::new(EchoStats::default());
+        let worker = Arc::clone(&stats);
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
         let handle = thread::spawn(move || {
             let mut buf = [0_u8; 2048];
-            while !stop_bg.load(Ordering::Acquire) {
+            if ready.send(()).is_err() {
+                return;
+            }
+            while !worker.stop.load(Ordering::Acquire) {
                 match sock.recv_from(&mut buf) {
                     Ok((n, peer)) => {
-                        let _ = sock.send_to(&buf[..n], peer);
+                        worker.hits.fetch_add(1, Ordering::AcqRel);
+                        let sent = sock.send_to(&buf[..n], peer);
+                        if !matches!(sent, Ok(len) if len == n) {
+                            let _ = worker
+                                .failure
+                                .set(format!("send_to({peer}, {n}): {sent:?}"));
+                            break;
+                        }
+                        worker.replies.fetch_add(1, Ordering::Release);
                     }
-                    Err(e)
+                    Err(err)
                         if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            err.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::Interrupted
                         ) => {}
-                    Err(_) => break,
+                    Err(err) => {
+                        let _ = worker.failure.set(format!("recv_from: {err:?}"));
+                        break;
+                    }
                 }
             }
         });
-        Self {
-            addr,
-            stop,
+        let server = Self {
+            socket,
+            stats,
             handle: Some(handle),
-        }
+        };
+        started
+            .recv_timeout(IO_BOUND)
+            .expect("UDP echo worker did not start");
+        server
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.socket.local_addr().unwrap()
+    }
+
+    fn stop_and_join(&mut self) -> thread::Result<()> {
+        self.stats.stop.store(true, Ordering::Release);
+        self.handle.take().map_or(Ok(()), thread::JoinHandle::join)
+    }
+
+    fn finish_single_echo(&mut self) {
+        // Stop sending before the core goes away, keeping the port bound during teardown.
+        let joined = self.stop_and_join().is_ok();
+        assert!(
+            joined
+                && self.stats.failure.get().is_none()
+                && self.stats.hits.load(Ordering::Acquire) == 1
+                && self.stats.replies.load(Ordering::Acquire) == 1,
+            "expected one direct UDP exchange: joined={joined}, {:?}",
+            self.stats
+        );
     }
 }
 
 impl Drop for EchoUdpServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        let _ = self.stop_and_join();
     }
 }
 
@@ -231,26 +282,6 @@ impl PacketIo for DscpStampingIo {
     fn close(&mut self) {
         self.inner.close();
     }
-}
-
-fn build_udp_packet_with_dscp(
-    source: SocketAddr,
-    destination: SocketAddr,
-    payload: &[u8],
-    dscp: u8,
-    ecn: u8,
-) -> Vec<u8> {
-    let mut pkt = weneed_tun_tcp::test_support::encode_udp_packet(
-        &UdpDatagram {
-            source,
-            destination,
-            payload: payload.to_vec(),
-        },
-        1500,
-    )
-    .unwrap();
-    stamp_ip_dscp(&mut pkt, dscp, ecn);
-    pkt
 }
 
 fn build_dns_a_query(txid: u16, domain: &str) -> Vec<u8> {
@@ -315,28 +346,203 @@ fn parse_dns_a_reply(wire: &[u8], expected_txid: u16) -> Option<Ipv4Addr> {
     ))
 }
 
-fn decode_tun_udp_reply(raw: &[u8]) -> Option<UdpDatagram> {
-    weneed_tun_tcp::test_support::decode_udp_packet(raw, 1500).ok()
+#[derive(Debug, Eq, PartialEq)]
+enum TunUdpReply {
+    Payload(Vec<u8>),
+    PortUnreachable,
 }
 
-async fn recv_udp_echo(
-    client_io: &mut MemoryPacketIo,
-    expected_src: SocketAddr,
-    expected_dst: SocketAddr,
-    timeout: Duration,
-) -> Option<Vec<u8>> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(Some(raw)) = client_io.try_recv()
-            && let Some(dgram) = decode_tun_udp_reply(&raw)
-            && dgram.source == expected_src
-            && dgram.destination == expected_dst
-        {
-            return Some(dgram.payload);
+fn decode_tun_udp_reply(raw: &[u8], request: &UdpDatagram) -> io::Result<TunUdpReply> {
+    let version = raw.first().map(|byte| byte >> 4);
+    let icmp = matches!(version, Some(4)) && raw.get(9) == Some(&1)
+        || matches!(version, Some(6)) && raw.get(6) == Some(&58);
+    if icmp {
+        // Ignore the outer hop limit, traffic class and IPv4 ID. Match the endpoints
+        // and the complete ICMP message, including the quoted UDP tuple and payload.
+        let expected = weneed_tun_tcp::encode_udp_port_unreachable_packet(
+            request.source,
+            request.destination,
+            &request.payload,
+            1500,
+        )?;
+        let matched = raw.len() == expected.len()
+            && match version {
+                Some(4) if request.source.is_ipv4() => {
+                    raw[0] == 0x45
+                        && raw[2..4] == expected[2..4]
+                        && raw[20..22] == [3, 3]
+                        && raw[12..] == expected[12..]
+                }
+                Some(6) if request.source.is_ipv6() => {
+                    raw[4..7] == expected[4..7]
+                        && raw[40..42] == [1, 4]
+                        && raw[8..] == expected[8..]
+                }
+                _ => false,
+            };
+        if matched {
+            return Ok(TunUdpReply::PortUnreachable);
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unexpected ICMP response: version={version:?}, bytes={}",
+                raw.len()
+            ),
+        ));
     }
-    None
+    let reply = weneed_tun_tcp::test_support::decode_udp_packet(raw, 1500).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("invalid TUN UDP frame ({} bytes): {err:?}", raw.len()),
+        )
+    })?;
+    if reply.source != request.destination || reply.destination != request.source {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unexpected UDP endpoints: {} -> {}",
+                reply.source, reply.destination
+            ),
+        ));
+    }
+    Ok(TunUdpReply::Payload(reply.payload))
+}
+
+#[derive(Debug)]
+enum ExpectedUdp {
+    Echo,
+    DnsA(u16, Ipv4Addr),
+    Reject,
+}
+
+struct TunUdpProbe<'a> {
+    client: &'a mut MemoryPacketIo,
+    core: &'a TunCore,
+    echo: &'a EchoUdpServer,
+}
+
+impl TunUdpProbe<'_> {
+    async fn exchange(
+        &mut self,
+        request: &UdpDatagram,
+        dscp: u8,
+        ecn: u8,
+        deadline: Instant,
+    ) -> io::Result<TunUdpReply> {
+        let mut packet = weneed_tun_tcp::test_support::encode_udp_packet(request, 1500)?;
+        stamp_ip_dscp(&mut packet, dscp, ecn);
+        self.client.try_send(&packet)?;
+        while Instant::now() < deadline {
+            if let Some(raw) = self.client.try_recv()? {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                return decode_tun_udp_reply(&raw, request);
+            }
+            if self
+                .echo
+                .handle
+                .as_ref()
+                .is_none_or(thread::JoinHandle::is_finished)
+            {
+                return Err(io::Error::other("UDP echo worker exited"));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Err(io::ErrorKind::TimedOut.into())
+    }
+
+    async fn check(
+        &mut self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        payload: &[u8],
+        dscp: u8,
+        ecn: u8,
+        expected: ExpectedUdp,
+    ) {
+        let request = UdpDatagram {
+            source,
+            destination,
+            payload: payload.to_vec(),
+        };
+        let before = self.core.udp_snapshot();
+        let hits_before = self.echo.stats.hits.load(Ordering::Acquire);
+        let started = Instant::now();
+        let deadline = started + IO_BOUND;
+        let result = self.exchange(&request, dscp, ecn, deadline).await;
+        let valid = match (&expected, &result) {
+            (ExpectedUdp::Echo, Ok(TunUdpReply::Payload(bytes))) => bytes == payload,
+            (ExpectedUdp::DnsA(txid, ip), Ok(TunUdpReply::Payload(bytes))) => {
+                parse_dns_a_reply(bytes, *txid) == Some(*ip)
+            }
+            (ExpectedUdp::Reject, Ok(TunUdpReply::PortUnreachable)) => {
+                // The stack can emit the error before the counter update is published.
+                while self.core.udp_snapshot().blocked_datagrams == before.blocked_datagrams
+                    && Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let after = self.core.udp_snapshot();
+                Instant::now() < deadline
+                    && after.blocked_datagrams == before.blocked_datagrams + 1
+                    && after.admitted_datagrams == before.admitted_datagrams
+                    && self.echo.stats.hits.load(Ordering::Acquire) == hits_before
+            }
+            _ => false,
+        };
+        assert!(
+            valid && self.echo.stats.failure.get().is_none(),
+            "TUN {source} -> {destination}, DSCP={dscp}, ECN={ecn}, expected={expected:?}, \
+             result={result:?}, elapsed={:?}, echo={:?}, UDP before={before:?}, after={:?}, \
+             stack={:?}, drops={:?}, platform={:?}, DNS={:?}, core_finished={}",
+            started.elapsed(),
+            self.echo.stats,
+            self.core.udp_snapshot(),
+            self.core.stack_snapshot(),
+            self.core.drop_diagnostics(),
+            self.core.platform_report(),
+            self.core.dns_report(),
+            self.core.is_finished()
+        );
+    }
+}
+
+#[test]
+fn tun_udp_rejections_must_quote_the_exact_datagram() {
+    for (source, destination) in [
+        ("10.250.0.2:45001", "127.0.0.1:20053"),
+        ("[fd00:250::2]:45002", "[2001:db8::53]:53"),
+    ] {
+        let mut request = UdpDatagram {
+            source: source.parse().unwrap(),
+            destination: destination.parse().unwrap(),
+            payload: b"probe".to_vec(),
+        };
+        let raw = weneed_tun_tcp::encode_udp_port_unreachable_packet(
+            request.source,
+            request.destination,
+            &request.payload,
+            1500,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_tun_udp_reply(&raw, &request).unwrap(),
+            TunUdpReply::PortUnreachable
+        );
+        assert!(decode_tun_udp_reply(&raw[..raw.len() - 1], &request).is_err());
+        let mut wrong_code = raw.clone();
+        wrong_code[if request.source.is_ipv4() { 21 } else { 41 }] ^= 1;
+        assert!(decode_tun_udp_reply(&wrong_code, &request).is_err());
+        let wrong_way = weneed_tun_tcp::test_support::encode_udp_packet(&request, 1500).unwrap();
+        assert!(decode_tun_udp_reply(&wrong_way, &request).is_err());
+        request.payload[0] ^= 1;
+        assert!(decode_tun_udp_reply(&raw, &request).is_err());
+        request.payload[0] ^= 1;
+        request.source.set_port(45003);
+        assert!(decode_tun_udp_reply(&raw, &request).is_err());
+    }
 }
 
 #[test]
@@ -417,7 +623,7 @@ fn dscp_none_evaluates_as_unknown_and_positive_negative_matching_is_exact() {
 )]
 fn tun_tcp_and_udp_dscp_real_packet_capture_drives_route_rules() {
     let tcp_echo = EchoTcpServer::start();
-    let udp_echo_v4 = EchoUdpServer::start(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let mut udp_echo_v4 = EchoUdpServer::start(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
     let cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -492,30 +698,34 @@ fn tun_tcp_and_udp_dscp_real_packet_capture_drives_route_rules() {
                 .await
                 .unwrap();
 
+            let mut probe = TunUdpProbe {
+                client: &mut client_io,
+                core: &core,
+                echo: &udp_echo_v4,
+            };
             let src4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 45001));
-            let pkt_v4_ok = build_udp_packet_with_dscp(src4, udp_echo_v4.addr, b"dscp46-v4", 46, 0b11);
-            client_io.try_send(&pkt_v4_ok).unwrap();
-            let got4 = recv_udp_echo(&mut client_io, udp_echo_v4.addr, src4, IO_BOUND).await;
-            assert_eq!(
-                got4.as_deref(),
-                Some(b"dscp46-v4".as_slice()),
-                "IPv4 TUN UDP packet with DSCP=46 (+ECN=3) must route to direct"
-            );
+            probe
+                .check(
+                    src4,
+                    udp_echo_v4.addr(),
+                    b"dscp46-v4",
+                    46,
+                    0b11,
+                    ExpectedUdp::Echo,
+                )
+                .await;
 
-            // Different DSCP on the exact same (src4, dst4) MUST NOT reuse the DSCP=46 route bucket!
-            let pkt_v4_miss = build_udp_packet_with_dscp(src4, udp_echo_v4.addr, b"dscp10-v4", 10, 0);
-            client_io.try_send(&pkt_v4_miss).unwrap();
-            let got4_miss = recv_udp_echo(
-                &mut client_io,
-                udp_echo_v4.addr,
-                src4,
-                Duration::from_millis(250),
-            )
-            .await;
-            assert!(
-                got4_miss.is_none(),
-                "IPv4 TUN UDP packet with DSCP=10 must miss dscp:[46] and be rejected"
-            );
+            // The same tuple with a different DSCP must not reuse the direct route.
+            probe
+                .check(
+                    src4,
+                    udp_echo_v4.addr(),
+                    b"dscp10-v4",
+                    10,
+                    0,
+                    ExpectedUdp::Reject,
+                )
+                .await;
 
             // IPv6 TUN UDP packet stamped with DSCP=46 (+ECN=2) -> matches dscp:[46] -> hijackDns.
             let src6 = SocketAddr::V6(SocketAddrV6::new(
@@ -524,39 +734,25 @@ fn tun_tcp_and_udp_dscp_real_packet_capture_drives_route_rules() {
                 0,
                 0,
             ));
-            let dst6_dns = SocketAddr::V6(SocketAddrV6::new(
-                "2001:db8::53".parse().unwrap(),
-                53,
-                0,
-                0,
-            ));
+            let dst6_dns =
+                SocketAddr::V6(SocketAddrV6::new("2001:db8::53".parse().unwrap(), 53, 0, 0));
             let q6_ok = build_dns_a_query(0x4601, "dscp-v6.example");
-            let pkt_v6_ok = build_udp_packet_with_dscp(src6, dst6_dns, &q6_ok, 46, 0b10);
-            client_io.try_send(&pkt_v6_ok).unwrap();
-            let got6 = recv_udp_echo(&mut client_io, dst6_dns, src6, IO_BOUND)
-                .await
-                .and_then(|wire| parse_dns_a_reply(&wire, 0x4601));
-            assert_eq!(
-                got6,
-                Some(Ipv4Addr::new(203, 0, 113, 46)),
-                "IPv6 TUN UDP packet with DSCP=46 (+ECN=2) must match dscp:[46] -> hijackDns"
-            );
+            probe
+                .check(
+                    src6,
+                    dst6_dns,
+                    &q6_ok,
+                    46,
+                    0b10,
+                    ExpectedUdp::DnsA(0x4601, Ipv4Addr::new(203, 0, 113, 46)),
+                )
+                .await;
 
-            // IPv6 TUN UDP packet on the same (src6, dst6_dns) with DSCP=0 -> rejected.
             let q6_miss = build_dns_a_query(0x4602, "dscp-v6.example");
-            let pkt_v6_miss = build_udp_packet_with_dscp(src6, dst6_dns, &q6_miss, 0, 0);
-            client_io.try_send(&pkt_v6_miss).unwrap();
-            let got6_miss = recv_udp_echo(
-                &mut client_io,
-                dst6_dns,
-                src6,
-                Duration::from_millis(250),
-            )
-            .await;
-            assert!(
-                got6_miss.is_none(),
-                "IPv6 TUN UDP packet with DSCP=0 must miss dscp:[46] and be rejected"
-            );
+            probe
+                .check(src6, dst6_dns, &q6_miss, 0, 0, ExpectedUdp::Reject)
+                .await;
+            udp_echo_v4.finish_single_echo();
 
             let report = core.stop().await.unwrap();
             assert!(report.cleanup_clean);
@@ -661,7 +857,7 @@ fn host_network_attributes_push_and_clear_drive_route_and_dns_rules_immediately(
     clear_host_network_attributes_override();
     let _reset = HostAttrsResetGuard;
 
-    let udp_echo = EchoUdpServer::start(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let mut udp_echo = EchoUdpServer::start(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
     let cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -771,39 +967,37 @@ fn host_network_attributes_push_and_clear_drive_route_and_dns_rules_immediately(
             .unwrap();
 
         let dns_dst = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 1), 53));
+        let mut probe = TunUdpProbe {
+            client: &mut client_io,
+            core: &core,
+            echo: &udp_echo,
+        };
 
         // Phase A: Before host push (native probe on Wi-Fi-less host degrades gracefully) -> fallback-dns & route reject.
         let src_dns_a = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 47001));
         let q_a = build_dns_a_query(0x5101, "phase-before.example");
-        client_io
-            .try_send(&build_udp_packet_with_dscp(src_dns_a, dns_dst, &q_a, 0, 0))
-            .unwrap();
-        let ans_a = recv_udp_echo(&mut client_io, dns_dst, src_dns_a, IO_BOUND)
-            .await
-            .and_then(|wire| parse_dns_a_reply(&wire, 0x5101));
-        assert_eq!(ans_a, Some(Ipv4Addr::new(203, 0, 113, 99)));
+        probe
+            .check(
+                src_dns_a,
+                dns_dst,
+                &q_a,
+                0,
+                0,
+                ExpectedUdp::DnsA(0x5101, Ipv4Addr::new(203, 0, 113, 99)),
+            )
+            .await;
 
         let src_udp_a = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 47101));
-        client_io
-            .try_send(&build_udp_packet_with_dscp(
+        probe
+            .check(
                 src_udp_a,
-                udp_echo.addr,
+                udp_echo.addr(),
                 b"before-push",
                 0,
                 0,
-            ))
-            .unwrap();
-        assert!(
-            recv_udp_echo(
-                &mut client_io,
-                udp_echo.addr,
-                src_udp_a,
-                Duration::from_millis(250),
+                ExpectedUdp::Reject,
             )
-            .await
-            .is_none(),
-            "before host push, route.rules must not match Corp-5G"
-        );
+            .await;
 
         // Phase B: Push matching host attributes -> MUST take effect immediately (no TTL sleep!).
         set_host_network_attributes_override(HostNetworkAttributesOverride {
@@ -816,34 +1010,28 @@ fn host_network_attributes_push_and_clear_drive_route_and_dns_rules_immediately(
 
         let src_dns_b = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 47002));
         let q_b = build_dns_a_query(0x5102, "phase-pushed.example");
-        client_io
-            .try_send(&build_udp_packet_with_dscp(src_dns_b, dns_dst, &q_b, 0, 0))
-            .unwrap();
-        let ans_b = recv_udp_echo(&mut client_io, dns_dst, src_dns_b, IO_BOUND)
-            .await
-            .and_then(|wire| parse_dns_a_reply(&wire, 0x5102));
-        assert_eq!(
-            ans_b,
-            Some(Ipv4Addr::new(203, 0, 113, 46)),
-            "host push override must immediately drive dns.rules to corp-dns"
-        );
+        probe
+            .check(
+                src_dns_b,
+                dns_dst,
+                &q_b,
+                0,
+                0,
+                ExpectedUdp::DnsA(0x5102, Ipv4Addr::new(203, 0, 113, 46)),
+            )
+            .await;
 
         let src_udp_b = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 47102));
-        client_io
-            .try_send(&build_udp_packet_with_dscp(
+        probe
+            .check(
                 src_udp_b,
-                udp_echo.addr,
+                udp_echo.addr(),
                 b"after-push-ok",
                 0,
                 0,
-            ))
-            .unwrap();
-        let echo_b = recv_udp_echo(&mut client_io, udp_echo.addr, src_udp_b, IO_BOUND).await;
-        assert_eq!(
-            echo_b.as_deref(),
-            Some(b"after-push-ok".as_slice()),
-            "host push override must immediately drive route.rules to direct"
-        );
+                ExpectedUdp::Echo,
+            )
+            .await;
 
         // Phase C: Push mismatched attributes (networkIsExpensive=false) -> misses corp-dns.
         set_host_network_attributes_override(HostNetworkAttributesOverride {
@@ -855,55 +1043,44 @@ fn host_network_attributes_push_and_clear_drive_route_and_dns_rules_immediately(
         });
         let src_dns_c = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 47003));
         let q_c = build_dns_a_query(0x5103, "phase-mismatch.example");
-        client_io
-            .try_send(&build_udp_packet_with_dscp(src_dns_c, dns_dst, &q_c, 0, 0))
-            .unwrap();
-        let ans_c = recv_udp_echo(&mut client_io, dns_dst, src_dns_c, IO_BOUND)
-            .await
-            .and_then(|wire| parse_dns_a_reply(&wire, 0x5103));
-        assert_eq!(
-            ans_c,
-            Some(Ipv4Addr::new(203, 0, 113, 99)),
-            "mismatched networkIsExpensive=false must fall back to fallback-dns"
-        );
+        probe
+            .check(
+                src_dns_c,
+                dns_dst,
+                &q_c,
+                0,
+                0,
+                ExpectedUdp::DnsA(0x5103, Ipv4Addr::new(203, 0, 113, 99)),
+            )
+            .await;
 
         // Phase D: Clear override -> immediately reverts to native probe (fallback-dns & route reject).
         clear_host_network_attributes_override();
         let src_dns_d = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 47004));
         let q_d = build_dns_a_query(0x5104, "phase-cleared.example");
-        client_io
-            .try_send(&build_udp_packet_with_dscp(src_dns_d, dns_dst, &q_d, 0, 0))
-            .unwrap();
-        let ans_d = recv_udp_echo(&mut client_io, dns_dst, src_dns_d, IO_BOUND)
-            .await
-            .and_then(|wire| parse_dns_a_reply(&wire, 0x5104));
-        assert_eq!(
-            ans_d,
-            Some(Ipv4Addr::new(203, 0, 113, 99)),
-            "cleared host override must revert immediately to native probe"
-        );
+        probe
+            .check(
+                src_dns_d,
+                dns_dst,
+                &q_d,
+                0,
+                0,
+                ExpectedUdp::DnsA(0x5104, Ipv4Addr::new(203, 0, 113, 99)),
+            )
+            .await;
 
         let src_udp_d = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 47104));
-        client_io
-            .try_send(&build_udp_packet_with_dscp(
+        probe
+            .check(
                 src_udp_d,
-                udp_echo.addr,
+                udp_echo.addr(),
                 b"after-clear",
                 0,
                 0,
-            ))
-            .unwrap();
-        assert!(
-            recv_udp_echo(
-                &mut client_io,
-                udp_echo.addr,
-                src_udp_d,
-                Duration::from_millis(250),
+                ExpectedUdp::Reject,
             )
-            .await
-            .is_none(),
-            "cleared host override must stop matching Corp-5G route.rules"
-        );
+            .await;
+        udp_echo.finish_single_echo();
 
         let report = core.stop().await.unwrap();
         assert!(report.cleanup_clean);
