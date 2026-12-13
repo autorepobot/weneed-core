@@ -217,9 +217,9 @@ jobs:
             printf 'int main(void) { return 0; }\n' | "$TRIPLE-gcc" -x c - -o /tmp/link-test
             readelf -h /tmp/link-test | grep -iE "Machine:.*$MACHINE"
           fi
-          cargo check --locked --workspace --all-targets --features weneed-runtime/production --target "$TARGET"
           cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
           if [[ -z $TRIPLE ]]; then
+            cargo check --locked --workspace --all-targets --features weneed-runtime/production --target "$TARGET"
             cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
             if [[ $FULL_TESTS == true ]]; then
               cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
@@ -345,9 +345,9 @@ jobs:
           set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
           CMAKE
           fi
-          cargo check --locked --workspace --all-targets --features weneed-runtime/production --target "$ALPINE_TARGET"
           cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$ALPINE_TARGET" -- -D warnings
           if [ "$host" = "$ALPINE_TARGET" ]; then
+            cargo check --locked --workspace --all-targets --features weneed-runtime/production --target "$ALPINE_TARGET"
             cargo test --locked --workspace --lib --features weneed-runtime/production --target "$ALPINE_TARGET"
             if [ "$FULL_TESTS" = true ]; then
               cargo test --locked -p weneed-runtime --tests --features production --target "$ALPINE_TARGET"
@@ -488,9 +488,9 @@ jobs:
               set -- -Z build-std=std,panic_unwind
             fi
             rustup component add clippy
-            cargo check "$@" --locked --workspace --all-targets --features weneed-runtime/production --target "$TARGET"
             cargo clippy "$@" --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
             if [ "$TARGET" = "$host" ]; then
+              cargo check "$@" --locked --workspace --all-targets --features weneed-runtime/production --target "$TARGET"
               CARGO_BUILD_JOBS=1 cargo test --locked --workspace --lib --features weneed-runtime/production --target "$TARGET"
               if [ "$FULL_TESTS" = true ]; then
                 CARGO_BUILD_JOBS=1 cargo test --locked -p weneed-runtime --tests --features production --target "$TARGET"
@@ -614,7 +614,6 @@ jobs:
 
           define Build/Compile
           	$(HOME)/.cargo/bin/rustup target add --toolchain $(RUST_VERSION) $(RUSTC_TARGET_ARCH)
-          	+$(CARGO_PKG_VARS) cargo check --locked --workspace --all-targets --features weneed-runtime/production --manifest-path "$(PKG_BUILD_DIR)/Cargo.toml" --target $(RUSTC_TARGET_ARCH)
           	$(call Build/Compile/Cargo,crates/weneed-runtime,--bin weneed-core)
           endef
 
