@@ -1,16 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-// D-batch acceptance tests for `CoreHost` integration of the VLESS raw server
-// inbound (feature `experimental-vless-raw-async`).
-//
-// Coverage: explicit topology rules (exactly one VLESS server inbound;
-// mixed client/server and multi-server rejected with typed errors),
-// prepare-time zero socket effects, full Core lifecycle for the plaintext
-// and Reality engines (start, exact session, report coverage, drain to
-// zero), parked-session cancellation with bounded shutdown, and the
-// unchanged defaults (Sync still rejects VLESS server inbounds; the raw
-// client mode is unaffected).
+// Shared VLESS inbound fixtures for the native Core and its control plane.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};

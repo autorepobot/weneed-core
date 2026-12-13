@@ -3,24 +3,23 @@
 
 use std::sync::{Arc, OnceLock};
 
-use weneed_config_adapter::{CoreConfigPlan, OutboundProtocolPlan};
+use weneed_config_adapter::CoreConfigPlan;
 use weneed_routing_core::{DomainName, ResolveError, ResolveQuery, Resolver};
 
 use crate::{ConfiguredDnsResolver, CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork};
 
 use super::plan_raw_and_dispatch::validate_inbound_tags;
-use super::{CorePrepareError, CoreSocksExecutionMode};
+use super::CorePrepareError;
 
 /// Validate protocol feature gates and resource bounds before allocating owners.
 #[allow(
     clippy::too_many_lines,
-    reason = "protocol and inbound mode conflicts are checked together before any preparation effects"
+    reason = "Check all compiled transport capabilities before binding any listener"
 )]
-pub(super) fn select_ws_execution(
+pub(super) fn validate_transports(
     config: &CoreConfigPlan,
-    selected: CoreSocksExecutionMode,
     policy: CoreHostPolicy,
-) -> Result<CoreSocksExecutionMode, CorePrepareError> {
+) -> Result<(), CorePrepareError> {
     if config.tun().is_some() {
         return Err(CorePrepareError::ExternalTunPacketChannelRequired);
     }
@@ -61,85 +60,14 @@ pub(super) fn select_ws_execution(
             weneed_config_adapter::OutboundProtocolPlan::Tuic(_)
         )
     });
-    let has_trojan_inbound = config.inbounds().iter().any(|inbound| inbound.trojan().is_some());
-    let has_trojan_outbound = config.outbounds().iter().any(|outbound| {
-        matches!(
-            outbound.protocol(),
-            weneed_config_adapter::OutboundProtocolPlan::Trojan(_)
-        )
-    });
-    let has_shadowsocks_inbound = config
-        .inbounds()
-        .iter()
-        .any(|inbound| inbound.shadowsocks().is_some());
-    let has_shadowsocks_outbound = config.outbounds().iter().any(|outbound| {
-        matches!(
-            outbound.protocol(),
-            weneed_config_adapter::OutboundProtocolPlan::Shadowsocks(_)
-        )
-    });
-    let has_proxy_outbound = config.is_native()
-        && ((!config.inbounds().is_empty() && config.outbounds().is_empty())
-            || config.outbounds().iter().any(|outbound| match outbound.protocol() {
-                OutboundProtocolPlan::Http(_)
-                | OutboundProtocolPlan::Socks(_)
-                | OutboundProtocolPlan::Wireguard(_) => true,
-                OutboundProtocolPlan::Freedom(freedom) => freedom.proxy_protocol() > 0,
-                _ => false,
-            }));
-    if has_proxy_outbound
-        && selected != CoreSocksExecutionMode::NativeVlessRawExperimental
-    {
-        return Err(CorePrepareError::NativeVlessExecutionModeConflict);
+    if (inbound_anytls || outbound_anytls) && !cfg!(feature = "transport-anytls") {
+        return Err(CorePrepareError::AnyTlsFeatureUnavailable);
     }
-    if inbound_anytls || outbound_anytls {
-        if !cfg!(feature = "transport-anytls") {
-            return Err(CorePrepareError::AnyTlsFeatureUnavailable);
-        }
-        if selected != CoreSocksExecutionMode::NativeVlessRawExperimental
-        {
-            return Err(CorePrepareError::AnyTlsExecutionModeConflict);
-        }
+    if (inbound_hysteria2 || outbound_hysteria2) && !cfg!(feature = "transport-hysteria2") {
+        return Err(CorePrepareError::Hysteria2FeatureUnavailable);
     }
-    if inbound_hysteria2 || outbound_hysteria2 {
-        if !cfg!(feature = "transport-hysteria2") {
-            return Err(CorePrepareError::Hysteria2FeatureUnavailable);
-        }
-        if selected != CoreSocksExecutionMode::NativeVlessRawExperimental
-        {
-            return Err(CorePrepareError::Hysteria2ExecutionModeConflict);
-        }
-    }
-    if inbound_tuic || outbound_tuic {
-        if !cfg!(feature = "transport-tuic") {
-            return Err(CorePrepareError::TuicFeatureUnavailable);
-        }
-        if selected != CoreSocksExecutionMode::NativeVlessRawExperimental
-        {
-            return Err(CorePrepareError::TuicExecutionModeConflict);
-        }
-    }
-    let has_trojan = has_trojan_inbound || has_trojan_outbound;
-    if has_trojan
-        && selected != CoreSocksExecutionMode::NativeVlessRawExperimental
-    {
-        return Err(CorePrepareError::TrojanExecutionModeConflict);
-    }
-    let has_shadowsocks = has_shadowsocks_inbound || has_shadowsocks_outbound;
-    if has_shadowsocks
-        && selected != CoreSocksExecutionMode::NativeVlessRawExperimental
-    {
-        return Err(CorePrepareError::ShadowsocksExecutionModeConflict);
-    }
-    let has_vmess = config.inbounds().iter().any(|inbound| inbound.vmess().is_some())
-        || config
-            .outbounds()
-            .iter()
-            .any(|outbound| matches!(outbound.protocol(), OutboundProtocolPlan::Vmess(_)));
-    if has_vmess
-        && selected != CoreSocksExecutionMode::NativeVlessRawExperimental
-    {
-        return Err(CorePrepareError::VmessExecutionModeConflict);
+    if (inbound_tuic || outbound_tuic) && !cfg!(feature = "transport-tuic") {
+        return Err(CorePrepareError::TuicFeatureUnavailable);
     }
     let inbound_grpc = config.inbounds().iter().any(|inbound| {
         inbound
@@ -252,13 +180,7 @@ pub(super) fn select_ws_execution(
     if (inbound_ws || outbound_ws) && !cfg!(feature = "transport-ws") {
         return Err(CorePrepareError::WebSocketFeatureUnavailable);
     }
-    if selected == CoreSocksExecutionMode::NativeVlessRawServerExperimental
-        && config.outbounds().iter().any(|outbound| matches!(outbound.protocol(), OutboundProtocolPlan::Vless(_)))
-        && config.inbounds().iter().all(|inbound| inbound.vless().is_none())
-    {
-        return Err(CorePrepareError::NativeVlessExecutionModeConflict);
-    }
-    Ok(selected)
+    Ok(())
 }
 
 pub(super) fn validate_core_topology(

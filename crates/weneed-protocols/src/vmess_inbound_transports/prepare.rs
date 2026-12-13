@@ -35,15 +35,30 @@ pub fn prepare_transport_and_security(
         quic_limits,
         false,
         false,
-    )
+    ).map_err(|error| match error {
+        InboundTransportError::Unsupported(reason) => reason,
+        InboundTransportError::Tls(_) => "inbound TLS server configuration failed",
+    })
+}
+
+/// A shared carrier configuration failure before any socket is bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InboundTransportError {
+    Unsupported(&'static str),
+    Tls(crate::raw_tls_config::RawTlsConfigError),
+}
+
+impl From<&'static str> for InboundTransportError {
+    fn from(reason: &'static str) -> Self {
+        Self::Unsupported(reason)
+    }
 }
 
 /// Prepares `VmessInboundTransport` and outer security with explicit Vision and ALPN fallback flags.
 ///
 /// # Errors
 ///
-/// Returns a static error description if transport or security settings are missing, unsupported,
-/// require a disabled feature, or fail TLS/REALITY configuration preparation.
+/// Returns a typed TLS failure or the unsupported carrier configuration.
 #[allow(
     clippy::too_many_lines,
     reason = "transport preparation validates all 8 stream carriers and their security/feature gates cohesively"
@@ -56,7 +71,7 @@ pub fn prepare_transport_and_security_with_options(
     quic_limits: weneed_config_adapter::GeneralQuicLimits,
     has_vision: bool,
     has_alpn_fallback: bool,
-) -> Result<(crate::vmess_inbound::VmessInboundSecurity, VmessInboundTransport), &'static str> {
+) -> Result<(crate::vmess_inbound::VmessInboundSecurity, VmessInboundTransport), InboundTransportError> {
     let Some(stream) = handler.stream() else {
         return Ok((
             crate::vmess_inbound::VmessInboundSecurity::None,
@@ -89,7 +104,7 @@ pub fn prepare_transport_and_security_with_options(
         }
         StreamNetwork::Ws => {
             #[cfg(not(feature = "transport-ws"))]
-            return Err("VMess WS inbound requires transport-ws feature");
+            return Err("VMess WS inbound requires transport-ws feature".into());
             #[cfg(feature = "transport-ws")]
             {
                 let ws_plan = stream.ws().ok_or("VMess WS inbound requires ws settings")?;
@@ -103,7 +118,7 @@ pub fn prepare_transport_and_security_with_options(
         }
         StreamNetwork::HttpUpgrade => {
             #[cfg(not(feature = "transport-httpupgrade"))]
-            return Err("VMess HTTPUpgrade inbound requires transport-httpupgrade feature");
+            return Err("VMess HTTPUpgrade inbound requires transport-httpupgrade feature".into());
             #[cfg(feature = "transport-httpupgrade")]
             {
                 let hu_plan = stream
@@ -116,7 +131,7 @@ pub fn prepare_transport_and_security_with_options(
         }
         StreamNetwork::Http1 | StreamNetwork::H2 => {
             #[cfg(not(feature = "transport-legacy-http"))]
-            return Err("VMess HTTP inbound requires transport-legacy-http feature");
+            return Err("VMess HTTP inbound requires transport-legacy-http feature".into());
             #[cfg(feature = "transport-legacy-http")]
             {
                 let http_plan = stream
@@ -140,14 +155,14 @@ pub fn prepare_transport_and_security_with_options(
         }
         StreamNetwork::Grpc => {
             #[cfg(not(feature = "transport-grpc"))]
-            return Err("VMess gRPC inbound requires transport-grpc feature");
+            return Err("VMess gRPC inbound requires transport-grpc feature".into());
             #[cfg(feature = "transport-grpc")]
             {
                 let grpc_plan = stream
                     .grpc()
                     .ok_or("VMess gRPC inbound requires grpc settings")?;
                 if !policy.grpc().valid() {
-                    return Err("VMess gRPC inbound has invalid policy bounds");
+                    return Err("VMess gRPC inbound has invalid policy bounds".into());
                 }
                 let sec = prepare_h2_security(stream, unix_listen)?;
                 let options = crate::grpc_server::GrpcServerOptions::from_plan(
@@ -167,16 +182,16 @@ pub fn prepare_transport_and_security_with_options(
         }
         StreamNetwork::Mkcp => {
             #[cfg(not(feature = "transport-mkcp"))]
-            return Err("VMess mKCP inbound requires transport-mkcp feature");
+            return Err("VMess mKCP inbound requires transport-mkcp feature".into());
             #[cfg(feature = "transport-mkcp")]
             {
                 if unix_listen {
-                    return Err("VMess Unix listener does not support mKCP");
+                    return Err("VMess Unix listener does not support mKCP".into());
                 }
                 let security =
                     prepare_standard_security(stream, unix_listen, None, has_vision, false)?;
                 if matches!(security, crate::vmess_inbound::VmessInboundSecurity::Reality(_)) {
-                    return Err("VMess mKCP inbound does not support REALITY");
+                    return Err("VMess mKCP inbound does not support REALITY".into());
                 }
                 let mkcp_plan = stream
                     .mkcp()
@@ -193,23 +208,23 @@ pub fn prepare_transport_and_security_with_options(
         }
         StreamNetwork::Quic => {
             #[cfg(not(feature = "transport-quic"))]
-            return Err("VMess QUIC inbound requires transport-quic feature");
+            return Err("VMess QUIC inbound requires transport-quic feature".into());
             #[cfg(feature = "transport-quic")]
             {
                 if unix_listen {
-                    return Err("VMess Unix listener does not support QUIC");
+                    return Err("VMess Unix listener does not support QUIC".into());
                 }
                 let quic_plan = stream
                     .quic()
                     .ok_or("VMess QUIC inbound requires quic settings")?;
                 let StreamSecurityPlan::Tls(tls_plan) = stream.security() else {
-                    return Err("VMess QUIC inbound requires TLS security");
+                    return Err("VMess QUIC inbound requires TLS security".into());
                 };
                 let raw_tls = tls_plan
                     .raw_server()
                     .ok_or("VMess QUIC inbound requires static server TLS certificate")?;
                 let tls = crate::raw_tls_config::prepared_server_with_admission(raw_tls)
-                    .map_err(|_| "VMess QUIC TLS server configuration failed")?;
+                    .map_err(InboundTransportError::Tls)?;
                 Ok((
                     crate::vmess_inbound::VmessInboundSecurity::None,
                     VmessInboundTransport::Quic(Arc::new(VmessQuicInbound {
@@ -224,7 +239,7 @@ pub fn prepare_transport_and_security_with_options(
         }
         StreamNetwork::Xhttp => {
             #[cfg(not(feature = "transport-xhttp"))]
-            return Err("VMess XHTTP inbound requires transport-xhttp feature");
+            return Err("VMess XHTTP inbound requires transport-xhttp feature".into());
             #[cfg(feature = "transport-xhttp")]
             {
                 prepare_xhttp(stream, unix_listen, policy, limits, quic, quic_limits)
@@ -239,7 +254,7 @@ pub(super) fn prepare_standard_security(
     forced_alpn: Option<Vec<Vec<u8>>>,
     has_vision: bool,
     has_alpn_fallback: bool,
-) -> Result<crate::vmess_inbound::VmessInboundSecurity, &'static str> {
+) -> Result<crate::vmess_inbound::VmessInboundSecurity, InboundTransportError> {
     match stream.security() {
         StreamSecurityPlan::None => Ok(crate::vmess_inbound::VmessInboundSecurity::None),
         StreamSecurityPlan::Tls(tls_plan) => {
@@ -247,7 +262,7 @@ pub(super) fn prepare_standard_security(
                 .raw_server()
                 .ok_or("VMess TLS inbound requires server TLS material")?;
             let mut prepared = crate::raw_tls_config::prepared_server_with_admission(raw_tls)
-                .map_err(|_| "VMess TLS server configuration failed")?;
+                .map_err(InboundTransportError::Tls)?;
             if let Some(alpn) = forced_alpn {
                 prepared = prepared.with_alpn(alpn);
             }
@@ -267,7 +282,7 @@ pub(super) fn prepare_standard_security(
             )))
         }
         StreamSecurityPlan::Reality(_) => {
-            Err("VMess inbound REALITY requires server security parameters")
+            Err("VMess inbound REALITY requires server security parameters".into())
         }
     }
 }
@@ -276,7 +291,7 @@ pub(super) fn prepare_standard_security(
 pub(super) fn prepare_h2_security(
     stream: &StreamPlan,
     unix_listen: bool,
-) -> Result<crate::vmess_inbound::VmessInboundSecurity, &'static str> {
+) -> Result<crate::vmess_inbound::VmessInboundSecurity, InboundTransportError> {
     match stream.security() {
         StreamSecurityPlan::None => Ok(crate::vmess_inbound::VmessInboundSecurity::None),
         StreamSecurityPlan::Tls(tls_plan) => {
@@ -284,14 +299,14 @@ pub(super) fn prepare_h2_security(
                 .raw_server()
                 .ok_or("VMess HTTP/2 TLS inbound requires server TLS material")?;
             let prepared = crate::raw_tls_config::prepared_server_with_admission(raw_tls)
-                .map_err(|_| "VMess HTTP/2 TLS server configuration failed")?;
+                .map_err(InboundTransportError::Tls)?;
             if prepared
                 .config
                 .alpn_protocols
                 .iter()
                 .any(|alpn| alpn.as_slice() != b"h2")
             {
-                return Err("VMess HTTP/2 TLS ALPN must select h2");
+                return Err("VMess HTTP/2 TLS ALPN must select h2".into());
             }
             let prepared = prepared.with_alpn(vec![b"h2".to_vec()]);
             Ok(crate::vmess_inbound::VmessInboundSecurity::Tls {
@@ -309,7 +324,7 @@ pub(super) fn prepare_h2_security(
             )))
         }
         StreamSecurityPlan::Reality(_) => {
-            Err("VMess inbound REALITY requires server security parameters")
+            Err("VMess inbound REALITY requires server security parameters".into())
         }
     }
 }
@@ -326,7 +341,7 @@ pub(super) fn prepare_xhttp(
     limits: crate::plain_vless_server::PlainVlessServerPolicy,
     quic: weneed_config_adapter::NativeQuicGeneralPlan,
     quic_limits: weneed_config_adapter::GeneralQuicLimits,
-) -> Result<(crate::vmess_inbound::VmessInboundSecurity, VmessInboundTransport), &'static str> {
+) -> Result<(crate::vmess_inbound::VmessInboundSecurity, VmessInboundTransport), InboundTransportError> {
     use weneed_config_adapter::{NativeXhttpPlan, XhttpHttpVersion, XhttpMode, XhttpVersions};
 
     let handshake = policy.listener().session().establishment_timeout();
@@ -350,11 +365,11 @@ pub(super) fn prepare_xhttp(
     };
     #[cfg(not(feature = "transport-xhttp-h3"))]
     if quic_tls.is_some() {
-        return Err("VMess XHTTP HTTP/3 inbound requires transport-xhttp-h3 feature");
+        return Err("VMess XHTTP HTTP/3 inbound requires transport-xhttp-h3 feature".into());
     }
     let tcp_versions = native_versions.and_then(XhttpVersions::tcp_versions);
     if unix_listen && quic_tls.is_some() && tcp_versions.is_none() {
-        return Err("VMess pure H3 Unix listener does not support HTTP/3");
+        return Err("VMess pure H3 Unix listener does not support HTTP/3".into());
     }
     let allows_h1 = matches!(plan.mode(), XhttpMode::Auto | XhttpMode::PacketUp);
     let options = crate::xhttp_server::Options::new(plan, limits, allows_h1, handshake, drain)?
@@ -366,7 +381,7 @@ pub(super) fn prepare_xhttp(
             .raw_server()
             .ok_or("VMess XHTTP HTTP/3 requires static server TLS certificate")?;
         let base = crate::raw_tls_config::prepared_server_with_admission(raw_tls)
-            .map_err(|_| "VMess XHTTP TLS server configuration failed")?;
+            .map_err(InboundTransportError::Tls)?;
         let mixed = tcp_versions.is_some();
         let memory_budget = crate::connection_budget::current_resource_budgets().map_or_else(
             || crate::quic_shared::QuicMemoryBudget::new(quic_limits.max_memory_bytes),
@@ -444,7 +459,7 @@ pub(super) fn prepare_xhttp(
                         VmessXhttpTcpMode::PlainH1,
                     )
                 } else {
-                    return Err("VMess XHTTP stream-up and stream-one require HTTP/2");
+                    return Err("VMess XHTTP stream-up and stream-one require HTTP/2".into());
                 }
             }
             StreamSecurityPlan::Tls(tls_plan) => {
@@ -452,7 +467,7 @@ pub(super) fn prepare_xhttp(
                     .raw_server()
                     .ok_or("VMess XHTTP TLS requires static server TLS certificate")?;
                 let tls = crate::raw_tls_config::prepared_server_with_admission(raw_tls)
-                    .map_err(|_| "VMess XHTTP TLS server configuration failed")?;
+                    .map_err(InboundTransportError::Tls)?;
                 (
                     crate::vmess_inbound::VmessInboundSecurity::Tls {
                         tls,
@@ -474,7 +489,7 @@ pub(super) fn prepare_xhttp(
                 )
             }
             StreamSecurityPlan::Reality(_) => {
-                return Err("VMess XHTTP inbound requires server REALITY parameters");
+                return Err("VMess XHTTP inbound requires server REALITY parameters".into());
             }
         }
     };

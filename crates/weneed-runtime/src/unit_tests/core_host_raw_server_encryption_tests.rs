@@ -4,7 +4,7 @@
 //! Real dual-Core acceptance for the async VLESS Encryption raw server
 //! engine (feature `experimental-vless-raw-async`): a client Core (SOCKS
 //! inbound + encrypted VLESS raw outbound, `NativeVlessRawExperimental`)
-//! against the actual server Core (`NativeVlessRawServerExperimental`) for
+//! against the actual server Core on the shared native runtime for
 //! both outer combinations (no outer TLS, Reality). Covers client-first,
 //! server-first, SOCKS pipeline preread, exact bidirectional bytes across
 //! records, same-server ticket resumption (first 1-RTT then real 0-RTT),

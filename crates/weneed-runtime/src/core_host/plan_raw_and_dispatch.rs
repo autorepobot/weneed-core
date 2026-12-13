@@ -17,8 +17,6 @@ use crate::config_driven_dns::{ConfiguredNetworkParts, spawn_configured_network_
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::core_host_raw_native::PreparedNativeRawCore;
 #[cfg(feature = "experimental-vless-raw-async")]
-use crate::core_host_raw_server::CoreVlessServerPrepareError;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::dial_detour::PlatformNetworkDetourExt as _;
 use crate::{
     ConfiguredDnsResolver, CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork, PreparedDnsPlan,
@@ -33,7 +31,7 @@ use super::plan_prepare::{
 };
 use super::shared::CoreShared;
 use super::{
-    CoreInstanceBuilder, CoreLifecycleState, CoreOwned, CorePrepareError, CoreSocksExecutionMode,
+    CoreInstanceBuilder, CoreLifecycleState, CoreOwned, CorePrepareError,
     CoreStartFailure, PreparedCorePlan,
 };
 
@@ -81,291 +79,6 @@ pub(super) fn prepare_native_raw_core_plan<R, S>(
     _client: Option<&CoreVlessClientConfig>,
 ) -> Result<PreparedCorePlan, CorePrepareError> {
     Err(CorePrepareError::NativeRawSocksFeatureUnavailable)
-}
-#[cfg(not(feature = "experimental-vless-raw-async"))]
-pub(super) fn prepare_native_vless_server_core_plan<R, S>(
-    _config: &CoreConfigPlan,
-    _resolver: R,
-    _selector: S,
-    _platform: PlatformNetwork,
-    _policy: CoreHostPolicy,
-) -> Result<PreparedCorePlan, CorePrepareError> {
-    Err(CorePrepareError::NativeVlessServerFeatureUnavailable)
-}
-#[cfg(feature = "experimental-vless-raw-async")]
-pub(super) fn prepare_native_vless_server_core_plan<R, S>(
-    config: &CoreConfigPlan,
-    resolver: R,
-    selector: S,
-    platform: PlatformNetwork,
-    policy: CoreHostPolicy,
-) -> Result<PreparedCorePlan, CorePrepareError>
-where
-    R: Resolver + Send + Sync + 'static,
-    S: AddressSelector + Send + Sync + 'static,
-{
-    validate_server_core_network(config, &platform, policy)?;
-    let _dns = prepare_dns_plan_with_remote_and_quic_limits(
-        config.dns(),
-        config.quic(),
-        config.quic_limits(),
-    )
-        .map_err(CorePrepareError::ConfiguredDns)?;
-    if config
-        .dns()
-        .is_some_and(weneed_config_adapter::DnsPlan::is_explicit_config)
-    {
-        return Err(CorePrepareError::ConfiguredDnsOwnerRequired);
-    }
-    let backend = crate::server_resolution::ServerResolutionBackend::legacy(Arc::new(resolver));
-    prepare_server_core_with_backend(config, backend, selector, platform, policy, None, None)
-}
-
-#[cfg(not(feature = "experimental-vless-raw-async"))]
-pub(super) fn prepare_configured_vless_server_core_plan<S>(
-    _config: &CoreConfigPlan,
-    _selector: S,
-    _platform: PlatformNetwork,
-    _policy: CoreHostPolicy,
-    _cert_manager: Option<&mut crate::cert_manager::PreparedCertificateManager>,
-) -> Result<PreparedCorePlan, CorePrepareError> {
-    Err(CorePrepareError::NativeVlessServerFeatureUnavailable)
-}
-
-#[cfg(feature = "experimental-vless-raw-async")]
-pub(super) fn prepare_configured_vless_server_core_plan<S: AddressSelector + Send + Sync + 'static>(
-    config: &CoreConfigPlan,
-    selector: S,
-    platform: PlatformNetwork,
-    policy: CoreHostPolicy,
-    cert_manager: Option<&mut crate::cert_manager::PreparedCertificateManager>,
-) -> Result<PreparedCorePlan, CorePrepareError> {
-    if config.dns().is_none() {
-        if let Some(cm) = cert_manager {
-            cm.bind_network(config, &platform, None, None, None)
-                .map_err(|_| CorePrepareError::CertificateProvider {
-                    reason: "certificate provider outbound detour binding failed",
-                })?;
-        }
-        return prepare_native_vless_server_core_plan(
-            config,
-            NativeNoDnsResolver,
-            selector,
-            platform,
-            policy,
-        );
-    }
-    validate_server_core_network(config, &platform, policy)?;
-    let mut plan = prepare_dns_plan_with_remote_and_quic_limits(
-        config.dns(),
-        config.quic(),
-        config.quic_limits(),
-    )
-        .map_err(CorePrepareError::ConfiguredDns)?;
-    let slot = Arc::new(OnceLock::new());
-    plan.attach_remote_dispatcher_for_config(config, &platform, Some(&slot), None)
-        .map_err(CorePrepareError::ConfiguredDns)?;
-    if !plan.is_effective() {
-        return Err(CorePrepareError::ConfiguredDnsNotEffective);
-    }
-    if configured_network_cancellation_bound() > policy.listener().shutdown_timeout() {
-        return Err(CorePrepareError::ConfiguredDnsCancellationExceedsListener);
-    }
-    platform
-        .validate_coverage(&plan.required_platform_purposes())
-        .map_err(CorePrepareError::ConfiguredDnsPlatformCoverage)?;
-    if let Some(cm) = cert_manager {
-        cm.bind_network(config, &platform, None, Some(Arc::clone(&slot)), None)
-            .map_err(|_| CorePrepareError::CertificateProvider {
-                reason: "certificate provider outbound detour binding failed",
-            })?;
-    }
-    let backend = crate::server_resolution::ServerResolutionBackend::configured(Arc::clone(&slot));
-    let starter = Box::new(ConfiguredCoreNetworkStarter::new(
-        plan,
-        Arc::clone(&slot),
-        config,
-        &platform,
-        policy,
-    )?);
-    prepare_server_core_with_backend(
-        config,
-        backend,
-        selector,
-        platform,
-        policy,
-        Some(starter),
-        Some(slot),
-    )
-}
-
-#[cfg(feature = "experimental-vless-raw-async")]
-pub(super) fn validate_server_core_network(
-    config: &CoreConfigPlan,
-    platform: &PlatformNetwork,
-    policy: CoreHostPolicy,
-) -> Result<(), CorePrepareError> {
-    // The explicit topology rule fires before the generic SOCKS-shaped
-    // topology bound so mixed client/server configurations get the typed
-    // server-mode rejection.
-    let supports_group = config.inbounds().iter().any(|inbound| {
-        inbound.stream().is_some_and(|stream| {
-            cfg!(feature = "transport-ws")
-                && stream.network() == weneed_config_adapter::StreamNetwork::Ws
-                || cfg!(feature = "transport-grpc")
-                    && stream.network() == weneed_config_adapter::StreamNetwork::Grpc
-                || cfg!(feature = "transport-httpupgrade")
-                    && stream.network() == weneed_config_adapter::StreamNetwork::HttpUpgrade
-                || cfg!(feature = "transport-legacy-http") && stream.network().is_legacy_http()
-                || cfg!(feature = "transport-mkcp") && stream.mkcp().is_some()
-                || cfg!(feature = "transport-xhttp") && stream.xhttp().is_some()
-                || cfg!(feature = "transport-quic") && stream.quic().is_some()
-        })
-    });
-    if config.inbounds().len() != 1 && !supports_group {
-        return Err(CorePrepareError::NativeVlessServer(
-            CoreVlessServerPrepareError::InboundCount {
-                count: config.inbounds().len(),
-            },
-        ));
-    }
-    validate_core_topology(config, policy)?;
-    platform
-        .validate_coverage(&[crate::PlatformNetworkPurpose::FreedomTcp])
-        .map_err(|_| {
-            CorePrepareError::NativeVlessServer(CoreVlessServerPrepareError::PlatformCoverage)
-        })?;
-    if config.inbounds().iter().any(|inbound| {
-        inbound
-            .stream()
-            .is_some_and(|stream| stream.network().is_legacy_http() || stream.xhttp().is_some())
-    }) {
-        platform
-            .validate_coverage(&[crate::PlatformNetworkPurpose::FreedomUdp])
-            .map_err(|_| {
-                CorePrepareError::NativeVlessServer(CoreVlessServerPrepareError::PlatformCoverage)
-            })?;
-    }
-    if config.inbounds().iter().any(|inbound| {
-        matches!(
-            inbound
-                .stream()
-                .map(weneed_config_adapter::StreamPlan::security),
-            Some(weneed_config_adapter::StreamSecurityPlan::Reality(_))
-        )
-    }) {
-        platform
-            .validate_coverage(&[crate::PlatformNetworkPurpose::RealityTcp])
-            .map_err(|_| {
-                CorePrepareError::NativeVlessServer(CoreVlessServerPrepareError::PlatformCoverage)
-            })?;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "experimental-vless-raw-async")]
-pub(super) fn prepare_server_core_with_backend<S: AddressSelector + Send + Sync + 'static>(
-    config: &CoreConfigPlan,
-    backend: crate::server_resolution::ServerResolutionBackend,
-    selector: S,
-    platform: PlatformNetwork,
-    policy: CoreHostPolicy,
-    network_starter: Option<Box<dyn CoreNetworkStarter>>,
-    dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
-) -> Result<PreparedCorePlan, CorePrepareError> {
-    let resource_budgets = crate::connection_budget::current_or_new_resource_budgets(config);
-    let _budget_scope =
-        crate::connection_budget::enter_resource_budget_scope(Arc::clone(&resource_budgets));
-    let mut rule_sets = crate::rule_set_manager::PreparedRuleSets::from_config(
-        config,
-        &platform,
-        None,
-        dns_slot.clone(),
-    )
-    .map_err(CorePrepareError::RuleSets)?;
-    let ntp_clock = prepare_ntp_clock(config);
-    let policy_enforcer = Arc::new(crate::PolicyEnforcer::new(
-        config.connection_policy().clone(),
-        Arc::clone(&ntp_clock),
-    ));
-    let log_runtime = log_runtime_for_config(config);
-    let ntp_sync = crate::ntp_sync::PreparedNtpSync::from_config(
-        config,
-        Arc::clone(&ntp_clock),
-        None,
-        &platform,
-        None,
-        dns_slot.clone(),
-    )
-    .map(|p| p.with_log_runtime(Some(Arc::clone(&log_runtime))));
-    let stats = Arc::new(crate::stats_runtime::StatsCollector::from_plan(config.stats()));
-    let route_mode = Arc::new(crate::RouteModeController::from_config(config));
-    let event_bus = crate::api_runtime::current_or_new_event_bus();
-    if let Some(rs) = rule_sets.as_mut() {
-        rs.attach_event_bus(Arc::clone(&event_bus));
-    }
-    let network = Arc::new(
-        crate::server_network::ServerNetwork::new(
-            backend,
-            crate::outbound_group::build_internal_escape_platform(config, &platform),
-            policy.listener().session().establishment_timeout(),
-            policy.connect_poll_interval(),
-        )
-        .with_stream_budget(resource_budgets.streams.clone())
-        .with_resource_budgets(Arc::clone(&resource_budgets))
-        .with_policy_enforcer(Arc::clone(&policy_enforcer))
-        .with_stats(Arc::clone(&stats) as crate::stats_runtime::DynStatsCollector)
-        .with_log_runtime(Arc::clone(&log_runtime))
-        .with_event_bus(Arc::clone(&event_bus)),
-    );
-    let prepared = crate::core_host_raw_server::prepare_vless_server_core(
-        config,
-        NativeNoDnsResolver,
-        selector,
-        policy,
-        Arc::clone(&network),
-    )
-    .map_err(CorePrepareError::NativeVlessServer)?;
-    let api_parts = prepare_core_api_plane(CoreApiPlaneInputs {
-        config,
-        event_bus,
-        stats: Arc::clone(&stats),
-        route_mode: Some(Arc::clone(&route_mode)),
-        outbound_groups: None,
-        ntp_clock: Some(Arc::clone(&ntp_clock)),
-        live_reload: crate::live_reload::current_registry(),
-        policy_enforcer: Some(policy_enforcer),
-        log_runtime: Some(Arc::clone(&log_runtime)),
-        runtimes: CoreApiInboundRuntimes {
-            vless: network.vless_inbounds_snapshot(),
-            ..CoreApiInboundRuntimes::default()
-        },
-    })?;
-    attach_api_ui_network(&api_parts.bridge, config, &platform, None, dns_slot.clone(), None)?;
-    let local_addrs = prepared.local_addrs();
-    let api_addrs = api_parts.server.listener_addrs().to_vec().into_boxed_slice();
-    let shared = Arc::new(
-        CoreShared::new(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
-            .with_stats(stats)
-            .with_event_bus(api_parts.event_bus)
-            .with_resource_budgets(resource_budgets, config.limits()),
-    );
-    shared.install_ntp_clock(Some(Arc::clone(&ntp_clock)));
-    shared.install_route_mode(Some(Arc::clone(&route_mode)));
-    shared.install_api_bridge(Some(api_parts.bridge));
-    shared.set_api_addrs(&api_addrs);
-    let mut plan = PreparedCorePlan::new_empty(platform, policy, shared);
-    (plan.local_addrs, plan.api_addrs, plan.network_starter, plan.rule_sets, plan.dns_slot) =
-        (local_addrs, api_addrs, network_starter, rule_sets, dns_slot);
-    (plan.native_vless_server, plan.state_plan, plan.ntp_clock, plan.ntp_sync) =
-        (Some(prepared), config.state().cloned(), Some(ntp_clock), ntp_sync);
-    (plan.route_mode, plan.log_runtime, plan.api_server, plan.system_proxy) = (
-        Some(route_mode),
-        Some(log_runtime),
-        Some(api_parts.server),
-        config.system_proxy().cloned(),
-    );
-    Ok(plan)
 }
 #[cfg(feature = "experimental-vless-raw-async")]
 struct NativeRawNetworkInputs {
@@ -505,7 +218,7 @@ fn assemble_native_raw_plan(a: NativeRawPlanAssembly<'_>) -> Result<PreparedCore
     let local_addrs = native.bind_addrs().to_vec().into_boxed_slice();
     let api_addrs = api_parts.server.listener_addrs().to_vec().into_boxed_slice();
     let shared = Arc::new(
-        CoreShared::new(CoreSocksExecutionMode::NativeVlessRawExperimental)
+        CoreShared::new()
             .with_stats(native.stats())
             .with_event_bus(api_parts.event_bus)
             .with_resource_budgets(resource_budgets, configured_limits),
@@ -777,7 +490,7 @@ pub(super) fn prepare_inboundless_core_plan(
     )?;
     let api_addrs = api_parts.server.listener_addrs().to_vec().into_boxed_slice();
     let shared = Arc::new(
-        CoreShared::new(CoreSocksExecutionMode::default())
+        CoreShared::new()
             .with_stats(stats)
             .with_event_bus(api_parts.event_bus)
             .with_resource_budgets(resource_budgets, configured_limits),
@@ -809,7 +522,6 @@ impl<R, S> fmt::Debug for CoreInstanceBuilder<R, S> {
         formatter
             .debug_struct("CoreInstanceBuilder")
             .field("state", &CoreLifecycleState::Parsed)
-            .field("socks_execution_mode", &self.socks_execution_mode)
             .field("inbound_count", &self.config.inbounds().len())
             .field("outbound_count", &self.config.outbounds().len())
             .finish_non_exhaustive()

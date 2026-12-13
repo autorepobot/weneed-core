@@ -5,7 +5,7 @@
 use super::{CoreNativeRawSocksObserver, CoreNativeRawSocksSnapshot};
 use super::{
     Arc, CancellationToken, Condvar, ConfiguredNetworkCancellation, CoreLifecycleState,
-    CoreRunReport, CoreSocksExecutionMode, CoreStatus, CoreWaitError, Duration, Instant,
+    CoreRunReport, CoreStatus, CoreWaitError, Duration, Instant,
     JoinHandle, Mutex, MutexGuard, SocketAddr, thread,
 };
 
@@ -14,13 +14,6 @@ pub(super) enum SupervisorJoinState {
     Available(JoinHandle<()>),
     Joining,
     Joined { panicked: bool },
-}
-
-#[cfg(feature = "experimental-vless-raw-async")]
-pub(super) struct VlessInboundCancellation {
-    pub(super) inbound_index: usize,
-    pub(super) cancellation: CancellationToken,
-    pub(super) requested: bool,
 }
 
 pub(super) struct StartupTimeoutWatchdog {
@@ -91,26 +84,17 @@ pub(super) struct CoreSharedState {
     pub(super) shutdown_started_at: Option<Instant>,
     pub(super) network_cancellation: Option<(ConfiguredNetworkCancellation, Duration)>,
     #[cfg(feature = "experimental-vless-raw-async")]
-    pub(super) server_cancellation: Option<CancellationToken>,
-    #[cfg(feature = "experimental-vless-raw-async")]
-    pub(super) vless_inbound_cancellations: Vec<VlessInboundCancellation>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) native_raw_observer: Option<Arc<CoreNativeRawSocksObserver>>,
     #[cfg(feature = "experimental-vless-raw-async")]
-    pub(super) native_vless_server_observer: Vec<(
-        usize,
-        crate::raw_server_async_observe::RawServerAsyncObserver,
-    )>,
+    pub(super) vless: Vec<crate::vless_reports::VlessReportSource>,
     pub(super) report: Option<Arc<CoreRunReport>>,
     pub(super) join: SupervisorJoinState,
     pub(super) owner_alive: bool,
 }
 
 pub(super) struct CoreShared {
-    pub(super) socks_execution_mode: CoreSocksExecutionMode,
     pub(super) cancellation: CancellationToken,
     pub(super) service_cancellation: CancellationToken,
-    pub(super) shutdown_drain: Mutex<Option<Duration>>,
     pub(super) skip_shutdown_drain: std::sync::atomic::AtomicBool,
     pub(super) stats: Arc<crate::stats_runtime::StatsCollector>,
     pub(super) event_bus: Arc<crate::EventBus>,
@@ -137,12 +121,10 @@ pub(super) struct CoreShared {
 }
 
 impl CoreShared {
-    pub(super) fn new(socks_execution_mode: CoreSocksExecutionMode) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            socks_execution_mode,
             cancellation: CancellationToken::new(),
             service_cancellation: CancellationToken::new(),
-            shutdown_drain: Mutex::new(None),
             skip_shutdown_drain: std::sync::atomic::AtomicBool::new(false),
             stats: Arc::new(crate::stats_runtime::StatsCollector::disabled()),
             event_bus: Arc::new(crate::EventBus::new()),
@@ -173,13 +155,9 @@ impl CoreShared {
                 shutdown_started_at: None,
                 network_cancellation: None,
                 #[cfg(feature = "experimental-vless-raw-async")]
-                server_cancellation: None,
-                #[cfg(feature = "experimental-vless-raw-async")]
-                vless_inbound_cancellations: Vec::new(),
-                #[cfg(feature = "experimental-vless-raw-async")]
                 native_raw_observer: None,
                 #[cfg(feature = "experimental-vless-raw-async")]
-                native_vless_server_observer: Vec::new(),
+                vless: Vec::new(),
                 report: None,
                 join: SupervisorJoinState::NotInstalled,
                 owner_alive: true,
@@ -375,7 +353,6 @@ impl CoreShared {
     pub(super) fn status(&self) -> CoreStatus {
         let state = lock_recover(&self.state);
         CoreStatus {
-            socks_execution_mode: self.socks_execution_mode,
             state: state.lifecycle,
             shutdown_requested: state.shutdown_requested,
             terminal_report_available: state.report.is_some(),
@@ -389,45 +366,14 @@ impl CoreShared {
         self.changed.notify_all();
     }
 
-    pub(super) fn set_shutdown_drain(&self, drain: Option<Duration>) {
-        *lock_recover(&self.shutdown_drain) = drain;
-    }
-
-    pub(super) fn effective_shutdown_drain(&self) -> Option<Duration> {
-        if self
-            .skip_shutdown_drain
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return None;
-        }
-        *lock_recover(&self.shutdown_drain)
-    }
-
-    const fn defers_service_cancel_to_supervisor(&self) -> bool {
-        matches!(
-            self.socks_execution_mode,
-            CoreSocksExecutionMode::NativeVlessRawExperimental
-        )
-    }
-
     pub(super) fn skip_shutdown_drain(&self) {
         self.skip_shutdown_drain
             .store(true, std::sync::atomic::Ordering::Release);
         self.changed.notify_all();
-        if self.cancellation.is_cancelled() && !self.defers_service_cancel_to_supervisor() {
-            self.cancel_services();
-        }
     }
 
     pub(super) fn cancel_services(&self) {
         self.service_cancellation.cancel();
-        #[cfg(feature = "experimental-vless-raw-async")]
-        {
-            let server = lock_recover(&self.state).server_cancellation.clone();
-            if let Some(server) = server {
-                server.cancel();
-            }
-        }
     }
 
     pub(super) fn wait_poll_or_shutdown(&self, interval: Duration) {
@@ -451,10 +397,7 @@ impl CoreShared {
                 let snap = obs.snapshot();
                 snap.active > 0 || snap.registry_entries > 0 || snap.raw_io > 0
             })
-            || state
-                .native_vless_server_observer
-                .iter()
-                .any(|(_, obs)| obs.snapshot().active > 0);
+            || state.vless.iter().any(|inbound| inbound.state.raw.snapshot().active > 0);
         #[cfg(not(feature = "experimental-vless-raw-async"))]
         let active = false;
         active
@@ -465,7 +408,9 @@ impl CoreShared {
         let (network_cancellation, cancel_services_now) = {
             let mut state = lock_recover(&self.state);
             let cancel_network_now = state.lifecycle == CoreLifecycleState::Starting;
-            let was_running = state.lifecycle == CoreLifecycleState::Running;
+            // Repeated shutdown requests must not interrupt an ongoing drain.
+            let cancel_services_now = matches!(state.lifecycle,
+                CoreLifecycleState::Starting | CoreLifecycleState::Prepared | CoreLifecycleState::Parsed);
             state.shutdown_requested = true;
             match state.lifecycle {
                 CoreLifecycleState::Starting => {
@@ -482,11 +427,6 @@ impl CoreShared {
                 | CoreLifecycleState::StartFailedRolledBack => {}
             }
             self.changed.notify_all();
-            let cancel_services_now = !was_running
-                || (!self.defers_service_cancel_to_supervisor()
-                    && self
-                        .effective_shutdown_drain()
-                        .is_none_or(|d| d.is_zero()));
             (
                 state
                     .network_cancellation
@@ -532,74 +472,34 @@ impl CoreShared {
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]
-    pub(super) fn install_server_cancellation(&self, cancellation: &CancellationToken) {
-        let cancel_now = {
-            let mut state = lock_recover(&self.state);
-            debug_assert!(state.server_cancellation.is_none());
-            state.server_cancellation = Some(cancellation.clone());
-            state.shutdown_requested || self.cancellation.is_cancelled()
-        };
-        if cancel_now {
-            cancellation.cancel();
-        }
-    }
-
-
-
-    #[cfg(feature = "experimental-vless-raw-async")]
-    pub(super) fn install_native_raw_observer(&self, observer: Arc<CoreNativeRawSocksObserver>) {
+    pub(super) fn install_native_raw_observer(
+        &self,
+        observer: Arc<CoreNativeRawSocksObserver>,
+        vless: Vec<crate::vless_reports::VlessReportSource>,
+    ) {
         let mut state = lock_recover(&self.state);
         debug_assert!(state.native_raw_observer.is_none());
         state.native_raw_observer = Some(observer);
+        state.vless = vless;
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]
-    pub(super) fn install_native_vless_server_observer(
-        &self,
-        observer: Vec<(
-            usize,
-            crate::raw_server_async_observe::RawServerAsyncObserver,
-        )>,
-        cancellations: Vec<(usize, CancellationToken)>,
-    ) {
+    pub(super) fn unexpected_vless_exit(&self) -> Option<usize> {
         let mut state = lock_recover(&self.state);
-        debug_assert!(state.native_vless_server_observer.is_empty());
-        state.native_vless_server_observer = observer;
-        debug_assert!(state.vless_inbound_cancellations.is_empty());
-        state.vless_inbound_cancellations = cancellations
-            .into_iter()
-            .map(|(inbound_index, cancellation)| VlessInboundCancellation {
-                inbound_index,
-                cancellation,
-                requested: false,
-            })
-            .collect();
+        if state.shutdown_requested {
+            return None;
+        }
+        let inbound = state.vless.iter_mut().find(|inbound| {
+            inbound.state.raw.accept_failed_since_start()
+                || (!inbound.stop_requested && inbound.state.stop.is_cancelled())
+        })?;
+        inbound.unexpected_exit = true;
+        Some(inbound.index)
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]
-    pub(super) fn all_vless_inbounds_stop_requested(&self) -> bool {
-        let state = lock_recover(&self.state);
-        !state.vless_inbound_cancellations.is_empty()
-            && state
-                .vless_inbound_cancellations
-                .iter()
-                .all(|inbound| inbound.requested)
-    }
-
-    #[cfg(any(
-        feature = "transport-ws",
-        feature = "transport-grpc",
-        feature = "transport-httpupgrade",
-        feature = "transport-legacy-http",
-        feature = "transport-mkcp",
-        feature = "transport-quic",
-        feature = "transport-xhttp"
-    ))]
-    pub(super) fn vless_inbound_stop_requested(&self, inbound_index: usize) -> bool {
-        lock_recover(&self.state)
-            .vless_inbound_cancellations
-            .iter()
-            .any(|inbound| inbound.inbound_index == inbound_index && inbound.requested)
+    pub(super) fn vless_report(&self) -> Option<crate::VlessServerCoreReport> {
+        crate::vless_reports::VlessReportSource::terminal(&lock_recover(&self.state).vless)
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]

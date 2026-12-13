@@ -89,7 +89,7 @@ impl QuicTransportSnapshot {
         self.connections.saturating_sub(self.retiring_connections)
     }
 
-    #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+    #[cfg(any(feature = "transport-quic", feature = "transport-hysteria2", feature = "transport-tuic"))]
     /// Include the terminal driver and supervisor counts of a pooled transport.
     pub fn include_pool(&mut self, pool: Self) {
         self.connections += pool.connections;

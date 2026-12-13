@@ -172,38 +172,20 @@ impl CoreControl {
         observer.and_then(|observer| observer.vision_observation_snapshot())
     }
 
-    /// Numeric observation of the raw async server engine. `None` means the
-    /// Core has no async server engine (sync engine or a client Core), never
-    /// zero activity. The bounded observer retains no listener, runtime or
-    /// socket ownership and stays readable after shutdown.
+    /// The first VLESS inbound's counters, including after shutdown.
+    /// A Core without VLESS inbounds returns `None`.
     #[cfg(feature = "experimental-vless-raw-async")]
     #[must_use]
     pub fn native_vless_server_snapshot(&self) -> Option<RawServerAsyncSnapshot> {
-        let observer = lock_recover(&self.shared.state)
-            .native_vless_server_observer
-            .first()
-            .cloned();
-        observer.map(|(_, observer)| observer.snapshot())
+        lock_recover(&self.shared.state).vless.first().map(|inbound| inbound.state.raw.snapshot())
     }
 
-    /// Indexed snapshots for independently owned VLESS listeners.
-    #[cfg(any(
-        feature = "transport-ws",
-        feature = "transport-grpc",
-        feature = "transport-httpupgrade",
-        feature = "transport-legacy-http",
-        feature = "transport-mkcp",
-        feature = "transport-quic",
-        feature = "transport-xhttp"
-    ))]
+    /// Indexed snapshots of VLESS inbounds on the shared runtime.
+    #[cfg(feature = "experimental-vless-raw-async")]
     #[must_use]
     pub fn native_vless_server_snapshots(&self) -> Box<[(usize, RawServerAsyncSnapshot)]> {
-        let observers = lock_recover(&self.shared.state)
-            .native_vless_server_observer
-            .clone();
-        observers
-            .into_iter()
-            .map(|(index, observer)| (index, observer.snapshot()))
+        lock_recover(&self.shared.state).vless.iter()
+            .map(|inbound| (inbound.index, inbound.state.raw.snapshot()))
             .collect()
     }
 
@@ -219,15 +201,11 @@ impl CoreControl {
             if state.lifecycle != CoreLifecycleState::Running {
                 return false;
             }
-            let Some(inbound) = state
-                .vless_inbound_cancellations
-                .iter_mut()
-                .find(|inbound| inbound.inbound_index == inbound_index)
-            else {
+            let Some(inbound) = state.vless.iter_mut().find(|inbound| inbound.index == inbound_index) else {
                 return false;
             };
-            inbound.requested = true;
-            inbound.cancellation.clone()
+            inbound.stop_requested = true;
+            inbound.state.stop.clone()
         };
         cancellation.cancel();
         true

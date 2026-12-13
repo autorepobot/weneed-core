@@ -4,7 +4,7 @@
 //! Vision×Encryption and mixed-user sessions on the
 //! actual shared async server engine (feature `experimental-vless-raw-async`).
 //! A client Core (SOCKS inbound + Vision×Encryption raw outbound) drives the
-//! server Core (`NativeVlessRawServerExperimental`) for both outer
+//! server Core on the shared native runtime for both outer
 //! combinations with canned real-shaped TLS1.3 records. The async snapshot
 //! must prove the actual engine and the inner-Encryption Direct commits; the
 //! Reality outer-TLS Direct counters must stay zero (the inner transition

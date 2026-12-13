@@ -39,8 +39,6 @@ fn maintainer_trojan_config_selects_its_supported_executor() {
     let policy =
         CoreHostPolicy::new(1, listener, poll, poll, std::time::Duration::from_secs(15))
             .unwrap();
-    let selected = select_ws_execution(&config, CoreSocksExecutionMode::NativeVlessRawExperimental, policy).unwrap();
-    println!("MAINTAINER Trojan default configuration selects {selected:?}");
     let prepared = CoreInstanceBuilder::new(
         config,
         NoDns,
@@ -49,14 +47,6 @@ fn maintainer_trojan_config_selects_its_supported_executor() {
         policy,
     )
     .prepare();
-    match &prepared {
-        Ok(plan) => println!(
-            "MAINTAINER default Core prepare=Ok, mode={:?}",
-            plan.status().socks_execution_mode()
-        ),
-        Err(error) => println!("MAINTAINER default Core prepare=Err({error:?})"),
-    }
-
     let explicit = CoreInstanceBuilder::new(
         weneed_config_adapter::parse_native_config_json(json).unwrap(),
         NoDns,
@@ -66,10 +56,6 @@ fn maintainer_trojan_config_selects_its_supported_executor() {
     )
     .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare();
-    println!(
-        "MAINTAINER explicit native Core prepare successful={}",
-        explicit.is_ok()
-    );
     if cfg!(feature = "experimental-vless-raw-async") {
         assert!(prepared.is_ok(), "default Trojan prepare must succeed");
         assert!(
@@ -86,14 +72,4 @@ fn maintainer_trojan_config_selects_its_supported_executor() {
             Err(CorePrepareError::NativeRawSocksFeatureUnavailable)
         ));
     }
-    assert_eq!(
-        selected,
-        CoreSocksExecutionMode::NativeVlessRawExperimental,
-        "A normal Trojan config must select the only executor that implements its outbound"
-    );
-    let config = weneed_config_adapter::parse_native_config_json(json).unwrap();
-    assert!(matches!(
-        select_ws_execution(&config, CoreSocksExecutionMode::NativeVlessRawServerExperimental, policy),
-        Err(CorePrepareError::TrojanExecutionModeConflict)
-    ));
 }

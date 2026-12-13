@@ -594,7 +594,12 @@ impl PreparedNativeRawCore {
                     &bundle.ntp_clock,
                     &bundle.portal_registry,
                 )
-                .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
+                .map_err(|error| match error {
+                    crate::vmess_inbound_transports::InboundTransportError::Tls(cause) =>
+                        CoreNativeRawSocksPrepareError::InboundTls(cause),
+                    crate::vmess_inbound_transports::InboundTransportError::Unsupported(reason) =>
+                        CoreNativeRawSocksPrepareError::Unsupported(reason),
+                })?,
             )),
             #[cfg(feature = "transport-anytls")]
             PreSlot::AnyTls => crate::sni_router::PreparedInboundSlot::AnyTls(Arc::new(
@@ -824,6 +829,16 @@ impl PreparedNativeRawCore {
 
     pub(crate) fn reverse_pool_digests(&self) -> &[[u8; 32]] {
         &self.reverse_pool_digests
+    }
+
+    pub(crate) fn vless_reports(&self) -> Vec<crate::vless_reports::VlessReportSource> {
+        self.slots.iter().enumerate().filter_map(|(index, slot)| {
+            if let crate::sni_router::PreparedInboundSlot::Vless(inbound) = slot {
+                Some(crate::vless_reports::VlessReportSource::new(index, inbound))
+            } else {
+                None
+            }
+        }).collect()
     }
 
     pub(crate) fn vless_inbounds_snapshot(

@@ -1087,7 +1087,7 @@ fn vless_live_users_redaction_and_immediate_kick() {
             PlatformNetworkCoverage::all(),
         );
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
+            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .map(|p| (p, lc))
     };

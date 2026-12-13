@@ -184,7 +184,7 @@ impl Mixed {
             network(),
             group_policy(),
         )
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
+        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
         assert!(

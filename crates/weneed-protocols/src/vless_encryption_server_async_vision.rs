@@ -28,9 +28,9 @@ const RELAY_POLL_BYTES: usize = 64 * 1024;
 
 /// Metadata only. Declared before the direction futures, so reverse local
 /// drop order samples after their final IO/drop.
-struct DirectOutcome {
-    control: EncryptionDirectControl,
-    observer: RawServerAsyncObserver,
+pub(crate) struct DirectOutcome {
+    pub(crate) control: EncryptionDirectControl,
+    pub(crate) observer: RawServerAsyncObserver,
 }
 
 impl Drop for DirectOutcome {

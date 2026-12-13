@@ -387,7 +387,6 @@ fn server_tls12_rejection(directory: &Path, material: &Material) -> Result<(), S
 #[derive(Clone, Copy)]
 enum ExpectedPrepare {
     ClientBody,
-    ServerBody,
     Mixed,
     Mux,
     ClientMaterial(RawTlsConfigError),
@@ -405,16 +404,10 @@ impl ExpectedPrepare {
                 )),
             )
             | (
-                Self::ServerBody,
-                CorePrepareError::NativeVlessServer(CoreVlessServerPrepareError::Tls(
-                    "ordinary TLS raw requires empty VLESS flow and decryption=none",
-                )),
-            )
-            | (
                 Self::Mixed,
-                CorePrepareError::NativeVlessServer(CoreVlessServerPrepareError::InboundCount {
-                    count: 2,
-                }),
+                CorePrepareError::TooManyInbounds {
+                    count: 2, limit: 1,
+                },
             )
             | (
                 Self::Mux,
@@ -433,7 +426,7 @@ impl ExpectedPrepare {
             )
             | (
                 Self::ServerMaterial(expected),
-                CorePrepareError::NativeVlessServer(CoreVlessServerPrepareError::TlsConfig(actual)),
+                CorePrepareError::NativeRawSocks(CoreNativeRawSocksPrepareError::InboundTls(actual)),
             ) => expected == *actual,
             _ => false,
         }
@@ -488,7 +481,7 @@ fn configure_prepare_case(
             }
             config["inbound"][0]["security"]["settings"]["certificates"][0]["keyFile"] =
                 json!(missing);
-            ExpectedPrepare::ServerBody
+            ExpectedPrepare::ServerMaterial(RawTlsConfigError::MaterialRead)
         }
         "prepare-mixed-inbounds" => {
             config["inbound"].as_array_mut().ok_or("inbound list missing")?.push(
@@ -570,7 +563,7 @@ fn configure_prepare_case(
 fn prepare_rejection(directory: &Path, material: &Material, selected: &str) -> Result<(), String> {
     let (client_reservation, client_address) = listener()?;
     let (server_reservation, server_address) = listener()?;
-    let (config, server, expected) = configure_prepare_case(
+    let (config, _server, expected) = configure_prepare_case(
         directory,
         material,
         selected,
@@ -583,18 +576,12 @@ fn prepare_rejection(directory: &Path, material: &Material, selected: &str) -> R
         PlatformNetworkCoverage::all(),
     );
     let plan = parse_native_config_json(&config.to_string()).map_err(err)?;
-    let mode = if server {
-        CoreSocksExecutionMode::NativeVlessRawServerExperimental
-    } else {
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    };
     let prepared = ConfiguredCoreInstanceBuilder::new(
         plan,
         FirstAddress,
         platform.clone(),
         policy(),
     )
-    .with_socks_execution_mode(mode)
     .prepare();
     let failure = match prepared {
         Ok(prepared) => {

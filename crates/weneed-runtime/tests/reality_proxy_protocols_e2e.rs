@@ -40,7 +40,7 @@ use weneed_reality_server::{RealityServerAuthenticator, RealityServerPolicy};
 use weneed_routing_core::FirstAddress;
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
-    CoreSocksExecutionMode, GrpcCorePolicy, GrpcResponsePolicy, PlatformNetwork,
+    GrpcCorePolicy, GrpcResponsePolicy, PlatformNetwork,
     PlatformNetworkCoverage, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
 
@@ -153,18 +153,13 @@ fn test_policy() -> CoreHostPolicy {
         })
 }
 
-fn start_core_default_client(cfg_json: &str, dir: &Path) -> CoreInstance {
-    start_core_with_mode(cfg_json, dir, CoreSocksExecutionMode::NativeVlessRawExperimental)
-}
-
-fn start_core_with_mode(cfg_json: &str, dir: &Path, mode: CoreSocksExecutionMode) -> CoreInstance {
+fn start_native_core(cfg_json: &str, dir: &Path) -> CoreInstance {
     let plan = load_core_config_json_at(cfg_json, dir).unwrap();
     let platform = PlatformNetwork::new(
         Arc::new(AllowAllSocketPolicy),
         PlatformNetworkCoverage::all(),
     );
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-        .with_socks_execution_mode(mode)
         .prepare()
         .unwrap()
         .start()
@@ -939,8 +934,8 @@ fn http_socks_mixed_and_ws_hu_http_reality_e2e() {
             }],
             "route": {"final": "socks-real-out"}
         });
-        let srv = start_core_default_client(&srv_cfg.to_string(), &dir.0);
-        let cli = start_core_default_client(&cli_cfg.to_string(), &dir.0);
+        let srv = start_native_core(&srv_cfg.to_string(), &dir.0);
+        let cli = start_native_core(&cli_cfg.to_string(), &dir.0);
         let payload = b"d32b-socks-over-reality";
         assert_eq!(socks5_tcp_echo_retry(cli_port, echo.port, payload), payload);
         camo.assert_offers(&[b"h2", b"http/1.1"]);
@@ -979,8 +974,8 @@ fn http_socks_mixed_and_ws_hu_http_reality_e2e() {
             }],
             "route": {"final": "http-real-out"}
         });
-        let srv = start_core_default_client(&srv_cfg.to_string(), &dir.0);
-        let cli = start_core_default_client(&cli_cfg.to_string(), &dir.0);
+        let srv = start_native_core(&srv_cfg.to_string(), &dir.0);
+        let cli = start_native_core(&cli_cfg.to_string(), &dir.0);
         let payload = b"d32b-http-over-reality";
         assert_eq!(socks5_tcp_echo_retry(cli_port, echo.port, payload), payload);
         camo.assert_offers(&[b"http/1.1"]);
@@ -1044,8 +1039,8 @@ fn http_socks_mixed_and_ws_hu_http_reality_e2e() {
                 "final": "to-mixed-socks"
             }
         });
-        let srv = start_core_default_client(&srv_cfg.to_string(), &dir.0);
-        let cli = start_core_default_client(&cli_cfg.to_string(), &dir.0);
+        let srv = start_native_core(&srv_cfg.to_string(), &dir.0);
+        let cli = start_native_core(&cli_cfg.to_string(), &dir.0);
         let p_s = b"d32b-mixed-socks";
         let p_h = b"d32b-mixed-http";
         assert_eq!(socks5_tcp_echo_retry(cli_socks_port, echo.port, p_s), p_s);
@@ -1091,7 +1086,7 @@ fn http_socks_mixed_and_ws_hu_http_reality_e2e() {
             "outbound": [{"tag": "direct", "protocol": "direct"}],
             "route": {"final": "direct"}
         });
-        let srv = start_core_default_client(&srv_cfg.to_string(), &dir.0);
+        let srv = start_native_core(&srv_cfg.to_string(), &dir.0);
 
         for (sub_idx, cli_tr) in cli_trs.into_iter().enumerate() {
             let cli_port = free_v4_port();
@@ -1113,7 +1108,7 @@ fn http_socks_mixed_and_ws_hu_http_reality_e2e() {
                 }],
                 "route": {"final": "vless-out"}
             });
-            let cli = start_core_default_client(&cli_cfg.to_string(), &dir.0);
+            let cli = start_native_core(&cli_cfg.to_string(), &dir.0);
             let payload = format!("d32b-{name}-{sub_idx}").into_bytes();
             assert_eq!(socks5_tcp_echo_retry(cli_port, echo.port, &payload), payload);
             if matches!(cli_tr["settings"]["httpVersion"].as_str(), Some("h2" | "auto")) {
@@ -1154,7 +1149,7 @@ fn reality_proxy_protocol_v1_and_v2_e2e() {
             "outbound": [{"tag": "direct", "protocol": "direct"}],
             "route": {"final": "direct"}
         });
-        let srv = start_core_default_client(&srv_cfg.to_string(), &dir.0);
+        let srv = start_native_core(&srv_cfg.to_string(), &dir.0);
         let resp = tls_fallback_http_get(
             SocketAddr::from((Ipv4Addr::LOCALHOST, srv_port)),
             pki.ca_der.clone(),
@@ -1190,7 +1185,7 @@ fn reality_proxy_protocol_v1_and_v2_e2e() {
             "outbound": [{"tag": "direct", "protocol": "direct"}],
             "route": {"final": "direct"}
         });
-        let srv = start_core_default_client(&srv_cfg.to_string(), &dir.0);
+        let srv = start_native_core(&srv_cfg.to_string(), &dir.0);
         let resp = tls_fallback_http_get(
             SocketAddr::from((Ipv4Addr::LOCALHOST, srv_port)),
             pki.ca_der.clone(),
@@ -1239,7 +1234,7 @@ fn reality_fallback_limits_and_detour_e2e() {
             "outbound": [{"tag": "direct", "protocol": "direct"}],
             "route": {"final": "direct"}
         });
-        let srv = start_core_default_client(&srv_cfg.to_string(), &dir.0);
+        let srv = start_native_core(&srv_cfg.to_string(), &dir.0);
         // Warm up until listener accepts TLS, then measure the rate-limited transfer.
         let deadline = Instant::now() + Duration::from_secs(6);
         let started = loop {
@@ -1281,7 +1276,7 @@ fn reality_fallback_limits_and_detour_e2e() {
             "outbound": [{"tag": "direct", "protocol": "direct"}],
             "route": {"final": "direct"}
         });
-        let hop_srv = start_core_default_client(&hop_cfg.to_string(), &dir.0);
+        let hop_srv = start_native_core(&hop_cfg.to_string(), &dir.0);
         wait_for_listener_alive(&hop_srv);
 
         let srv_port = free_v4_port();
@@ -1300,7 +1295,7 @@ fn reality_fallback_limits_and_detour_e2e() {
             ],
             "route": {"final": "direct"}
         });
-        let srv = start_core_default_client(&srv_cfg.to_string(), &dir.0);
+        let srv = start_native_core(&srv_cfg.to_string(), &dir.0);
         let resp = tls_fallback_http_get(
             SocketAddr::from((Ipv4Addr::LOCALHOST, srv_port)),
             pki.ca_der.clone(),
@@ -1354,7 +1349,7 @@ fn reality_client_spider_x_and_general_trust_anti_mitm_e2e() {
             }],
             "route": {"final": "vless-out"}
         });
-        let cli = start_core_default_client(&cli_cfg.to_string(), &dir.0);
+        let cli = start_native_core(&cli_cfg.to_string(), &dir.0);
         wait_for_listener_alive(&cli);
         let res = socks5_tcp_echo(cli_port, Ipv4Addr::LOCALHOST, echo.port, b"probe");
         assert!(res.is_err(), "unauthenticated camouflage server must not succeed");
@@ -1395,7 +1390,7 @@ fn reality_client_spider_x_and_general_trust_anti_mitm_e2e() {
             }],
             "route": {"final": "vless-out"}
         });
-        let cli = start_core_default_client(&cli_cfg.to_string(), &dir.0);
+        let cli = start_native_core(&cli_cfg.to_string(), &dir.0);
         wait_for_listener_alive(&cli);
         let res = socks5_tcp_echo(cli_port, Ipv4Addr::LOCALHOST, echo.port, b"probe");
         assert!(res.is_err(), "fallback crawl still terminates proxy dial cleanly");
@@ -1447,7 +1442,7 @@ fn reality_client_spider_x_and_general_trust_anti_mitm_e2e() {
             }],
             "route": {"final": "vless-out"}
         });
-        let cli = start_core_default_client(&cli_cfg.to_string(), &dir.0);
+        let cli = start_native_core(&cli_cfg.to_string(), &dir.0);
         wait_for_listener_alive(&cli);
         let started = Instant::now();
         let res = socks5_tcp_echo(cli_port, Ipv4Addr::LOCALHOST, echo.port, b"probe");
@@ -1503,7 +1498,7 @@ fn reality_client_spider_x_and_general_trust_anti_mitm_e2e() {
             }],
             "route": {"final": "vless-out"}
         });
-        let cli = start_core_default_client(&cli_cfg.to_string(), &dir.0);
+        let cli = start_native_core(&cli_cfg.to_string(), &dir.0);
         wait_for_listener_alive(&cli);
         let started = Instant::now();
         let res = socks5_tcp_echo(cli_port, Ipv4Addr::LOCALHOST, echo.port, b"probe");

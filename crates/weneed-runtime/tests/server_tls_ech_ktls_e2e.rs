@@ -28,7 +28,7 @@ use weneed_reality_server::{RealityServerAuthenticator, RealityServerPolicy};
 use weneed_routing_core::FirstAddress;
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
-    CoreSocksExecutionMode, CoreVlessClientConfig, GrpcCorePolicy, GrpcResponsePolicy,
+    CoreVlessClientConfig, GrpcCorePolicy, GrpcResponsePolicy,
     PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy, SocksListenerPolicy,
     SocksSessionPolicy,
 };
@@ -178,18 +178,12 @@ fn test_policy() -> CoreHostPolicy {
 
 fn start_core(cfg_json: &str, dir: &Path) -> CoreInstance {
     let plan = load_core_config_json_at(cfg_json, dir).unwrap();
-    let mode = if plan.inbounds().iter().any(|i| i.vless().is_some()) {
-        CoreSocksExecutionMode::NativeVlessRawServerExperimental
-    } else {
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    };
     let platform = PlatformNetwork::new(
         Arc::new(AllowAllSocketPolicy),
         PlatformNetworkCoverage::all(),
     );
     let client_cfg = CoreVlessClientConfig::standard(None).unwrap();
     let prepared = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-        .with_socks_execution_mode(mode)
         .with_vless_client(client_cfg)
         .prepare()
         .unwrap();

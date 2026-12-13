@@ -559,7 +559,7 @@ fn linux_dd_tls_none_dual_core_directional_halfcloses() {
         let mut client = CoreOwner::start(&client_config, false, &material_dir)?;
         mode(
             &server,
-            CoreSocksExecutionMode::NativeVlessRawServerExperimental,
+            CoreSocksExecutionMode::NativeVlessRawExperimental,
         );
         mode(&client, CoreSocksExecutionMode::NativeVlessRawExperimental);
         let outcomes = [
@@ -604,7 +604,7 @@ fn linux_dd_reality_none_and_vision_dual_core_directional_halfcloses() {
                 let mut client = CoreOwner::start(&client_config, false, &material_dir)?;
                 mode(
                     &server,
-                    CoreSocksExecutionMode::NativeVlessRawServerExperimental,
+                    CoreSocksExecutionMode::NativeVlessRawExperimental,
                 );
                 mode(&client, CoreSocksExecutionMode::NativeVlessRawExperimental);
                 let outcomes = [
@@ -674,7 +674,7 @@ fn linux_dd_reality_mixed_users_overlap_exact_and_shutdown() {
             ];
             mode(
                 &server,
-                CoreSocksExecutionMode::NativeVlessRawServerExperimental,
+                CoreSocksExecutionMode::NativeVlessRawExperimental,
             );
             let mut peers = Vec::new();
             let mut sockets = Vec::new();

@@ -51,11 +51,6 @@ pub enum CoreStartFailure {
     NativeRawSocks {
         kind: io::ErrorKind,
     },
-    /// The VLESS raw server inbound failed to bind or start.
-    #[cfg(feature = "experimental-vless-raw-async")]
-    NativeVlessServer {
-        kind: io::ErrorKind,
-    },
     /// Starting Windows self-built Wintun driver/network lifecycle failed.
     #[cfg(all(windows, feature = "tun-tcp"))]
     WindowsTun {
@@ -156,11 +151,6 @@ impl fmt::Display for CoreStartFailure {
             Self::NativeRawSocks { kind } => {
                 write!(formatter, "Core native raw SOCKS startup failed: {kind:?}")
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
-            Self::NativeVlessServer { kind } => write!(
-                formatter,
-                "Core native VLESS server startup failed: {kind:?}"
-            ),
             #[cfg(all(windows, feature = "tun-tcp"))]
             Self::WindowsTun { kind } => {
                 write!(formatter, "Core Windows TUN startup failed: {kind:?}")
@@ -248,8 +238,6 @@ impl Error for CoreStartFailure {
             Self::ResourceReload { source } => Some(source),
             Self::StateStore { source } => Some(source),
             Self::Api { source } => Some(source),
-            #[cfg(feature = "experimental-vless-raw-async")]
-            Self::NativeVlessServer { .. } => None,
             #[cfg(all(windows, feature = "tun-tcp"))]
             Self::WindowsTun { .. } => None,
             #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
@@ -280,9 +268,8 @@ impl Error for CoreStartFailure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoreRuntimeFailure {
     NativeRawSocksExited,
-    /// The VLESS raw server inbound exited before authoritative Core shutdown.
-    #[cfg(feature = "experimental-vless-raw-async")]
-    NativeVlessServerExited,
+    /// A native inbound listener failed independently of the Core shutdown.
+    NativeInboundExited { inbound_index: usize },
     /// The Windows self-built Wintun owner exited before authoritative Core shutdown.
     #[cfg(all(windows, feature = "tun-tcp"))]
     WindowsTunExited,
@@ -316,10 +303,6 @@ pub enum CoreCleanupFailure {
     },
     NativeRawSocksCleanup,
     NativeRawSocksShutdownPanicked,
-    /// VLESS raw server serve failed fatally or its cleanup invariant failed.
-    NativeVlessServerCleanup,
-    /// VLESS raw server shutdown panicked under its retained cleanup authority.
-    NativeVlessServerShutdownPanicked,
     /// Windows Wintun teardown or OS network recovery left residual state.
     #[cfg(all(windows, feature = "tun-tcp"))]
     WindowsTunCleanup,
@@ -362,7 +345,6 @@ pub enum CoreCleanupFailure {
 /// Immutable cached terminal report returned to every Core waiter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CoreRunReport {
-    pub(super) socks_execution_mode: CoreSocksExecutionMode,
     pub(super) terminal_state: CoreLifecycleState,
     pub(super) start_failure: Option<CoreStartFailure>,
     pub(super) runtime_failure: Option<CoreRuntimeFailure>,
@@ -384,7 +366,7 @@ impl CoreRunReport {
     /// Return the explicit mode used by this Core generation.
     #[must_use]
     pub const fn socks_execution_mode(&self) -> CoreSocksExecutionMode {
-        self.socks_execution_mode
+        CoreSocksExecutionMode::NativeVlessRawExperimental
     }
     /// Return the immutable terminal lifecycle phase.
     #[must_use]
@@ -473,7 +455,6 @@ impl CoreRunReport {
 /// Lock-bounded public status snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CoreStatus {
-    pub(super) socks_execution_mode: CoreSocksExecutionMode,
     pub(super) state: CoreLifecycleState,
     pub(super) shutdown_requested: bool,
     pub(super) terminal_report_available: bool,
@@ -483,7 +464,7 @@ impl CoreStatus {
     /// Return the selected execution mode; runtime failures never change it.
     #[must_use]
     pub const fn socks_execution_mode(self) -> CoreSocksExecutionMode {
-        self.socks_execution_mode
+        CoreSocksExecutionMode::NativeVlessRawExperimental
     }
     /// Return the current lifecycle phase.
     #[must_use]

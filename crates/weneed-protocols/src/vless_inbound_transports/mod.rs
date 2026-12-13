@@ -11,6 +11,8 @@
 //! live account control, pure-TCP `fallbacks[]`, and post-auth Vision TLS 1.3 gating.
 
 mod listener;
+mod observation;
+pub use observation::VlessInboundState;
 mod carriers;
 mod protocol_tcp;
 mod udp;

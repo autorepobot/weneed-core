@@ -31,8 +31,6 @@ use crate::core_host_raw_native::{
     NativeRawCoreService,
 };
 #[cfg(feature = "experimental-vless-raw-async")]
-use crate::core_host_raw_server::{CoreVlessServerPrepareError, VlessServerCoreService};
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::raw_server_async_observe::RawServerAsyncSnapshot;
 use crate::{
     ConfigDrivenDnsCapabilityError, ConfiguredNetworkOwnerFailure,
@@ -52,8 +50,6 @@ pub enum CoreSocksExecutionMode {
     /// Run proxy inbounds on the shared Tokio runtime.
     #[default]
     NativeVlessRawExperimental,
-    /// Explicit config-driven VLESS server inbound.
-    NativeVlessRawServerExperimental,
 }
 
 /// Public lifecycle phase for one Core Host generation.
@@ -79,35 +75,17 @@ pub enum CoreLifecycleState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CorePrepareError {
     NativeRawSocksFeatureUnavailable,
-    /// Trojan only executes on the shared native raw client owner.
-    TrojanExecutionModeConflict,
-    /// Shadowsocks only executes on the shared native raw client owner.
-    ShadowsocksExecutionModeConflict,
-    /// `VMess` only executes on the native raw TCP owner.
-    VmessExecutionModeConflict,
     /// Explicit WS configuration requires its production transport module.
     WebSocketFeatureUnavailable,
-    WebSocketExecutionModeConflict,
     HttpUpgradeFeatureUnavailable,
-    HttpUpgradeExecutionModeConflict,
     MkcpFeatureUnavailable,
-    MkcpExecutionModeConflict,
     QuicFeatureUnavailable,
-    QuicExecutionModeConflict,
     AnyTlsFeatureUnavailable,
-    AnyTlsExecutionModeConflict,
     Hysteria2FeatureUnavailable,
-    Hysteria2ExecutionModeConflict,
     TuicFeatureUnavailable,
-    TuicExecutionModeConflict,
     GrpcFeatureUnavailable,
-    GrpcExecutionModeConflict,
     LegacyHttpFeatureUnavailable,
-    LegacyHttpExecutionModeConflict,
     XhttpInboundFeatureUnavailable,
-    XhttpInboundExecutionModeConflict,
-    XhttpH3OutboundExecutionModeConflict,
-    NativeVlessExecutionModeConflict,
     ExternalTunPacketChannelRequired,
     #[cfg(all(windows, feature = "tun-tcp"))]
     WindowsTun(&'static str),
@@ -129,13 +107,8 @@ pub enum CorePrepareError {
     ApiPipeDaclUnavailable,
     CertificateProvider { reason: &'static str },
     GrpcConfiguration(&'static str),
-    /// The VLESS raw server engine requires experimental-vless-raw-async.
-    NativeVlessServerFeatureUnavailable,
     #[cfg(feature = "experimental-vless-raw-async")]
     NativeRawSocks(CoreNativeRawSocksPrepareError),
-    /// The VLESS raw server inbound failed validation at prepare.
-    #[cfg(feature = "experimental-vless-raw-async")]
-    NativeVlessServer(CoreVlessServerPrepareError),
     /// A runnable Core requires at least one inbound.
     NoInbounds,
     /// The configured inbound count exceeds local policy.
@@ -193,15 +166,6 @@ impl fmt::Display for CorePrepareError {
             Self::NativeRawSocksFeatureUnavailable => {
                 formatter.write_str("native raw SOCKS requires experimental-vless-raw-async")
             }
-            Self::TrojanExecutionModeConflict => {
-                formatter.write_str("Trojan requires the native raw client execution mode")
-            }
-            Self::ShadowsocksExecutionModeConflict => {
-                formatter.write_str("Shadowsocks requires the native raw client execution mode")
-            }
-            Self::VmessExecutionModeConflict => {
-                formatter.write_str("VMess requires the native raw TCP execution mode")
-            }
             Self::WebSocketFeatureUnavailable => {
                 formatter.write_str("WebSocket requires transport-ws")
             }
@@ -210,48 +174,24 @@ impl fmt::Display for CorePrepareError {
             }
             Self::MkcpFeatureUnavailable => formatter.write_str("mKCP requires transport-mkcp"),
             Self::QuicFeatureUnavailable => formatter.write_str("QUIC transport requires transport-quic"),
-            Self::QuicExecutionModeConflict => formatter.write_str("QUIC transport requires the native VLESS execution mode"),
-            Self::MkcpExecutionModeConflict => {
-                formatter.write_str("mKCP requires native VLESS execution")
-            }
             Self::AnyTlsFeatureUnavailable => {
                 formatter.write_str("AnyTLS requires transport-anytls")
             }
-            Self::AnyTlsExecutionModeConflict => formatter.write_str(
-                "AnyTLS outbound conflicts with the selected Core execution mode or inbound role",
-            ),
             Self::Hysteria2FeatureUnavailable => {
                 formatter.write_str("Hysteria 2 requires transport-hysteria2")
             }
-            Self::Hysteria2ExecutionModeConflict => formatter.write_str(
-                "Hysteria 2 conflicts with the selected Core execution mode or inbound role",
-            ),
             Self::TuicFeatureUnavailable => {
                 formatter.write_str("TUIC requires transport-tuic")
             }
-            Self::TuicExecutionModeConflict => formatter.write_str(
-                "TUIC conflicts with the selected Core execution mode or inbound role",
-            ),
             Self::GrpcFeatureUnavailable => {
                 formatter.write_str("streamSettings.grpcSettings requires transport-grpc")
             }
             Self::LegacyHttpFeatureUnavailable => {
                 formatter.write_str("legacy HTTP requires transport-legacy-http")
             }
-            Self::LegacyHttpExecutionModeConflict => formatter
-                .write_str("legacy HTTP requires the native VLESS client or server execution mode"),
             Self::XhttpInboundFeatureUnavailable => {
                 formatter.write_str("XHTTP inbound requires transport-xhttp")
             }
-            Self::XhttpInboundExecutionModeConflict => {
-                formatter.write_str("XHTTP inbound requires the native VLESS server execution mode")
-            }
-            Self::XhttpH3OutboundExecutionModeConflict => {
-                formatter.write_str("XHTTP/H3 outbound requires the native VLESS execution mode")
-            }
-            Self::NativeVlessExecutionModeConflict => formatter.write_str(
-                "native VLESS requires the matching raw client or server execution mode",
-            ),
             Self::ExternalTunPacketChannelRequired => formatter
                 .write_str("native TUN requires a host-supplied packet channel in this build"),
             #[cfg(all(windows, feature = "tun-tcp"))]
@@ -278,19 +218,7 @@ impl fmt::Display for CorePrepareError {
             Self::NetworkNamespace(reason) => {
                 write!(formatter, "Linux network namespace check failed: {reason}")
             }
-            Self::GrpcExecutionModeConflict => formatter.write_str(
-                "streamSettings.grpcSettings conflicts with the selected Core execution mode",
-            ),
             Self::GrpcConfiguration(reason) => write!(formatter, "CoreHostPolicy.grpc: {reason}"),
-            Self::WebSocketExecutionModeConflict => {
-                formatter.write_str("explicit execution mode conflicts with configured WS role")
-            }
-            Self::HttpUpgradeExecutionModeConflict => formatter
-                .write_str("explicit execution mode conflicts with configured HTTPUpgrade role"),
-            Self::NativeVlessServerFeatureUnavailable => formatter
-                .write_str("native VLESS server inbound requires experimental-vless-raw-async"),
-            #[cfg(feature = "experimental-vless-raw-async")]
-            Self::NativeVlessServer(error) => error.fmt(formatter),
             #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeRawSocks(error) => error.fmt(formatter),
             Self::NoInbounds => formatter.write_str("Core requires at least one inbound"),
@@ -342,8 +270,6 @@ impl Error for CorePrepareError {
         match self {
             #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeRawSocks(error) => Some(error),
-            #[cfg(feature = "experimental-vless-raw-async")]
-            Self::NativeVlessServer(error) => Some(error),
             Self::ConfiguredDns(error) => Some(error),
             Self::DnsInboundTls { error, .. } => Some(error),
             Self::TlsTrust(error) => Some(error),
@@ -365,36 +291,20 @@ impl Error for CorePrepareError {
             Self::CertificateProvider { .. }
             | Self::ApiPipeDaclUnavailable
             | Self::NativeRawSocksFeatureUnavailable
-            | Self::TrojanExecutionModeConflict
-            | Self::ShadowsocksExecutionModeConflict
-            | Self::VmessExecutionModeConflict
             | Self::WebSocketFeatureUnavailable
-            | Self::WebSocketExecutionModeConflict
             | Self::HttpUpgradeFeatureUnavailable
-            | Self::HttpUpgradeExecutionModeConflict
             | Self::MkcpFeatureUnavailable
-            | Self::MkcpExecutionModeConflict
             | Self::QuicFeatureUnavailable
-            | Self::QuicExecutionModeConflict
             | Self::AnyTlsFeatureUnavailable
-            | Self::AnyTlsExecutionModeConflict
             | Self::Hysteria2FeatureUnavailable
-            | Self::Hysteria2ExecutionModeConflict
             | Self::TuicFeatureUnavailable
-            | Self::TuicExecutionModeConflict
             | Self::GrpcFeatureUnavailable
-            | Self::GrpcExecutionModeConflict
             | Self::LegacyHttpFeatureUnavailable
-            | Self::LegacyHttpExecutionModeConflict
             | Self::XhttpInboundFeatureUnavailable
-            | Self::XhttpInboundExecutionModeConflict
-            | Self::XhttpH3OutboundExecutionModeConflict
-            | Self::NativeVlessExecutionModeConflict
             | Self::ExternalTunPacketChannelRequired
             | Self::DnsQuicFeatureUnavailable
             | Self::DnsHttp3FeatureUnavailable
             | Self::GrpcConfiguration(_)
-            | Self::NativeVlessServerFeatureUnavailable
             | Self::NoInbounds
             | Self::TooManyInbounds { .. }
             | Self::EmptyInboundTag { .. }
@@ -459,14 +369,8 @@ pub use reports::{
     CoreCleanupFailure, CoreRunReport, CoreRuntimeFailure, CoreStartError,
     CoreStartFailure, CoreStatus, CoreVlessEndpointStartFailure, CoreWaitError, DrainOutcome,
 };
-#[cfg(test)]
-use plan_prepare::select_ws_execution;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
-use plan_raw_and_dispatch::EmptyCoreDispatcherReportSource;
 use plan_raw_and_dispatch::DispatcherReportSource;
 use shared::{CoreShared, lock_recover, wait_recover};
-#[cfg(test)]
-use supervisor::fail_start;
 use supervisor::{
     CoreStartGate, CoreSupervisorSpawner, CoreSupervisorTask,
     push_cleanup_failure,

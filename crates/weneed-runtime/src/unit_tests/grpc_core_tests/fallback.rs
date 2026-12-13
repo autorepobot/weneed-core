@@ -212,7 +212,7 @@ fn grpc_core_reality_transparent_tls_fallback_remains_active_after_core_establis
     let plan = parse_native_config_json(&value.to_string()).unwrap();
     let prepared =
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform(), server_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
+            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .unwrap();
     drop(listener);

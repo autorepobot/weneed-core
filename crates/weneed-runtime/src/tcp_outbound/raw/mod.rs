@@ -67,6 +67,7 @@ pub enum CoreNativeRawSocksPrepareError {
         count: usize,
         limit: usize,
     },
+    InboundTls(crate::RawTlsConfigError),
     Dispatcher(TcpDispatcherBuildError),
     Endpoint(VlessRawPrepareError),
     VmessEndpoint(VmessRawPrepareError),

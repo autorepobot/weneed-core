@@ -226,13 +226,10 @@ impl CoreOwner {
                 .with(PlatformNetworkPurpose::DnsTcp),
         );
         let plan = parse_native_config_json(&config.to_string()).map_err(err)?;
-        let mode = if server {
-            CoreSocksExecutionMode::NativeVlessRawServerExperimental
-        } else {
-            CoreSocksExecutionMode::NativeVlessRawExperimental
-        };
+        if server != plan.inbounds().iter().any(|inbound| inbound.vless().is_some()) {
+            return Err("unexpected VLESS fixture role".into());
+        }
         let prepared = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, policy())
-            .with_socks_execution_mode(mode)
             .prepare()
             .map_err(err)?;
         let core = prepared.start().map_err(err)?;

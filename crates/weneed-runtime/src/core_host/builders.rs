@@ -15,12 +15,12 @@ use crate::{
 };
 
 use super::plan_prepare::{
-    NativeNoDnsResolver, select_ws_execution, validate_core_topology,
+    NativeNoDnsResolver, validate_transports, validate_core_topology,
 };
 use super::plan_raw_and_dispatch::{
     ConfiguredCoreNetworkStarter, InboundlessCorePlanInputs, DeferredConfiguredResolver,
-    NoopCoreNetworkStarter, prepare_configured_vless_server_core_plan, prepare_inboundless_core_plan,
-    prepare_native_raw_core_plan, prepare_native_vless_server_core_plan,
+    NoopCoreNetworkStarter, prepare_inboundless_core_plan,
+    prepare_native_raw_core_plan,
 };
 #[cfg(feature = "experimental-vless-raw-async")]
 use super::plan_raw_and_dispatch::prepare_configured_raw_core_plan;
@@ -134,7 +134,6 @@ pub struct CoreInstanceBuilder<R, S> {
     pub(super) platform: PlatformNetwork,
     pub(super) policy: CoreHostPolicy,
     pub(super) vless_client: Option<CoreVlessClientConfig>,
-    pub(super) socks_execution_mode: CoreSocksExecutionMode,
     pub(super) network_notifications: Option<Arc<dyn crate::NetworkChangeSource>>,
     #[cfg(all(windows, feature = "tun-tcp"))]
     pub(super) windows_tun: Option<crate::WindowsSystemTunOptions>,
@@ -165,7 +164,6 @@ impl<R, S> CoreInstanceBuilder<R, S> {
             platform,
             policy,
             vless_client: None,
-            socks_execution_mode: CoreSocksExecutionMode::NativeVlessRawExperimental,
             network_notifications: None,
             #[cfg(all(windows, feature = "tun-tcp"))]
             windows_tun: None,
@@ -187,11 +185,9 @@ impl<R, S> CoreInstanceBuilder<R, S> {
         self
     }
 
-    /// Select an execution mode explicitly; preparation checks its feature and
-    /// capabilities before any owner or socket can exist.
+    /// Compatibility setter for callers that explicitly select the native runtime.
     #[must_use]
-    pub const fn with_socks_execution_mode(mut self, mode: CoreSocksExecutionMode) -> Self {
-        self.socks_execution_mode = mode;
+    pub const fn with_socks_execution_mode(self, CoreSocksExecutionMode::NativeVlessRawExperimental: CoreSocksExecutionMode) -> Self {
         self
     }
 
@@ -481,7 +477,6 @@ where
             platform,
             policy,
             vless_client,
-            socks_execution_mode,
             network_notifications: _,
             #[cfg(all(windows, feature = "tun-tcp"))]
             windows_tun: _,
@@ -498,10 +493,10 @@ where
         if !config.dns_inbounds().is_empty() {
             return Err(CorePrepareError::ConfiguredDnsOwnerRequired);
         }
-        let socks_execution_mode = select_ws_execution(&config, socks_execution_mode, policy)?;
+        validate_transports(&config, policy)?;
         let platform = prepare_outbound_socket_budget(&config, platform);
         bind_cert_manager_network(cert_manager, &config, &platform, vless_client.as_ref(), None)?;
-        if socks_execution_mode == CoreSocksExecutionMode::NativeVlessRawExperimental && needs_proxy_runtime(&config) {
+        if needs_proxy_runtime(&config) {
             return prepare_native_raw_core_plan(
                 config,
                 resolver,
@@ -509,11 +504,6 @@ where
                 platform,
                 policy,
                 vless_client.as_ref(),
-            );
-        }
-        if socks_execution_mode == CoreSocksExecutionMode::NativeVlessRawServerExperimental {
-            return prepare_native_vless_server_core_plan(
-                &config, resolver, selector, platform, policy,
             );
         }
         validate_core_topology(&config, policy)?;
@@ -608,7 +598,6 @@ pub struct ConfiguredCoreInstanceBuilder<S> {
     pub(super) platform: PlatformNetwork,
     pub(super) policy: CoreHostPolicy,
     pub(super) vless_client: Option<CoreVlessClientConfig>,
-    pub(super) socks_execution_mode: CoreSocksExecutionMode,
     pub(super) network_notifications: Option<Arc<dyn crate::NetworkChangeSource>>,
     #[cfg(all(windows, feature = "tun-tcp"))]
     pub(super) windows_tun: Option<crate::WindowsSystemTunOptions>,
@@ -637,7 +626,6 @@ impl<S> ConfiguredCoreInstanceBuilder<S> {
             platform,
             policy,
             vless_client: None,
-            socks_execution_mode: CoreSocksExecutionMode::NativeVlessRawExperimental,
             network_notifications: None,
             #[cfg(all(windows, feature = "tun-tcp"))]
             windows_tun: None,
@@ -659,11 +647,9 @@ impl<S> ConfiguredCoreInstanceBuilder<S> {
         self
     }
 
-    /// Select the same explicit execution policy as the injected-resolver
-    /// builder. Native preparation precedes configured-DNS owner preparation.
+    /// Compatibility setter for callers that explicitly select the native runtime.
     #[must_use]
-    pub const fn with_socks_execution_mode(mut self, mode: CoreSocksExecutionMode) -> Self {
-        self.socks_execution_mode = mode;
+    pub const fn with_socks_execution_mode(self, CoreSocksExecutionMode::NativeVlessRawExperimental: CoreSocksExecutionMode) -> Self {
         self
     }
 
@@ -818,7 +804,6 @@ where
             platform,
             policy,
             vless_client,
-            socks_execution_mode,
             network_notifications: _,
             #[cfg(all(windows, feature = "tun-tcp"))]
             windows_tun: _,
@@ -832,9 +817,9 @@ where
             freebsd_tun: _,
         } = self;
         let policy = policy.with_config_limits(&config);
-        let socks_execution_mode = select_ws_execution(&config, socks_execution_mode, policy)?;
+        validate_transports(&config, policy)?;
         let platform = prepare_outbound_socket_budget(&config, platform);
-        if socks_execution_mode == CoreSocksExecutionMode::NativeVlessRawExperimental && needs_proxy_runtime(&config) {
+        if needs_proxy_runtime(&config) {
             #[cfg(feature = "experimental-vless-raw-async")]
             return prepare_configured_raw_core_plan(
                 config,
@@ -862,15 +847,6 @@ where
                     vless_client.as_ref(),
                 );
             }
-        }
-        if socks_execution_mode == CoreSocksExecutionMode::NativeVlessRawServerExperimental {
-            return prepare_configured_vless_server_core_plan(
-                &config,
-                selector,
-                platform,
-                policy,
-                Some(cert_manager),
-            );
         }
         prepare_configured_inboundless_plan(config, platform, policy, vless_client, cert_manager)
     }

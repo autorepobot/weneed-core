@@ -105,7 +105,7 @@ pub(super) fn start_client(value: &Value, listener: TcpListener) -> CoreInstance
 pub(super) fn start_server(value: &Value, listener: TcpListener) -> CoreInstance {
     let plan = parse_native_config_json(&value.to_string()).unwrap();
     let prepared = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform(), policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
+        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
     assert!(prepared.control().native_vless_server_snapshot().is_none());

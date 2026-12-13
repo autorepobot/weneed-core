@@ -14,7 +14,6 @@ use weneed_reality_server_flight::CancellationToken;
 
 use crate::connection_budget::StreamBudget;
 use crate::encryption_direct::EncryptionDirectControl;
-use crate::encryption_server_async_buffer::EncryptionServerBufferState;
 use crate::native_socks_transport::{
     NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady,
 };
@@ -135,7 +134,15 @@ where
 {
     let io: BoxVlessCarrierIo = Box::new(crate::trojan_inbound::AutoFlushIo::new(io));
     Box::pin(async move {
-        serve_vless_protocol_io_inner::<D, O>(io, meta, ctx, report, handshake_guard).await
+        let state = &ctx.prepared.state;
+        let result = serve_vless_protocol_io_inner::<D, O>(io, meta, ctx, report, handshake_guard).await;
+        // Raw REALITY has an additional authenticated boundary and TLS EOF facts.
+        if !ctx.prepared.is_pure_tcp || !matches!(ctx.prepared.security, crate::vmess_inbound::VmessInboundSecurity::Reality(_)) {
+            state.observe_result(&result);
+        }
+        state.raw.application_bytes_read_add(report.counters.uplink.committed_bytes);
+        state.raw.application_bytes_accepted_add(report.counters.downlink.committed_bytes);
+        result
     })
 }
 
@@ -337,13 +344,13 @@ where
     let peer_ip = endpoint_ctx.verified_client_ip();
 
     if let Some(server_enc) = prepared.runtime.server_encryption() {
-        let enc_buffers = EncryptionServerBufferState::new();
-        let (established, _mode) = match encryption_server_handshake(
+        let enc_buffers = prepared.state.raw.encryption_buffers();
+        let (established, mode) = match encryption_server_handshake(
             &mut io,
             server_enc,
             Some(deadline),
             cancellation,
-            &enc_buffers,
+            enc_buffers,
         )
         .await
         {
@@ -356,19 +363,25 @@ where
                 drop(handshake_guard);
                 let kind = match err {
                     ServerEncryptionHandshakeError::Io(e) => e.kind(),
-                    ServerEncryptionHandshakeError::Handshake(_) => io::ErrorKind::InvalidData,
+                    ServerEncryptionHandshakeError::Handshake(error) => {
+                        if !matches!(prepared.security, crate::vmess_inbound::VmessInboundSecurity::Reality(_)) {
+                            prepared.state.raw.record_handshake_cause(error.to_string());
+                        }
+                        io::ErrorKind::InvalidData
+                    }
                 };
                 return Err(handshake_read_err(kind));
             }
         };
-        let mut halves = split_encrypted_session(io, established, &enc_buffers)
+        prepared.state.raw.record_encryption_handshake(mode);
+        let mut halves = split_encrypted_session(io, established, enc_buffers)
             .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::Internal))?;
         let decrypted = match read_encrypted_request_with_options(
             &mut halves.reader,
             &prepared.runtime,
             Some(deadline),
             cancellation,
-            &enc_buffers,
+            enc_buffers,
             prepared.udp_relay,
             true,
         )
@@ -1126,6 +1139,7 @@ where
     let stream_permit = streams
         .reserve()
         .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;
+    let _dispatch = prepared.state.raw.dispatch_started();
     let outcome = tokio::select! {
         biased;
         () = cancellation.cancelled() => Err(TcpDispatchError::Cancelled),
@@ -1203,6 +1217,7 @@ where
     let at = Instant::now();
     observer.observe(AsyncSocksSessionEvent::UploadReady, at);
     report.observe(AsyncSocksSessionEvent::UploadReady, at, admitted_at);
+    prepared.state.raw.sessions_started();
     let selected_outbound = session.selected_outbound_index();
     let user_policy_name = auth.account_control.policy.as_deref();
     let stream_timeouts = dispatcher
@@ -1313,7 +1328,7 @@ where
     }
 
     match send_encrypted_response(&mut writer, req_dec, Some(deadline), cancellation).await {
-        Ok(()) => {}
+        Ok(()) => prepared.state.raw.vless_response_flushed(),
         Err(_) if cancellation.is_cancelled() => {
             return Ok(observe_cancel(report, observer, admitted_at));
         }
@@ -1324,6 +1339,10 @@ where
 
     if is_vision {
         let enc_ctrl = EncryptionDirectControl::default();
+        let _outcome = crate::vless_encryption_server_async_vision::DirectOutcome {
+            control: enc_ctrl.clone(),
+            observer: prepared.state.raw.clone(),
+        };
         reader.install_direct_control(enc_ctrl.clone());
         writer.install_direct_control(enc_ctrl.clone());
         let io_stream = VisionMuxCarrierIo::new_vless_tcp(
@@ -1514,8 +1533,13 @@ where
         return Ok(observe_cancel(report, observer, admitted_at));
     }
 
+    prepared.state.raw.vless_response_flushed();
     let (mut rd, mut wr) = tokio::io::split(stream);
     if is_vision {
+        let _outcome = reality_direct.as_ref().map(|control| crate::reality_server_async_app::DirectOutcome {
+            control: control.clone(),
+            observer: prepared.state.raw.clone(),
+        });
         let direct_ctrl = if prepared.is_pure_tcp {
             reality_direct
         } else {

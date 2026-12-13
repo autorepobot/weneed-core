@@ -24,7 +24,7 @@ use super::{
     ConfiguredCoreInstanceBuilder, CoreControl, CoreHostPolicy, CoreHostPolicyError,
     CoreInstanceBuilder, CoreLifecycleState, CorePrepareError, CoreSocksExecutionMode,
     CoreStartFailure, CoreSupervisorSpawner, CoreSupervisorTask, CoreVlessClientConfig,
-    CoreWaitError, PreparedCorePlan, select_ws_execution,
+    CoreWaitError, PreparedCorePlan,
 };
 
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -345,29 +345,6 @@ fn vmess_config(addrs: &[SocketAddr], tags: &[&str]) -> CoreConfigPlan {
     )
 }
 
-#[test]
-fn vmess_sync_default_selects_native_raw_and_rejects_other_explicit_modes() {
-    let listener = "127.0.0.1:1080".parse().unwrap();
-    let config = vmess_config(&[listener], &["local"]);
-    assert_eq!(
-        select_ws_execution(&config, CoreSocksExecutionMode::NativeVlessRawExperimental, core_policy()).unwrap(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
-    assert_eq!(
-        select_ws_execution(
-            &config,
-            CoreSocksExecutionMode::NativeVlessRawExperimental,
-            core_policy()
-        )
-        .unwrap(),
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
-    assert_eq!(
-        select_ws_execution(&config, CoreSocksExecutionMode::NativeVlessRawServerExperimental, core_policy()).unwrap_err(),
-        CorePrepareError::VmessExecutionModeConflict
-    );
-}
-
 #[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 fn complete_vmess_prepare_selects_native_raw_without_dns_or_socket_effects() {
@@ -622,7 +599,7 @@ fn browser_tls_core_prepares_native_h1_h2_from_formal_json() {
 #[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 fn native_rollback_preserves_the_first_authoritative_shutdown_instant() {
-    let shared = CoreShared::new(CoreSocksExecutionMode::NativeVlessRawExperimental);
+    let shared = CoreShared::new();
     let first = Instant::now();
     let later = first + Duration::from_millis(10);
     shared.observe_native_rollback_start(later);

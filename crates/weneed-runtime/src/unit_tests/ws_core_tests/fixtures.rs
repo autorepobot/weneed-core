@@ -545,7 +545,7 @@ pub(super) fn start_server(
     // No explicit execution override: selecting WS in formal configuration
     // must choose the shared WS server engine at the default public entry.
     let prepared = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform(), policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
+        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap();
     assert_eq!(prepared.control().native_vless_server_snapshot(), None);
@@ -565,7 +565,7 @@ pub(super) fn start_client_value(value: &Value) -> CoreInstance {
 pub(super) fn start_server_value(value: &Value) -> CoreInstance {
     let plan = parse_native_config_json(&value.to_string()).unwrap();
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform(), policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
+        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap()
         .start()
@@ -1343,7 +1343,7 @@ fn finish_server_with_peer(
     );
     assert_eq!(
         report.socks_execution_mode(),
-        CoreSocksExecutionMode::NativeVlessRawServerExperimental
+        CoreSocksExecutionMode::NativeVlessRawExperimental
     );
     assert!(report.cleanup_failures().is_empty(), "{report:?}");
     assert!(!report.shutdown_bound_exceeded(), "{report:?}");

@@ -501,7 +501,7 @@ fn notification_same_core_raw_reality_and_grpc_preserve_old_flows_reuse_parent_a
         platform(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
+    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .unwrap();
     drop(raw_reservation);

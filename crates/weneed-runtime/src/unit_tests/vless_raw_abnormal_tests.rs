@@ -452,7 +452,7 @@ fn start_server(observation: SocketAddr) -> Result<CoreInstance, String> {
         platform,
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
+    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .map_err(failure)?;
     drop(reservation);

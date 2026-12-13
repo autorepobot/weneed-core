@@ -89,7 +89,7 @@ fn raw_server(value: &Value, listener: TcpListener) -> CoreInstance {
         platform(),
         policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
+    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare()
     .unwrap();
     drop(listener);

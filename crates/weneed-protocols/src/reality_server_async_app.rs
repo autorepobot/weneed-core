@@ -40,6 +40,7 @@ use crate::vless_encryption_server_async::{
 };
 #[path = "reality_server_async_vision.rs"]
 mod vision;
+pub(crate) use vision::DirectOutcome;
 #[cfg(any(test, feature = "test-support"))]
 pub use vision::relay_reality_vision;
 #[cfg(feature = "transport-xhttp")]

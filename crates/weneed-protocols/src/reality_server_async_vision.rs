@@ -29,9 +29,9 @@ const RELAY_POLL_BYTES: usize = 64 * 1024;
 
 /// Metadata only. Declared before the split IO owners and their direction
 /// futures, so reverse local drop order samples after their final IO/drop.
-struct DirectOutcome {
-    control: RealityDirectControl,
-    observer: RawServerAsyncObserver,
+pub(crate) struct DirectOutcome {
+    pub(crate) control: RealityDirectControl,
+    pub(crate) observer: RawServerAsyncObserver,
 }
 
 impl Drop for DirectOutcome {

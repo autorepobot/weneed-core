@@ -16,7 +16,7 @@ use super::{AddressSelector, CorePrepareError, CoreVlessClientConfig, Resolver};
 use super::SocketAddr;
 #[cfg(all(any(windows, unix), feature = "tun-tcp"))]
 use super::{
-    Arc, CoreConfigPlan, CoreHostPolicy, CoreShared, CoreSocksExecutionMode, PlatformNetwork,
+    Arc, CoreConfigPlan, CoreHostPolicy, CoreShared, PlatformNetwork,
     PreparedCorePlan,
 };
 use super::{ConfiguredCoreInstanceBuilder, CoreLifecycleState, fmt};
@@ -94,7 +94,7 @@ where
     })?;
     let ntp_clock = out.live_reload.ntp_clock();
     let shared = Arc::new(
-        CoreShared::new(CoreSocksExecutionMode::NativeVlessRawExperimental)
+        CoreShared::new()
             .with_stats(out.host_meta.stats)
             .with_event_bus(out.event_bus)
             .with_resource_budgets(out.resource_budgets, out.configured_limits),
@@ -145,7 +145,7 @@ pub(super) fn assemble_unix_system_tun_plan(
 ) -> PreparedCorePlan {
     let ntp_clock = meta.live_reload.ntp_clock();
     let shared = Arc::new(
-        CoreShared::new(CoreSocksExecutionMode::NativeVlessRawExperimental)
+        CoreShared::new()
             .with_stats(meta.stats)
             .with_event_bus(meta.event_bus)
             .with_resource_budgets(meta.resource_budgets, meta.configured_limits),
@@ -448,7 +448,6 @@ impl<S> fmt::Debug for ConfiguredCoreInstanceBuilder<S> {
         formatter
             .debug_struct("ConfiguredCoreInstanceBuilder")
             .field("state", &CoreLifecycleState::Parsed)
-            .field("socks_execution_mode", &self.socks_execution_mode)
             .field("inbound_count", &self.config.inbounds().len())
             .field("outbound_count", &self.config.outbounds().len())
             .finish_non_exhaustive()
@@ -462,7 +461,7 @@ mod tun_ntp_tests {
 
     use super::CoreShared;
     use crate::{
-        AllowAllSocketPolicy, CoreHostPolicy, CoreSocksExecutionMode, PlatformNetwork,
+        AllowAllSocketPolicy, CoreHostPolicy, PlatformNetwork,
         PlatformNetworkCoverage, PreparedCorePlan, SocksHandshakePolicy, SocksListenerPolicy,
         SocksSessionPolicy,
     };
@@ -493,9 +492,7 @@ mod tun_ntp_tests {
                 .unwrap();
         next_live.set_ntp_enabled(true);
         let next_clock = next_live.ntp_clock();
-        let shared = Arc::new(CoreShared::new(
-            CoreSocksExecutionMode::NativeVlessRawExperimental,
-        ));
+        let shared = Arc::new(CoreShared::new());
         shared.install_ntp_clock(Some(Arc::clone(&next_clock)));
         shared.set_live_reload(Arc::clone(&next_live));
         let mut candidate = PreparedCorePlan::new_empty(platform, policy, Arc::clone(&shared));

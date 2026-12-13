@@ -61,6 +61,7 @@ pub(super) const HEADER_READ_CHUNK_BYTES: usize = 1024;
 
 #[derive(Clone)]
 pub struct PreparedVlessInbound {
+    pub state: Arc<super::VlessInboundState>,
     pub tag: Box<str>,
     pub identity: Arc<InboundIdentity>,
     pub runtime: Arc<VlessInboundRuntime>,
@@ -79,7 +80,7 @@ impl PreparedVlessInbound {
     /// Prepares one validated VLESS inbound handler and its outer security/transport stack.
     ///
     /// # Errors
-    /// Returns a static error description if the inbound plan, runtime, security, or transport is invalid.
+    /// Returns a typed TLS or transport configuration failure for this inbound.
     pub fn prepare(
         handler: &InboundHandlerPlan,
         policy: crate::CoreHostPolicy,
@@ -87,7 +88,7 @@ impl PreparedVlessInbound {
         quic_limits: weneed_config_adapter::GeneralQuicLimits,
         ntp_clock: &Arc<NtpClock>,
         portal_registry: &Arc<PortalRegistry>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, crate::vmess_inbound_transports::InboundTransportError> {
         let vless_plan = handler.vless().ok_or("expected validated VLESS inbound plan")?;
         let runtime = VlessInboundRuntime::from_plan(vless_plan)
             .map_err(|_| "VLESS inbound runtime configuration failed")?
@@ -119,6 +120,7 @@ impl PreparedVlessInbound {
             .stream()
             .is_none_or(|s| s.network() == StreamNetwork::Tcp && s.tcp_header().is_none());
         Ok(Self {
+            state: Arc::new(super::VlessInboundState::new(policy, &transport)),
             tag,
             identity,
             runtime: Arc::new(runtime),
@@ -143,7 +145,13 @@ impl PreparedVlessInbound {
         params: &crate::inbound_reality::InboundRealityStartParams<'_>,
     ) -> io::Result<Option<RealityCpuOwner>> {
         match &self.security {
-            VmessInboundSecurity::Reality(slot) => slot.start(params),
+            VmessInboundSecurity::Reality(slot) => {
+                let cpu = slot.start(params)?;
+                if let Some(live) = slot.get() {
+                    self.state.raw.install_reality(live.reality_observer.clone());
+                }
+                Ok(cpu)
+            }
             VmessInboundSecurity::None | VmessInboundSecurity::Tls { .. } => Ok(None),
         }
     }
@@ -322,6 +330,8 @@ where
                     if cancellation.is_cancelled() {
                         return Ok(observe_cancel(report, observer, admitted_at));
                     }
+                    prepared.state.raw.handshake_failure(err.to_string());
+                    prepared.state.raw.tls_handshake_failure();
                     return Err(handshake_read_err(err.kind()));
                 }
             };
@@ -347,7 +357,15 @@ where
                 return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
             }
             let alpn = tls_stream.negotiated_server_alpn().map(<[u8]>::to_vec);
-            if validate_tls_transport_alpn(&prepared.transport, alpn.as_deref()).is_err() {
+            if let Err(reason) = validate_tls_transport_alpn(&prepared.transport, alpn.as_deref()) {
+                #[cfg(feature = "transport-grpc")]
+                let reason = if matches!(prepared.transport, VmessInboundTransport::Grpc { .. }) {
+                    "gRPC requires TLS1.3 and h2 ALPN"
+                } else {
+                    reason
+                };
+                prepared.state.raw.tls_handshake_failure();
+                prepared.state.raw.handshake_failure(reason.into());
                 drop(handshake_guard);
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
             }
@@ -355,6 +373,8 @@ where
                 crate::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             let outer_is_tls13 =
                 tls_stream.negotiated_protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
+            prepared.state.raw.tls_handshake_completed_with_version(outer_is_tls13);
+            prepared.state.raw.record_alpn(alpn.as_deref());
             let conn_sni = tls_stream
                 .requested_server_name()
                 .unwrap_or_default()
@@ -399,21 +419,40 @@ where
                 Arc::clone(&live.network),
                 live.cpu.clone(),
                 cancellation.clone(),
-                live.raw_observer.clone(),
+                prepared.state.raw.clone(),
                 live.reality_observer.buffers(),
             )
             .with_target_endpoint(live.target_endpoint.clone())
             .with_proxy_endpoints(Some((verified_client, route_local)));
-            let outcome = match handshake_with_prefix(tcp, &wire_buf, admitted_at, hs_ctx).await
-            {
+            // The parent deadline starts at accept. It must not continue into a
+            // successfully established fallback or business stream.
+            let capture = handshake_with_prefix(tcp, &wire_buf, admitted_at, hs_ctx);
+            #[cfg(feature = "transport-grpc")]
+            let handshake = if matches!(prepared.transport, VmessInboundTransport::Grpc { .. }) {
+                let Some(bound) = admitted_at.checked_add(policy.establishment_timeout()) else {
+                    return Err(SocksSessionError::EstablishmentDeadlineOverflow.into());
+                };
+                let Ok(result) = tokio::time::timeout_at(bound.into(), capture).await else {
+                    prepared.state.raw.handshake_failure("gRPC REALITY absolute establishment deadline expired".into());
+                    return Err(handshake_read_err(io::ErrorKind::TimedOut));
+                };
+                result
+            } else {
+                capture.await
+            };
+            #[cfg(not(feature = "transport-grpc"))]
+            let handshake = capture.await;
+            let outcome = match handshake {
                 Ok(outcome) => outcome,
                 Err(RuntimeError::Deadline(DeadlineError::Cancelled { .. }))
                     if cancellation.is_cancelled() =>
                 {
+                    prepared.state.raw.handshakes_cancelled();
                     drop(handshake_guard);
                     return Ok(observe_cancel(report, observer, admitted_at));
                 }
-                Err(_) => {
+                Err(error) => {
+                    prepared.state.raw.handshake_failure(error.to_string());
                     drop(handshake_guard);
                     return Err(handshake_read_err(io::ErrorKind::InvalidData));
                 }
@@ -421,11 +460,21 @@ where
             match outcome {
                 RealityAsyncHandshakeOutcome::Fallback(handoff) => {
                     drop(handshake_guard);
-                    let _ = Box::pin(relay_fallback(handoff, &live.reality_observer)).await;
+                    live.reality_observer.started(true);
+                    match Box::pin(relay_fallback(handoff, &live.reality_observer)).await {
+                        Ok(_) if cancellation.is_cancelled() => live.reality_observer.cancelled(true),
+                        Ok(_) => live.reality_observer.completed(true),
+                        Err(error) => live.reality_observer.failed(true, &error.to_string()),
+                    }
                     Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
                 }
                 RealityAsyncHandshakeOutcome::Authenticated(handoff) => {
-                    let (mut tls_stream, _, proof, _) = handoff.into_parts();
+                    let (mut tls_stream, _, proof, boundary) = handoff.into_parts();
+                    if prepared.is_pure_tcp {
+                        // The authenticated carrier has finished the outer handshake.
+                        // The session lease releases its semaphore only once.
+                        observer.observe(crate::socks_async_session::AsyncSocksSessionEvent::HandshakeFinished, Instant::now());
+                    }
                     let alpn = tls_stream.negotiated_server_alpn().map(<[u8]>::to_vec);
                     if validate_reality_transport_alpn(&prepared.transport, alpn.as_deref()).is_err()
                     {
@@ -445,7 +494,8 @@ where
                     let conn_alpn = alpn
                         .as_deref()
                         .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned());
-                    dispatch_vless_carrier(
+                    live.reality_observer.started(false);
+                    let result = dispatch_vless_carrier(
                         tls_stream,
                         alpn.as_deref(),
                         VlessCarrierMeta {
@@ -460,7 +510,36 @@ where
                         report,
                         handshake_guard,
                     )
-                    .await
+                    .await;
+                    if prepared.is_pure_tcp {
+                        use crate::raw_server_async_session::RawAsyncServerEof;
+                        use crate::SocksHandshakeIoError;
+                        match &result {
+                            Err(AsyncSocksSessionError::Session(SocksSessionError::Handshake(error))) => {
+                                let reason = match error {
+                                    SocksHandshakeIoError::UnexpectedEof | SocksHandshakeIoError::Read { kind: io::ErrorKind::UnexpectedEof } =>
+                                        RawAsyncServerEof::MissingCloseNotify.to_string(),
+                                    _ => error.to_string(),
+                                };
+                                prepared.state.raw.dispatch_failure(reason);
+                            }
+                            Err(AsyncSocksSessionError::Session(SocksSessionError::RelayIo { kind: io::ErrorKind::UnexpectedEof, .. })) => {
+                                let eof = if boundary.is_at_record_boundary() {
+                                    RawAsyncServerEof::MissingCloseNotify
+                                } else {
+                                    RawAsyncServerEof::TruncatedRecord
+                                };
+                                prepared.state.raw.relay_failure(eof.to_string());
+                            }
+                            _ => prepared.state.observe_result(&result),
+                        }
+                    }
+                    match &result {
+                        Ok(AsyncRawSocksSessionTermination::Cancelled) => live.reality_observer.cancelled(false),
+                        Ok(_) => live.reality_observer.completed(false),
+                        Err(error) => live.reality_observer.failed(false, &format!("{error:?}")),
+                    }
+                    result
                 }
             }
         }
@@ -492,7 +571,9 @@ where
     D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
-    let carrier: BoxVlessSyncCarrierIo = Box::new(carrier);
+    let carrier: BoxVlessSyncCarrierIo = Box::new(
+        crate::raw_server_async_observe::ObservedAsyncIo::client(carrier, &ctx.prepared.state.raw),
+    );
     dispatch_vless_carrier_boxed(
         carrier,
         negotiated_alpn,
@@ -613,6 +694,7 @@ where
                     if cancellation.is_cancelled() {
                         return Ok(observe_cancel(report, observer, admitted_at));
                     }
+                    prepared.state.raw.handshake_failure("WebSocket upgrade failed".into());
                     return Err(handshake_read_err(io::ErrorKind::InvalidData));
                 };
                 let endpoint = endpoint.with_resolved_http_xff(
@@ -646,7 +728,8 @@ where
                         }
                     }
                 };
-                let _retirement = maintenance.as_mut().get_mut().join_retirement().await;
+                let retirement = maintenance.as_mut().get_mut().join_retirement().await;
+                prepared.state.raw.record_ws_retirement(retirement);
                 res
             }
             #[cfg(feature = "transport-httpupgrade")]
@@ -841,6 +924,7 @@ where
                 drop(handshake_guard);
                 serve_vless_grpc_h2(
                     carrier,
+                    observer.core_session_id().unwrap_or_default(),
                     options,
                     *limits,
                     *drain_budget,

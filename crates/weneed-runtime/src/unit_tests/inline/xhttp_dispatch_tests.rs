@@ -287,7 +287,7 @@ fn xhttp_preparation_accepts_native_addresses_modes_and_route_combinations_witho
         } else {
             // An injected host resolver does not own the configured DNS network.
             assert!(matches!(prepare_core(cfg, &calls, &platform),
-                Err(crate::CorePrepareError::NativeRawSocks(crate::CoreNativeRawSocksPrepareError::Unsupported(_)))));
+                Err(crate::CorePrepareError::ConfiguredDnsOwnerRequired)));
             crate::ConfiguredCoreInstanceBuilder::new(
                 config(&outbound, &route, extra), FirstAddress, platform.clone(), host_policy(),
             ).prepare().unwrap();

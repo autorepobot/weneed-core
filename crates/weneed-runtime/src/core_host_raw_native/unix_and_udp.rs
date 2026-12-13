@@ -76,6 +76,10 @@ pub(super) async fn run_unified_unix_listener(
         }
         return;
     };
+    let _listener_lease = match services.slots.get(slot_idx) {
+        Some(crate::sni_router::PreparedInboundSlot::Vless(inbound)) => Some(inbound.state.listener()),
+        _ => None,
+    };
     let session_policy = listener_policy.session();
     let max_active = listener_policy.max_active_sessions();
     let streams = services.resource_budgets.streams.clone();

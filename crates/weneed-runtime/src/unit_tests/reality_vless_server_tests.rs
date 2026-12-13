@@ -627,7 +627,7 @@ struct SocketCreatingResolver {
     calls: Arc<AtomicUsize>,
     probe: SocketAddr,
     fail: bool,
-    cancel_on_lookup: Option<CancellationToken>,
+    cancel_on_lookup: Option<Arc<std::sync::OnceLock<crate::CoreControl>>>,
 }
 
 impl Resolver for SocketCreatingResolver {
@@ -638,7 +638,7 @@ impl Resolver for SocketCreatingResolver {
         // contract. Counting only platform sockets would miss this socket.
         drop(TcpStream::connect_timeout(&self.probe, BOUND).unwrap());
         if let Some(cancellation) = &self.cancel_on_lookup {
-            cancellation.cancel();
+            cancellation.get().unwrap().request_shutdown();
         }
         if self.fail {
             Err(ResolveError::EmptyResponse)
@@ -651,7 +651,7 @@ impl Resolver for SocketCreatingResolver {
 fn startup_resolver(
     probe: &TcpListener,
     fail: bool,
-    cancel_on_lookup: Option<CancellationToken>,
+    cancel_on_lookup: Option<Arc<std::sync::OnceLock<crate::CoreControl>>>,
 ) -> (SocketCreatingResolver, Arc<AtomicUsize>) {
     probe.set_nonblocking(true).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -683,16 +683,6 @@ fn assert_no_resolver_socket(probe: &TcpListener, calls: &AtomicUsize) {
     assert!(matches!(probe.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
 }
 
-fn startup_network(resolver: &SocketCreatingResolver) -> Arc<crate::server_network::ServerNetwork> {
-    let policy = client_policy();
-    Arc::new(crate::server_network::ServerNetwork::new(
-        crate::server_resolution::ServerResolutionBackend::legacy(Arc::new(resolver.clone())),
-        PlatformNetwork::default(),
-        policy.listener().session().establishment_timeout(),
-        policy.connect_poll_interval(),
-    ))
-}
-
 #[test]
 fn reality_server_core_prepare_defers_socket_creating_resolver_until_start() {
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -702,7 +692,7 @@ fn reality_server_core_prepare_defers_socket_creating_resolver_until_start() {
     let prepared = CoreInstanceBuilder::new(
         plan, resolver, FirstAddress, PlatformNetwork::default(), client_policy(),
     )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
+    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare().unwrap();
     assert_no_resolver_socket(&probe, &calls);
     drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
@@ -721,13 +711,13 @@ fn reality_server_resolution_failure_is_start_failure_before_bind() {
     let (resolver, calls) = startup_resolver(&probe, true, None);
     let port = free_port();
     let plan = parse_native_config_json(&startup_plan_value(port, "mirror.preparation.test:443").to_string()).unwrap();
-    let network = startup_network(&resolver);
-    let prepared = crate::core_host_raw_server::prepare_vless_server_core(
-        &plan, resolver, FirstAddress, client_policy(), network,
-    ).unwrap();
+    let prepared = CoreInstanceBuilder::new(
+        plan, resolver, FirstAddress, PlatformNetwork::default(), client_policy(),
+    ).prepare().unwrap();
     assert_no_resolver_socket(&probe, &calls);
-    let error = prepared.start(CancellationToken::new()).err().expect("DNS failure must fail startup");
-    assert!(matches!(error, crate::core_host_raw_server::CoreVlessServerStartError::RealityTargetResolution(_)));
+    let error = prepared.start().unwrap_err();
+    assert!(matches!(error.failure(), crate::CoreStartFailure::NativeRawSocks { .. }));
+    assert!(error.report().cleanup_failures().is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     drop(probe.accept().unwrap());
     drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
@@ -737,22 +727,23 @@ fn reality_server_resolution_failure_is_start_failure_before_bind() {
 fn reality_server_startup_cancellation_is_checked_before_and_after_lookup() {
     for cancel_during_lookup in [false, true] {
         let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let cancellation = CancellationToken::new();
+        let cancellation = Arc::new(std::sync::OnceLock::new());
         let (resolver, calls) = startup_resolver(
             &probe, false, cancel_during_lookup.then(|| cancellation.clone()),
         );
         let port = free_port();
         let plan = parse_native_config_json(&startup_plan_value(port, "mirror.preparation.test:443").to_string()).unwrap();
-        let network = startup_network(&resolver);
-        let prepared = crate::core_host_raw_server::prepare_vless_server_core(
-            &plan, resolver, FirstAddress, client_policy(), network,
-        ).unwrap();
+        let prepared = CoreInstanceBuilder::new(
+            plan, resolver, FirstAddress, PlatformNetwork::default(), client_policy(),
+        ).prepare().unwrap();
+        cancellation.set(prepared.control()).unwrap();
         assert_no_resolver_socket(&probe, &calls);
         if !cancel_during_lookup {
-            cancellation.cancel();
+            cancellation.get().unwrap().request_shutdown();
         }
-        let error = prepared.start(cancellation).err().expect("cancelled startup must fail");
-        assert!(matches!(error, crate::core_host_raw_server::CoreVlessServerStartError::Cancelled));
+        let error = prepared.start().unwrap_err();
+        assert_eq!(error.failure(), crate::CoreStartFailure::Cancelled);
+        assert!(error.report().cleanup_failures().is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), usize::from(cancel_during_lookup));
         if cancel_during_lookup {
             drop(probe.accept().unwrap());
@@ -1123,9 +1114,6 @@ mod listener_preparation {
     use weneed_config_adapter::parse_native_config_json;
 
     use super::{NoLocalDns, client_policy};
-    use crate::core_host_raw_server::prepare_vless_server_core;
-    use crate::server_network::ServerNetwork;
-    use std::sync::Arc;
 
     const UUID1: &str = "00000000-0000-0000-0000-000000000001";
     const UUID2: &str = "00000000-0000-0000-0000-000000000002";
@@ -1184,21 +1172,13 @@ mod listener_preparation {
                     let json = server_json(security, encrypted, flows);
                     let plan = parse_native_config_json(&json).unwrap();
                     let policy = client_policy();
-                    let network = Arc::new(ServerNetwork::new(
-                        crate::server_resolution::ServerResolutionBackend::legacy(Arc::new(
-                            NoLocalDns,
-                        )),
-                        crate::PlatformNetwork::default(),
-                        policy.listener().session().establishment_timeout(),
-                        policy.connect_poll_interval(),
-                    ));
-                    prepare_vless_server_core(
-                        &plan,
+                    crate::CoreInstanceBuilder::new(
+                        plan,
                         NoLocalDns,
                         weneed_routing_core::FirstAddress,
+                        crate::PlatformNetwork::default(),
                         policy,
-                        network,
-                    )
+                    ).prepare()
                     .unwrap_or_else(|error| {
                         panic!("security={security} encrypted={encrypted} flows={flows:?}: {error:?}")
                     });

@@ -176,6 +176,9 @@ pub struct RawServerAsyncState {
     reserved_handshakes: GaugePair,
     active: GaugePair,
     handshakes: GaugePair,
+    native_dispatch: GaugePair,
+    native_submitted: AtomicUsize,
+    native_finished: AtomicUsize,
     session_tasks: GaugePair,
     accepted: AtomicUsize,
     tasks_started: AtomicUsize,
@@ -355,7 +358,22 @@ pub struct RawServerAsyncSnapshot {
     pub reality: Option<RealityServerAsyncSnapshot>,
 }
 
+pub(crate) struct NativeDispatchGuard<'a>(&'a RawServerAsyncState);
+
+impl Drop for NativeDispatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.native_dispatch.decrement();
+        self.0.native_finished.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 impl RawServerAsyncObserver {
+    pub(crate) fn dispatch_started(&self) -> NativeDispatchGuard<'_> {
+        self.0.native_submitted.fetch_add(1, Ordering::AcqRel);
+        self.0.native_dispatch.increment();
+        NativeDispatchGuard(&self.0)
+    }
+
     pub fn record_encryption_handshake(
         &self,
         mode: crate::vless_encryption_server_async::ServerEncryptionHandshakeMode,
@@ -463,6 +481,9 @@ impl RawServerAsyncObserver {
             reserved_handshakes: GaugePair::default(),
             active: GaugePair::default(),
             handshakes: GaugePair::default(),
+            native_dispatch: GaugePair::default(),
+            native_submitted: AtomicUsize::new(0),
+            native_finished: AtomicUsize::new(0),
             session_tasks: GaugePair::default(),
             accepted: AtomicUsize::new(0),
             tasks_started: AtomicUsize::new(0),
@@ -610,6 +631,19 @@ impl RawServerAsyncObserver {
         self.0.accepted.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    pub(crate) fn frontend_admitted(&self) {
+        self.connection_accepted();
+        self.task_started();
+        self.0.active.increment();
+        self.0.handshakes.increment();
+        self.0.session_tasks.increment();
+    }
+
+    pub(crate) fn frontend_joined(&self, error: Option<&tokio::task::JoinError>) {
+        self.0.session_tasks.decrement();
+        self.observe_join(error);
+    }
+
     pub fn task_started(&self) {
         self.0.tasks_started.fetch_add(1, Ordering::AcqRel);
     }
@@ -623,8 +657,12 @@ impl RawServerAsyncObserver {
     }
 
     pub fn task_joined(&self, result: Result<(), tokio::task::JoinError>) {
+        self.observe_join(result.as_ref().err());
+    }
+
+    pub(crate) fn observe_join(&self, error: Option<&tokio::task::JoinError>) {
         self.0.tasks_joined.fetch_add(1, Ordering::AcqRel);
-        if let Err(error) = result {
+        if let Some(error) = error {
             if error.is_panic() {
                 self.0.task_panics.fetch_add(1, Ordering::AcqRel);
             } else if error.is_cancelled() {
@@ -633,12 +671,21 @@ impl RawServerAsyncObserver {
         }
     }
 
+    #[must_use]
+    pub fn accept_failed_since_start(&self) -> bool {
+        self.0.accept_failures.load(Ordering::Acquire) != 0
+    }
+
     pub fn accept_failed(&self) {
         self.0.accept_failures.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn handshake_failure(&self, failure: String) {
         self.0.handshake_failures.fetch_add(1, Ordering::AcqRel);
+        self.record_handshake_cause(failure);
+    }
+
+    pub(crate) fn record_handshake_cause(&self, failure: String) {
         Self::record_first(
             &mut self
                 .0
@@ -779,9 +826,14 @@ impl RawServerAsyncObserver {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         bridge
             .as_ref()
-            .map_or(BridgeSnapshotValues::default(), |state| {
-                state.snapshot_values()
-            })
+            .map_or_else(|| {
+                let state = &self.0;
+                // Compatibility counters describe actual pending/finished dispatches.
+                // Native admission has neither a worker queue nor reply channels.
+                (0, 0, state.native_dispatch.get(), state.native_dispatch.get_peak(),
+                 state.native_submitted.load(Ordering::Acquire),
+                 state.native_finished.load(Ordering::Acquire), 0, 0, 0, 0)
+            }, |state| state.snapshot_values())
     }
 
     fn snapshot_prelude(&self) -> SnapshotPrelude {
@@ -845,7 +897,10 @@ impl RawServerAsyncObserver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map_or((0, 0, 0), |bridge| bridge.inflight_snapshot());
+            .map_or_else(
+                || (state.active_capacity, bridge_active, bridge_active_peak),
+                |bridge| bridge.inflight_snapshot(),
+            );
         let reality = state
             .reality
             .lock()

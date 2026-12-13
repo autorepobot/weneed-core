@@ -101,7 +101,7 @@ fn configured_server(
     let platform = counting.platform();
     let plan = parse_native_config_json(&value.to_string()).map_err(err)?;
     let prepared = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform.clone(), policy)
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
+        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .map_err(err)?;
     require(

@@ -1443,7 +1443,7 @@ fn legacy_http_h1_h2_encryption_and_fail_closed() {
                 Some(native_dec("native", &[&keys.x25519_priv], true)),
                 None,
             ),
-            CoreSocksExecutionMode::NativeVlessRawServerExperimental,
+            CoreSocksExecutionMode::NativeVlessRawExperimental,
             10,
         );
         let cli = start_mode_core(
@@ -1638,7 +1638,7 @@ fn quic_transport_encryption_and_fail_closed() {
                 Some(native_dec("xorpub", &[&keys.x25519_priv], true)),
                 None,
             ),
-            CoreSocksExecutionMode::NativeVlessRawServerExperimental,
+            CoreSocksExecutionMode::NativeVlessRawExperimental,
             10,
         );
         let cli = start_mode_core(

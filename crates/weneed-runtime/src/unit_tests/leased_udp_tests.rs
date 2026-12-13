@@ -16,7 +16,7 @@ use std::time::Instant;
 use weneed_reality_server_flight::CancellationToken;
 use crate::network_causal::NetworkTransportOperation;
 use crate::{NetworkAdmissionError, NetworkAuthority, PlatformNetworkError};
-use crate::core_host_raw_server::UnscopedServerDialer;
+use crate::unscoped_server_dialer::UnscopedServerDialer;
 use crate::plain_vless_tcp::{PlainVlessTcpServiceError, VlessTcpService};
 use crate::raw_server_async_bridge::{RawAsyncEstablishError, RawServerEstablishBridge};
 use crate::server_network::ServerNetwork;

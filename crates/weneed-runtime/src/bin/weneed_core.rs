@@ -29,7 +29,7 @@ use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, 
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreControl, CoreHostPolicy,
     CoreInstanceBuilder, CorePrepareError, CoreReloadError, CoreReloadHost, CoreReloadOptions,
-    CoreRunReport, CoreSocksExecutionMode, CoreVlessClientConfig, GrpcCorePolicy,
+    CoreRunReport, CoreVlessClientConfig, GrpcCorePolicy,
     GrpcResponseCompletion, GrpcResponsePolicy, PlatformNetwork, PlatformNetworkCoverage,
     PlatformNetworkPurpose, PreparedCorePlan, SocksHandshakePolicy, SocksListenerPolicy,
     SocksSessionPolicy, VlessServerCoreReport,
@@ -227,13 +227,12 @@ fn server_receipt(report: &VlessServerCoreReport) -> serde_json::Value {
     }
 }
 
-fn socks_execution(
+fn validate_socks_execution(
     value: Option<&str>,
-) -> Result<CoreSocksExecutionMode, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     match value {
-        Some("sync" | "native-raw") => Ok(CoreSocksExecutionMode::NativeVlessRawExperimental),
-        Some("native-raw-server") => Ok(CoreSocksExecutionMode::NativeVlessRawServerExperimental),
-        _ => Err("--socks-execution requires sync, native-raw or native-raw-server".into()),
+        Some("native" | "sync" | "native-raw" | "native-raw-server") => Ok(()),
+        _ => Err("--socks-execution requires native (aliases: sync, native-raw, native-raw-server)".into()),
     }
 }
 
@@ -241,7 +240,7 @@ fn print_cli_info(argument: Option<&str>) -> bool {
     match argument {
         None | Some("-h" | "--help") => {
             println!(
-                "Weneed Core\n\nUsage: weneed-core [--config] <core-config.json> [OPTIONS]\n\n  --check\n  --tun-legacy-missing-status\n  --reality-root <CA.pem>\n  --socks-execution <sync|native-raw|native-raw-server>\n  --wintun-dll <wintun.dll>\n  --wintun-helper <windows-tun-network.ps1>\n  -h, --help\n  -V, --version\n\nType snapshot for read-only counters, reload [path] to atomically hot-reload config, or stop-inbound <index> to request a stop by zero-based config index. Press Enter or send EOF to stop the Core."
+                "Weneed Core\n\nUsage: weneed-core [--config] <core-config.json> [OPTIONS]\n\n  --check\n  --tun-legacy-missing-status\n  --reality-root <CA.pem>\n  --socks-execution <native> (aliases: sync, native-raw, native-raw-server)\n  --wintun-dll <wintun.dll>\n  --wintun-helper <windows-tun-network.ps1>\n  -h, --help\n  -V, --version\n\nType snapshot for read-only counters, reload [path] to atomically hot-reload config, or stop-inbound <index> to request a stop by zero-based config index. Press Enter or send EOF to stop the Core."
             );
         }
         Some("-V" | "--version") => {
@@ -265,7 +264,6 @@ struct CliState {
     config_path: PathBuf,
     response: GrpcResponsePolicy,
     root: Option<String>,
-    execution: Option<CoreSocksExecutionMode>,
     tun_args: WindowsTunCliArgs,
     shutdown_requested: bool,
 }
@@ -389,7 +387,6 @@ fn prepare_from_json_text(
     directory: &Path,
     response: GrpcResponsePolicy,
     root: Option<&str>,
-    execution: Option<CoreSocksExecutionMode>,
     tun_args: &WindowsTunCliArgs,
 ) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), CliLoadError> {
     let configuration = load_core_config_json_at(text, directory)
@@ -430,7 +427,6 @@ fn prepare_from_json_text(
     let freebsd_tun = (!configuration.tuns().is_empty()).then(weneed_runtime::FreeBsdSystemTunOptions::new);
     let prepared = if configuration.dns().is_some() {
         let builder = ConfiguredCoreInstanceBuilder::new(configuration, FirstAddress, platform, policy)
-            .with_socks_execution_mode(execution.unwrap_or_default())
             .with_vless_client(dependencies);
         #[cfg(all(windows, feature = "tun-tcp"))]
         let builder = if let Some(opts) = windows_tun {
@@ -471,7 +467,6 @@ fn prepare_from_json_text(
             platform,
             policy,
         )
-        .with_socks_execution_mode(execution.unwrap_or_default())
         .with_vless_client(dependencies);
         #[cfg(all(windows, feature = "tun-tcp"))]
         let builder = if let Some(opts) = windows_tun {
@@ -513,7 +508,6 @@ fn prepare_from_file(
     path: &Path,
     response: GrpcResponsePolicy,
     root: Option<&str>,
-    execution: Option<CoreSocksExecutionMode>,
     tun_args: &WindowsTunCliArgs,
 ) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), String> {
     let abs_path = std::path::absolute(path).map_err(|e| e.to_string())?;
@@ -522,7 +516,7 @@ fn prepare_from_file(
         .parent()
         .ok_or_else(|| "configuration path requires a directory".to_owned())?;
     let text = std::str::from_utf8(&source).map_err(|e| e.to_string())?;
-    prepare_from_json_text(text, directory, response, root, execution, tun_args)
+    prepare_from_json_text(text, directory, response, root, tun_args)
         .map_err(CliLoadError::into_message)
 }
 
@@ -535,7 +529,6 @@ fn load_api_reload_candidate(
     inline_json: Option<&str>,
     response: GrpcResponsePolicy,
     root: Option<&str>,
-    execution: Option<CoreSocksExecutionMode>,
     tun_args: &WindowsTunCliArgs,
 ) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), CliLoadError> {
     let abs = std::path::absolute(config_path).map_err(|e| CliLoadError::Other(e.to_string()))?;
@@ -543,12 +536,12 @@ fn load_api_reload_candidate(
         .parent()
         .ok_or_else(|| CliLoadError::Other("configuration path requires a directory".to_owned()))?;
     if let Some(inline_json) = inline_json {
-        return prepare_from_json_text(inline_json, dir, response, root, execution, tun_args);
+        return prepare_from_json_text(inline_json, dir, response, root, tun_args);
     }
     let bytes = bounded_file(&abs).map_err(|e| CliLoadError::Other(e.to_string()))?;
     let text =
         std::str::from_utf8(&bytes).map_err(|e| CliLoadError::InvalidConfig(e.to_string()))?;
-    prepare_from_json_text(text, dir, response, root, execution, tun_args)
+    prepare_from_json_text(text, dir, response, root, tun_args)
 }
 
 impl weneed_runtime::api_runtime::ApiReloadCallback for CliApiReloadCallback {
@@ -570,7 +563,6 @@ impl weneed_runtime::api_runtime::ApiReloadCallback for CliApiReloadCallback {
         let config_path = guard.config_path.clone();
         let response = guard.response;
         let root = guard.root.clone();
-        let execution = guard.execution;
         let tun_args = guard.tun_args.clone();
         let Some(host) = guard.host.as_mut() else {
             return Err(ApiReloadFailure::Unavailable);
@@ -589,7 +581,6 @@ impl weneed_runtime::api_runtime::ApiReloadCallback for CliApiReloadCallback {
                     request.inline_config_json.as_deref(),
                     response,
                     root.as_deref(),
-                    execution,
                     &tun_args,
                 );
                 match prepared_res {
@@ -652,7 +643,6 @@ struct ParsedCliOptions {
     response: GrpcResponsePolicy,
     root: Option<String>,
     check: bool,
-    execution: Option<CoreSocksExecutionMode>,
     system_proxy_reg_key: Option<String>,
     dhcp_test_override: Option<String>,
     mdns_test_override: Option<String>,
@@ -663,7 +653,7 @@ fn parse_cli_options(tail: &[String]) -> Result<ParsedCliOptions, Box<dyn std::e
     let mut response = GrpcResponsePolicy::Strict;
     let mut root: Option<String> = None;
     let mut check = false;
-    let mut execution = None;
+    let mut execution_specified = false;
     let mut system_proxy_reg_key: Option<String> = None;
     let mut dhcp_test_override: Option<String> = None;
     let mut mdns_test_override: Option<String> = None;
@@ -682,8 +672,9 @@ fn parse_cli_options(tail: &[String]) -> Result<ParsedCliOptions, Box<dyn std::e
                         .clone(),
                 );
             }
-            "--socks-execution" if execution.is_none() => {
-                execution = Some(socks_execution(options.next().map(String::as_str))?);
+            "--socks-execution" if !execution_specified => {
+                validate_socks_execution(options.next().map(String::as_str))?;
+                execution_specified = true;
             }
             "--system-proxy-reg-key" if system_proxy_reg_key.is_none() => {
                 system_proxy_reg_key = Some(
@@ -736,7 +727,6 @@ fn parse_cli_options(tail: &[String]) -> Result<ParsedCliOptions, Box<dyn std::e
         response,
         root,
         check,
-        execution,
         system_proxy_reg_key,
         dhcp_test_override,
         mdns_test_override,
@@ -861,7 +851,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &path,
         opts.response,
         opts.root.as_deref(),
-        opts.execution,
         &opts.tun_args,
     )
     .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
@@ -906,7 +895,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             config_path: path,
             response: opts.response,
             root: opts.root,
-            execution: opts.execution,
             tun_args: opts.tun_args,
             shutdown_requested: false,
         }),
@@ -1600,7 +1588,6 @@ fn execute_core_reload(
     let target_path = req.path_arg.unwrap_or_else(|| guard.config_path.clone());
     let response = guard.response;
     let root = guard.root.clone();
-    let execution = guard.execution;
     let tun_args = guard.tun_args.clone();
     let Some(host) = guard.host.as_mut() else {
         return Ok(false);
@@ -1613,7 +1600,7 @@ fn execute_core_reload(
             discard_runtime_mutations: req.discard_mutations,
             is_signal_reload: req.is_signal_reload,
         },
-        || match prepare_from_file(&target_path, response, root.as_deref(), execution, &tun_args) {
+        || match prepare_from_file(&target_path, response, root.as_deref(), &tun_args) {
             Ok((plan, lc, warns)) => {
                 warnings_out = warns;
                 Ok((plan, lc))
@@ -1688,17 +1675,16 @@ mod cli_signal_reload_tests {
     use super::*;
 
     #[test]
-    fn socks_execution_accepts_current_modes_and_rejects_retired_xhttp_modes() {
-        for (value, mode) in [
-            ("sync", CoreSocksExecutionMode::NativeVlessRawExperimental),
-            ("native-raw", CoreSocksExecutionMode::NativeVlessRawExperimental),
-            ("native-raw-server", CoreSocksExecutionMode::NativeVlessRawServerExperimental),
-        ] {
-            assert_eq!(socks_execution(Some(value)).unwrap(), mode);
+    fn native_execution_accepts_compatibility_aliases_only_once() {
+        for value in ["native", "sync", "native-raw", "native-raw-server"] {
+            let args = ["--socks-execution".to_owned(), value.to_owned()];
+            assert!(parse_cli_options(&args).is_ok());
+            assert!(parse_cli_options(&[args.clone(), args].concat()).is_err());
         }
-        for retired in ["native-h1", "native-h2"] {
-            assert!(socks_execution(Some(retired)).is_err());
+        for retired in ["native-h1", "native-h2", ""] {
+            assert!(validate_socks_execution(Some(retired)).is_err());
         }
+        assert!(validate_socks_execution(None).is_err());
     }
 
     fn minimal_native_socks_json(port: u16) -> String {
@@ -1780,7 +1766,6 @@ mod cli_signal_reload_tests {
             &cfg_path,
             GrpcResponsePolicy::Strict,
             None,
-            None,
             &tun_args,
         )
         .unwrap();
@@ -1791,7 +1776,6 @@ mod cli_signal_reload_tests {
                 config_path: cfg_path.clone(),
                 response: GrpcResponsePolicy::Strict,
                 root: None,
-                execution: None,
                 tun_args,
                 shutdown_requested: false,
             }),
@@ -1894,7 +1878,6 @@ mod cli_signal_reload_tests {
             &legacy_path,
             GrpcResponsePolicy::Strict,
             None,
-            None,
             &tun_args,
         ) {
             Ok(_) => panic!("CLI must reject retired legacy compatibility JSON"),
@@ -1953,7 +1936,6 @@ mod cli_signal_reload_tests {
             &cfg_path,
             GrpcResponsePolicy::Strict,
             None,
-            None,
             &tun_args,
         )
         .unwrap();
@@ -1964,7 +1946,6 @@ mod cli_signal_reload_tests {
                 config_path: cfg_path.clone(),
                 response: GrpcResponsePolicy::Strict,
                 root: None,
-                execution: None,
                 tun_args,
                 shutdown_requested: false,
             }),

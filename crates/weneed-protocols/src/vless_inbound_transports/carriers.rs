@@ -336,6 +336,7 @@ where
 )]
 pub(super) async fn serve_vless_grpc_h2<IO>(
     carrier: IO,
+    parent_id: usize,
     options: &crate::grpc_server::GrpcServerOptions,
     limits: crate::plain_vless_server::PlainVlessServerPolicy,
     drain_budget: Duration,
@@ -400,18 +401,24 @@ where
         .unwrap_or_else(|| policy.handshake().timeout());
     let rpc_budget = policy.establishment_timeout().max(hs_timeout);
     let conn_cancel = CancellationToken::new();
-    let mut rpcs = JoinSet::new();
+    let grpc = &prepared.state.grpc;
+    let raw = &prepared.state.raw;
+    let Some(capacity) = prepared.state.rpc_capacity.as_ref() else {
+        return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
+    };
+    let mut rpcs = capacity.tasks();
 
     loop {
         tokio::select! {
             biased;
-            _ = rpcs.join_next(), if !rpcs.is_empty() => {}
+            joined = rpcs.join_next(), if !rpcs.is_empty() => { if let Some(joined) = joined { grpc.rpc_joined(joined, raw); } }
             () = cancellation.cancelled() => {
                 connection.graceful_shutdown();
                 break;
             }
             event = poll_fn(|cx| keepalive.poll_event(cx, true)) => {
-                if event.is_err() {
+                if let Err(error) = grpc.keepalive(event) {
+                    raw.relay_failure(error.to_string());
                     break;
                 }
             }
@@ -419,16 +426,17 @@ where
                 let Some(Ok((request, mut response))) = incoming else {
                     break;
                 };
+                grpc.request(parent_id, request.body().stream_id().as_u32());
                 let started = Instant::now();
                 let (mode, rpc_deadline) = match crate::grpc_server::request_specification(&request, options, started) {
                     Ok(spec) => spec,
                     Err(status) => {
-                        crate::grpc_server::send_grpc_rejection(&mut response, status);
+                        crate::grpc_server::reject(&mut response, status, grpc);
                         continue;
                     }
                 };
                 let Some(mut stream_dl) = started.checked_add(rpc_budget) else {
-                    crate::grpc_server::send_grpc_rejection(&mut response, 4);
+                    crate::grpc_server::reject(&mut response, 4, grpc);
                     continue;
                 };
                 if let Some(rpc_dl) = rpc_deadline {
@@ -439,21 +447,12 @@ where
                     request.headers(),
                     Some((services.log_runtime.as_ref(), prepared.tag.as_ref())),
                 );
-                let mut headers = http::Response::new(());
-                headers.headers_mut().insert(
-                    http::header::CONTENT_TYPE,
-                    http::header::HeaderValue::from_static("application/grpc"),
-                );
-                let Ok(send) = response.send_response(headers, false) else {
+                let Some(queued) = capacity.queue(grpc) else {
+                    crate::grpc_server::reject(&mut response, 8, grpc);
                     continue;
                 };
-                let stream = crate::grpc_transport::GrpcStream::server(
-                    request.into_body(),
-                    send,
-                    mode,
-                    rpc_deadline,
-                );
-                let (rpc_io, control) = crate::grpc_server_session::GrpcRpcIo::new(stream);
+                let guard = grpc.rpc_started(raw);
+                let capacity = capacity.clone();
                 let prep = prepared.clone();
                 let svc = services.clone();
                 let st = streams.clone();
@@ -461,8 +460,27 @@ where
                 let alpn = conn_alpn.to_owned();
                 let parent_cancel = conn_cancel.clone();
                 rpcs.spawn(async move {
+                    let _task = guard;
+                    let Some(permits) = queued.admit(&mut response, &capacity, &prep.state.raw, stream_dl, &parent_cancel).await else {
+                        return;
+                    };
+                    let mut headers = http::Response::new(());
+                    headers.headers_mut().insert(
+                        http::header::CONTENT_TYPE,
+                        http::header::HeaderValue::from_static("application/grpc"),
+                    );
+                    let Ok(send) = response.send_response(headers, false) else {
+                        return;
+                    };
+                    let stream = crate::grpc_transport::GrpcStream::server(
+                        request.into_body(),
+                        send,
+                        mode,
+                        rpc_deadline,
+                    );
+                    let (rpc_io, control) = crate::grpc_server_session::GrpcRpcIo::new(stream);
                     let rpc_cancel = CancellationToken::new();
-                    let obs = VmessStreamObserver::empty(&svc.registry);
+                    let obs = VmessStreamObserver::with_permits(&svc.registry, permits);
                     let mut rep = AsyncRawSocksSessionReport::new_report();
                     let guard = HandshakeDropGuard(&obs);
                     let sess = serve_vless_protocol_io(
@@ -492,12 +510,14 @@ where
                     tokio::select! {
                         biased;
                         _ = &mut sess => {}
-                        _ = poll_fn(|cx| control.poll_reset(cx)) => {
+                        reset = poll_fn(|cx| control.poll_reset(cx)) => {
+                            prep.state.raw.relay_failure(format!("gRPC peer reset: {reset:?}"));
                             rpc_cancel.cancel();
                             control.cancel();
                             let _ = sess.await;
                         }
                         () = wait_optional_deadline(rpc_deadline) => {
+                            prep.state.raw.relay_failure("gRPC total RPC deadline expired".into());
                             rpc_cancel.cancel();
                             control.cancel();
                             let _ = sess.await;
@@ -508,6 +528,7 @@ where
                             let _ = sess.await;
                         }
                     }
+                    prep.state.grpc.completed(&control);
                 });
             }
         }
@@ -519,14 +540,15 @@ where
         let mut closed = false;
         while !rpcs.is_empty() {
             tokio::select! {
-                _ = rpcs.join_next() => {}
+                joined = rpcs.join_next() => { if let Some(joined) = joined { grpc.rpc_joined(joined, raw); } }
                 _ = poll_fn(|cx| connection.poll_closed(cx)), if !closed => { closed = true; }
             }
         }
     };
     if tokio::time::timeout(drain_budget, drain).await.is_err() {
         rpcs.abort_all();
-        while rpcs.join_next().await.is_some() {}
+        raw.frontend_drain_timed_out();
+        while let Some(joined) = rpcs.join_next().await { grpc.rpc_joined(joined, raw); }
     }
     if cancellation.is_cancelled() {
         Ok(AsyncRawSocksSessionTermination::Cancelled)
@@ -590,13 +612,12 @@ pub async fn run_vless_xhttp_applications(
                 let svc = Arc::clone(&services);
                 let st = streams.clone();
                 let cancel = stop.clone();
-                let raw_obs = raw_observer.clone();
                 tasks.spawn(async move {
                     let _active_permit = active_permit;
                     let obs = VmessStreamObserver::with_xhttp_handshake(
                         &svc.registry,
                         pending,
-                        Some(raw_obs),
+                        None,
                     );
                     let mut rep = AsyncRawSocksSessionReport::new_report();
                     let guard = HandshakeDropGuard(&obs);
@@ -693,6 +714,7 @@ pub async fn serve_vless_mkcp_listener(
         access_control,
         stop,
     } = ctx;
+    let _lease = prepared.state.listener();
     options.apply_udp_socket_buffers(&std_socket);
     if std_socket.set_nonblocking(true).is_err() {
         return;
@@ -702,7 +724,8 @@ pub async fn serve_vless_mkcp_listener(
     };
     let streams = services.resource_budgets.streams.clone();
     let budgets = Some((Arc::clone(&services.resource_budgets), listener_budget));
-    let _ = crate::raw_server_async::serve_mkcp_streams_async(
+    let state = prepared.state.clone();
+    let failure = crate::raw_server_async::serve_mkcp_streams_async(
         socket,
         options,
         max_active_sessions,
@@ -711,6 +734,7 @@ pub async fn serve_vless_mkcp_listener(
         access_control,
         budgets,
         move |stream, peer, local_stop| {
+            prepared.state.raw.connection_accepted();
             let prep = Arc::clone(&prepared);
             let svc = Arc::clone(&services);
             let st = streams.clone();
@@ -839,6 +863,7 @@ pub async fn serve_vless_mkcp_listener(
         },
     )
     .await;
+    if failure.is_some() { state.raw.accept_failed(); }
 }
 
 #[cfg(feature = "transport-quic")]
@@ -856,6 +881,8 @@ pub async fn serve_vless_quic_listener(
         access_control,
         stop,
     } = ctx;
+    let state = prepared.state.clone();
+    let _lease = state.listener();
     let Ok(config) = crate::vless_quic::server::Config::new_with_prepared_tls_and_limits(
         quic.tls.clone(),
         &quic.quic_plan,
@@ -867,15 +894,14 @@ pub async fn serve_vless_quic_listener(
         services.max_streams_per_connection,
         Some(Arc::clone(&services.resource_budgets)),
     ) else {
+        state.raw.accept_failed();
         return;
     };
     let config = config.with_listener_budget(listener_budget);
-    let raw_observer = crate::raw_server_async_observe::RawServerAsyncObserver::new(
-        quic.limits.max_active_connections(),
-        quic.limits.max_pending_handshakes(),
-    );
+    let monitor = config.monitor();
+    let raw_observer = state.raw.clone();
     let streams = services.resource_budgets.streams.clone();
-    let _ = crate::vless_quic::server::serve_accepted_streams(
+    let failure = crate::vless_quic::server::serve_accepted_streams(
         std_socket,
         config,
         quic.limits,
@@ -922,5 +948,16 @@ pub async fn serve_vless_quic_listener(
         },
     )
     .await;
+    if failure.is_some() { state.raw.accept_failed(); }
+    let terminal = monitor();
+    let mut total = state.quic.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    total.include_pool(terminal);
+    total.streams += terminal.streams;
+    total.streams_opened += terminal.streams_opened;
+    total.workers_started += terminal.workers_started;
+    total.workers_joined += terminal.workers_joined;
+    total.worker_budget_exceeded |= terminal.worker_budget_exceeded;
+    total.last_local_port = terminal.last_local_port;
+    total.h3_driver_failures += terminal.h3_driver_failures;
 }
 

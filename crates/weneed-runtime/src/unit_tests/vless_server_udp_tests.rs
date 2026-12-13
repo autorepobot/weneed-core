@@ -12,7 +12,7 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
 use weneed_vless_wire::{Address, Destination};
 
-use crate::core_host_raw_server::UnscopedServerDialer;
+use crate::unscoped_server_dialer::UnscopedServerDialer;
 use crate::plain_vless_tcp::{
     EstablishTarget, PlainVlessTcpServiceError, VlessTcpService, is_network_cancellation,
 };

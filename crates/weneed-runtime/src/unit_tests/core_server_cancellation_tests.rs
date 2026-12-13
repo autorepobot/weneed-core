@@ -1,133 +1,97 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Service-local cancellation and Core shutdown authority regression controls.
 use super::*;
-use std::sync::mpsc;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use weneed_config_adapter::parse_native_config_json;
+use weneed_routing_core::FirstAddress;
 
-#[cfg(any(feature = "transport-ws", feature = "transport-grpc"))]
 #[path = "core_server_group_runtime_failure_tests.rs"]
-mod group_runtime_failure_tests;
+mod group;
 
-const BOUND: Duration = Duration::from_secs(2);
-
-fn owned_server(shared: &Arc<CoreShared>, service: VlessServerCoreService) -> CoreOwned {
-    let mut owned = CoreOwned::new(
-        shared.socks_execution_mode,
-        Arc::new(EmptyCoreDispatcherReportSource),
+fn prepared_pair() -> (PreparedCorePlan, [SocketAddr; 2]) {
+    let listeners = [0, 1].map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+    let addresses = listeners.each_ref().map(|l| l.local_addr().unwrap());
+    let config = format!(
+        r#"{{
+        "general":{{"schema":{{"major":1,"minor":0}},"lifecycle":{{"shutdownDrainSecs":0}}}},
+        "inbound":[
+            {{"tag":"one","protocol":"vless","listen":{{"address":"127.0.0.1","port":{}}},"settings":{{"users":[{{"uuid":"11111111-2222-4333-8444-555555555555"}}]}}}},
+            {{"tag":"two","protocol":"vless","listen":{{"address":"127.0.0.1","port":{}}},"settings":{{"users":[{{"uuid":"11111111-2222-4333-8444-555555555555"}}]}}}}
+        ],
+        "outbound":[{{"tag":"direct","protocol":"direct"}}],"route":{{"final":"direct"}}
+    }}"#,
+        addresses[0].port(),
+        addresses[1].port()
+    );
+    let poll = Duration::from_millis(10);
+    let timeout = Duration::from_secs(3);
+    let handshake = crate::SocksHandshakePolicy::new(timeout, poll).unwrap();
+    let session = crate::SocksSessionPolicy::new(handshake, timeout, poll).unwrap();
+    let policy = crate::SocksListenerPolicy::new(2, 2, poll, timeout, session).unwrap();
+    let prepared = ConfiguredCoreInstanceBuilder::new(
+        parse_native_config_json(&config).unwrap(),
+        FirstAddress,
         PlatformNetwork::default(),
-        BOUND,
-        Duration::from_millis(1),
-    );
-    owned.native_vless_server = Some(service);
-    owned
+        CoreHostPolicy::new(2, policy, poll, poll, Duration::from_secs(5)).unwrap(),
+    )
+    .prepare()
+    .unwrap();
+    drop(listeners);
+    (prepared, addresses)
 }
 
-fn starting_shared() -> Arc<CoreShared> {
-    let shared = Arc::new(CoreShared::new(
-        CoreSocksExecutionMode::NativeVlessRawServerExperimental,
-    ));
-    shared.transition_starting();
-    shared
+fn wait_for(control: &CoreControl, ready: impl Fn(&CoreControl) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready(control) {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}",
+            control.native_vless_server_snapshots()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
-fn internal_server_cancel_and_failure_remains_a_runtime_failure() {
-    let shared = starting_shared();
-    let (release, released) = mpsc::sync_channel(1);
-    let (cancelled, observed) = mpsc::sync_channel(1);
-    let service = VlessServerCoreService::spawn_for_test(&shared.cancellation, move |stop| {
-        released.recv_timeout(BOUND).unwrap();
-        stop.cancel();
-        cancelled.send(()).unwrap();
-        Err(io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            "injected internal serve failure",
-        ))
-    })
-    .unwrap();
-    shared.install_server_cancellation(&service.cancellation());
-    let owned = owned_server(&shared, service);
-    shared.publish_running();
-    release.send(()).unwrap();
-    observed.recv_timeout(BOUND).unwrap();
-    assert!(!shared.cancellation.is_cancelled());
-    assert!(!shared.status().shutdown_requested());
+fn stop_before_start_is_sticky_and_creates_no_inbound_owner() {
+    let (plan, addresses) = prepared_pair();
+    let control = plan.control();
+    assert!(!control.request_stop_vless_inbound(0));
+    control.request_shutdown();
+    let error = plan.start().unwrap_err();
+    assert_eq!(error.failure(), CoreStartFailure::Cancelled);
+    assert!(control.native_vless_server_snapshots().is_empty());
+    assert!(error.report().cleanup_failures().is_empty());
+    for address in addresses {
+        drop(TcpListener::bind(address).unwrap());
+    }
+}
 
-    run_supervisor_contained(&shared, owned);
-    let report = lock_recover(&shared.state).report.clone().unwrap();
-    assert_eq!(
-        report.runtime_failure(),
-        Some(CoreRuntimeFailure::NativeVlessServerExited)
-    );
-    assert!(
-        report
-            .cleanup_failures()
+#[test]
+fn stopping_all_vless_slots_joins_parked_handshakes_without_stopping_core() {
+    let (plan, addresses) = prepared_pair();
+    let core = plan.start().unwrap();
+    let control = core.control();
+    let peers = addresses.map(|address| TcpStream::connect(address).unwrap());
+    wait_for(&control, |c| {
+        c.native_vless_server_snapshots()
             .iter()
-            .any(|failure| matches!(failure, CoreCleanupFailure::NativeVlessServerCleanup))
-    );
-    assert!(report.native_vless_server().is_some());
-    assert!(!shared.status().shutdown_requested());
-    assert!(!shared.cancellation.is_cancelled());
-}
-
-#[test]
-fn explicit_core_shutdown_cancels_service_before_any_supervisor_turn() {
-    let shared = starting_shared();
-    let (cancelled, observed) = mpsc::sync_channel(1);
-    let service = VlessServerCoreService::spawn_for_test(&shared.cancellation, move |stop| {
-        while !stop.is_cancelled() {
-            thread::sleep(Duration::from_millis(1));
-        }
-        cancelled.send(()).unwrap();
-        Ok(())
-    })
-    .unwrap();
-    let local = service.cancellation();
-    shared.install_server_cancellation(&local);
-    let owned = owned_server(&shared, service);
-    shared.publish_running();
-
-    // The actual supervisor is deliberately not run until these assertions.
-    shared.request_shutdown();
-    assert!(local.is_cancelled());
-    assert!(shared.cancellation.is_cancelled());
-    assert!(shared.status().shutdown_requested());
-    observed.recv_timeout(BOUND).unwrap();
-    run_supervisor_contained(&shared, owned);
-    let report = lock_recover(&shared.state).report.clone().unwrap();
-    assert_eq!(report.runtime_failure(), None);
-    assert_eq!(report.cleanup_failures(), []);
-    assert!(report.native_vless_server().is_some());
-}
-
-#[test]
-fn shutdown_before_registration_stickily_cancels_the_service_then_rolls_back() {
-    let shared = starting_shared();
-    let (cancelled, observed) = mpsc::sync_channel(1);
-    let service = VlessServerCoreService::spawn_for_test(&shared.cancellation, move |stop| {
-        while !stop.is_cancelled() {
-            thread::sleep(Duration::from_millis(1));
-        }
-        cancelled.send(()).unwrap();
-        Ok(())
-    })
-    .unwrap();
-    let local = service.cancellation();
-    let mut owned = owned_server(&shared, service);
-
-    shared.request_shutdown();
-    assert!(
-        !local.is_cancelled(),
-        "unregistered service must not share parent authority"
-    );
-    shared.install_server_cancellation(&local);
-    assert!(local.is_cancelled());
-    observed.recv_timeout(BOUND).unwrap();
-    let failure = fail_start(&shared, &mut owned, CoreStartFailure::Cancelled);
-    assert!(matches!(failure.failure, CoreStartFailure::Cancelled));
-    assert_eq!(failure.report.runtime_failure(), None);
-    assert_eq!(failure.report.cleanup_failures(), []);
-    assert!(failure.report.native_vless_server().is_some());
-    assert!(shared.status().shutdown_requested());
+            .all(|(_, s)| s.handshakes == 1)
+    });
+    for (index, address) in addresses.iter().enumerate() {
+        assert!(control.request_stop_vless_inbound(index));
+        assert!(control.request_stop_vless_inbound(index));
+        wait_for(&control, |c| {
+            let slots = c.native_vless_server_snapshots();
+            let s = &slots[index].1;
+            !s.listener_alive && !s.owner_alive && s.active == 0 && s.tasks_joined == 1
+        });
+        drop(TcpListener::bind(address).unwrap());
+        assert_eq!(core.status().state(), CoreLifecycleState::Running);
+    }
+    drop(peers);
+    let report = core.shutdown().unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert!(!control.request_stop_vless_inbound(0));
 }

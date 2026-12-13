@@ -151,19 +151,10 @@ fn grpc_core_one_session_cancel_preserves_healthy_sibling_and_parent_recovery() 
 }
 
 #[test]
-fn grpc_core_prepare_rejects_execution_mode_and_tun_multi_legacy_without_effects() {
+fn grpc_core_rejects_tun_multi_legacy_policy_without_effects() {
     let listener = reservation();
     let address = listener.local_addr().unwrap();
     let peer = reservation();
-    let value = client_value(address, peer.local_addr().unwrap(), false);
-    let plan = parse_native_config_json(&value.to_string()).unwrap();
-    let result = CoreInstanceBuilder::new(plan, NoLocalDns, FirstAddress, platform(), policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawServerExperimental)
-        .prepare();
-    assert!(matches!(
-        result,
-        Err(CorePrepareError::NativeVlessExecutionModeConflict)
-    ));
     let value = client_value(address, peer.local_addr().unwrap(), true);
     let plan = parse_native_config_json(&value.to_string()).unwrap();
     let policy = policy().with_grpc(GrpcCorePolicy {

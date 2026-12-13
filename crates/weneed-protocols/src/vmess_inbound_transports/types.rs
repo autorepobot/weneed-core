@@ -434,10 +434,7 @@ impl VmessXhttpInbound {
                 legacy.clone(),
             ))
         });
-        let raw_observer = crate::raw_server_async_observe::RawServerAsyncObserver::new(
-            limits.max_active_connections(),
-            limits.max_pending_handshakes(),
-        );
+        let raw_observer = prepared.state.raw.clone();
         let live = Arc::new(VmessXhttpLive {
             h1,
             h1_policy: self.options.h1,
@@ -483,6 +480,28 @@ impl VmessXhttpInbound {
             &Arc<crate::connection_budget::ConnectionBudget>,
         )>,
         stop: CancellationToken,
+    ) -> io::Result<Pin<Box<dyn Future<Output = ()> + Send>>> {
+        self.start_and_serve_h3_observed(sockets, base_acl, budgets, stop, None)
+    }
+
+    /// Start H3 listeners, retaining terminal transport statistics for VLESS inbounds.
+    ///
+    /// # Errors
+    /// Returns the listener preparation or binding failure.
+    #[cfg(feature = "transport-xhttp-h3")]
+    pub fn start_and_serve_h3_observed(
+        &self,
+        sockets: Vec<(
+            std::net::UdpSocket,
+            Option<Arc<weneed_config_adapter::InboundAccessControl>>,
+        )>,
+        base_acl: Option<&Arc<weneed_config_adapter::InboundAccessControl>>,
+        budgets: Option<(
+            &Arc<crate::connection_budget::CoreResourceBudgets>,
+            &Arc<crate::connection_budget::ConnectionBudget>,
+        )>,
+        stop: CancellationToken,
+        state: Option<Arc<crate::vless_inbound_transports::VlessInboundState>>,
     ) -> io::Result<Pin<Box<dyn Future<Output = ()> + Send>>> {
         let Some(cfg) = &self.h3_config else {
             return Err(io::Error::other("VMess XHTTP inbound does not have H3 enabled"));
@@ -545,10 +564,18 @@ impl VmessXhttpInbound {
             live.h2.envelope().clone(),
             live.legacy.clone(),
             stop.clone(),
-            &cfg.raw_observer,
+            state.as_ref().map_or(&cfg.raw_observer, |state| &state.raw),
         )?;
+        let lease = state.as_ref().map(|state| state.listener());
         Ok(Box::pin(async move {
-            let _ = crate::xhttp_h3_server::inbound::serve_listeners(started, &stop).await;
+            let _lease = lease;
+            let result = crate::xhttp_h3_server::inbound::serve_listeners(started, &stop).await;
+            if let Some(state) = state {
+                if result.1.is_err() {
+                    state.raw.accept_failed();
+                }
+                let _ = state.h3.set(result);
+            }
         }))
     }
 }

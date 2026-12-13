@@ -203,8 +203,6 @@ pub(crate) use weneed_xhttp::grpc_wire;
 pub(crate) use weneed_platform_net::prefixed_io;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_xhttp::sing_mux;
-#[cfg(feature = "transport-httpupgrade")]
-pub(crate) use weneed_protocols::http_upgrade_server;
 #[cfg(feature = "transport-grpc")]
 pub use grpc_server::GrpcServerRunReport;
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -241,15 +239,11 @@ mod routing_resolution;
 pub(crate) use weneed_protocols::sni_router;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::vmess_raw_native;
-#[cfg(feature = "transport-ws")]
-pub(crate) use weneed_protocols::ws_core;
 #[cfg(all(test, feature = "transport-ws"))]
 #[path = "unit_tests/ws_core_tests.rs"]
 mod ws_core_tests;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::ws_resolution;
-#[cfg(feature = "transport-ws")]
-pub(crate) use weneed_protocols::ws_server_session;
 #[cfg(feature = "transport-ws")]
 pub use weneed_protocols::ws_transport;
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -359,8 +353,6 @@ pub use vless_raw_state::{
 pub(crate) use weneed_xhttp::native_frontend_owner;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::native_socks_frontend;
-#[cfg(feature = "experimental-vless-raw-async")]
-mod tcp_inbound;
 #[cfg(all(test, feature = "experimental-vless-raw-async"))]
 #[path = "."]
 pub(crate) mod http_proxy_inbound {
@@ -384,20 +376,17 @@ pub use socks_async_session::{
     AsyncSocksDirectionCounters, AsyncSocksSessionCounters, AsyncSocksSessionError, AsyncSocksWriteFailure,
 };
 #[cfg(feature = "experimental-vless-raw-async")]
-mod core_host_raw_server;
+mod vless_reports;
+#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[path = "unit_tests/unscoped_server_dialer.rs"]
+mod unscoped_server_dialer;
 pub(crate) use weneed_xhttp::deadline;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::encryption_server_async_buffer;
 pub(crate) use weneed_xhttp::error;
-#[cfg(feature = "transport-legacy-http")]
-pub(crate) use weneed_protocols::legacy_http_server;
-#[cfg(feature = "transport-xhttp")]
-pub(crate) use weneed_protocols::xhttp_server;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::plain_vless_server;
 pub(crate) use weneed_protocols::plain_vless_tcp;
-#[cfg(feature = "experimental-vless-raw-async")]
-pub(crate) use weneed_protocols::raw_server_async;
 #[cfg(all(test, feature = "experimental-vless-raw-async"))]
 pub(crate) use weneed_protocols::raw_server_async_bridge;
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -440,8 +429,6 @@ pub(crate) use weneed_protocols::reality_server_async_buffer;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::reality_server_async_cpu;
 #[cfg(feature = "experimental-vless-raw-async")]
-pub(crate) use weneed_protocols::reality_server_async_handshake;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::reality_server_async_observe;
 pub use weneed_tls_certs::RawTlsConfigError;
 #[cfg(all(test, feature = "experimental-vless-raw-async"))]
@@ -476,7 +463,7 @@ pub(crate) use weneed_xhttp::reality_server;
 pub(crate) use weneed_xhttp::server_service;
 pub(crate) use weneed_protocols::socks_handshake;
 pub(crate) use weneed_protocols::{socks_listener, socks_session};
-#[cfg(feature = "experimental-vless-raw-async")]
+#[cfg(all(test, feature = "experimental-vless-raw-async"))]
 pub(crate) use weneed_protocols::server_network;
 #[cfg(all(
     test,
@@ -566,10 +553,7 @@ pub use core_host::{
     CoreWaitError, DrainOutcome, PreparedCorePlan,
 };
 #[cfg(feature = "experimental-vless-raw-async")]
-pub use core_host_raw_server::{
-    CoreVlessServerPrepareError, CoreVlessServerStartError, VlessServerCoreReport,
-    VlessServerInboundReport,
-};
+pub use vless_reports::{VlessServerCoreReport, VlessServerInboundReport};
 pub use deadline::{RealityClientDeadlinePolicy, RealityClientPhase, RealityClientPolicyError};
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use encryption_server_async_buffer::EncryptionServerBufferSnapshot;

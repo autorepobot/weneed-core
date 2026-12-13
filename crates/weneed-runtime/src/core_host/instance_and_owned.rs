@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #[cfg(feature = "experimental-vless-raw-async")]
-use super::{CoreNativeRawSocksReport, NativeRawCoreService, VlessServerCoreService};
+use super::{CoreNativeRawSocksReport, NativeRawCoreService};
 use super::{
     Arc, AssertUnwindSafe, ConfiguredNetworkOwner,
     ConfiguredNetworkOwnerFailure, CoreCleanupFailure, CoreControl, CoreLifecycleState,
-    CoreRunReport, CoreRuntimeFailure, CoreShared, CoreSocksExecutionMode,
+    CoreRunReport, CoreRuntimeFailure, CoreShared,
     CoreStartFailure, CoreStartGate, CoreStatus, CoreSupervisorSpawner, CoreSupervisorTask,
     CoreWaitError, DispatcherReportSource, Duration, Instant, JoinHandle,
     Mutex, PlatformNetwork, SocketAddr, TcpDispatcherReport, catch_unwind,
@@ -137,7 +137,6 @@ where
             owned: Box::new(owned),
         });
     }
-    let fallback_mode = owned.socks_execution_mode;
     let fallback_report_source = Arc::clone(&owned.report_source);
     let fallback_platform = owned.platform.clone();
     let fallback_shutdown_timeout = owned.shutdown_timeout;
@@ -153,7 +152,6 @@ where
         task_gate.wait();
         let Some(mut owned) = lock_recover(&task_transfer).take() else {
             let mut fallback = CoreOwned::new(
-                fallback_mode,
                 fallback_report_source,
                 fallback_platform,
                 fallback_shutdown_timeout,
@@ -179,7 +177,6 @@ where
         Err(kind) => {
             let owned = lock_recover(&transfer).take().unwrap_or_else(|| {
                 CoreOwned::new(
-                    fallback_mode,
                     err_report_source,
                     err_platform,
                     fallback_shutdown_timeout,
@@ -197,7 +194,6 @@ where
 pub(crate) struct CoreOwned {
     pub(super) network_monitor: Option<crate::NetworkMonitor>,
     pub(super) network_monitor_observer: Option<crate::NetworkMonitorObserver>,
-    pub(super) socks_execution_mode: CoreSocksExecutionMode,
     pub(super) configured_network: Option<ConfiguredNetworkOwner>,
     pub(super) state_store: Option<Arc<crate::config_driven_dns::state_store::StateStore>>,
     pub(super) rule_sets: Option<crate::rule_set_manager::RuleSetManager>,
@@ -211,8 +207,6 @@ pub(crate) struct CoreOwned {
     pub(super) system_proxy: Option<crate::system_proxy::SystemProxyGuard>,
     #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) native_raw_socks: Option<NativeRawCoreService>,
-    #[cfg(feature = "experimental-vless-raw-async")]
-    pub(super) native_vless_server: Option<VlessServerCoreService>,
     #[cfg(all(windows, feature = "tun-tcp"))]
     pub(super) windows_tun: Option<Box<crate::windows_wintun_runtime::WindowsSystemTunOwner>>,
     #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
@@ -223,8 +217,6 @@ pub(crate) struct CoreOwned {
     pub(super) darwin_tun: Option<Box<crate::darwin_tun_runtime::DarwinSystemTunOwner>>,
     #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
     pub(super) freebsd_tun: Option<Box<crate::freebsd_tun_runtime::FreeBsdSystemTunOwner>>,
-    #[cfg(feature = "experimental-vless-raw-async")]
-    pub(super) native_vless_server_report: Option<crate::VlessServerCoreReport>,
     #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) native_raw_report: Option<CoreNativeRawSocksReport>,
     pub(super) report_source: Arc<dyn DispatcherReportSource>,
@@ -250,7 +242,6 @@ impl CoreOwned {
     }
 
     pub(super) fn new(
-        socks_execution_mode: CoreSocksExecutionMode,
         report_source: Arc<dyn DispatcherReportSource>,
         platform: PlatformNetwork,
         shutdown_timeout: Duration,
@@ -259,7 +250,6 @@ impl CoreOwned {
         Self {
             network_monitor: None,
             network_monitor_observer: None,
-            socks_execution_mode,
             configured_network: None,
             state_store: None,
             rule_sets: None,
@@ -273,8 +263,6 @@ impl CoreOwned {
             system_proxy: None,
             #[cfg(feature = "experimental-vless-raw-async")]
             native_raw_socks: None,
-            #[cfg(feature = "experimental-vless-raw-async")]
-            native_vless_server: None,
             #[cfg(all(windows, feature = "tun-tcp"))]
             windows_tun: None,
             #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
@@ -285,8 +273,6 @@ impl CoreOwned {
             darwin_tun: None,
             #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
             freebsd_tun: None,
-            #[cfg(feature = "experimental-vless-raw-async")]
-            native_vless_server_report: None,
             #[cfg(feature = "experimental-vless-raw-async")]
             native_raw_report: None,
             report_source,
@@ -307,10 +293,6 @@ impl CoreOwned {
     pub(super) fn request_native_shutdown(&self) {
         #[cfg(feature = "experimental-vless-raw-async")]
         if let Some(service) = &self.native_raw_socks {
-            service.request_shutdown();
-        }
-        #[cfg(feature = "experimental-vless-raw-async")]
-        if let Some(service) = &self.native_vless_server {
             service.request_shutdown();
         }
     }
@@ -478,8 +460,6 @@ impl CoreOwned {
         }
         #[cfg(feature = "experimental-vless-raw-async")]
         self.finish_native_raw(&mut cleanup_failures, &mut cleanup_failures_truncated);
-        #[cfg(feature = "experimental-vless-raw-async")]
-        self.finish_native_vless_server(&mut cleanup_failures, &mut cleanup_failures_truncated);
         if let Some(mut sp) = self.system_proxy.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| sp.restore()));
         }
@@ -567,7 +547,6 @@ impl CoreOwned {
         self.log_runtime = None;
         let shutdown_duration = shutdown_started_at.elapsed();
         CoreRunReport {
-            socks_execution_mode: self.socks_execution_mode,
             terminal_state,
             start_failure,
             runtime_failure,
@@ -576,7 +555,7 @@ impl CoreOwned {
             #[cfg(feature = "experimental-vless-raw-async")]
             native_raw_socks: self.native_raw_report.clone(),
             #[cfg(feature = "experimental-vless-raw-async")]
-            native_vless_server: self.native_vless_server_report.clone(),
+            native_vless_server: shared.and_then(CoreShared::vless_report),
             configured_network,
             dispatcher: self.dispatcher_report(),
             platform: self.platform.report(),
@@ -613,32 +592,6 @@ impl CoreOwned {
                 truncated,
                 CoreCleanupFailure::NativeRawSocksCleanup,
             );
-        }
-    }
-
-    #[cfg(feature = "experimental-vless-raw-async")]
-    pub(super) fn finish_native_vless_server(
-        &mut self,
-        failures: &mut Vec<CoreCleanupFailure>,
-        truncated: &mut bool,
-    ) {
-        if let Some(service) = self.native_vless_server.take() {
-            match catch_unwind(AssertUnwindSafe(|| service.shutdown())) {
-                Ok(Ok(report)) => self.native_vless_server_report = Some(report),
-                Ok(Err(failure)) => {
-                    self.native_vless_server_report = failure.report.map(|report| *report);
-                    push_cleanup_failure(
-                        failures,
-                        truncated,
-                        CoreCleanupFailure::NativeVlessServerCleanup,
-                    );
-                }
-                Err(_panic_payload) => push_cleanup_failure(
-                    failures,
-                    truncated,
-                    CoreCleanupFailure::NativeVlessServerShutdownPanicked,
-                ),
-            }
         }
     }
 
@@ -800,17 +753,6 @@ impl CoreOwned {
             && let Ok(report) = catch_unwind(AssertUnwindSafe(|| service.shutdown()))
         {
             self.native_raw_report = Some(report);
-        }
-        #[cfg(feature = "experimental-vless-raw-async")]
-        if let Some(service) = self.native_vless_server.take()
-            && let Ok(report) = catch_unwind(AssertUnwindSafe(|| service.shutdown()))
-        {
-            match report {
-                Ok(report) => self.native_vless_server_report = Some(report),
-                Err(failure) => {
-                    self.native_vless_server_report = failure.report.map(|report| *report);
-                }
-            }
         }
         if let Some(mut sp) = self.system_proxy.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| sp.restore()));

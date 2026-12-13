@@ -101,6 +101,7 @@ impl<O: NativeFrontendAccounting> ReservedPermit<O> {
 }
 
 struct SessionLease<O: NativeFrontendAccounting> {
+    inbound: Option<Arc<crate::vless_inbound_transports::VlessInboundState>>,
     id: usize,
     socks_peer: std::net::SocketAddr,
     observer: Arc<O>,
@@ -143,6 +144,9 @@ impl<O: NativeFrontendAccounting> AsyncSocksSessionObserver for SessionLease<O> 
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(released) = permit.take() {
+                if let Some(raw) = &self.inbound {
+                    raw.handshake_finished();
+                }
                 self.observer.handshake_released();
                 drop(released);
             }
@@ -152,6 +156,9 @@ impl<O: NativeFrontendAccounting> AsyncSocksSessionObserver for SessionLease<O> 
 impl<O: NativeFrontendAccounting> Drop for SessionLease<O> {
     fn drop(&mut self) {
         self.observe(AsyncSocksSessionEvent::HandshakeFinished, Instant::now());
+        if let Some(raw) = &self.inbound {
+            raw.frontend_finished();
+        }
         self.observer.session_finished_id(self.id);
     }
 }
@@ -330,6 +337,7 @@ where
                 let handshake = handshake.admit();
                 let id = observer.session_admitted();
                 let lease = SessionLease {
+                    inbound: None,
                     id,
                     socks_peer: peer_addr,
                     observer: Arc::clone(observer),
@@ -375,7 +383,7 @@ where
                         },
                     ));
                     let storage = SessionFutureStorage::new(lease.observer.as_ref(), std::mem::size_of_val(session.as_ref().get_ref()));
-                    let report = await_session_owner(session, local_session, &parent_session).await;
+                    let report = await_session_owner(session, local_session, &parent_session, None).await;
                     drop(storage);
                     lease.observer.record_session(id, admitted_at, peer_addr, report);
                 })?;
@@ -391,6 +399,7 @@ async fn await_session_owner<F: std::future::Future>(
     session: F,
     local: Option<CancellationToken>,
     parent: &CancellationToken,
+    inbound_stop: Option<&CancellationToken>,
 ) -> F::Output {
     let Some(local) = local else {
         return session.await;
@@ -399,6 +408,13 @@ async fn await_session_owner<F: std::future::Future>(
     tokio::select! {
         biased;
         () = parent.cancelled() => { local.cancel(); session.await }
+        () = async {
+            if let Some(stop) = inbound_stop {
+                stop.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => { local.cancel(); session.await }
         report = &mut session => report,
     }
 }
@@ -472,6 +488,14 @@ where
             ));
         }
     }
+    // Keep one persistent cancellation waiter per VLESS slot. A stop must
+    // release every bound address even when no new connections arrive.
+    let mut stops = services.slots.iter().enumerate().filter_map(|(index, slot)| {
+        let crate::sni_router::PreparedInboundSlot::Vless(vless) = slot else { return None };
+        listeners.iter().any(|entry| entry.spec.index == index).then(|| {
+            (index, vless.state.listener(), Box::pin(vless.state.stop.cancelled()))
+        })
+    }).collect::<Vec<_>>();
     let mut tcp_stopped = false;
     loop {
         tokio::select! {
@@ -481,10 +505,19 @@ where
             () = accept_stop.cancel.cancelled(), if !tcp_stopped => {
                 tcp_stopped = true;
                 listeners.clear();
+                stops.clear();
                 if let Some(cb) = on_accept_stop.take() {
                     cb();
                 }
                 accept_stop.mark_stopped();
+            }
+            pos = std::future::poll_fn(|cx| {
+                stops.iter_mut().position(|(_, _, wait)| wait.as_mut().poll(cx).is_ready())
+                    .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+            }), if !stops.is_empty() => {
+                let (index, _lease, _wait) = stops.swap_remove(pos);
+                listeners.retain(|entry| entry.spec.index != index);
+                rr_cursor = 0;
             }
             result = frontend.join_next(), if !frontend.is_empty() => {
                 if let Some(result) = result {
@@ -545,7 +578,7 @@ where
                     .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
                 let handshake_reserved = ReservedPermit::new(handshake_permit, observer, true);
                 Ok::<_, io::Error>((slot_idx, socket, peer_addr, admitted_at, active_reserved, handshake_reserved))
-            }, if !tcp_stopped && frontend.len() < policy.listener().max_active_sessions() => {
+            }, if !tcp_stopped && !listeners.is_empty() && frontend.len() < policy.listener().max_active_sessions() => {
                 let (slot_idx, socket, peer_addr, admitted_at, active_reserved, handshake_reserved) =
                     accepted.inspect_err(|_| observer.accept_failed())?;
                 let Some(slot) = listeners.get(slot_idx) else {
@@ -574,8 +607,25 @@ where
                 };
                 let active_permit = active_reserved.admit();
                 let handshake_permit = handshake_reserved.admit();
+                let vless = match services.slots.get(inbound_index) {
+                    Some(crate::sni_router::PreparedInboundSlot::Vless(vless)) => Some(&vless.state),
+                    _ => None,
+                };
+                let inbound_stop = vless.map(|state| state.stop.clone());
+                if inbound_stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    continue;
+                }
+                let inbound = vless.cloned();
+                if let Some(raw) = &inbound {
+                    raw.frontend_admitted();
+                }
+                let joined = inbound.clone().map(|raw| {
+                    Box::new(move |error: Option<&tokio::task::JoinError>| raw.frontend_joined(error))
+                        as Box<dyn FnOnce(Option<&tokio::task::JoinError>) + Send + Sync>
+                });
                 let id = observer.session_admitted();
                 let lease = SessionLease {
+                    inbound,
                     id,
                     socks_peer: peer_addr,
                     observer: Arc::clone(observer),
@@ -588,9 +638,10 @@ where
                 let streams = streams.clone();
                 let auth = if inbound_index == 0 { auth.clone() } else { None };
                 let parent_session = stop.clone();
-                let local_session = observer.session_cancellation(id);
+                let local_session = observer.session_cancellation(id)
+                    .or_else(|| inbound_stop.as_ref().map(|_| CancellationToken::new()));
                 let cancellation = local_session.clone().unwrap_or_else(|| parent_session.clone());
-                frontend.spawn(async move {
+                frontend.spawn_observed(async move {
                     let _outer_permit = outer_permit;
                     #[cfg(any(test, feature = "test-support"))]
                     lease.observer.before_session(id);
@@ -671,10 +722,10 @@ where
                         lease.observer.as_ref(),
                         std::mem::size_of_val(session.as_ref().get_ref()),
                     );
-                    let report = await_session_owner(session, local_session, &parent_session).await;
+                    let report = await_session_owner(session, local_session, &parent_session, inbound_stop.as_ref()).await;
                     drop(storage);
                     lease.observer.record_session(id, admitted_at, peer_addr, report);
-                })?;
+                }, joined)?;
                 observer.frontend_population(frontend.len());
             }
         }

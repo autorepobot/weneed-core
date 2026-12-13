@@ -1493,19 +1493,13 @@ fn run_case(directory: &Path) -> Result<Value, String> {
                 .with(PlatformNetworkPurpose::VlessRawTcp)
                 .with(PlatformNetworkPurpose::FreedomTcp);
             let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), coverage);
-            let core_execution = if role == "rust-client" {
-                CoreSocksExecutionMode::NativeVlessRawExperimental
-            } else {
-                CoreSocksExecutionMode::NativeVlessRawServerExperimental
-            };
             let mut builder = CoreInstanceBuilder::new(
                 plan,
                 fixed::NeverResolver,
                 FirstAddress,
                 platform,
                 fixed::core_policy(),
-            )
-            .with_socks_execution_mode(core_execution);
+            );
             if role == "rust-client" && security == "reality" {
                 builder = builder.with_vless_client(fixed::client_security());
             }

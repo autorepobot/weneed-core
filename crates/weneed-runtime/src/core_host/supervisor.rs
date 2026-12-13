@@ -31,7 +31,8 @@ pub(super) fn fail_start(
     let failure = lock_recover(&shared.startup_timed_out)
         .map_or(failure, |timeout| CoreStartFailure::StartupTimeout { timeout });
     let shutdown_started_at = shared.begin_stopping();
-    let report = Arc::new(owned.finish(
+    let report = Arc::new(owned.finish_with_shared(
+        Some(shared),
         CoreLifecycleState::StartFailedRolledBack,
         Some(failure),
         None,
@@ -92,7 +93,6 @@ pub(super) fn run_supervisor_contained(shared: &CoreShared, mut owned: CoreOwned
             let shutdown_duration = shutdown_started_at.elapsed();
             let cleanup_failures = vec![CoreCleanupFailure::SupervisorPanicked];
             CoreRunReport {
-                socks_execution_mode: owned.socks_execution_mode,
                 terminal_state: CoreLifecycleState::Stopped,
                 start_failure: None,
                 runtime_failure: Some(CoreRuntimeFailure::SupervisorPanicked),
@@ -101,7 +101,7 @@ pub(super) fn run_supervisor_contained(shared: &CoreShared, mut owned: CoreOwned
                 #[cfg(feature = "experimental-vless-raw-async")]
                 native_raw_socks: owned.native_raw_report.clone(),
                 #[cfg(feature = "experimental-vless-raw-async")]
-                native_vless_server: owned.native_vless_server_report.clone(),
+                native_vless_server: shared.vless_report(),
                 configured_network: None,
                 dispatcher: report_source.report(),
                 platform: platform.report(),
@@ -173,6 +173,10 @@ pub(super) fn run_supervisor(shared: &CoreShared, owned: &mut CoreOwned) -> Core
         if shared.cancellation.is_cancelled() {
             break None;
         }
+        #[cfg(feature = "experimental-vless-raw-async")]
+        if let Some(inbound_index) = shared.unexpected_vless_exit() {
+            break Some(CoreRuntimeFailure::NativeInboundExited { inbound_index });
+        }
         if owned.dns_ingress.as_ref().is_some_and(crate::dns_inbound::DnsIngressOwner::is_finished) {
             break Some(CoreRuntimeFailure::DnsListenerExited);
         }
@@ -196,42 +200,6 @@ pub(super) fn run_supervisor(shared: &CoreShared, owned: &mut CoreOwned) -> Core
         ))]
         if let Some(failure) = poll_tun_failure(owned) {
             break Some(failure);
-        }
-        #[cfg(feature = "experimental-vless-raw-async")]
-        if let Some(service) = owned.native_vless_server.as_mut() {
-            #[cfg(any(
-                feature = "transport-ws",
-                feature = "transport-grpc",
-                feature = "transport-httpupgrade",
-                feature = "transport-legacy-http",
-                feature = "transport-mkcp",
-                feature = "transport-quic",
-                feature = "transport-xhttp"
-            ))]
-            if service
-                .reap_finished()
-                .into_iter()
-                .any(|(index, failed)| failed || !shared.vless_inbound_stop_requested(index))
-            {
-                break Some(CoreRuntimeFailure::NativeVlessServerExited);
-            }
-            if service.is_finished() {
-                if !shared.all_vless_inbounds_stop_requested() {
-                    break Some(CoreRuntimeFailure::NativeVlessServerExited);
-                }
-                // An explicit listener stop must reap its worker even when it
-                // was the last listener, without stopping the Core authority.
-                if let Some(service) = owned.native_vless_server.take() {
-                    match service.shutdown() {
-                        Ok(report) => owned.native_vless_server_report = Some(report),
-                        Err(failure) => {
-                            owned.native_vless_server_report =
-                                failure.report.map(|report| *report);
-                            break Some(CoreRuntimeFailure::NativeVlessServerExited);
-                        }
-                    }
-                }
-            }
         }
         shared.wait_poll_or_shutdown(owned.monitor_poll_interval);
     };

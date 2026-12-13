@@ -108,7 +108,7 @@ fn endpoints(protocol: &str, port: u16, dest: u16) -> (Value, Value) {
 
 fn exchange(client: &Value, dir: &Path, echo: &EchoTcpServer) {
     let port = u16::try_from(client["inbound"][0]["listen"]["port"].as_u64().unwrap()).unwrap();
-    let core = start_core_default_client(&client.to_string(), dir);
+    let core = start_native_core(&client.to_string(), dir);
     wait_for_listener_alive(&core);
     let payload = b"xhttp-reality-echo";
     assert_eq!(
@@ -124,16 +124,7 @@ fn h1_only_reality_accepts_h1_and_closes_h2_on_every_listener() {
     let pki = build_test_pki(&[SNI]);
     let dest =
         CamouflageTlsServer::start(&pki, vec![b"h2".to_vec(), b"http/1.1".to_vec()], 0, vec![]);
-    for (protocol, mode) in [
-        ("vless", CoreSocksExecutionMode::NativeVlessRawExperimental),
-        ("vmess", CoreSocksExecutionMode::NativeVlessRawExperimental),
-        (
-            "vless",
-            CoreSocksExecutionMode::NativeVlessRawServerExperimental,
-        ),
-        ("trojan", CoreSocksExecutionMode::NativeVlessRawExperimental),
-        ("shadowsocks", CoreSocksExecutionMode::NativeVlessRawExperimental),
-    ] {
+    for protocol in ["vless", "vmess", "trojan", "shadowsocks"] {
         let port = free_v4_port();
         let (server, client) = endpoints(protocol, port, dest.port);
         let parsed = parse_native_config_json(&server.to_string()).unwrap();
@@ -153,8 +144,8 @@ fn h1_only_reality_accepts_h1_and_closes_h2_on_every_listener() {
             assert!(validate_reality_transport_alpn(&transport, Some(b"http/1.1")).is_ok());
             assert!(validate_reality_transport_alpn(&transport, Some(b"h2")).is_err());
         }
-        eprintln!("testing {protocol} {mode:?}");
-        let _server = start_core_with_mode(&server.to_string(), &dir.0, mode);
+        eprintln!("testing {protocol}");
+        let _server = start_native_core(&server.to_string(), &dir.0);
         reject_h2_preface(&client, port, &pki);
         exchange(&client, &dir.0, &echo);
         dest.assert_offers(&[b"http/1.1"]);
@@ -173,7 +164,7 @@ fn split_reality_offers_follow_each_leg_independently() {
     let (mut server, mut client) = endpoints("vless", port, dest.port);
     server["inbound"][0]["security"]["settings"]["serverNames"] = json!([SNI, DOWNLOAD]);
     server["inbound"][0]["transport"]["settings"]["httpVersions"] = json!(["h1", "h2"]);
-    let _server = start_core_default_client(&server.to_string(), &dir.0);
+    let _server = start_native_core(&server.to_string(), &dir.0);
     for (up, down) in [("auto", "h1"), ("h1", "h2")] {
         let mut security = client["outbound"][0]["security"].clone();
         security["settings"]["serverName"] = json!(DOWNLOAD);

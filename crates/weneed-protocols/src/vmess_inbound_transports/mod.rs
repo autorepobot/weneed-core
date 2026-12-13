@@ -33,7 +33,7 @@ pub use types::VmessXhttpInbound;
 pub use types::VmessXhttpH3Config;
 #[cfg(feature = "transport-xhttp")]
 pub use types::VmessXhttpLive;
-pub use prepare::{prepare_transport_and_security, prepare_transport_and_security_with_options, validate_tls_transport_alpn, validate_reality_transport_alpn};
+pub use prepare::{InboundTransportError, prepare_transport_and_security, prepare_transport_and_security_with_options, validate_tls_transport_alpn, validate_reality_transport_alpn};
 pub use dispatch::{VmessCarrierContext, dispatch_transport_carrier};
 #[cfg(feature = "transport-xhttp")]
 pub use dispatch::serve_xhttp_tcp;

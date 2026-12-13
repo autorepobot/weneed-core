@@ -104,6 +104,14 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
     let mut bridge_manager = None;
     let xudp_global = Arc::new(crate::outbound_mux_pool::XudpMigrationTable::default());
     let policy = prepared.policy;
+    let inbound_slots = Arc::clone(&prepared.slots);
+    let cancel_vless = || {
+        for slot in inbound_slots.iter() {
+            if let crate::sni_router::PreparedInboundSlot::Vless(inbound) = slot {
+                inbound.state.stop.cancel();
+            }
+        }
+    };
     let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
         if parent.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -342,6 +350,49 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                 }
             }
         }
+        let server_escape_platform = crate::outbound_group::build_internal_escape_platform(
+            &prepared.config,
+            &prepared.bundle.platform,
+        );
+        let reality_start_params = crate::inbound_reality::InboundRealityStartParams {
+            max_active_connections: policy.listener().max_active_sessions(),
+            max_pending_handshakes: policy.listener().max_pending_handshakes(),
+            resolution_backend: &prepared.bundle.resolution_backend,
+            platform: &server_escape_platform,
+            operation_timeout: policy.listener().session().establishment_timeout(),
+            poll: policy.connect_poll_interval(),
+            parent,
+            stop,
+        };
+        let mut inbound_reality_cpus = Vec::new();
+        for slot in prepared.slots.iter() {
+            let cpu = match slot {
+                #[cfg(feature = "transport-anytls")]
+                crate::sni_router::PreparedInboundSlot::AnyTls(anytls) => {
+                    anytls.start_reality_if_needed(&reality_start_params)?
+                }
+                crate::sni_router::PreparedInboundSlot::Proxy {
+                    security: crate::sni_router::RawInboundSecurity::Reality(slot),
+                    ..
+                } => slot.start(&reality_start_params)?,
+                crate::sni_router::PreparedInboundSlot::Vless(vless) => {
+                    vless.start_reality_if_needed(&crate::inbound_reality::InboundRealityStartParams {
+                        stop: &vless.state.stop,
+                        ..reality_start_params
+                    })?
+                }
+                crate::sni_router::PreparedInboundSlot::Vmess(vmess) => {
+                    vmess.start_reality_if_needed(&reality_start_params)?
+                }
+                _ => None,
+            };
+            if let Some(cpu_owner) = cpu {
+                inbound_reality_cpus.push(cpu_owner);
+            }
+        }
+        if parent.is_cancelled() || stop.is_cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
         let log_runtime_ref = &prepared.bundle.log_runtime;
         let mut std_listeners = Vec::with_capacity(inbounds.len());
         let mut local_addrs_vec = Vec::with_capacity(
@@ -428,10 +479,6 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
         let config = Arc::clone(&prepared.config);
         let counters = Arc::clone(&prepared.bundle.counters);
         let dispatcher = Arc::clone(&prepared.bundle.dispatcher);
-        let server_escape_platform = crate::outbound_group::build_internal_escape_platform(
-            &config,
-            &prepared.bundle.platform,
-        );
         let inbound_budgets: Arc<[Arc<crate::connection_budget::ConnectionBudget>]> =
             config.inbounds().iter()
                 .map(|inbound| prepared.bundle.resource_budgets.new_inbound_listener_budget_for(Some(inbound.tag())))
@@ -458,39 +505,6 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
             resource_budgets: Arc::clone(&prepared.bundle.resource_budgets),
             inbound_budgets,
         });
-        let reality_start_params = crate::inbound_reality::InboundRealityStartParams {
-            max_active_connections: policy.listener().max_active_sessions(),
-            max_pending_handshakes: policy.listener().max_pending_handshakes(),
-            resolution_backend: &prepared.bundle.resolution_backend,
-            platform: &server_escape_platform,
-            operation_timeout: policy.listener().session().establishment_timeout(),
-            poll: policy.connect_poll_interval(),
-            parent,
-            stop,
-        };
-        let mut inbound_reality_cpus = Vec::new();
-        for slot in services.slots.iter() {
-            let cpu = match slot {
-                #[cfg(feature = "transport-anytls")]
-                crate::sni_router::PreparedInboundSlot::AnyTls(anytls) => {
-                    anytls.start_reality_if_needed(&reality_start_params)?
-                }
-                crate::sni_router::PreparedInboundSlot::Proxy {
-                    security: crate::sni_router::RawInboundSecurity::Reality(slot),
-                    ..
-                } => slot.start(&reality_start_params)?,
-                crate::sni_router::PreparedInboundSlot::Vless(vless) => {
-                    vless.start_reality_if_needed(&reality_start_params)?
-                }
-                crate::sni_router::PreparedInboundSlot::Vmess(vmess) => {
-                    vmess.start_reality_if_needed(&reality_start_params)?
-                }
-                _ => None,
-            };
-            if let Some(cpu_owner) = cpu {
-                inbound_reality_cpus.push(cpu_owner);
-            }
-        }
         let mut trojan_reality_cpus = Vec::new();
         for slot in services.slots.iter() {
             if let crate::sni_router::PreparedInboundSlot::Trojan(trojan) = slot
@@ -722,7 +736,7 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                         vless.start_xhttp_if_needed(
                             &slot_services,
                             slot_local,
-                            stop,
+                            &vless.state.stop,
                             &mut xhttp_app_tasks,
                         )?;
                     }
@@ -921,7 +935,7 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                                                 services: Arc::clone(&slot_svcs),
                                                 listener_budget,
                                                 access_control: entry.access_control,
-                                                stop: stop.clone(),
+                                                stop: vless.state.stop.clone(),
                                             },
                                         ),
                                     );
@@ -953,7 +967,7 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                                                 services: Arc::clone(&slot_svcs),
                                                 listener_budget,
                                                 access_control: entry.access_control,
-                                                stop: stop.clone(),
+                                                stop: vless.state.stop.clone(),
                                             },
                                         ),
                                     );
@@ -1019,11 +1033,12 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                                     "VLESS XHTTP H3 listener budget index out of bounds",
                                 )
                             })?;
-                        let h3_fut = xhttp.start_and_serve_h3(
+                        let h3_fut = xhttp.start_and_serve_h3_observed(
                             group,
                             vless.access_control.as_ref(),
                             Some((&services.resource_budgets, &listener_budget)),
-                            stop.clone(),
+                            vless.state.stop.clone(),
+                            Some(Arc::clone(&vless.state)),
                         )?;
                         udp_tasks.spawn(h3_fut);
                     }
@@ -1297,9 +1312,20 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                 let s_comb1 = combined_stop.clone();
                 let s_slot = bound.slot_stop.clone();
                 let s_link = link_stop.clone();
+                let inbound_stop = match services.slots.get(bound.slot_idx) {
+                    Some(crate::sni_router::PreparedInboundSlot::Vless(inbound)) => Some(inbound.state.stop.clone()),
+                    _ => None,
+                };
                 tokio::spawn(async move {
                     tokio::select! {
                         () = s_slot.cancelled() => {}
+                        () = async {
+                            if let Some(token) = inbound_stop {
+                                token.cancelled().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
                         () = s_link.cancelled() => {}
                     }
                     s_comb1.cancel();
@@ -1475,6 +1501,7 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
             }
             if wg_start_err.is_some() || parent.is_cancelled() {
                 stop.cancel();
+                cancel_vless();
                 if !prepared.cohosted_bundle {
                     prepared.bundle.detour.cancel();
                 }
@@ -1639,6 +1666,7 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
             drain_bridge.abort();
             session_stop.cancel();
             stop.cancel();
+            cancel_vless();
             aux_stop.cancel();
             if !prepared.cohosted_bundle {
                 prepared.bundle.detour.cancel();
@@ -1755,6 +1783,7 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
     }));
     let shutdown_started = observer.stopping();
     stop.cancel();
+    cancel_vless();
     observer.update(|s| s.listener_alive = false);
     let mut report = empty_report(observer);
     report.exit_error = match result {
@@ -1782,6 +1811,16 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
         }));
     }
     drop(frontend);
+    #[cfg(feature = "transport-grpc")]
+    if let Some(runtime) = runtime.as_ref() {
+        runtime.block_on(async {
+            for slot in prepared.slots.iter() {
+                if let crate::sni_router::PreparedInboundSlot::Vless(inbound) = slot {
+                    inbound.state.drain_aborted_rpcs().await;
+                }
+            }
+        });
+    }
     if let Some(auth) = auth.as_mut() {
         let result = auth.shutdown();
         observer.update(|s| s.auth = result.snapshot);
