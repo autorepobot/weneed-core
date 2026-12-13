@@ -1269,6 +1269,56 @@ mod tests {
     }
 
     #[test]
+    fn dns_only_json_answers_hosts_without_publishing_a_socks_port() {
+        use std::net::UdpSocket;
+
+        unsafe extern "C" fn deny_dial(_: *mut c_void, _: u64, _: u64, _: usize) -> i32 {
+            1
+        }
+
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let address = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+        let json = format!(r#"{{
+            "general":{{"schema":{{"major":1,"minor":0}}}},
+            "inbound":[{{"protocol":"dns","tag":"local-dns",
+                "listen":{{"address":"127.0.0.1","port":{},"networks":["udp"]}}}}],
+            "dns":{{"resolvers":[{{"type":"hosts","tag":"hosts",
+                "settings":{{"entries":{{"local.test":"192.0.2.42"}}}}}}],"final":"hosts"}},
+            "outbound":[{{"tag":"direct","protocol":"direct"}}],
+            "route":{{"final":"direct"}}
+        }}"#, address.port());
+        let mut handle = 0;
+        // SAFETY: The JSON remains live during the call and handle is exclusive, aligned output.
+        let rc = unsafe {
+            crate::weneed_core_create_json(json.as_ptr(), json.len(), Some(deny_dial), std::ptr::null_mut(), &raw mut handle)
+        };
+        assert_eq!(rc, OK);
+        assert_eq!(crate::weneed_core_start(handle), OK);
+        let status = wait_running_and_publish_observation(handle, 1, 0);
+        assert_eq!(status.socks_port, 0);
+        client.connect(address).unwrap();
+        let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05local\x04test\x00\x00\x01\x00\x01";
+        client.send(query).unwrap();
+        let mut response = [0; 512];
+        let size = client.recv(&mut response).unwrap();
+        assert_eq!(&response[..2], &query[..2]);
+        assert_eq!(&response[6..8], &[0, 1]);
+        assert!(response[..size].windows(4).any(|bytes| bytes == [192, 0, 2, 42]));
+        assert_eq!(crate::weneed_core_request_stop(handle), OK);
+        let mut receipt = StopReceipt::default();
+        // SAFETY: Receipt is exclusive, aligned output for the duration of the call.
+        let code = unsafe { crate::weneed_core_wait_stopped(handle, 10_000, &raw mut receipt) };
+        assert_eq!(code, OK);
+        assert_eq!(receipt.clean, 1);
+        assert_eq!((receipt.tasks_started, receipt.tasks_joined), (0, 0));
+        assert_eq!((receipt.active_sessions, receipt.active_leases, receipt.worker_threads), (0, 0, 0));
+        assert_eq!(receipt.policy_calls, 0);
+        assert_eq!(crate::weneed_core_release(handle), OK);
+        drop(UdpSocket::bind(address).unwrap());
+    }
+
+    #[test]
     fn compatibility_packet_frontend_starts_accepts_observation_and_stops_cleanly() {
         unsafe extern "C" fn allow_all_policy(
             _ctx: *mut c_void,
