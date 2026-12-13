@@ -228,13 +228,6 @@ fn apply_host_attributes_override(
 #[cfg(test)]
 static TEST_HOST_ENV_OVERRIDE: Mutex<Option<HostNetworkSnapshot>> = Mutex::new(None);
 
-#[cfg(test)]
-pub fn set_test_host_network_snapshot(snapshot: Option<HostNetworkSnapshot>) {
-    if let Ok(mut guard) = TEST_HOST_ENV_OVERRIDE.lock() {
-        *guard = snapshot;
-    }
-}
-
 #[derive(Debug, Default)]
 struct CachedHostEnv {
     native: Option<(Instant, HostNetworkSnapshot)>,
@@ -251,6 +244,52 @@ impl RuntimeHostNetworkEnvProvider {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn snapshot_with(
+        &self,
+        clock: impl Fn() -> Instant,
+        collect: impl FnOnce() -> HostNetworkSnapshot,
+    ) -> HostNetworkSnapshot {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = clock();
+        let (native, merged_cache) = match &mut *cache {
+            CachedHostEnv {
+                native: Some((started_at, native)),
+                merged,
+            } if now.saturating_duration_since(*started_at) < HOST_ENV_CACHE_TTL => {
+                (native, merged)
+            }
+            _ => {
+                drop(cache);
+                let started_at = clock();
+                let probed = collect();
+                cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+                let CachedHostEnv { native, merged } = &mut *cache;
+                // A probe that started earlier must not replace an already-published sample.
+                let (_, native) = match native {
+                    Some(winner) if winner.0 >= started_at => winner,
+                    slot => {
+                        *merged = None;
+                        slot.insert((started_at, probed))
+                    }
+                };
+                (native, merged)
+            }
+        };
+
+        if let Some((merged_gen, snap)) = merged_cache
+            && *merged_gen == HOST_ATTRS_GENERATION.load(Ordering::Acquire)
+        {
+            return snap.clone();
+        }
+
+        // Read the override only after acquiring the commit lock. The setters
+        // never acquire this mutex, and no other reader can publish out of order.
+        let (applied_gen, attrs) = read_host_network_attributes_override_with_gen();
+        let merged = apply_host_attributes_override(native.clone(), attrs.as_deref());
+        *merged_cache = Some((applied_gen, merged.clone()));
+        merged
+    }
 }
 
 impl HostNetworkEnvProvider for RuntimeHostNetworkEnvProvider {
@@ -262,42 +301,7 @@ impl HostNetworkEnvProvider for RuntimeHostNetworkEnvProvider {
             return override_snap.clone();
         }
 
-        let now = Instant::now();
-        let override_gen = HOST_ATTRS_GENERATION.load(Ordering::Acquire);
-        let cached_native = {
-            let guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            let native_fresh = guard
-                .native
-                .as_ref()
-                .filter(|(ts, _)| now.duration_since(*ts) < HOST_ENV_CACHE_TTL);
-            if native_fresh.is_some()
-                && let Some((merged_gen, ref snap)) = guard.merged
-                && merged_gen == override_gen
-            {
-                return snap.clone();
-            }
-            native_fresh.map(|(_, snap)| snap.clone())
-        };
-
-        let native = cached_native.unwrap_or_else(collect_host_network_snapshot);
-        let (applied_gen, current_override) = read_host_network_attributes_override_with_gen();
-        let merged = apply_host_attributes_override(native.clone(), current_override.as_deref());
-
-        let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        let keep_ts = guard
-            .native
-            .as_ref()
-            .filter(|(ts, _)| now.duration_since(*ts) < HOST_ENV_CACHE_TTL)
-            .map_or(now, |(ts, _)| *ts);
-        guard.native = Some((keep_ts, native));
-        if guard
-            .merged
-            .as_ref()
-            .is_none_or(|(existing_gen, _)| applied_gen.wrapping_sub(*existing_gen) < (1_u64 << 63))
-        {
-            guard.merged = Some((applied_gen, merged.clone()));
-        }
-        merged
+        self.snapshot_with(Instant::now, collect_host_network_snapshot)
     }
 }
 
@@ -701,6 +705,7 @@ mod tests {
 
     #[test]
     fn shared_route_env_wires_host_env_override_and_ntp_clock() {
+        let guard = HostEnvTestGuard::new();
         let env = Arc::new(SharedRouteEnv::new(FindNeighborMode::Auto, Vec::new()));
         let clock = Arc::new(crate::ntp_clock::NtpClock::new(true));
         clock.apply_sample(60_000, crate::ntp_clock::system_now_unix_ms(), 5);
@@ -724,9 +729,8 @@ mod tests {
                 wifi_bssid: Some(Box::from("02:11:22:33:44:55")),
             }]),
         };
-        set_test_host_network_snapshot(Some(fake_snap.clone()));
+        guard.set_fake_snapshot(Some(fake_snap.clone()));
         assert_eq!(env.host_network_snapshot(), Some(fake_snap));
-        set_test_host_network_snapshot(None);
 
         let sys_ms = crate::ntp_clock::system_now_unix_ms();
         let env_ms = env.current_unix_ms();
@@ -747,19 +751,59 @@ mod tests {
 
     static HOST_ATTRS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    struct HostEnvTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl HostEnvTestGuard {
+        fn new() -> Self {
+            let fixture = Self {
+                _lock: HOST_ATTRS_TEST_LOCK
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+            fixture.reset();
+            fixture
+        }
+
+        fn set_fake_snapshot(&self, snapshot: Option<HostNetworkSnapshot>) {
+            *TEST_HOST_ENV_OVERRIDE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = snapshot;
+        }
+
+        fn set_override(&self, attrs: HostNetworkAttributesOverride) {
+            set_host_network_attributes_override(attrs);
+        }
+
+        fn clear_override(&self) {
+            clear_host_network_attributes_override();
+        }
+
+        fn reset(&self) {
+            self.set_fake_snapshot(None);
+            self.clear_override();
+        }
+    }
+
+    impl Drop for HostEnvTestGuard {
+        fn drop(&mut self) {
+            self.reset();
+        }
+    }
+
     #[test]
     fn host_network_attributes_override_applies_immediately_and_clears_cleanly() {
-        let _guard = HOST_ATTRS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        clear_host_network_attributes_override();
+        let guard = HostEnvTestGuard::new();
 
         let provider = RuntimeHostNetworkEnvProvider::new();
-        // Prime the 1-second TTL cache with native OS snapshot first.
-        let baseline = provider.snapshot();
+        let start = Instant::now();
+        let clock = || start;
+        let baseline = provider.snapshot_with(clock, || wifi_snapshot("Native"));
+        let snapshot = || provider.snapshot_with(clock, || panic!("unexpected native probe"));
 
         // Push host attributes override; MUST take effect immediately without waiting for TTL.
-        set_host_network_attributes_override(HostNetworkAttributesOverride {
+        guard.set_override(HostNetworkAttributesOverride {
             network_type: Some(HostNetworkType::Wifi),
             wifi_ssid: Some(Box::from("CorpWiFi-5G")),
             wifi_bssid: Some(Box::from("aa:bb:cc:dd:ee:ff")),
@@ -772,7 +816,7 @@ mod tests {
                 .and_then(|o| o.wifi_ssid.as_deref()),
             Some("CorpWiFi-5G")
         );
-        let overridden = provider.snapshot();
+        let overridden = snapshot();
         assert_eq!(overridden.network_type, Some(HostNetworkType::Wifi));
         assert_eq!(overridden.wifi_ssid.as_deref(), Some("CorpWiFi-5G"));
         assert_eq!(overridden.wifi_bssid.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
@@ -780,14 +824,14 @@ mod tests {
         assert_eq!(overridden.network_is_constrained, Some(true));
 
         // Partial override overlays only non-None fields; empty strings normalize to None.
-        set_host_network_attributes_override(HostNetworkAttributesOverride {
+        guard.set_override(HostNetworkAttributesOverride {
             network_type: None,
             wifi_ssid: Some(Box::from("")),
             wifi_bssid: None,
             network_is_expensive: Some(false),
             network_is_constrained: None,
         });
-        let partial = provider.snapshot();
+        let partial = snapshot();
         assert_eq!(partial.network_type, baseline.network_type);
         assert_eq!(partial.wifi_ssid, baseline.wifi_ssid);
         assert_eq!(partial.wifi_bssid, baseline.wifi_bssid);
@@ -795,9 +839,9 @@ mod tests {
         assert_eq!(partial.network_is_constrained, baseline.network_is_constrained);
 
         // Clearing override immediately restores baseline native snapshot.
-        clear_host_network_attributes_override();
+        guard.clear_override();
         assert!(current_host_network_attributes_override().is_none());
-        let restored = provider.snapshot();
+        let restored = snapshot();
         assert_eq!(restored.network_type, baseline.network_type);
         assert_eq!(restored.wifi_ssid, baseline.wifi_ssid);
         assert_eq!(restored.wifi_bssid, baseline.wifi_bssid);
@@ -805,12 +849,216 @@ mod tests {
         assert_eq!(restored.network_is_constrained, baseline.network_is_constrained);
     }
 
+    fn wifi_snapshot(ssid: &str) -> HostNetworkSnapshot {
+        HostNetworkSnapshot {
+            network_type: Some(HostNetworkType::Wifi),
+            wifi_ssid: Some(ssid.into()),
+            network_is_expensive: Some(false),
+            ..HostNetworkSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn late_probe_cannot_replace_a_newer_native_sample_or_its_timestamp() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let _guard = HostEnvTestGuard::new();
+        let provider = RuntimeHostNetworkEnvProvider::new();
+        let start = Instant::now();
+        let millis = AtomicU64::new(0);
+        let clock = || start + Duration::from_millis(millis.load(Ordering::Relaxed));
+        let wait = Duration::from_secs(5);
+        let (captured, started) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+
+        thread::scope(|scope| {
+            let provider_ref = &provider;
+            let old_reader = scope.spawn(move || {
+                provider_ref.snapshot_with(clock, || {
+                    let old = wifi_snapshot("Old");
+                    captured.send(()).expect("report old sample");
+                    resume.recv_timeout(wait).expect("release old probe");
+                    old
+                })
+            });
+            started.recv_timeout(wait).expect("old probe started");
+            millis.store(10, Ordering::Relaxed);
+            let new = wifi_snapshot("New");
+            let winner = provider.snapshot_with(clock, || new.clone());
+            // Advance again to catch a regression that stamps probes on completion.
+            millis.store(20, Ordering::Relaxed);
+            release.send(()).expect("resume old probe");
+            let late = old_reader.join().expect("old probe completed");
+
+            assert_eq!(winner, new);
+            assert_eq!(late, new);
+            let cache = provider
+                .cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(
+                cache.native,
+                Some((start + Duration::from_millis(10), new.clone()))
+            );
+            assert_eq!(cache.merged.as_ref().map(|(_, snap)| snap), Some(&new));
+        });
+        assert_eq!(
+            provider.snapshot_with(clock, || panic!("warm cache unexpectedly probed")),
+            wifi_snapshot("New"),
+        );
+    }
+
+    #[test]
+    fn delayed_refresh_applies_current_override_before_publishing() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let guard = HostEnvTestGuard::new();
+        let provider = RuntimeHostNetworkEnvProvider::new();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(1);
+        let wait = Duration::from_secs(5);
+        let (started, pending) = mpsc::channel();
+        let (release_first, resume_first) = mpsc::channel();
+        let (release_second, resume_second) = mpsc::channel();
+
+        guard.set_override(HostNetworkAttributesOverride {
+            wifi_ssid: Some("Old override".into()),
+            network_is_expensive: Some(false),
+            ..HostNetworkAttributesOverride::default()
+        });
+
+        thread::scope(|scope| {
+            let provider = &provider;
+            let first_started = started.clone();
+            let first = scope.spawn(move || {
+                provider.snapshot_with(
+                    || t0,
+                    || {
+                        first_started.send(()).expect("first probe started");
+                        resume_first
+                            .recv_timeout(wait)
+                            .expect("release first probe");
+                        wifi_snapshot("First native")
+                    },
+                )
+            });
+            pending.recv_timeout(wait).expect("first probe is blocked");
+            let second = scope.spawn(move || {
+                provider.snapshot_with(
+                    || t1,
+                    || {
+                        started.send(()).expect("second probe started");
+                        resume_second
+                            .recv_timeout(wait)
+                            .expect("release second probe");
+                        let mut sample = wifi_snapshot("Second native");
+                        sample.wifi_bssid = Some("01:02:03:04:05:06".into());
+                        sample
+                    },
+                )
+            });
+            pending.recv_timeout(wait).expect("second probe is blocked");
+
+            guard.set_override(HostNetworkAttributesOverride {
+                wifi_ssid: Some("New override".into()),
+                network_is_expensive: Some(true),
+                ..HostNetworkAttributesOverride::default()
+            });
+            let expected_gen = read_host_network_attributes_override_with_gen().0;
+            release_first.send(()).expect("resume first probe");
+            let first_read = first.join().expect("first reader");
+            release_second.send(()).expect("resume second probe");
+            let final_read = second.join().expect("second reader");
+
+            // Inspect the cache directly; another snapshot() could repair stale state.
+            let cache = provider
+                .cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(
+                cache
+                    .native
+                    .as_ref()
+                    .map(|(ts, snap)| (*ts, snap.wifi_ssid.as_deref())),
+                Some((t1, Some("Second native")))
+            );
+            assert_eq!(cache.merged, Some((expected_gen, final_read.clone())));
+            assert_eq!(final_read.wifi_ssid.as_deref(), Some("New override"));
+            assert_eq!(final_read.network_is_expensive, Some(true));
+            assert_eq!(final_read.wifi_bssid.as_deref(), Some("01:02:03:04:05:06"));
+            assert_eq!(first_read.wifi_ssid.as_deref(), Some("New override"));
+        });
+    }
+
+    #[test]
+    fn override_reuses_fresh_native_cache_and_expiry_replaces_merged_snapshot() {
+        use std::cell::Cell;
+
+        let guard = HostEnvTestGuard::new();
+        let provider = RuntimeHostNetworkEnvProvider::new();
+        let start = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let clock = || start + elapsed.get();
+        let probes = Cell::new(0);
+        let probe = |ssid| {
+            probes.set(probes.get() + 1);
+            wifi_snapshot(ssid)
+        };
+        let assert_cache = |ts| {
+            let cache = provider
+                .cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(cache.native.as_ref().map(|(instant, _)| *instant), Some(ts));
+        };
+
+        let baseline = provider.snapshot_with(clock, || probe("Base"));
+        elapsed.set(HOST_ENV_CACHE_TTL - Duration::from_millis(1));
+        guard.set_override(HostNetworkAttributesOverride {
+            network_type: Some(HostNetworkType::Cellular),
+            wifi_ssid: Some("Override".into()),
+            network_is_expensive: Some(true),
+            ..HostNetworkAttributesOverride::default()
+        });
+        let overridden = provider.snapshot_with(clock, || probe("Unexpected"));
+        assert_eq!(overridden.network_type, Some(HostNetworkType::Cellular));
+        assert_eq!(overridden.wifi_ssid.as_deref(), Some("Override"));
+        assert_eq!(overridden.network_is_expensive, Some(true));
+
+        guard.set_override(HostNetworkAttributesOverride {
+            wifi_ssid: Some("".into()),
+            network_is_expensive: Some(false),
+            ..HostNetworkAttributesOverride::default()
+        });
+        assert_eq!(
+            provider.snapshot_with(clock, || probe("Unexpected")),
+            baseline
+        );
+        guard.clear_override();
+        assert_eq!(
+            provider.snapshot_with(clock, || probe("Unexpected")),
+            baseline
+        );
+        assert_eq!(probes.get(), 1);
+        assert_cache(start);
+
+        elapsed.set(HOST_ENV_CACHE_TTL);
+        let refreshed = wifi_snapshot("Fresh");
+        assert_eq!(provider.snapshot_with(clock, || probe("Fresh")), refreshed);
+        // Same override generation: the previous merged result must not survive refresh.
+        assert_eq!(
+            provider.snapshot_with(clock, || probe("Unexpected")),
+            refreshed
+        );
+        assert_eq!(probes.get(), 2);
+        assert_cache(start + HOST_ENV_CACHE_TTL);
+    }
+
     #[test]
     fn host_network_attributes_concurrent_updates_never_poison_cache_generation() {
-        let _guard = HOST_ATTRS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        clear_host_network_attributes_override();
+        let guard = HostEnvTestGuard::new();
 
         let provider = Arc::new(RuntimeHostNetworkEnvProvider::new());
         let _ = provider.snapshot();
@@ -828,7 +1076,7 @@ mod tests {
 
         for idx in 0..200_u32 {
             let ssid = format!("RaceNet-{idx}");
-            set_host_network_attributes_override(HostNetworkAttributesOverride {
+            guard.set_override(HostNetworkAttributesOverride {
                 network_type: Some(HostNetworkType::Wifi),
                 wifi_ssid: Some(ssid.into_boxed_str()),
                 wifi_bssid: None,
@@ -836,7 +1084,7 @@ mod tests {
                 network_is_constrained: Some(false),
             });
         }
-        set_host_network_attributes_override(HostNetworkAttributesOverride {
+        guard.set_override(HostNetworkAttributesOverride {
             network_type: Some(HostNetworkType::Cellular),
             wifi_ssid: Some(Box::from("FinalNet")),
             wifi_bssid: Some(Box::from("11:22:33:44:55:66")),
@@ -856,6 +1104,5 @@ mod tests {
         assert_eq!(final_snap.wifi_bssid.as_deref(), Some("11:22:33:44:55:66"));
         assert_eq!(final_snap.network_is_expensive, Some(true));
         assert_eq!(final_snap.network_is_constrained, Some(true));
-        clear_host_network_attributes_override();
     }
 }
