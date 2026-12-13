@@ -227,20 +227,11 @@ fn server_receipt(report: &VlessServerCoreReport) -> serde_json::Value {
     }
 }
 
-fn validate_socks_execution(
-    value: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    match value {
-        Some("native" | "sync" | "native-raw" | "native-raw-server") => Ok(()),
-        _ => Err("--socks-execution requires native (aliases: sync, native-raw, native-raw-server)".into()),
-    }
-}
-
 fn print_cli_info(argument: Option<&str>) -> bool {
     match argument {
         None | Some("-h" | "--help") => {
             println!(
-                "Weneed Core\n\nUsage: weneed-core [--config] <core-config.json> [OPTIONS]\n\n  --check\n  --tun-legacy-missing-status\n  --reality-root <CA.pem>\n  --socks-execution <native> (aliases: sync, native-raw, native-raw-server)\n  --wintun-dll <wintun.dll>\n  --wintun-helper <windows-tun-network.ps1>\n  -h, --help\n  -V, --version\n\nType snapshot for read-only counters, reload [path] to atomically hot-reload config, or stop-inbound <index> to request a stop by zero-based config index. Press Enter or send EOF to stop the Core."
+                "Weneed Core\n\nUsage: weneed-core [--config] <core-config.json> [OPTIONS]\n\n  --check\n  --tun-legacy-missing-status\n  --reality-root <CA.pem>\n  --wintun-dll <wintun.dll>\n  --wintun-helper <windows-tun-network.ps1>\n  -h, --help\n  -V, --version\n\nType snapshot for read-only counters, reload [path] to atomically hot-reload config, or stop-inbound <index> to request a stop by zero-based config index. Press Enter or send EOF to stop the Core."
             );
         }
         Some("-V" | "--version") => {
@@ -653,7 +644,6 @@ fn parse_cli_options(tail: &[String]) -> Result<ParsedCliOptions, Box<dyn std::e
     let mut response = GrpcResponsePolicy::Strict;
     let mut root: Option<String> = None;
     let mut check = false;
-    let mut execution_specified = false;
     let mut system_proxy_reg_key: Option<String> = None;
     let mut dhcp_test_override: Option<String> = None;
     let mut mdns_test_override: Option<String> = None;
@@ -671,10 +661,6 @@ fn parse_cli_options(tail: &[String]) -> Result<ParsedCliOptions, Box<dyn std::e
                         .ok_or("--reality-root requires a CA.pem path")?
                         .clone(),
                 );
-            }
-            "--socks-execution" if !execution_specified => {
-                validate_socks_execution(options.next().map(String::as_str))?;
-                execution_specified = true;
             }
             "--system-proxy-reg-key" if system_proxy_reg_key.is_none() => {
                 system_proxy_reg_key = Some(
@@ -1675,16 +1661,11 @@ mod cli_signal_reload_tests {
     use super::*;
 
     #[test]
-    fn native_execution_accepts_compatibility_aliases_only_once() {
-        for value in ["native", "sync", "native-raw", "native-raw-server"] {
-            let args = ["--socks-execution".to_owned(), value.to_owned()];
-            assert!(parse_cli_options(&args).is_ok());
-            assert!(parse_cli_options(&[args.clone(), args].concat()).is_err());
-        }
-        for retired in ["native-h1", "native-h2", ""] {
-            assert!(validate_socks_execution(Some(retired)).is_err());
-        }
-        assert!(validate_socks_execution(None).is_err());
+    fn check_accepts_one_flag_and_rejects_unknown_options() {
+        assert!(parse_cli_options(&[]).is_ok());
+        assert!(parse_cli_options(&["--check".into()]).unwrap().check);
+        assert!(parse_cli_options(&["--check".into(), "--check".into()]).is_err());
+        assert!(parse_cli_options(&["--unknown-option".into(), "value".into()]).is_err());
     }
 
     fn minimal_native_socks_json(port: u16) -> String {
