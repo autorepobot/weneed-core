@@ -30,7 +30,7 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -42,6 +42,7 @@ use rcgen::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use weneed_platform_net::test_support::{SocketWorker, poll_datagram, send_datagram};
 use weneed_config_adapter::{load_core_config_json_at, parse_native_config_json};
 use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
 use weneed_runtime::tun_core::{PreparedTunCore, TunCore};
@@ -280,139 +281,66 @@ impl Drop for EchoTcpServer {
 struct TaggedUdpEcho {
     tag: &'static str,
     addr: SocketAddrV4,
-    stop: Arc<AtomicBool>,
-    echoed_packets: Arc<AtomicUsize>,
-    windows_connreset_count: Arc<AtomicUsize>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-fn is_windows_udp_connreset(err: &io::Error) -> bool {
-    cfg!(windows) && err.raw_os_error() == Some(10054)
+    socket: Arc<UdpSocket>,
+    worker: Option<SocketWorker<usize>>,
 }
 
 impl TaggedUdpEcho {
     fn start(tag: &'static str) -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        // On Windows a datagram can be lost at the end of a timed recv_from.
-        // Keep the application deadline independent of echo thread shutdown.
-        sock.set_nonblocking(true).unwrap();
-        let SocketAddr::V4(addr) = sock.local_addr().unwrap() else {
+        let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        socket.set_nonblocking(true).unwrap();
+        let SocketAddr::V4(addr) = socket.local_addr().unwrap() else {
             unreachable!();
         };
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let echoed_packets = Arc::new(AtomicUsize::new(0));
-        let echoed_flag = Arc::clone(&echoed_packets);
-        let windows_connreset_count = Arc::new(AtomicUsize::new(0));
-        let win_connreset_flag = Arc::clone(&windows_connreset_count);
-        let handle = thread::spawn(move || {
+        let sock = Arc::clone(&socket);
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let worker = SocketWorker::spawn("tagged-udp-echo", move |stop| {
             let mut buf = [0u8; 4096];
-            let mut echoed = 0usize;
-            let mut win_connreset = 0usize;
-            while !stop_flag.load(Ordering::Acquire) {
-                match sock.recv_from(&mut buf) {
-                    Ok((n, peer)) => {
-                        let msg = format!(
-                            "{tag}|{}|{}",
-                            peer.port(),
-                            String::from_utf8_lossy(&buf[..n])
-                        );
-                        let written = loop {
-                            match sock.send_to(msg.as_bytes(), peer) {
-                                Ok(sent) => break sent,
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                                Err(e) => panic!(
-                                    "UDP echo[{tag}] on {addr} send_to({peer}) failed after echoed={echoed}, win_10054={win_connreset}: kind={:?}, raw_os_error={:?}, err={e}",
-                                    e.kind(),
-                                    e.raw_os_error(),
-                                ),
-                            }
-                        };
-                        assert_eq!(
-                            written,
-                            msg.len(),
-                            "UDP echo[{tag}] on {addr} short write to {peer}: wrote {written} of {} bytes",
-                            msg.len(),
-                        );
-                        echoed += 1;
-                        echoed_flag.store(echoed, Ordering::Release);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::park_timeout(Duration::from_millis(1));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    // On Windows, a late reply to an already-closed peer UDP port surfaces
-                    // as WSAECONNRESET (10054) on a subsequent recv_from. Bound tolerance to
-                    // at most one reset per reply already sent; never swallow unexpected errors.
-                    Err(e) if is_windows_udp_connreset(&e) => {
-                        assert!(
-                            echoed > 0 && win_connreset < echoed,
-                            "UDP echo[{tag}] on {addr} unexpected Windows WSAECONNRESET(10054): echoed={echoed}, win_10054={win_connreset}, err={e}",
-                        );
-                        win_connreset += 1;
-                        win_connreset_flag.store(win_connreset, Ordering::Release);
-                    }
-                    Err(e) => panic!(
-                        "UDP echo[{tag}] on {addr} recv_from failed after echoed={echoed}, win_10054={win_connreset}: kind={:?}, raw_os_error={:?}, err={e}",
-                        e.kind(),
-                        e.raw_os_error(),
-                    ),
-                }
+            let mut echoed = 0;
+            ready.send(()).unwrap();
+            while !stop.load(Ordering::Acquire) {
+                let Some((n, peer)) = poll_datagram(&sock, &mut buf).unwrap_or_else(|error| {
+                    panic!("UDP echo[{tag}] on {addr} recv_from after {echoed} replies: {error:?}")
+                }) else {
+                    continue;
+                };
+                let msg = format!(
+                    "{tag}|{}|{}",
+                    peer.port(),
+                    String::from_utf8_lossy(&buf[..n])
+                );
+                send_datagram(&sock, msg.as_bytes(), peer).unwrap_or_else(|error| {
+                    panic!("UDP echo[{tag}] on {addr} send_to({peer}, {}) after {echoed} replies: {error:?}", msg.len())
+                });
+                echoed += 1;
             }
+            echoed
         });
+        started
+            .recv_timeout(IO_BOUND)
+            .expect("tagged UDP echo did not start");
         Self {
             tag,
             addr,
-            stop,
-            echoed_packets,
-            windows_connreset_count,
-            handle: Some(handle),
+            socket,
+            worker: Some(worker),
         }
     }
 
-    fn stop_and_join(&mut self) -> (usize, usize) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            handle.thread().unpark();
-            let result = handle.join();
-            if !thread::panicking() {
-                result.unwrap_or_else(|_| {
-                    panic!(
-                        "UDP echo[{}] on {} thread panicked (echoed={}, win_10054={})",
-                        self.tag,
-                        self.addr,
-                        self.echoed_packets.load(Ordering::Acquire),
-                        self.windows_connreset_count.load(Ordering::Acquire),
-                    )
-                });
-            }
-        }
-        (
-            self.echoed_packets.load(Ordering::Acquire),
-            self.windows_connreset_count.load(Ordering::Acquire),
-        )
-    }
-
-    fn finish(mut self, min_expected_packets: usize) {
-        let (echoed, win_connreset) = self.stop_and_join();
-        assert!(
-            echoed >= min_expected_packets,
-            "UDP echo[{}] on {} echoed {echoed} packets (< expected minimum {min_expected_packets}; win_10054={win_connreset})",
+    fn finish(&mut self, expected_packets: usize) {
+        let echoed = self
+            .worker
+            .take()
+            .expect("echo already joined")
+            .finish()
+            .unwrap();
+        assert_eq!(
+            echoed,
+            expected_packets,
+            "UDP echo[{}] on {}",
             self.tag,
-            self.addr,
+            self.socket.local_addr().unwrap()
         );
-        assert!(
-            win_connreset <= echoed,
-            "UDP echo[{}] on {} observed more Windows 10054 resets ({win_connreset}) than echoed replies ({echoed})",
-            self.tag,
-            self.addr,
-        );
-    }
-}
-
-impl Drop for TaggedUdpEcho {
-    fn drop(&mut self) {
-        let _ = self.stop_and_join();
     }
 }
 
@@ -1531,8 +1459,8 @@ fn direct_in_tcp_and_udp_online_sniff() {
 fn anytls_client_sing_uot_v2_adaptive_is_connect_and_regressions() {
     let dir = TempDirGuard::new("anytls-uotv2");
     let pki = LoopbackPki::build(&dir, &["anytls.loopback.test", "127.0.0.1"]);
-    let echo_a = TaggedUdpEcho::start("A");
-    let echo_b = TaggedUdpEcho::start("B");
+    let mut echo_a = TaggedUdpEcho::start("A");
+    let mut echo_b = TaggedUdpEcho::start("B");
     let anytls_port = free_tcp_port();
 
     // Start live AnyTLS server with Full-Cone EIM/EIF UDP NAT.
@@ -1767,12 +1695,12 @@ fn anytls_client_sing_uot_v2_adaptive_is_connect_and_regressions() {
             ma, mb,
             "mixed-in SOCKS5 UDP ASSOCIATE EIM over AnyTLS sing-UoTv2 MUST share 1 isConnect=0 stream (same remote port), got {ma} vs {mb}"
         );
+        // Four TUN exchanges and one mixed exchange per target. Stop both
+        // workers after the last reply, keeping the ports bound across shutdown.
+        echo_a.finish(5);
+        echo_b.finish(5);
         mixed_client.shutdown().unwrap();
     }
-
-    // Explicit teardown order: stop all clients first, then the AnyTLS server,
-    // and only verify/stop the UDP echo fixtures once no proxy sockets remain active.
     server.shutdown().unwrap();
-    echo_a.finish(5);
-    echo_b.finish(5);
+    drop((echo_a, echo_b));
 }

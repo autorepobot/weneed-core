@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use weneed_platform_net::test_support::{SocketWorker, poll_datagram, send_datagram};
 use weneed_config_adapter::parse_native_config_json;
 use weneed_routing_core::{
     Condition, Destination, DomainName, FirstAddress, Host, InboundIdentity, InboundProtocol,
@@ -133,117 +134,84 @@ impl Drop for EchoTcpServer {
 
 #[derive(Debug, Default)]
 struct EchoStats {
-    stop: AtomicBool,
     hits: AtomicUsize,
     replies: AtomicUsize,
-    windows_connreset: AtomicUsize,
     failure: OnceLock<String>,
 }
 
 struct EchoUdpServer {
     socket: Arc<UdpSocket>,
     stats: Arc<EchoStats>,
-    handle: Option<thread::JoinHandle<()>>,
+    worker: Option<SocketWorker>,
 }
 
 impl EchoUdpServer {
     fn start(bind_ip: IpAddr) -> Self {
         let socket = Arc::new(UdpSocket::bind(SocketAddr::new(bind_ip, 0)).unwrap());
-        // On Windows a datagram can be lost at the end of a timed recv_from;
-        // keep polling non-blocking and wake the thread explicitly on stop.
         socket.set_nonblocking(true).unwrap();
         let sock = Arc::clone(&socket);
+        let addr = socket.local_addr().unwrap();
         let stats = Arc::new(EchoStats::default());
-        let worker = Arc::clone(&stats);
+        let counters = Arc::clone(&stats);
         let (ready, started) = std::sync::mpsc::sync_channel(1);
-        let handle = thread::spawn(move || {
+        let worker = SocketWorker::spawn("dscp-udp-echo", move |stop| {
             let mut buf = [0_u8; 2048];
-            if ready.send(()).is_err() {
-                return;
-            }
-            while !worker.stop.load(Ordering::Acquire) {
-                match sock.recv_from(&mut buf) {
-                    Ok((n, peer)) => {
-                        worker.hits.fetch_add(1, Ordering::AcqRel);
-                        let sent = loop {
-                            match sock.send_to(&buf[..n], peer) {
-                                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                                other => break other,
-                            }
-                        };
-                        if !matches!(sent, Ok(len) if len == n) {
-                            let _ = worker
+            ready.send(()).unwrap();
+            while !stop.load(Ordering::Acquire) {
+                match poll_datagram(&sock, &mut buf) {
+                    Ok(Some((n, peer))) => {
+                        counters.hits.fetch_add(1, Ordering::AcqRel);
+                        if let Err(error) = send_datagram(&sock, &buf[..n], peer) {
+                            counters
                                 .failure
-                                .set(format!("send_to({peer}, {n}): {sent:?}"));
+                                .set(format!(
+                                    "UDP echo on {addr} send_to({peer}, {n}): {error:?}"
+                                ))
+                                .unwrap();
                             break;
                         }
-                        worker.replies.fetch_add(1, Ordering::Release);
+                        counters.replies.fetch_add(1, Ordering::Release);
                     }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        thread::park_timeout(Duration::from_millis(1));
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(err) if cfg!(windows) && err.raw_os_error() == Some(10054) => {
-                        let replies = worker.replies.load(Ordering::Acquire);
-                        let resets = worker.windows_connreset.load(Ordering::Acquire);
-                        if replies > 0 && resets < replies {
-                            worker.windows_connreset.fetch_add(1, Ordering::AcqRel);
-                        } else {
-                            let _ = worker.failure.set(format!(
-                                "unexpected Windows WSAECONNRESET(10054): {err:?}, replies={replies}, resets={resets}"
-                            ));
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = worker.failure.set(format!("recv_from: {err:?}"));
+                    Ok(None) => {}
+                    Err(error) => {
+                        counters
+                            .failure
+                            .set(format!("UDP echo on {addr} recv_from: {error:?}"))
+                            .unwrap();
                         break;
                     }
                 }
             }
         });
-        let server = Self {
-            socket,
-            stats,
-            handle: Some(handle),
-        };
         started
             .recv_timeout(IO_BOUND)
             .expect("UDP echo worker did not start");
-        server
+        Self {
+            socket,
+            stats,
+            worker: Some(worker),
+        }
     }
 
     fn addr(&self) -> SocketAddr {
         self.socket.local_addr().unwrap()
     }
 
-    fn stop_and_join(&mut self) -> thread::Result<()> {
-        self.stats.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            handle.thread().unpark();
-            handle.join()
-        } else {
-            Ok(())
-        }
-    }
-
     fn finish_single_echo(&mut self) {
         // Stop sending before the core goes away, keeping the port bound during teardown.
-        let joined = self.stop_and_join().is_ok();
+        self.worker
+            .take()
+            .expect("echo already joined")
+            .finish()
+            .unwrap();
         assert!(
-            joined
-                && self.stats.failure.get().is_none()
+            self.stats.failure.get().is_none()
                 && self.stats.hits.load(Ordering::Acquire) == 1
                 && self.stats.replies.load(Ordering::Acquire) == 1,
-            "expected one direct UDP exchange: joined={joined}, {:?}",
+            "expected one direct UDP exchange on {}: {:?}",
+            self.addr(),
             self.stats
         );
-    }
-}
-
-impl Drop for EchoUdpServer {
-    fn drop(&mut self) {
-        let _ = self.stop_and_join();
     }
 }
 
@@ -462,9 +430,9 @@ impl TunUdpProbe<'_> {
             }
             if self
                 .echo
-                .handle
+                .worker
                 .as_ref()
-                .is_none_or(thread::JoinHandle::is_finished)
+                .is_none_or(SocketWorker::is_finished)
             {
                 return Err(io::Error::other("UDP echo worker exited"));
             }
