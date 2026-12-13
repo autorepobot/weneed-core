@@ -771,9 +771,7 @@ impl DnsPolicyFixture {
         let mut addresses = Vec::with_capacity(specs.len());
         for _ in &specs {
             let socket = UdpSocket::bind("127.0.0.1:0").map_err(display_error)?;
-            socket
-                .set_read_timeout(Some(Duration::from_millis(50)))
-                .map_err(display_error)?;
+            socket.set_nonblocking(true).map_err(display_error)?;
             addresses.push(socket.local_addr().map_err(display_error)?);
             sockets.push(socket);
         }
@@ -798,17 +796,11 @@ impl DnsPolicyFixture {
                     if worker_stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    let (length, peer) = match socket.recv_from(&mut buffer) {
-                        Ok(received) => received,
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(error) => return Err(display_error(error)),
+                    let Some((length, peer)) =
+                        weneed_platform_net::test_support::poll_datagram(&socket, &mut buffer)
+                            .map_err(display_error)?
+                    else {
+                        continue;
                     };
                     if worker_stop.load(Ordering::Acquire) {
                         return Ok(());
@@ -829,13 +821,8 @@ impl DnsPolicyFixture {
                         &buffer[..length],
                         &spec.answers[..spec.answer_count],
                     );
-                    let sent = socket.send_to(&response, peer).map_err(display_error)?;
-                    if sent != response.len() {
-                        return Err(format!(
-                            "R7N DNS server {server_index} sent {sent} byte(s), expected {}",
-                            response.len()
-                        ));
-                    }
+                    weneed_platform_net::test_support::send_datagram(&socket, &response, peer)
+                        .map_err(|error| format!("DNS server {server_index} send_to({peer}): {error:?}"))?;
                 }
             }));
         }
@@ -853,10 +840,8 @@ impl DnsPolicyFixture {
 
     fn stop_and_join(&mut self) -> Result<Vec<usize>, String> {
         self.stop.store(true, Ordering::Release);
-        for address in &self.addresses {
-            if let Ok(waker) = UdpSocket::bind("127.0.0.1:0") {
-                let _ = waker.send_to(&[0], address);
-            }
+        for worker in &self.joins {
+            worker.thread().unpark();
         }
 
         let mut first_error = None;
@@ -915,9 +900,7 @@ struct DeterministicUdpDnsFixture {
 impl DeterministicUdpDnsFixture {
     fn spawn(expected_domain: &'static str, answer: [u8; 4]) -> Result<Self, String> {
         let socket = UdpSocket::bind("127.0.0.1:0").map_err(display_error)?;
-        socket
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .map_err(display_error)?;
+        socket.set_nonblocking(true).map_err(display_error)?;
         let address = socket.local_addr().map_err(display_error)?;
         let requests = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -929,17 +912,11 @@ impl DeterministicUdpDnsFixture {
                 if worker_stop.load(Ordering::Acquire) {
                     return Ok(worker_requests.load(Ordering::Acquire));
                 }
-                let (length, peer) = match socket.recv_from(&mut buffer) {
-                    Ok(received) => received,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(error) => return Err(display_error(error)),
+                let Some((length, peer)) =
+                    weneed_platform_net::test_support::poll_datagram(&socket, &mut buffer)
+                        .map_err(display_error)?
+                else {
+                    continue;
                 };
                 if worker_stop.load(Ordering::Acquire) {
                     return Ok(worker_requests.load(Ordering::Acquire));
@@ -947,13 +924,8 @@ impl DeterministicUdpDnsFixture {
                 validate_configured_dns_query(&buffer[..length], expected_domain)?;
                 worker_requests.fetch_add(1, Ordering::AcqRel);
                 let response = configured_dns_answer(&buffer[..length], answer);
-                let sent = socket.send_to(&response, peer).map_err(display_error)?;
-                if sent != response.len() {
-                    return Err(format!(
-                        "DNS fixture sent {sent} byte(s), expected {}",
-                        response.len()
-                    ));
-                }
+                weneed_platform_net::test_support::send_datagram(&socket, &response, peer)
+                    .map_err(|error| format!("DNS fixture send_to({peer}): {error:?}"))?;
             }
         });
         Ok(Self {
@@ -974,12 +946,10 @@ impl DeterministicUdpDnsFixture {
 
     fn stop_and_join(&mut self) -> Result<usize, String> {
         self.stop.store(true, Ordering::Release);
-        if let Ok(waker) = UdpSocket::bind("127.0.0.1:0") {
-            let _ = waker.send_to(&[0], self.address);
-        }
         let Some(join) = self.join.take() else {
             return Ok(self.requests());
         };
+        join.thread().unpark();
         join.join()
             .map_err(|_| "DNS fixture worker panicked".to_owned())?
     }

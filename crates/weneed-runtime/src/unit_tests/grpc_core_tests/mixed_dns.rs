@@ -22,35 +22,23 @@ enum Answer {
 struct WireDns {
     address: SocketAddr,
     queries: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    owner: Option<JoinHandle<()>>,
+    owner: Option<weneed_platform_net::test_support::SocketWorker>,
 }
 
 impl WireDns {
     fn start(mut answer: Answer) -> Self {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = socket.local_addr().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
+        socket.set_nonblocking(true).unwrap();
         let queries = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let seen = queries.clone();
-        let stopped = stop.clone();
-        let owner = thread::spawn(move || {
+        let seen = Arc::clone(&queries);
+        let owner = weneed_platform_net::test_support::SocketWorker::spawn("mixed-dns", move |stopped| {
             let mut late_reset_observed = false;
             while !stopped.load(Ordering::Acquire) {
                 let mut bytes = [0; 4096];
-                let (length, peer) = match socket.recv_from(&mut bytes) {
-                    Ok(value) => value,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        continue;
-                    }
+                let (length, peer) = match weneed_platform_net::test_support::poll_datagram(&socket, &mut bytes) {
+                    Ok(Some(packet)) => packet,
+                    Ok(None) => continue,
                     Err(error)
                         if cfg!(windows)
                             && error.raw_os_error() == Some(10054)
@@ -66,7 +54,7 @@ impl WireDns {
                         eprintln!("MIXED_DNS_FIXTURE late_answer_icmp_reset=10054 continued=true");
                         continue;
                     }
-                    Err(error) => panic!("wire DNS recv: {error}"),
+                    Err(error) => panic!("wire DNS {address} recv: {error:?}"),
                 };
                 seen.fetch_add(1, Ordering::AcqRel);
                 let query = &bytes[..length];
@@ -97,8 +85,10 @@ impl WireDns {
                     && let Some((started, release)) = gate.take()
                 {
                     started.send(()).unwrap();
-                    if release.recv_timeout(BOUND).is_err() {
-                        return;
+                    match release.recv_timeout(BOUND) {
+                        Ok(()) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => panic!("held DNS release timed out"),
                     }
                 }
                 let is_address = matches!(answer, Answer::Address | Answer::Held(_));
@@ -118,13 +108,12 @@ impl WireDns {
                     response.extend_from_slice(&60_u32.to_be_bytes());
                     response.extend_from_slice(&[0, 4, 127, 0, 0, 1]);
                 }
-                socket.send_to(&response, peer).unwrap();
+                weneed_platform_net::test_support::send_datagram(&socket, &response, peer).unwrap();
             }
         });
         Self {
             address,
             queries,
-            stop,
             owner: Some(owner),
         }
     }
@@ -146,17 +135,13 @@ impl WireDns {
 
 impl Drop for WireDns {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(owner) = self.owner.take() {
-            let result = owner.join();
-            if !thread::panicking() {
-                result.unwrap();
-            }
+        drop(self.owner.take());
+        if !thread::panicking() {
+            assert!(
+                UdpSocket::bind(self.address).is_ok(),
+                "DNS fixture socket retained"
+            );
         }
-        assert!(
-            UdpSocket::bind(self.address).is_ok(),
-            "DNS fixture socket retained"
-        );
     }
 }
 

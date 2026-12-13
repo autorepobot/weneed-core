@@ -5,7 +5,7 @@ use super::*;
 use crate::PlatformNetwork;
 use std::collections::HashMap;
 use std::net::{SocketAddrV4, UdpSocket as StdUdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use weneed_platform_net::test_support::{SocketWorker, send_datagram, serve_datagrams};
 use crate::config_driven_dns::{
     ConfiguredNetworkOwner, ConfiguredNetworkOwnerFailure, ConfiguredNetworkReport, FrontendCname,
     prepare_dns_plan, spawn_configured_network_with_platform,
@@ -14,36 +14,19 @@ use serde_json::json;
 use weneed_config_adapter::parse_native_config_json;
 
 struct TunDnsFixtureOwner {
-    owner: Option<ConfiguredNetworkOwner>,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    owner: ConfiguredNetworkOwner,
+    worker: SocketWorker,
 }
 
 impl TunDnsFixtureOwner {
-    fn finish(mut self) -> Result<ConfiguredNetworkReport, ConfiguredNetworkOwnerFailure> {
-        let result = self.owner.take().unwrap().finish();
-        self.stop_server();
+    fn finish(self) -> Result<ConfiguredNetworkReport, ConfiguredNetworkOwnerFailure> {
+        let result = self.owner.finish();
+        self.worker.finish().unwrap();
         result
     }
-
-    fn stop_server(&mut self) {
-        self.stop.store(true, AtomicOrdering::Release);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-    }
 }
 
-impl Drop for TunDnsFixtureOwner {
-    fn drop(&mut self) {
-        self.owner.take();
-        self.stop_server();
-    }
-}
-
-fn spawn_hosts_udp_fixture(
-    hosts: &serde_json::Value,
-) -> (SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+fn spawn_hosts_udp_fixture(hosts: &serde_json::Value) -> (SocketAddr, SocketWorker) {
     let mut entries = HashMap::<String, Vec<IpAddr>>::new();
     if let Some(map) = hosts.as_object() {
         for (domain, value) in map {
@@ -61,66 +44,55 @@ fn spawn_hosts_udp_fixture(
         }
     }
     let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_millis(20)))
-        .unwrap();
     let endpoint = socket.local_addr().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
-    let thread = std::thread::spawn(move || {
-        let mut buffer = [0_u8; 1500];
-        while !thread_stop.load(AtomicOrdering::Acquire) {
-            let Ok((length, peer)) = socket.recv_from(&mut buffer) else {
-                continue;
+    let worker = serve_datagrams("tun-hosts", socket, move |socket, buffer, peer| {
+        let length = buffer.len();
+        if length < 12 {
+            return Ok(());
+        }
+        let mut offset = 12;
+        let Ok(name) = read_name(buffer, &mut offset) else {
+            return Ok(());
+        };
+        if offset + 4 > length {
+            return Ok(());
+        }
+        let qtype = u16::from_be_bytes([buffer[offset], buffer[offset + 1]]);
+        let question_end = offset + 4;
+        let mut response = buffer[..question_end].to_vec();
+        let (rcode, matched): (u8, Vec<IpAddr>) =
+            if let Some(ips) = entries.get(&name.to_ascii_lowercase()) {
+                let filtered = ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| matches!((qtype, ip), (1, IpAddr::V4(_)) | (28, IpAddr::V6(_))))
+                    .collect();
+                (0, filtered)
+            } else {
+                (3, Vec::new())
             };
-            if length < 12 {
-                continue;
-            }
-            let mut offset = 12;
-            let Ok(name) = read_name(&buffer[..length], &mut offset) else {
-                continue;
-            };
-            if offset + 4 > length {
-                continue;
-            }
-            let qtype = u16::from_be_bytes([buffer[offset], buffer[offset + 1]]);
-            let question_end = offset + 4;
-            let mut response = buffer[..question_end].to_vec();
-            let (rcode, matched): (u8, Vec<IpAddr>) =
-                if let Some(ips) = entries.get(&name.to_ascii_lowercase()) {
-                    let filtered = ips
-                        .iter()
-                        .copied()
-                        .filter(|ip| matches!((qtype, ip), (1, IpAddr::V4(_)) | (28, IpAddr::V6(_))))
-                        .collect();
-                    (0, filtered)
-                } else {
-                    (3, Vec::new())
-                };
-            response[2..4].copy_from_slice(&(0x8180_u16 | u16::from(rcode)).to_be_bytes());
-            response[6..8]
-                .copy_from_slice(&u16::try_from(matched.len()).unwrap().to_be_bytes());
-            response[8..12].fill(0);
-            for ip in matched {
-                response.extend_from_slice(&[0xc0, 0x0c]);
-                response.extend_from_slice(&qtype.to_be_bytes());
-                response.extend_from_slice(&1_u16.to_be_bytes());
-                response.extend_from_slice(&60_u32.to_be_bytes());
-                match ip {
-                    IpAddr::V4(v4) => {
-                        response.extend_from_slice(&4_u16.to_be_bytes());
-                        response.extend_from_slice(&v4.octets());
-                    }
-                    IpAddr::V6(v6) => {
-                        response.extend_from_slice(&16_u16.to_be_bytes());
-                        response.extend_from_slice(&v6.octets());
-                    }
+        response[2..4].copy_from_slice(&(0x8180_u16 | u16::from(rcode)).to_be_bytes());
+        response[6..8].copy_from_slice(&u16::try_from(matched.len()).unwrap().to_be_bytes());
+        response[8..12].fill(0);
+        for ip in matched {
+            response.extend_from_slice(&[0xc0, 0x0c]);
+            response.extend_from_slice(&qtype.to_be_bytes());
+            response.extend_from_slice(&1_u16.to_be_bytes());
+            response.extend_from_slice(&60_u32.to_be_bytes());
+            match ip {
+                IpAddr::V4(v4) => {
+                    response.extend_from_slice(&4_u16.to_be_bytes());
+                    response.extend_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    response.extend_from_slice(&16_u16.to_be_bytes());
+                    response.extend_from_slice(&v6.octets());
                 }
             }
-            let _ = socket.send_to(&response, peer);
         }
+        send_datagram(socket, &response, peer)
     });
-    (endpoint, stop, thread)
+    (endpoint, worker)
 }
 
 fn frontend_static_hosts(
@@ -153,7 +125,7 @@ fn frontend_hosts(
     config: TunDnsConfig,
     hosts: &serde_json::Value,
 ) -> (TunDns, TunDnsFixtureOwner) {
-    let (endpoint, stop, thread) = spawn_hosts_udp_fixture(hosts);
+    let (endpoint, worker) = spawn_hosts_udp_fixture(hosts);
     let (dns, owner) = frontend_configured(
         config,
         &json!({
@@ -169,14 +141,7 @@ fn frontend_hosts(
             "final": "local-udp"
         }),
     );
-    (
-        dns,
-        TunDnsFixtureOwner {
-            owner: Some(owner),
-            stop,
-            thread: Some(thread),
-        },
-    )
+    (dns, TunDnsFixtureOwner { owner, worker })
 }
 
 fn frontend_configured(

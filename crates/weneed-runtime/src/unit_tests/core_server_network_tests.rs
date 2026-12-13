@@ -3,7 +3,7 @@
 
 //! Core-level ownership and configured DNS/platform wiring tests.
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, mpsc};
 
 use super::*;
@@ -167,43 +167,36 @@ struct HeldDns {
     address: SocketAddr,
     query: mpsc::Receiver<Vec<u8>>,
     answer: Option<mpsc::SyncSender<Ipv4Addr>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<weneed_platform_net::test_support::SocketWorker>,
 }
 
 impl HeldDns {
     fn new() -> Self {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_millis(10)))
-            .unwrap();
+        socket.set_nonblocking(true).unwrap();
         let address = socket.local_addr().unwrap();
         let (send_query, query) = mpsc::sync_channel(1);
         let (answer, receive_answer) = mpsc::sync_channel::<Ipv4Addr>(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let cancelled = Arc::clone(&stop);
-        let worker = thread::spawn(move || {
+        let worker = weneed_platform_net::test_support::SocketWorker::spawn("held-dns", move |cancelled| {
             let mut buffer = [0; 1024];
             let (length, peer) = loop {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                match socket.recv_from(&mut buffer) {
-                    Ok(received) => break received,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(error) => panic!("DNS fixture receive: {error}"),
+                match weneed_platform_net::test_support::poll_datagram(&socket, &mut buffer) {
+                    Ok(Some(received)) => break received,
+                    Ok(None) => {}
+                    Err(error) => panic!("DNS fixture {address} receive: {error:?}"),
                 }
             };
             let request = buffer[..length].to_vec();
             if send_query.send(request.clone()).is_err() {
                 return;
             }
-            let Ok(address) = receive_answer.recv() else {
-                return;
+            let address = match receive_answer.recv_timeout(BOUND) {
+                Ok(value) => value,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("DNS fixture {address} release timed out"),
             };
             let mut response = request;
             assert!(response.len() >= 12);
@@ -213,13 +206,12 @@ impl HeldDns {
             response[8..12].fill(0);
             response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
             response.extend_from_slice(&address.octets());
-            socket.send_to(&response, peer).unwrap();
+            weneed_platform_net::test_support::send_datagram(&socket, &response, peer).unwrap();
         });
         Self {
             address,
             query,
             answer: Some(answer),
-            stop,
             worker: Some(worker),
         }
     }
@@ -257,17 +249,14 @@ impl HeldDns {
             .unwrap()
             .send(Ipv4Addr::LOCALHOST)
             .unwrap();
-        self.worker.take().unwrap().join().unwrap();
+        self.worker.take().unwrap().finish().unwrap();
     }
 }
 
 impl Drop for HeldDns {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
         drop(self.answer.take());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        drop(self.worker.take());
     }
 }
 

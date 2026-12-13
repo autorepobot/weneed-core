@@ -17,6 +17,7 @@ use base64ct::{Base64, Encoding};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weneed_config_adapter::{CoreConfigPlan, load_core_config_json_at};
+use weneed_platform_net::test_support::{SocketWorker, UdpEchoServer, send_datagram, serve_datagrams};
 use weneed_routing_core::FirstAddress;
 
 use super::allowed_ips::WgCidr;
@@ -211,56 +212,6 @@ impl Drop for EchoTcpServer {
     }
 }
 
-struct EchoUdpServer {
-    port: u16,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-impl EchoUdpServer {
-    fn start() -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind echo udp");
-        let port = sock.local_addr().expect("udp echo addr").port();
-        sock.set_read_timeout(Some(Duration::from_millis(50)))
-            .expect("timeout");
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let join = thread::Builder::new()
-            .name("wg-int-udp-echo".to_owned())
-            .spawn(move || {
-                let mut buf = [0u8; 4096];
-                while !stop_flag.load(Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
-                        Ok((n, src)) => {
-                            let _ = sock.send_to(&buf[..n], src);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
-                    }
-                }
-            })
-            .expect("spawn udp echo");
-        Self {
-            port,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Drop for EchoUdpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
-    }
-}
-
 struct HealthHttp204Server {
     port: u16,
     hits: Arc<std::sync::atomic::AtomicUsize>,
@@ -323,97 +274,72 @@ impl Drop for HealthHttp204Server {
 struct MockDnsUdpServer {
     port: u16,
     queries: Arc<Mutex<Vec<(String, u16)>>>,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
+    _worker: SocketWorker,
 }
 
 impl MockDnsUdpServer {
     fn start(answer_ip: Ipv4Addr) -> Self {
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind dns udp");
         let port = sock.local_addr().expect("dns addr").port();
-        sock.set_read_timeout(Some(Duration::from_millis(50)))
-            .expect("timeout");
         let queries = Arc::new(Mutex::new(Vec::new()));
         let queries_c = Arc::clone(&queries);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let join = thread::Builder::new()
-            .name("wg-int-mock-dns".to_owned())
-            .spawn(move || {
-                let mut buf = [0u8; 512];
-                while !stop_flag.load(Ordering::Acquire) {
-                    let Ok((n, src)) = sock.recv_from(&mut buf) else {
-                        continue;
-                    };
-                    if n < 17 {
-                        continue;
-                    }
-                    let req = &buf[..n];
-                    let mut pos = 12usize;
-                    let mut labels = Vec::new();
-                    while pos < req.len() {
-                        let len = usize::from(req[pos]);
-                        pos += 1;
-                        if len == 0 {
-                            break;
-                        }
-                        if pos + len > req.len() {
-                            break;
-                        }
-                        labels.push(String::from_utf8_lossy(&req[pos..pos + len]).into_owned());
-                        pos += len;
-                    }
-                    if pos + 4 > req.len() {
-                        continue;
-                    }
-                    let qtype = u16::from_be_bytes([req[pos], req[pos + 1]]);
-                    let qname = labels.join(".");
-                    queries_c
-                        .lock()
-                        .expect("dns queries lock")
-                        .push((qname, qtype));
-
-                    let question_end = pos + 4;
-                    let mut resp = Vec::with_capacity(question_end + 16);
-                    resp.extend_from_slice(&req[..2]); // TxID
-                    resp.extend_from_slice(&[0x81, 0x80]); // Standard response, noerror
-                    resp.extend_from_slice(&req[4..6]); // QDCOUNT=1
-                    if qtype == 1 {
-                        resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
-                    } else {
-                        resp.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
-                    }
-                    resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
-                    resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
-                    resp.extend_from_slice(&req[12..question_end]);
-                    if qtype == 1 {
-                        resp.extend_from_slice(&[
-                            0xC0, 0x0C, // Name pointer to offset 12
-                            0x00, 0x01, // TYPE A
-                            0x00, 0x01, // CLASS IN
-                            0x00, 0x00, 0x00, 0x3C, // TTL 60s
-                            0x00, 0x04, // RDLENGTH 4
-                        ]);
-                        resp.extend_from_slice(&answer_ip.octets());
-                    }
-                    let _ = sock.send_to(&resp, src);
+        let worker = serve_datagrams("wg-dns", sock, move |socket, req, src| {
+            if req.len() < 17 {
+                return Ok(());
+            }
+            let mut pos = 12usize;
+            let mut labels = Vec::new();
+            while pos < req.len() {
+                let len = usize::from(req[pos]);
+                pos += 1;
+                if len == 0 {
+                    break;
                 }
-            })
-            .expect("spawn dns");
+                if pos + len > req.len() {
+                    break;
+                }
+                labels.push(String::from_utf8_lossy(&req[pos..pos + len]).into_owned());
+                pos += len;
+            }
+            if pos + 4 > req.len() {
+                return Ok(());
+            }
+            let qtype = u16::from_be_bytes([req[pos], req[pos + 1]]);
+            let qname = labels.join(".");
+            queries_c
+                .lock()
+                .expect("dns queries lock")
+                .push((qname, qtype));
+
+            let question_end = pos + 4;
+            let mut resp = Vec::with_capacity(question_end + 16);
+            resp.extend_from_slice(&req[..2]); // TxID
+            resp.extend_from_slice(&[0x81, 0x80]); // Standard response, noerror
+            resp.extend_from_slice(&req[4..6]); // QDCOUNT=1
+            if qtype == 1 {
+                resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+            } else {
+                resp.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+            }
+            resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+            resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+            resp.extend_from_slice(&req[12..question_end]);
+            if qtype == 1 {
+                resp.extend_from_slice(&[
+                    0xC0, 0x0C, // Name pointer to offset 12
+                    0x00, 0x01, // TYPE A
+                    0x00, 0x01, // CLASS IN
+                    0x00, 0x00, 0x00, 0x3C, // TTL 60s
+                    0x00, 0x04, // RDLENGTH 4
+                ]);
+                resp.extend_from_slice(&answer_ip.octets());
+            }
+            send_datagram(socket, &resp, src)
+        });
         Self {
             port,
             queries,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Drop for MockDnsUdpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+            _worker: worker,
         }
     }
 }
@@ -422,7 +348,8 @@ struct MockSocks5TcpUdpRelay {
     tcp_port: u16,
     udp_packets_relayed: Arc<std::sync::atomic::AtomicUsize>,
     stop: Arc<AtomicBool>,
-    joins: Vec<thread::JoinHandle<()>>,
+    tcp_worker: Option<thread::JoinHandle<()>>,
+    _udp_worker: SocketWorker,
 }
 
 impl MockSocks5TcpUdpRelay {
@@ -436,8 +363,6 @@ impl MockSocks5TcpUdpRelay {
         let tcp_port = tcp.local_addr().expect("s5 tcp addr").port();
 
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind s5 udp");
-        udp.set_read_timeout(Some(Duration::from_millis(50)))
-            .expect("timeout");
         let udp_port = udp.local_addr().expect("s5 udp addr").port();
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -546,40 +471,36 @@ impl MockSocks5TcpUdpRelay {
             }
         });
 
-        let stop_udp = Arc::clone(&stop);
         let packets_u = Arc::clone(&packets);
-        let j_udp = thread::spawn(move || {
-            let mut client_src: Option<SocketAddr> = None;
-            let mut buf = vec![0u8; 65536];
-            while !stop_udp.load(Ordering::Acquire) {
-                let Ok((n, src)) = udp.recv_from(&mut buf) else {
-                    continue;
-                };
-                if n >= 10 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0x01 {
-                    let ip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
-                    let port = u16::from_be_bytes([buf[8], buf[9]]);
-                    let dst = SocketAddr::from((ip, port));
-                    client_src = Some(src);
-                    packets_u.fetch_add(1, Ordering::Relaxed);
-                    let _ = udp.send_to(&buf[10..n], dst);
-                } else if let Some(cli) = client_src
-                    && let SocketAddr::V4(v4_src) = src
-                {
-                    let mut wrapped = Vec::with_capacity(10 + n);
-                    wrapped.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-                    wrapped.extend_from_slice(&v4_src.ip().octets());
-                    wrapped.extend_from_slice(&v4_src.port().to_be_bytes());
-                    wrapped.extend_from_slice(&buf[..n]);
-                    let _ = udp.send_to(&wrapped, cli);
-                }
+        let mut client_src: Option<SocketAddr> = None;
+        let udp_worker = serve_datagrams("wg-socks-relay", udp, move |socket, buf, src| {
+            let n = buf.len();
+            if n >= 10 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0x01 {
+                let ip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
+                let port = u16::from_be_bytes([buf[8], buf[9]]);
+                let dst = SocketAddr::from((ip, port));
+                client_src = Some(src);
+                packets_u.fetch_add(1, Ordering::Relaxed);
+                send_datagram(socket, &buf[10..], dst)?;
+            } else if let Some(cli) = client_src
+                && let SocketAddr::V4(v4_src) = src
+            {
+                let mut wrapped = Vec::with_capacity(10 + n);
+                wrapped.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+                wrapped.extend_from_slice(&v4_src.ip().octets());
+                wrapped.extend_from_slice(&v4_src.port().to_be_bytes());
+                wrapped.extend_from_slice(buf);
+                send_datagram(socket, &wrapped, cli)?;
             }
+            Ok(())
         });
 
         Self {
             tcp_port,
             udp_packets_relayed: packets,
             stop,
-            joins: vec![j_tcp, j_udp],
+            tcp_worker: Some(j_tcp),
+            _udp_worker: udp_worker,
         }
     }
 }
@@ -588,8 +509,11 @@ impl Drop for MockSocks5TcpUdpRelay {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.tcp_port));
-        for j in self.joins.drain(..) {
-            let _ = j.join();
+        if let Some(worker) = self.tcp_worker.take()
+            && let Err(error) = worker.join()
+            && !thread::panicking()
+        {
+            std::panic::resume_unwind(error);
         }
     }
 }
@@ -733,7 +657,7 @@ fn http_api_request(
 )]
 fn wg_site_to_site_tcp_udp_and_icmp_forwarding() {
     let tcp_echo = EchoTcpServer::start();
-    let udp_echo = EchoUdpServer::start();
+    let udp_echo = UdpEchoServer::start();
     let (sk_a, pk_a, _) = key_pair(11);
     let (sk_b, pk_b, pk_b_raw) = key_pair(22);
     let (sk_c, pk_c, _) = key_pair(33);
@@ -1623,31 +1547,22 @@ fn wg_multi_listen_sticky_reply_and_pre_handshake_acl() {
     let l2 = free_v4_udp_port();
     // Proxy UDP forwarder sitting in front of l2 to observe Node B's reply source port!
     let l2_tap_port = free_v4_udp_port();
-    let stop_tap = Arc::new(AtomicBool::new(false));
-    let stop_tap_c = Arc::clone(&stop_tap);
     let reply_from_l2 = Arc::new(AtomicBool::new(false));
     let reply_from_l2_c = Arc::clone(&reply_from_l2);
     let l2_tap = UdpSocket::bind((Ipv4Addr::LOCALHOST, l2_tap_port)).expect("bind tap");
-    l2_tap
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .expect("timeout");
-    let tap_join = thread::spawn(move || {
-        let mut cli: Option<SocketAddr> = None;
-        let mut buf = [0u8; 4096];
-        while !stop_tap_c.load(Ordering::Acquire) {
-            let Ok((n, src)) = l2_tap.recv_from(&mut buf) else {
-                continue;
-            };
-            if src == SocketAddr::from((Ipv4Addr::LOCALHOST, l2)) {
-                reply_from_l2_c.store(true, Ordering::Release);
-                if let Some(c) = cli {
-                    let _ = l2_tap.send_to(&buf[..n], c);
-                }
-            } else {
-                cli = Some(src);
-                let _ = l2_tap.send_to(&buf[..n], (Ipv4Addr::LOCALHOST, l2));
+    let mut client = None;
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, l2));
+    let tap = serve_datagrams("wg-listen-tap", l2_tap, move |socket, data, src| {
+        if src == target {
+            reply_from_l2_c.store(true, Ordering::Release);
+            if let Some(peer) = client {
+                send_datagram(socket, data, peer)?;
             }
+        } else {
+            client = Some(src);
+            send_datagram(socket, data, target)?;
         }
+        Ok(())
     });
 
     // Multi-listen Node B with ACL allowing 127.0.0.1/32
@@ -1698,10 +1613,9 @@ fn wg_multi_listen_sticky_reply_and_pre_handshake_acl() {
         "expected Node B to reply from second listen socket port {l2}"
     );
 
+    tap.finish().unwrap();
     assert!(node_a.shutdown().expect("shut a").is_clean());
     assert!(node_b.shutdown().expect("shut b").is_clean());
-    stop_tap.store(true, Ordering::Release);
-    let _ = tap_join.join();
 
     // Part B: Pre-handshake ACL rejecting 127.0.0.1 drops packets before Noise handshake
     let acl_port = free_v4_udp_port();
@@ -2143,7 +2057,7 @@ impl Drop for TempPkiFiles {
 )]
 fn wg_merged_shadowsocks_bidirectional_detour_tcp_and_native_udp() {
     let tcp_echo = EchoTcpServer::start();
-    let udp_echo = EchoUdpServer::start();
+    let udp_echo = UdpEchoServer::start();
     let ss_psk = Base64::encode_string(&[0x42u8; 16]);
 
     let (sk_wg1_cli, pk_wg1_cli, _) = key_pair(101);
@@ -2281,7 +2195,7 @@ fn wg_merged_shadowsocks_bidirectional_detour_tcp_and_native_udp() {
 fn wg_merged_tuic_v5_bidirectional_detour_tcp_and_udp() {
     let pki = TempPkiFiles::create("tuic-detour");
     let tcp_echo = EchoTcpServer::start();
-    let udp_echo = EchoUdpServer::start();
+    let udp_echo = UdpEchoServer::start();
 
     let tuic_uuid = "11111111-1111-4111-8111-111111111111";
     let tuic_pass = "merged-tuic-wg-secret";
@@ -2816,47 +2730,31 @@ fn probe_ipv6_udp_and_tcp_loopback() -> bool {
     tcp_ok
 }
 
-type SpyForwarderHandle = (
-    u16,
-    Arc<Mutex<Vec<Vec<u8>>>>,
-    Arc<AtomicBool>,
-    thread::JoinHandle<()>,
-);
+type SpyForwarderHandle = (u16, Arc<Mutex<Vec<Vec<u8>>>>, SocketWorker);
 
-fn spawn_ipv4_spy_forwarder(wg_srv_port: u16) -> SpyForwarderHandle {
-    let spy_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("v4 spy udp");
-    let spy_port = spy_sock.local_addr().expect("v4 spy addr").port();
-    spy_sock
-        .set_read_timeout(Some(Duration::from_millis(30)))
-        .expect("timeout");
-    let seen_packets = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-    let seen_c = Arc::clone(&seen_packets);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_c = Arc::clone(&stop);
-    let target_srv = SocketAddr::from((Ipv4Addr::LOCALHOST, wg_srv_port));
-    let join = thread::spawn(move || {
-        let mut client_addr = None;
-        let mut buf = [0u8; 4096];
-        while !stop_c.load(Ordering::Acquire) {
-            if let Ok((n, src)) = spy_sock.recv_from(&mut buf) {
-                let pkt = buf[..n].to_vec();
-                if src == target_srv {
-                    if let Some(c) = client_addr {
-                        let _ = spy_sock.send_to(&pkt, c);
-                    }
-                } else {
-                    client_addr = Some(src);
-                    let mut guard = seen_c.lock().expect("seen lock");
-                    if guard.len() < 8 {
-                        guard.push(pkt.clone());
-                    }
-                    drop(guard);
-                    let _ = spy_sock.send_to(&pkt, target_srv);
-                }
+fn spawn_spy_forwarder(target: SocketAddr) -> SpyForwarderHandle {
+    let socket = UdpSocket::bind((target.ip(), 0)).expect("bind spy on target loopback");
+    let port = socket.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let mut client = None;
+    let worker = serve_datagrams("wg-spy", socket, move |socket, packet, src| {
+        if src == target {
+            if let Some(peer) = client {
+                send_datagram(socket, packet, peer)?;
             }
+        } else {
+            client = Some(src);
+            let mut guard = recorded.lock().expect("seen lock");
+            if guard.len() < 8 {
+                guard.push(packet.to_vec());
+            }
+            drop(guard);
+            send_datagram(socket, packet, target)?;
         }
+        Ok(())
     });
-    (spy_port, seen_packets, stop, join)
+    (port, seen, worker)
 }
 
 #[test]
@@ -3135,7 +3033,8 @@ fn wg_pure_client_ipv6_without_bind_address6_and_workers_and_udp_noise() {
     {
         let tcp_echo = EchoTcpServer::start();
         let wg_srv_port = free_v4_udp_port();
-        let (spy_port, seen4, spy_stop, spy_join) = spawn_ipv4_spy_forwarder(wg_srv_port);
+        let (spy_port, seen4, spy) =
+            spawn_spy_forwarder(SocketAddr::from((Ipv4Addr::LOCALHOST, wg_srv_port)));
         let srv_node = start_core(
             &json!({
                 "general": { "schema": { "major": 1, "minor": 0 } },
@@ -3208,10 +3107,9 @@ fn wg_pure_client_ipv6_without_bind_address6_and_workers_and_udp_noise() {
         assert!(recorded.len() >= 2);
         assert_eq!(recorded[0], b"\xde\xad\xbe\xef");
         assert!(!recorded.iter().any(|p| p == b"skip-v6"));
+        spy.finish().unwrap();
         assert!(cli_node.shutdown().expect("shut cli4").is_clean());
         assert!(srv_node.shutdown().expect("shut srv4").is_clean());
-        spy_stop.store(true, Ordering::Release);
-        let _ = spy_join.join();
     }
 
     // 4. Conditional live OS loopback IPv6 check (runs when kernel/host firewall permits ::1 UDP & TCP, e.g. Linux/CI/Sandbox).
@@ -3249,36 +3147,8 @@ fn wg_pure_client_ipv6_without_bind_address6_and_workers_and_udp_noise() {
 
         let wg_srv_port = crate::test_ports::free_v6_udp_port();
 
-        let spy_sock = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).expect("v6 spy udp");
-        let spy_port = spy_sock.local_addr().expect("spy6 addr").port();
-        spy_sock.set_read_timeout(Some(Duration::from_millis(30))).expect("timeout");
-        let seen_packets = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-        let seen_c = Arc::clone(&seen_packets);
-        let spy_stop = Arc::new(AtomicBool::new(false));
-        let spy_stop_c = Arc::clone(&spy_stop);
-        let target_srv = SocketAddr::from((Ipv6Addr::LOCALHOST, wg_srv_port));
-        let spy_join = thread::spawn(move || {
-            let mut client_addr = None;
-            let mut buf = [0u8; 4096];
-            while !spy_stop_c.load(Ordering::Acquire) {
-                if let Ok((n, src)) = spy_sock.recv_from(&mut buf) {
-                    let pkt = buf[..n].to_vec();
-                    if src == target_srv {
-                        if let Some(c) = client_addr {
-                            let _ = spy_sock.send_to(&pkt, c);
-                        }
-                    } else {
-                        client_addr = Some(src);
-                        let mut guard = seen_c.lock().expect("seen lock");
-                        if guard.len() < 8 {
-                            guard.push(pkt.clone());
-                        }
-                        drop(guard);
-                        let _ = spy_sock.send_to(&pkt, target_srv);
-                    }
-                }
-            }
-        });
+        let (spy_port, seen_packets, spy) =
+            spawn_spy_forwarder(SocketAddr::from((Ipv6Addr::LOCALHOST, wg_srv_port)));
 
         let srv_node = start_core(
             &json!({
@@ -3353,10 +3223,9 @@ fn wg_pure_client_ipv6_without_bind_address6_and_workers_and_udp_noise() {
         assert!(recorded.len() >= 2);
         assert_eq!(recorded[0], b"\xca\xfe\xba\xbe");
         assert!(!recorded.iter().any(|p| p == b"skip-v4"));
+        spy.finish().unwrap();
         assert!(cli_node.shutdown().expect("shut cli6").is_clean());
         assert!(srv_node.shutdown().expect("shut srv6").is_clean());
-        spy_stop.store(true, Ordering::Release);
-        let _ = spy_join.join();
         tcp6_stop.store(true, Ordering::Release);
         let _ = TcpStream::connect((Ipv6Addr::LOCALHOST, tcp6_port));
         let _ = tcp6_join.join();
@@ -3400,25 +3269,17 @@ fn wg_inbound_udp_nat_mapping_and_external_direct_icmp_echo() {
 
     let seen_u1_ports = Arc::new(Mutex::new(Vec::<u16>::new()));
     let seen_u2_ports = Arc::new(Mutex::new(Vec::<u16>::new()));
-    let spawn_recording_udp = |list: Arc<Mutex<Vec<u16>>>| -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = sock.local_addr().unwrap().port();
-        sock.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_c = Arc::clone(&stop);
-        let j = thread::spawn(move || {
-            let mut buf = [0u8; 2048];
-            while !stop_c.load(Ordering::Acquire) {
-                if let Ok((n, src)) = sock.recv_from(&mut buf) {
-                    list.lock().unwrap().push(src.port());
-                    let _ = sock.send_to(&buf[..n], src);
-                }
-            }
+    let spawn_recording_udp = |list: Arc<Mutex<Vec<u16>>>| {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let worker = serve_datagrams("wg-nat-echo", socket, move |socket, data, peer| {
+            list.lock().unwrap().push(peer.port());
+            send_datagram(socket, data, peer)
         });
-        (port, stop, j)
+        (port, worker)
     };
-    let (u1_port, u1_stop, u1_join) = spawn_recording_udp(Arc::clone(&seen_u1_ports));
-    let (u2_port, u2_stop, u2_join) = spawn_recording_udp(Arc::clone(&seen_u2_ports));
+    let (u1_port, u1_worker) = spawn_recording_udp(Arc::clone(&seen_u1_ports));
+    let (u2_port, u2_worker) = spawn_recording_udp(Arc::clone(&seen_u2_ports));
 
     let (sk_srv, pk_srv, _) = key_pair(111);
     let (sk_cli1, pk_cli1, _) = key_pair(112);
@@ -3623,11 +3484,9 @@ fn wg_inbound_udp_nat_mapping_and_external_direct_icmp_echo() {
         dev2.stop().await;
     });
 
+    u1_worker.finish().unwrap();
+    u2_worker.finish().unwrap();
     assert!(srv_eim.shutdown().expect("shut srv_eim").is_clean());
-    u1_stop.store(true, Ordering::Release);
-    u2_stop.store(true, Ordering::Release);
-    let _ = u1_join.join();
-    let _ = u2_join.join();
 }
 
 struct HalfCloseEchoServer {
@@ -3771,7 +3630,7 @@ fn wireguard_dual_stack_checks_default_stack_smoltcp_fallback_and_hard_memory_li
 
     let hc_v4 = HalfCloseEchoServer::start(IpAddr::V4(Ipv4Addr::LOCALHOST))
         .expect("start IPv4 half-close server");
-    let udp_echo = EchoUdpServer::start();
+    let udp_echo = UdpEchoServer::start();
 
     // 2. End-to-end dual-stack matrix:
     //    - None (omitted -> defaults to "weneed") with 2 MiB general.limits.maxMemoryBytes

@@ -162,22 +162,24 @@ fn parse_a_response_ipv4s(pkt: &[u8], expected_id: u16) -> Vec<Ipv4Addr> {
     out
 }
 
-fn spawn_mock_udp_dns_a_server(answer_ip: Ipv4Addr) -> (u16, Arc<AtomicUsize>, CancellationToken) {
+fn spawn_mock_udp_dns_a_server(
+    answer_ip: Ipv4Addr,
+) -> (
+    u16,
+    Arc<AtomicUsize>,
+    weneed_platform_net::test_support::SocketWorker,
+) {
     let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
     let port = sock.local_addr().unwrap().port();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_c = Arc::clone(&hits);
-    let stop = CancellationToken::new();
-    let stop_c = stop.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 2048];
-        while !stop_c.is_cancelled() {
-            let Ok((n, peer)) = sock.recv_from(&mut buf) else {
-                continue;
-            };
+    let worker = weneed_platform_net::test_support::serve_datagrams(
+        "tun-dns",
+        sock,
+        move |socket, buf, peer| {
+            let n = buf.len();
             if n < 12 {
-                continue;
+                return Ok(());
             }
             hits_c.fetch_add(1, Ordering::AcqRel);
             let mut off = 12usize;
@@ -199,10 +201,10 @@ fn spawn_mock_udp_dns_a_server(answer_ip: Ipv4Addr) -> (u16, Arc<AtomicUsize>, C
                 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04,
             ]);
             reply.extend_from_slice(&answer_ip.octets());
-            let _ = sock.send_to(&reply, peer);
-        }
-    });
-    (port, hits, stop)
+            weneed_platform_net::test_support::send_datagram(socket, &reply, peer)
+        },
+    );
+    (port, hits, worker)
 }
 
 async fn spawn_tcp_echo_server() -> (SocketAddrV4, CancellationToken) {
@@ -269,7 +271,7 @@ fn memory_packet_io_native_dns_hijack_and_tcp_udp_relay() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (dns_port, dns_hits, dns_stop) =
+        let (dns_port, dns_hits, dns_worker) =
             spawn_mock_udp_dns_a_server(Ipv4Addr::new(127, 0, 0, 42));
         let (tcp_echo, tcp_stop) = spawn_tcp_echo_server().await;
         let (udp_echo, udp_stop) = spawn_udp_echo_server().await;
@@ -397,7 +399,7 @@ fn memory_packet_io_native_dns_hijack_and_tcp_udp_relay() {
         let report = core.stop().await.unwrap();
         assert!(report.cleanup_clean, "{report:#?}");
         tcp_owner.stop().await.unwrap();
-        dns_stop.cancel();
+        dns_worker.finish().unwrap();
         tcp_stop.cancel();
         udp_stop.cancel();
     });

@@ -18,7 +18,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -94,52 +94,7 @@ fn free_tcp_port() -> u16 {
     panic!("failed to reserve unique shared TCP/UDP loopback port");
 }
 
-struct UdpEchoServer {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-impl UdpEchoServer {
-    fn start() -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
-        let addr = sock.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let join = thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while !stop_bg.load(Ordering::Acquire) {
-                match sock.recv_from(&mut buf) {
-                    Ok((n, peer)) => {
-                        let _ = sock.send_to(&buf[..n], peer);
-                    }
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            addr,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Drop for UdpEchoServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
-    }
-}
+use weneed_platform_net::test_support::UdpEchoServer;
 
 fn socks5_udp_associate(socks_addr: SocketAddr) -> (TcpStream, SocketAddr) {
     let mut ctrl = TcpStream::connect(socks_addr).unwrap();
@@ -385,7 +340,7 @@ fn assert_tcp_peer_closed(
 )]
 fn socks5_udp_associate_and_sing_uot_enforce_rate_limit_and_udp_idle() {
     let echo = UdpEchoServer::start();
-    let echo_v4 = match echo.addr {
+    let echo_v4 = match echo.addr() {
         SocketAddr::V4(v4) => v4,
         SocketAddr::V6(_) => panic!("expected v4"),
     };
@@ -531,12 +486,12 @@ fn socks5_udp_associate_and_sing_uot_enforce_rate_limit_and_udp_idle() {
 )]
 fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
     let echo = UdpEchoServer::start();
-    let echo_v4 = match echo.addr {
+    let echo_v4 = match echo.addr() {
         SocketAddr::V4(v4) => v4,
         SocketAddr::V6(_) => panic!("expected v4"),
     };
     let echo2 = UdpEchoServer::start();
-    let echo2_v4 = match echo2.addr {
+    let echo2_v4 = match echo2.addr() {
         SocketAddr::V4(v4) => v4,
         SocketAddr::V6(_) => panic!("expected v4"),
     };
@@ -637,17 +592,17 @@ fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
             Some((weneed_vmess_wire::PACKET_ADDR_MAGIC_DOMAIN, 0)),
         ))
         .unwrap();
-        let p = weneed_vmess_wire::encode_packet_addr(echo.addr, b"pa-ok");
+        let p = weneed_vmess_wire::encode_packet_addr(echo.addr(), b"pa-ok");
         send_length_prefixed_datagram(&mut s, &p).unwrap();
         read_vless_resp(&mut s);
         let reply = recv_vless_udp_frame(&mut s).unwrap().unwrap();
         let (src, body) = weneed_vmess_wire::decode_packet_addr(&reply).unwrap();
-        assert_eq!(src, echo.addr);
+        assert_eq!(src, echo.addr());
         assert_eq!(body, b"pa-ok");
 
         assert_idle_under_flood(
             &mut s,
-            &weneed_vmess_wire::encode_packet_addr(echo.addr, &[0x77; 200]),
+            &weneed_vmess_wire::encode_packet_addr(echo.addr(), &[0x77; 200]),
             Duration::from_millis(280),
             5,
             "VLESS packetAddr UDP idle expiry",
@@ -921,7 +876,7 @@ async fn tun_udp_default_300s_zero_unlimited_rate_limit_outbound_min_non_zero_an
         &mut app,
         &UdpDatagram {
             source: client_src,
-            destination: echo.addr,
+            destination: echo.addr(),
             payload: b"tun-udp-ok".to_vec(),
         },
     )
@@ -937,7 +892,7 @@ async fn tun_udp_default_300s_zero_unlimited_rate_limit_outbound_min_non_zero_an
             &mut app,
             &UdpDatagram {
                 source: client_src,
-                destination: echo.addr,
+                destination: echo.addr(),
                 payload: vec![0xEF; 200],
             },
         )
@@ -1083,7 +1038,7 @@ fn read_mux_cool_frame(stream: &mut TcpStream) -> io::Result<(u16, u8, Option<Ve
 )]
 fn mux_cool_sing_mux_vmess_and_shadowsocks_udp_enforce_rate_limit_and_outbound_idle() {
     let echo = UdpEchoServer::start();
-    let echo_v4 = match echo.addr {
+    let echo_v4 = match echo.addr() {
         SocketAddr::V4(v4) => v4,
         SocketAddr::V6(_) => panic!("expected v4"),
     };

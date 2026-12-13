@@ -222,8 +222,7 @@ struct EchoUdpServer {
     // Keep the port bound through client shutdown after the worker has stopped.
     socket: Arc<UdpSocket>,
     stats: Arc<UdpEchoStats>,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
+    worker: Option<weneed_platform_net::test_support::SocketWorker>,
 }
 
 #[cfg(feature = "tun-tcp")]
@@ -231,49 +230,43 @@ impl EchoUdpServer {
     fn start() -> Self {
         let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
         let sock = Arc::clone(&socket);
-        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
+        sock.set_nonblocking(true).unwrap();
         let stats = Arc::new(UdpEchoStats::default());
-        let stop_flag = Arc::clone(&stop);
-        let worker = Arc::clone(&stats);
-        let join = thread::Builder::new()
-            .name("vmess-test-udp-echo".to_owned())
-            .spawn(move || {
+        let counters = Arc::clone(&stats);
+        let worker =
+            weneed_platform_net::test_support::SocketWorker::spawn("vmess-udp-echo", move |stop| {
                 let mut buf = [0u8; 4096];
-                while !stop_flag.load(Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
-                        Ok(_) if stop_flag.load(Ordering::Acquire) => break,
-                        Ok((n, peer)) => {
-                            worker.hits.fetch_add(1, Ordering::AcqRel);
-                            let sent = sock.send_to(&buf[..n], peer);
-                            if !matches!(sent, Ok(bytes) if bytes == n) {
-                                let _ = worker
+                while !stop.load(Ordering::Acquire) {
+                    match weneed_platform_net::test_support::poll_datagram(&sock, &mut buf) {
+                        Ok(Some(_)) if stop.load(Ordering::Acquire) => break,
+                        Ok(Some((n, peer))) => {
+                            counters.hits.fetch_add(1, Ordering::AcqRel);
+                            if let Err(error) =
+                                weneed_platform_net::test_support::send_datagram(&sock, &buf[..n], peer)
+                            {
+                                counters
                                     .failure
-                                    .set(format!("send_to({peer}, {n}): {sent:?}"));
+                                    .set(format!("send_to({peer}, {n}): {error:?}"))
+                                    .unwrap();
                                 break;
                             }
-                            worker.replies.fetch_add(1, Ordering::Release);
+                            counters.replies.fetch_add(1, Ordering::Release);
                         }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock
-                                    | std::io::ErrorKind::TimedOut
-                                    | std::io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(err) => {
-                            let _ = worker.failure.set(format!("recv_from: {err:?}"));
+                        Ok(None) => {}
+                        Err(error) => {
+                            counters
+                                .failure
+                                .set(format!("recv_from: {error:?}"))
+                                .unwrap();
                             break;
                         }
                     }
                 }
-            })
-            .unwrap();
+            });
         Self {
             socket,
             stats,
-            stop,
-            join: Some(join),
+            worker: Some(worker),
         }
     }
 
@@ -282,15 +275,7 @@ impl EchoUdpServer {
     }
 
     fn stop_and_join(&mut self) -> thread::Result<()> {
-        self.stop.store(true, Ordering::Release);
-        self.join.take().map_or(Ok(()), thread::JoinHandle::join)
-    }
-}
-
-#[cfg(feature = "tun-tcp")]
-impl Drop for EchoUdpServer {
-    fn drop(&mut self) {
-        let _ = self.stop_and_join();
+        self.worker.take().map_or(Ok(()), weneed_platform_net::test_support::SocketWorker::finish)
     }
 }
 
@@ -1277,9 +1262,9 @@ fn verify_carrier_udp_echo(
     let elapsed = started.elapsed();
     let after = drivers();
     let worker_exited = udp_echo
-        .join
+        .worker
         .as_ref()
-        .is_none_or(thread::JoinHandle::is_finished);
+        .is_none_or(weneed_platform_net::test_support::SocketWorker::is_finished);
     // Finish any in-flight reply before teardown can close the peer on Windows.
     let joined = udp_echo.stop_and_join().is_ok();
     let shutdown = before.map(|start| (start, cli.shutdown()));

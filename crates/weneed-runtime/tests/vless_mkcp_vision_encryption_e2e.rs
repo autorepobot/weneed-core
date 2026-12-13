@@ -368,44 +368,7 @@ impl Drop for Tls13EchoServer {
     }
 }
 
-struct UdpEchoServer {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl UdpEchoServer {
-    fn start() -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = sock.local_addr().unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while !stop_bg.load(Ordering::Acquire) {
-                if let Ok((n, from)) = sock.recv_from(&mut buf) {
-                    let _ = sock.send_to(&buf[..n], from);
-                }
-            }
-        });
-        Self {
-            addr,
-            stop,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for UdpEchoServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
+use weneed_platform_net::test_support::UdpEchoServer;
 
 fn test_policy() -> CoreHostPolicy {
     let poll = Duration::from_millis(15);
@@ -718,7 +681,7 @@ fn mkcp_native_encryption_plaintext_tls_udp_fail_closed_and_none_regression() {
     let cli = start_native_core(&client_cfg, &dir.0);
 
     assert_plain_echo_ok(socks_plain_1rtt, tcp_echo.port, "mkcp-plain-1rtt");
-    assert_socks5_udp_echo_ok(socks_plain_1rtt, udp_echo.addr, "mkcp-plain-1rtt-udp");
+    assert_socks5_udp_echo_ok(socks_plain_1rtt, udp_echo.addr(), "mkcp-plain-1rtt-udp");
     assert_plain_echo_ok(socks_plain_0rtt_pq, tcp_echo.port, "mkcp-plain-0rtt-mlkem");
     assert_plain_echo_ok(socks_tls_enc, tcp_echo.port, "mkcp-tls-xorpub");
     assert_socks_fails_closed(socks_wrong_key, tcp_echo.port, "mkcp-wrong-key");

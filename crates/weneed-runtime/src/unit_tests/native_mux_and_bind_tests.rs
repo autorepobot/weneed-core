@@ -290,8 +290,7 @@ type RecordedUdpPeers = Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>;
 struct UdpPeerRecorder {
     target: SocketAddrV4,
     peers: RecordedUdpPeers,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
+    _worker: weneed_platform_net::test_support::SocketWorker,
 }
 
 #[cfg(feature = "tun-tcp")]
@@ -302,54 +301,25 @@ impl UdpPeerRecorder {
             SocketAddr::V4(v4) => v4,
             SocketAddr::V6(_) => unreachable!(),
         };
-        sock.set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
         let peers = Arc::new(Mutex::new(Vec::new()));
         let peers_ref = Arc::clone(&peers);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_ref = Arc::clone(&stop);
-        let join = thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .name("mux-test-udp-recorder".to_owned())
-            .spawn(move || {
-                let mut buf = vec![0u8; 65_535];
-                while !stop_ref.load(Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
-                        Ok((n, peer)) => {
-                            let data = buf[..n].to_vec();
-                            peers_ref.lock().unwrap().push((peer, data.clone()));
-                            let _ = sock.send_to(&data, peer);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
-                    }
-                }
-            })
-            .unwrap();
+        let worker = weneed_platform_net::test_support::serve_datagrams(
+            "mux-udp-recorder",
+            sock,
+            move |socket, data, peer| {
+                peers_ref.lock().unwrap().push((peer, data.to_vec()));
+                weneed_platform_net::test_support::send_datagram(socket, data, peer)
+            },
+        );
         Self {
             target,
             peers,
-            stop,
-            join: Some(join),
+            _worker: worker,
         }
     }
 
     fn recorded(&self) -> Vec<(SocketAddr, Vec<u8>)> {
         self.peers.lock().unwrap().clone()
-    }
-}
-
-#[cfg(feature = "tun-tcp")]
-impl Drop for UdpPeerRecorder {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
     }
 }
 

@@ -655,8 +655,7 @@ type SsReceivedPacket = (bool, String, u16, Vec<u8>);
 struct MockShadowsocksUdpServer {
     port: u16,
     received: Arc<Mutex<Vec<SsReceivedPacket>>>,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
+    _worker: weneed_platform_net::test_support::SocketWorker,
 }
 
 impl MockShadowsocksUdpServer {
@@ -668,28 +667,17 @@ impl MockShadowsocksUdpServer {
         let master_key = evp_bytes_to_key(password.as_bytes(), 16);
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = sock.local_addr().unwrap().port();
-        sock.set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        sock.set_nonblocking(true).unwrap();
         let received = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
         let recv_bg = Arc::clone(&received);
-        let stop_bg = Arc::clone(&stop);
-
-        let handle = thread::spawn(move || {
+        let worker = weneed_platform_net::test_support::SocketWorker::spawn("ss-udp", move |stop| {
             let mut salt_counter = 1u64;
             let mut buf = [0u8; 4096];
-            while !stop_bg.load(Ordering::Relaxed) {
-                let (n, peer) = match sock.recv_from(&mut buf) {
-                    Ok(v) => v,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => break,
+            while !stop.load(Ordering::Acquire) {
+                let Some((n, peer)) = weneed_platform_net::test_support::poll_datagram(&sock, &mut buf)
+                    .unwrap_or_else(|error| panic!("SS UDP fixture {port} recv_from: {error:?}"))
+                else {
+                    continue;
                 };
                 if n <= 16 + 16 {
                     continue;
@@ -742,7 +730,8 @@ impl MockShadowsocksUdpServer {
                     let mut wire = Vec::with_capacity(16 + p.len());
                     wire.extend_from_slice(&out_salt);
                     wire.extend_from_slice(&p);
-                    let _ = sock.send_to(&wire, peer);
+                    weneed_platform_net::test_support::send_datagram(&sock, &wire, peer)
+                        .unwrap_or_else(|error| panic!("SS UDP fixture {port} send_to({peer}): {error:?}"));
                 };
 
                 match mode {
@@ -769,22 +758,12 @@ impl MockShadowsocksUdpServer {
         Self {
             port,
             received,
-            stop,
-            handle: Some(handle),
+            _worker: worker,
         }
     }
 
     fn received_packets(&self) -> Vec<SsReceivedPacket> {
         self.received.lock().unwrap().clone()
-    }
-}
-
-impl Drop for MockShadowsocksUdpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
     }
 }
 

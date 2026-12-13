@@ -26,7 +26,7 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -209,16 +209,13 @@ struct TaggedUdpEcho {
     recv_errors: Arc<AtomicUsize>,
     send_errors: Arc<AtomicUsize>,
     last_error: Arc<Mutex<Option<String>>>,
-    exited: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
+    worker: weneed_platform_net::test_support::SocketWorker,
 }
 
 impl TaggedUdpEcho {
     fn start(tag: &'static str) -> Self {
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(25)))
-            .unwrap();
+        sock.set_nonblocking(true).unwrap();
         let SocketAddr::V4(addr) = sock.local_addr().unwrap() else {
             unreachable!();
         };
@@ -230,56 +227,37 @@ impl TaggedUdpEcho {
         let send_errors_c = Arc::clone(&send_errors);
         let last_error = Arc::new(Mutex::new(None));
         let last_error_c = Arc::clone(&last_error);
-        let exited = Arc::new(AtomicBool::new(false));
-        let exited_c = Arc::clone(&exited);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
+        let worker = weneed_platform_net::test_support::SocketWorker::spawn("fullcone-echo", move |stop| {
             let mut buf = [0u8; 4096];
-            while !stop_flag.load(Ordering::Relaxed) {
-                match sock.recv_from(&mut buf) {
-                    Ok((n, peer)) => {
+            while !stop.load(Ordering::Acquire) {
+                match weneed_platform_net::test_support::poll_datagram(&sock, &mut buf) {
+                    Ok(Some((n, peer))) => {
                         hits_c.fetch_add(1, Ordering::Relaxed);
                         let msg = format!(
                             "{tag}|{}|{}",
                             peer.port(),
                             String::from_utf8_lossy(&buf[..n])
                         );
-                        if let Err(err) = sock.send_to(msg.as_bytes(), peer) {
+                        if let Err(err) = weneed_platform_net::test_support::send_datagram(&sock, msg.as_bytes(), peer) {
                             send_errors_c.fetch_add(1, Ordering::Relaxed);
                             *last_error_c
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                Some(format!("send_to({peer}): {err}"));
+                                Some(format!("send_to({peer}): {err:?}"));
+                            panic!("UDP echo[{tag}] on {addr} send_to({peer}) after {} hits: {err:?}", hits_c.load(Ordering::Acquire));
                         }
                     }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock
-                                | io::ErrorKind::TimedOut
-                                | io::ErrorKind::Interrupted
-                        ) => {}
-                    // Windows UDP sockets may surface WSAECONNRESET (10054) from a prior ICMP
-                    // Port Unreachable; keep the shared echo thread alive across probes.
-                    Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::ConnectionReset => {
-                        recv_errors_c.fetch_add(1, Ordering::Relaxed);
-                        *last_error_c
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(format!("recv_from transient reset: {e}"));
-                    }
+                    Ok(None) => {}
                     Err(e) => {
                         recv_errors_c.fetch_add(1, Ordering::Relaxed);
                         *last_error_c
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(format!("recv_from exit: {e}"));
-                        break;
+                            Some(format!("recv_from: {e:?}"));
+                        panic!("UDP echo[{tag}] on {addr} recv_from after {} hits: {e:?}", hits_c.load(Ordering::Acquire));
                     }
                 }
             }
-            exited_c.store(true, Ordering::Release);
         });
         Self {
             addr,
@@ -287,9 +265,7 @@ impl TaggedUdpEcho {
             recv_errors,
             send_errors,
             last_error,
-            exited,
-            stop,
-            handle: Some(handle),
+            worker,
         }
     }
 
@@ -298,7 +274,7 @@ impl TaggedUdpEcho {
         let hits_delta = total_hits.saturating_sub(hits_before);
         let recv_errors = self.recv_errors.load(Ordering::Relaxed);
         let send_errors = self.send_errors.load(Ordering::Relaxed);
-        let exited = self.exited.load(Ordering::Acquire);
+        let exited = self.worker.is_finished();
         let last_error = self
             .last_error
             .lock()
@@ -307,15 +283,6 @@ impl TaggedUdpEcho {
         format!(
             "hits_delta={hits_delta}, total_hits={total_hits}, recv_errors={recv_errors}, send_errors={send_errors}, exited={exited}, last_error={last_error:?}"
         )
-    }
-}
-
-impl Drop for TaggedUdpEcho {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
     }
 }
 

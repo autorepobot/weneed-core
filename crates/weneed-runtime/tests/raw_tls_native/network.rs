@@ -333,8 +333,7 @@ struct HeldDns {
     address: SocketAddr,
     query: mpsc::Receiver<DnsQuestion>,
     answer: Option<mpsc::SyncSender<()>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<Result<Value, String>>>,
+    worker: Option<weneed_platform_net::test_support::SocketWorker<Result<Value, String>>>,
 }
 
 fn question_name(wire: &[u8]) -> Result<(String, usize), String> {
@@ -367,15 +366,11 @@ fn question_name(wire: &[u8]) -> Result<(String, usize), String> {
 impl HeldDns {
     fn new() -> Result<Self, String> {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(err)?;
-        socket
-            .set_read_timeout(Some(Duration::from_millis(10)))
-            .map_err(err)?;
+        socket.set_nonblocking(true).map_err(err)?;
         let address = socket.local_addr().map_err(err)?;
         let (publish, query) = mpsc::sync_channel(1);
         let (answer, receive_answer) = mpsc::sync_channel(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let worker = thread::spawn(move || {
+        let worker = weneed_platform_net::test_support::SocketWorker::spawn("tls-held-dns", move |worker_stop| {
             let mut buffer = [0; 1024];
             let deadline = Instant::now() + IO;
             let (length, peer) = loop {
@@ -387,14 +382,8 @@ impl HeldDns {
                     Instant::now() < deadline,
                     "DNS fixture query deadline expired",
                 )?;
-                match socket.recv_from(&mut buffer) {
-                    Ok(received) => break received,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(error) => return Err(err(error)),
+                if let Some(packet) = weneed_platform_net::test_support::poll_datagram(&socket, &mut buffer).map_err(err)? {
+                    break packet;
                 }
             };
             let received = Instant::now();
@@ -407,24 +396,22 @@ impl HeldDns {
                     received,
                 })
                 .map_err(err)?;
-            receive_answer.recv().map_err(err)?;
+            receive_answer.recv_timeout(IO).map_err(err)?;
             let mut response = request[..question_end].to_vec();
             response[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
             response[6..8].copy_from_slice(&1_u16.to_be_bytes());
             response[8..12].fill(0);
             response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
             response.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
-            let sent = socket.send_to(&response, peer).map_err(err)?;
-            require(sent == response.len(), "DNS fixture response was partial")?;
+            weneed_platform_net::test_support::send_datagram(&socket, &response, peer).map_err(err)?;
             Ok(
-                json!({"question":name,"type":"A","query_bytes":request.len(),"response_bytes":sent,"peer":peer,"answer":"127.0.0.1"}),
+                json!({"question":name,"type":"A","query_bytes":request.len(),"response_bytes":response.len(),"peer":peer,"answer":"127.0.0.1"}),
             )
         });
         Ok(Self {
             address,
             query,
             answer: Some(answer),
-            stop,
             worker: Some(worker),
         })
     }
@@ -462,7 +449,7 @@ impl HeldDns {
             .worker
             .take()
             .ok_or("DNS worker already joined")?
-            .join()
+            .finish()
             .map_err(|_| "DNS worker panicked")??;
         drop(UdpSocket::bind(self.address).map_err(err)?);
         Ok(
@@ -473,11 +460,8 @@ impl HeldDns {
 
 impl Drop for HeldDns {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
         drop(self.answer.take());
-        if let Some(worker) = self.worker.take() {
-            let _finished = worker.join();
-        }
+        drop(self.worker.take());
     }
 }
 

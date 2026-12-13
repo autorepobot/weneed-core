@@ -219,56 +219,7 @@ impl Drop for EchoTcpServer {
     }
 }
 
-struct EchoUdpServer {
-    port: u16,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-impl EchoUdpServer {
-    fn start() -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = sock.local_addr().unwrap().port();
-        sock.set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let join = thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .name("reverse-udp-echo".to_owned())
-            .spawn(move || {
-                let mut buf = [0u8; 4096];
-                while !stop_flag.load(Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
-                        Ok((n, peer)) => {
-                            let _ = sock.send_to(&buf[..n], peer);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
-                    }
-                }
-            })
-            .unwrap();
-        Self {
-            port,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Drop for EchoUdpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
+use weneed_platform_net::test_support::UdpEchoServer;
 
 fn socks5_open_tcp(socks_port: u16, target_port: u16) -> io::Result<TcpStream> {
     let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port))?;
@@ -528,7 +479,7 @@ fn reverse_mux_and_control_wire_vectors() {
 fn reverse_portal_bridge_e2e_tcp_udp_and_uuid_isolation() {
     let dir = TempDirGuard::new("portal-bridge-e2e");
     let tcp_echo = EchoTcpServer::start();
-    let udp_echo = EchoUdpServer::start();
+    let udp_echo = UdpEchoServer::start();
 
     let forward_uuid = "11111111-1111-4111-8111-111111111111";
     let reverse_uuid = "22222222-2222-4222-8222-222222222222";

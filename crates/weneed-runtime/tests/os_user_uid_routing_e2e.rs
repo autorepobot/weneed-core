@@ -4,7 +4,7 @@
 
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -211,68 +211,7 @@ impl Drop for EchoTcpServer {
     }
 }
 
-struct EchoUdpServer {
-    port: u16,
-    hits: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-impl EchoUdpServer {
-    fn start(tag: &'static [u8]) -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = sock.local_addr().unwrap().port();
-        sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let hits = Arc::new(AtomicUsize::new(0));
-        let stop_flag = Arc::clone(&stop);
-        let hits_flag = Arc::clone(&hits);
-        let join = thread::Builder::new()
-            .name("c219-udp-echo".to_owned())
-            .spawn(move || {
-                let mut buf = [0u8; 4096];
-                while !stop_flag.load(Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
-                        Ok((n, peer)) => {
-                            if stop_flag.load(Ordering::Acquire) {
-                                break;
-                            }
-                            hits_flag.fetch_add(1, Ordering::AcqRel);
-                            let mut reply = Vec::with_capacity(tag.len() + n);
-                            reply.extend_from_slice(tag);
-                            reply.extend_from_slice(&buf[..n]);
-                            let _ = sock.send_to(&reply, peer);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
-                    }
-                }
-            })
-            .unwrap();
-        Self {
-            port,
-            hits,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Drop for EchoUdpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Ok(sock) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
-            let _ = sock.send_to(b"bye", SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)));
-        }
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
+use weneed_platform_net::test_support::UdpEchoServer;
 
 fn connect_socks(proxy_port: u16) -> TcpStream {
     let deadline = Instant::now() + Duration::from_secs(6);
@@ -451,8 +390,8 @@ fn live_tcp_and_udp_os_user_process_routing_auto() {
 
     let tcp_a = EchoTcpServer::start(b"A:");
     let tcp_b = EchoTcpServer::start(b"B:");
-    let udp_a = EchoUdpServer::start(b"UA:");
-    let udp_b = EchoUdpServer::start(b"UB:");
+    let udp_a = UdpEchoServer::with_prefix(b"UA:");
+    let udp_b = UdpEchoServer::with_prefix(b"UB:");
     let socks_port = free_tcp_port();
     let udp_in_port = free_udp_port();
 

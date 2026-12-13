@@ -58,36 +58,33 @@ fn wsb_live_windows_control_plane_verify() {
     let ntp_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let ntp_port = ntp_sock.local_addr().unwrap().port();
     let shift_ms = 2_500_i64;
-    let ntp_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ntp_stop_bg = Arc::clone(&ntp_stop);
-    let _ = ntp_sock.set_read_timeout(Some(Duration::from_millis(200)));
-    let ntp_srv = std::thread::spawn(move || {
-        let mut req = [0u8; 48];
-        while !ntp_stop_bg.load(std::sync::atomic::Ordering::Acquire) {
-            if let Ok((n, peer)) = ntp_sock.recv_from(&mut req)
-                && n == 48
-            {
-                let srv_ms = i64::try_from(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis(),
-                )
-                .unwrap()
-                    + shift_ms;
-                let ts = encode_ntp_ts(srv_ms);
-                let mut rep = [0u8; 48];
-                rep[0] = 0x24;
-                rep[1] = 2;
-                rep[2] = 6;
-                rep[3] = 0xEC;
-                rep[24..32].copy_from_slice(&req[40..48]);
-                rep[32..40].copy_from_slice(&ts);
-                rep[40..48].copy_from_slice(&ts);
-                let _ = ntp_sock.send_to(&rep, peer);
+    let ntp_srv = weneed_platform_net::test_support::serve_datagrams(
+        "ntp",
+        ntp_sock,
+        move |socket, req, peer| {
+            if req.len() != 48 {
+                return Ok(());
             }
-        }
-    });
+            let srv_ms = i64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+            )
+            .unwrap()
+                + shift_ms;
+            let ts = encode_ntp_ts(srv_ms);
+            let mut rep = [0u8; 48];
+            rep[0] = 0x24;
+            rep[1] = 2;
+            rep[2] = 6;
+            rep[3] = 0xEC;
+            rep[24..32].copy_from_slice(&req[40..48]);
+            rep[32..40].copy_from_slice(&ts);
+            rep[40..48].copy_from_slice(&ts);
+            weneed_platform_net::test_support::send_datagram(socket, &rep, peer)
+        },
+    );
 
     let reg_backend = WindowsRegistryProxyBackend::for_process_default();
     let baseline = reg_backend.read_state().unwrap();
@@ -238,8 +235,7 @@ fn wsb_live_windows_control_plane_verify() {
     let restored_wininet = reg_backend.read_state().unwrap();
     assert_eq!(restored_wininet, baseline);
 
-    ntp_stop.store(true, std::sync::atomic::Ordering::Release);
-    let _ = ntp_srv.join();
+    ntp_srv.finish().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
     if let Ok(out_path) = std::env::var("WENEED_WSB_OUT_JSON") {

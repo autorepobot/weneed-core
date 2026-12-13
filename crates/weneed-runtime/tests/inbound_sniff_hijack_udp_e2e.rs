@@ -1093,51 +1093,7 @@ fn vless_reverse_bridge_tcp_sniff_and_hijack_dns_e2e() {
     assert!(portal.shutdown().unwrap().is_clean());
 }
 
-struct UdpEchoServer {
-    port: u16,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl UdpEchoServer {
-    fn start() -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = sock.local_addr().unwrap().port();
-        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_c = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while !stop_c.load(Ordering::Acquire) {
-                match sock.recv_from(&mut buf) {
-                    Ok((n, src)) => {
-                        let _ = sock.send_to(&buf[..n], src);
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            port,
-            stop,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for UdpEchoServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
+use weneed_platform_net::test_support::UdpEchoServer;
 
 fn socks5_udp_associate(socks_port: u16) -> std::io::Result<(TcpStream, SocketAddr)> {
     let mut ctrl = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port))?;

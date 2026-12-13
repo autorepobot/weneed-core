@@ -432,62 +432,7 @@ impl Drop for EchoTcpServer {
 }
 
 #[cfg(feature = "tun-tcp")]
-struct EchoUdpServer {
-    port: u16,
-    hits: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-#[cfg(feature = "tun-tcp")]
-impl EchoUdpServer {
-    fn start() -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = sock.local_addr().unwrap().port();
-        sock.set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let hits = Arc::new(AtomicUsize::new(0));
-        let stop_flag = Arc::clone(&stop);
-        let hits_flag = Arc::clone(&hits);
-        let join = thread::Builder::new()
-            .name("trojan-test-udp-echo".to_owned())
-            .spawn(move || {
-                let mut buf = vec![0u8; 65535];
-                while !stop_flag.load(Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
-                        Ok((n, peer)) => {
-                            hits_flag.fetch_add(1, Ordering::AcqRel);
-                            let _ = sock.send_to(&buf[..n], peer);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
-                    }
-                }
-            })
-            .unwrap();
-        Self {
-            port,
-            hits,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-#[cfg(feature = "tun-tcp")]
-impl Drop for EchoUdpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
+use weneed_platform_net::test_support::UdpEchoServer;
 
 struct RealityObservationTarget {
     port: u16,
@@ -1104,8 +1049,8 @@ fn trojan_native_group2_native_udp_full_cone_and_bounds() {
     let cert_j = json_str(&pki.srv_cert_pem);
     let key_j = json_str(&pki.srv_key_pem);
 
-    let udp1 = EchoUdpServer::start();
-    let udp2 = EchoUdpServer::start();
+    let udp1 = UdpEchoServer::start();
+    let udp2 = UdpEchoServer::start();
     let srv_port = free_v4_port();
     let udp_in_port = free_v4_udp_port();
 
@@ -1403,7 +1348,7 @@ fn run_carrier_roundtrip(
     let echo_tcp = EchoTcpServer::start();
     #[cfg(feature = "tun-tcp")]
     let echo_udp = if test_udp {
-        Some(EchoUdpServer::start())
+        Some(UdpEchoServer::start())
     } else {
         None
     };
@@ -1703,7 +1648,7 @@ fn trojan_native_group5_three_way_mux_xudp_limits_anti_nesting() {
 
     let echo_tcp = EchoTcpServer::start();
     #[cfg(feature = "tun-tcp")]
-    let echo_udp = EchoUdpServer::start();
+    let echo_udp = UdpEchoServer::start();
 
     let p_smux_on = free_v4_port();
     let p_muxcool_def = free_v4_port();
@@ -2129,7 +2074,7 @@ fn trojan_native_group6_shadowsocks_layer_and_relay_flags() {
     // 6c. udpRelay=false blocks UDP on inbound, tcpRelay=false blocks TCP on outbound.
     #[cfg(feature = "tun-tcp")]
     {
-        let echo_udp = EchoUdpServer::start();
+        let echo_udp = UdpEchoServer::start();
         let p_rel = free_v4_port();
         let s_no_tcp_out = free_v4_port();
         let u_no_udp_in = free_v4_udp_port();
@@ -2677,7 +2622,7 @@ fn trojan_native_tun_memory_packet_io_fakeip_tcp_and_udp() {
         let dir = TempDirGuard::new(mode);
         std::fs::write(dir.0.join("ca.crt"), &pki.ca_pem).unwrap();
         let tcp_echo = EchoTcpServer::start();
-        let udp_echo = EchoUdpServer::start();
+        let udp_echo = UdpEchoServer::start();
         let trj_port = free_v4_port();
         let pw = "wsb-trojan-secret-216";
         let srv_mux = if use_mux {

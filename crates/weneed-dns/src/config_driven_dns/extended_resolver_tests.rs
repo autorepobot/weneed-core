@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use weneed_config_adapter::parse_native_config_json;
+use weneed_platform_net::test_support::{SocketWorker, poll_datagram, send_datagram, serve_datagrams};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{
     DomainName, InboundIdentity, InboundProtocol, Network, ResolveQuery,
@@ -197,7 +198,6 @@ fn build_txt_response(req: &[u8], txt: &str, ttl: u32) -> Vec<u8> {
 
 #[derive(Debug, Default)]
 struct UdpMockStats {
-    stop: AtomicBool,
     hits: AtomicUsize,
     replies: AtomicUsize,
     late_resets: AtomicUsize,
@@ -223,7 +223,7 @@ impl UdpMockStats {
 struct UdpMock {
     addr: SocketAddr,
     stats: Arc<UdpMockStats>,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: Option<SocketWorker>,
 }
 
 impl UdpMock {
@@ -257,10 +257,7 @@ impl UdpMock {
     }
 
     fn diagnostics(&self) -> String {
-        let exited = self
-            .worker
-            .as_ref()
-            .is_none_or(thread::JoinHandle::is_finished);
+        let exited = self.worker.as_ref().is_none_or(SocketWorker::is_finished);
         format!(
             "endpoint={}, worker_exited={exited}, {:?}",
             self.addr, self.stats
@@ -268,8 +265,7 @@ impl UdpMock {
     }
 
     fn stop_and_join(&mut self) -> thread::Result<()> {
-        self.stats.stop.store(true, Ordering::Release);
-        self.worker.take().map_or(Ok(()), thread::JoinHandle::join)
+        self.worker.take().map_or(Ok(()), SocketWorker::finish)
     }
 
     fn finish(mut self) -> (usize, usize) {
@@ -280,13 +276,6 @@ impl UdpMock {
             self.diagnostics()
         );
         (self.hits(), self.stats.replies.load(Ordering::Acquire))
-    }
-}
-
-impl Drop for UdpMock {
-    fn drop(&mut self) {
-        // Preserve the original assertion on unwind and never detach a worker.
-        let _ = self.stop_and_join();
     }
 }
 
@@ -303,33 +292,23 @@ where
 {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = sock.local_addr().unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(30)))
-        .unwrap();
+    sock.set_nonblocking(true).unwrap();
     let stats = Arc::new(UdpMockStats::default());
     let worker_stats = Arc::clone(&stats);
     let (ready, started) = std::sync::mpsc::sync_channel(1);
-    let worker = thread::spawn(move || {
+    let worker = SocketWorker::spawn("resolver-dns", move |stop| {
         let mut buf = [0u8; 2048];
         if ready.send(()).is_err() {
             return;
         }
-        while !worker_stats.stop.load(Ordering::Acquire) {
-            let (len, peer) = match sock.recv_from(&mut buf) {
-                Ok(packet) => packet,
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
+        while !stop.load(Ordering::Acquire) {
+            let (len, peer) = match poll_datagram(&sock, &mut buf) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => continue,
                 Err(err) if worker_stats.accept_late_reset(race_delay, &err) => continue,
                 Err(err) => {
-                    let _ = worker_stats.first_error.set(format!("recv_from: {err:?}"));
-                    break;
+                    worker_stats.first_error.set(format!("recv_from: {err:?}")).unwrap();
+                    panic!("DNS fixture {addr} recv_from: {err:?}, {worker_stats:?}");
                 }
             };
             worker_stats.hits.fetch_add(1, Ordering::AcqRel);
@@ -337,12 +316,11 @@ where
                 thread::sleep(delay);
             }
             let reply = handler(&buf[..len]);
-            let sent = sock.send_to(&reply, peer);
-            if !matches!(sent, Ok(bytes) if bytes == reply.len()) {
-                let _ = worker_stats
-                    .first_error
-                    .set(format!("send_to({peer}, {}): {sent:?}", reply.len()));
-                break;
+            if let Err(error) = send_datagram(&sock, &reply, peer) {
+                worker_stats.first_error
+                    .set(format!("send_to({peer}, {}): {error:?}", reply.len()))
+                    .unwrap();
+                panic!("DNS fixture {addr} send_to({peer}): {error:?}, {worker_stats:?}");
             }
             worker_stats.replies.fetch_add(1, Ordering::Release);
         }
@@ -1294,28 +1272,16 @@ fn dns_udp_resolver_applies_udp_noise_when_enabled_and_skips_when_disabled() {
     let run_case = |enable_noise: bool| -> Vec<Vec<u8>> {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = sock.local_addr().unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
         let received = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
         let received_srv = Arc::clone(&received);
-        let handle = std::thread::spawn(move || {
-            let mut buf = [0u8; 2048];
-            while !stop_srv.load(Ordering::Acquire) {
-                match sock.recv_from(&mut buf) {
-                    Ok((n, peer)) => {
-                        let pkt = buf[..n].to_vec();
-                        received_srv.lock().unwrap().push(pkt.clone());
-                        // Ignore non-DNS noise packets (shorter than 12 bytes or not starting with standard query flags).
-                        if n >= 12 && pkt != b"NOISE1" && pkt != b"NOISE2" {
-                            let reply = build_a_response(&pkt, 0, false, Some(Ipv4Addr::new(198, 51, 100, 42)), 60);
-                            let _ = sock.send_to(&reply, peer);
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock || err.kind() == std::io::ErrorKind::TimedOut => {}
-                    Err(_) => break,
-                }
+        let worker = serve_datagrams("dns-noise", sock, move |socket, packet, peer| {
+            received_srv.lock().unwrap().push(packet.to_vec());
+            if packet.len() >= 12 && packet != b"NOISE1" && packet != b"NOISE2" {
+                let reply =
+                    build_a_response(packet, 0, false, Some(Ipv4Addr::new(198, 51, 100, 42)), 60);
+                send_datagram(socket, &reply, peer)?;
             }
+            Ok(())
         });
         let dial_json = if enable_noise {
             json!({"udpNoise": {"enabled": true, "packets": [
@@ -1357,8 +1323,7 @@ fn dns_udp_resolver_applies_udp_noise_when_enabled_and_skips_when_disabled() {
         )).unwrap();
         assert_eq!(ans.addresses, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]);
         parts.owner.finish().unwrap();
-        stop.store(true, Ordering::Release);
-        let _ = handle.join();
+        worker.finish().unwrap();
         received.lock().unwrap().clone()
     };
 
@@ -1531,17 +1496,9 @@ fn dns_resolver_network_selection_fails_closed_when_unmatched_and_exempts_loopba
     // Loopback servers bypass networkSelection and should connect successfully.
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = sock.local_addr().unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_srv = Arc::clone(&stop);
-    let handle = std::thread::spawn(move || {
-        let mut buf = [0u8; 512];
-        while !stop_srv.load(Ordering::Acquire) {
-            if let Ok((n, peer)) = sock.recv_from(&mut buf) {
-                let reply = build_a_response(&buf[..n], 0, false, Some(Ipv4Addr::new(198, 51, 100, 99)), 60);
-                let _ = sock.send_to(&reply, peer);
-            }
-        }
+    let worker = serve_datagrams("dns-loopback", sock, move |socket, query, peer| {
+        let reply = build_a_response(query, 0, false, Some(Ipv4Addr::new(198, 51, 100, 99)), 60);
+        send_datagram(socket, &reply, peer)
     });
     let cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -1574,8 +1531,7 @@ fn dns_resolver_network_selection_fails_closed_when_unmatched_and_exempts_loopba
     )).unwrap();
     assert_eq!(ans.addresses, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99))]);
     parts.owner.finish().unwrap();
-    stop.store(true, Ordering::Release);
-    let _ = handle.join();
+    worker.finish().unwrap();
 }
 
 #[test]
@@ -1615,29 +1571,16 @@ fn dns_resolver_happy_eyeballs_interleaves_and_races_multi_ip_vs_disabled_sequen
         }
     }
     let (blackhole, healthy, port) = bound_pair.expect("bind 127.0.0.1 and 127.0.0.2 on shared port");
-    blackhole.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-    healthy.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bh = Arc::clone(&stop);
-    let bh_handle = std::thread::spawn(move || {
-        let mut buf = [0u8; 512];
-        while !stop_bh.load(Ordering::Acquire) {
-            let _ = blackhole.recv_from(&mut buf);
-        }
-    });
-    let stop_ok = Arc::clone(&stop);
+    let silent_peer = serve_datagrams("dns-blackhole", blackhole, |_, _, _| Ok(()));
     let healthy_recv_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
     let healthy_recv_srv = Arc::clone(&healthy_recv_at);
-    let ok_handle = std::thread::spawn(move || {
-        let mut buf = [0u8; 512];
-        while !stop_ok.load(Ordering::Acquire) {
-            if let Ok((n, peer)) = healthy.recv_from(&mut buf) {
-                healthy_recv_srv.lock().unwrap().get_or_insert_with(Instant::now);
-                let reply = build_a_response(&buf[..n], 0, false, Some(Ipv4Addr::new(198, 51, 100, 77)), 60);
-                let _ = healthy.send_to(&reply, peer);
-            }
-        }
+    let healthy_peer = serve_datagrams("dns-healthy", healthy, move |socket, query, peer| {
+        healthy_recv_srv
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now);
+        let reply = build_a_response(query, 0, false, Some(Ipv4Addr::new(198, 51, 100, 77)), 60);
+        send_datagram(socket, &reply, peer)
     });
 
     let run_multi_ip = |he_enabled: bool| -> (Duration, Duration) {
@@ -1709,9 +1652,8 @@ fn dns_resolver_happy_eyeballs_interleaves_and_races_multi_ip_vs_disabled_sequen
         "Happy Eyeballs must finish materially earlier than sequential failover (got he_total={he_total:?}, seq_recv={seq_recv:?})"
     );
 
-    stop.store(true, Ordering::Release);
-    let _ = bh_handle.join();
-    let _ = ok_handle.join();
+    silent_peer.finish().unwrap();
+    healthy_peer.finish().unwrap();
 }
 
 #[test]
@@ -1760,42 +1702,31 @@ fn four_tuple_loop_guard_quarantines_dynamic_upstream_and_resets_on_scope_change
 fn dhcp_resolver_quarantines_looping_primary_and_fails_over_to_healthy_secondary() {
     let primary_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let primary_addr = primary_sock.local_addr().unwrap();
-    primary_sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
 
     let secondary_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let secondary_addr = secondary_sock.local_addr().unwrap();
-    secondary_sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let primary_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
-    let stop_p = Arc::clone(&stop);
-    let hits_p = Arc::clone(&primary_hits);
-    let p_handle = std::thread::spawn(move || {
-        let mut buf = [0u8; 512];
-        while !stop_p.load(Ordering::Acquire) {
-            if let Ok((n, peer)) = primary_sock.recv_from(&mut buf) {
-                hits_p.fetch_add(1, Ordering::AcqRel);
-                if let Some(qname) = loop_guard::extract_dns_wire_qname(&buf[..n])
-                    && loop_guard::any_active_inbound_loop(&qname, true, peer, primary_addr)
-                    && let Some(servfail) = loop_guard::build_dns_servfail_reply(&buf[..n])
-                {
-                    let _ = primary_sock.send_to(&servfail, peer);
-                }
-            }
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&primary_hits);
+    let primary = serve_datagrams("dhcp-primary", primary_sock, move |socket, query, peer| {
+        hits.fetch_add(1, Ordering::AcqRel);
+        if let Some(qname) = loop_guard::extract_dns_wire_qname(query)
+            && loop_guard::any_active_inbound_loop(&qname, true, peer, primary_addr)
+            && let Some(servfail) = loop_guard::build_dns_servfail_reply(query)
+        {
+            send_datagram(socket, &servfail, peer)?;
         }
+        Ok(())
     });
-
-    let stop_s = Arc::clone(&stop);
-    let s_handle = std::thread::spawn(move || {
-        let mut buf = [0u8; 512];
-        while !stop_s.load(Ordering::Acquire) {
-            if let Ok((n, peer)) = secondary_sock.recv_from(&mut buf) {
-                let reply = build_a_response(&buf[..n], 0, false, Some(Ipv4Addr::new(198, 51, 100, 66)), 60);
-                let _ = secondary_sock.send_to(&reply, peer);
-            }
-        }
-    });
+    let secondary = serve_datagrams(
+        "dhcp-secondary",
+        secondary_sock,
+        move |socket, query, peer| {
+            let reply =
+                build_a_response(query, 0, false, Some(Ipv4Addr::new(198, 51, 100, 66)), 60);
+            send_datagram(socket, &reply, peer)
+        },
+    );
 
     let cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -1855,9 +1786,8 @@ fn dhcp_resolver_quarantines_looping_primary_and_fails_over_to_healthy_secondary
     );
 
     parts.owner.finish().unwrap();
-    stop.store(true, Ordering::Release);
-    let _ = p_handle.join();
-    let _ = s_handle.join();
+    primary.finish().unwrap();
+    secondary.finish().unwrap();
 }
 
 #[cfg(feature = "tun-tcp")]

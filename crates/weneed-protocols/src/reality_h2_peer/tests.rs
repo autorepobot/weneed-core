@@ -957,42 +957,24 @@ impl NetworkShutdown for ObservedConfiguredNetwork {
 struct SilentDnsFixture {
     address: SocketAddr,
     requests: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
+    _worker: weneed_platform_net::test_support::SocketWorker,
 }
 
 impl SilentDnsFixture {
     fn spawn() -> Self {
         let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
-        dns.set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
         let address = dns.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(AtomicUsize::new(0));
-        let fixture_stop = Arc::clone(&stop);
         let fixture_requests = Arc::clone(&requests);
-        let join = thread::spawn(move || {
-            let mut query = [0_u8; 512];
-            while !fixture_stop.load(Ordering::Acquire) {
-                if dns.recv_from(&mut query).is_ok() {
-                    fixture_requests.fetch_add(1, Ordering::AcqRel);
-                }
-            }
-        });
+        let worker =
+            weneed_platform_net::test_support::serve_datagrams("silent-dns", dns, move |_, _, _| {
+                fixture_requests.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            });
         Self {
             address,
             requests,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Drop for SilentDnsFixture {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(join) = self.join.take() {
-            join.join().unwrap();
+            _worker: worker,
         }
     }
 }

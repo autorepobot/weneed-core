@@ -354,61 +354,7 @@ impl Drop for EchoTcpServer {
 }
 
 #[cfg(feature = "tun-tcp")]
-struct EchoUdpServer {
-    port: u16,
-    hits: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-#[cfg(feature = "tun-tcp")]
-impl EchoUdpServer {
-    fn start() -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = sock.local_addr().unwrap().port();
-        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let hits = Arc::new(AtomicUsize::new(0));
-        let stop_flag = Arc::clone(&stop);
-        let hits_flag = Arc::clone(&hits);
-        let join = thread::Builder::new()
-            .name("ss-test-udp-echo".to_owned())
-            .spawn(move || {
-                let mut buf = vec![0u8; 65535];
-                while !stop_flag.load(Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
-                        Ok((n, peer)) => {
-                            hits_flag.fetch_add(1, Ordering::AcqRel);
-                            let _ = sock.send_to(&buf[..n], peer);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
-                    }
-                }
-            })
-            .unwrap();
-        Self {
-            port,
-            hits,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-#[cfg(feature = "tun-tcp")]
-impl Drop for EchoUdpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
+use weneed_platform_net::test_support::UdpEchoServer;
 
 fn socks5_connect_target(
     socks_port: u16,
@@ -603,7 +549,7 @@ fn weneed_to_weneed_all_8_methods_tcp_and_udp() {
     let dir = TempDirGuard::new("8methods");
     let echo_tcp = EchoTcpServer::start();
     #[cfg(feature = "tun-tcp")]
-    let echo_udp = EchoUdpServer::start();
+    let echo_udp = UdpEchoServer::start();
 
     let large_tcp: Vec<u8> = (0..72_000usize)
         .map(|i| u8::try_from((i.wrapping_mul(131) ^ 0x5A) & 0xFF).unwrap())
@@ -725,7 +671,7 @@ fn four_modes_multiuser_and_sip023_relay_tcp_udp() {
     let echo_tcp_a = PrefixEchoTcpServer::start(b"ALICE:");
     let echo_tcp_anon = PrefixEchoTcpServer::start(b"ANON:");
     #[cfg(feature = "tun-tcp")]
-    let echo_udp = EchoUdpServer::start();
+    let echo_udp = UdpEchoServer::start();
 
     let spw16 = Base64::encode_string(&[0x31u8; 16]);
     let upw_alice = Base64::encode_string(&[0x41u8; 16]);
@@ -1257,7 +1203,7 @@ fn bare_vs_nonbare_uot_sing_mux_and_anti_nesting() {
 
     let echo_tcp = EchoTcpServer::start();
     #[cfg(feature = "tun-tcp")]
-    let echo_udp = EchoUdpServer::start();
+    let echo_udp = UdpEchoServer::start();
 
     // Config validation gates:
     // - UDP-only shadowsocks rejects acceptProxyProtocol and multiplex
@@ -1481,7 +1427,7 @@ fn all_carriers_security_and_sni_router() {
     let key_j = json_str(&pki.srv_key_pem);
     let echo_tcp = EchoTcpServer::start();
     #[cfg(feature = "tun-tcp")]
-    let echo_udp = EchoUdpServer::start();
+    let echo_udp = UdpEchoServer::start();
     let psk16 = Base64::encode_string(&[0x81u8; 16]);
 
     let run_case = |label: &str,

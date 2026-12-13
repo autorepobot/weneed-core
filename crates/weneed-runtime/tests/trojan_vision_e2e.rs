@@ -9,7 +9,7 @@
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -407,68 +407,7 @@ impl Drop for RealityObservationTarget {
     }
 }
 
-struct EchoUdpServer {
-    port: u16,
-    hits: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-impl EchoUdpServer {
-    fn start(prefix: &'static [u8]) -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = sock.local_addr().unwrap().port();
-        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let hits = Arc::new(AtomicUsize::new(0));
-        let stop_flag = Arc::clone(&stop);
-        let hits_flag = Arc::clone(&hits);
-        let join = thread::Builder::new()
-            .name("c218-udp-echo".to_owned())
-            .spawn(move || {
-                let mut buf = vec![0u8; 65_535];
-                while !stop_flag.load(Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
-                        Ok((n, peer)) => {
-                            if stop_flag.load(Ordering::Acquire) {
-                                break;
-                            }
-                            hits_flag.fetch_add(1, Ordering::AcqRel);
-                            let mut rsp = Vec::with_capacity(prefix.len() + n);
-                            rsp.extend_from_slice(prefix);
-                            rsp.extend_from_slice(&buf[..n]);
-                            let _ = sock.send_to(&rsp, peer);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
-                    }
-                }
-            })
-            .unwrap();
-        Self {
-            port,
-            hits,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Drop for EchoUdpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Ok(s) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
-            let _ = s.send_to(b"stop", (Ipv4Addr::LOCALHOST, self.port));
-        }
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
+use weneed_platform_net::test_support::UdpEchoServer;
 
 #[path = "../src/unit_tests/fallback_capture.rs"]
 mod fallback_capture;
@@ -1126,8 +1065,8 @@ fn trojan_vision_xudp_standalone_and_xudp_mux_full_cone() {
     );
     let cli = start_core(&cli_cfg, &dir.0);
 
-    let echo_u1 = EchoUdpServer::start(b"U1:");
-    let echo_u2 = EchoUdpServer::start(b"U2:");
+    let echo_u1 = UdpEchoServer::with_prefix(b"U1:");
+    let echo_u2 = UdpEchoServer::with_prefix(b"U2:");
     let big_udp: Vec<u8> = (0..2_400usize)
         .map(|i| u8::try_from((i.wrapping_mul(53) ^ 0xA3) & 0xFF).unwrap())
         .collect();
@@ -1200,7 +1139,7 @@ fn trojan_vision_mixed_accounts_predial_gates_fallbacks_and_live_patch() {
     );
     let guarded_tcp = EchoTcpServer::start();
     let plain_tcp = EchoTcpServer::start();
-    let guarded_udp = EchoUdpServer::start(b"G:");
+    let guarded_udp = UdpEchoServer::with_prefix(b"G:");
 
     let srv_cfg = format!(
         r#"{{

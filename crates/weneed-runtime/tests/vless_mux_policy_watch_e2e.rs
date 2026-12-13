@@ -110,44 +110,7 @@ fn free_tcp_port() -> u16 {
     panic!("failed to reserve unique shared TCP/UDP loopback port");
 }
 
-struct UdpEchoServer {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-impl UdpEchoServer {
-    fn start() -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = sock.local_addr().unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_c = Arc::clone(&stop);
-        let join = thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while !stop_c.load(Ordering::Acquire) {
-                if let Ok((n, peer)) = sock.recv_from(&mut buf) {
-                    let _ = sock.send_to(&buf[..n], peer);
-                }
-            }
-        });
-        Self {
-            addr,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Drop for UdpEchoServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
-    }
-}
+use weneed_platform_net::test_support::UdpEchoServer;
 
 struct TcpEchoServer {
     addr: SocketAddr,
@@ -365,10 +328,10 @@ fn vless_native_and_packet_addr_udp_enforce_expires_at_and_evict_oldest() {
     native_client
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    let IpAddr::V4(echo_v4) = echo.addr.ip() else {
+    let IpAddr::V4(echo_v4) = echo.addr().ip() else {
         panic!("expected ipv4");
     };
-    let mut hdr = encode_vless_header(0x02, Ok(echo_v4), echo.addr.port());
+    let mut hdr = encode_vless_header(0x02, Ok(echo_v4), echo.port);
     hdr.extend_from_slice(&(4u16.to_be_bytes()));
     hdr.extend_from_slice(b"ping");
     native_client.write_all(&hdr).unwrap();
@@ -382,12 +345,12 @@ fn vless_native_and_packet_addr_udp_enforce_expires_at_and_evict_oldest() {
         .unwrap();
     let pa_hdr = encode_vless_header(0x02, Err(weneed_vmess_wire::PACKET_ADDR_MAGIC_DOMAIN), 443);
     pa_client.write_all(&pa_hdr).unwrap();
-    let pa_pkt = weneed_vmess_wire::encode_packet_addr(echo.addr, b"pa-ok");
+    let pa_pkt = weneed_vmess_wire::encode_packet_addr(echo.addr(), b"pa-ok");
     write_vless_udp_frame(&mut pa_client, &pa_pkt);
     read_vless_response_header(&mut pa_client);
     let pa_reply = read_vless_udp_frame(&mut pa_client).unwrap();
     let (src_addr, pa_body) = weneed_vmess_wire::decode_packet_addr(&pa_reply).unwrap();
-    assert_eq!(src_addr, echo.addr);
+    assert_eq!(src_addr, echo.addr());
     assert_eq!(pa_body, b"pa-ok");
 
     // Both active VLESS UDP sessions must actively close once `expiresAt` passes!
@@ -432,7 +395,7 @@ fn vless_native_and_packet_addr_udp_enforce_expires_at_and_evict_oldest() {
     c1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let pp1 = format!("PROXY TCP4 198.51.100.1 127.0.0.1 40001 {vless_evict_port}\r\n");
     c1.write_all(pp1.as_bytes()).unwrap();
-    let mut h1 = encode_vless_header(0x02, Ok(echo_v4), echo.addr.port());
+    let mut h1 = encode_vless_header(0x02, Ok(echo_v4), echo.port);
     h1.extend_from_slice(&(2u16.to_be_bytes()));
     h1.extend_from_slice(b"c1");
     c1.write_all(&h1).unwrap();
@@ -444,7 +407,7 @@ fn vless_native_and_packet_addr_udp_enforce_expires_at_and_evict_oldest() {
     c2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let pp2 = format!("PROXY TCP4 198.51.100.2 127.0.0.1 40002 {vless_evict_port}\r\n");
     c2.write_all(pp2.as_bytes()).unwrap();
-    let mut h2 = encode_vless_header(0x02, Ok(echo_v4), echo.addr.port());
+    let mut h2 = encode_vless_header(0x02, Ok(echo_v4), echo.port);
     h2.extend_from_slice(&(2u16.to_be_bytes()));
     h2.extend_from_slice(b"c2");
     c2.write_all(&h2).unwrap();
@@ -462,7 +425,7 @@ fn vless_native_and_packet_addr_udp_enforce_expires_at_and_evict_oldest() {
 #[test]
 fn vless_mux_cool_udp_and_xudp_substreams_enforce_max_conns_and_expires_at() {
     let echo = UdpEchoServer::start();
-    let IpAddr::V4(echo_v4) = echo.addr.ip() else {
+    let IpAddr::V4(echo_v4) = echo.addr().ip() else {
         panic!("expected ipv4");
     };
     let vless_port = free_tcp_port();
@@ -505,7 +468,7 @@ fn vless_mux_cool_udp_and_xudp_substreams_enforce_max_conns_and_expires_at() {
     read_vless_response_header(&mut client);
 
     // Substream 1 (local UDP): admitted (uses the 1 substream slot; carrier is uncounted) and echoes!
-    let f1 = encode_mux_cool_udp_new(1, echo_v4, echo.addr.port(), None, b"sub1");
+    let f1 = encode_mux_cool_udp_new(1, echo_v4, echo.port, None, b"sub1");
     client.write_all(&f1).unwrap();
     client.flush().unwrap();
     let (sid1, status1, payload1) = read_mux_cool_frame(&mut client).unwrap();
@@ -514,7 +477,7 @@ fn vless_mux_cool_udp_and_xudp_substreams_enforce_max_conns_and_expires_at() {
     assert_eq!(payload1.as_deref(), Some(b"sub1".as_slice()));
 
     // Substream 2 (XUDP global ID) while substream 1 is still active: MUST be rejected by maxUserConnections=1!
-    let f2 = encode_mux_cool_udp_new(2, echo_v4, echo.addr.port(), Some([7u8; 8]), b"sub2");
+    let f2 = encode_mux_cool_udp_new(2, echo_v4, echo.port, Some([7u8; 8]), b"sub2");
     client.write_all(&f2).unwrap();
     client.flush().unwrap();
     let (sid2, status2, _) = read_mux_cool_frame(&mut client).unwrap();
@@ -529,7 +492,7 @@ fn vless_mux_cool_udp_and_xudp_substreams_enforce_max_conns_and_expires_at() {
     client.flush().unwrap();
     // Drain End ack if server echoes End for sid 1, then open sid 3 (XUDP)
     thread::sleep(Duration::from_millis(80));
-    let f3 = encode_mux_cool_udp_new(3, echo_v4, echo.addr.port(), Some([9u8; 8]), b"xudp3");
+    let f3 = encode_mux_cool_udp_new(3, echo_v4, echo.port, Some([9u8; 8]), b"xudp3");
     client.write_all(&f3).unwrap();
     client.flush().unwrap();
     loop {
@@ -619,12 +582,12 @@ fn vless_sing_mux_udp_substream_closes_on_expires_at() {
 
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let IpAddr::V4(echo_v4) = echo.addr.ip() else {
+    let IpAddr::V4(echo_v4) = echo.addr().ip() else {
         panic!("expected ipv4");
     };
     let mut dgram = vec![0, 0, 0, 1];
     dgram.extend_from_slice(&echo_v4.octets());
-    dgram.extend_from_slice(&echo.addr.port().to_be_bytes());
+    dgram.extend_from_slice(&echo.port.to_be_bytes());
     dgram.extend_from_slice(b"smux-udp-ok");
     udp.send_to(&dgram, relay_addr).unwrap();
     let mut recv_buf = [0u8; 256];

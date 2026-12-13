@@ -301,61 +301,7 @@ impl Drop for EchoTcpServer {
 }
 
 #[cfg(feature = "tun-tcp")]
-struct EchoUdpServer {
-    port: u16,
-    hits: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-#[cfg(feature = "tun-tcp")]
-impl EchoUdpServer {
-    fn start() -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = sock.local_addr().unwrap().port();
-        sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let hits = Arc::new(AtomicUsize::new(0));
-        let stop_flag = Arc::clone(&stop);
-        let hits_flag = Arc::clone(&hits);
-        let join = thread::Builder::new()
-            .name("anytls-test-udp-echo".to_owned())
-            .spawn(move || {
-                let mut buf = [0u8; 4096];
-                while !stop_flag.load(Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
-                        Ok((n, peer)) => {
-                            hits_flag.fetch_add(1, Ordering::AcqRel);
-                            let _ = sock.send_to(&buf[..n], peer);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
-                    }
-                }
-            })
-            .unwrap();
-        Self {
-            port,
-            hits,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-#[cfg(feature = "tun-tcp")]
-impl Drop for EchoUdpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
+use weneed_platform_net::test_support::UdpEchoServer;
 
 struct RealityObservationTarget {
     port: u16,
@@ -951,9 +897,9 @@ fn anytls_native_group2_tcp_and_uot_dataplane() {
     let socks_v2 = free_v4_port();
     let socks_v1 = free_v4_port();
     #[cfg(feature = "tun-tcp")]
-    let udp1 = EchoUdpServer::start();
+    let udp1 = UdpEchoServer::start();
     #[cfg(feature = "tun-tcp")]
-    let udp2 = EchoUdpServer::start();
+    let udp2 = UdpEchoServer::start();
     #[cfg(feature = "tun-tcp")]
     let (udp_v2_port, udp_v1_port) = (free_v4_udp_port(), free_v4_udp_port());
     #[cfg(not(feature = "tun-tcp"))]
@@ -1418,7 +1364,7 @@ fn anytls_native_group5_udp_relay_disabled() {
         &dir.0,
     );
     #[cfg(feature = "tun-tcp")]
-    let udp_echo = EchoUdpServer::start();
+    let udp_echo = UdpEchoServer::start();
     #[cfg(feature = "tun-tcp")]
     let udp_in_port = free_v4_udp_port();
     let g5_inbounds = [
@@ -2441,23 +2387,21 @@ fn anytls_native_group10_full_core_linkage() {
     // 10d. DNS + AnyTLS linkage (Option A: FakeIP + server-side DNS resolution + DNS UDP/TCP wire relay)
     let mock_dns_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mock_dns_udp_port = mock_dns_udp.local_addr().unwrap().port();
-    mock_dns_udp.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
     let mock_dns_tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mock_dns_tcp_port = mock_dns_tcp.local_addr().unwrap().port();
     mock_dns_tcp.set_nonblocking(true).unwrap();
     let dns_stop = Arc::new(AtomicBool::new(false));
-    let dns_stop_u = Arc::clone(&dns_stop);
-    let dns_u_thread = thread::spawn(move || {
-        let mut buf = [0u8; 512];
-        while !dns_stop_u.load(Ordering::Acquire) {
-            if let Ok((n, peer)) = mock_dns_udp.recv_from(&mut buf)
-                && n >= 12
-            {
-                let resp = build_dns_a_reply(&buf[..n], Ipv4Addr::LOCALHOST);
-                let _ = mock_dns_udp.send_to(&resp, peer);
+    let dns_udp = weneed_platform_net::test_support::serve_datagrams(
+        "anytls-dns",
+        mock_dns_udp,
+        move |socket, query, peer| {
+            if query.len() < 12 {
+                return Ok(());
             }
-        }
-    });
+            let response = build_dns_a_reply(query, Ipv4Addr::LOCALHOST);
+            weneed_platform_net::test_support::send_datagram(socket, &response, peer)
+        },
+    );
     let dns_stop_t = Arc::clone(&dns_stop);
     let dns_tcp_thread = thread::spawn(move || {
         while !dns_stop_t.load(Ordering::Acquire) {
@@ -2579,7 +2523,7 @@ fn anytls_native_group10_full_core_linkage() {
 
     dns_stop.store(true, Ordering::Release);
     let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, mock_dns_tcp_port));
-    let _ = dns_u_thread.join();
+    dns_udp.finish().unwrap();
     let _ = dns_tcp_thread.join();
     let _ = cli_dns.shutdown();
     let _ = srv_dns.shutdown();

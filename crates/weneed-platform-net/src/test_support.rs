@@ -4,9 +4,9 @@
 //! Test-only ownership of loopback socket workers.
 
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -120,5 +120,127 @@ pub fn send_datagram(socket: &UdpSocket, data: &[u8], peer: SocketAddr) -> io::R
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Serve datagrams on an already bound socket, without synthetic wakeup packets.
+///
+/// # Panics
+/// Panics if setup fails or a worker reports an unexpected socket or handler error.
+pub fn serve_datagrams(
+    name: &str,
+    socket: UdpSocket,
+    mut handle: impl FnMut(&UdpSocket, &[u8], SocketAddr) -> io::Result<()> + Send + 'static,
+) -> SocketWorker {
+    socket
+        .set_nonblocking(true)
+        .expect("nonblocking UDP fixture");
+    let local = socket.local_addr().expect("UDP fixture address");
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let worker = SocketWorker::spawn(name, move |stop| {
+        let mut buffer = vec![0; 65_535];
+        let mut handled = 0usize;
+        ready.send(()).unwrap();
+        while !stop.load(Ordering::Acquire) {
+            let Some((len, peer)) = poll_datagram(&socket, &mut buffer).unwrap_or_else(|error| {
+                panic!("UDP {local} recv_from after {handled} datagrams: {error:?}")
+            }) else {
+                continue;
+            };
+            handle(&socket, &buffer[..len], peer).unwrap_or_else(|error| {
+                panic!("UDP {local} handling {len} bytes from {peer} after {handled} datagrams: {error:?}")
+            });
+            handled += 1;
+        }
+    });
+    started
+        .recv_timeout(Duration::from_secs(5))
+        .expect("UDP fixture did not start");
+    worker
+}
+
+/// IPv4 loopback echo shared by protocol and runtime tests.
+pub struct UdpEchoServer {
+    pub port: u16,
+    pub hits: Arc<AtomicUsize>,
+    _worker: SocketWorker,
+}
+
+impl UdpEchoServer {
+    /// Start a byte-for-byte echo server.
+    ///
+    /// # Panics
+    /// Panics if the loopback fixture cannot start.
+    #[must_use]
+    pub fn start() -> Self {
+        Self::with_prefix(b"")
+    }
+
+    /// Prepend the target identifier to each reply.
+    ///
+    /// # Panics
+    /// Panics if the loopback fixture cannot start.
+    #[must_use]
+    pub fn with_prefix(prefix: &'static [u8]) -> Self {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let worker = serve_datagrams("udp-echo", socket, move |socket, data, peer| {
+            counter.fetch_add(1, Ordering::AcqRel);
+            if prefix.is_empty() {
+                send_datagram(socket, data, peer)
+            } else {
+                let mut reply = Vec::with_capacity(prefix.len() + data.len());
+                reply.extend_from_slice(prefix);
+                reply.extend_from_slice(data);
+                send_datagram(socket, &reply, peer)
+            }
+        });
+        Self {
+            port,
+            hits,
+            _worker: worker,
+        }
+    }
+
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, self.port))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datagram_worker_preserves_empty_packets_and_releases_its_port() {
+        let server = UdpEchoServer::with_prefix(b"tag:");
+        let local = server.addr();
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client.send_to(b"", local).unwrap();
+        let mut reply = [0; 16];
+        let (len, source) = client.recv_from(&mut reply).unwrap();
+        assert_eq!(source, local);
+        assert_eq!(&reply[..len], b"tag:");
+        assert_eq!(server.hits.load(Ordering::Acquire), 1);
+        drop(server);
+        drop(UdpSocket::bind(local).expect("fixture still owns its port after shutdown"));
+    }
+
+    #[test]
+    fn worker_panic_reaches_its_owner_on_drop() {
+        let result = std::panic::catch_unwind(|| {
+            let worker = SocketWorker::spawn("fixture-failure", |_| panic!("worker error"));
+            drop(worker);
+        });
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"worker error")
+        );
     }
 }

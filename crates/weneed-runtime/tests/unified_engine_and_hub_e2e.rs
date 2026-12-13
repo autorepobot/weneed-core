@@ -236,60 +236,7 @@ impl Drop for EchoTcpServer {
     }
 }
 
-struct EchoUdpServer {
-    port: u16,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-impl EchoUdpServer {
-    fn start(prefix: &'static [u8]) -> Self {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = sock.local_addr().unwrap().port();
-        sock.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let join = thread::Builder::new()
-            .name("d5-udp-echo".to_owned())
-            .spawn(move || {
-                let mut buf = vec![0u8; 65535];
-                while !stop_flag.load(Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
-                        Ok((n, peer)) => {
-                            let mut rsp = Vec::with_capacity(prefix.len() + n);
-                            rsp.extend_from_slice(prefix);
-                            rsp.extend_from_slice(&buf[..n]);
-                            let _ = sock.send_to(&rsp, peer);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
-                    }
-                }
-            })
-            .unwrap();
-        Self {
-            port,
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Drop for EchoUdpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Ok(poke) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
-            let _ = poke.send_to(b"", (Ipv4Addr::LOCALHOST, self.port));
-        }
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
+use weneed_platform_net::test_support::UdpEchoServer;
 
 struct StaticHttpServer {
     port: u16,
@@ -1026,7 +973,7 @@ fn vless_mlkem768_decryption_encryption_tcp_vision_and_udp() {
     let public_b64 = Base64UrlUnpadded::encode_string(mlkem_pub.as_slice());
 
     let echo_tcp = EchoTcpServer::start();
-    let echo_udp = EchoUdpServer::start(b"MLKEM:");
+    let echo_udp = UdpEchoServer::with_prefix(b"MLKEM:");
 
     let srv_port = free_v4_port();
     let u_plain = "b831381d-6324-4d53-ad4f-8cda48b30811";
@@ -1189,8 +1136,8 @@ fn vless_udp_packet_addr_and_vision_xudp_mux() {
     let pki = LoopbackPki::build(&["udp.hub.test"]);
     std::fs::write(dir.0.join("ca.crt"), &pki.ca_pem).unwrap();
 
-    let echo_u1 = EchoUdpServer::start(b"U1:");
-    let echo_u2 = EchoUdpServer::start(b"U2:");
+    let echo_u1 = UdpEchoServer::with_prefix(b"U1:");
+    let echo_u2 = UdpEchoServer::with_prefix(b"U2:");
 
     let srv_port = free_v4_port();
     let u_plain = "b831381d-6324-4d53-ad4f-8cda48b30811";

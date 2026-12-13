@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
+use weneed_platform_net::test_support::{SocketWorker, poll_datagram, send_datagram};
 
 #[test]
 fn current_platform_network_failure_is_not_a_stale_dns_scope() {
@@ -756,30 +757,6 @@ fn answer_response(query: &[u8], address: IpAddr, ttl: u32) -> Vec<u8> {
     response
 }
 
-fn answer_response_many(query: &[u8], addresses: &[IpAddr], ttl: u32) -> Vec<u8> {
-    let mut response = Vec::new();
-    response.extend_from_slice(&query[..2]);
-    response.extend_from_slice(&0x8180_u16.to_be_bytes());
-    response.extend_from_slice(&1_u16.to_be_bytes());
-    response.extend_from_slice(&u16::try_from(addresses.len()).unwrap().to_be_bytes());
-    response.extend_from_slice(&0_u16.to_be_bytes());
-    response.extend_from_slice(&0_u16.to_be_bytes());
-    response.extend_from_slice(&query[12..]);
-    for address in addresses {
-        response.extend_from_slice(&[0xc0, 0x0c]);
-        let (record_type, octets) = match address {
-            IpAddr::V4(address) => (1_u16, address.octets().to_vec()),
-            IpAddr::V6(address) => (28_u16, address.octets().to_vec()),
-        };
-        response.extend_from_slice(&record_type.to_be_bytes());
-        response.extend_from_slice(&1_u16.to_be_bytes());
-        response.extend_from_slice(&ttl.to_be_bytes());
-        response.extend_from_slice(&u16::try_from(octets.len()).unwrap().to_be_bytes());
-        response.extend_from_slice(&octets);
-    }
-    response
-}
-
 fn append_ipv4_answer(response: &mut Vec<u8>, owner: &[u8], address: Ipv4Addr, ttl: u32) {
     response.extend_from_slice(owner);
     response.extend_from_slice(&1_u16.to_be_bytes());
@@ -1055,10 +1032,6 @@ fn duplicate_terminal_address_keeps_the_shortest_ttl() {
     assert_eq!(parsed.ttl, Duration::from_secs(5));
 }
 
-#[allow(
-    dead_code,
-    reason = "shared DNS test fixture retained after legacy test retirement"
-)]
 enum UdpBehavior {
     Answer {
         address: IpAddr,
@@ -1069,37 +1042,12 @@ enum UdpBehavior {
         address: IpAddr,
         ttl: u32,
     },
-    AnswerFamilyMalformedOther {
-        family: QueryFamily,
-        address: IpAddr,
-        ttl: u32,
-    },
-    AnswerByFamily {
-        ipv4: Ipv4Addr,
-        ipv6: Ipv6Addr,
-        ttl: u32,
-    },
-    Answers {
-        addresses: Vec<IpAddr>,
-        ttl: u32,
-    },
-    AnswersByFamily {
-        ipv4: Vec<Ipv4Addr>,
-        ipv6: Vec<Ipv6Addr>,
-        ttl: u32,
-    },
     Sequence {
         addresses: Vec<IpAddr>,
         ttl: u32,
     },
-    Malformed,
     Silent,
     DelayFirst {
-        address: IpAddr,
-        ttl: u32,
-        delay: Duration,
-    },
-    DelayEvery {
         address: IpAddr,
         ttl: u32,
         delay: Duration,
@@ -1113,209 +1061,126 @@ enum UdpBehavior {
     },
 }
 
-#[allow(
-    dead_code,
-    reason = "shared DNS test fixture retained after legacy test retirement"
-)]
+impl UdpBehavior {
+    fn reply(
+        &self,
+        socket: &StdUdpSocket,
+        peer: SocketAddr,
+        query: &[u8],
+        request_index: usize,
+        responses: &AtomicUsize,
+    ) -> std::io::Result<()> {
+        let send = |response: &[u8]| -> std::io::Result<()> {
+            send_datagram(socket, response, peer)?;
+            responses.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        };
+        match self {
+            Self::Answer { address, ttl } => send(&answer_response(query, *address, *ttl))?,
+            Self::AnswerFamily {
+                family,
+                address,
+                ttl,
+            } => {
+                let question_type = query.len().saturating_sub(4);
+                if query
+                    .get(question_type..question_type + 2)
+                    .is_some_and(|bytes| bytes == family.qtype().to_be_bytes())
+                {
+                    send(&answer_response(query, *address, *ttl))?;
+                }
+            }
+            Self::Sequence { addresses, ttl } => {
+                if let Some(address) =
+                    addresses.get(request_index.min(addresses.len().saturating_sub(1)))
+                {
+                    send(&answer_response(query, *address, *ttl))?;
+                }
+            }
+            Self::Silent => {}
+            Self::DelayFirst {
+                address,
+                ttl,
+                delay,
+            } => {
+                if request_index == 0 {
+                    // Deliberately release this answer after cancellation or timeout.
+                    thread::sleep(*delay);
+                }
+                send(&answer_response(query, *address, *ttl))?;
+            }
+            Self::WrongSourceThenAnswer { address, ttl } => {
+                let response = answer_response(query, *address, *ttl);
+                let rogue = StdUdpSocket::bind("127.0.0.1:0")?;
+                rogue.set_nonblocking(true)?;
+                send_datagram(&rogue, &response, peer)?;
+                send(&response)?;
+            }
+            Self::WrongIds { count } => {
+                for offset in 0..*count {
+                    let mut response = answer_response(query, "192.0.2.44".parse().unwrap(), 60);
+                    let id = u16::from_be_bytes([response[0], response[1]])
+                        .wrapping_add(u16::try_from(offset + 1).unwrap());
+                    response[..2].copy_from_slice(&id.to_be_bytes());
+                    send(&response)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 struct UdpFixture {
     address: SocketAddr,
     requests: Arc<AtomicUsize>,
     responses: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
+    worker: Option<SocketWorker>,
 }
 
-#[allow(
-    dead_code,
-    reason = "shared DNS test fixture retained after legacy test retirement"
-)]
 impl UdpFixture {
-    fn spawn_at(bind_address: SocketAddr, behavior: UdpBehavior) -> Self {
-        let socket = StdUdpSocket::bind(bind_address).unwrap();
-        Self::spawn_with_socket(socket, behavior)
-    }
-
     fn spawn(behavior: UdpBehavior) -> Self {
         let socket = StdUdpSocket::bind("127.0.0.1:0").unwrap();
-        Self::spawn_with_socket(socket, behavior)
-    }
-
-    #[allow(
-        clippy::too_many_lines,
-        reason = "linear UDP fixture loop keeps every test behavior wire response auditable"
-    )]
-    fn spawn_with_socket(socket: StdUdpSocket, behavior: UdpBehavior) -> Self {
-        socket
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
+        socket.set_nonblocking(true).unwrap();
         let address = socket.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let responses = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
         let requests_thread = Arc::clone(&requests);
         let responses_thread = Arc::clone(&responses);
-        let stop_thread = Arc::clone(&stop);
-        let join = thread::spawn(move || {
+        let worker = SocketWorker::spawn("configured-dns", move |stop| {
             let mut buffer = [0_u8; 512];
-            while !stop_thread.load(Ordering::Acquire) {
-                let Ok((length, peer)) = socket.recv_from(&mut buffer) else {
-                    continue;
+            let mut delayed_reply_pending = false;
+            while !stop.load(Ordering::Acquire) {
+                let (length, peer) = match poll_datagram(&socket, &mut buffer) {
+                    Ok(Some(packet)) => packet,
+                    Ok(None) => continue,
+                    // Only the first, deliberately delayed reply can target a closed socket.
+                    Err(error)
+                        if cfg!(windows)
+                            && delayed_reply_pending
+                            && error.raw_os_error() == Some(10054) =>
+                    {
+                        delayed_reply_pending = false;
+                        eprintln!("DNS fixture {address} received the delayed reply reset after {requests_thread:?} requests");
+                        continue;
+                    }
+                    Err(error) => panic!(
+                        "DNS fixture {address} recv_from: {error:?}, requests={requests_thread:?}, responses={responses_thread:?}"
+                    ),
                 };
-                let request_index = requests_thread.fetch_add(1, Ordering::AcqRel);
-                let query = &buffer[..length];
-                match &behavior {
-                    UdpBehavior::Answer { address, ttl } => {
-                        if socket
-                            .send_to(&answer_response(query, *address, *ttl), peer)
-                            .is_ok()
-                        {
-                            responses_thread.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    UdpBehavior::AnswerFamily {
-                        family,
-                        address,
-                        ttl,
-                    } => {
-                        let question_type = query.len().saturating_sub(4);
-                        if query
-                            .get(question_type..question_type + 2)
-                            .is_some_and(|bytes| bytes == family.qtype().to_be_bytes())
-                            && socket
-                                .send_to(&answer_response(query, *address, *ttl), peer)
-                                .is_ok()
-                        {
-                            responses_thread.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    UdpBehavior::AnswerFamilyMalformedOther {
-                        family,
-                        address,
-                        ttl,
-                    } => {
-                        let question_type = query.len().saturating_sub(4);
-                        let response = if query
-                            .get(question_type..question_type + 2)
-                            .is_some_and(|bytes| bytes == family.qtype().to_be_bytes())
-                        {
-                            answer_response(query, *address, *ttl)
-                        } else {
-                            query[..2].to_vec()
-                        };
-                        if socket.send_to(&response, peer).is_ok() {
-                            responses_thread.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    UdpBehavior::AnswerByFamily { ipv4, ipv6, ttl } => {
-                        let question_type = query.len().saturating_sub(4);
-                        let address = match query.get(question_type..question_type + 2) {
-                            Some(bytes) if bytes == QueryFamily::Ipv4.qtype().to_be_bytes() => {
-                                Some(IpAddr::V4(*ipv4))
-                            }
-                            Some(bytes) if bytes == QueryFamily::Ipv6.qtype().to_be_bytes() => {
-                                Some(IpAddr::V6(*ipv6))
-                            }
-                            _ => None,
-                        };
-                        if let Some(address) = address
-                            && socket
-                                .send_to(&answer_response(query, address, *ttl), peer)
-                                .is_ok()
-                        {
-                            responses_thread.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    UdpBehavior::Answers { addresses, ttl } => {
-                        if socket
-                            .send_to(&answer_response_many(query, addresses, *ttl), peer)
-                            .is_ok()
-                        {
-                            responses_thread.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    UdpBehavior::AnswersByFamily { ipv4, ipv6, ttl } => {
-                        let question_type = query.len().saturating_sub(4);
-                        let addresses = match query.get(question_type..question_type + 2) {
-                            Some(bytes) if bytes == QueryFamily::Ipv4.qtype().to_be_bytes() => {
-                                ipv4.iter().copied().map(IpAddr::V4).collect::<Vec<_>>()
-                            }
-                            Some(bytes) if bytes == QueryFamily::Ipv6.qtype().to_be_bytes() => {
-                                ipv6.iter().copied().map(IpAddr::V6).collect::<Vec<_>>()
-                            }
-                            _ => Vec::new(),
-                        };
-                        if !addresses.is_empty()
-                            && socket
-                                .send_to(&answer_response_many(query, &addresses, *ttl), peer)
-                                .is_ok()
-                        {
-                            responses_thread.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    UdpBehavior::Sequence { addresses, ttl } => {
-                        if let Some(address) =
-                            addresses.get(request_index.min(addresses.len().saturating_sub(1)))
-                            && socket
-                                .send_to(&answer_response(query, *address, *ttl), peer)
-                                .is_ok()
-                        {
-                            responses_thread.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    UdpBehavior::Malformed => {
-                        if socket.send_to(&query[..2], peer).is_ok() {
-                            responses_thread.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    UdpBehavior::Silent => {}
-                    UdpBehavior::DelayFirst {
-                        address,
-                        ttl,
-                        delay,
-                    } => {
-                        if request_index == 0 {
-                            thread::sleep(*delay);
-                        }
-                        if socket
-                            .send_to(&answer_response(query, *address, *ttl), peer)
-                            .is_ok()
-                        {
-                            responses_thread.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    UdpBehavior::DelayEvery {
-                        address,
-                        ttl,
-                        delay,
-                    } => {
-                        thread::sleep(*delay);
-                        if socket
-                            .send_to(&answer_response(query, *address, *ttl), peer)
-                            .is_ok()
-                        {
-                            responses_thread.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    UdpBehavior::WrongSourceThenAnswer { address, ttl } => {
-                        let response = answer_response(query, *address, *ttl);
-                        let rogue = StdUdpSocket::bind("127.0.0.1:0").unwrap();
-                        let _ = rogue.send_to(&response, peer);
-                        if socket.send_to(&response, peer).is_ok() {
-                            responses_thread.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    UdpBehavior::WrongIds { count } => {
-                        for offset in 0..*count {
-                            let mut response =
-                                answer_response(query, "192.0.2.44".parse().unwrap(), 60);
-                            let id = u16::from_be_bytes([response[0], response[1]])
-                                .wrapping_add(u16::try_from(offset + 1).unwrap());
-                            response[..2].copy_from_slice(&id.to_be_bytes());
-                            if socket.send_to(&response, peer).is_ok() {
-                                responses_thread.fetch_add(1, Ordering::AcqRel);
-                            }
-                        }
-                    }
+                let index = requests_thread.fetch_add(1, Ordering::AcqRel);
+                behavior
+                    .reply(&socket, peer, &buffer[..length], index, &responses_thread)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "DNS fixture {address} replying to {peer} on request {index}: {error:?}"
+                        )
+                    });
+                // A queued second query can arrive before the reset from
+                // the cancelled first query. Neither renew nor erase it.
+                if index == 0
+                    && matches!(&behavior, UdpBehavior::DelayFirst { delay, .. } if !delay.is_zero())
+                {
+                    delayed_reply_pending = true;
                 }
             }
         });
@@ -1323,20 +1188,17 @@ impl UdpFixture {
             address,
             requests,
             responses,
-            stop,
-            join: Some(join),
+            worker: Some(worker),
         }
     }
 }
 
 impl Drop for UdpFixture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(join) = self.join.take() {
-            join.join().unwrap();
+        drop(self.worker.take());
+        if !thread::panicking() {
+            drop(StdUdpSocket::bind(self.address).expect("DNS fixture socket retained"));
         }
-        let rebound = StdUdpSocket::bind(self.address).unwrap();
-        drop(rebound);
     }
 }
 
