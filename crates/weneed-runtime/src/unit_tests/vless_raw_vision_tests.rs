@@ -929,8 +929,8 @@ fn expected_cancel_io(error: &io::Error) -> bool {
 }
 
 fn tee_pump(
-    mut from: TcpStream,
-    mut to: TcpStream,
+    mut from: &TcpStream,
+    mut to: &TcpStream,
     capture: &std::sync::Mutex<Vec<u8>>,
     allow_cancel_reset: bool,
 ) -> io::Result<()> {
@@ -943,7 +943,10 @@ fn tee_pump(
                 let _ = to.shutdown(Shutdown::Both);
                 return Ok(());
             }
-            Err(error) => panic!("tee read failed: {error}"),
+            Err(error) => panic!(
+                "tee read failed from {:?} to {:?} after {} bytes: {error:?}",
+                from.local_addr(), to.local_addr(), capture.lock().unwrap().len()
+            ),
         };
         if read == 0 {
             return to.shutdown(Shutdown::Write);
@@ -973,12 +976,17 @@ fn tee_listener_mode(
         let client = accept(&listener);
         let server = TcpStream::connect_timeout(&upstream, BOUND).unwrap();
         bounded(&server);
-        let client_w = client.try_clone().unwrap();
-        let server_w = server.try_clone().unwrap();
+        // Keep one socket handle per endpoint until both pumps finish. In
+        // particular the upload FIN must reach a peer still waiting to reply.
         thread::scope(|scope| {
-            let up = scope.spawn(move || tee_pump(client, server_w, &c2s, allow_cancel_reset));
-            let down = scope.spawn(move || tee_pump(server, client_w, &s2c, allow_cancel_reset));
-            let ends = [up.join().unwrap(), down.join().unwrap()];
+            let up = scope.spawn(|| tee_pump(&client, &server, &c2s, allow_cancel_reset));
+            let down = scope.spawn(|| tee_pump(&server, &client, &s2c, allow_cancel_reset));
+            let ends = match (up.join(), down.join()) {
+                (Ok(upload), Ok(download)) => [upload, download],
+                (upload, download) => {
+                    panic!("tee pump failed: upload={upload:?} download={download:?}")
+                }
+            };
             // In strict mode both pumps only return after read(0): all writes
             // still must succeed. Once BOTH EOFs are observed, Winsock may
             // report NotConnected for the final shutdown on an already closed
