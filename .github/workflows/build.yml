@@ -34,7 +34,7 @@ jobs:
       matrix:
         include:
           - {runner: windows-latest, target: x86_64-pc-windows-msvc, arch: x64, machine: '8664'}
-          - {runner: windows-latest, target: i686-pc-windows-msvc, arch: x86, machine: '14C'}
+          - {runner: windows-latest, target: i686-pc-windows-msvc, arch: amd64_x86, machine: '14C'}
           - {runner: windows-11-arm, target: aarch64-pc-windows-msvc, arch: arm64, machine: 'AA64'}
     env:
       TARGET: ${{ matrix.target }}
