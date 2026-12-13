@@ -704,7 +704,9 @@ pub const fn map_platform_failure(error: PlatformNetworkError) -> DohFailure {
             DohFailure::Cancelled
         }
         PlatformNetworkError::DeadlineExceeded => DohFailure::DeadlineExceeded,
-        PlatformNetworkError::OutboundSocketLimit => DohFailure::SocketLimit,
+        PlatformNetworkError::OutboundSocketLimit | PlatformNetworkError::QuicMemoryLimit => {
+            DohFailure::SocketLimit
+        }
         PlatformNetworkError::NetworkAdmission(
             crate::NetworkAdmissionError::StaleResolverScope
             | crate::NetworkAdmissionError::StaleCandidate,

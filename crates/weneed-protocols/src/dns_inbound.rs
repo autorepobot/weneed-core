@@ -335,7 +335,7 @@ impl PreparedDnsIngress {
                 let resource_budgets = crate::connection_budget::current_resource_budgets();
                 let listener_budget = resource_budgets
                     .as_ref()
-                    .map(|budgets| budgets.new_inbound_listener_budget());
+                    .map(|budgets| budgets.new_inbound_listener_budget_for(Some(plan.tag())));
                 let hs_override = connection_policy
                     .filter(|cp| {
                         plan.handshake_timeout_secs().is_some()

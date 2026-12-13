@@ -511,7 +511,7 @@ fn parse_window_tps(tp_raw: &[u8]) -> BTreeMap<u64, u64> {
         let vlen = usize::try_from(vlen).expect("usize");
         let val = &tp_raw[tp_pos..tp_pos + vlen];
         tp_pos += vlen;
-        if matches!(id, 0x04..=0x07) {
+        if matches!(id, 0x04..=0x07 | 0x20) {
             let mut vp = 0usize;
             let (v, _) = read_quic_varint(val, &mut vp).expect("tp varint");
             tps.insert(id, v);
@@ -610,6 +610,7 @@ fn assert_client_initial_windows(
     datagrams: &[(SocketAddr, Vec<u8>)],
     expected_conn_window: u64,
     expected_stream_window: u64,
+    expected_datagram: Option<u64>,
     label: &str,
 ) {
     let mut by_client: BTreeMap<SocketAddr, Vec<&[u8]>> = BTreeMap::new();
@@ -740,6 +741,7 @@ fn assert_client_initial_windows(
         }
         let tp_raw = tp_raw.unwrap_or_else(|| panic!("{label}: missing QUIC transport parameters"));
         let tps = parse_window_tps(tp_raw);
+        assert_eq!(tps.get(&0x20).copied(), expected_datagram, "{label}: unexpected DATAGRAM capacity");
         assert_window_tps(&tps, expected_conn_window, expected_stream_window, label);
     }
 }
@@ -973,6 +975,7 @@ fn assert_server_wire_transport_params(
     let tp_raw =
         tp_raw.unwrap_or_else(|| panic!("{label}: missing server QUIC transport parameters"));
     let tps = parse_window_tps(tp_raw);
+    assert_eq!(tps.get(&0x20).copied(), None, "{label}: unexpected DATAGRAM capacity");
     assert_window_tps(&tps, expected_conn_window, expected_stream_window, label);
 }
 
@@ -1206,16 +1209,17 @@ fn e2e_universal_quic_transport_windows_and_3mb_duplex() {
     );
 
     // Wire-decrypted client Initial TransportParameters assertions:
-    assert_client_initial_windows(&vless_rustls_cap.snapshot_c2s(), M20, M8, "vless-quic-rustls");
-    assert_client_initial_windows(&vless_chrome_cap.snapshot_c2s(), M15, M6, "vless-quic-chrome");
+    assert_client_initial_windows(&vless_rustls_cap.snapshot_c2s(), M20, M8, None, "vless-quic-rustls");
+    assert_client_initial_windows(&vless_chrome_cap.snapshot_c2s(), M15, M6, Some(65_536), "vless-quic-chrome");
     assert_client_initial_windows(
         &vless_custom_cap.snapshot_c2s(),
         K512,
         K256,
+        None,
         "vless-quic-custom-init-lt-max",
     );
-    assert_client_initial_windows(&trojan_rustls_cap.snapshot_c2s(), M20, M8, "trojan-quic-rustls");
-    assert_client_initial_windows(&vm_chrome_cap.snapshot_c2s(), M15, M6, "vmess-quic-chrome");
+    assert_client_initial_windows(&trojan_rustls_cap.snapshot_c2s(), M20, M8, None, "trojan-quic-rustls");
+    assert_client_initial_windows(&vm_chrome_cap.snapshot_c2s(), M15, M6, Some(65_536), "vmess-quic-chrome");
 }
 
 #[test]
@@ -1392,17 +1396,19 @@ fn e2e_doq_and_doh3_wire_bounded_windows_client_and_server() {
     wait_for_dns_a(local_doh3_rustls, "bounded.g24b.test", expected_ip);
     wait_for_dns_a(local_doh3_chrome, "bounded.g24b.test", expected_ip);
 
-    assert_client_initial_windows(&doq_rustls_cap.snapshot_c2s(), M1, K256, "doq-client-rustls");
+    assert_client_initial_windows(&doq_rustls_cap.snapshot_c2s(), M1, K256, None, "doq-client-rustls");
     assert_client_initial_windows(
         &doh3_rustls_cap.snapshot_c2s(),
         M2,
         K256,
+        None,
         "doh3-client-rustls",
     );
     assert_client_initial_windows(
         &doh3_chrome_cap.snapshot_c2s(),
         M15,
         M6,
+        Some(65_536),
         "doh3-client-chrome",
     );
 }

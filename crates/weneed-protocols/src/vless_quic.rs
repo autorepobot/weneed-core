@@ -34,14 +34,13 @@ pub(crate) use drivers::Tasks as SessionTasks;
 #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
 pub(crate) fn configure_datagram_budget(
     transport: &mut quinn::TransportConfig,
-    window_cost: u64,
-    bytes_per_direction: usize,
+    windows: weneed_config_adapter::EffectiveQuicWindows,
+    queues: weneed_config_adapter::QuicDatagrams,
 ) -> u64 {
-    transport
-        .datagram_receive_buffer_size((bytes_per_direction != 0).then_some(bytes_per_direction));
-    transport.datagram_send_buffer_size(bytes_per_direction);
-    let bytes = u64::try_from(bytes_per_direction).unwrap_or(u64::MAX);
-    window_cost.saturating_add(bytes.saturating_mul(2))
+    let bytes = queues.bytes_per_direction();
+    transport.datagram_receive_buffer_size((bytes != 0).then_some(bytes));
+    transport.datagram_send_buffer_size(bytes);
+    windows.reservation(transport.is_chrome_parrot(), queues)
 }
 
 #[cfg(feature = "transport-xhttp-h3")]
@@ -59,8 +58,6 @@ pub use socket::wrap_abstract_udp_socket;
 
 #[cfg(feature = "transport-quic")]
 const STREAMS_PER_CONNECTION: u32 = 32;
-#[cfg(feature = "transport-quic")]
-pub(crate) const DEFAULT_VLESS_QUIC_SEND_WINDOW: u64 = 8_388_608;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[must_use]
@@ -76,29 +73,7 @@ fn apply_vless_quic_windows(
     windows: weneed_config_adapter::NativeQuicWindowPlan,
     limits: weneed_config_adapter::GeneralQuicLimits,
 ) -> weneed_config_adapter::EffectiveQuicWindows {
-    let (def_init_stream, def_max_stream, def_init_conn, def_max_conn) = if server {
-        (
-            weneed_config_adapter::DEFAULT_QUIC_SERVER_INIT_STREAM_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_SERVER_MAX_STREAM_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_SERVER_INIT_CONN_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_SERVER_MAX_CONN_RECEIVE_WINDOW,
-        )
-    } else {
-        (
-            weneed_config_adapter::DEFAULT_QUIC_CLIENT_INIT_STREAM_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_CLIENT_MAX_STREAM_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_CLIENT_INIT_CONN_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_CLIENT_MAX_CONN_RECEIVE_WINDOW,
-        )
-    };
-    let resolved = windows.resolve_windows(
-        def_init_stream,
-        def_max_stream,
-        def_init_conn,
-        def_max_conn,
-        DEFAULT_VLESS_QUIC_SEND_WINDOW,
-        limits,
-    );
+    let resolved = windows.proxy_windows(server, limits);
     config
         .stream_receive_window(clamp_quic_varint(resolved.init_stream))
         .max_stream_receive_window(clamp_quic_varint(resolved.max_stream))

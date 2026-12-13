@@ -282,6 +282,7 @@ pub(super) fn build_outbound_platforms(
         platforms.push(
             prepared
                 .platform
+                .with_outbound_tag(outbound.tag())
                 .with_phase_timeouts(Some(connect_timeout), Some(handshake_timeout)),
         );
     }
@@ -312,6 +313,7 @@ pub(super) fn build_xhttp_download_platforms(
                 builder
                     .build(&leg.dial_options, true)?
                     .platform
+                    .with_outbound_tag(outbound.tag())
                     .with_phase_timeouts(Some(connect_timeout), Some(handshake_timeout)),
             )
         } else {

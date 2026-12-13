@@ -1061,8 +1061,8 @@ impl PreparedNativeRawCore {
             &self.bundle.platform,
         );
         let inbound_budgets: Arc<[Arc<crate::connection_budget::ConnectionBudget>]> =
-            (0..self.config.inbounds().len())
-                .map(|_| self.bundle.resource_budgets.new_inbound_listener_budget())
+            self.config.inbounds().iter()
+                .map(|inbound| self.bundle.resource_budgets.new_inbound_listener_budget_for(Some(inbound.tag())))
                 .collect::<Vec<_>>()
                 .into();
         let xudp_global: Arc<dyn crate::outbound_mux_pool::XudpMigrationTableHandle> =

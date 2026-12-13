@@ -417,6 +417,7 @@ fn assert_client_initial_windows(
     datagrams: &[(SocketAddr, Vec<u8>)],
     expected_conn_window: u64,
     expected_stream_window: u64,
+    expected_datagram: Option<u64>,
     label: &str,
 ) {
     let mut by_client: BTreeMap<SocketAddr, Vec<&[u8]>> = BTreeMap::new();
@@ -593,12 +594,13 @@ fn assert_client_initial_windows(
             let vlen = usize::try_from(vlen).expect("usize");
             let val = &tp_raw[tp_pos..tp_pos + vlen];
             tp_pos += vlen;
-            if matches!(id, 0x04..=0x07) {
+            if matches!(id, 0x04..=0x07 | 0x20) {
                 let mut vp = 0usize;
                 let (v, _) = read_quic_varint(val, &mut vp).expect("tp varint");
                 tps.insert(id, v);
             }
         }
+        assert_eq!(tps.get(&0x20).copied(), expected_datagram, "{label}: unexpected DATAGRAM capacity");
         assert_eq!(
             tps.get(&0x04).copied(),
             Some(expected_conn_window),
@@ -809,16 +811,16 @@ fn e2e_hy2_tuic_xhttp_h3_windows_autotune_and_chrome_lock() {
     assert_eq!(wait_for_socks5_echo_duplex(s_hy2_custom, echo.port, &bulk), bulk);
 
     // 2. Wire verification: non-Chrome clients advertise unified 8 MiB stream / 20 MiB conn defaults
-    assert_client_initial_windows(&hy2_rustls_cap.snapshot_c2s(), M20, M8, "hy2-rustls");
-    assert_client_initial_windows(&tuic_rustls_cap.snapshot_c2s(), M20, M8, "tuic-rustls");
-    assert_client_initial_windows(&h3_rustls_cap.snapshot_c2s(), M20, M8, "xhttp-h3-rustls");
+    assert_client_initial_windows(&hy2_rustls_cap.snapshot_c2s(), M20, M8, Some(65_535), "hy2-rustls");
+    assert_client_initial_windows(&tuic_rustls_cap.snapshot_c2s(), M20, M8, Some(65_535), "tuic-rustls");
+    assert_client_initial_windows(&h3_rustls_cap.snapshot_c2s(), M20, M8, None, "xhttp-h3-rustls");
 
     // 3. Chrome Parrot clients with explicit quic window overrides still lock 6 MiB / 15 MiB on the wire
     let probe = b"g24-chrome-parrot-window-lock-probe";
     assert_eq!(wait_for_socks5_echo_duplex(s_hy2_chrome, echo.port, probe), probe);
     assert_eq!(wait_for_socks5_echo_duplex(s_tuic_chrome, echo.port, probe), probe);
     assert_eq!(wait_for_socks5_echo_duplex(s_h3_chrome, echo.port, probe), probe);
-    assert_client_initial_windows(&hy2_chrome_cap.snapshot_c2s(), M15, M6, "hy2-chrome");
-    assert_client_initial_windows(&tuic_chrome_cap.snapshot_c2s(), M15, M6, "tuic-chrome");
-    assert_client_initial_windows(&h3_chrome_cap.snapshot_c2s(), M15, M6, "xhttp-h3-chrome");
+    assert_client_initial_windows(&hy2_chrome_cap.snapshot_c2s(), M15, M6, Some(65_536), "hy2-chrome");
+    assert_client_initial_windows(&tuic_chrome_cap.snapshot_c2s(), M15, M6, Some(65_536), "tuic-chrome");
+    assert_client_initial_windows(&h3_chrome_cap.snapshot_c2s(), M15, M6, Some(65_536), "xhttp-h3-chrome");
 }

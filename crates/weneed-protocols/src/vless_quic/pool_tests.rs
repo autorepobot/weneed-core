@@ -13,11 +13,16 @@ fn datagram_budget_counts_both_queues_and_enforces_the_exact_limit() {
     use crate::quic_shared::QuicMemoryBudget;
     use crate::vless_quic::configure_datagram_budget;
 
-    let windows = QuicMemoryBudget::connection_cost(20_971_520, 10_000_000);
+    use weneed_config_adapter::{NativeQuicWindowPlan, QuicDatagrams};
+    let windows = NativeQuicWindowPlan::default().proxy_windows(false, GeneralQuicLimits::default());
     let mut transport = quinn::TransportConfig::default();
-    for (queue, extra) in [(0, 0), (65_536, 131_072), (1_048_576, 2_097_152)] {
+    for (queue, extra) in [
+        (QuicDatagrams::Disabled, 0),
+        (QuicDatagrams::Heartbeat, 131_072),
+        (QuicDatagrams::Relay, 2_097_152),
+    ] {
         let cost = configure_datagram_budget(&mut transport, windows, queue);
-        assert_eq!(cost, windows + extra);
+        assert_eq!(cost, 31_457_280 + extra);
         let budget = QuicMemoryBudget::new(cost - 1);
         assert!(budget.try_reserve(cost).is_none());
         budget.set_limit_bytes(cost);
@@ -29,10 +34,14 @@ fn datagram_budget_counts_both_queues_and_enforces_the_exact_limit() {
         drop((guard, second));
         assert_eq!(budget.used_bytes(), 0);
     }
-    assert_eq!(
-        configure_datagram_budget(&mut transport, u64::MAX, 1),
-        u64::MAX
-    );
+    assert_eq!(QuicDatagrams::Relay.with_windows(u64::MAX), u64::MAX);
+    transport.chrome_parrot(true);
+    for (queue, bytes) in [
+        (QuicDatagrams::Heartbeat, 26_345_472),
+        (QuicDatagrams::Relay, 28_311_552),
+    ] {
+        assert_eq!(configure_datagram_budget(&mut transport, windows, queue), bytes);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -204,11 +213,16 @@ async fn turnover_session_window_remains_observable_until_its_last_owner_exits()
     let windows = Arc::default();
     let resources = SessionResources::new(&counters, &windows);
     let budget = QuicMemoryBudget::new(16);
-    resources.reserve_window(&budget, 8).await.unwrap();
+    resources.reserve_window(&budget, 8, "test", "pool").await.unwrap();
     let guard = resources.window.get().unwrap();
     let observer = Arc::clone(&resources);
     assert!(std::ptr::eq(guard, observer.window.get().unwrap()));
-    assert!(resources.reserve_window(&budget, 8).await.is_err());
+    let duplicate = resources.reserve_window(&budget, 8, "test", "pool").await.unwrap_err();
+    assert_eq!(duplicate.kind, Kind::Internal);
+    assert_eq!(budget.snapshot().rejected_total, 0);
+    let denied = resources.reserve_window(&budget, 9, "test", "pool").await.unwrap_err();
+    assert_eq!(denied.kind, Kind::Platform(crate::PlatformNetworkError::QuicMemoryLimit));
+    assert_eq!(budget.snapshot().rejected_total, 1);
     assert_eq!(budget.used_bytes(), 8);
     assert!(Arc::into_inner(resources).is_none());
     assert_eq!(budget.used_bytes(), 8);

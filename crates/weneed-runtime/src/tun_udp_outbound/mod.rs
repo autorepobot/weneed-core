@@ -129,6 +129,32 @@ type ServerGroupCancelCache = Mutex<
     >,
 >;
 
+fn udp_node_fault(error: &TunUdpError) -> bool {
+    match error {
+        TunUdpError::Platform(p) | TunUdpError::Dispatch(TcpDispatchError::Platform(p)) => {
+            !p.is_local_limit() && !matches!(p, PlatformNetworkError::Cancelled
+                | PlatformNetworkError::PolicyDenied { .. })
+        }
+        TunUdpError::Unsupported
+        | TunUdpError::Dispatch(TcpDispatchError::Cancelled
+            | TcpDispatchError::LogicalStreamLimit
+            | TcpDispatchError::InvalidDestination
+            | TcpDispatchError::DnsNoAddress
+            | TcpDispatchError::RouteRejected) => false,
+        _ => true,
+    }
+}
+
+#[test]
+fn quic_memory_limits_are_neutral_for_udp_health_under_both_wrappers() {
+    for limit in [PlatformNetworkError::QuicMemoryLimit, PlatformNetworkError::OutboundSocketLimit] {
+        assert!(!udp_node_fault(&TunUdpError::Platform(limit)));
+        assert!(!udp_node_fault(&TunUdpError::Dispatch(TcpDispatchError::Platform(limit))));
+    }
+    assert!(udp_node_fault(&TunUdpError::Wire));
+}
+
+
 pub(crate) struct Dispatcher<R, S> {
     routes: NativeRoutePlanner<R, S>,
     endpoints: Vec<Endpoint>,
@@ -266,30 +292,8 @@ impl<R, S> Dispatcher<R, S> {
         let is_ok = match res {
             Ok((Some(_), _)) => true,
             Ok((None, _)) => return,
-            Err(err) => {
-                let node_fault = match err {
-                    TunUdpError::Unsupported => false,
-                    TunUdpError::Dispatch(d) => !matches!(
-                        d,
-                        TcpDispatchError::Cancelled
-                            | TcpDispatchError::LogicalStreamLimit
-                            | TcpDispatchError::InvalidDestination
-                            | TcpDispatchError::DnsNoAddress
-                            | TcpDispatchError::RouteRejected
-                    ),
-                    TunUdpError::Platform(p) => !matches!(
-                        p,
-                        PlatformNetworkError::Cancelled
-                            | PlatformNetworkError::OutboundSocketLimit
-                            | PlatformNetworkError::PolicyDenied { .. }
-                    ),
-                    _ => true,
-                };
-                if !node_fault {
-                    return;
-                }
-                false
-            }
+            Err(err) if !udp_node_fault(err) => return,
+            Err(_) => false,
         };
         if let Some(registry) = self.lookup_outbound_groups() {
             registry.record_udp_result(index, is_ok);

@@ -32,7 +32,7 @@ use weneed_routing_core::{
 use crate::live_reload::{LiveReloadRegistry, build_trust_root_store};
 #[cfg(target_os = "linux")]
 use crate::platform_network::LinuxOutboundDialConfig;
-use crate::platform_network::{OutboundDialConfig, PlatformNetwork, PlatformNetworkPurpose};
+use crate::platform_network::{OutboundDialConfig, PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::raw_native::RawNativeEndpoint;
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -680,6 +680,53 @@ impl Drop for CancelOnDrop {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    Skipped,
+    Failed,
+    Measured(u64),
+}
+
+impl ProbeOutcome {
+    fn merge(self, other: Self) -> Self {
+        // A measured leaf wins. A local limit on a sibling cannot hide a
+        // completed failure. An entirely skipped group keeps its prior state.
+        match (self, other) {
+            (Self::Measured(a), Self::Measured(b)) => Self::Measured(a.min(b)),
+            (Self::Measured(rtt), _) | (_, Self::Measured(rtt)) => Self::Measured(rtt),
+            (Self::Failed, _) | (_, Self::Failed) => Self::Failed,
+            _ => Self::Skipped,
+        }
+    }
+
+    fn recordable(self) -> Option<Result<u64, ()>> {
+        match self {
+            Self::Skipped => None,
+            Self::Failed => Some(Err(())),
+            Self::Measured(rtt) => Some(Ok(rtt)),
+        }
+    }
+}
+
+#[test]
+fn quic_memory_probe_skips_local_limits_without_erasing_remote_results() {
+    use ProbeOutcome::{Failed, Measured, Skipped};
+    for limit in [PlatformNetworkError::QuicMemoryLimit, PlatformNetworkError::OutboundSocketLimit] {
+        assert!(local_limit(&io::Error::other(limit)));
+    }
+    assert!(!local_limit(&io::Error::other("proxy dial failed")));
+    assert_eq!(Skipped.merge(Skipped).recordable(), None);
+    assert_eq!(Failed.merge(Skipped).recordable(), Some(Err(())));
+    assert_eq!(Skipped.merge(Failed), Failed);
+    assert_eq!(Measured(15).merge(Skipped).merge(Failed).merge(Measured(9)).recordable(), Some(Ok(9)));
+}
+
+fn local_limit(error: &io::Error) -> bool {
+    error.get_ref()
+        .and_then(|cause| cause.downcast_ref::<PlatformNetworkError>())
+        .is_some_and(|cause| cause.is_local_limit())
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "concurrently probes all resolved leaves per group member including nested loadBalance/fallback targets"
@@ -729,9 +776,9 @@ pub(super) async fn probe_group(
             let outcome = if let [leaf] = probe_leaves.as_slice() {
                 tokio::select! {
                     biased;
-                    () = s_tok.cancelled() => { combined.cancel(); Err(()) }
-                    () = parent_tok.cancelled() => { combined.cancel(); Err(()) }
-                    () = p_cancel.cancelled() => { combined.cancel(); Err(()) }
+                    () = s_tok.cancelled() => { combined.cancel(); ProbeOutcome::Skipped }
+                    () = parent_tok.cancelled() => { combined.cancel(); ProbeOutcome::Skipped }
+                    () = p_cancel.cancelled() => { combined.cancel(); ProbeOutcome::Skipped }
                     res = execute_leaf_probe(&prep, leaf, &url, &hc, &combined) => res,
                 }
             } else {
@@ -747,7 +794,7 @@ pub(super) async fn probe_group(
                         execute_leaf_probe(&prep_c, &leaf, &url_c, &hc_c, &comb_c).await
                     });
                 }
-                let mut best_rtt: Option<u64> = None;
+                let mut combined_result = ProbeOutcome::Skipped;
                 loop {
                     tokio::select! {
                         biased;
@@ -755,33 +802,31 @@ pub(super) async fn probe_group(
                             combined.cancel();
                             sub.abort_all();
                             while sub.join_next().await.is_some() {}
-                            best_rtt = None;
+                            combined_result = ProbeOutcome::Skipped;
                             break;
                         }
                         () = parent_tok.cancelled() => {
                             combined.cancel();
                             sub.abort_all();
                             while sub.join_next().await.is_some() {}
-                            best_rtt = None;
+                            combined_result = ProbeOutcome::Skipped;
                             break;
                         }
                         () = p_cancel.cancelled() => {
                             combined.cancel();
                             sub.abort_all();
                             while sub.join_next().await.is_some() {}
-                            best_rtt = None;
+                            combined_result = ProbeOutcome::Skipped;
                             break;
                         }
                         res = sub.join_next() => match res {
-                            Some(Ok(Ok(rtt))) => {
-                                best_rtt = Some(best_rtt.map_or(rtt, |prev| prev.min(rtt)));
-                            }
-                            Some(Ok(Err(())) | Err(_)) => {}
+                            Some(Ok(result)) => combined_result = combined_result.merge(result),
+                            Some(Err(_)) => combined_result = combined_result.merge(ProbeOutcome::Failed),
                             None => break,
                         }
                     }
                 }
-                best_rtt.ok_or(())
+                combined_result
             };
             (g_tag, pos, outcome)
         });
@@ -803,7 +848,9 @@ pub(super) async fn probe_group(
             }
             res = tasks.join_next() => match res {
                 Some(Ok((g_tag, pos, outcome))) => {
-                    prepared.registry.record_probe_result(&g_tag, pos, outcome);
+                    if let Some(result) = outcome.recordable() {
+                        prepared.registry.record_probe_result(&g_tag, pos, result);
+                    }
                 }
                 Some(Err(_)) => {}
                 None => return,
@@ -895,21 +942,23 @@ fn collect_probe_leaf_indices(
     }
 }
 
-pub(super) async fn execute_leaf_probe(
+async fn execute_leaf_probe(
     prepared: &PreparedHealthCheck,
     leaf: &HealthCheckLeaf,
     url: &ParsedProbeUrl,
     hc: &NativeHealthCheckPlan,
     cancel: &CancellationToken,
-) -> Result<u64, ()> {
+) -> ProbeOutcome {
     let timeout = Duration::from_secs(hc.timeout_secs);
     let started = Instant::now();
     let deadline = started + timeout;
-    let stream = Box::pin(connect_leaf_probe_stream(
+    let stream = match Box::pin(connect_leaf_probe_stream(
         prepared, leaf, url, deadline, cancel,
-    ))
-    .await
-    .map_err(|_| ())?;
+    )).await {
+        Ok(stream) => stream,
+        Err(error) if local_limit(&error) => return ProbeOutcome::Skipped,
+        Err(_) => return ProbeOutcome::Failed,
+    };
     Box::pin(run_http_probe(
         stream,
         url,
@@ -920,7 +969,7 @@ pub(super) async fn execute_leaf_probe(
         cancel,
     ))
     .await
-    .map_err(|_| ())
+    .map_or(ProbeOutcome::Failed, ProbeOutcome::Measured)
 }
 
 pub(super) fn build_probe_tls_config(prepared: &PreparedHealthCheck) -> io::Result<Arc<ClientConfig>> {
@@ -1000,16 +1049,21 @@ async fn connect_direct_probe_stream(
     .await?;
     let (_wake_tx, wake_rx) = watch::channel(false);
     let mut last_err = io::Error::other("no resolved addresses");
+    let mut attempted = false;
+    let mut skipped = None;
     let mut blocked_all = !addrs.is_empty();
     let mut max_egress_delay = Duration::ZERO;
-    for addr in addrs {
-        if direct_probe_addr_blocked(
+    let mut blocked = |addr| {
+        direct_probe_addr_blocked(
             prepared,
             direct.netns.as_deref(),
             direct.egress_filter.as_ref(),
             addr,
             &mut max_egress_delay,
-        ) {
+        )
+    };
+    for addr in addrs {
+        if blocked(addr) {
             last_err = io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "direct probe blocked by egressFilter or self-TUN guard",
@@ -1032,15 +1086,7 @@ async fn connect_direct_probe_stream(
             .await
         {
             Ok(tcp) => {
-                if let Ok(peer) = tcp.peer_addr()
-                    && direct_probe_addr_blocked(
-                        prepared,
-                        direct.netns.as_deref(),
-                        direct.egress_filter.as_ref(),
-                        peer,
-                        &mut max_egress_delay,
-                    )
-                {
+                if tcp.peer_addr().is_ok_and(&mut blocked) {
                     last_err = io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "direct probe connected peer blocked by egressFilter or self-TUN guard",
@@ -1058,7 +1104,12 @@ async fn connect_direct_probe_stream(
                 }
                 return Ok(ProbeStream::Direct(tcp));
             }
-            Err(err) => last_err = io::Error::other(err.to_string()),
+            // Never let a later local limit hide an actual failed attempt.
+            Err(err) if err.is_local_limit() => skipped = Some(err),
+            Err(err) => {
+                attempted = true;
+                last_err = io::Error::other(err);
+            }
         }
     }
     if !max_egress_delay.is_zero() {
@@ -1074,6 +1125,9 @@ async fn connect_direct_probe_stream(
             io::ErrorKind::PermissionDenied,
             "direct probe targets blocked by egressFilter or self-TUN guard",
         ));
+    }
+    if !attempted && let Some(limit) = skipped {
+        return Err(io::Error::other(limit));
     }
     Err(last_err)
 }
@@ -1125,7 +1179,10 @@ async fn connect_raw_probe_stream(
                 .await
         }
     }
-    .map_err(|_| io::Error::other("proxy dial failed"))?;
+    .map_err(|failure| match failure.kind {
+        crate::VlessRawFailureKind::Platform(error) if error.is_local_limit() => io::Error::other(error),
+        _ => io::Error::other("proxy dial failed"),
+    })?;
     let carrier = ProbeTransport::from_raw_ready(ready)?;
     if let Some((cfg, sni)) = tls_cfg {
         let conn = ClientConnection::new(cfg, sni).map_err(io::Error::other)?;

@@ -40,6 +40,18 @@ pub enum TunUdpError {
 }
 
 impl TunUdpError {
+    #[cfg(feature = "experimental-vless-raw-async")]
+    #[must_use]
+    pub fn from_carrier_failure(failure: crate::vless_raw_state::VlessRawFailure) -> Self {
+        use crate::vless_raw_state::VlessRawFailureKind;
+        match failure.kind {
+            VlessRawFailureKind::Cancelled => Self::Dispatch(TcpDispatchError::Cancelled),
+            VlessRawFailureKind::Deadline => Self::Dispatch(TcpDispatchError::DeadlineExceeded),
+            VlessRawFailureKind::Platform(error) => Self::Platform(error),
+            _ => Self::Wire,
+        }
+    }
+
     #[must_use]
     pub const fn outbound_index(&self) -> Option<usize> {
         match self {

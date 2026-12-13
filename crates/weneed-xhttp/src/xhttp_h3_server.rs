@@ -1393,7 +1393,8 @@ async fn run_pending_admission(
                 .as_ref()
                 .and_then(|core| core.memory_budget.as_ref())
             {
-                let Some(guard) = budget.try_reserve(*cost) else {
+                let listener = shared.core.as_ref().and_then(|core| core.listener_budget.as_deref());
+                let Some(guard) = budget.admit_inbound(*cost, "xhttp-h3", listener) else {
                     connection.close_abrupt(0x107, b"quic memory limit reached");
                     return Ok(());
                 };

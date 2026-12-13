@@ -708,29 +708,8 @@ impl QuicDnsConfig {
             .map_or_else(weneed_config_adapter::GeneralQuicLimits::default, |budgets| {
                 budgets.quic_limits()
             });
-        let (def_stream, def_conn, def_send) = if doq {
-            (
-                weneed_config_adapter::DEFAULT_QUIC_DOQ_SERVER_STREAM_RECEIVE_WINDOW,
-                weneed_config_adapter::DEFAULT_QUIC_DOQ_SERVER_CONN_RECEIVE_WINDOW,
-                weneed_config_adapter::DEFAULT_QUIC_DOQ_SERVER_SEND_WINDOW,
-            )
-        } else {
-            (
-                weneed_config_adapter::DEFAULT_QUIC_DOH3_SERVER_STREAM_RECEIVE_WINDOW,
-                weneed_config_adapter::DEFAULT_QUIC_DOH3_SERVER_CONN_RECEIVE_WINDOW,
-                weneed_config_adapter::DEFAULT_QUIC_DOH3_SERVER_SEND_WINDOW,
-            )
-        };
-        let resolved = weneed_config_adapter::NativeQuicWindowPlan::default().resolve_windows(
-            def_stream,
-            def_stream,
-            def_conn,
-            def_conn,
-            def_send,
-            quic_limits,
-        );
-        let memory_cost =
-            crate::quic_shared::QuicMemoryBudget::connection_cost(resolved.max_conn, resolved.send);
+        let resolved = weneed_config_adapter::EffectiveQuicWindows::dns(doq, true, quic_limits);
+        let memory_cost = resolved.reservation(false, weneed_config_adapter::QuicDatagrams::Disabled);
         let mut transport = quinn::TransportConfig::default();
         transport
             .max_concurrent_bidi_streams(quinn::VarInt::from_u32(
@@ -1058,7 +1037,9 @@ async fn serve_incoming_quic_dns(
     drop(handshake);
     let memory_guard = match &ctx.limits.resource_budgets {
         Some(budgets) => {
-            let Some(guard) = budgets.quic_memory.try_reserve(ctx.limits.memory_cost) else {
+            let Some(guard) = budgets.quic_memory.admit_inbound(
+                ctx.limits.memory_cost, "doq", ctx.limits.listener_budget.as_deref(),
+            ) else {
                 connection.close(CANCELLED.into(), b"quic memory limit");
                 return;
             };
@@ -1157,7 +1138,9 @@ async fn admit_h3_parent(
     drop(handshake);
     let memory_guard = match &limits.resource_budgets {
         Some(budgets) => {
-            let Some(guard) = budgets.quic_memory.try_reserve(limits.memory_cost) else {
+            let Some(guard) = budgets.quic_memory.admit_inbound(
+                limits.memory_cost, "doh3", limits.listener_budget.as_deref(),
+            ) else {
                 parent.close_abrupt(0x10c, b"quic memory limit");
                 return None;
             };

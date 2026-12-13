@@ -870,6 +870,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("{warning}");
     }
     if opts.check {
+        for (level, message) in prepared.quic_capacity_diagnostics() {
+            eprintln!("{} [quic.memory] {message}", level.as_str().to_ascii_uppercase());
+        }
         let api_addrs: Vec<String> = prepared
             .api_listener_addrs()
             .iter()
@@ -1115,6 +1118,18 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
     let Some(control) = control else {
         return Ok(false);
     };
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    let quic_memory = {
+        let memory = control.quic_memory_snapshot();
+        serde_json::json!({
+            "limit_bytes": memory.limit_bytes, "used_bytes": memory.used_bytes,
+            "peak_used_bytes": memory.peak_used_bytes,
+            "budget_waits_total": memory.budget_waits_total,
+            "rejected_total": memory.rejected_total
+        })
+    };
+    #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
+    let quic_memory = serde_json::Value::Null;
     let snapshot = control.native_raw_socks_snapshot();
     #[cfg(feature = "transport-mkcp")]
     let mkcp = snapshot
@@ -1170,6 +1185,7 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
             "active":snapshot.as_ref().map(|snapshot|snapshot.active),
             "raw_io":snapshot.as_ref().map(|snapshot|snapshot.raw_io),
             "servers":servers, "mkcp":mkcp, "quic":quic,
+            "quic_memory":quic_memory,
             "resourceReload":{
                 "tlsAuthGen":resource_reload.tls_auth_gen,
                 "serverClientAuthGen":resource_reload.server_client_auth_gen,

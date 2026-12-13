@@ -136,7 +136,6 @@ pub fn congestion_factory(
     }
 }
 
-/// Builds a [`TransportConfig`] and returns `(transport_config, per_connection_memory_cost)`.
 /// Encodes a [`Duration`] as a QUIC millisecond [`IdleTimeout`] without truncating
 /// positive sub-millisecond durations to `0` (which disables local idle timeout per RFC 9000).
 /// Exact `Duration::ZERO` stays `0`, positive fractional milliseconds round up, and values
@@ -152,7 +151,19 @@ fn encode_idle_timeout(timeout: Duration) -> Option<IdleTimeout> {
 #[cfg(feature = "experimental-h3")]
 #[must_use]
 pub fn build_transport_config(spec: &QuicTransportSpec<'_>) -> (TransportConfig, u64) {
+    let (transport, windows) = build_transport_windows(spec);
+    (transport, windows.reservation(false, weneed_config_adapter::QuicDatagrams::Disabled))
+}
+
+/// Return resolved windows for protocols which configure datagram queues or
+/// pin the client receive window before admission.
+#[cfg(feature = "experimental-h3")]
+#[must_use]
+pub fn build_transport_windows(
+    spec: &QuicTransportSpec<'_>,
+) -> (TransportConfig, weneed_config_adapter::EffectiveQuicWindows) {
     let mut transport = TransportConfig::default();
+    transport.datagram_receive_buffer_size(None).datagram_send_buffer_size(0);
     if let Some(bidi) = spec.max_concurrent_bidi_streams {
         transport.max_concurrent_bidi_streams(VarInt::from_u32(bidi));
     }
@@ -190,8 +201,7 @@ pub fn build_transport_config(spec: &QuicTransportSpec<'_>) -> (TransportConfig,
         .map_or_else(|| congestion_factory(spec.congestion), Arc::clone);
     transport.congestion_controller_factory(factory);
 
-    let cost = QuicMemoryBudget::connection_cost(resolved.max_conn, resolved.send);
-    (transport, cost)
+    (transport, resolved)
 }
 
 /// Known-key HMAC adapter enabling [`StatelessResetFilterSocket`] to identify and drop stateless resets.

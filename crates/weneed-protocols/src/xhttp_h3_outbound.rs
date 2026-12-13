@@ -277,7 +277,7 @@ impl ClientPlan {
                 .with_no_client_auth();
             (cfg, None)
         };
-        let (mut transport_cfg, memory_cost) = native_h3_transport_config(xhttp, quic, quic_limits);
+        let (mut transport_cfg, window_cost) = native_h3_transport_config(xhttp, quic, quic_limits);
         if tls.raw_client().is_some_and(|raw| {
             raw.fingerprint() == Some(weneed_config_adapter::BrowserFingerprint::Chrome133)
         }) {
@@ -311,6 +311,13 @@ impl ClientPlan {
         let mut config = weneed_h3_transport::tls::client_config_from_tls(tls_config)
             .map_err(|_| invalid("invalid XHTTP/H3 QUIC TLS configuration"))?;
         config.transport_config(transport);
+        let memory_cost = if config.is_chrome_parrot() {
+            xhttp.native_quic().map_or_default(|plan| plan.windows)
+                .proxy_windows(false, quic_limits)
+                .reservation(true, weneed_config_adapter::QuicDatagrams::Disabled)
+        } else {
+            window_cost
+        };
         let mut carrier = Client::h3_with_ech(config, name.to_owned(), quic_ech)
             .with_tls_meta(tls_meta)
             .with_quic_general(quic)

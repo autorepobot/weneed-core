@@ -433,8 +433,8 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
             &prepared.bundle.platform,
         );
         let inbound_budgets: Arc<[Arc<crate::connection_budget::ConnectionBudget>]> =
-            (0..config.inbounds().len())
-                .map(|_| prepared.bundle.resource_budgets.new_inbound_listener_budget())
+            config.inbounds().iter()
+                .map(|inbound| prepared.bundle.resource_budgets.new_inbound_listener_budget_for(Some(inbound.tag())))
                 .collect::<Vec<_>>()
                 .into();
         let services = Arc::new(crate::sni_router::SniRouterServices {

@@ -317,6 +317,13 @@ impl CoreControl {
         self.shared.event_bus()
     }
 
+    /// Shared connection buffer reservations, including retiring transports.
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    #[must_use]
+    pub fn quic_memory_snapshot(&self) -> weneed_platform_net::quic_memory_budget::QuicMemorySnapshot {
+        self.shared.resource_budgets.quic_memory.snapshot()
+    }
+
     pub(crate) fn resource_budgets(&self) -> Arc<crate::connection_budget::CoreResourceBudgets> {
         Arc::clone(&self.shared.resource_budgets)
     }

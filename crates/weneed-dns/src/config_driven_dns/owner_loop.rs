@@ -911,7 +911,9 @@ pub(super) const fn map_platform_failure(error: PlatformNetworkError) -> LookupF
             LookupFailure::Cancelled
         }
         PlatformNetworkError::DeadlineExceeded => LookupFailure::DeadlineExceeded,
-        PlatformNetworkError::OutboundSocketLimit => LookupFailure::QueueFull,
+        PlatformNetworkError::OutboundSocketLimit | PlatformNetworkError::QuicMemoryLimit => {
+            LookupFailure::QueueFull
+        }
         PlatformNetworkError::NetworkAdmission(
             crate::NetworkAdmissionError::StaleResolverScope
             | crate::NetworkAdmissionError::StaleCandidate,

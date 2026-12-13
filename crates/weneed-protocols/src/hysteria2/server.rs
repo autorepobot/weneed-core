@@ -55,7 +55,7 @@ use crate::ntp_sync::NtpClock;
 use crate::outbound_mux_pool::{MuxRegistryGuard, NullMuxObserver};
 use crate::quic_shared::{
     MultiSocketUdpAdapter, QuicMemoryBudget, QuicTransportSpec, QuicWindowDefaults,
-    build_transport_config, prepare_endpoint_config,
+    build_transport_windows, prepare_endpoint_config,
 };
 use crate::raw_tls_config::{PreparedServerTls, prepared_server_with_admission};
 use crate::sni_router::SniRouterServices;
@@ -63,11 +63,9 @@ use crate::socks_handshake::{PendingSocksConnect, SocksConnectHost, SocksReplyVe
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 use crate::stats_runtime::NewConnectionMetadata;
 use crate::tls_client_auth::ClientCertificateAdmission;
-const DEFAULT_DATAGRAM_BUFFER_BYTES: usize = 1_048_576;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MASQ_BODY_CAP: usize = 512 * 1024;
 const UNATTENDED_MASQ_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
-const DEFAULT_SEND_WINDOW: u64 = 10_000_000;
 const MAX_LISTEN_ORIGIN_ENTRIES: usize = 4096;
 
 #[derive(Clone)]
@@ -540,7 +538,7 @@ fn build_server_transport_config(
     let q = prepared.plan.quic();
     let stream_limit = effective_stream_limit(q.max_incoming_streams, global_max_streams_per_conn);
     let (factory, cc_handle) = SwitchableCongestionFactory::new(initial_strategy);
-    let (mut transport, cost) = build_transport_config(&QuicTransportSpec {
+    let (mut transport, windows) = build_transport_windows(&QuicTransportSpec {
         congestion: &prepared.plan.congestion(),
         windows: q.windows,
         max_idle_timeout: Duration::from_secs(u64::from(q.max_idle_timeout_secs.get())),
@@ -551,17 +549,14 @@ fn build_server_transport_config(
         general_quic: prepared.general_quic,
         limits: prepared.quic_limits,
         window_defaults: QuicWindowDefaults::server(),
-        default_send_window: DEFAULT_SEND_WINDOW,
+        default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
         max_concurrent_bidi_streams: Some(stream_limit),
         max_concurrent_uni_streams: Some(64),
         congestion_override: Some(factory),
     });
-    let datagrams = if prepared.plan.udp_relay() {
-        DEFAULT_DATAGRAM_BUFFER_BYTES
-    } else {
-        0
-    };
-    let cost = crate::vless_quic::configure_datagram_budget(&mut transport, cost, datagrams);
+    let cost = crate::vless_quic::configure_datagram_budget(
+        &mut transport, windows, prepared.plan.datagram_queues(),
+    );
     ((transport, cost), cc_handle)
 }
 
@@ -749,7 +744,7 @@ pub async fn run_hysteria2_endpoint(
                     incoming.refuse();
                     continue;
                 }
-                let Some(mem_guard) = memory_budget.try_reserve(per_conn_cost) else {
+                let Some(mem_guard) = memory_budget.admit(per_conn_cost, "hysteria2", "server", &prepared.tag) else {
                     incoming.refuse();
                     continue;
                 };
@@ -2647,7 +2642,7 @@ mod tests {
         );
         assert_eq!(
             srv_cost,
-            QuicMemoryBudget::connection_cost(20_971_520, 10_000_000)
+            QuicMemoryBudget::connection_cost(20_971_520, 10_485_760)
                 + if prepared.plan.udp_relay() {
                     2 * 1_048_576
                 } else {
@@ -2686,7 +2681,7 @@ mod tests {
             general_quic: NativeQuicGeneralPlan::default(),
             limits: GeneralQuicLimits::default(),
             window_defaults: QuicWindowDefaults::client(),
-            default_send_window: 10_000_000,
+            default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
             max_concurrent_bidi_streams: Some(64),
             max_concurrent_uni_streams: Some(64),
             congestion_override: None,

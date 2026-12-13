@@ -287,6 +287,7 @@ pub struct PlatformNetwork {
     connect_timeout: Option<Duration>,
     handshake_timeout: Option<Duration>,
     log_runtime: Option<Arc<crate::LogRuntime>>,
+    outbound_tag: Option<Arc<str>>,
 }
 
 impl PlatformNetwork {
@@ -311,6 +312,7 @@ impl PlatformNetwork {
             connect_timeout: None,
             handshake_timeout: None,
             log_runtime: None,
+            outbound_tag: None,
             inner: Arc::new(PlatformNetworkInner {
                 policy,
                 explicit_allow_all: std::any::TypeId::of::<P>()
@@ -497,6 +499,17 @@ impl PlatformNetwork {
     }
 
     #[must_use]
+    pub fn with_outbound_tag(mut self, tag: &str) -> Self {
+        self.outbound_tag = Some(Arc::from(tag));
+        self
+    }
+
+    #[must_use]
+    pub fn outbound_tag(&self) -> &str {
+        self.outbound_tag.as_deref().unwrap_or("<unnamed>")
+    }
+
+    #[must_use]
     pub fn with_log_runtime(mut self, log_runtime: Option<Arc<crate::LogRuntime>>) -> Self {
         self.log_runtime = log_runtime;
         self
@@ -642,6 +655,7 @@ impl PlatformNetwork {
         rebuilt.connect_timeout = self.connect_timeout;
         rebuilt.handshake_timeout = self.handshake_timeout;
         rebuilt.log_runtime = self.log_runtime;
+        rebuilt.outbound_tag = self.outbound_tag;
         rebuilt
     }
 

@@ -56,7 +56,7 @@ use crate::ntp_sync::{NtpClock, system_now_unix_ms};
 use crate::platform_network::PreparedUdpSocket;
 use crate::quic_shared::{
     HopDialFn, HoppingUdpSocket, QuicMemoryBudget, QuicTransportSpec,
-    QuicWindowDefaults, build_transport_config, sample_hop_destination,
+    QuicWindowDefaults, build_transport_windows, sample_hop_destination,
 };
 use crate::raw_tls_config::{cert_not_after_unix_secs, load_client_identity};
 use crate::rule_set_fetcher::{
@@ -75,9 +75,7 @@ use crate::vless_raw_state::{
 };
 use crate::{CoreVlessClientConfig, PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
 
-const DEFAULT_DATAGRAM_BUFFER_BYTES: usize = 1_048_576;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_SEND_WINDOW: u64 = 10_000_000;
 
 type UdpSessionTable = Arc<Mutex<HashMap<u32, mpsc::Sender<(String, Vec<u8>)>>>>;
 
@@ -500,7 +498,7 @@ impl Hysteria2OutboundEndpoint {
         let initial_strategy = initial_client_strategy(&self.inner.plan);
         let q = self.inner.plan.quic();
         let (factory, cc_handle) = SwitchableCongestionFactory::new(initial_strategy);
-        let (mut transport, cost) = build_transport_config(&QuicTransportSpec {
+        let (mut transport, windows) = build_transport_windows(&QuicTransportSpec {
             congestion: &self.inner.plan.congestion(),
             windows: q.windows,
             max_idle_timeout: Duration::from_secs(u64::from(q.max_idle_timeout_secs.get())),
@@ -512,24 +510,25 @@ impl Hysteria2OutboundEndpoint {
             general_quic: self.inner.general_quic,
             limits: self.inner.quic_limits,
             window_defaults: QuicWindowDefaults::client(),
-            default_send_window: DEFAULT_SEND_WINDOW,
+            default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
             max_concurrent_bidi_streams: Some(q.max_incoming_streams),
             max_concurrent_uni_streams: Some(64),
             congestion_override: Some(factory),
         });
+        // Match Quinn's transport-or-crypto decision before reserving and resolving ECH.
         let chrome_parrot = self.inner.plan.tls().fingerprint
-            == Some(weneed_config_adapter::BrowserFingerprint::Chrome133);
-        if chrome_parrot {
-            transport.chrome_parrot(true);
-        }
+            == Some(weneed_config_adapter::BrowserFingerprint::Chrome133)
+            || self.inner.base_tls_config.client_hello_profile()
+                == Some(rustls::client::ClientHelloProfile::Chrome133);
+        transport.chrome_parrot(chrome_parrot);
         let cost = crate::vless_quic::configure_datagram_budget(
-            &mut transport,
-            cost,
-            DEFAULT_DATAGRAM_BUFFER_BYTES,
+            &mut transport, windows, self.inner.plan.datagram_queues(),
         );
         let transport = Arc::new(transport);
 
-        resources.reserve_window(&self.inner.memory_budget, cost).await?;
+        resources.reserve_window(
+            &self.inner.memory_budget, cost, "hysteria2", self.inner.platform.outbound_tag(),
+        ).await?;
 
         let ech_attempt = match &self.inner.ech {
             Some(ech) => Some(
@@ -1296,7 +1295,7 @@ impl Hysteria2OutboundEndpoint {
         let session = self
             .get_or_connect(deadline, cancel, scope)
             .await
-            .map_err(|_| TunUdpError::Wire)?;
+            .map_err(TunUdpError::from_carrier_failure)?;
         if !session.server_udp_enabled {
             return Err(TunUdpError::Unsupported);
         }

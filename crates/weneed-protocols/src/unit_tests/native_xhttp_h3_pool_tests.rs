@@ -490,7 +490,7 @@ async fn exercise_h3_replacement(tight: bool) {
         .await
         .unwrap();
     let cost = budget.used_bytes();
-    assert!(cost > 0);
+    assert_eq!(cost, 31_457_280);
     if tight {
         budget.set_limit_bytes(cost);
     }
@@ -506,6 +506,8 @@ async fn exercise_h3_replacement(tight: bool) {
     assert_ne!(first, second);
     if tight {
         assert!(budget.used_bytes() <= cost);
+        assert_eq!(budget.snapshot().peak_used_bytes, cost);
+        assert_eq!(budget.snapshot().rejected_total, 0);
     }
     client.shutdown().await;
     assert_eq!(budget.used_bytes(), 0);

@@ -868,7 +868,9 @@ impl Acceptor {
         drop(tls_permit);
         let _memory_guard = match &self.resource_budgets {
             Some(budgets) => {
-                let Some(guard) = budgets.quic_memory.try_reserve(self.memory_cost) else {
+                let Some(guard) = budgets.quic_memory.admit_inbound(
+                    self.memory_cost, "quic", self.listener_budget.as_deref(),
+                ) else {
                     connection.close(quinn::VarInt::from_u32(1), b"quic memory limit");
                     return;
                 };

@@ -42,6 +42,7 @@ pub(super) struct PreparedSyncListeners {
 
 /// Pure validated Core plan with one remaining start attempt.
 pub struct PreparedCorePlan {
+    pub(super) quic_diagnostics: Vec<(weneed_config_adapter::NativeLogLevel, String)>,
     pub(super) network_notifications: Option<Arc<dyn crate::NetworkChangeSource>>,
     pub(super) listeners: Option<PreparedSyncListeners>,
     pub(super) local_addrs: Box<[SocketAddr]>,
@@ -112,6 +113,12 @@ pub struct PreparedCorePlan {
 }
 
 impl PreparedCorePlan {
+    /// Non-fatal QUIC capacity diagnostics available before starting listeners.
+    #[must_use]
+    pub fn quic_capacity_diagnostics(&self) -> &[(weneed_config_adapter::NativeLogLevel, String)] {
+        &self.quic_diagnostics
+    }
+
     pub(super) fn new_empty(
         platform: PlatformNetwork,
         policy: CoreHostPolicy,
@@ -148,6 +155,7 @@ impl PreparedCorePlan {
             ntp_clock: None,
             ntp_sync: None,
             route_mode: None,
+            quic_diagnostics: Vec::new(),
             log_runtime: None,
             api_server: None,
             system_proxy: None,
@@ -447,6 +455,7 @@ impl PreparedCorePlan {
                 CoreStartFailure::StartupTimeout { timeout },
             ));
         }
+        let logger = owned.log_runtime.clone();
         let supervisor_start = match spawn_core_supervisor(&self.shared, owned, spawner) {
             Ok(started) => started,
             Err(error) => {
@@ -457,6 +466,13 @@ impl PreparedCorePlan {
         self.shared.install_supervisor(supervisor_start.handle);
         self.shared.publish_running();
         supervisor_start.gate.release();
+        if let Some(log) = logger {
+            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            self.shared.resource_budgets.quic_memory.set_logger(&log);
+            for (level, message) in &self.quic_diagnostics {
+                log.emit_runtime(*level, "quic.memory", message);
+            }
+        }
         Ok(CoreInstance {
             shared: Arc::clone(&self.shared),
             local_addrs: self.local_addrs.clone(),

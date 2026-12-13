@@ -174,9 +174,12 @@ fn native_h3_transport_config_fallback_writes_effective_quic_windows() {
     );
     assert_eq!(
         default_cost,
-        crate::quic_shared::QuicMemoryBudget::connection_cost(20_971_520, 10_000_000)
+        crate::quic_shared::QuicMemoryBudget::connection_cost(20_971_520, 10_485_760)
     );
     let default_debug = format!("{default_transport:?}");
+    assert!(default_debug.contains("send_window: 10485760"), "{default_debug}");
+    assert!(default_debug.contains("datagram_receive_buffer_size: None"), "{default_debug}");
+    assert!(default_debug.contains("datagram_send_buffer_size: 0"), "{default_debug}");
     assert!(default_debug.contains("stream_receive_window: 8388608"), "{default_debug}");
     assert!(
         default_debug.contains("max_stream_receive_window: Some(8388608)"),

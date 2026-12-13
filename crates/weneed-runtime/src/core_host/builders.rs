@@ -402,7 +402,14 @@ where
     /// # Errors
     ///
     /// Returns the first stable capability/reference/resource failure.
-    pub fn prepare(mut self) -> Result<PreparedCorePlan, CorePrepareError> {
+    pub fn prepare(self) -> Result<PreparedCorePlan, CorePrepareError> {
+        let diagnostics = self.config.quic_capacity_diagnostics();
+        let mut plan = self.prepare_inner()?;
+        plan.quic_diagnostics = diagnostics;
+        Ok(plan)
+    }
+
+    fn prepare_inner(mut self) -> Result<PreparedCorePlan, CorePrepareError> {
         crate::protocols_runtime_bridge::ensure_protocols_runtime_hooks_installed();
         let _budget_scope = crate::connection_budget::enter_resource_budget_scope(
             crate::connection_budget::current_or_new_resource_budgets(&self.config),
@@ -736,7 +743,14 @@ where
     /// # Errors
     ///
     /// Returns the first stable capability/reference/resource failure.
-    pub fn prepare(mut self) -> Result<PreparedCorePlan, CorePrepareError> {
+    pub fn prepare(self) -> Result<PreparedCorePlan, CorePrepareError> {
+        let diagnostics = self.config.quic_capacity_diagnostics();
+        let mut plan = self.prepare_inner()?;
+        plan.quic_diagnostics = diagnostics;
+        Ok(plan)
+    }
+
+    fn prepare_inner(mut self) -> Result<PreparedCorePlan, CorePrepareError> {
         crate::protocols_runtime_bridge::ensure_protocols_runtime_hooks_installed();
         let _budget_scope = crate::connection_budget::enter_resource_budget_scope(
             crate::connection_budget::current_or_new_resource_budgets(&self.config),

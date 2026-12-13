@@ -77,6 +77,18 @@ enum Protocol {
 }
 
 impl Protocol {
+    const fn label(self) -> &'static str {
+        match self {
+            #[cfg(feature = "transport-quic")]
+            Self::Vless => "quic",
+            #[cfg(feature = "transport-xhttp-h3")]
+            Self::Http3 => "xhttp-h3",
+            Self::Doq => "doq",
+            #[cfg(feature = "transport-xhttp-h3")]
+            Self::Doh3 => "doh3",
+        }
+    }
+
     const fn close_code(self) -> u32 {
         match self {
             #[cfg(feature = "transport-xhttp-h3")]
@@ -190,6 +202,7 @@ struct CapacityRequest {
     retry: Option<Box<crate::ech_client::PreparedAttempt>>,
     previous: Option<oneshot::Receiver<()>>,
     wait_window: Option<oneshot::Receiver<()>>,
+    denied: Option<weneed_platform_net::quic_memory_budget::QuicMemoryDenial>,
     tried_handoff: bool,
 }
 
@@ -645,19 +658,19 @@ impl ClientRegistry {
         request: &mut CapacityRequest,
     ) -> Result<crate::quic_shared::QuicMemoryGuard, VlessRawFailure> {
         let previous = request.previous.take();
-        if let Some(guard) = self.memory_budget.try_reserve(cost) {
-            return Ok(guard);
-        }
+        let mut denial = match self.memory_budget.reserve(cost) {
+            Ok(guard) => return Ok(guard),
+            Err(denied) => denied,
+        };
         // Only a retry of the same dial can own this receipt. The predecessor
         // reserved exactly the same allowance. Never queue behind other users
         // or wait for a limit increase after a live configuration change.
         if let Some(mut released) = previous {
             match released.try_recv() {
-                Ok(()) => {
-                    if let Some(guard) = self.memory_budget.try_reserve(cost) {
-                        return Ok(guard);
-                    }
-                }
+                Ok(()) => match self.memory_budget.reserve(cost) {
+                    Ok(guard) => return Ok(guard),
+                    Err(denied) => denial = denied,
+                },
                 Err(oneshot::error::TryRecvError::Empty)
                     if cost.max(1) <= self.memory_budget.limit_bytes()
                         && self.memory_budget.used_bytes() <= self.memory_budget.limit_bytes() =>
@@ -667,10 +680,8 @@ impl ClientRegistry {
                 Err(_) => {}
             }
         }
-        Err(VlessRawFailure::io(
-            Phase::Connect,
-            &io::Error::other("QUIC memory limit exceeded"),
-        ))
+        request.denied = Some(denial);
+        Err(failure(Phase::Connect, Kind::Platform(PlatformNetworkError::QuicMemoryLimit)))
     }
 
     // A hint for choosing between reuse and opening a transport. The atomic
@@ -1838,20 +1849,9 @@ impl Client {
             gso: quic.gso && plan.gso(),
             ..quic
         };
-        let (mut transport_cfg, mut memory_cost) =
+        let (mut transport_cfg, window_cost) =
             super::transport_config_with_quic_plan(false, plan, effective_quic, limits, 0);
-        if chrome_parrot {
-            transport_cfg.chrome_parrot(true);
-            let eff_send = if limits.send_window_bytes != 0 {
-                super::DEFAULT_VLESS_QUIC_SEND_WINDOW.min(limits.send_window_bytes)
-            } else {
-                super::DEFAULT_VLESS_QUIC_SEND_WINDOW
-            };
-            memory_cost = crate::quic_shared::QuicMemoryBudget::connection_cost(
-                weneed_config_adapter::CHROME_PARROT_CONN_RECEIVE_WINDOW,
-                eff_send,
-            );
-        }
+        transport_cfg.chrome_parrot(chrome_parrot);
         let transport = Arc::new(transport_cfg);
         let quic_ech = ech.map(|prepared_ech| QuicEchConfig {
             prepared_ech,
@@ -1863,6 +1863,12 @@ impl Client {
             .map_err(|_| tls_error(RawTlsConfigError::TlsConfiguration))?;
         let mut config = quinn::ClientConfig::new(Arc::new(config));
         config.transport_config(transport);
+        let memory_cost = if config.is_chrome_parrot() {
+            plan.windows().proxy_windows(false, limits)
+                .reservation(true, weneed_config_adapter::QuicDatagrams::Disabled)
+        } else {
+            window_cost
+        };
         Ok(Self {
             config,
             name: tls.server_name().to_owned(),
@@ -2176,6 +2182,7 @@ impl Client {
             {
                 drop(parents);
                 registry.tasks.counters.retirement_waits.fetch_add(1, Relaxed);
+                registry.memory_budget.record_wait();
                 // during_establishment bounds this wait by the original dial
                 // deadline, cancellation, scope invalidation and shutdown.
                 released
@@ -2183,6 +2190,16 @@ impl Client {
                     .map_err(|_| failure(Phase::Connect, Kind::Cancelled))?;
                 parents = self.parent_list().lock().await;
             } else {
+                // A matching handoff, ECH retry or xmux fallback can recover a failed
+                // reservation. Count only a terminal failure of this admission.
+                if let Err(error) = &result
+                    && error.kind == Kind::Platform(PlatformNetworkError::QuicMemoryLimit)
+                    && let Some(denial) = request.denied
+                {
+                    registry.memory_budget.record_rejection(
+                        denial, self.protocol.label(), "client", dial.platform.outbound_tag(),
+                    );
+                }
                 return result.map(|slot| (slot, parents));
             }
         }
@@ -2267,7 +2284,8 @@ impl Client {
                 Ok(parent) => return Self::publish_h3_parent(parents, &parent, admission),
                 Err(error)
                     if matches!(error.kind, Kind::Io(io::ErrorKind::WouldBlock)
-                        | Kind::Platform(PlatformNetworkError::OutboundSocketLimit))
+                        | Kind::Platform(PlatformNetworkError::OutboundSocketLimit
+                            | PlatformNetworkError::QuicMemoryLimit))
                         && !reusable.is_empty() => {}
                 Err(error) => return Err(error),
             }
@@ -2408,14 +2426,7 @@ impl PreparedDnsQuic {
             Arc::make_mut(&mut tls_config).resumption = rustls::client::Resumption::disabled();
         }
         let ech = crate::ech_client::PreparedClientEch::prepare_raw(tls, None, true, true)?;
-        let resolved = weneed_config_adapter::NativeQuicWindowPlan::default().resolve_windows(
-            weneed_config_adapter::DEFAULT_QUIC_DNS_CLIENT_STREAM_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_DNS_CLIENT_STREAM_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_DOQ_CLIENT_CONN_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_DOQ_CLIENT_CONN_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_DOQ_CLIENT_SEND_WINDOW,
-            limits,
-        );
+        let resolved = weneed_config_adapter::EffectiveQuicWindows::dns(true, false, limits);
         let mut transport = quinn::TransportConfig::default();
         // One stream of each type lets the supervisor detect a peer protocol violation.
         transport
@@ -2429,15 +2440,7 @@ impl PreparedDnsQuic {
             .datagram_receive_buffer_size(None)
             .datagram_send_buffer_size(0)
             .enable_segmentation_offload(quic.gso);
-        let memory_cost = if chrome_parrot {
-            transport.chrome_parrot(true);
-            crate::quic_shared::QuicMemoryBudget::connection_cost(
-                weneed_config_adapter::CHROME_PARROT_CONN_RECEIVE_WINDOW,
-                resolved.send,
-            )
-        } else {
-            crate::quic_shared::QuicMemoryBudget::connection_cost(resolved.max_conn, resolved.send)
-        };
+        transport.chrome_parrot(chrome_parrot);
         let transport = Arc::new(transport);
         let quic_ech = ech.map(|prepared_ech| QuicEchConfig {
             prepared_ech,
@@ -2449,6 +2452,9 @@ impl PreparedDnsQuic {
             QuicClientConfig::try_from(tls_config).map_err(|_| RawTlsConfigError::TlsConfiguration)?;
         let mut config = quinn::ClientConfig::new(Arc::new(config));
         config.transport_config(transport);
+        let memory_cost = resolved.reservation(
+            config.is_chrome_parrot(), weneed_config_adapter::QuicDatagrams::Disabled,
+        );
         Ok(Self {
             config,
             name: tls.server_name().to_owned(),
@@ -2513,14 +2519,7 @@ impl PreparedDnsQuic {
             tls_mut.enable_early_data = false;
         }
         let ech = crate::ech_client::PreparedClientEch::prepare_raw(tls, None, true, false)?;
-        let resolved = weneed_config_adapter::NativeQuicWindowPlan::default().resolve_windows(
-            weneed_config_adapter::DEFAULT_QUIC_DNS_CLIENT_STREAM_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_DNS_CLIENT_STREAM_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_DOH3_CLIENT_CONN_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_DOH3_CLIENT_CONN_RECEIVE_WINDOW,
-            weneed_config_adapter::DEFAULT_QUIC_DOH3_CLIENT_SEND_WINDOW,
-            limits,
-        );
+        let resolved = weneed_config_adapter::EffectiveQuicWindows::dns(false, false, limits);
         let mut transport = quinn::TransportConfig::default();
         transport
             .stream_receive_window(super::clamp_quic_varint(resolved.init_stream))
@@ -2528,16 +2527,10 @@ impl PreparedDnsQuic {
             .receive_window(super::clamp_quic_varint(resolved.init_conn))
             .max_receive_window(super::clamp_quic_varint(resolved.max_conn))
             .send_window(resolved.send)
+            .datagram_receive_buffer_size(None)
+            .datagram_send_buffer_size(0)
             .enable_segmentation_offload(quic.gso);
-        let memory_cost = if chrome_parrot {
-            transport.chrome_parrot(true);
-            crate::quic_shared::QuicMemoryBudget::connection_cost(
-                weneed_config_adapter::CHROME_PARROT_CONN_RECEIVE_WINDOW,
-                resolved.send,
-            )
-        } else {
-            crate::quic_shared::QuicMemoryBudget::connection_cost(resolved.max_conn, resolved.send)
-        };
+        transport.chrome_parrot(chrome_parrot);
         let transport = Arc::new(transport);
         let quic_ech = ech.map(|prepared_ech| QuicEchConfig {
             prepared_ech,
@@ -2549,6 +2542,9 @@ impl PreparedDnsQuic {
             weneed_h3_transport::tls::client_config_from_tls(Arc::unwrap_or_clone(tls_config))
                 .map_err(|_| RawTlsConfigError::TlsConfiguration)?;
         config.transport_config(transport);
+        let memory_cost = resolved.reservation(
+            config.is_chrome_parrot(), weneed_config_adapter::QuicDatagrams::Disabled,
+        );
         Ok(Self {
             config,
             name: tls.server_name().to_owned(),

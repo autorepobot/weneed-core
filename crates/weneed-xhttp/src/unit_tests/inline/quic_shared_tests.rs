@@ -455,7 +455,7 @@ fn build_transport_config_applies_server_autotune_vs_client_fixed_and_max_conn_b
         general_quic: NativeQuicGeneralPlan::default(),
         limits: GeneralQuicLimits::default(),
         window_defaults: QuicWindowDefaults::server(),
-        default_send_window: 10_000_000,
+        default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
         max_concurrent_bidi_streams: Some(128),
         max_concurrent_uni_streams: Some(64),
         congestion_override: None,
@@ -479,7 +479,7 @@ fn build_transport_config_applies_server_autotune_vs_client_fixed_and_max_conn_b
     );
     assert_eq!(
         srv_cost,
-        QuicMemoryBudget::connection_cost(20_971_520, 10_000_000),
+        QuicMemoryBudget::connection_cost(20_971_520, 10_485_760),
         "memory budget must reserve worst-case max_conn upper bound"
     );
 
@@ -495,7 +495,7 @@ fn build_transport_config_applies_server_autotune_vs_client_fixed_and_max_conn_b
         general_quic: NativeQuicGeneralPlan::default(),
         limits: GeneralQuicLimits::default(),
         window_defaults: QuicWindowDefaults::client(),
-        default_send_window: 10_000_000,
+        default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
         max_concurrent_bidi_streams: Some(128),
         max_concurrent_uni_streams: Some(64),
         congestion_override: None,
@@ -519,7 +519,7 @@ fn build_transport_config_applies_server_autotune_vs_client_fixed_and_max_conn_b
     );
     assert_eq!(
         cli_cost,
-        QuicMemoryBudget::connection_cost(20_971_520, 10_000_000)
+        QuicMemoryBudget::connection_cost(20_971_520, 10_485_760)
     );
 
     // 3. Global limits clamp max_stream / max_conn / send while preserving server init windows below cap.
@@ -539,7 +539,7 @@ fn build_transport_config_applies_server_autotune_vs_client_fixed_and_max_conn_b
             send_window_bytes: 4_194_304,
         },
         window_defaults: QuicWindowDefaults::server(),
-        default_send_window: 10_000_000,
+        default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
         max_concurrent_bidi_streams: None,
         max_concurrent_uni_streams: None,
         congestion_override: None,
@@ -570,7 +570,7 @@ fn build_transport_config_applies_server_autotune_vs_client_fixed_and_max_conn_b
         general_quic: NativeQuicGeneralPlan::default(),
         limits: GeneralQuicLimits::default(),
         window_defaults: QuicWindowDefaults::client(),
-        default_send_window: 10_000_000,
+        default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
         max_concurrent_bidi_streams: None,
         max_concurrent_uni_streams: None,
         congestion_override: None,
@@ -621,7 +621,7 @@ fn encode_idle_timeout_rounds_positive_fractions_up_and_preserves_zero_and_bound
             general_quic: NativeQuicGeneralPlan::default(),
             limits: GeneralQuicLimits::default(),
             window_defaults: QuicWindowDefaults::client(),
-            default_send_window: 10_000_000,
+            default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
             max_concurrent_bidi_streams: None,
             max_concurrent_uni_streams: None,
             congestion_override: None,

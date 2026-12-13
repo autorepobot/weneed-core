@@ -140,20 +140,12 @@ impl Options {
     }
 
     fn connection_memory_cost(&self) -> u64 {
-        let defaults = crate::quic_shared::QuicWindowDefaults::server();
         let windows = self.plan.native_quic().map_or_else(
             weneed_config_adapter::NativeQuicWindowPlan::default,
             |nq| nq.windows,
         );
-        let resolved = windows.resolve_windows(
-            defaults.init_stream,
-            defaults.max_stream,
-            defaults.init_conn,
-            defaults.max_conn,
-            10_000_000,
-            self.quic_limits,
-        );
-        crate::quic_shared::QuicMemoryBudget::connection_cost(resolved.max_conn, resolved.send)
+        windows.proxy_windows(true, self.quic_limits)
+            .reservation(false, weneed_config_adapter::QuicDatagrams::Disabled)
     }
 
     /// Builds the Quinn QUIC server configuration from `tls` and these listener options.
@@ -178,7 +170,7 @@ impl Options {
                     general_quic: self.quic,
                     limits: self.quic_limits,
                     window_defaults: crate::quic_shared::QuicWindowDefaults::server(),
-                    default_send_window: 10_000_000,
+                    default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
                     max_concurrent_bidi_streams: Some(self.max_requests_per_connection()),
                     max_concurrent_uni_streams: None,
                     congestion_override: None,
@@ -186,15 +178,8 @@ impl Options {
             );
             quinn.transport_config(Arc::new(transport));
         } else {
-            let defaults = crate::quic_shared::QuicWindowDefaults::server();
-            let resolved = weneed_config_adapter::NativeQuicWindowPlan::default().resolve_windows(
-                defaults.init_stream,
-                defaults.max_stream,
-                defaults.init_conn,
-                defaults.max_conn,
-                10_000_000,
-                self.quic_limits,
-            );
+            let resolved = weneed_config_adapter::NativeQuicWindowPlan::default()
+                .proxy_windows(true, self.quic_limits);
             let clamp_vi = |v: u64| {
                 weneed_h3_transport::quinn::VarInt::try_from(
                     v.min(weneed_h3_transport::quinn::VarInt::MAX.into_inner()),
@@ -202,6 +187,7 @@ impl Options {
                 .unwrap_or(weneed_h3_transport::quinn::VarInt::MAX)
             };
             let mut transport = weneed_h3_transport::quinn::TransportConfig::default();
+            transport.datagram_receive_buffer_size(None).datagram_send_buffer_size(0);
             if self.plan.native().is_some() {
                 transport.max_concurrent_bidi_streams(weneed_h3_transport::quinn::VarInt::from_u32(
                     self.max_requests_per_connection(),

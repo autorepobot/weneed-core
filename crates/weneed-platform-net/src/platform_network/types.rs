@@ -473,6 +473,8 @@ pub enum PlatformNetworkError {
     Cancelled,
     DeadlineExceeded,
     OutboundSocketLimit,
+    /// The configured QUIC buffer reservation budget cannot admit this connection.
+    QuicMemoryLimit,
     Create { kind: PlatformIoErrorKind },
     PolicyDenied { reason: PlatformPolicyError },
     PolicyPanicked,
@@ -480,6 +482,14 @@ pub enum PlatformNetworkError {
     Connect { kind: PlatformIoErrorKind },
     Wait { kind: PlatformIoErrorKind },
     Finalize { kind: PlatformIoErrorKind },
+}
+
+impl PlatformNetworkError {
+    /// Local capacity limits say nothing about the remote peer's health.
+    #[must_use]
+    pub const fn is_local_limit(self) -> bool {
+        matches!(self, Self::OutboundSocketLimit | Self::QuicMemoryLimit)
+    }
 }
 
 impl fmt::Display for PlatformNetworkError {
@@ -509,6 +519,7 @@ impl fmt::Display for PlatformNetworkError {
                 formatter.write_str("platform network attempt deadline exceeded")
             }
             Self::OutboundSocketLimit => formatter.write_str("core outbound socket limit reached"),
+            Self::QuicMemoryLimit => formatter.write_str("core QUIC memory reservation limit reached"),
             Self::Create { kind } => write!(formatter, "platform socket create failed: {kind:?}"),
             Self::PolicyDenied { reason } => reason.fmt(formatter),
             Self::PolicyPanicked => formatter.write_str("platform socket policy panicked"),
@@ -538,6 +549,7 @@ impl Error for PlatformNetworkError {
             | Self::Cancelled
             | Self::DeadlineExceeded
             | Self::OutboundSocketLimit
+            | Self::QuicMemoryLimit
             | Self::Create { .. }
             | Self::PolicyPanicked
             | Self::Bind { .. }
@@ -639,6 +651,7 @@ pub(super) fn failure_category(error: PlatformNetworkError) -> &'static str {
         PlatformNetworkError::Cancelled => "cancelled",
         PlatformNetworkError::DeadlineExceeded => "deadline_exceeded",
         PlatformNetworkError::OutboundSocketLimit => "outbound_socket_limit",
+        PlatformNetworkError::QuicMemoryLimit => "quic_memory_limit",
         PlatformNetworkError::Create { kind } => io_category!("create", kind),
         PlatformNetworkError::PolicyDenied {
             reason: PlatformPolicyError::Denied,

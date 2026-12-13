@@ -97,17 +97,20 @@ impl SessionResources {
         &self,
         budget: &Arc<QuicMemoryBudget>,
         cost: u64,
+        protocol: &str,
+        tag: &str,
     ) -> Result<(), Failure> {
         let counters = &self.aux.counters;
         // Attempt::publish bounds this one wait by the existing deadline,
         // stop token, caller lifetime and cancellation. Hits bypass it.
         if let Some(released) = self.windows.claim(budget, counters, cost, &()) {
             counters.retirement_waits.fetch_add(1, Relaxed);
+            budget.record_wait();
             released.await.map_err(|_| failure(Kind::Cancelled))?;
         }
         let guard = budget
-            .try_reserve(cost)
-            .ok_or_else(|| failure(Kind::Cancelled))?;
+            .admit(cost, protocol, "client", tag)
+            .ok_or_else(|| failure(Kind::Platform(crate::PlatformNetworkError::QuicMemoryLimit)))?;
         self.window.set(guard).map_err(|_| failure(Kind::Internal))?;
         if let Some(source) = self.windows.source(budget, counters, cost, || ()) {
             *self.window_source() = Some(source);

@@ -22,6 +22,7 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct ConnectionBudget {
     limit: AtomicU32,
     occupied: AtomicU32,
+    listener_tag: Option<Box<str>>,
     #[cfg(feature = "transport-xhttp")]
     released: tokio::sync::Notify,
 }
@@ -29,9 +30,19 @@ pub struct ConnectionBudget {
 impl ConnectionBudget {
     #[must_use]
     pub fn new(limit: u32) -> Arc<Self> {
+        Self::for_listener(limit, None)
+    }
+
+    #[must_use]
+    pub fn listener_tag(&self) -> &str {
+        self.listener_tag.as_deref().unwrap_or("<unnamed>")
+    }
+
+    fn for_listener(limit: u32, listener_tag: Option<Box<str>>) -> Arc<Self> {
         Arc::new(Self {
             limit: AtomicU32::new(limit),
             occupied: AtomicU32::new(0),
+            listener_tag,
             #[cfg(feature = "transport-xhttp")]
             released: tokio::sync::Notify::new(),
         })
@@ -456,7 +467,15 @@ impl CoreResourceBudgets {
     /// Creates a per-outer-physical-inbound session budget initialized from `maxInboundConnections`.
     #[must_use]
     pub fn new_inbound_listener_budget(&self) -> Arc<ConnectionBudget> {
-        let budget = ConnectionBudget::new(self.max_inbound_per_listener.load(Ordering::Acquire));
+        self.new_inbound_listener_budget_for(None)
+    }
+
+    #[must_use]
+    pub fn new_inbound_listener_budget_for(&self, tag: Option<&str>) -> Arc<ConnectionBudget> {
+        let budget = ConnectionBudget::for_listener(
+            self.max_inbound_per_listener.load(Ordering::Acquire),
+            tag.map(Into::into),
+        );
         let mut list = lock_recover(&self.per_inbound_listeners);
         list.retain(|weak| weak.strong_count() > 0);
         list.push(Arc::downgrade(&budget));

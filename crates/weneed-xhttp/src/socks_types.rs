@@ -473,6 +473,7 @@ const fn platform_reply(error: PlatformNetworkError) -> SocksReplyCode {
         | PlatformNetworkError::NetworkAdmission(_)
         | PlatformNetworkError::Cancelled
         | PlatformNetworkError::OutboundSocketLimit
+        | PlatformNetworkError::QuicMemoryLimit
         | PlatformNetworkError::PolicyPanicked => SocksReplyCode::GeneralFailure,
     }
 }

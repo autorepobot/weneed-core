@@ -101,6 +101,7 @@ fn h3_transport_config_with(
     quic: weneed_config_adapter::NativeQuicGeneralPlan,
 ) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
+    transport.datagram_receive_buffer_size(None).datagram_send_buffer_size(0);
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(H3_MAX_CONCURRENT_BIDI_STREAMS));
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(H3_MAX_CONCURRENT_UNI_STREAMS));
     if let Ok(idle) = quinn::IdleTimeout::try_from(H3_MAX_IDLE_TIMEOUT) {
@@ -120,15 +121,8 @@ pub fn native_h3_transport_config(
 ) -> (quinn::TransportConfig, u64) {
     let Some(nq) = xhttp.native_quic() else {
         let mut t = h3_transport_config_with(quic);
-        let defaults = crate::quic_shared::QuicWindowDefaults::client();
-        let resolved = weneed_config_adapter::NativeQuicWindowPlan::default().resolve_windows(
-            defaults.init_stream,
-            defaults.max_stream,
-            defaults.init_conn,
-            defaults.max_conn,
-            10_000_000,
-            limits,
-        );
+        let resolved = weneed_config_adapter::NativeQuicWindowPlan::default()
+            .proxy_windows(false, limits);
         let clamp_vi = |v: u64| {
             quinn::VarInt::try_from(v.min(quinn::VarInt::MAX.into_inner()))
                 .unwrap_or(quinn::VarInt::MAX)
@@ -163,7 +157,7 @@ pub fn native_h3_transport_config(
         general_quic: quic,
         limits,
         window_defaults: crate::quic_shared::QuicWindowDefaults::client(),
-        default_send_window: 10_000_000,
+        default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
         max_concurrent_bidi_streams: Some(H3_MAX_CONCURRENT_BIDI_STREAMS),
         max_concurrent_uni_streams: Some(H3_MAX_CONCURRENT_UNI_STREAMS),
         congestion_override: None,

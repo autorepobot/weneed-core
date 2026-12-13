@@ -420,6 +420,13 @@ impl ExecutionView {
             server.routing_table,
             server.detour_index,
         );
+        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+        if server.transport.over_quic()
+            && let Some(native) = &self.plan.native
+            && let Some(tag) = native.plan.get_resolver_tag(server_index)
+        {
+            view.platform = view.platform.with_outbound_tag(tag);
+        }
         Ok(ApplicationCandidateWork {
             view,
             server_index,

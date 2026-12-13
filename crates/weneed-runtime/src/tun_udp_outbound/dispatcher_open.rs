@@ -1692,14 +1692,7 @@ pub(super) async fn open_vless(
 }
 
 pub(super) fn map_carrier_failure(failure: crate::vless_raw_state::VlessRawFailure) -> TunUdpError {
-    match failure.kind {
-        crate::VlessRawFailureKind::Cancelled => TunUdpError::Dispatch(TcpDispatchError::Cancelled),
-        crate::VlessRawFailureKind::Deadline => {
-            TunUdpError::Dispatch(TcpDispatchError::DeadlineExceeded)
-        }
-        crate::VlessRawFailureKind::Platform(error) => TunUdpError::Platform(error),
-        _ => TunUdpError::Wire,
-    }
+    TunUdpError::from_carrier_failure(failure)
 }
 
 pub(super) async fn open_trojan(

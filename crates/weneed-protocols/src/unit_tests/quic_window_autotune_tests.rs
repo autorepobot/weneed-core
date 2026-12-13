@@ -265,7 +265,7 @@ async fn xhttp_h3_server_quinn_config_advertises_init_and_completes_multi_mb_tra
     );
     assert_eq!(
         cli_cost,
-        crate::quic_shared::QuicMemoryBudget::connection_cost(20_971_520, 10_000_000)
+        crate::quic_shared::QuicMemoryBudget::connection_cost(20_971_520, 10_485_760)
     );
     let mut cli_cfg = weneed_h3_transport::tls::client_config_from_tls(client_tls_h3(
         pki.roots.clone(),
@@ -358,14 +358,14 @@ async fn live_loopback_server_autotune_grows_init_to_max_without_stalling() {
         general_quic: NativeQuicGeneralPlan::default(),
         limits: GeneralQuicLimits::default(),
         window_defaults: QuicWindowDefaults::server(),
-        default_send_window: 10_000_000,
+        default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
         max_concurrent_bidi_streams: Some(64),
         max_concurrent_uni_streams: Some(64),
         congestion_override: None,
     });
     assert_eq!(
         srv_cost,
-        crate::quic_shared::QuicMemoryBudget::connection_cost(MAX_CONN, 10_000_000)
+        crate::quic_shared::QuicMemoryBudget::connection_cost(MAX_CONN, 10_485_760)
     );
 
     let quic_srv =
@@ -390,7 +390,7 @@ async fn live_loopback_server_autotune_grows_init_to_max_without_stalling() {
         general_quic: NativeQuicGeneralPlan::default(),
         limits: GeneralQuicLimits::default(),
         window_defaults: QuicWindowDefaults::client(),
-        default_send_window: 10_000_000,
+        default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
         max_concurrent_bidi_streams: Some(64),
         max_concurrent_uni_streams: Some(64),
         congestion_override: None,
@@ -484,7 +484,7 @@ async fn live_loopback_chrome_parrot_client_locks_6m_15m_fixed_even_with_overrid
         general_quic: NativeQuicGeneralPlan::default(),
         limits: GeneralQuicLimits::default(),
         window_defaults: QuicWindowDefaults::server(),
-        default_send_window: 10_000_000,
+        default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
         max_concurrent_bidi_streams: Some(64),
         max_concurrent_uni_streams: Some(64),
         congestion_override: None,
@@ -514,7 +514,7 @@ async fn live_loopback_chrome_parrot_client_locks_6m_15m_fixed_even_with_overrid
         general_quic: NativeQuicGeneralPlan::default(),
         limits: GeneralQuicLimits::default(),
         window_defaults: QuicWindowDefaults::client(),
-        default_send_window: 10_000_000,
+        default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
         max_concurrent_bidi_streams: Some(64),
         max_concurrent_uni_streams: Some(64),
         congestion_override: None,
@@ -601,7 +601,7 @@ async fn live_loopback_chrome_parrot_client_locks_6m_15m_fixed_even_with_overrid
 fn vless_quic_client_server_windows_chrome_cost_and_limits() {
     use crate::quic_shared::QuicMemoryBudget;
     use crate::vless_quic::{
-        DEFAULT_VLESS_QUIC_SEND_WINDOW, client::Client as VlessQuicClient,
+        client::Client as VlessQuicClient,
         server::Config as VlessQuicServerConfig, transport_config_with_quic_plan,
     };
 
@@ -610,6 +610,7 @@ fn vless_quic_client_server_windows_chrome_cost_and_limits() {
     const M2_5: u64 = 2_621_440;
     const M4: u64 = 4_194_304;
     const M8: u64 = 8_388_608;
+    const M10: u64 = 10_485_760;
     const M15: u64 = 15_728_640;
     const M20: u64 = 20_971_520;
     fn extract_tls(
@@ -715,8 +716,8 @@ fn vless_quic_client_server_windows_chrome_cost_and_limits() {
     assert!(srv_def_dbg.contains(&format!("max_stream_receive_window: Some({M8})")), "{srv_def_dbg}");
     assert!(srv_def_dbg.contains(&format!("receive_window: {M2_5}")), "{srv_def_dbg}");
     assert!(srv_def_dbg.contains(&format!("max_receive_window: Some({M20})")), "{srv_def_dbg}");
-    assert!(srv_def_dbg.contains(&format!("send_window: {DEFAULT_VLESS_QUIC_SEND_WINDOW}")), "{srv_def_dbg}");
-    assert_eq!(srv_def_cost, QuicMemoryBudget::connection_cost(M20, DEFAULT_VLESS_QUIC_SEND_WINDOW));
+    assert!(srv_def_dbg.contains(&format!("send_window: {M10}")), "{srv_def_dbg}");
+    assert_eq!(srv_def_cost, QuicMemoryBudget::connection_cost(M20, M10));
 
     // 2. Client default transport config: 8 MiB -> 8 MiB stream, 20 MiB -> 20 MiB conn, 8 MiB send.
     let (cli_def_cfg, cli_def_cost) = transport_config_with_quic_plan(
@@ -731,7 +732,7 @@ fn vless_quic_client_server_windows_chrome_cost_and_limits() {
     assert!(cli_def_dbg.contains(&format!("max_stream_receive_window: Some({M8})")), "{cli_def_dbg}");
     assert!(cli_def_dbg.contains(&format!("receive_window: {M20}")), "{cli_def_dbg}");
     assert!(cli_def_dbg.contains(&format!("max_receive_window: Some({M20})")), "{cli_def_dbg}");
-    assert_eq!(cli_def_cost, QuicMemoryBudget::connection_cost(M20, M8));
+    assert_eq!(cli_def_cost, QuicMemoryBudget::connection_cost(M20, M10));
 
     // 3. Server Config::new_with_quic_and_limits preserves custom windows and tight global clamping.
     let poll = Duration::from_millis(20);
@@ -753,7 +754,7 @@ fn vless_quic_client_server_windows_chrome_cost_and_limits() {
     assert!(srv_custom_dbg.contains(&format!("max_stream_receive_window: Some({M2})")), "{srv_custom_dbg}");
     assert!(srv_custom_dbg.contains("receive_window: 524288"), "{srv_custom_dbg}");
     assert!(srv_custom_dbg.contains(&format!("max_receive_window: Some({M4})")), "{srv_custom_dbg}");
-    assert_eq!(srv_custom.memory_cost(), QuicMemoryBudget::connection_cost(M4, M8));
+    assert_eq!(srv_custom.memory_cost(), QuicMemoryBudget::connection_cost(M4, M10));
 
     let tight = GeneralQuicLimits {
         max_memory_bytes: 0,
@@ -789,7 +790,7 @@ fn vless_quic_client_server_windows_chrome_cost_and_limits() {
         GeneralQuicLimits::default(),
     )
     .expect("default client");
-    assert_eq!(cli_default.memory_cost(), QuicMemoryBudget::connection_cost(M20, M8));
+    assert_eq!(cli_default.memory_cost(), QuicMemoryBudget::connection_cost(M20, M10));
 
     let cli_custom = VlessQuicClient::prepare_with_quic_limits(
         out_custom_stream.quic().unwrap(),
@@ -798,7 +799,7 @@ fn vless_quic_client_server_windows_chrome_cost_and_limits() {
         GeneralQuicLimits::default(),
     )
     .expect("custom client");
-    assert_eq!(cli_custom.memory_cost(), QuicMemoryBudget::connection_cost(M4, M8));
+    assert_eq!(cli_custom.memory_cost(), QuicMemoryBudget::connection_cost(M4, M10));
 
     let cli_chrome = VlessQuicClient::prepare_with_quic_limits(
         out_chrome_stream.quic().unwrap(),
@@ -809,7 +810,7 @@ fn vless_quic_client_server_windows_chrome_cost_and_limits() {
     .expect("chrome client");
     assert_eq!(
         cli_chrome.memory_cost(),
-        QuicMemoryBudget::connection_cost(M15, M8),
+        QuicMemoryBudget::connection_cost(M15, M10),
         "Chrome Parrot client memory_cost must reflect pinned 15 MiB conn receive window + send"
     );
 
