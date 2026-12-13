@@ -236,7 +236,7 @@ fn read_vless_resp(s: &mut TcpStream) {
     }
 }
 
-fn send_vless_udp_frame(s: &mut TcpStream, data: &[u8]) -> io::Result<()> {
+fn send_length_prefixed_datagram(s: &mut TcpStream, data: &[u8]) -> io::Result<()> {
     let len = u16::try_from(data.len()).unwrap();
     let mut f = Vec::with_capacity(2 + data.len());
     f.extend_from_slice(&len.to_be_bytes());
@@ -260,19 +260,81 @@ fn recv_vless_udp_frame(s: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
 
 const FLOOD_IDLE_BOUND: Duration = Duration::from_millis(2100);
 
-fn begin_idle_flood(stream: &TcpStream) -> Instant {
+// Skip missed ticks and leave at least half a period between actual writes.
+// The caller never moves the schedule in response to a late wakeup.
+fn flood_tick_due(
+    elapsed: Duration,
+    due: Duration,
+    period: Duration,
+    previous: Option<Duration>,
+) -> bool {
+    elapsed >= due
+        && elapsed < due + period
+        && previous.is_none_or(|last| elapsed >= last + period / 2)
+}
+
+fn assert_idle_under_flood(
+    stream: &mut TcpStream,
+    payload: &[u8],
+    period: Duration,
+    rounds: u32,
+    context: &str,
+) {
     let last_valid_at = Instant::now();
-    // The shortest flood lasts 1.4s. Leave the remaining 700ms for observing closure.
     // Set this while the connection is live: macOS can reject setsockopt after a reset.
-    stream.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
-    last_valid_at
+    stream
+        .set_read_timeout(Some(Duration::from_millis(700)))
+        .unwrap();
+    let mut sent_at = Vec::new();
+    let mut first_write_error = None;
+    for tick in 1..=rounds {
+        let due = period * tick;
+        if let Some(wait) = due.checked_sub(last_valid_at.elapsed()) {
+            thread::sleep(wait);
+        }
+        if !flood_tick_due(last_valid_at.elapsed(), due, period, sent_at.last().copied()) {
+            continue;
+        }
+        // Connected UoT and both VLESS paths use a big-endian length prefix.
+        // Stop on the first failed frame, even if only the prefix was written.
+        if let Err(error) = send_length_prefixed_datagram(stream, payload) {
+            first_write_error = Some((tick, last_valid_at.elapsed(), error));
+            break;
+        }
+        sent_at.push(last_valid_at.elapsed());
+    }
+    let evidence = format!(
+        "sent={}/{rounds}, sent_at={sent_at:?}, first_write_error={first_write_error:?}",
+        sent_at.len()
+    );
+    // A failed write (including BrokenPipe) cannot prove peer closure.
+    assert_tcp_peer_closed(stream, last_valid_at, FLOOD_IDLE_BOUND, &evidence, context);
+    assert!(
+        sent_at
+            .iter()
+            .filter(|&&at| at < Duration::from_secs(1))
+            .count()
+            >= 2,
+        "{context}: insufficient complete frames before the idle deadline, {evidence}"
+    );
+}
+
+#[test]
+fn idle_flood_skips_stale_ticks_without_catching_up_in_a_burst() {
+    let tick = Duration::from_millis(250);
+    let late = Duration::from_millis(740);
+    assert!(!flood_tick_due(Duration::ZERO, tick, tick, None));
+    assert!(!flood_tick_due(late, tick, tick, None));
+    assert!(flood_tick_due(late, tick * 2, tick, None));
+    assert!(!flood_tick_due(tick * 3, tick * 3, tick, Some(late)));
+    assert!(flood_tick_due(tick * 4, tick * 4, tick, Some(late)));
 }
 
 fn assert_tcp_peer_closed(
     stream: &mut TcpStream,
     last_valid_at: Instant,
     max_total_elapsed: Duration,
-    first_write_error: Option<&io::Error>,
+    evidence: &str,
     context: &str,
 ) {
     let read_started = Instant::now();
@@ -307,12 +369,13 @@ fn assert_tcp_peer_closed(
     };
     assert!(
         closed,
-        "{context}: read={read_detail}, first_write_error={first_write_error:?}, read_elapsed={read_elapsed:?}, total_elapsed={total_elapsed:?}",
+        "{context}: read={read_detail}, {evidence}, read_elapsed={read_elapsed:?}, total_elapsed={total_elapsed:?}",
     );
     assert!(
         total_elapsed <= max_total_elapsed,
-        "{context}: closed too late ({total_elapsed:?} > {max_total_elapsed:?}; read={read_detail}, first_write_error={first_write_error:?}, read_elapsed={read_elapsed:?})",
+        "{context}: closed too late ({total_elapsed:?} > {max_total_elapsed:?}; read={read_detail}, {evidence}, read_elapsed={read_elapsed:?})",
     );
+    eprintln!("{context}: {evidence}, read={read_detail}, total_elapsed={total_elapsed:?}");
 }
 
 #[test]
@@ -440,9 +503,7 @@ fn socks5_udp_associate_and_sing_uot_enforce_rate_limit_and_udp_idle() {
 
         // Small packet succeeds
         let msg = b"uot-hello";
-        uot.write_all(&(u16::try_from(msg.len()).unwrap()).to_be_bytes())
-            .unwrap();
-        uot.write_all(msg).unwrap();
+        send_length_prefixed_datagram(&mut uot, msg).unwrap();
         let mut lbuf = [0u8; 2];
         uot.read_exact(&mut lbuf).unwrap();
         let rlen = usize::from(u16::from_be_bytes(lbuf));
@@ -450,24 +511,11 @@ fn socks5_udp_associate_and_sing_uot_enforce_rate_limit_and_udp_idle() {
         uot.read_exact(&mut body).unwrap();
         assert_eq!(body, msg);
 
-        let last_valid_at = begin_idle_flood(&uot);
-        // Flood rate-dropped >64B packets every 250ms for ~1.5s; MUST NOT refresh 1s idle!
-        let big = [0xCD; 200];
-        let big_len = u16::try_from(big.len()).unwrap().to_be_bytes();
-        let mut first_write_error = None;
-        for _ in 0..6 {
-            thread::sleep(Duration::from_millis(250));
-            for bytes in [&big_len[..], &big[..]] {
-                if let Err(err) = uot.write_all(bytes) {
-                    first_write_error.get_or_insert(err);
-                }
-            }
-        }
-        assert_tcp_peer_closed(
+        assert_idle_under_flood(
             &mut uot,
-            last_valid_at,
-            FLOOD_IDLE_BOUND,
-            first_write_error.as_ref(),
+            &[0xCD; 200],
+            Duration::from_millis(250),
+            6,
             "sing-UoT idle expiry",
         );
     }
@@ -565,24 +613,15 @@ fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
         s.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
         s.write_all(&encode_vless_header(0x02, Some(echo_v4), None))
             .unwrap();
-        send_vless_udp_frame(&mut s, b"vless-ok").unwrap();
+        send_length_prefixed_datagram(&mut s, b"vless-ok").unwrap();
         read_vless_resp(&mut s);
         assert_eq!(recv_vless_udp_frame(&mut s).unwrap().unwrap(), b"vless-ok");
 
-        let last_valid_at = begin_idle_flood(&s);
-        let big = [0x55; 200];
-        let mut first_write_error = None;
-        for _ in 0..5 {
-            thread::sleep(Duration::from_millis(280));
-            if let Err(err) = send_vless_udp_frame(&mut s, &big) {
-                first_write_error.get_or_insert(err);
-            }
-        }
-        assert_tcp_peer_closed(
+        assert_idle_under_flood(
             &mut s,
-            last_valid_at,
-            FLOOD_IDLE_BOUND,
-            first_write_error.as_ref(),
+            &[0x55; 200],
+            Duration::from_millis(280),
+            5,
             "VLESS native UDP idle expiry",
         );
     }
@@ -599,27 +638,18 @@ fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
         ))
         .unwrap();
         let p = weneed_vmess_wire::encode_packet_addr(echo.addr, b"pa-ok");
-        send_vless_udp_frame(&mut s, &p).unwrap();
+        send_length_prefixed_datagram(&mut s, &p).unwrap();
         read_vless_resp(&mut s);
         let reply = recv_vless_udp_frame(&mut s).unwrap().unwrap();
         let (src, body) = weneed_vmess_wire::decode_packet_addr(&reply).unwrap();
         assert_eq!(src, echo.addr);
         assert_eq!(body, b"pa-ok");
 
-        let last_valid_at = begin_idle_flood(&s);
-        let big_p = weneed_vmess_wire::encode_packet_addr(echo.addr, &[0x77; 200]);
-        let mut first_write_error = None;
-        for _ in 0..5 {
-            thread::sleep(Duration::from_millis(280));
-            if let Err(err) = send_vless_udp_frame(&mut s, &big_p) {
-                first_write_error.get_or_insert(err);
-            }
-        }
-        assert_tcp_peer_closed(
+        assert_idle_under_flood(
             &mut s,
-            last_valid_at,
-            FLOOD_IDLE_BOUND,
-            first_write_error.as_ref(),
+            &weneed_vmess_wire::encode_packet_addr(echo.addr, &[0x77; 200]),
+            Duration::from_millis(280),
+            5,
             "VLESS packetAddr UDP idle expiry",
         );
     }
@@ -631,7 +661,7 @@ fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
         s.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
         s.write_all(&encode_vless_header(0x02, Some(echo2_v4), None))
             .unwrap();
-        send_vless_udp_frame(&mut s, b"no-relax").unwrap();
+        send_length_prefixed_datagram(&mut s, b"no-relax").unwrap();
         read_vless_resp(&mut s);
         assert_eq!(recv_vless_udp_frame(&mut s).unwrap().unwrap(), b"no-relax");
 
@@ -641,7 +671,7 @@ fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
             &mut s,
             last_valid_at,
             Duration::from_secs(3),
-            None,
+            "no flood",
             "VLESS zero must not relax inbound idle",
         );
     }
