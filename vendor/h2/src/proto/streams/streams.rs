@@ -489,7 +489,7 @@ impl Inner {
         {
             return;
         }
-        let Ok(sequence) = OBSERVED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        let Ok(sequence) = OBSERVED.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             (n < 8).then_some(n + 1)
         }) else {
             return;

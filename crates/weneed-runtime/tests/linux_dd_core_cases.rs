@@ -25,8 +25,8 @@ use inner::{AppSocket, TlsConfigs, WireTotals};
 use runtime_api::{
     AllowAllSocketPolicy, AsyncRawSocksSessionTermination, CoreControl, CoreInstanceBuilder,
     CoreLifecycleState, CoreRunReport, CoreSocksExecutionMode, PlatformNetwork,
-    PlatformNetworkCoverage, PlatformNetworkPurpose, RawServerAsyncSnapshot, VlessRawBodyMode,
-    VlessRawSecurity, VlessRawUploadEnd,
+    PlatformNetworkCoverage, PlatformNetworkPurpose, RawServerAsyncSnapshot, RawServerExecution,
+    VlessRawBodyMode, VlessRawSecurity, VlessRawUploadEnd, VlessServerCoreReport,
 };
 use serde_json::{Value, json};
 use std::fs;
