@@ -332,44 +332,7 @@ impl PolicyRateLimiter {
             .try_take_udp_datagram(payload_len, Instant::now())
     }
 
-    /// Blocking stream rate check for synchronous SOCKS relay threads.
-    /// Returns the number of bytes (`1..=bytes`) permitted now, pacing in
-    /// bounded slices so eviction, cancellation, or `expiresAt` aborts within 20ms.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RateLimitCancelled`] if `cancel` is triggered or `session` expires/is evicted.
-    pub fn take_sync_bytes(
-        &self,
-        upload: bool,
-        bytes: usize,
-        cancel: &CancellationToken,
-        session: Option<&AdmittedPolicySession>,
-    ) -> Result<usize, RateLimitCancelled> {
-        if bytes == 0 {
-            return Ok(0);
-        }
-        let mutex = if upload { &self.upload } else { &self.download };
-        loop {
-            if cancel.is_cancelled() || session.is_some_and(AdmittedPolicySession::is_expired_or_cancelled)
-            {
-                return Err(RateLimitCancelled);
-            }
-            let step = mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_up_to(bytes, Instant::now());
-            match step {
-                Ok(0) => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Ok(taken) => return Ok(taken),
-                Err(wait) => {
-                    std::thread::sleep(wait.min(Duration::from_millis(20)));
-                }
-            }
-        }
-    }
+
 }
 
 #[derive(Debug)]
@@ -1131,7 +1094,7 @@ impl AdmittedPolicySession {
         &self.values
     }
 
-    /// Synchronous check used by blocking relay loops on short poll ticks.
+    /// Checks the current revocation and expiry state without waiting.
     #[must_use]
     pub fn is_expired_or_cancelled(&self) -> bool {
         self.eviction_cancel.is_cancelled()
