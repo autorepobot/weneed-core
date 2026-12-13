@@ -498,7 +498,10 @@ where
                         .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned());
                     live.reality_observer.started(false);
                     let result = dispatch_vless_carrier(
-                        tls_stream,
+                        super::observation::ServerTlsIo {
+                            stream: tls_stream,
+                            observer: prepared.state.raw.clone(),
+                        },
                         alpn.as_deref(),
                         VlessCarrierMeta {
                             outer_is_tls13_or_reality: true,

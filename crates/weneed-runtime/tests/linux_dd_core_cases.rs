@@ -1,8 +1,8 @@
-#![cfg(all(target_os = "linux", feature = "experimental-vless-raw-async"))]
+#![cfg(feature = "experimental-vless-raw-async")]
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Linux-only gaps in the DD basic Core matrix. Shared Rust fixtures own the
+//! Cross-platform Core shutdown coverage. Shared Rust fixtures own the
 //! actual Core pair; each test runs in a bounded self-child so a stuck owner
 //! cannot leave fixture threads or sockets behind in the regression process.
 use weneed_runtime as runtime_api;
@@ -19,6 +19,8 @@ mod fixture;
 )]
 #[path = "reality_vision_server_async/inner.rs"]
 mod inner;
+#[path = "reality_vision_server_async/vision_cases.rs"]
+mod vision_cases;
 
 use fixture::{CoreOwner, IO, err};
 use inner::{AppSocket, TlsConfigs, WireTotals};
@@ -626,6 +628,40 @@ fn linux_dd_reality_none_and_vision_dual_core_directional_halfcloses() {
                 "client":client,"server":server,"outer_tls_retained":true,"inner_application":"non-TLS bytes"}),
                 )?;
             }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn reality_direct_fin_does_not_count_as_outer_tls_close_notify() {
+    bounded_case(
+        "reality_direct_fin_does_not_count_as_outer_tls_close_notify",
+        || {
+            let directory = case_directory("reality-direct-close")?;
+            let material_dir = directory.join("material");
+            material(&material_dir)?;
+            let (reservation, server) = fixture::listener()?;
+            let client = free_address()?;
+            drop(reservation);
+            // The shared case fills in the observation address and both users.
+            let input = json!({
+                "case": "mixed",
+                "profile": "R-Vision",
+                "server": reality_server(server, server, &json!([])),
+                "client": raw_client(client, server, true, true, fixture::UUID),
+            });
+            let output = directory.join("result.json");
+            vision_cases::run(&input, &material_dir, &output)?;
+            let receipt: Value =
+                serde_json::from_slice(&fs::read(output).map_err(err)?).map_err(err)?;
+            // Both users exchange a genuine inner TLS 1.3 flight. Only the
+            // plain user keeps the outer TLS carrier through shutdown.
+            assert_eq!(receipt["server_authenticated_completed"], 2);
+            assert_eq!(receipt["server_direct_read_committed"], 1);
+            assert_eq!(receipt["server_direct_write_committed"], 1);
+            assert_eq!(receipt["server_notify_received"], 1);
+            assert_eq!(receipt["server_notify_sent"], 1);
             Ok(())
         },
     );
