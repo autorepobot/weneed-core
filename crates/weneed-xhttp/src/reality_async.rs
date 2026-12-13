@@ -323,6 +323,18 @@ where
             .clone())
     }
 
+    /// Optional Direct control for a transport that keeps using encrypted I/O under kTLS.
+    ///
+    /// # Errors
+    /// Propagates a failure to authorize Direct on a non-kTLS transport.
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub fn optional_direct_control(&mut self) -> io::Result<Option<RealityDirectControl>> {
+        if matches!(&self.state.connection, ConnectionBackend::Ktls(_)) {
+            return Ok(None);
+        }
+        self.direct_control().map(Some)
+    }
+
     #[cfg(feature = "experimental-vless-raw-async")]
     pub fn negotiated_alpn(&self) -> Option<&[u8]> {
         match &self.state.connection {

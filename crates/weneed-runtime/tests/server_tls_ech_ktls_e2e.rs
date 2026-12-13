@@ -30,7 +30,7 @@ use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
     CoreSocksExecutionMode, CoreVlessClientConfig, GrpcCorePolicy, GrpcResponsePolicy,
     PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy, SocksListenerPolicy,
-    SocksSessionPolicy, ktls_fallback_warning_count,
+    SocksSessionPolicy,
 };
 
 const TEST_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
@@ -500,18 +500,13 @@ fn public_core_vless_tls_ech_sec1_keylog_and_ktls_e2e() {
     });
     let cli = start_core(&cli_cfg.to_string(), &dir.0);
 
+    // Both kernel kTLS and userspace fallback must carry traffic. Warning deduplication
+    // is covered separately by tls_key_log_file_and_ktls_fallback_dedup.
     let msg1 = b"d32a-e2e-vless-tls-ech-sec1-ktls-flight-1";
     assert_eq!(socks5_tcp_echo(socks_port, echo.port, msg1), msg1);
-    let warn_after_1 = ktls_fallback_warning_count();
-    assert!(warn_after_1 >= 1, "expected kTLS fallback warning after conn 1");
 
     let msg2 = b"d32a-e2e-vless-tls-ech-sec1-ktls-flight-2";
     assert_eq!(socks5_tcp_echo(socks_port, echo.port, msg2), msg2);
-    let warn_after_2 = ktls_fallback_warning_count();
-    assert_eq!(
-        warn_after_2, warn_after_1,
-        "repeated kTLS fallback warnings must stay deduplicated"
-    );
 
     let _ = cli.shutdown();
     let _ = srv.shutdown();

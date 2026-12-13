@@ -267,7 +267,14 @@ fn assert_tcp_peer_closed(
     let read_result = stream.read(&mut [0u8; 1]);
     let closed = match &read_result {
         Ok(0) => true,
-        Err(err) => err.kind() == io::ErrorKind::ConnectionReset,
+        Err(err) => {
+            // Winsock can report an already-aborted TCP stream as WSAECONNABORTED.
+            // This identifies a dead stream, not the server's reason for closing it.
+            err.kind() == io::ErrorKind::ConnectionReset
+                || (cfg!(windows)
+                    && err.kind() == io::ErrorKind::ConnectionAborted
+                    && err.raw_os_error() == Some(10053))
+        }
         Ok(_) => false,
     };
     assert!(

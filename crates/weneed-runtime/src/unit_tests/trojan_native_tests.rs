@@ -1698,13 +1698,23 @@ fn trojan_native_group5_three_way_mux_xudp_limits_anti_nesting() {
             "mux.trojan.test",
         )
         .await;
+        // The outer header is sufficient to reject Mux; substream writes can race the close.
         s_off.write_all(&hdr).await.unwrap();
-        s_off.write_all(&send_smux(0, 1, &[])).await.unwrap();
-        s_off.write_all(&send_smux(2, 1, &sub1)).await.unwrap();
         s_off.flush().await.unwrap();
         let mut tmp = [0u8; 16];
         let res = tokio::time::timeout(Duration::from_secs(2), s_off.read(&mut tmp)).await;
-        assert!(matches!(res, Ok(Ok(0) | Err(_))));
+        let closed = match &res {
+            Ok(Ok(0)) => true,
+            Ok(Err(err)) => matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ),
+            _ => false,
+        };
+        assert!(
+            closed,
+            "disabled Trojan-Go Mux should close after the request header: {res:?}"
+        );
 
         // Check 3: Direct 0x01 + sp.udp-over-tcp.arpa and sp.v2.udp-over-tcp.arpa blocked on Trojan.
         for uot_dom in ["sp.udp-over-tcp.arpa", "sp.v2.udp-over-tcp.arpa"] {

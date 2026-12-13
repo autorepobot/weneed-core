@@ -1443,7 +1443,7 @@ mod freebsd_socket_process {
 
     fn pid_uid_and_user(pid: u32) -> (Option<u32>, Option<String>) {
         let Ok(out) = std::process::Command::new("/bin/ps")
-            .args(["-o", "uid=,user=", "-p", &pid.to_string()])
+            .args(["-o", "uid=", "-o", "user=", "-p", &pid.to_string()])
             .output()
         else {
             return (None, None);
