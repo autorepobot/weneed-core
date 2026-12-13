@@ -148,7 +148,7 @@ jobs:
           - {runner: ubuntu-26.04, target: i686-unknown-linux-gnu, triple: i686-linux-gnu, arch: i386, machine: '80386'}
           - {runner: ubuntu-26.04, target: armv7-unknown-linux-gnueabihf, triple: arm-linux-gnueabihf, arch: armhf, machine: ARM}
           - {runner: ubuntu-26.04, target: powerpc64le-unknown-linux-gnu, triple: powerpc64le-linux-gnu, arch: ppc64el, machine: PowerPC64}
-          - {runner: ubuntu-26.04, target: riscv64gc-unknown-linux-gnu, triple: riscv64-linux-gnu, arch: riscv64, machine: RISC-V}
+          - {runner: [self-hosted, milkv-jupiter2], target: riscv64gc-unknown-linux-gnu, machine: RISC-V}
           - {runner: ubuntu-26.04, target: loongarch64-unknown-linux-gnu, triple: loongarch64-linux-gnu, arch: loong64, machine: LoongArch}
           - {runner: ubuntu-26.04, target: s390x-unknown-linux-gnu, triple: s390x-linux-gnu, arch: s390x, machine: 'S/390'}
     env:
@@ -234,7 +234,7 @@ jobs:
           - {runner: ubuntu-26.04, arch: x86, target: i686-unknown-linux-musl, alpine: i586-alpine-linux-musl, machine: '80386'}
           - {runner: ubuntu-26.04-arm, arch: armv7, target: armv7-unknown-linux-musleabihf, alpine: armv7-alpine-linux-musleabihf, machine: ARM}
           - {runner: ubuntu-26.04, arch: ppc64le, target: powerpc64le-unknown-linux-musl, alpine: powerpc64le-alpine-linux-musl, machine: PowerPC64}
-          - {runner: ubuntu-26.04, arch: riscv64, target: riscv64gc-unknown-linux-musl, alpine: riscv64-alpine-linux-musl, machine: RISC-V}
+          - {runner: [self-hosted, milkv-pioneer], arch: riscv64, target: riscv64gc-unknown-linux-musl, alpine: riscv64-alpine-linux-musl, machine: RISC-V}
           - {runner: ubuntu-26.04, arch: loongarch64, target: loongarch64-unknown-linux-musl, alpine: loongarch64-alpine-linux-musl, machine: LoongArch}
           - {runner: ubuntu-26.04, arch: s390x, target: s390x-unknown-linux-musl, alpine: s390x-alpine-linux-musl, machine: 'S/390'}
     env:
