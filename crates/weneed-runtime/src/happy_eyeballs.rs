@@ -5,29 +5,20 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 use std::time::{Duration, Instant};
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 use tokio::task::JoinSet;
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 use weneed_platform_net::PlatformIoErrorKind;
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::DnsIpStrategy;
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 use weneed_routing_core::{NetworkSelectionPlan, NetworkSelectionStrategy};
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 use crate::connection_budget::ConnectionPermit;
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 use crate::platform_network::{
     NetworkSelectionCandidates, PlatformNetwork, current_inbound_source_context,
     with_inbound_source_context,
 };
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 use crate::tcp_dispatcher::DirectSocketTarget;
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 use crate::{PathLease, PlatformNetworkError, PlatformNetworkPurpose, ResolverScope, TcpDispatchError};
 
 /// Orders candidate socket addresses per RFC 8305 §4 interleaving and `dial.ipStrategy`.
@@ -98,7 +89,6 @@ pub(crate) fn order_candidates(
     out
 }
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 #[derive(Clone)]
 pub(crate) struct HappyEyeballsAttempt {
     pub(crate) target: DirectSocketTarget,
@@ -107,7 +97,6 @@ pub(crate) struct HappyEyeballsAttempt {
     pub(crate) stagger_before_ms: u64,
 }
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 pub(crate) struct HappyEyeballsWin {
     pub(crate) socket: tokio::net::TcpStream,
     pub(crate) lease: PathLease,
@@ -117,7 +106,6 @@ pub(crate) struct HappyEyeballsWin {
     pub(crate) is_fallback: bool,
 }
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 pub(crate) struct PlatformHappyEyeballsWin {
     pub(crate) socket: weneed_platform_net::PlatformTcpStream,
     pub(crate) lease: PathLease,
@@ -128,7 +116,6 @@ pub(crate) struct PlatformHappyEyeballsWin {
 }
 
 /// Expands direct targets with `networkSelection` candidate interfaces.
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 pub(crate) fn build_direct_attempts(
     base_platform: &PlatformNetwork,
     targets: &[DirectSocketTarget],
@@ -215,7 +202,6 @@ pub(crate) fn build_direct_attempts(
     }
 }
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 fn push_fallback_attempts(
     attempts: &mut Vec<HappyEyeballsAttempt>,
     base_platform: &PlatformNetwork,
@@ -251,7 +237,6 @@ fn push_fallback_attempts(
     }
 }
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 async fn attempt_connect(
     attempt: HappyEyeballsAttempt,
     purpose: PlatformNetworkPurpose,
@@ -298,7 +283,6 @@ async fn attempt_connect(
     })
 }
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 fn target_supports_source_family(
     platform: &PlatformNetwork,
     target: &DirectSocketTarget,
@@ -316,7 +300,6 @@ fn target_supports_source_family(
     platform.default_path_supports_family(target_is_ipv4)
 }
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 fn attempt_supports_source_family(attempt: &HappyEyeballsAttempt) -> bool {
     target_supports_source_family(&attempt.platform, &attempt.target)
 }
@@ -324,7 +307,6 @@ fn attempt_supports_source_family(attempt: &HappyEyeballsAttempt) -> bool {
 /// Drops attempts guaranteed to fail with `SourceFamilyMismatch` whenever at least one
 /// family-compatible candidate exists; if all candidates are incompatible, preserves them
 /// so the real `SourceFamilyMismatch` surfaces cleanly.
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 fn prefilter_source_family(mut attempts: Vec<HappyEyeballsAttempt>) -> Vec<HappyEyeballsAttempt> {
     let has_compatible = attempts.iter().any(attempt_supports_source_family);
     let has_incompatible = attempts
@@ -344,7 +326,6 @@ fn prefilter_source_family(mut attempts: Vec<HappyEyeballsAttempt>) -> Vec<Happy
     attempts
 }
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 const fn error_priority(err: TcpDispatchError) -> u8 {
     match err {
         TcpDispatchError::Platform(PlatformNetworkError::SourceFamilyMismatch) => 1,
@@ -358,7 +339,6 @@ const fn error_priority(err: TcpDispatchError) -> u8 {
     }
 }
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 fn record_best_error(best: &mut Option<TcpDispatchError>, candidate: TcpDispatchError) {
     let should_replace = best
         .is_none_or(|current| error_priority(candidate) >= error_priority(current));
@@ -367,7 +347,6 @@ fn record_best_error(best: &mut Option<TcpDispatchError>, candidate: TcpDispatch
     }
 }
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 async fn race_sequential(
     filtered: Vec<HappyEyeballsAttempt>,
     purpose: PlatformNetworkPurpose,
@@ -409,7 +388,6 @@ async fn race_sequential(
 }
 
 /// Shared RFC 8305 Happy Eyeballs dialing policy and lifetime inputs.
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 pub(crate) struct HappyEyeballsRaceOptions<'a> {
     pub(crate) purpose: PlatformNetworkPurpose,
     pub(crate) enabled: bool,
@@ -422,7 +400,6 @@ pub(crate) struct HappyEyeballsRaceOptions<'a> {
 /// Dials ordered attempts either strictly sequentially (`!enabled`) or via staggered Happy Eyeballs
 /// concurrent racing (`delay_ms`, `max_concurrent_try`), returning the first connected socket and
 /// cancelling all remaining attempts.
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 pub(crate) async fn race_happy_eyeballs<V>(
     attempts: Vec<HappyEyeballsAttempt>,
     options: &HappyEyeballsRaceOptions<'_>,
@@ -463,7 +440,6 @@ where
 /// Platform-aware variant of [`race_happy_eyeballs`]: uses deferred TFO `SYN`-with-data when
 /// exactly one validated candidate/interface attempt exists and deferred TFO is eligible;
 /// otherwise races eagerly via [`race_happy_eyeballs`] so unreachable primaries fail fast.
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 pub(crate) async fn race_happy_eyeballs_platform<V>(
     attempts: Vec<HappyEyeballsAttempt>,
     options: &HappyEyeballsRaceOptions<'_>,
@@ -570,7 +546,6 @@ where
     })
 }
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 async fn race_happy_eyeballs_filtered(
     filtered: Vec<HappyEyeballsAttempt>,
     purpose: PlatformNetworkPurpose,

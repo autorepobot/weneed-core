@@ -27,7 +27,6 @@ use super::{
     CoreWaitError, PreparedCorePlan,
 };
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::CoreShared;
 
 const TEST_POLL: Duration = Duration::from_millis(10);
@@ -345,7 +344,6 @@ fn vmess_config(addrs: &[SocketAddr], tags: &[&str]) -> CoreConfigPlan {
     )
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 fn complete_vmess_prepare_selects_native_raw_without_dns_or_socket_effects() {
     let listener = "127.0.0.1:1080".parse().unwrap();
@@ -354,18 +352,6 @@ fn complete_vmess_prepare_selects_native_raw_without_dns_or_socket_effects() {
     assert_eq!(
         prepared.status().socks_execution_mode(),
         CoreSocksExecutionMode::NativeVlessRawExperimental
-    );
-    assert_eq!(platform.report(), PlatformNetworkReport::default());
-}
-
-#[cfg(not(feature = "experimental-vless-raw-async"))]
-#[test]
-fn vmess_without_raw_feature_fails_before_socket_effects() {
-    let listener = "127.0.0.1:1080".parse().unwrap();
-    let platform = PlatformNetwork::default();
-    assert_eq!(
-        prepare(vmess_config(&[listener], &["local"]), platform.clone()).unwrap_err(),
-        CorePrepareError::NativeRawSocksFeatureUnavailable
     );
     assert_eq!(platform.report(), PlatformNetworkReport::default());
 }
@@ -415,83 +401,6 @@ fn default_core_prepares_native_without_socket_effects() {
         "expected no descriptors, got: {:?}",
         policy.descriptors()
     );
-    assert_eq!(platform.report(), PlatformNetworkReport::default());
-}
-
-#[cfg(not(feature = "experimental-vless-raw-async"))]
-#[test]
-fn absent_raw_feature_rejects_both_builders_without_socket_effects() {
-    let listener = "127.0.0.1:1080".parse().unwrap();
-    let policy = Arc::new(RecordingPolicy::default());
-    let platform = PlatformNetwork::new(Arc::clone(&policy), PlatformNetworkCoverage::all());
-    let plan = || blackhole_config(&[listener], &["local"]);
-    let injected = CoreInstanceBuilder::new(
-        plan(),
-        NeverResolver,
-        FirstAddress,
-        platform.clone(),
-        core_policy(),
-    )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
-    .prepare();
-    let configured = ConfiguredCoreInstanceBuilder::new(
-        plan(),
-        FirstAddress,
-        platform.clone(),
-        core_policy(),
-    )
-    .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
-    .prepare();
-    assert!(matches!(
-        injected,
-        Err(CorePrepareError::NativeRawSocksFeatureUnavailable)
-    ));
-    assert!(matches!(
-        configured,
-        Err(CorePrepareError::NativeRawSocksFeatureUnavailable)
-    ));
-    assert!(
-        policy.descriptors().is_empty(),
-        "expected no descriptors, got: {:?}",
-        policy.descriptors()
-    );
-    assert_eq!(platform.report(), PlatformNetworkReport::default());
-}
-
-#[cfg(not(feature = "experimental-vless-raw-async"))]
-#[test]
-fn xhttp_without_native_runtime_rejects_both_builders_before_network_effects() {
-    let addr = "127.0.0.1:1080".parse().unwrap();
-    let policy = Arc::new(RecordingPolicy::default());
-    let platform = PlatformNetwork::new(Arc::clone(&policy), PlatformNetworkCoverage::all());
-    for version in ["h1", "h2"] {
-        let outbound = serde_json::json!({
-            "tag":"xhttp","protocol":"vless","server":{"address":"127.0.0.1","port":8443},
-            "settings":{"uuid":"00112233-4455-6677-8899-aabbccddeeff"},
-            "transport":{"type":"xhttp","settings":{"httpVersion":version,"mode":"packet-up","path":"/x/"}}
-        }).to_string();
-        let injected = CoreInstanceBuilder::new(
-            config_with_outbound(&[addr], &["local"], &outbound, None), NeverResolver,
-            FirstAddress, platform.clone(), core_policy(),
-        ).prepare();
-        let configured = ConfiguredCoreInstanceBuilder::new(
-            configured_hosts_config(addr, &outbound, r#"{"final":"xhttp"}"#, "feature-check.test"),
-            FirstAddress, platform.clone(), core_policy(),
-        ).prepare();
-        for result in [injected, configured] {
-            assert!(matches!(result, Err(CorePrepareError::NativeRawSocksFeatureUnavailable)), "{result:?}");
-        }
-    }
-    let injected = prepare(blackhole_config(&[addr], &["local"]), platform.clone()).unwrap();
-    let configured = ConfiguredCoreInstanceBuilder::new(
-        configured_hosts_config(addr, r#"{"protocol":"direct","tag":"direct"}"#, r#"{"final":"direct"}"#, "feature-check.test"),
-        FirstAddress, platform.clone(), core_policy(),
-    ).prepare().unwrap();
-    for plan in [injected, configured] {
-        assert_eq!(plan.status().socks_execution_mode(), CoreSocksExecutionMode::NativeVlessRawExperimental);
-        assert_eq!(plan.status().state(), CoreLifecycleState::Prepared);
-    }
-    assert!(policy.descriptors().is_empty());
     assert_eq!(platform.report(), PlatformNetworkReport::default());
 }
 
@@ -596,7 +505,6 @@ fn browser_tls_core_prepares_native_h1_h2_from_formal_json() {
     assert_eq!(platform.report(), PlatformNetworkReport::default());
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 fn native_rollback_preserves_the_first_authoritative_shutdown_instant() {
     let shared = CoreShared::new();
@@ -2049,7 +1957,6 @@ fn startup_timeout_secs_aborts_slow_startup() {
     );
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 #[allow(
     clippy::too_many_lines,

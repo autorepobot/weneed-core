@@ -748,7 +748,6 @@ fn socks_accounts_and_auth_mode_follow_api_changes_and_signal_reload() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -1021,7 +1020,6 @@ fn inbounds_user_crud_kick_auth_mode_redaction_and_signal_diff() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 #[allow(
     clippy::too_many_lines,

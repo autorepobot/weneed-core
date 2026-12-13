@@ -62,7 +62,7 @@ fn stop_before_start_is_sticky_and_creates_no_inbound_owner() {
     let error = plan.start().unwrap_err();
     assert_eq!(error.failure(), CoreStartFailure::Cancelled);
     assert!(control.native_vless_server_snapshots().is_empty());
-    assert!(error.report().cleanup_failures().is_empty());
+    assert_eq!(error.report().cleanup_failures(), []);
     for address in addresses {
         drop(TcpListener::bind(address).unwrap());
     }

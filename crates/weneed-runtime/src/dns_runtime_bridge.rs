@@ -40,7 +40,6 @@ impl DnsAsyncStream for ConnectedStream {
     fn ktls_tcp_socket(&self) -> Option<(&tokio::net::TcpStream, bool)> {
         match self {
             Self::Direct { stream, .. } => Some((stream, false)),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::DetourDuplex { .. } => None,
         }
     }
@@ -65,7 +64,6 @@ impl DnsDetourClient for RuntimeDnsDetourClient {
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn DnsAsyncStream>>> + Send + 'a>> {
         Box::pin(async move {
-            #[cfg(feature = "experimental-vless-raw-async")]
             let connected = {
                 use crate::dial_detour::PlatformNetworkDetourExt as _;
                 crate::wireguard::with_wireguard_detour_hub(
@@ -75,11 +73,6 @@ impl DnsDetourClient for RuntimeDnsDetourClient {
                 .await
                 .map_err(|err| io::Error::other(format!("{err:?}")))?
             };
-            #[cfg(not(feature = "experimental-vless-raw-async"))]
-            let connected =
-                dial_detour_host_tcp(host, port, &self.detour, None, platform, deadline, cancel)
-                    .await
-                    .map_err(|err| io::Error::other(format!("{err:?}")))?;
             Ok(Box::new(connected) as Box<dyn DnsAsyncStream>)
         })
     }

@@ -501,7 +501,7 @@ fn general_limits_max_streams_per_conn_and_scale_up_e2e() {
     );
     drop(c1);
 
-    // Once c1 closes and its synchronous SOCKS5 relay observes EOF, a subsequent stream succeeds on out-cap.
+    // Once c1 closes and its SOCKS5 relay observes EOF, a subsequent stream succeeds on out-cap.
     let c3 = {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {

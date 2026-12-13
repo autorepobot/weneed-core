@@ -65,7 +65,6 @@ fn test_platform() -> PlatformNetwork {
     let coverage = PlatformNetworkCoverage::none()
         .with(PlatformNetworkPurpose::FreedomTcp)
         .with(PlatformNetworkPurpose::RealityTcp);
-    #[cfg(feature = "experimental-vless-raw-async")]
     let coverage = coverage
         .with(PlatformNetworkPurpose::VlessRawTcp)
         .with(PlatformNetworkPurpose::VmessRawTcp)
@@ -1376,7 +1375,6 @@ fn rule_set_h2_fetch_conditional_304_redirect_and_alpn_enforcement() {
     assert!(reqs_b[0].headers.iter().all(|(k, _)| k != "authorization"));
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -1857,7 +1855,6 @@ fn remote_ruleset_tls_auth_gen_conditional_and_inflight_guard() {
     });
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 fn rule_set_diagnostic_formatter_covers_detour_ipv6_hints() {
     use crate::platform_network::{PlatformIoErrorKind, PlatformNetworkError};
@@ -1927,7 +1924,6 @@ fn rule_set_diagnostic_formatter_covers_detour_ipv6_hints() {
     assert!(reason_tr.contains("general.state") && reason_tr.contains("initialPath"), "{reason_tr}");
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 fn rule_set_diagnostic_formatter_covers_detour_timeout_and_deadline_hints() {
     use crate::platform_network::{PlatformIoErrorKind, PlatformNetworkError};
@@ -2026,7 +2022,7 @@ fn rule_set_diagnostic_formatter_covers_direct_cold_start_hints() {
     assert!(direct_timeout.contains("general.state") && direct_timeout.contains("initialPath"), "{direct_timeout}");
 }
 
-#[cfg(all(feature = "experimental-vless-raw-async", feature = "transport-anytls"))]
+#[cfg(feature = "transport-anytls")]
 #[test]
 #[allow(
     clippy::too_many_lines,

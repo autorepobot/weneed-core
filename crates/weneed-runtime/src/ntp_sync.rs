@@ -221,7 +221,6 @@ impl PreparedNtpSync {
         })
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn with_clock_and_groups(
         mut self,
         clock: Arc<NtpClock>,

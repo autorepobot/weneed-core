@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::{CoreNativeRawSocksReport, NativeRawCoreService};
 use super::{
     Arc, AssertUnwindSafe, ConfiguredNetworkOwner,
@@ -205,7 +204,6 @@ pub(crate) struct CoreOwned {
     pub(super) dns_ingress: Option<crate::dns_inbound::DnsIngressOwner>,
     pub(super) api_server: Option<crate::api_runtime::ApiServerOwner>,
     pub(super) system_proxy: Option<crate::system_proxy::SystemProxyGuard>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) native_raw_socks: Option<NativeRawCoreService>,
     #[cfg(all(windows, feature = "tun-tcp"))]
     pub(super) windows_tun: Option<Box<crate::windows_wintun_runtime::WindowsSystemTunOwner>>,
@@ -217,7 +215,6 @@ pub(crate) struct CoreOwned {
     pub(super) darwin_tun: Option<Box<crate::darwin_tun_runtime::DarwinSystemTunOwner>>,
     #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
     pub(super) freebsd_tun: Option<Box<crate::freebsd_tun_runtime::FreeBsdSystemTunOwner>>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) native_raw_report: Option<CoreNativeRawSocksReport>,
     pub(super) report_source: Arc<dyn DispatcherReportSource>,
     pub(super) platform: PlatformNetwork,
@@ -261,7 +258,6 @@ impl CoreOwned {
             dns_ingress: None,
             api_server: None,
             system_proxy: None,
-            #[cfg(feature = "experimental-vless-raw-async")]
             native_raw_socks: None,
             #[cfg(all(windows, feature = "tun-tcp"))]
             windows_tun: None,
@@ -273,7 +269,6 @@ impl CoreOwned {
             darwin_tun: None,
             #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
             freebsd_tun: None,
-            #[cfg(feature = "experimental-vless-raw-async")]
             native_raw_report: None,
             report_source,
             platform,
@@ -289,9 +284,7 @@ impl CoreOwned {
         self
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn request_native_shutdown(&self) {
-        #[cfg(feature = "experimental-vless-raw-async")]
         if let Some(service) = &self.native_raw_socks {
             service.request_shutdown();
         }
@@ -423,7 +416,6 @@ impl CoreOwned {
         if let Some(shared) = shared {
             shared.cancel_services();
         }
-        #[cfg(feature = "experimental-vless-raw-async")]
         self.request_native_shutdown();
         #[cfg(all(windows, feature = "tun-tcp"))]
         if let Some(tun) = &self.windows_tun {
@@ -458,7 +450,6 @@ impl CoreOwned {
                 .cancellation_handle()
                 .cancel_with_deadline(shutdown_started_at.checked_add(self.shutdown_timeout));
         }
-        #[cfg(feature = "experimental-vless-raw-async")]
         self.finish_native_raw(&mut cleanup_failures, &mut cleanup_failures_truncated);
         if let Some(mut sp) = self.system_proxy.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| sp.restore()));
@@ -552,9 +543,7 @@ impl CoreOwned {
             runtime_failure,
             cleanup_failures: cleanup_failures.into_boxed_slice(),
             cleanup_failures_truncated,
-            #[cfg(feature = "experimental-vless-raw-async")]
             native_raw_socks: self.native_raw_report.clone(),
-            #[cfg(feature = "experimental-vless-raw-async")]
             native_vless_server: shared.and_then(CoreShared::vless_report),
             configured_network,
             dispatcher: self.dispatcher_report(),
@@ -570,7 +559,6 @@ impl CoreOwned {
 
 
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn finish_native_raw(&mut self, failures: &mut Vec<CoreCleanupFailure>, truncated: &mut bool) {
         if let Some(service) = self.native_raw_socks.take() {
             match catch_unwind(AssertUnwindSafe(|| service.shutdown())) {
@@ -654,7 +642,6 @@ impl CoreOwned {
     }
 
     fn request_primary_owners_stop(&mut self) {
-        #[cfg(feature = "experimental-vless-raw-async")]
         self.request_native_shutdown();
         #[cfg(all(windows, feature = "tun-tcp"))]
         if let Some(tun) = &self.windows_tun {
@@ -748,7 +735,6 @@ impl CoreOwned {
         }
         drop(self.dns_ingress.take());
         self.request_primary_owners_stop();
-        #[cfg(feature = "experimental-vless-raw-async")]
         if let Some(service) = self.native_raw_socks.take()
             && let Ok(report) = catch_unwind(AssertUnwindSafe(|| service.shutdown()))
         {

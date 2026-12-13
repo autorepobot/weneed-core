@@ -220,7 +220,6 @@ pub(super) struct CoreApiInboundRuntimes {
     pub(super) vmess: std::collections::BTreeMap<Box<str>, crate::VmessInboundRuntime>,
     pub(super) shadowsocks: std::collections::BTreeMap<Box<str>, crate::ShadowsocksInboundRuntime>,
     pub(super) tuic: std::collections::BTreeMap<Box<str>, crate::TuicInboundRuntime>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) wireguard_endpoints:
         std::collections::BTreeMap<Box<str>, Arc<crate::wireguard::WireguardEndpointRuntime>>,
 }
@@ -259,7 +258,6 @@ pub(super) fn prepare_core_api_plane(
         vmess: inputs.runtimes.vmess,
         shadowsocks: inputs.runtimes.shadowsocks,
         tuic: inputs.runtimes.tuic,
-        #[cfg(feature = "experimental-vless-raw-async")]
         wireguard_endpoints: inputs.runtimes.wireguard_endpoints,
     };
     let inbound_accounts = Some(crate::inbound_accounts::InboundAccountManager::from_config(

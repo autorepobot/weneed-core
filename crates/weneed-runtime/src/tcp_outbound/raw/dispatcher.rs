@@ -334,7 +334,6 @@ where
         Some(Arc::clone(&self.registry))
     }
 
-    #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
     fn udp_dispatcher(&self) -> Option<Arc<dyn weneed_protocols::udp_hooks::TunUdpDispatcher>> {
         #[cfg(feature = "tun-tcp")]
         {

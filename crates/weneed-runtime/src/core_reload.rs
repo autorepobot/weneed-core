@@ -235,9 +235,7 @@ impl CoreReloadHost {
             .and_then(|pb| pb.handles().inbound_accounts);
 
         // Prepare candidate while the active instance continues serving traffic.
-        #[cfg(feature = "experimental-vless-raw-async")]
         let prev_reverse_handoff = active_ctrl.reverse_handoff_handle();
-        #[cfg(feature = "experimental-vless-raw-async")]
         let mut reverse_handoff =
             crate::vless_reverse::enter_reverse_reload_handoff(prev_reverse_handoff.as_ref());
         let prev_netns_handoff = active_ctrl.linux_netns_handoff_handle();
@@ -252,7 +250,6 @@ impl CoreReloadHost {
                 crate::connection_budget::enter_resource_budget_scope(Arc::clone(&prev_budgets));
             prepare_candidate().map_err(CoreReloadError::Prepare)?
         };
-        #[cfg(feature = "experimental-vless-raw-async")]
         reverse_handoff.configure_candidate(
             new_lifecycle.reload_drain_secs,
             candidate.reverse_pool_digests(),
@@ -332,7 +329,6 @@ impl CoreReloadHost {
                         return Err(CoreReloadError::Start(err));
                     }
                 };
-                #[cfg(feature = "experimental-vless-raw-async")]
                 reverse_handoff.mark_adopted();
                 netns_handoff.set_candidate(new_instance.control().linux_netns_handoff_handle());
                 netns_handoff.mark_adopted();
@@ -345,7 +341,6 @@ impl CoreReloadHost {
             old.control().skip_shutdown_drain();
             let _ = old.shutdown();
             let new_instance = candidate.start().map_err(CoreReloadError::Start)?;
-            #[cfg(feature = "experimental-vless-raw-async")]
             reverse_handoff.mark_adopted();
             netns_handoff.set_candidate(new_instance.control().linux_netns_handoff_handle());
             netns_handoff.mark_adopted();
@@ -357,7 +352,6 @@ impl CoreReloadHost {
 
         // Disjoint listener addresses: start candidate BEFORE touching active generation.
         let new_instance = candidate.start().map_err(CoreReloadError::Start)?;
-        #[cfg(feature = "experimental-vless-raw-async")]
         reverse_handoff.mark_adopted();
         sysproxy_handoff.mark_old_stopped();
         netns_handoff.set_candidate(new_instance.control().linux_netns_handoff_handle());

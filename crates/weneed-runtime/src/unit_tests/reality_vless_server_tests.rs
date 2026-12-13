@@ -717,7 +717,7 @@ fn reality_server_resolution_failure_is_start_failure_before_bind() {
     assert_no_resolver_socket(&probe, &calls);
     let error = prepared.start().unwrap_err();
     assert!(matches!(error.failure(), crate::CoreStartFailure::NativeRawSocks { .. }));
-    assert!(error.report().cleanup_failures().is_empty());
+    assert_eq!(error.report().cleanup_failures(), []);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     drop(probe.accept().unwrap());
     drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
@@ -743,7 +743,7 @@ fn reality_server_startup_cancellation_is_checked_before_and_after_lookup() {
         }
         let error = prepared.start().unwrap_err();
         assert_eq!(error.failure(), crate::CoreStartFailure::Cancelled);
-        assert!(error.report().cleanup_failures().is_empty());
+        assert_eq!(error.report().cleanup_failures(), []);
         assert_eq!(calls.load(Ordering::SeqCst), usize::from(cancel_during_lookup));
         if cancel_during_lookup {
             drop(probe.accept().unwrap());

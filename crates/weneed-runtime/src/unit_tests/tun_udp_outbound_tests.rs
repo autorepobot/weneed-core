@@ -946,7 +946,6 @@ async fn vmess_finish_resumes_the_same_terminal_frame_after_cancellation() {
     assert_pending_once(peer_io.read(&mut byte));
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[tokio::test]
 async fn vmess_only_tcp_multiplex_falls_back_to_xudp_and_native_udp() {
     for encoding in ["xudp", "native", "packetAddr"] {
@@ -1060,7 +1059,6 @@ fn udp_outcome_reporting_degrades_only_udp_health_on_node_fault() {
         &config,
         platform(),
         &BTreeMap::new(),
-        #[cfg(feature = "experimental-vless-raw-async")]
         &BTreeMap::new(),
         None,
         &(Arc::new(FirstAddress) as Arc<dyn AddressSelector>),

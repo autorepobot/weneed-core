@@ -11,7 +11,6 @@ use weneed_routing_core::{
     IngressContext, Network, OutboundPreparation, ResolveQuery, Resolver, prepare_outbound,
 };
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::{NativeStepRouteOutcome, UdpAccessMeta};
 use super::{
     DirectSocketTarget, PreparedTcpOutboundKind, RoutedTcpTarget, TcpDispatchError, TcpDispatcher,
@@ -24,7 +23,6 @@ where
     S: AddressSelector,
 {
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn native_router_rules(
         &self,
     ) -> Option<(&[weneed_routing_core::NativeRouteRule], Option<&str>)> {
@@ -33,12 +31,10 @@ where
             .and_then(|router| router.native_rules().map(|rules| (rules, router.final_outbound())))
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn default_inbound(&self) -> Option<&InboundIdentity> {
         self.inbound.as_deref()
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn is_freedom_outbound(&self, outbound_index: usize) -> bool {
         matches!(
             self.outbounds.get(outbound_index).map(|o| &o.kind),
@@ -46,7 +42,6 @@ where
         )
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn lookup_process_owner(
         &self,
         network: weneed_routing_core::Network,
@@ -113,26 +108,22 @@ where
                 matched_asn: None,
                 result: "rejected",
             });
-        } else {
-            #[cfg(feature = "experimental-vless-raw-async")]
-            if self.log_runtime.is_none()
-                && target.network() == Network::Udp
-                && ingress.route_network != Some(weneed_routing_core::RouteNetwork::Icmp)
-            {
-                self.record_udp_access_meta(UdpAccessMeta {
-                    outbound_index: None,
-                    source: ingress.source,
-                    inbound_tag: ingress.inbound.map_or("", InboundIdentity::tag).into(),
-                    target: target.clone(),
-                    matched_asn: None,
-                    audit_tags: audit_tags.into(),
-                });
-            }
+        } else if self.log_runtime.is_none()
+            && target.network() == Network::Udp
+            && ingress.route_network != Some(weneed_routing_core::RouteNetwork::Icmp)
+        {
+            self.record_udp_access_meta(UdpAccessMeta {
+                outbound_index: None,
+                source: ingress.source,
+                inbound_tag: ingress.inbound.map_or("", InboundIdentity::tag).into(),
+                target: target.clone(),
+                matched_asn: None,
+                audit_tags: audit_tags.into(),
+            });
         }
         self.emit_audit_event("reject", target, ingress, audit_tags);
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn emit_hijack_dns_access_log(
         &self,
         target: &Destination,
@@ -195,7 +186,6 @@ where
         }
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn finalize_native_step_route(
         &self,
         outcome: NativeStepRouteOutcome<'_>,
@@ -303,7 +293,6 @@ where
             .map(|(resolved, _)| resolved)
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     fn precheck_native_static_route(
         &self,
         rules: &[weneed_routing_core::NativeRouteRule],
@@ -402,7 +391,6 @@ where
             .ok_or(TcpDispatchError::UnknownOutbound)
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn precheck_static_route_index(
         &self,
         target: &Destination,
@@ -500,7 +488,6 @@ where
                 dial_addresses: Vec::new(),
                 matched_asn: None,
                 audit_tags: Box::new([]),
-                #[cfg(feature = "experimental-vless-raw-async")]
                 options: weneed_routing_core::RouteOptions::default(),
             });
         };
@@ -546,7 +533,6 @@ where
                 dial_addresses: Vec::new(),
                 matched_asn: None,
                 audit_tags: Box::new([]),
-                #[cfg(feature = "experimental-vless-raw-async")]
                 options: weneed_routing_core::RouteOptions::default(),
             }),
             Some(decision) => Ok(SelectedRouteTarget {
@@ -555,7 +541,6 @@ where
                 dial_addresses: decision.dial_addresses().to_vec(),
                 matched_asn: decision.matched_asn().map(Into::into),
                 audit_tags: decision.audit_tags().into(),
-                #[cfg(feature = "experimental-vless-raw-async")]
                 options: decision.options().clone(),
             }),
         }
@@ -602,21 +587,18 @@ where
                 matched_asn: selected.matched_asn.as_deref(),
                 result: "accepted",
             });
-        } else {
-            #[cfg(feature = "experimental-vless-raw-async")]
-            if self.log_runtime.is_none()
-                && selected.dial_target.network() == Network::Udp
-                && ingress.route_network != Some(weneed_routing_core::RouteNetwork::Icmp)
-            {
-                self.record_udp_access_meta(UdpAccessMeta {
-                    outbound_index: Some(outbound_index),
-                    source: ingress.source,
-                    inbound_tag: ingress.inbound.map_or("", InboundIdentity::tag).into(),
-                    target: selected.dial_target.clone(),
-                    matched_asn: selected.matched_asn.clone(),
-                    audit_tags: selected.audit_tags.clone(),
-                });
-            }
+        } else if self.log_runtime.is_none()
+            && selected.dial_target.network() == Network::Udp
+            && ingress.route_network != Some(weneed_routing_core::RouteNetwork::Icmp)
+        {
+            self.record_udp_access_meta(UdpAccessMeta {
+                outbound_index: Some(outbound_index),
+                source: ingress.source,
+                inbound_tag: ingress.inbound.map_or("", InboundIdentity::tag).into(),
+                target: selected.dial_target.clone(),
+                matched_asn: selected.matched_asn.clone(),
+                audit_tags: selected.audit_tags.clone(),
+            });
         }
         let outbound_tag = self
             .outbounds
@@ -629,14 +611,12 @@ where
             dial_addresses: selected.dial_addresses,
             matched_asn: selected.matched_asn,
             group_cancel,
-            #[cfg(feature = "experimental-vless-raw-async")]
             options: selected.options,
         })
     }
 
     /// Resolves an explicit outbound index (for example `hysteria2.settings.realm.detour`),
     /// walking any nested `outbound[].group` down to a concrete leaf outbound.
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn explicit_outbound_target(
         &self,
         initial_index: usize,
@@ -664,7 +644,6 @@ where
         })
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     fn record_egress_reject_delay(&self, cancellation: &CancellationToken, delay: Duration) {
         if delay.is_zero() {
             return;
@@ -690,7 +669,6 @@ where
         }
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn take_egress_reject_delay(&self, cancellation: &CancellationToken) -> Duration {
         let now = Instant::now();
         let mut guard = self
@@ -708,19 +686,16 @@ where
         }
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn outbound_tag_at(&self, index: usize) -> &str {
         self.outbounds
             .get(index)
             .map_or("", |outbound| outbound.tag.as_ref())
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) const fn has_log_runtime(&self) -> bool {
         self.log_runtime.is_some()
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     fn record_udp_access_meta(&self, meta: UdpAccessMeta) {
         let now = Instant::now();
         let mut guard = self
@@ -739,7 +714,6 @@ where
         guard.push_back((now, meta));
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn take_udp_access_meta(
         &self,
         outbound_index: Option<usize>,
@@ -788,7 +762,6 @@ where
     }
 
     /// Applies the selected direct outbound's policy to each eligible address.
-    #[cfg(any(test, feature = "experimental-vless-raw-async"))]
     pub(crate) fn direct_targets_with_resolver<Q: Resolver>(
         &self,
         routed: &RoutedTcpTarget,
@@ -804,10 +777,7 @@ where
         ) {
             Ok(targets) => Ok(targets),
             Err((TcpDispatchError::RouteRejected, delay)) => {
-                #[cfg(feature = "experimental-vless-raw-async")]
                 self.record_egress_reject_delay(cancellation, delay);
-                #[cfg(not(feature = "experimental-vless-raw-async"))]
-                let _ = delay;
                 Err(TcpDispatchError::RouteRejected)
             }
             Err((err, _)) => Err(err),
@@ -1041,7 +1011,6 @@ struct SelectedRouteTarget {
     dial_addresses: Vec<IpAddr>,
     matched_asn: Option<Box<str>>,
     audit_tags: Box<[Box<str>]>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     options: weneed_routing_core::RouteOptions,
 }
 
@@ -1053,7 +1022,6 @@ struct FreedomResolvePolicy<'a> {
     egress: Option<&'a Arc<weneed_routing_core::EgressFilter>>,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn resolve_step_dial_target(
     normalized: Destination,
     dial_addresses: &[IpAddr],
@@ -1072,7 +1040,6 @@ fn resolve_step_dial_target(
         .unwrap_or(normalized)
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn build_precheck_step_ingress<'a>(
     ingress: &IngressContext<'a>,
     shared_env: Option<&'a Arc<weneed_routing_core::SharedRouteEnv>>,

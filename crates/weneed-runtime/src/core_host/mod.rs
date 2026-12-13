@@ -23,14 +23,11 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{AddressSelector, Resolver};
 
 use crate::config_driven_dns::{ConfiguredNetworkCancellation, ConfiguredNetworkOwner};
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::tcp_outbound::raw::CoreNativeRawSocksPrepareError;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::core_host_raw_native::{
     CoreNativeRawSocksObserver, CoreNativeRawSocksReport, CoreNativeRawSocksSnapshot,
     NativeRawCoreService,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::raw_server_async_observe::RawServerAsyncSnapshot;
 use crate::{
     ConfigDrivenDnsCapabilityError, ConfiguredNetworkOwnerFailure,
@@ -74,7 +71,6 @@ pub enum CoreLifecycleState {
 /// Side-effect-free Core preparation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CorePrepareError {
-    NativeRawSocksFeatureUnavailable,
     /// Explicit WS configuration requires its production transport module.
     WebSocketFeatureUnavailable,
     HttpUpgradeFeatureUnavailable,
@@ -107,7 +103,6 @@ pub enum CorePrepareError {
     ApiPipeDaclUnavailable,
     CertificateProvider { reason: &'static str },
     GrpcConfiguration(&'static str),
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeRawSocks(CoreNativeRawSocksPrepareError),
     /// A runnable Core requires at least one inbound.
     NoInbounds,
@@ -163,9 +158,6 @@ impl fmt::Display for CorePrepareError {
     )]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NativeRawSocksFeatureUnavailable => {
-                formatter.write_str("native raw SOCKS requires experimental-vless-raw-async")
-            }
             Self::WebSocketFeatureUnavailable => {
                 formatter.write_str("WebSocket requires transport-ws")
             }
@@ -219,7 +211,6 @@ impl fmt::Display for CorePrepareError {
                 write!(formatter, "Linux network namespace check failed: {reason}")
             }
             Self::GrpcConfiguration(reason) => write!(formatter, "CoreHostPolicy.grpc: {reason}"),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeRawSocks(error) => error.fmt(formatter),
             Self::NoInbounds => formatter.write_str("Core requires at least one inbound"),
             Self::TooManyInbounds { count, limit } => {
@@ -268,7 +259,6 @@ impl fmt::Display for CorePrepareError {
 impl Error for CorePrepareError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeRawSocks(error) => Some(error),
             Self::ConfiguredDns(error) => Some(error),
             Self::DnsInboundTls { error, .. } => Some(error),
@@ -290,7 +280,6 @@ impl Error for CorePrepareError {
             Self::NetworkNamespace(_) => None,
             Self::CertificateProvider { .. }
             | Self::ApiPipeDaclUnavailable
-            | Self::NativeRawSocksFeatureUnavailable
             | Self::WebSocketFeatureUnavailable
             | Self::HttpUpgradeFeatureUnavailable
             | Self::MkcpFeatureUnavailable
@@ -358,7 +347,6 @@ mod prepared_plan;
 mod instance_and_owned;
 mod supervisor;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_tls_certs::accept_stop::AcceptStopSignal;
 pub use builders::{ConfiguredCoreInstanceBuilder, CoreInstanceBuilder};
 pub use control::CoreControl;
@@ -378,7 +366,7 @@ use supervisor::{
 };
 
 
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "../unit_tests/core_server_cancellation_tests.rs"]
 mod server_cancellation_tests;
 

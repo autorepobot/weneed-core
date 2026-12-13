@@ -675,7 +675,6 @@ fn dhcp_loop_filter_and_tc_fallback_plus_mdns_cache_flush() {
     let _ = m_thread.join();
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -1419,7 +1418,6 @@ fn dns_doq_and_doh3_four_tuple_self_loop_aborts_at_hop_one_with_servfail() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 #[allow(
     clippy::too_many_lines,

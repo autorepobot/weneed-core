@@ -24,20 +24,18 @@ use weneed_tun_platform::tun_udp_adaptive::{
 };
 use weneed_vless_session::{Account, OutboundRequestSent, OutboundSession, RequestMetadata};
 use weneed_vless_wire::{Address, Command, Destination as WireDestination, HeaderAddons};
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_vmess_wire::PACKET_ADDR_MAGIC_DOMAIN;
 use weneed_vmess_wire::{
     Address as VmessAddress, BodyEncoder, ClientResponse, ClientSession, Command as VmessCommand,
     Destination as VmessDestination, Security as VmessWireSecurity,
 };
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::connections::PacketAddrResolver;
 use super::connections::{
     RuntimeUdpConnection, link_group_cancellation, wrap_full_cone_open_with_cancel,
     wrap_full_cone_open_with_group_cancel, wrap_udp_connection_with_group_cancel,
 };
-#[cfg(all(feature = "experimental-vless-raw-async", feature = "transport-ws"))]
+#[cfg(feature = "transport-ws")]
 use super::connections::WsMaintAbortGuard;
 use super::io_codecs::GatedRawIo;
 use super::{Dispatcher, Endpoint, VmessServer};
@@ -1073,7 +1071,6 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         ctx: &UdpEndpointOpenCtx<'_>,
     ) -> Result<TunUdpConnection, TunUdpError> {
         match endpoint {
-            #[cfg(feature = "experimental-vless-raw-async")]
             Endpoint::NativeTrojan { endpoint, tag } => {
                 Box::pin(open_native_trojan(
                     endpoint,
@@ -1086,7 +1083,6 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 ))
                 .await
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Endpoint::NativeShadowsocks { endpoint } => {
                 let ready = Box::pin(endpoint.open_shadowsocks_udp_session_with_mode(
                     ctx.logical,
@@ -1105,7 +1101,6 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 }
                 .into())
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Endpoint::Socks(endpoint) => {
                 Box::pin(endpoint.open_udp_with_mode(
                     ctx.logical,
@@ -1116,7 +1111,6 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 ))
                 .await
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Endpoint::NativeVmess {
                 endpoint,
                 packet_addr,
@@ -1124,7 +1118,6 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 self.open_native_vmess_udp_endpoint(endpoint, *packet_addr, use_multi, ctx)
                     .await
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Endpoint::NativeVless {
                 endpoint,
                 packet_addr,
@@ -1174,12 +1167,10 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 ))
                 .await
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Endpoint::VlessReverse(endpoint) => {
                 Box::pin(endpoint.open_udp(ctx.logical, ctx.deadline, ctx.cancel, ctx.source, None))
                     .await
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Endpoint::VlessMux(pool) => {
                 Box::pin(pool.open_udp_with_mode(
                     ctx.logical,
@@ -1190,7 +1181,6 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 ))
                 .await
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Endpoint::Wireguard(endpoint) => {
                 Box::pin(endpoint.open_outbound_udp_with_mode(
                     ctx.logical,
@@ -1462,7 +1452,6 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         .into())
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     async fn resolve_packet_addr_target(
         &self,
         logical: &Destination,
@@ -1486,7 +1475,6 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         }
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     fn build_packet_addr_multi(
         &self,
         use_multi: bool,
@@ -1509,7 +1497,6 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         })
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     async fn open_native_vmess_udp_endpoint(
         &self,
         endpoint: &crate::vless_raw_native::RawEndpoint,
@@ -1567,7 +1554,6 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         .into())
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     async fn open_native_vless_udp_endpoint(
         &self,
         endpoint: &crate::vless_raw_native::RawEndpoint,
@@ -1737,7 +1723,6 @@ pub(super) async fn open_trojan(
     .into())
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) async fn open_native_trojan(
     endpoint: &crate::vless_raw_native::RawEndpoint,
     outbound_tag: &str,

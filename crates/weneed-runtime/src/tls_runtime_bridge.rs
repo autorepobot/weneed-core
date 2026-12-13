@@ -65,7 +65,6 @@ impl CertUrlTransport for RuntimeCertUrlTransport {
         Box::pin(async move {
             let dns = self.dns_slot.as_ref().and_then(|s| s.get().cloned());
             let detour = detour_index.and_then(|idx| self.detours.get(&idx).map(Arc::as_ref));
-            #[cfg(feature = "experimental-vless-raw-async")]
             let stream = {
                 use crate::dial_detour::PlatformNetworkDetourExt as _;
                 Box::pin(crate::wireguard::with_wireguard_detour_hub(
@@ -82,17 +81,6 @@ impl CertUrlTransport for RuntimeCertUrlTransport {
                 ))
                 .await?
             };
-            #[cfg(not(feature = "experimental-vless-raw-async"))]
-            let stream = dial_url_stream(
-                url,
-                domain_resolver,
-                detour,
-                dns.as_ref(),
-                &self.platform,
-                deadline,
-                cancel,
-            )
-            .await?;
             Ok(Box::new(stream) as Box<dyn CertAsyncStream>)
         })
     }

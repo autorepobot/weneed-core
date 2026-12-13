@@ -3,15 +3,12 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::time::Instant;
 
 use weneed_config_adapter::NativeRuleRuntimePlan;
-#[cfg(all(feature = "experimental-vless-raw-async", not(feature = "tun-tcp")))]
+#[cfg(not(feature = "tun-tcp"))]
 use weneed_config_adapter::{AddressPlan, OutboundProtocolPlan};
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_routing_core::{Destination, Host, Network};
 
 use crate::PlatformNetwork;
@@ -33,7 +30,7 @@ pub(crate) struct PreparedRuleSets {
     pub(super) tun_dns_monitor: TunExcludeDnsMonitor,
 }
 
-#[cfg(all(feature = "experimental-vless-raw-async", not(feature = "tun-tcp")))]
+#[cfg(not(feature = "tun-tcp"))]
 pub(super) fn raw_physical_target(
     outbound: &weneed_config_adapter::OutboundHandlerPlan,
 ) -> Option<(&AddressPlan, u16, Option<weneed_routing_core::DnsResolverId>)> {
@@ -57,7 +54,6 @@ pub(super) fn raw_physical_target(
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) struct RuleSetDetourBackend {
     pub(super) outer_hub: Option<Arc<crate::dial_detour::DetourHub>>,
     pub(super) prepared: std::sync::Mutex<HashMap<usize, PreparedDetour>>,
@@ -65,14 +61,12 @@ pub(super) struct RuleSetDetourBackend {
     pub(super) shutdown: CancellationToken,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl Drop for RuleSetDetourBackend {
     fn drop(&mut self) {
         self.shutdown.cancel();
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 struct DirectDetourConnect {
     platform: PlatformNetwork,
     sources: weneed_config_adapter::DirectDialSources,
@@ -80,7 +74,6 @@ struct DirectDetourConnect {
     egress_filter: Option<Arc<weneed_routing_core::EgressFilter>>,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 struct VlessDetourConnect {
     endpoint: Arc<crate::raw_native::RawNativeEndpoint>,
     counters: Arc<crate::vless_raw_state::RawCounters>,
@@ -88,7 +81,6 @@ struct VlessDetourConnect {
     owners: Arc<crate::rule_set_fetcher::DetourTransportOwners>,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl RuleSetDetourBackend {
     pub(super) fn new(
         outer_hub: Option<Arc<crate::dial_detour::DetourHub>>,
@@ -118,7 +110,6 @@ impl RuleSetDetourBackend {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) async fn bind_loopback_pair()
 -> Result<(tokio::net::TcpStream, tokio::net::TcpStream), crate::PlatformNetworkError> {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -150,7 +141,6 @@ pub(super) async fn bind_loopback_pair()
     Ok((server_stream, client_stream))
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl RuleSetDetourBackend {
     fn resolve_detour_entry(
         &self,
@@ -356,7 +346,6 @@ impl RuleSetDetourBackend {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl crate::dial_detour::DetourBackend for RuleSetDetourBackend {
     fn connect_tcp<'a>(
         &'a self,

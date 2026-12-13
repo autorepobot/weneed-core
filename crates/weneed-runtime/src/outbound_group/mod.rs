@@ -959,7 +959,6 @@ mod selection_and_psl;
 mod health_check;
 mod probe_io;
 
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 pub(crate) use health_check::dial_suppresses_tun_auto_detect;
 pub(crate) use health_check::{
     HealthCheckConfigInputs, HealthCheckManager, PreparedHealthCheck, build_escape_platform,
@@ -981,7 +980,7 @@ use {
     weneed_config_adapter::{DomainStrategyPlan, NativeHealthCheckPlan},
     weneed_routing_core::{DomainName, Host, ResolveQuery, Resolver},
 };
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 use crate::server_resolution::ServerResolutionBackend;
 
 #[cfg(test)]

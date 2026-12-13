@@ -405,7 +405,6 @@ fn single_stack_ip_strategy_rejects_mismatched_dns_family_pool() {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 fn native_bind_wait_timeout_honors_global_inbound_and_user_profiles() {
 

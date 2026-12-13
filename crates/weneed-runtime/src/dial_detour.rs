@@ -9,44 +9,28 @@
 
 pub(crate) use weneed_protocols::dial_detour_hooks::*;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::future::Future;
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::io;
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::net::{Ipv4Addr, SocketAddr};
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::pin::Pin;
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::sync::{Arc, Weak};
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::time::Instant;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use tokio::net::{TcpListener, TcpStream};
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_routing_core::{Destination, Host};
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::PlatformNetworkError;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::native_socks_transport::{
     NativeDispatch, NativeFrontendReport as _, NativeSocksDispatcher,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::outbound_mux_pool::{MuxRegistryGuard, NullMuxObserver};
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::platform_network::{PlatformIoErrorKind, PlatformPolicyError};
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::socks_handshake::SocksReplyVersion;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, RawUploadReady};
 #[cfg(feature = "tun-tcp")]
 use crate::tun_udp_outbound::{TunUdpDispatcher, TunUdpOpen};
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) struct DispatcherDetourBackend {
     tcp: Weak<dyn NativeSocksDispatcher<Session = RawUploadReady>>,
     #[cfg(feature = "tun-tcp")]
@@ -54,7 +38,6 @@ pub(crate) struct DispatcherDetourBackend {
     shutdown: CancellationToken,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl DispatcherDetourBackend {
     pub(crate) fn new(
         tcp: &Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>>,
@@ -70,7 +53,6 @@ impl DispatcherDetourBackend {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl DetourBackend for DispatcherDetourBackend {
     fn connect_tcp<'a>(
         &'a self,

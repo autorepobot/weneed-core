@@ -122,7 +122,6 @@ pub(crate) struct RawDispatchBundle {
     #[cfg(feature = "tun-tcp")]
     pub(crate) active_tun_subnets: ActiveTunSubnets,
     http_endpoints: Box<[crate::proxy_outbound::HttpOutboundEndpoint]>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     mux_pools: Box<[Arc<crate::outbound_mux_pool::OutboundMuxPool>]>,
     pub(crate) wireguard_endpoints:
         BTreeMap<Box<str>, Arc<crate::wireguard::WireguardEndpointRuntime>>,
@@ -202,7 +201,6 @@ impl RawDispatchBundle {
             portal_registry: Arc::clone(&self.portal_registry),
             active_tun_subnets: self.active_tun_subnets.clone(),
             http_endpoints: self.http_endpoints.clone(),
-            #[cfg(feature = "experimental-vless-raw-async")]
             mux_pools: self.mux_pools.clone(),
             wireguard_endpoints: self.wireguard_endpoints.clone(),
             wireguard_start_order: Vec::new().into_boxed_slice(),
@@ -216,7 +214,6 @@ impl RawDispatchBundle {
         for endpoint in &self.http_endpoints {
             endpoint.shutdown_pool().await;
         }
-        #[cfg(feature = "experimental-vless-raw-async")]
         for pool in &self.mux_pools {
             pool.shutdown().await;
         }

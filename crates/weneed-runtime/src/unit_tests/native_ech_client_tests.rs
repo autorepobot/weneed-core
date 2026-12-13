@@ -36,10 +36,7 @@ use weneed_routing_core::{DomainName, FirstAddress, ResolveQuery, Resolver};
 use crate::config_driven_dns::{prepare_dns_plan_with_remote_and_quic, spawn_configured_network_with_platform};
 use crate::rule_set_fetcher::{FetchOutcome, fetch_group};
 
-#[cfg(all(
-    feature = "transport-xhttp-h3",
-    feature = "experimental-vless-raw-async"
-))]
+#[cfg(feature = "transport-xhttp-h3")]
 #[path = "ech_h3_split_tests.rs"]
 mod ech_h3_split_tests;
 use crate::{

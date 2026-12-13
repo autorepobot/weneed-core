@@ -666,7 +666,6 @@ fn unified_delay_body_cap_and_direct_fail_closed_dns_egress() {
         });
         let plan = weneed_config_adapter::parse_native_config_json(&json.to_string()).unwrap();
         let reg = Arc::new(OutboundGroupRegistry::from_config(&plan));
-        #[cfg(feature = "experimental-vless-raw-async")]
         let empty_core_slot = Arc::new(OnceLock::new());
         let platform = PlatformNetwork::default();
         let prepared = PreparedHealthCheck::from_config(
@@ -675,9 +674,7 @@ fn unified_delay_body_cap_and_direct_fail_closed_dns_egress() {
                 registry: reg,
                 platform: &platform,
                 live_reload: None,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 raw_endpoints: &BTreeMap::new(),
-                #[cfg(feature = "experimental-vless-raw-async")]
                 resolution_backend: Some(ServerResolutionBackend::configured(empty_core_slot)),
                 fallback_resolver: Some(Arc::new(FailingResolver) as Arc<dyn Resolver + Send + Sync>),
                 dns_slot: None,
@@ -782,9 +779,7 @@ fn pure_udp_member_skips_tcp_probe_and_stays_eligible_for_udp_selection() {
                 registry: Arc::clone(&reg),
                 platform: &platform,
                 live_reload: None,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 raw_endpoints: &BTreeMap::new(),
-                #[cfg(feature = "experimental-vless-raw-async")]
                 resolution_backend: None,
                 fallback_resolver: None,
                 dns_slot: None,
@@ -944,9 +939,7 @@ fn health_check_probe_tls_config_uses_ntp_time_provider() {
             registry: Arc::clone(&reg),
             platform: &platform,
             live_reload: Some(Arc::clone(&live_reload)),
-            #[cfg(feature = "experimental-vless-raw-async")]
             raw_endpoints: &BTreeMap::new(),
-            #[cfg(feature = "experimental-vless-raw-async")]
             resolution_backend: None,
             fallback_resolver: None,
             dns_slot: None,
@@ -1097,9 +1090,7 @@ fn network_change_event_wakes_active_health_checks_after_debounce_and_skips_idle
                 registry: Arc::clone(&reg),
                 platform: &platform,
                 live_reload: None,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 raw_endpoints: &BTreeMap::new(),
-                #[cfg(feature = "experimental-vless-raw-async")]
                 resolution_backend: None,
                 fallback_resolver: None,
                 dns_slot: None,
@@ -2098,7 +2089,6 @@ fn build_escape_platform_suppresses_tun_auto_detect_and_escape_fib() {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 #[allow(
     clippy::too_many_lines,

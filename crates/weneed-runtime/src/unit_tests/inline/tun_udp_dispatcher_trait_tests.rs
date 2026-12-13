@@ -106,7 +106,6 @@ fn build_group_udp_dispatcher_with_blackhole(
         &config,
         net,
         &BTreeMap::new(),
-        #[cfg(feature = "experimental-vless-raw-async")]
         &BTreeMap::new(),
         None,
         &(Arc::new(FirstAddress) as Arc<dyn AddressSelector>),

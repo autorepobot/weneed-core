@@ -5,7 +5,6 @@
 //! Bootstrap DNS, direct `EgressFilter` checks, and cache validation.
 
 use std::io;
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::net::SocketAddr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
@@ -23,10 +22,8 @@ use weneed_routing_core::{DomainName, EgressFilter};
 use crate::config_driven_dns::ConfiguredDnsResolver;
 use crate::connection_budget::ConnectionPermit;
 use crate::PathLease;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::raw_native::RawNativeEndpoint;
 use crate::reality_async::RustlsAsyncStream;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::vless_raw_state::RawCounters;
 use crate::PlatformNetwork;
 use crate::platform_network::{PlatformIoErrorKind, PlatformNetworkError};
@@ -36,7 +33,6 @@ mod http_and_tls;
 
 use detour_dial::{dial_hop, dial_hop_target};
 pub(crate) use detour_dial::dial_detour_host_tcp;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use detour_dial::{
     ensure_startup_ws_resolved, open_detour_upload_ready, pick_static_group_leaf,
 };
@@ -48,7 +44,6 @@ use http_and_tls::{
 const MAX_REDIRECTS: usize = 5;
 pub(super) const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[derive(Default)]
 pub(crate) struct DetourTransportOwners {
     #[cfg(feature = "transport-grpc")]
@@ -64,7 +59,6 @@ pub(crate) struct DetourTransportOwners {
     pub(crate) _detour_hub: Option<Arc<crate::dial_detour::DetourHub>>,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[derive(Clone, Debug)]
 pub(crate) struct StartupWsTarget {
     pub(crate) domain: Box<str>,
@@ -203,7 +197,6 @@ impl std::fmt::Display for DialPath {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DialFailureCause {
-    #[cfg(feature = "experimental-vless-raw-async")]
     Outbound(crate::vless_raw_state::VlessRawFailure),
     Platform(PlatformNetworkError),
     Message(String),
@@ -212,7 +205,6 @@ pub(crate) enum DialFailureCause {
 impl std::fmt::Display for DialFailureCause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Outbound(failure) => write!(f, "{failure}"),
             Self::Platform(err) => write!(f, "Platform({err:?})"),
             Self::Message(msg) => f.write_str(msg),
@@ -246,7 +238,6 @@ pub(crate) enum PreparedDetour {
         domain_resolver: Option<weneed_routing_core::DnsResolverId>,
         identity_digest: [u8; 32],
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     Vless {
         meta: DetourMeta,
         endpoint: Arc<RawNativeEndpoint>,
@@ -275,9 +266,8 @@ impl PreparedDetour {
         match self {
             Self::Direct { meta, .. }
             | Self::Group { meta, .. }
-            | Self::StaticGroup { meta, .. } => meta,
-            #[cfg(feature = "experimental-vless-raw-async")]
-            Self::Vless { meta, .. } => meta,
+            | Self::StaticGroup { meta, .. }
+            | Self::Vless { meta, .. } => meta,
         }
     }
 }
@@ -405,7 +395,6 @@ fn is_ipv6_or_unreachable_error(err: &FetchError) -> bool {
             }
             | PlatformNetworkError::SourceFamilyMismatch,
         ) => true,
-        #[cfg(feature = "experimental-vless-raw-async")]
         DialFailureCause::Outbound(failure) => matches!(
             failure.kind,
             crate::vless_raw_state::VlessRawFailureKind::Platform(
@@ -432,7 +421,6 @@ fn is_timeout_or_deadline_error(err: &FetchError) -> bool {
                 }
                 | PlatformNetworkError::DeadlineExceeded,
             ) => true,
-            #[cfg(feature = "experimental-vless-raw-async")]
             DialFailureCause::Outbound(failure) => matches!(
                 failure.kind,
                 crate::vless_raw_state::VlessRawFailureKind::Deadline
@@ -686,10 +674,8 @@ fn parse_port_tail(tail: &str) -> Result<Option<u16>, FetchError> {
     Ok(Some(port))
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) struct CancelOnDrop(pub(super) CancellationToken);
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
@@ -710,7 +696,6 @@ pub(crate) enum ConnectedStream {
         _lease: PathLease,
         _permit: Option<ConnectionPermit>,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     DetourDuplex {
         stream: tokio::io::DuplexStream,
         _bridge_cancel: CancelOnDrop,
@@ -725,7 +710,6 @@ impl AsyncRead for ConnectedStream {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Direct { stream, .. } => Pin::new(stream).poll_read(cx, buf),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::DetourDuplex { stream, .. } => Pin::new(stream).poll_read(cx, buf),
         }
     }
@@ -739,7 +723,6 @@ impl AsyncWrite for ConnectedStream {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Direct { stream, .. } => Pin::new(stream).poll_write(cx, buf),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::DetourDuplex { stream, .. } => Pin::new(stream).poll_write(cx, buf),
         }
     }
@@ -747,7 +730,6 @@ impl AsyncWrite for ConnectedStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Direct { stream, .. } => Pin::new(stream).poll_flush(cx),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::DetourDuplex { stream, .. } => Pin::new(stream).poll_flush(cx),
         }
     }
@@ -755,7 +737,6 @@ impl AsyncWrite for ConnectedStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Direct { stream, .. } => Pin::new(stream).poll_shutdown(cx),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::DetourDuplex { stream, .. } => Pin::new(stream).poll_shutdown(cx),
         }
     }

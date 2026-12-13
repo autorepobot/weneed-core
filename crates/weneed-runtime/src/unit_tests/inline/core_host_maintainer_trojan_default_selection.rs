@@ -56,20 +56,6 @@ fn maintainer_trojan_config_selects_its_supported_executor() {
     )
     .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
     .prepare();
-    if cfg!(feature = "experimental-vless-raw-async") {
-        assert!(prepared.is_ok(), "default Trojan prepare must succeed");
-        assert!(
-            explicit.is_ok(),
-            "explicit native Trojan prepare must succeed"
-        );
-    } else {
-        assert!(matches!(
-            prepared,
-            Err(CorePrepareError::NativeRawSocksFeatureUnavailable)
-        ));
-        assert!(matches!(
-            explicit,
-            Err(CorePrepareError::NativeRawSocksFeatureUnavailable)
-        ));
-    }
+    assert_eq!(prepared.unwrap().status().socks_execution_mode(), CoreSocksExecutionMode::default());
+    assert_eq!(explicit.unwrap().status().socks_execution_mode(), CoreSocksExecutionMode::default());
 }

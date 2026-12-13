@@ -138,7 +138,6 @@ struct PreparedTcpOutbound {
     kind: PreparedTcpOutboundKind,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) struct NativeStepRouteOutcome<'a> {
     pub(crate) outbound_tag: Option<&'a str>,
     pub(crate) dial_target: Destination,
@@ -154,7 +153,6 @@ pub(crate) struct RoutedTcpTarget {
     pub(crate) dial_addresses: Vec<IpAddr>,
     pub(crate) matched_asn: Option<Box<str>>,
     pub(crate) group_cancel: Option<crate::GroupCancellation>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) options: weneed_routing_core::RouteOptions,
 }
 
@@ -249,7 +247,6 @@ impl FakeIpHandle {
 type InboundPolicyMeta = (Option<Box<str>>, Option<u64>);
 type OutboundPolicyMeta = (Option<Box<str>>, Option<u64>, Option<u64>);
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[derive(Clone)]
 pub(crate) struct UdpAccessMeta {
     pub(crate) outbound_index: Option<usize>,
@@ -282,9 +279,7 @@ pub struct TcpDispatcher<R, S> {
     process_lookup: crate::process_info::ProcessLookupGate,
     inbound_policy_meta: std::collections::BTreeMap<Box<str>, InboundPolicyMeta>,
     outbound_policy_meta: Box<[OutboundPolicyMeta]>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     egress_reject_delays: std::sync::Mutex<Vec<(CancellationToken, Instant, Duration)>>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     udp_access_meta: std::sync::Mutex<std::collections::VecDeque<(Instant, UdpAccessMeta)>>,
 }
 
@@ -424,9 +419,7 @@ where
                 process_lookup,
                 inbound_policy_meta: std::collections::BTreeMap::new(),
                 outbound_policy_meta: Box::new([]),
-                #[cfg(feature = "experimental-vless-raw-async")]
                 egress_reject_delays: std::sync::Mutex::new(Vec::new()),
-                #[cfg(feature = "experimental-vless-raw-async")]
                 udp_access_meta: std::sync::Mutex::new(std::collections::VecDeque::new()),
             },
             native_indices,
@@ -474,7 +467,6 @@ where
         self
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn ntp_clock(&self) -> Option<&Arc<crate::ntp_sync::NtpClock>> {
         self.ntp_clock.as_ref()
     }
@@ -555,7 +547,6 @@ where
         self
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn with_inbound(mut self, inbound: Option<Arc<InboundIdentity>>) -> Self {
         self.inbound = inbound;
         self

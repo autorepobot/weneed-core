@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::NativeRawCoreService;
 use super::{
     Arc, AssertUnwindSafe, Condvar, CoreCleanupFailure, CoreLifecycleState, CoreOwned,
@@ -98,9 +97,7 @@ pub(super) fn run_supervisor_contained(shared: &CoreShared, mut owned: CoreOwned
                 runtime_failure: Some(CoreRuntimeFailure::SupervisorPanicked),
                 cleanup_failures: cleanup_failures.into_boxed_slice(),
                 cleanup_failures_truncated: false,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 native_raw_socks: owned.native_raw_report.clone(),
-                #[cfg(feature = "experimental-vless-raw-async")]
                 native_vless_server: shared.vless_report(),
                 configured_network: None,
                 dispatcher: report_source.report(),
@@ -173,14 +170,12 @@ pub(super) fn run_supervisor(shared: &CoreShared, owned: &mut CoreOwned) -> Core
         if shared.cancellation.is_cancelled() {
             break None;
         }
-        #[cfg(feature = "experimental-vless-raw-async")]
         if let Some(inbound_index) = shared.unexpected_vless_exit() {
             break Some(CoreRuntimeFailure::NativeInboundExited { inbound_index });
         }
         if owned.dns_ingress.as_ref().is_some_and(crate::dns_inbound::DnsIngressOwner::is_finished) {
             break Some(CoreRuntimeFailure::DnsListenerExited);
         }
-        #[cfg(feature = "experimental-vless-raw-async")]
         if owned
             .native_raw_socks
             .as_ref()

@@ -15,7 +15,6 @@ use weneed_config_adapter::{
     StreamNetwork, StreamSecurityPlan, UdpAssociationMode, VlessFlow, VlessOutboundEncryptionPlan,
     VmessSecurity,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_config_adapter::{ShadowsocksUdpEncoding, SocksUdpEncoding};
 #[cfg(test)]
 use weneed_protocols::udp_hooks::TunIcmpEchoRequest;
@@ -80,12 +79,10 @@ pub(super) enum Endpoint {
         account: Arc<Account>,
     },
     Trojan(Box<TrojanEndpoint>),
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeTrojan {
         endpoint: Box<crate::vless_raw_native::RawEndpoint>,
         tag: Box<str>,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeShadowsocks {
         endpoint: Box<crate::vless_raw_native::RawEndpoint>,
     },
@@ -95,7 +92,6 @@ pub(super) enum Endpoint {
         uuid: [u8; 16],
         security: VmessWireSecurity,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     Socks(Box<crate::proxy_outbound::SocksOutboundEndpoint>),
     #[cfg(feature = "transport-anytls")]
     AnyTls(Box<crate::anytls_native::AnyTlsEndpoint>),
@@ -103,21 +99,16 @@ pub(super) enum Endpoint {
     Hysteria2(Box<crate::hysteria2::Hysteria2OutboundEndpoint>),
     #[cfg(feature = "transport-tuic")]
     Tuic(Box<crate::tuic::TuicOutboundEndpoint>),
-    #[cfg(feature = "experimental-vless-raw-async")]
     VlessReverse(crate::vless_reverse::PortalOutboundEndpoint),
-    #[cfg(feature = "experimental-vless-raw-async")]
     VlessMux(Arc<crate::outbound_mux_pool::OutboundMuxPool>),
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeVmess {
         endpoint: Box<crate::vless_raw_native::RawEndpoint>,
         packet_addr: bool,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeVless {
         endpoint: Box<crate::vless_raw_native::RawEndpoint>,
         packet_addr: bool,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     Wireguard(Arc<crate::wireguard::WireguardEndpointRuntime>),
     Unsupported,
 }
@@ -162,7 +153,6 @@ pub(crate) struct Dispatcher<R, S> {
     dial_sources: Box<[DirectDialSources]>,
     outbound_udp_association_modes: Box<[UdpAssociationMode]>,
     outbound_supports_multi_target_udp: Box<[bool]>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     resolution_backend: Option<ServerResolutionBackend>,
     platform: PlatformNetwork,
     outbound_platforms: Arc<[PlatformNetwork]>,
@@ -328,7 +318,6 @@ impl<R, S> Dispatcher<R, S> {
         endpoints: &BTreeMap<usize, crate::raw_native::RawNativeEndpoint>,
     ) -> Self {
         for (&index, endpoint) in endpoints {
-            #[cfg(feature = "experimental-vless-raw-async")]
             if matches!(
                 self.endpoints.get(index),
                 Some(Endpoint::VlessMux(_) | Endpoint::NativeVless { .. })
@@ -368,7 +357,6 @@ impl<R, S> Dispatcher<R, S> {
         config: &CoreConfigPlan,
         platform: PlatformNetwork,
         trojan: &BTreeMap<usize, TrojanEndpoint>,
-        #[cfg(feature = "experimental-vless-raw-async")]
         native: &BTreeMap<usize, crate::raw_native::RawNativeEndpoint>,
         resolution_backend: Option<&ServerResolutionBackend>,
         selector: &Arc<dyn AddressSelector>,
@@ -425,7 +413,6 @@ impl<R, S> Dispatcher<R, S> {
                 }
                 #[cfg(not(feature = "transport-tuic"))]
                 OutboundProtocolPlan::Tuic(_) => Endpoint::Unsupported,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 OutboundProtocolPlan::Socks(socks) => {
                     if socks.udp_relay()
                         && let Some(crate::raw_native::RawNativeEndpoint::Socks(ep)) =
@@ -437,9 +424,6 @@ impl<R, S> Dispatcher<R, S> {
                         Endpoint::Unsupported
                     }
                 }
-                #[cfg(not(feature = "experimental-vless-raw-async"))]
-                OutboundProtocolPlan::Socks(_) => Endpoint::Unsupported,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 OutboundProtocolPlan::VlessReverse(rev) => {
                     if rev.udp_relay()
                         && let Some(crate::raw_native::RawNativeEndpoint::VlessReverse(ep)) =
@@ -450,9 +434,6 @@ impl<R, S> Dispatcher<R, S> {
                         Endpoint::Unsupported
                     }
                 }
-                #[cfg(not(feature = "experimental-vless-raw-async"))]
-                OutboundProtocolPlan::VlessReverse(_) => Endpoint::Unsupported,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 OutboundProtocolPlan::Wireguard(wg) => {
                     if wg.settings.udp_relay
                         && let Some(crate::raw_native::RawNativeEndpoint::Wireguard(ep)) =
@@ -463,8 +444,6 @@ impl<R, S> Dispatcher<R, S> {
                         Endpoint::Unsupported
                     }
                 }
-                #[cfg(not(feature = "experimental-vless-raw-async"))]
-                OutboundProtocolPlan::Wireguard(_) => Endpoint::Unsupported,
                 OutboundProtocolPlan::Trojan(plan) => {
                     if let Some(native_trojan) = plan.native() {
                         if !native_trojan.udp_relay()
@@ -497,7 +476,6 @@ impl<R, S> Dispatcher<R, S> {
                             .map_or(Endpoint::Unsupported, |ep| Endpoint::Trojan(Box::new(ep)))
                     }
                 }
-                #[cfg(feature = "experimental-vless-raw-async")]
                 OutboundProtocolPlan::Shadowsocks(ss) => {
                     if !ss.udp_relay() {
                         return Endpoint::Unsupported;
@@ -527,8 +505,6 @@ impl<R, S> Dispatcher<R, S> {
                         _ => Endpoint::Unsupported,
                     }
                 }
-                #[cfg(not(feature = "experimental-vless-raw-async"))]
-                OutboundProtocolPlan::Shadowsocks(_) => Endpoint::Unsupported,
                 OutboundProtocolPlan::Vless(vless) => {
                     if !vless.udp_relay()
                         || outbound
@@ -537,7 +513,6 @@ impl<R, S> Dispatcher<R, S> {
                     {
                         return Endpoint::Unsupported;
                     }
-                    #[cfg(feature = "experimental-vless-raw-async")]
                     if vless.is_native()
                         && let Some(crate::raw_native::RawNativeEndpoint::Vless(endpoint)) =
                             native.get(&index)
@@ -632,7 +607,6 @@ impl<R, S> Dispatcher<R, S> {
                         if !native_vmess.udp_relay() {
                             return Endpoint::Unsupported;
                         }
-                        #[cfg(feature = "experimental-vless-raw-async")]
                         {
                             let Some(crate::raw_native::RawNativeEndpoint::Vless(endpoint)) =
                                 native.get(&index)
@@ -649,8 +623,6 @@ impl<R, S> Dispatcher<R, S> {
                                     == weneed_config_adapter::VlessUdpEncoding::PacketAddr,
                             };
                         }
-                        #[cfg(not(feature = "experimental-vless-raw-async"))]
-                        return Endpoint::Unsupported;
                     }
                     if outbound
                         .mux()
@@ -731,9 +703,7 @@ impl<R, S> Dispatcher<R, S> {
             .zip(config.outbounds().iter())
             .map(|(ep, o)| match (ep, o.protocol()) {
                 (Endpoint::Trojan(_), _) => true,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 (Endpoint::NativeTrojan { .. }, _) => true,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 (Endpoint::NativeShadowsocks { .. }, OutboundProtocolPlan::Shadowsocks(ss)) => {
                     matches!(
                         ss.udp_encoding(),
@@ -742,7 +712,6 @@ impl<R, S> Dispatcher<R, S> {
                             | ShadowsocksUdpEncoding::SingUotV2
                     )
                 }
-                #[cfg(feature = "experimental-vless-raw-async")]
                 (Endpoint::Socks(_), OutboundProtocolPlan::Socks(socks)) => matches!(
                     socks.udp_encoding(),
                     None | Some(
@@ -757,13 +726,9 @@ impl<R, S> Dispatcher<R, S> {
                 (Endpoint::Hysteria2(_), OutboundProtocolPlan::Hysteria2(_)) => true,
                 #[cfg(feature = "transport-tuic")]
                 (Endpoint::Tuic(_), OutboundProtocolPlan::Tuic(_)) => true,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 (Endpoint::VlessMux(_), _) => true,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 (Endpoint::NativeVless { packet_addr: true, .. }, _) => true,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 (Endpoint::NativeVmess { packet_addr: true, .. }, _) => true,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 (Endpoint::Wireguard(_), OutboundProtocolPlan::Wireguard(_)) => true,
                 _ => false,
             })
@@ -824,7 +789,6 @@ impl<R, S> Dispatcher<R, S> {
             dial_sources,
             outbound_udp_association_modes,
             outbound_supports_multi_target_udp,
-            #[cfg(feature = "experimental-vless-raw-async")]
             resolution_backend: resolution_backend.cloned(),
             platform,
             outbound_platforms: Arc::from([]),

@@ -63,7 +63,6 @@ impl ApiUiStreamDialer for RuntimeDetourUiStreamDialer {
         cancel: &'a CancellationToken,
     ) -> ApiStreamDialFuture<'a> {
         Box::pin(async move {
-            #[cfg(feature = "experimental-vless-raw-async")]
             let stream = {
                 use crate::dial_detour::PlatformNetworkDetourExt as _;
                 Box::pin(crate::wireguard::with_wireguard_detour_hub(
@@ -80,17 +79,6 @@ impl ApiUiStreamDialer for RuntimeDetourUiStreamDialer {
                 ))
                 .await?
             };
-            #[cfg(not(feature = "experimental-vless-raw-async"))]
-            let stream = dial_url_stream(
-                raw_url,
-                domain_resolver,
-                self.detour.as_deref(),
-                dns,
-                platform,
-                deadline,
-                cancel,
-            )
-            .await?;
             Ok(Box::new(stream) as weneed_api::api_hooks::BoxedApiStream)
         })
     }

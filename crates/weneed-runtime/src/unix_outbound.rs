@@ -6,26 +6,26 @@
 //! Enforces `PathLease` admission & invalidation, socket buffer sizing (`SO_RCVBUF`/`SO_SNDBUF`),
 //! and non-refreshing `(deadline, cancel)` connect timeouts across all native outbound protocols.
 
-#[cfg(all(feature = "experimental-vless-raw-async", any(unix, test)))]
+#[cfg(any(unix, test))]
 use std::time::Instant;
 
-#[cfg(all(feature = "experimental-vless-raw-async", any(unix, test)))]
+#[cfg(any(unix, test))]
 use weneed_reality_server_flight::CancellationToken;
 
-#[cfg(all(unix, feature = "experimental-vless-raw-async"))]
+#[cfg(unix)]
 use crate::vless_raw_state::{
     VlessRawFailure, VlessRawFailureKind as Kind, VlessRawPhase as Phase,
 };
-#[cfg(all(unix, feature = "experimental-vless-raw-async"))]
+#[cfg(unix)]
 use crate::{PathLease, PlatformNetwork, PlatformNetworkError, ResolverScope};
 
 /// Buffer sizing options applied before connecting an outbound `AF_UNIX` stream socket.
-#[cfg(any(all(unix, feature = "experimental-vless-raw-async"), test))]
+#[cfg(any(unix, test))]
 pub(crate) use weneed_protocols::policy_types::UnixDialBuffers;
 
 /// Connects an outbound `AF_UNIX` stream socket (filesystem path or Linux/Android `@`/`@@` abstract)
 /// under `PathLease` admission and absolute `(deadline, cancel)` lifetime.
-#[cfg(all(unix, feature = "experimental-vless-raw-async"))]
+#[cfg(unix)]
 #[allow(
     clippy::too_many_lines,
     reason = "keeps Unix domain socket PathLease admission, connect, and deadline checks in one sequential flow"
@@ -146,7 +146,7 @@ pub(crate) async fn connect_outbound_unix_stream(
     Ok((stream, lease))
 }
 
-#[cfg(all(unix, feature = "experimental-vless-raw-async"))]
+#[cfg(unix)]
 fn connect_filesystem_unix_nonblocking(
     path: &str,
     buffers: UnixDialBuffers,
@@ -180,7 +180,7 @@ fn connect_filesystem_unix_nonblocking(
 }
 
 /// Stub for non-Unix targets where outbound `server.unixPath` is unsupported.
-#[cfg(all(test, not(unix), feature = "experimental-vless-raw-async"))]
+#[cfg(all(test, not(unix)))]
 pub(crate) fn ensure_unix_unsupported_for_build(
     _deadline: Instant,
     _cancel: &CancellationToken,
@@ -211,7 +211,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(not(unix), feature = "experimental-vless-raw-async"))]
+    #[cfg(not(unix))]
     #[test]
     fn non_unix_stub_returns_connect_internal() {
         let cancel = CancellationToken::new();
@@ -225,7 +225,7 @@ mod tests {
         ));
     }
 
-    #[cfg(all(unix, feature = "experimental-vless-raw-async"))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn outbound_unix_filesystem_socket_roundtrips_and_releases_lease() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

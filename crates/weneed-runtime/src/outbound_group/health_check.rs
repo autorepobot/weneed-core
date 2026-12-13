@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::io;
@@ -22,7 +21,6 @@ use weneed_config_adapter::{
 };
 use weneed_platform_net::ActiveTunSubnets;
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_routing_core::{Destination, DnsQueryOptions, Host, Network};
 use weneed_routing_core::{
     DnsResolverId, DomainName, EgressFilter, NetworkSelectionStrategy, ResolveQuery, Resolver,
@@ -33,9 +31,7 @@ use crate::live_reload::{LiveReloadRegistry, build_trust_root_store};
 #[cfg(target_os = "linux")]
 use crate::platform_network::LinuxOutboundDialConfig;
 use crate::platform_network::{OutboundDialConfig, PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::raw_native::RawNativeEndpoint;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::server_resolution::ServerResolutionBackend;
 #[cfg(any(
     feature = "transport-anytls",
@@ -43,10 +39,8 @@ use crate::server_resolution::ServerResolutionBackend;
     feature = "transport-tuic"
 ))]
 use crate::socks_raw_async_session::RawUploadReady;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::vless_raw_state::RawSessionFacts;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::probe_io::ProbeTransport;
 use super::probe_io::{ProbeStream, run_http_probe};
 use super::{GroupSlot, OutboundGroupRegistry};
@@ -70,7 +64,6 @@ pub(crate) struct DirectProbeLeaf {
 #[derive(Clone)]
 pub(crate) enum HealthCheckLeaf {
     Direct(Box<DirectProbeLeaf>),
-    #[cfg(feature = "experimental-vless-raw-async")]
     Raw(Box<RawNativeEndpoint>),
     Unsupported,
 }
@@ -87,7 +80,6 @@ pub(crate) struct PreparedHealthCheck {
     pub(crate) trust: NativeTrustPlan,
     pub(crate) live_reload: Option<Arc<LiveReloadRegistry>>,
     pub(crate) fallback_resolver: Option<Arc<dyn Resolver + Send + Sync>>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) resolution_backend: Option<ServerResolutionBackend>,
     pub(crate) dns_slot: Option<Arc<OnceLock<crate::ConfiguredDnsResolver>>>,
     pub(crate) active_tun_subnets: ActiveTunSubnets,
@@ -243,7 +235,6 @@ pub(crate) fn build_escape_platform(
     Ok(platform)
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn raw_endpoint_supports_tcp_probe(protocol: &OutboundProtocolPlan) -> bool {
     match protocol {
         OutboundProtocolPlan::Vless(vless) => vless.tcp_relay(),
@@ -268,7 +259,7 @@ fn raw_endpoint_supports_tcp_probe(protocol: &OutboundProtocolPlan) -> bool {
 fn build_health_check_leaf(
     config: &CoreConfigPlan,
     platform: &PlatformNetwork,
-    #[cfg(feature = "experimental-vless-raw-async")] raw_endpoints: &BTreeMap<
+    raw_endpoints: &BTreeMap<
         usize,
         RawNativeEndpoint,
     >,
@@ -301,7 +292,6 @@ fn build_health_check_leaf(
             prepare_error,
         }));
     }
-    #[cfg(feature = "experimental-vless-raw-async")]
     if raw_endpoint_supports_tcp_probe(outbound.protocol()) {
         return raw_endpoints
             .get(&index)
@@ -318,9 +308,7 @@ pub(crate) struct HealthCheckConfigInputs<'a> {
     pub(crate) registry: Arc<OutboundGroupRegistry>,
     pub(crate) platform: &'a PlatformNetwork,
     pub(crate) live_reload: Option<Arc<LiveReloadRegistry>>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) raw_endpoints: &'a BTreeMap<usize, RawNativeEndpoint>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) resolution_backend: Option<ServerResolutionBackend>,
     pub(crate) fallback_resolver: Option<Arc<dyn Resolver + Send + Sync>>,
     pub(crate) dns_slot: Option<Arc<OnceLock<crate::ConfiguredDnsResolver>>>,
@@ -335,9 +323,7 @@ impl PreparedHealthCheck {
             registry,
             platform,
             live_reload,
-            #[cfg(feature = "experimental-vless-raw-async")]
             raw_endpoints,
-            #[cfg(feature = "experimental-vless-raw-async")]
             resolution_backend,
             fallback_resolver,
             dns_slot,
@@ -352,7 +338,6 @@ impl PreparedHealthCheck {
                 build_health_check_leaf(
                     config,
                     platform,
-                    #[cfg(feature = "experimental-vless-raw-async")]
                     raw_endpoints,
                     index,
                     outbound,
@@ -367,7 +352,6 @@ impl PreparedHealthCheck {
             trust: config.trust().clone(),
             live_reload,
             fallback_resolver,
-            #[cfg(feature = "experimental-vless-raw-async")]
             resolution_backend,
             dns_slot,
             active_tun_subnets,
@@ -1132,7 +1116,6 @@ async fn connect_direct_probe_stream(
     Err(last_err)
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 async fn connect_raw_probe_stream(
     endpoint: &RawNativeEndpoint,
     url: &ParsedProbeUrl,
@@ -1218,7 +1201,6 @@ pub(super) async fn connect_leaf_probe_stream(
         HealthCheckLeaf::Direct(direct) => {
             connect_direct_probe_stream(prepared, direct, url, tls_cfg, deadline, cancel).await
         }
-        #[cfg(feature = "experimental-vless-raw-async")]
         HealthCheckLeaf::Raw(endpoint) => {
             connect_raw_probe_stream(endpoint, url, tls_cfg, deadline, cancel).await
         }
@@ -1293,7 +1275,6 @@ pub(super) async fn resolve_direct_probe_addrs(
     let dom = DomainName::new(host.to_owned()).map_err(io::Error::other)?;
     let query = resolve_query_for_strategy(domain_strategy);
     let _ = (deadline, cancel);
-    #[cfg(feature = "experimental-vless-raw-async")]
     if let Some(backend) = &prepared.resolution_backend
         && backend.is_configured()
     {

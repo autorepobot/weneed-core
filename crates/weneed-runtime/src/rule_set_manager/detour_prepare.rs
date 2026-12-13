@@ -4,9 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-#[cfg(all(feature = "experimental-vless-raw-async", not(feature = "tun-tcp")))]
+#[cfg(not(feature = "tun-tcp"))]
 use weneed_config_adapter::AddressPlan;
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_config_adapter::{
     GeneralQuicLimits, NativeConnectionPolicyPlan, NativeQuicGeneralPlan, NativeStatsPlan,
     OutboundDialOptions,
@@ -15,27 +14,21 @@ use weneed_config_adapter::{
     CoreConfigPlan, FreedomOutboundPlan, NativeOutboundGroupPlan, OutboundHandlerPlan,
     OutboundProtocolPlan,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_routing_core::AddressSelector;
 
 use crate::config_driven_dns::ConfiguredDnsResolver;
 use crate::config_driven_dns::state_store::sha256_bytes;
 use crate::dial_detour::PlatformNetworkDetourExt as _;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::raw_native::RawNativeEndpoint;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::rule_set_fetcher::{DetourTransportOwners, StartupWsTarget};
 use crate::rule_set_fetcher::{DetourMeta, PreparedDetour, TargetHostFamily};
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::server_resolution::ServerResolutionBackend;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::vless_raw_state::RawCounters;
 use crate::{CoreVlessClientConfig, PlatformNetwork};
 
 use super::detour_backend::PreparedRuleSets;
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::detour_backend::RuleSetDetourBackend;
-#[cfg(all(feature = "experimental-vless-raw-async", not(feature = "tun-tcp")))]
+#[cfg(not(feature = "tun-tcp"))]
 use super::detour_backend::raw_physical_target;
 use super::{EventBusRuleSetSink, RuleSetStartupError, TunExcludeDnsMonitor};
 
@@ -65,7 +58,6 @@ impl<'a> DetourConfigSource<'a> {
         }
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn quic(self) -> NativeQuicGeneralPlan {
         match self {
             Self::Full(c) => c.quic(),
@@ -73,7 +65,6 @@ impl<'a> DetourConfigSource<'a> {
         }
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn quic_limits(self) -> GeneralQuicLimits {
         match self {
             Self::Full(c) => c.quic_limits(),
@@ -82,11 +73,9 @@ impl<'a> DetourConfigSource<'a> {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[derive(Clone, Copy)]
 pub(super) struct DetourTransportNeeds(u8);
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl DetourTransportNeeds {
     const GRPC: u8 = 1 << 0;
     const MKCP: u8 = 1 << 1;
@@ -154,7 +143,6 @@ impl DetourTransportNeeds {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 struct DetourBaseState<'a> {
     tun_entries: Vec<DetourTunEntry<'a>>,
     excluded_ifnames: Arc<[Box<str>]>,
@@ -165,7 +153,6 @@ struct DetourBaseState<'a> {
     quic_max_memory_bytes: u64,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn build_full_config_detour_state(config: &CoreConfigPlan) -> DetourBaseState<'_> {
     let tun_entries: Vec<DetourTunEntry<'_>> = config
         .tuns()
@@ -233,7 +220,6 @@ fn build_full_config_detour_state(config: &CoreConfigPlan) -> DetourBaseState<'_
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn build_outbounds_only_detour_state(source: DetourConfigSource<'_>) -> DetourBaseState<'_> {
     let ntp_clock = crate::live_reload::current_registry().map_or_else(
         || Arc::new(crate::ntp_sync::NtpClock::new(false)),
@@ -261,7 +247,7 @@ fn build_outbounds_only_detour_state(source: DetourConfigSource<'_>) -> DetourBa
     }
 }
 
-#[cfg(all(feature = "experimental-vless-raw-async", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn build_linux_netns_map(
     source: DetourConfigSource<'_>,
 ) -> Result<Option<crate::tcp_outbound::raw::LinuxNetnsMap>, RuleSetStartupError> {
@@ -295,7 +281,6 @@ fn build_linux_netns_map(
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) struct DetourTunEntry<'a> {
     pub(super) netns: Option<&'a str>,
     pub(super) auto_detect: bool,
@@ -304,7 +289,6 @@ pub(super) struct DetourTunEntry<'a> {
     pub(super) auto_redirect_output_mark: Option<u32>,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) struct DetourDialEnv<'a> {
     pub(super) base_platform: PlatformNetwork,
     pub(super) parent_detour_hub: Option<Arc<crate::dial_detour::DetourHub>>,
@@ -332,7 +316,6 @@ pub(super) struct DetourDialEnv<'a> {
     pub(super) wireguard_runtimes: HashMap<Box<str>, Arc<crate::wireguard::WireguardEndpointRuntime>>,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 struct DetourTransportHandles {
     #[cfg(feature = "transport-grpc")]
     grpc: Option<Arc<std::sync::Mutex<crate::grpc_client::GrpcClientRegistry>>>,
@@ -345,7 +328,6 @@ struct DetourTransportHandles {
     owners: Arc<DetourTransportOwners>,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn build_detour_transport_handles(
     needs: DetourTransportNeeds,
     quic_max_memory_bytes: u64,
@@ -416,7 +398,6 @@ fn build_detour_transport_handles(
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl<'a> DetourDialEnv<'a> {
     #[cfg_attr(
         not(target_os = "linux"),
@@ -495,14 +476,12 @@ impl<'a> DetourDialEnv<'a> {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) struct PreparedDetourPlatform {
     pub(super) platform: PlatformNetwork,
     #[cfg(target_os = "linux")]
     pub(super) netns: Option<Arc<crate::tcp_outbound::raw::LinuxNetnsHandle>>,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl DetourDialEnv<'_> {
     #[cfg_attr(
         not(target_os = "linux"),
@@ -607,7 +586,6 @@ impl DetourDialEnv<'_> {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn address_plan_host_family(addr: &weneed_config_adapter::AddressPlan) -> TargetHostFamily {
     match addr {
         weneed_config_adapter::AddressPlan::Ip(ip) => match ip.to_canonical() {
@@ -618,7 +596,6 @@ fn address_plan_host_family(addr: &weneed_config_adapter::AddressPlan) -> Target
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn wireguard_peer_host_family(
     wg: &weneed_config_adapter::NativeWireguardEndpointPlan,
 ) -> TargetHostFamily {
@@ -643,7 +620,6 @@ fn wireguard_peer_host_family(
     found.unwrap_or(TargetHostFamily::Unknown)
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn detour_meta_for_outbound(outbound: &OutboundHandlerPlan) -> DetourMeta {
     let (protocol, family) = match outbound.protocol() {
         OutboundProtocolPlan::Freedom(_) => ("direct", TargetHostFamily::Unknown),
@@ -764,7 +740,6 @@ fn prepare_freedom_detour(
     })
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn prepare_wireguard_detour(
     source: DetourConfigSource<'_>,
     outbound: &OutboundHandlerPlan,
@@ -866,7 +841,6 @@ fn prepare_wireguard_detour(
     })
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn prepare_legacy_trojan_detour(
     outbound: &OutboundHandlerPlan,
     env: Option<&DetourDialEnv<'_>>,
@@ -897,21 +871,7 @@ pub(super) fn prepare_leaf_detour(
     source: DetourConfigSource<'_>,
     idx: usize,
     base_platform: &PlatformNetwork,
-    #[cfg_attr(
-        not(feature = "experimental-vless-raw-async"),
-        allow(
-            unused_variables,
-            reason = "VLESS client config is only consumed when proxy detours are enabled"
-        )
-    )]
     client: Option<&CoreVlessClientConfig>,
-    #[cfg_attr(
-        not(feature = "experimental-vless-raw-async"),
-        allow(
-            unused_variables,
-            reason = "proxy detour dial env is only consumed when experimental-vless-raw-async is enabled"
-        )
-    )]
     env: &mut Option<DetourDialEnv<'_>>,
 ) -> Result<PreparedDetour, RuleSetStartupError> {
     let outbound = source
@@ -922,15 +882,12 @@ pub(super) fn prepare_leaf_detour(
         OutboundProtocolPlan::Freedom(freedom) => {
             prepare_freedom_detour(source, outbound, base_platform, freedom)
         }
-        #[cfg(feature = "experimental-vless-raw-async")]
         OutboundProtocolPlan::Wireguard(wg_plan) => {
             prepare_wireguard_detour(source, outbound, wg_plan, env)
         }
-        #[cfg(feature = "experimental-vless-raw-async")]
         OutboundProtocolPlan::Trojan(trojan) if trojan.native().is_none() => {
             prepare_legacy_trojan_detour(outbound, env.as_ref())
         }
-        #[cfg(feature = "experimental-vless-raw-async")]
         OutboundProtocolPlan::Vless(_)
         | OutboundProtocolPlan::Trojan(_)
         | OutboundProtocolPlan::Vmess(_)
@@ -964,7 +921,6 @@ pub(super) fn prepare_leaf_detour(
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn attach_raw_endpoint_owners(
     endpoint: &mut RawNativeEndpoint,
     outbound: &OutboundHandlerPlan,
@@ -1014,7 +970,6 @@ fn attach_raw_endpoint_owners(
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) fn prepare_raw_native_detour(
     source: DetourConfigSource<'_>,
     _idx: usize,
@@ -1079,9 +1034,6 @@ pub(super) fn prepare_raw_native_detour(
         identity_digest: sha256_bytes(outbound.tag().as_bytes()),
     })
 }
-
-#[cfg(not(feature = "experimental-vless-raw-async"))]
-pub(super) struct DetourDialEnv<'a>(std::marker::PhantomData<&'a ()>);
 
 impl PreparedRuleSets {
     pub(crate) fn set_outbound_groups(&self, registry: Arc<crate::OutboundGroupRegistry>) {
@@ -1259,7 +1211,6 @@ fn prepare_outbound_node(
     ctx.visiting.remove(&idx);
     if let Ok(ref prepared) = res {
         ctx.cache.insert(idx, prepared.clone());
-        #[cfg(feature = "experimental-vless-raw-async")]
         if let Some(env_ref) = ctx.env.as_ref() {
             env_ref.backend.insert_prepared(idx, prepared.clone());
         }
@@ -1315,15 +1266,9 @@ pub(super) fn prepare_detours_from_source(
         return Ok(HashMap::new());
     }
     let outbounds = source.outbounds();
-    #[cfg(feature = "experimental-vless-raw-async")]
     let env = {
         let needs = DetourTransportNeeds::from_outbounds(outbounds);
         Some(DetourDialEnv::new(source, platform, dns_slot, needs)?)
-    };
-    #[cfg(not(feature = "experimental-vless-raw-async"))]
-    let env: Option<DetourDialEnv<'_>> = {
-        let _ = (dns_slot, outbounds);
-        None
     };
 
     let mut ctx = DetourPrepareCtx {
@@ -1347,7 +1292,7 @@ pub(super) fn prepare_detours_from_source(
     Ok(detours)
 }
 
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 mod detour_runtime_reuse_and_routing_tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
@@ -1768,13 +1713,10 @@ mod detour_runtime_reuse_and_routing_tests {
         }
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     type MockSocks4Reqs = Arc<std::sync::Mutex<Vec<(std::net::Ipv4Addr, u16, String)>>>;
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     type MockSocks4aReqs = Arc<std::sync::Mutex<Vec<(String, u16, String)>>>;
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     fn spawn_mock_socks4_echo_server(
         stop: Arc<std::sync::atomic::AtomicBool>,
     ) -> (u16, MockSocks4Reqs, std::thread::JoinHandle<()>) {
@@ -1829,7 +1771,6 @@ mod detour_runtime_reuse_and_routing_tests {
         (port, reqs, handle)
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     fn spawn_mock_socks4a_echo_server(
         stop: Arc<std::sync::atomic::AtomicBool>,
     ) -> (u16, MockSocks4aReqs, std::thread::JoinHandle<()>) {
@@ -1889,7 +1830,6 @@ mod detour_runtime_reuse_and_routing_tests {
         (port, reqs, handle)
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     async fn echo_via_detour(
         host: &str,
         port: u16,
@@ -1915,7 +1855,6 @@ mod detour_runtime_reuse_and_routing_tests {
         assert_eq!(buf.as_slice(), payload);
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[test]
     fn socks4_and_socks4a_outbounds_work_as_internal_detour_targets() {
         use std::net::Ipv4Addr;

@@ -19,10 +19,9 @@ use super::plan_prepare::{
 };
 use super::plan_raw_and_dispatch::{
     ConfiguredCoreNetworkStarter, InboundlessCorePlanInputs, DeferredConfiguredResolver,
-    NoopCoreNetworkStarter, prepare_inboundless_core_plan,
+    prepare_inboundless_core_plan,
     prepare_native_raw_core_plan,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::plan_raw_and_dispatch::prepare_configured_raw_core_plan;
 #[cfg(all(
     feature = "tun-tcp",
@@ -121,7 +120,7 @@ fn prepare_configured_inboundless_plan(
         platform,
         policy,
         vless_client,
-        network_starter: Box::new(starter),
+        network_starter: Some(Box::new(starter)),
         dns_slot: Some(resolver_slot),
     })
 }
@@ -524,7 +523,7 @@ where
             platform,
             policy,
             vless_client,
-            network_starter: Box::new(NoopCoreNetworkStarter),
+            network_starter: None,
             dns_slot: None,
         })
     }
@@ -820,7 +819,6 @@ where
         validate_transports(&config, policy)?;
         let platform = prepare_outbound_socket_budget(&config, platform);
         if needs_proxy_runtime(&config) {
-            #[cfg(feature = "experimental-vless-raw-async")]
             return prepare_configured_raw_core_plan(
                 config,
                 selector,
@@ -829,24 +827,6 @@ where
                 vless_client.as_ref(),
                 Some(cert_manager),
             );
-            #[cfg(not(feature = "experimental-vless-raw-async"))]
-            {
-                bind_cert_manager_network(
-                    cert_manager,
-                    &config,
-                    &platform,
-                    vless_client.as_ref(),
-                    None,
-                )?;
-                return prepare_native_raw_core_plan(
-                    config,
-                    NativeNoDnsResolver,
-                    selector,
-                    platform,
-                    policy,
-                    vless_client.as_ref(),
-                );
-            }
         }
         prepare_configured_inboundless_plan(config, platform, policy, vless_client, cert_manager)
     }

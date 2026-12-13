@@ -2,16 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#![cfg_attr(
-    not(feature = "experimental-vless-raw-async"),
-    allow(
-        dead_code,
-        unused_imports,
-        reason = "helpers are used only when experimental-vless-raw-async feature is enabled"
-    )
-)]
-
-#[cfg(feature = "experimental-vless-raw-async")]
 #[path = "../../tests/support/dns_listener_port.rs"]
 mod dns_listener_port;
 
@@ -89,7 +79,6 @@ fn test_policy() -> CoreHostPolicy {
     CoreHostPolicy::new(32, lp, poll, poll, Duration::from_secs(8)).unwrap()
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn start_native_core(cfg_json: &str, dir: &std::path::Path) -> crate::CoreInstance {
     let plan = load_core_config_json_at(cfg_json, dir).unwrap();
     let builder = if plan.dns().is_some() {
@@ -670,7 +659,6 @@ fn cert_crypto_der_csr_jwk_ocsp_and_ari() {
     assert_eq!(pat.as_pattern_string(), "*.corp.test");
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -826,7 +814,6 @@ fn multi_cert_sni_selection_and_live_ocsp_stapling() {
     let _ = ocsp_thread.join();
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 fn local_ca_on_demand_minting_dos_guards_and_hot_reload() {
     let tmp = TempDirGuard(temp_dir("local-ca"));
@@ -920,7 +907,6 @@ fn local_ca_on_demand_minting_dos_guards_and_hot_reload() {
     drop(core.shutdown());
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -1253,7 +1239,6 @@ fn sign_spki_cert_with_ca(
     format!("{}{}", pem_encode("CERTIFICATE", &leaf_der), pem_encode("CERTIFICATE", ca_der))
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -1753,7 +1738,6 @@ fn inspect_alpn01_cert(addr: SocketAddr, sni: &str, expected_token: &str) -> boo
     ext.critical && ext.value.len() == 34 && ext.value[0] == 0x04 && ext.value[1] == 0x20 && !expected_token.is_empty()
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 #[allow(
     clippy::too_many_lines,

@@ -119,7 +119,6 @@ fn test_live_reload() -> Arc<LiveReloadRegistry> {
     LiveReloadRegistry::new(&NativeTrustPlan::default()).unwrap()
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
 #[allow(
     clippy::too_many_lines,

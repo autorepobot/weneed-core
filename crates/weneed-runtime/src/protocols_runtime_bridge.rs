@@ -6,57 +6,38 @@
 //! `happy_eyeballs`, `unix_outbound`, `transparent_inbound`, `rule_set_fetcher`).
 
 use std::any::Any;
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::future::Future;
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::io;
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::net::{IpAddr, SocketAddr};
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::pin::Pin;
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::sync::Arc;
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::time::Instant;
 
 use tokio::net::TcpStream;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_config_adapter::{NativeOutboundMultiplexPlan, VlessUdpEncoding};
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_protocols::hooks::{
     BoxedAsyncIo, BoxedNativeRead, BoxedNativeWrite, DynNativeRead, DynNativeWrite,
     ExternalUploadReady, InboundMuxDispatchContext, OutboundMuxPoolHandle, RuntimeDialHooks,
     RuntimeMuxHooks, XudpMigrationTableHandle, register_runtime_dial_hooks,
     register_runtime_mux_hooks,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_protocols::native_socks_transport::{
     NativeFuture, NativeSocksRead, NativeSocksWrite, NativeStreamingWrite,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_protocols::plain_tcp::map_dispatch_error_to_vless;
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_protocols::socks_raw_async_session::RawUploadReady;
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_protocols::vless_raw_io::VlessRawUploadEnd;
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_protocols::vless_raw_native::RawEndpoint;
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_protocols::vless_raw_state::VlessRawFailure;
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_reality_server_flight::CancellationToken;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::connection_budget::ConnectionPermit;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::outbound_mux_pool::{
     MuxUploadReady, OutboundMuxPool, XudpMigrationTable, serve_inbound_forward_mux_cool_io,
     serve_inbound_sing_mux_io,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::proxy_outbound::ProxyUploadReady;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::{PathLease, PlatformNetwork, PlatformNetworkPurpose, ResolverScope};
 
 // =========================================================================
@@ -69,7 +50,6 @@ pub(crate) fn probe_runtime_only_ktls_socket(any: &dyn Any) -> Option<(&TcpStrea
             crate::rule_set_fetcher::ConnectedStream::Direct { stream, .. } => {
                 Some((stream, false))
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             crate::rule_set_fetcher::ConnectedStream::DetourDuplex { .. } => None,
         };
     }
@@ -84,7 +64,6 @@ pub(crate) fn ensure_protocols_runtime_hooks_installed() {
     weneed_xhttp::hooks::register_runtime_ktls_socket_probe(
         weneed_protocols::tls_bridge::probe_ktls_socket_any,
     );
-    #[cfg(feature = "experimental-vless-raw-async")]
     {
         register_runtime_mux_hooks(Arc::new(RuntimeMuxBridge));
         register_runtime_dial_hooks(Arc::new(RuntimeDialBridge));
@@ -95,20 +74,16 @@ pub(crate) fn ensure_protocols_runtime_hooks_installed() {
 // 2. External `RawUploadReady` Adapters (`ProxyUploadReady` & `MuxUploadReady`)
 // =========================================================================
 
-#[cfg(feature = "experimental-vless-raw-async")]
 struct NativeReadAdapter<R>(R);
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl<R: NativeSocksRead + Send + 'static> DynNativeRead for NativeReadAdapter<R> {
     fn read_boxed<'a>(&'a mut self, output: &'a mut [u8]) -> NativeFuture<'a, io::Result<usize>> {
         Box::pin(self.0.read(output))
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 struct NativeWriteAdapter<W>(W);
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl<W> DynNativeWrite for NativeWriteAdapter<W>
 where
     W: NativeSocksWrite + NativeStreamingWrite<EndObservation = VlessRawUploadEnd> + Send + 'static,
@@ -135,7 +110,6 @@ where
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl ExternalUploadReady for ProxyUploadReady {
     fn session_id(&self) -> Option<&str> {
         self.writer.session_id()
@@ -162,7 +136,6 @@ impl ExternalUploadReady for ProxyUploadReady {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl ExternalUploadReady for MuxUploadReady {
     fn session_id(&self) -> Option<&str> {
         self.writer.session_id()
@@ -189,7 +162,6 @@ impl ExternalUploadReady for MuxUploadReady {
 // 3. Outbound & Inbound Multiplexing Bridge
 // =========================================================================
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl OutboundMuxPoolHandle for OutboundMuxPool {
     fn only_tcp(&self) -> bool {
         Self::only_tcp(self)
@@ -214,7 +186,6 @@ impl OutboundMuxPoolHandle for OutboundMuxPool {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl XudpMigrationTableHandle for XudpMigrationTable {
     fn as_any(&self) -> &(dyn Any + Send + Sync) {
         self
@@ -225,15 +196,12 @@ impl XudpMigrationTableHandle for XudpMigrationTable {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) fn downcast_mux_pool(pool: Arc<dyn OutboundMuxPoolHandle>) -> Option<Arc<OutboundMuxPool>> {
     Arc::downcast::<OutboundMuxPool>(pool.as_any_arc()).ok()
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 struct RuntimeMuxBridge;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl RuntimeMuxHooks for RuntimeMuxBridge {
     fn create_outbound_mux_pool(
         &self,
@@ -268,10 +236,8 @@ impl RuntimeMuxHooks for RuntimeMuxBridge {
 // 4. Happy Eyeballs & Unix Outbound Dial Bridge
 // =========================================================================
 
-#[cfg(feature = "experimental-vless-raw-async")]
 struct RuntimeDialBridge;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn build_bridge_attempts(
     platform: &PlatformNetwork,
     candidates: &[(SocketAddr, Option<IpAddr>)],
@@ -305,7 +271,6 @@ fn build_bridge_attempts(
     Ok((attempts, he_enabled, he_max_concurrent))
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl RuntimeDialHooks for RuntimeDialBridge {
     fn connect_plain_tcp_happy_eyeballs<'a>(
         &'a self,
@@ -397,7 +362,7 @@ impl RuntimeDialHooks for RuntimeDialBridge {
 // TransparentInboundTarget impls now live alongside PreparedRedirectInbound and
 // PreparedTproxyInbound in `weneed-tun-platform::transparent_inbound`.
 
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::time::{Duration, Instant};

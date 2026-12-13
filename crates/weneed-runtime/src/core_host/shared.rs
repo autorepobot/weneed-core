@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::{CoreNativeRawSocksObserver, CoreNativeRawSocksSnapshot};
 use super::{
     Arc, CancellationToken, Condvar, ConfiguredNetworkCancellation, CoreLifecycleState,
@@ -83,9 +82,7 @@ pub(super) struct CoreSharedState {
     pub(super) shutdown_requested: bool,
     pub(super) shutdown_started_at: Option<Instant>,
     pub(super) network_cancellation: Option<(ConfiguredNetworkCancellation, Duration)>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) native_raw_observer: Option<Arc<CoreNativeRawSocksObserver>>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) vless: Vec<crate::vless_reports::VlessReportSource>,
     pub(super) report: Option<Arc<CoreRunReport>>,
     pub(super) join: SupervisorJoinState,
@@ -112,7 +109,6 @@ pub(super) struct CoreShared {
     pub(super) api_addrs: Mutex<Box<[SocketAddr]>>,
     pub(super) system_proxy_handoff: Mutex<Option<crate::system_proxy::SystemProxyHandoffHandle>>,
     pub(super) linux_netns_handoff: Mutex<Option<crate::netns_runtime::LinuxNetnsHandoffHandle>>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) reverse_handoff: Mutex<Option<crate::vless_reverse::ReverseReloadHandoffHandle>>,
     pub(super) startup_timed_out: Mutex<Option<Duration>>,
     pub(super) accept_stop_hooks: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
@@ -144,7 +140,6 @@ impl CoreShared {
             api_addrs: Mutex::new(Box::new([])),
             system_proxy_handoff: Mutex::new(None),
             linux_netns_handoff: Mutex::new(None),
-            #[cfg(feature = "experimental-vless-raw-async")]
             reverse_handoff: Mutex::new(None),
             startup_timed_out: Mutex::new(None),
             accept_stop_hooks: Mutex::new(Vec::new()),
@@ -154,9 +149,7 @@ impl CoreShared {
                 shutdown_requested: false,
                 shutdown_started_at: None,
                 network_cancellation: None,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 native_raw_observer: None,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 vless: Vec::new(),
                 report: None,
                 join: SupervisorJoinState::NotInstalled,
@@ -230,7 +223,7 @@ impl CoreShared {
         lock_recover(&self.system_proxy_handoff).clone()
     }
 
-    #[cfg(all(target_os = "linux", feature = "experimental-vless-raw-async"))]
+    #[cfg(target_os = "linux")]
     pub(super) fn install_linux_netns_handoff(
         &self,
         handoff: Option<crate::netns_runtime::LinuxNetnsHandoffHandle>,
@@ -242,7 +235,6 @@ impl CoreShared {
         lock_recover(&self.linux_netns_handoff).clone()
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn install_reverse_handoff(
         &self,
         handoff: Option<crate::vless_reverse::ReverseReloadHandoffHandle>,
@@ -250,7 +242,6 @@ impl CoreShared {
         *lock_recover(&self.reverse_handoff) = handoff;
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn reverse_handoff(&self) -> Option<crate::vless_reverse::ReverseReloadHandoffHandle> {
         lock_recover(&self.reverse_handoff).clone()
     }
@@ -390,17 +381,11 @@ impl CoreShared {
         if self.stats.active_connection_count() > 0 {
             return true;
         }
-    #[cfg(feature = "experimental-vless-raw-async")]
         let state = lock_recover(&self.state);
-        #[cfg(feature = "experimental-vless-raw-async")]
-        let active = state.native_raw_observer.as_ref().is_some_and(|obs| {
-                let snap = obs.snapshot();
-                snap.active > 0 || snap.registry_entries > 0 || snap.raw_io > 0
-            })
-            || state.vless.iter().any(|inbound| inbound.state.raw.snapshot().active > 0);
-        #[cfg(not(feature = "experimental-vless-raw-async"))]
-        let active = false;
-        active
+        state.native_raw_observer.as_ref().is_some_and(|obs| {
+            let snap = obs.snapshot();
+            snap.active > 0 || snap.registry_entries > 0 || snap.raw_io > 0
+        }) || state.vless.iter().any(|inbound| inbound.state.raw.snapshot().active > 0)
     }
 
     pub(super) fn request_shutdown(&self) {
@@ -471,7 +456,6 @@ impl CoreShared {
         }
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn install_native_raw_observer(
         &self,
         observer: Arc<CoreNativeRawSocksObserver>,
@@ -483,7 +467,6 @@ impl CoreShared {
         state.vless = vless;
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn unexpected_vless_exit(&self) -> Option<usize> {
         let mut state = lock_recover(&self.state);
         if state.shutdown_requested {
@@ -497,12 +480,10 @@ impl CoreShared {
         Some(inbound.index)
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn vless_report(&self) -> Option<crate::VlessServerCoreReport> {
         crate::vless_reports::VlessReportSource::terminal(&lock_recover(&self.state).vless)
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn observe_native_rollback_start(&self, started: Instant) {
         let mut state = lock_recover(&self.state);
         state.shutdown_started_at = Some(
@@ -514,7 +495,6 @@ impl CoreShared {
 
 
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn native_raw_socks_snapshot(&self) -> Option<CoreNativeRawSocksSnapshot> {
         let observer = {
             let state = lock_recover(&self.state);
@@ -532,7 +512,6 @@ impl CoreShared {
 
 
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn drain_native_raw_socks_sessions(
         &self,
     ) -> Vec<crate::core_host_raw_native::CoreNativeRawSocksSessionRecord> {
@@ -542,7 +521,6 @@ impl CoreShared {
 
 
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) fn native_raw_socks_memory_snapshot(
         &self,
     ) -> Option<crate::native_socks_results::CoreNativeSocksMemorySnapshot> {

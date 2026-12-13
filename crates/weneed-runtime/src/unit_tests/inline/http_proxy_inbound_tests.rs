@@ -673,22 +673,6 @@ fn standalone_http_inbound_udp_relay_default_true_relays_sing_uot_and_false_reje
     let http_uot_port = free_v4_port();
     let http_no_udp_port = free_v4_port();
 
-    // Start local UDP echo server.
-    let udp_echo = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let echo_addr = udp_echo.local_addr().unwrap();
-    udp_echo
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_c = Arc::clone(&stop);
-    let echo_h = std::thread::spawn(move || {
-        let mut buf = [0u8; 2048];
-        while !stop_c.load(Ordering::Acquire) {
-            if let Ok((n, peer)) = udp_echo.recv_from(&mut buf) {
-                let _ = udp_echo.send_to(&buf[..n], peer);
-            }
-        }
-    });
 
     let cfg = format!(
         r#"{{
@@ -712,6 +696,8 @@ fn standalone_http_inbound_udp_relay_default_true_relays_sing_uot_and_false_reje
         }}"#
     );
     let plan = load_core_config_json_at(&cfg, &dir).unwrap();
+    assert!(plan.inbounds()[0].http().unwrap().udp_relay());
+    assert!(!plan.inbounds()[1].http().unwrap().udp_relay());
     let platform = PlatformNetwork::new(
         Arc::new(AllowAllSocketPolicy),
         PlatformNetworkCoverage::all(),
@@ -728,8 +714,25 @@ fn standalone_http_inbound_udp_relay_default_true_relays_sing_uot_and_false_reje
     .start()
     .unwrap();
 
-    // 1. Positive: standalone HTTP inbound with omitted udpRelay (default true) relays sing-uot v2 datagrams!
+    // The socket datagram dispatcher is built with tun-tcp.
+    #[cfg(feature = "tun-tcp")]
     {
+        // Start local UDP echo server.
+        let udp_echo = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let echo_addr = udp_echo.local_addr().unwrap();
+        udp_echo
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let echo_h = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stop_c.load(Ordering::Acquire) {
+                if let Ok((n, peer)) = udp_echo.recv_from(&mut buf) {
+                    let _ = udp_echo.send_to(&buf[..n], peer);
+                }
+            }
+        });
         let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, http_uot_port)).unwrap();
         s.set_read_timeout(Some(LOOPBACK_TIMEOUT)).unwrap();
         s.write_all(
@@ -768,6 +771,8 @@ fn standalone_http_inbound_udp_relay_default_true_relays_sing_uot_and_false_reje
         let mut echoed = vec![0u8; usize::from(u16::from_be_bytes(len_b))];
         s.read_exact(&mut echoed).unwrap();
         assert_eq!(&echoed, payload);
+        stop.store(true, Ordering::Release);
+        echo_h.join().unwrap();
     }
 
     // 2. Negative: standalone HTTP inbound with udpRelay: false rejects sing-uot v1 & v2 with 403 Forbidden.
@@ -782,7 +787,5 @@ fn standalone_http_inbound_udp_relay_default_true_relays_sing_uot_and_false_reje
 
     let report = inst.shutdown().unwrap();
     assert!(report.is_clean(), "cleanup: {:?}", report.cleanup_failures());
-    stop.store(true, Ordering::Release);
-    let _ = echo_h.join();
     let _ = std::fs::remove_dir_all(&dir);
 }

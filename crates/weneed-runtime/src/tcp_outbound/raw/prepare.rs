@@ -445,7 +445,6 @@ where
             endpoint.set_xhttp_tcp_registry(owner);
         }
         endpoint.set_ntp_clock(Some(Arc::clone(&ntp_clock)));
-        #[cfg(feature = "experimental-vless-raw-async")]
         if let RawNativeEndpoint::Vless(endpoint) = &mut endpoint {
             match outbound.protocol() {
                 OutboundProtocolPlan::Vless(vless) => {
@@ -744,7 +743,6 @@ where
             _ => None,
         })
         .collect();
-    #[cfg(feature = "experimental-vless-raw-async")]
     let mux_pools: Box<[Arc<crate::outbound_mux_pool::OutboundMuxPool>]> = endpoints
         .values()
         .flat_map(|endpoint| match endpoint {
@@ -865,7 +863,6 @@ where
         #[cfg(feature = "tun-tcp")]
         active_tun_subnets,
         http_endpoints,
-        #[cfg(feature = "experimental-vless-raw-async")]
         mux_pools,
         wireguard_endpoints,
         wireguard_start_order,

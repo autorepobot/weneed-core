@@ -12,21 +12,14 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, DomainName, EgressFilter, Host, Network, ResolveQuery};
 
 use crate::config_driven_dns::ConfiguredDnsResolver;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::native_socks_transport::NativeFrontendReport as _;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::outbound_mux_pool::NullMuxObserver;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::raw_native::RawNativeEndpoint;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::socks_handshake::SocksReplyVersion;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, RawUploadReady};
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::vless_raw_state::{RawCounters, RawSessionFacts};
 use crate::{PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::{CancelOnDrop, DetourTransportOwners, StartupWsTarget};
 use super::{
     ConnectedStream, DetourMeta, DialFailureCause, DialPath, FetchError, ParsedHttpUrl,
@@ -175,9 +168,8 @@ fn resolve_detour_leaf<'a>(
             )?;
             Ok((ResolvedDetour::Owned(Box::new(leaf)), Some(meta.tag.clone())))
         }
-        other @ PreparedDetour::Direct { .. } => Ok((ResolvedDetour::Borrowed(other), None)),
-        #[cfg(feature = "experimental-vless-raw-async")]
-        other @ PreparedDetour::Vless { .. } => Ok((ResolvedDetour::Borrowed(other), None)),
+        other @ (PreparedDetour::Direct { .. } | PreparedDetour::Vless { .. }) =>
+            Ok((ResolvedDetour::Borrowed(other), None)),
     }
 }
 
@@ -266,7 +258,6 @@ async fn dial_direct_detour(
     Err(FetchError::dial_with_path(path, cause))
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 async fn dial_vless_detour(
     req: &DialHostRequest<'_>,
     endpoint: &Arc<RawNativeEndpoint>,
@@ -430,7 +421,6 @@ async fn dial_host_target(
             )
             .await
         }
-        #[cfg(feature = "experimental-vless-raw-async")]
         PreparedDetour::Vless {
             meta,
             endpoint,
@@ -460,7 +450,6 @@ async fn dial_host_target(
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) async fn ensure_startup_ws_resolved(
     ws: Option<&StartupWsTarget>,
     fallback_resolver: Option<weneed_routing_core::DnsResolverId>,
@@ -490,7 +479,6 @@ pub(crate) async fn ensure_startup_ws_resolved(
     Ok(())
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) async fn open_detour_upload_ready(
     endpoint: &RawNativeEndpoint,
     counters: &Arc<RawCounters>,
@@ -550,7 +538,6 @@ pub(crate) async fn open_detour_upload_ready(
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) fn wrap_vless_upload_ready(
     ready: RawUploadReady,
     deadline: Instant,

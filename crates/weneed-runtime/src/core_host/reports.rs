@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::CoreNativeRawSocksReport;
 use super::{
     Arc, ConfiguredNetworkOwnerFailure, ConfiguredNetworkReport, ConfiguredNetworkSpawnError,
@@ -350,9 +349,7 @@ pub struct CoreRunReport {
     pub(super) runtime_failure: Option<CoreRuntimeFailure>,
     pub(super) cleanup_failures: Box<[CoreCleanupFailure]>,
     pub(super) cleanup_failures_truncated: bool,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) native_raw_socks: Option<CoreNativeRawSocksReport>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) native_vless_server: Option<crate::VlessServerCoreReport>,
     pub(super) configured_network: Option<ConfiguredNetworkReport>,
     pub(super) dispatcher: TcpDispatcherReport,
@@ -398,7 +395,6 @@ impl CoreRunReport {
         self.cleanup_failures_truncated
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[must_use]
     pub const fn native_raw_socks(&self) -> Option<&CoreNativeRawSocksReport> {
         self.native_raw_socks.as_ref()
@@ -406,7 +402,6 @@ impl CoreRunReport {
     /// Return the terminal VLESS raw server inbound report, when the Core ran
     /// the explicit server engine.
     #[must_use]
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub const fn native_vless_server(&self) -> Option<&crate::VlessServerCoreReport> {
         self.native_vless_server.as_ref()
     }

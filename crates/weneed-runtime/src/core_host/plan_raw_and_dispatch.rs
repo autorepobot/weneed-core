@@ -7,23 +7,18 @@ use std::sync::{Arc, OnceLock};
 use weneed_config_adapter::CoreConfigPlan;
 use weneed_routing_core::{AddressSelector, DomainName, ResolveError, ResolveQuery, Resolver};
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::cert_manager::PreparedCertificateManagerRuntimeExt as _;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::config_driven_dns::{
     configured_network_cancellation_bound, prepare_dns_plan_with_remote_and_quic_limits,
 };
 use crate::config_driven_dns::{ConfiguredNetworkParts, spawn_configured_network_with_platform};
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::core_host_raw_native::PreparedNativeRawCore;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::dial_detour::PlatformNetworkDetourExt as _;
 use crate::{
     ConfiguredDnsResolver, CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork, PreparedDnsPlan,
     TcpDispatcherReport,
 };
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::plan_prepare::{NativeNoDnsResolver, validate_core_topology};
 use super::plan_prepare::{
     CoreApiInboundRuntimes, CoreApiPlaneInputs, CoreApiPlaneParts, attach_api_ui_network,
@@ -50,7 +45,6 @@ fn prepare_inboundless_health_check(
     platform: &PlatformNetwork,
 ) -> Option<crate::outbound_group::PreparedHealthCheck> {
     outbound_groups.needs_health_check().then(|| {
-        #[cfg(feature = "experimental-vless-raw-async")]
         let empty_raw = std::collections::BTreeMap::new();
         crate::outbound_group::PreparedHealthCheck::from_config(
             config,
@@ -58,9 +52,7 @@ fn prepare_inboundless_health_check(
                 registry: Arc::clone(outbound_groups),
                 platform,
                 live_reload: crate::live_reload::current_registry(),
-                #[cfg(feature = "experimental-vless-raw-async")]
                 raw_endpoints: &empty_raw,
-                #[cfg(feature = "experimental-vless-raw-async")]
                 resolution_backend: None,
                 fallback_resolver: None,
                 dns_slot: None,
@@ -69,25 +61,12 @@ fn prepare_inboundless_health_check(
     })
 }
 
-#[cfg(not(feature = "experimental-vless-raw-async"))]
-pub(super) fn prepare_native_raw_core_plan<R, S>(
-    _config: CoreConfigPlan,
-    _resolver: R,
-    _selector: S,
-    _platform: PlatformNetwork,
-    _policy: CoreHostPolicy,
-    _client: Option<&CoreVlessClientConfig>,
-) -> Result<PreparedCorePlan, CorePrepareError> {
-    Err(CorePrepareError::NativeRawSocksFeatureUnavailable)
-}
-#[cfg(feature = "experimental-vless-raw-async")]
 struct NativeRawNetworkInputs {
     backend: Option<crate::server_resolution::ServerResolutionBackend>,
     network_starter: Option<Box<dyn CoreNetworkStarter>>,
     dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) fn prepare_native_raw_core_plan<R, S>(
     config: CoreConfigPlan,
     resolver: R,
@@ -115,7 +94,6 @@ where
     )
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn prepare_native_raw_api_plane(
     native: &PreparedNativeRawCore,
     platform: &PlatformNetwork,
@@ -156,7 +134,6 @@ fn prepare_native_raw_api_plane(
     Ok(api_parts)
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 struct NativeRawPlanAssembly<'a> {
     native: PreparedNativeRawCore,
     platform: PlatformNetwork,
@@ -172,7 +149,6 @@ struct NativeRawPlanAssembly<'a> {
     system_proxy: Option<weneed_config_adapter::NativeSystemProxyPlan>,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn assemble_native_raw_plan(a: NativeRawPlanAssembly<'_>) -> Result<PreparedCorePlan, CorePrepareError> {
     let NativeRawPlanAssembly {
         mut native,
@@ -248,7 +224,6 @@ fn assemble_native_raw_plan(a: NativeRawPlanAssembly<'_>) -> Result<PreparedCore
     Ok(plan)
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn prepare_native_raw_core_plan_with_network<R, S>(
     config: CoreConfigPlan,
     resolver: R,
@@ -334,7 +309,6 @@ where
     })
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) fn prepare_configured_raw_core_plan<S: AddressSelector + Send + Sync + 'static>(
     config: CoreConfigPlan,
     selector: S,
@@ -414,7 +388,7 @@ pub(super) struct InboundlessCorePlanInputs {
     pub(super) platform: PlatformNetwork,
     pub(super) policy: CoreHostPolicy,
     pub(super) vless_client: Option<CoreVlessClientConfig>,
-    pub(super) network_starter: Box<dyn CoreNetworkStarter>,
+    pub(super) network_starter: Option<Box<dyn CoreNetworkStarter>>,
     pub(super) dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
 }
 
@@ -449,8 +423,8 @@ pub(super) fn prepare_inboundless_core_plan(
     if let (Some(rs), Some(og)) = (rule_sets.as_ref(), outbound_groups.as_ref()) {
         rs.set_outbound_groups(Arc::clone(og));
     }
-    if let Some(og) = outbound_groups.as_ref() {
-        network_starter.set_outbound_groups(og);
+    if let (Some(starter), Some(og)) = (&network_starter, &outbound_groups) {
+        starter.set_outbound_groups(og);
     }
     let ntp_clock = prepare_ntp_clock(&config);
     let ntp_sync = crate::ntp_sync::PreparedNtpSync::from_config(
@@ -502,7 +476,7 @@ pub(super) fn prepare_inboundless_core_plan(
     shared.set_api_addrs(&api_addrs);
     let mut plan = PreparedCorePlan::new_empty(platform, policy, shared);
     plan.api_addrs = api_addrs;
-    plan.network_starter = Some(network_starter);
+    plan.network_starter = network_starter;
     plan.rule_sets = rule_sets;
     plan.dns_slot = dns_slot;
     plan.state_plan = config.state().cloned();
@@ -607,22 +581,6 @@ pub(super) trait CoreNetworkStarter: Send {
         shared: &CoreShared,
         owned: &mut CoreOwned,
     ) -> Result<(), CoreStartFailure>;
-}
-
-pub(super) struct NoopCoreNetworkStarter;
-
-impl CoreNetworkStarter for NoopCoreNetworkStarter {
-    fn start(
-        self: Box<Self>,
-        shared: &CoreShared,
-        _owned: &mut CoreOwned,
-    ) -> Result<(), CoreStartFailure> {
-        if shared.cancellation.is_cancelled() {
-            Err(CoreStartFailure::Cancelled)
-        } else {
-            Ok(())
-        }
-    }
 }
 
 pub(super) struct ConfiguredCoreNetworkStarter {
@@ -746,10 +704,8 @@ pub(super) trait DispatcherReportSource: Send + Sync {
 
 
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) struct NativeRawCoreDispatcherReportSource(pub(super) Arc<crate::tcp_dispatcher::DispatcherCounters>);
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl DispatcherReportSource for NativeRawCoreDispatcherReportSource {
     fn report(&self) -> TcpDispatcherReport {
         self.0.snapshot()

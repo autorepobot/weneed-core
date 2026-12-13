@@ -642,6 +642,14 @@ fn reverse_portal_bridge_e2e_tcp_udp_and_uuid_isolation() {
                 }}"#
             );
 
+            #[cfg(not(feature = "tun-tcp"))]
+            let portal_cfg = {
+                let mut config: serde_json::Value = serde_json::from_str(&portal_cfg).unwrap();
+                let unsupported = prepare_native_core_plan(&portal_cfg, &dir.0, None).unwrap_err();
+                assert!(matches!(unsupported, crate::CorePrepareError::NativeRawSocks(crate::CoreNativeRawSocksPrepareError::Unsupported("direct UDP inbound requires tun-tcp feature"))));
+                config["inbound"].as_array_mut().unwrap().retain(|entry| entry["tag"] != "portal-udp");
+                config.to_string()
+            };
             let portal = match try_start_native_core_with_client(&portal_cfg, &dir.0, None) {
                 Ok(portal) => portal,
                 Err(err)
@@ -693,26 +701,31 @@ fn reverse_portal_bridge_e2e_tcp_udp_and_uuid_isolation() {
     )
     .unwrap();
 
-    // 2. E2E UDP relay via Portal direct UDP inbound -> vlessReverse -> Bridge -> direct UDP echo.
-    let udp_client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    udp_client
-        .set_read_timeout(Some(Duration::from_secs(4)))
-        .unwrap();
-    let mut got_udp = false;
-    for _ in 0..5 {
+    // Keep the TCP, UUID and revocation checks active on minimal builds.
+    #[cfg(not(feature = "tun-tcp"))]
+    let _ = portal_udp_port;
+    #[cfg(feature = "tun-tcp")]
+    {
+        let udp_client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         udp_client
-            .send_to(b"vless-reverse-udp-ok", (Ipv4Addr::LOCALHOST, portal_udp_port))
+            .set_read_timeout(Some(Duration::from_secs(4)))
             .unwrap();
-        let mut rbuf = [0u8; 256];
-        if let Ok((n, _)) = udp_client.recv_from(&mut rbuf)
-            && &rbuf[..n] == b"vless-reverse-udp-ok"
-        {
-            got_udp = true;
-            break;
+        let mut got_udp = false;
+        for _ in 0..5 {
+            udp_client
+                .send_to(b"vless-reverse-udp-ok", (Ipv4Addr::LOCALHOST, portal_udp_port))
+                .unwrap();
+            let mut rbuf = [0u8; 256];
+            if let Ok((n, _)) = udp_client.recv_from(&mut rbuf)
+                && &rbuf[..n] == b"vless-reverse-udp-ok"
+            {
+                got_udp = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
         }
-        thread::sleep(Duration::from_millis(80));
+        assert!(got_udp, "reverse UDP relay failed to echo datagram");
     }
-    assert!(got_udp, "reverse UDP relay failed to echo datagram");
 
     // 3. Check forward/reverse UUID isolation on the wire in both directions.
     let parse_uuid = |s: &str| -> [u8; 16] {

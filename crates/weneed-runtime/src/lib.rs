@@ -69,7 +69,6 @@ pub mod tun_core {
 #[cfg(all(test, feature = "tun-tcp"))]
 #[path = "unit_tests/tun_core_tests.rs"]
 mod tun_core_tests;
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
 pub(crate) use weneed_dns::tun_dns;
 #[cfg(feature = "tun-tcp")]
 pub(crate) use weneed_tun_platform::tun_udp;
@@ -140,10 +139,8 @@ pub use system_proxy::set_process_default_registry_key;
 pub use weneed_platform_net::event_bus;
 pub(crate) use weneed_protocols::grpc_policy;
 pub use weneed_platform_net::log_runtime;
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
 pub(crate) use weneed_platform_net::anti_dpi;
 pub(crate) mod happy_eyeballs;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_platform_net::listener_socket;
 pub(crate) mod unix_outbound;
 pub(crate) use weneed_platform_net::netns_runtime;
@@ -158,7 +155,6 @@ pub use process_info::{
 pub use weneed_routing_core::HostNetworkType;
 pub mod route_mode;
 pub(crate) mod dial_detour;
-#[cfg(any(feature = "experimental-vless-raw-async", feature = "tun-tcp"))]
 #[cfg_attr(all(test, feature = "tun-tcp"), path = "unit_tests")]
 pub(crate) mod wireguard {
     pub use weneed_protocols::wireguard::*;
@@ -199,13 +195,10 @@ pub use grpc_transport::GrpcDeadlineHandle;
 pub(crate) use weneed_protocols::grpc_server;
 #[cfg(all(test, feature = "transport-grpc"))]
 pub(crate) use weneed_xhttp::grpc_wire;
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
 pub(crate) use weneed_platform_net::prefixed_io;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_xhttp::sing_mux;
 #[cfg(feature = "transport-grpc")]
 pub use grpc_server::GrpcServerRunReport;
-#[cfg(feature = "experimental-vless-raw-async")]
 mod core_host_raw_native;
 #[cfg(all(test, feature = "transport-grpc"))]
 #[path = "unit_tests/grpc_close_tests.rs"]
@@ -213,42 +206,28 @@ mod grpc_close_tests;
 #[cfg(test)]
 #[path = "unit_tests/grpc_core_tests.rs"]
 mod grpc_core_tests;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::direct_inbound;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::inbound_detour;
-#[cfg(all(
-    any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "freebsd",
-        target_os = "macos"
-    ),
-    feature = "experimental-vless-raw-async"
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "macos"
 ))]
 pub(crate) use weneed_tun_platform::transparent_inbound;
-#[cfg(feature = "experimental-vless-raw-async")]
 mod outbound_mux_pool;
-#[cfg(feature = "experimental-vless-raw-async")]
 mod proxy_outbound;
-#[cfg(feature = "experimental-vless-raw-async")]
 mod raw_native;
-#[cfg(feature = "experimental-vless-raw-async")]
 mod routing_resolution;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::sni_router;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::vmess_raw_native;
 #[cfg(all(test, feature = "transport-ws"))]
 #[path = "unit_tests/ws_core_tests.rs"]
 mod ws_core_tests;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::ws_resolution;
 #[cfg(feature = "transport-ws")]
 pub use weneed_protocols::ws_transport;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use tcp_outbound::raw::CoreNativeRawSocksPrepareError;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use core_host_raw_native::{
     CoreNativeRawSocksReport, CoreNativeRawSocksSessionRecord, CoreNativeRawSocksSnapshot,
 };
@@ -259,13 +238,9 @@ pub use ws_transport::{
     WsPeerCloseObservation, WsProtocolCloseBoundary, WsRetirementError, WsRetirementErrorSource,
     WsRetirementOutcome,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::inbound_reality;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::vless_inbound_transports;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::vmess_inbound;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::vmess_inbound_transports;
 #[cfg(feature = "transport-anytls")]
 pub(crate) use weneed_protocols::anytls_client;
@@ -275,7 +250,6 @@ pub(crate) use weneed_protocols::anytls_inbound;
 pub(crate) use weneed_protocols::anytls_native;
 #[cfg(feature = "transport-anytls")]
 pub(crate) use weneed_protocols::anytls_stream;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::anytls_uot;
 pub use weneed_protocols::anytls_accounts;
 #[cfg_attr(all(test, feature = "transport-hysteria2"), path = "unit_tests")]
@@ -296,100 +270,90 @@ pub mod tuic {
 }
 pub use weneed_protocols::vmess_accounts;
 pub use weneed_protocols::shadowsocks_accounts;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::shadowsocks_inbound;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::shadowsocks_outbound;
 #[cfg(all(test, feature = "tun-tcp"))]
 pub(crate) use weneed_protocols::shadowsocks_stream;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::trojan_inbound;
 pub use weneed_protocols::trojan_protocol;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::trojan_raw_native;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::trojan_udp;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 pub(crate) use weneed_protocols::vless_raw_body;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 pub(crate) use weneed_protocols::vless_raw_codec;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "unit_tests/vless_raw_core_tests.rs"]
 mod vless_raw_core_tests;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "unit_tests/vless_raw_encryption_tests.rs"]
 mod vless_raw_encryption_tests;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::vless_raw_io;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::vless_raw_native;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::vless_raw_state;
 pub use weneed_protocols::vless_reverse;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "unit_tests/vless_raw_vision_tests.rs"]
 mod vless_raw_vision_tests;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use vless_raw_io::VlessRawUploadEnd;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use vless_raw_native::VlessRawPrepareError;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use vmess_raw_native::VmessRawPrepareError;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::socks_raw_async_session;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use socks_async_session::AsyncSocksSessionTimings;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use socks_raw_async_session::{
     AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawAcknowledgement,
     RawSessionFailure,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use vless_raw_state::{
     VlessRawBodyMode, VlessRawEncryptionHandshake, VlessRawFailure, VlessRawFailureKind,
     VlessRawIoSnapshot, VlessRawPhase, VlessRawSecurity,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_xhttp::native_frontend_owner;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::native_socks_frontend;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "."]
 pub(crate) mod http_proxy_inbound {
     #[path = "unit_tests/inline/http_proxy_inbound_tests.rs"]
     mod tests;
 }
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::native_socks_results;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::native_socks_transport;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::socks_async_auth;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::socks_async_session;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use native_socks_results::CoreNativeSocksMemorySnapshot;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use socks_async_auth::{SocksAsyncAuthReport, SocksAsyncAuthSnapshot};
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use socks_async_session::{
     AsyncSocksDirectionCounters, AsyncSocksSessionCounters, AsyncSocksSessionError, AsyncSocksWriteFailure,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 mod vless_reports;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(all(
+    test,
+    any(
+        feature = "transport-httpupgrade",
+        feature = "transport-legacy-http",
+        feature = "transport-mkcp",
+        feature = "transport-quic",
+        feature = "transport-xhttp"
+    )
+))]
 #[path = "unit_tests/unscoped_server_dialer.rs"]
 mod unscoped_server_dialer;
 pub(crate) use weneed_xhttp::deadline;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::encryption_server_async_buffer;
 pub(crate) use weneed_xhttp::error;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::plain_vless_server;
 pub(crate) use weneed_protocols::plain_vless_tcp;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(all(
+    test,
+    any(
+        feature = "transport-httpupgrade",
+        feature = "transport-legacy-http",
+        feature = "transport-mkcp",
+        feature = "transport-quic",
+        feature = "transport-xhttp"
+    )
+))]
 pub(crate) use weneed_protocols::raw_server_async_bridge;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::raw_server_async_observe;
 #[cfg(test)]
 pub(crate) use weneed_tls_certs::cert_crypto;
@@ -407,10 +371,9 @@ pub(crate) mod cert_manager {
 #[cfg(test)]
 #[path = "unit_tests/native_certificates_and_acme_tests.rs"]
 mod native_certificates_and_acme_tests;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "unit_tests/native_vless_reverse_tests.rs"]
 mod native_vless_reverse_tests;
-#[cfg(any(test, feature = "experimental-vless-raw-async"))]
 pub(crate) mod raw_tls_config {
     pub(crate) use weneed_tls_certs::raw_tls_config::*;
     #[cfg(test)]
@@ -424,18 +387,13 @@ pub use core_reload::{
 pub(crate) use weneed_tls_certs::live_reload;
 pub(crate) use weneed_tls_certs::ech_client;
 pub use live_reload::ResourceReloadSnapshot;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::reality_server_async_buffer;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::reality_server_async_cpu;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::reality_server_async_observe;
 pub use weneed_tls_certs::RawTlsConfigError;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 pub(crate) use weneed_protocols::raw_tls_async;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::tls_vless_server;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use tls_vless_server::{
     TlsVlessServer, TlsVlessServerBuildError, TlsVlessServerPolicy, TlsVlessServerPolicyError,
     TlsVlessServerRunReport, TlsVlessServerServeError,
@@ -463,7 +421,16 @@ pub(crate) use weneed_xhttp::reality_server;
 pub(crate) use weneed_xhttp::server_service;
 pub(crate) use weneed_protocols::socks_handshake;
 pub(crate) use weneed_protocols::{socks_listener, socks_session};
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(all(
+    test,
+    any(
+        feature = "transport-httpupgrade",
+        feature = "transport-legacy-http",
+        feature = "transport-mkcp",
+        feature = "transport-quic",
+        feature = "transport-xhttp"
+    )
+))]
 pub(crate) use weneed_protocols::server_network;
 #[cfg(all(
     test,
@@ -489,7 +456,7 @@ pub(crate) use weneed_xhttp::vision_stream;
 pub(crate) use weneed_xhttp::vless;
 #[cfg(test)]
 pub(crate) use weneed_xhttp::vless_encryption_handshake;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 pub(crate) use weneed_protocols::vless_encryption_server_async;
 pub(crate) use weneed_xhttp::vless_encryption_stream;
 pub(crate) use weneed_xhttp::xhttp_application_request;
@@ -533,7 +500,7 @@ pub(crate) use weneed_protocols::xhttp_tcp_tasks;
 pub(crate) use weneed_xhttp::xhttp_packet_request;
 pub(crate) use weneed_xhttp::xhttp_packet_up_server;
 pub(crate) use weneed_xhttp::xhttp_session_registry;
-#[cfg(all(test, any(feature = "transport-grpc", feature = "experimental-vless-raw-async")))]
+#[cfg(test)]
 pub(crate) use weneed_xhttp::xhttp_request_cancellation;
 pub(crate) use weneed_protocols::xhttp_vless_application;
 
@@ -552,16 +519,13 @@ pub use core_host::{
     CoreVlessEndpointStartFailure,
     CoreWaitError, DrainOutcome, PreparedCorePlan,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use vless_reports::{VlessServerCoreReport, VlessServerInboundReport};
 pub use deadline::{RealityClientDeadlinePolicy, RealityClientPhase, RealityClientPolicyError};
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use encryption_server_async_buffer::EncryptionServerBufferSnapshot;
 pub use error::{
     RealityClientBuildError, RealityClientDeadlineError, RealityClientRuntimeError,
     RealityServerBuildError,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use plain_vless_server::{
     PlainVlessServer, PlainVlessServerBuildError, PlainVlessServerPolicy,
     PlainVlessServerPolicyError, PlainVlessServerRunReport, PlainVlessServerServeError,
@@ -571,20 +535,15 @@ pub use plain_vless_tcp::{
     PlainVlessTcpService, PlainVlessTcpServiceBuildError, PlainVlessTcpServiceError,
     VlessTcpService,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use raw_server_async_observe::RawServerAsyncSnapshot;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use reality_server_async_buffer::RealityHandshakeBufferSnapshot;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use reality_server_async_cpu::RealityCpuSnapshot;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use reality_server_async_observe::RealityServerAsyncSnapshot;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub use weneed_protocols::{RealityVlessServer, RealityVlessServerBuildError};
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "unit_tests/core_host_raw_server_tests.rs"]
 mod core_host_raw_server_tests;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "unit_tests/reality_vless_server_tests.rs"]
 mod reality_vless_server_tests;
 pub use network_authority::{
@@ -742,7 +701,7 @@ pub use xhttp_vless_application::{
 
 
 
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "unit_tests/native_proxy_protocol_and_system_proxy_tests.rs"]
 mod native_proxy_protocol_and_system_proxy_tests;
 
@@ -750,11 +709,11 @@ mod native_proxy_protocol_and_system_proxy_tests;
 #[path = "unit_tests/native_dns_fakeip_tests.rs"]
 mod native_dns_fakeip_tests;
 
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "unit_tests/native_mux_and_bind_tests.rs"]
 mod native_mux_and_bind_tests;
 
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "unit_tests/native_ech_client_tests.rs"]
 mod native_ech_client_tests;
 
@@ -762,17 +721,17 @@ mod native_ech_client_tests;
 #[path = "unit_tests/native_tun_stack_tests.rs"]
 mod native_tun_stack_tests;
 
-#[cfg(all(test, feature = "transport-anytls", feature = "experimental-vless-raw-async"))]
+#[cfg(all(test, feature = "transport-anytls"))]
 #[path = "unit_tests/anytls_native_tests.rs"]
 mod anytls_native_tests;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "unit_tests/fallback_capture.rs"]
 mod fallback_capture;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "unit_tests/trojan_native_tests.rs"]
 mod trojan_native_tests;
 
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 #[path = "unit_tests/vmess_aead_native_tests.rs"]
 mod vmess_aead_native_tests;
 

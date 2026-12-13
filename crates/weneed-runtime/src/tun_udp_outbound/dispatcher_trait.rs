@@ -909,7 +909,6 @@ where
                 .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unknown outbound"))?;
             let res = match endpoint {
                 Endpoint::Blackhole => return Ok(None),
-                #[cfg(feature = "experimental-vless-raw-async")]
                 Endpoint::Wireguard(ep) => ep
                     .ping(
                         effective_dst_ip,

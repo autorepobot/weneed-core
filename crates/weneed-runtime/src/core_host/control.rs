@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::{CoreLifecycleState, CoreNativeRawSocksSnapshot, RawServerAsyncSnapshot};
 use super::{
     Arc, CoreRunReport, CoreShared, CoreStatus, CoreWaitError, SocketAddr,
@@ -144,7 +143,6 @@ impl CoreControl {
 
 
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[must_use]
     pub fn native_raw_socks_snapshot(&self) -> Option<CoreNativeRawSocksSnapshot> {
         self.shared.native_raw_socks_snapshot()
@@ -174,14 +172,12 @@ impl CoreControl {
 
     /// The first VLESS inbound's counters, including after shutdown.
     /// A Core without VLESS inbounds returns `None`.
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[must_use]
     pub fn native_vless_server_snapshot(&self) -> Option<RawServerAsyncSnapshot> {
         lock_recover(&self.shared.state).vless.first().map(|inbound| inbound.state.raw.snapshot())
     }
 
     /// Indexed snapshots of VLESS inbounds on the shared runtime.
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[must_use]
     pub fn native_vless_server_snapshots(&self) -> Box<[(usize, RawServerAsyncSnapshot)]> {
         lock_recover(&self.shared.state).vless.iter()
@@ -193,7 +189,6 @@ impl CoreControl {
     /// listeners and Core DNS keep running. The index is the original config
     /// index. A repeated request is idempotent; false means no running match.
     /// Indexed server snapshots, port release and final reports show completion.
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[must_use]
     pub fn request_stop_vless_inbound(&self, inbound_index: usize) -> bool {
         let cancellation = {
@@ -234,7 +229,6 @@ impl CoreControl {
 
     /// Request cancellation of one active raw session. Completion is observed
     /// through its record and the original frontend join, not this return value.
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[must_use]
     pub fn cancel_native_raw_session(&self, id: usize) -> bool {
         let observer = lock_recover(&self.shared.state).native_raw_observer.clone();
@@ -244,7 +238,6 @@ impl CoreControl {
 
 
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[must_use]
     pub fn drain_native_raw_socks_sessions(
         &self,
@@ -254,7 +247,6 @@ impl CoreControl {
 
 
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[must_use]
     pub fn native_raw_socks_memory_snapshot(
         &self,
@@ -308,7 +300,6 @@ impl CoreControl {
         self.shared.linux_netns_handoff()
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn reverse_handoff_handle(
         &self,
     ) -> Option<crate::vless_reverse::ReverseReloadHandoffHandle> {

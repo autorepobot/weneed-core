@@ -2,33 +2,29 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use std::fmt;
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 use std::thread::JoinHandle;
 
 #[cfg(all(unix, feature = "tun-tcp"))]
 use weneed_reality_server_flight::CancellationToken;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::core_host_raw_native::PreparedNativeRawCore;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::TcpDispatchError;
 use crate::{ConfiguredDnsResolver, CoreHostPolicy, PlatformNetwork};
 
 use super::instance_and_owned::spawn_core_supervisor;
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::plan_raw_and_dispatch::NativeRawCoreDispatcherReportSource;
 use super::plan_raw_and_dispatch::{
-    CoreNetworkStarter, EmptyCoreDispatcherReportSource, NoopCoreNetworkStarter,
+    CoreNetworkStarter, EmptyCoreDispatcherReportSource,
 };
 use super::shared::{CoreShared, StartupTimeoutWatchdog, lock_recover};
-#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[cfg(test)]
 use super::supervisor::CoreSupervisorTask;
 use super::supervisor::{CoreSupervisorSpawner, SystemCoreSupervisorSpawner, fail_start};
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::CoreVlessEndpointStartFailure;
 use super::{CoreControl, CoreInstance, CoreOwned, CoreStartError, CoreStartFailure, CoreStatus};
 
@@ -43,7 +39,6 @@ pub struct PreparedCorePlan {
     pub(super) cert_manager: Option<crate::cert_manager::PreparedCertificateManager>,
     pub(super) dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
     pub(super) acme_addrs: Box<[SocketAddr]>,
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) native_raw: Option<PreparedNativeRawCore>,
     #[cfg(all(windows, feature = "tun-tcp"))]
     pub(super) windows_tun: Option<
@@ -121,7 +116,6 @@ impl PreparedCorePlan {
             cert_manager: None,
             dns_slot: None,
             acme_addrs: Box::new([]),
-            #[cfg(feature = "experimental-vless-raw-async")]
             native_raw: None,
             #[cfg(all(windows, feature = "tun-tcp"))]
             windows_tun: None,
@@ -149,7 +143,6 @@ impl PreparedCorePlan {
             owner_armed: true,
         }
     }
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn reverse_pool_digests(&self) -> &[[u8; 32]] {
         self.native_raw
             .as_ref()
@@ -341,7 +334,7 @@ impl PreparedCorePlan {
     }
 
 
-    #[cfg(all(test, feature = "experimental-vless-raw-async"))]
+    #[cfg(test)]
     pub(crate) fn with_native_raw_test_fault(
         mut self,
         fault: crate::core_host_raw_native::RawCoreTestFault,
@@ -353,7 +346,7 @@ impl PreparedCorePlan {
         self
     }
 
-    #[cfg(all(test, feature = "experimental-vless-raw-async"))]
+    #[cfg(test)]
     pub(crate) fn start_with_test_supervisor_failure(self) -> Result<CoreInstance, CoreStartError> {
         struct Reject;
         impl CoreSupervisorSpawner for Reject {
@@ -474,10 +467,6 @@ impl PreparedCorePlan {
     where
         SP: CoreSupervisorSpawner,
     {
-        #[cfg(feature = "experimental-vless-raw-async")]
-        if let Some(native) = self.native_raw.take() {
-            return self.start_native_raw_with(native, spawner, watchdog);
-        }
         #[cfg(all(windows, feature = "tun-tcp"))]
         if let Some(windows_tun) = self.windows_tun.take() {
             return self.start_windows_tun_with(*windows_tun, spawner, watchdog);
@@ -498,63 +487,11 @@ impl PreparedCorePlan {
         if let Some(freebsd_tun) = self.freebsd_tun.take() {
             return self.start_freebsd_tun_with(*freebsd_tun, spawner, watchdog);
         }
-        self.start_inboundless_with(spawner, watchdog)
+        self.start_native_with(spawner, watchdog)
     }
 
-    pub(super) fn start_inboundless_with<SP>(
+    fn start_native_with<SP>(
         &mut self,
-        spawner: &SP,
-        watchdog: &mut StartupTimeoutWatchdog,
-    ) -> Result<CoreInstance, CoreStartError>
-    where
-        SP: CoreSupervisorSpawner,
-    {
-        let report_source = Arc::new(EmptyCoreDispatcherReportSource);
-        let network_starter = self
-            .network_starter
-            .take()
-            .unwrap_or_else(|| Box::new(NoopCoreNetworkStarter));
-        let mut owned = CoreOwned::new(
-            report_source,
-            self.platform.clone(),
-            self.policy.shutdown_timeout(),
-            self.policy.listener().accept_poll_interval(),
-        )
-        .with_shutdown_drain(self.policy.shutdown_drain());
-        if let Err(failure) = self.start_network_notifications(&mut owned) {
-            return Err(fail_start(&self.shared, &mut owned, failure));
-        }
-        if let Err(failure) = self.activate_log_runtime(&mut owned) {
-            return Err(fail_start(&self.shared, &mut owned, failure));
-        }
-        if let Err(failure) = network_starter.start(&self.shared, &mut owned) {
-            return Err(fail_start(&self.shared, &mut owned, failure));
-        }
-        if let Err(failure) = self.start_rule_sets(&mut owned) {
-            return Err(fail_start(&self.shared, &mut owned, failure));
-        }
-        if let Err(failure) = self.start_outbound_groups(&mut owned) {
-            return Err(fail_start(&self.shared, &mut owned, failure));
-        }
-        if let Err(failure) = self.start_ntp_sync(&mut owned) {
-            return Err(fail_start(&self.shared, &mut owned, failure));
-        }
-        self.add_dns_listener_addresses(&owned);
-        if let Err(failure) = self.start_api_server(&mut owned) {
-            return Err(fail_start(&self.shared, &mut owned, failure));
-        }
-        if let Err(failure) = self.start_system_proxy(&mut owned) {
-            return Err(fail_start(&self.shared, &mut owned, failure));
-        }
-        self.publish_started_instance(owned, spawner, watchdog)
-    }
-
-
-
-    #[cfg(feature = "experimental-vless-raw-async")]
-    pub(super) fn start_native_raw_with<SP>(
-        &mut self,
-        native: PreparedNativeRawCore,
         spawner: &SP,
         watchdog: &mut StartupTimeoutWatchdog,
     ) -> Result<CoreInstance, CoreStartError>
@@ -595,38 +532,40 @@ impl PreparedCorePlan {
         if let Err(failure) = self.start_ntp_sync(&mut owned) {
             return Err(fail_start(&self.shared, &mut owned, failure));
         }
-        #[cfg(target_os = "linux")]
-        let netns_handoff = native.netns_handoff_handle();
-        let vless = native.vless_reports();
-        let service = match native.start(self.shared.service_cancellation.clone()) {
-            Ok(service) => {
-                #[cfg(target_os = "linux")]
-                self.shared.install_linux_netns_handoff(Some(netns_handoff));
-                service
-            }
-            Err(error) => {
-                self.shared
-                    .observe_native_rollback_start(error.shutdown_started_at);
-                owned.native_raw_report = Some(*error.report);
-                let failure = match error.physical_resolution {
-                    Some((_, TcpDispatchError::Cancelled)) => CoreStartFailure::Cancelled,
-                    Some((outbound_index, cause)) => CoreStartFailure::VlessEndpoint {
-                        outbound_index,
-                        failure: CoreVlessEndpointStartFailure::Resolution(cause),
-                    },
-                    None if self.shared.cancellation.is_cancelled() => CoreStartFailure::Cancelled,
-                    None => CoreStartFailure::NativeRawSocks { kind: error.kind },
-                };
-                return Err(fail_start(&self.shared, &mut owned, failure));
-            }
-        };
-        owned.report_source =
-            Arc::new(NativeRawCoreDispatcherReportSource(service.report_source()));
-        self.shared.install_native_raw_observer(service.observer(), vless);
-        self.shared
-            .register_accept_stop_hook(service.stop_accepting_handle());
-        self.local_addrs = service.local_addrs().to_vec().into_boxed_slice();
-        owned.native_raw_socks = Some(service);
+        if let Some(native) = self.native_raw.take() {
+            #[cfg(target_os = "linux")]
+            let netns_handoff = native.netns_handoff_handle();
+            let vless = native.vless_reports();
+            let service = match native.start(self.shared.service_cancellation.clone()) {
+                Ok(service) => {
+                    #[cfg(target_os = "linux")]
+                    self.shared.install_linux_netns_handoff(Some(netns_handoff));
+                    service
+                }
+                Err(error) => {
+                    self.shared
+                        .observe_native_rollback_start(error.shutdown_started_at);
+                    owned.native_raw_report = Some(*error.report);
+                    let failure = match error.physical_resolution {
+                        Some((_, TcpDispatchError::Cancelled)) => CoreStartFailure::Cancelled,
+                        Some((outbound_index, cause)) => CoreStartFailure::VlessEndpoint {
+                            outbound_index,
+                            failure: CoreVlessEndpointStartFailure::Resolution(cause),
+                        },
+                        None if self.shared.cancellation.is_cancelled() => CoreStartFailure::Cancelled,
+                        None => CoreStartFailure::NativeRawSocks { kind: error.kind },
+                    };
+                    return Err(fail_start(&self.shared, &mut owned, failure));
+                }
+            };
+            owned.report_source =
+                Arc::new(NativeRawCoreDispatcherReportSource(service.report_source()));
+            self.shared.install_native_raw_observer(service.observer(), vless);
+            self.shared
+                .register_accept_stop_hook(service.stop_accepting_handle());
+            self.local_addrs = service.local_addrs().to_vec().into_boxed_slice();
+            owned.native_raw_socks = Some(service);
+        }
         self.add_dns_listener_addresses(&owned);
         if let Err(failure) = self.start_api_server(&mut owned) {
             return Err(fail_start(&self.shared, &mut owned, failure));

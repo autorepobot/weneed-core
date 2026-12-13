@@ -1,16 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::sync::Mutex;
-#[cfg(feature = "experimental-vless-raw-async")]
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use tokio::io::AsyncWriteExt;
 use weneed_protocols::udp_hooks::{
     ProtocolFullConeReader, ProtocolFullConeWriter, ProtocolMultiTargetUdpReader,
@@ -22,10 +18,8 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, DomainName, EgressFilter, Host, Network};
 use weneed_vless_session::{OutboundRequestSent, OutboundSession};
 use weneed_vmess_wire::{BodyEncoder, ClientResponse};
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_vmess_wire::{decode_packet_addr, encode_packet_addr};
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use super::io_codecs::VlessNativeUdpReader;
 use super::io_codecs::{
     GatedRawIo, RawReader, RuntimeUdpReader, RuntimeUdpWriter, VmessReader, VmessWriter,
@@ -34,26 +28,23 @@ use crate::PathLease;
 use crate::TcpDispatchError;
 use crate::native_socks_transport::NativeFuture;
 use crate::platform_network::LeasedUdpSocket;
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::server_resolution::ServerResolutionBackend;
 
-#[cfg(all(feature = "experimental-vless-raw-async", feature = "transport-ws"))]
+#[cfg(feature = "transport-ws")]
 pub(crate) struct WsMaintAbortGuard(pub(super) tokio::task::JoinHandle<()>);
-#[cfg(all(feature = "experimental-vless-raw-async", feature = "transport-ws"))]
+#[cfg(feature = "transport-ws")]
 impl Drop for WsMaintAbortGuard {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[derive(Default)]
 pub(crate) struct PacketAddrDomainNatTable {
     forward: HashMap<(Box<str>, u16), SocketAddr>,
     reverse: HashMap<SocketAddr, Option<Destination>>,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl PacketAddrDomainNatTable {
     pub(crate) fn record_domain(&mut self, domain: &DomainName, port: u16, resolved: SocketAddr) {
         let resolved = SocketAddr::new(resolved.ip().to_canonical(), resolved.port());
@@ -100,7 +91,6 @@ impl PacketAddrDomainNatTable {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 #[derive(Clone)]
 pub(crate) struct PacketAddrResolver {
     backend: Option<ServerResolutionBackend>,
@@ -109,7 +99,6 @@ pub(crate) struct PacketAddrResolver {
     nat: Arc<Mutex<PacketAddrDomainNatTable>>,
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl PacketAddrResolver {
     pub(crate) fn new(
         backend: Option<ServerResolutionBackend>,
@@ -226,7 +215,6 @@ pub(crate) enum RuntimeUdpConnection {
         authentication: crate::trojan_protocol::PasswordHash,
         association: crate::trojan_protocol::Destination,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeTrojan {
         io: Box<crate::vless_raw_io::OwnedRawIo>,
         authentication: crate::trojan_protocol::PasswordHash,
@@ -240,7 +228,6 @@ pub(crate) enum RuntimeUdpConnection {
         outbound_tag: Arc<str>,
         log_runtime: Arc<crate::LogRuntime>,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     Shadowsocks {
         reader: crate::shadowsocks_outbound::ShadowsocksUdpReader,
         writer: crate::shadowsocks_outbound::ShadowsocksUdpWriter,
@@ -253,7 +240,6 @@ pub(crate) enum RuntimeUdpConnection {
         encoder: BodyEncoder,
         response: ClientResponse,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeVmess {
         io: Box<crate::vless_raw_io::OwnedRawIo>,
         encoder: BodyEncoder,
@@ -263,7 +249,6 @@ pub(crate) enum RuntimeUdpConnection {
         #[cfg(feature = "transport-ws")]
         maintenance: Option<Arc<WsMaintAbortGuard>>,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeVless {
         ready: Box<crate::socks_raw_async_session::VlessRawUploadReady>,
         lease: Option<PathLease>,
@@ -272,19 +257,16 @@ pub(crate) enum RuntimeUdpConnection {
         #[cfg(feature = "transport-mkcp")]
         mkcp_peer_close: Option<CancellationToken>,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     SocksUdp {
         lease: PathLease,
         inner: crate::proxy_outbound::SocksUdpConnectionKind,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     Mux {
         reader: crate::outbound_mux_pool::MuxUdpReader,
         writer: crate::outbound_mux_pool::MuxUdpWriter,
     },
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn build_native_trojan_writer(
     write: tokio::io::WriteHalf<crate::vless_raw_io::OwnedRawIo>,
     authentication: crate::trojan_protocol::PasswordHash,
@@ -304,23 +286,19 @@ fn build_native_trojan_writer(
         }))
 }
 
-#[cfg(all(feature = "experimental-vless-raw-async", feature = "transport-ws"))]
+#[cfg(feature = "transport-ws")]
 type NativeVlessUdpSplit = (
     VlessNativeUdpReader<tokio::io::ReadHalf<crate::outbound_mux_pool::RawMuxCarrierIo>>,
     tokio::io::WriteHalf<crate::outbound_mux_pool::RawMuxCarrierIo>,
     Option<Arc<WsMaintAbortGuard>>,
 );
 
-#[cfg(all(
-    feature = "experimental-vless-raw-async",
-    not(feature = "transport-ws")
-))]
+#[cfg(not(feature = "transport-ws"))]
 type NativeVlessUdpSplit = (
     VlessNativeUdpReader<tokio::io::ReadHalf<crate::outbound_mux_pool::RawMuxCarrierIo>>,
     tokio::io::WriteHalf<crate::outbound_mux_pool::RawMuxCarrierIo>,
 );
 
-#[cfg(feature = "experimental-vless-raw-async")]
 fn split_native_vless_carrier(
     #[cfg_attr(
         not(feature = "transport-ws"),
@@ -358,15 +336,11 @@ impl RuntimeUdpConnection {
             Self::Raw { io, .. } | Self::Trojan { io, .. } | Self::Vmess { io, .. } => {
                 Some(io.lease.clone())
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeTrojan { io, .. } | Self::NativeVmess { io, .. } => {
                 io.network_lease().cloned()
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Shadowsocks { lease, .. } | Self::NativeVless { lease, .. } => lease.clone(),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::SocksUdp { lease, .. } => Some(lease.clone()),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Mux { .. } => None,
         }
     }
@@ -374,9 +348,7 @@ impl RuntimeUdpConnection {
     pub(crate) fn mkcp_peer_close(&self) -> Option<CancellationToken> {
         match self {
             Self::Raw { io, .. } => io.inner.mkcp_peer_close(),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeTrojan { io, .. } | Self::NativeVmess { io, .. } => io.mkcp_peer_close(),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeVless {
                 mkcp_peer_close, ..
             }
@@ -387,7 +359,6 @@ impl RuntimeUdpConnection {
         }
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     fn try_into_native_vless_multi_target(
         ready: Box<crate::socks_raw_async_session::VlessRawUploadReady>,
         resolver: PacketAddrResolver,
@@ -422,7 +393,6 @@ impl RuntimeUdpConnection {
         )
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[allow(
         clippy::boxed_local,
         reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
@@ -452,7 +422,6 @@ impl RuntimeUdpConnection {
         )
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[allow(
         clippy::boxed_local,
         reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
@@ -504,7 +473,6 @@ impl RuntimeUdpConnection {
                     MultiTargetProxyWriter::Trojan(Box::new(writer)),
                 ))
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeTrojan {
                 io,
                 authentication,
@@ -522,12 +490,10 @@ impl RuntimeUdpConnection {
                 outbound_tag,
                 log_runtime,
             )),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Shadowsocks { reader, writer, .. } if reader.supports_multi_target() => Ok((
                 MultiTargetProxyReader::Shadowsocks(Box::new(reader)),
                 MultiTargetProxyWriter::Shadowsocks(Box::new(writer)),
             )),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::SocksUdp { inner, .. } if inner.supports_multi_target() => {
                 let (reader, writer) = inner.split_raw();
                 Ok((
@@ -535,12 +501,10 @@ impl RuntimeUdpConnection {
                     MultiTargetProxyWriter::SocksUdp(Box::new(writer)),
                 ))
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Mux { reader, writer } if reader.supports_multi_target() => Ok((
                 MultiTargetProxyReader::Mux(Box::new(reader)),
                 MultiTargetProxyWriter::Mux(Box::new(writer)),
             )),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeVless {
                 ready,
                 packet_addr_multi: Some(resolver),
@@ -553,7 +517,6 @@ impl RuntimeUdpConnection {
                 #[cfg(feature = "transport-mkcp")]
                 mkcp_peer_close.is_some(),
             )),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeVmess {
                 io,
                 encoder,
@@ -600,7 +563,6 @@ impl RuntimeUdpConnection {
         )
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     fn split_native_vless(
         ready: Box<crate::socks_raw_async_session::VlessRawUploadReady>,
         packet_addr_target: Option<SocketAddr>,
@@ -634,7 +596,6 @@ impl RuntimeUdpConnection {
         )
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[allow(
         clippy::boxed_local,
         reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
@@ -663,7 +624,6 @@ impl RuntimeUdpConnection {
         )
     }
 
-    #[cfg(feature = "experimental-vless-raw-async")]
     #[allow(
         clippy::boxed_local,
         reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
@@ -769,7 +729,6 @@ impl RuntimeUdpConnection {
                 authentication,
                 association,
             } => Self::split_trojan(io, authentication, association),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeTrojan {
                 io,
                 authentication,
@@ -787,7 +746,6 @@ impl RuntimeUdpConnection {
                 outbound_tag,
                 log_runtime,
             ),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Shadowsocks { reader, writer, .. } => (
                 RuntimeUdpReader::Shadowsocks(Box::new(reader)),
                 RuntimeUdpWriter::Shadowsocks(Box::new(writer)),
@@ -797,7 +755,6 @@ impl RuntimeUdpConnection {
                 encoder,
                 response,
             } => Self::split_vmess(io, encoder, response),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeVmess {
                 io,
                 encoder,
@@ -814,7 +771,6 @@ impl RuntimeUdpConnection {
                 #[cfg(feature = "transport-ws")]
                 maintenance,
             ),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeVless {
                 ready,
                 packet_addr_target,
@@ -827,9 +783,7 @@ impl RuntimeUdpConnection {
                 #[cfg(feature = "transport-mkcp")]
                 mkcp_peer_close.is_some(),
             ),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::SocksUdp { inner, .. } => return inner.split(),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Mux { reader, writer } => (
                 RuntimeUdpReader::Mux(Box::new(reader)),
                 RuntimeUdpWriter::Mux(Box::new(writer)),
@@ -920,7 +874,6 @@ pub(super) fn trojan_dest_to_routing_dest(
 
 pub(crate) enum MultiTargetProxyReader {
     Trojan(Box<crate::trojan_udp::TrojanUdpReader<tokio::io::ReadHalf<GatedRawIo>>>),
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeTrojan(
         Box<
             crate::trojan_udp::TrojanUdpReader<
@@ -928,13 +881,9 @@ pub(crate) enum MultiTargetProxyReader {
             >,
         >,
     ),
-    #[cfg(feature = "experimental-vless-raw-async")]
     Shadowsocks(Box<crate::shadowsocks_outbound::ShadowsocksUdpReader>),
-    #[cfg(feature = "experimental-vless-raw-async")]
     SocksUdp(Box<crate::proxy_outbound::SocksUdpReader>),
-    #[cfg(feature = "experimental-vless-raw-async")]
     Mux(Box<crate::outbound_mux_pool::MuxUdpReader>),
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeVlessPacketAddr {
         reader: Box<
             VlessNativeUdpReader<tokio::io::ReadHalf<crate::outbound_mux_pool::RawMuxCarrierIo>>,
@@ -943,7 +892,6 @@ pub(crate) enum MultiTargetProxyReader {
         #[cfg(feature = "transport-ws")]
         _maintenance: Option<Arc<WsMaintAbortGuard>>,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeVmessPacketAddr {
         reader: Box<VmessReader<tokio::io::ReadHalf<crate::vless_raw_io::OwnedRawIo>>>,
         nat: Arc<Mutex<PacketAddrDomainNatTable>>,
@@ -959,18 +907,13 @@ impl MultiTargetProxyReader {
                 let pkt = reader.recv().await?;
                 Ok((trojan_dest_to_routing_dest(&pkt.destination)?, pkt.payload))
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeTrojan(reader) => {
                 let pkt = reader.recv().await?;
                 Ok((trojan_dest_to_routing_dest(&pkt.destination)?, pkt.payload))
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Shadowsocks(reader) => reader.recv_with_addr().await.map_err(Into::into),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::SocksUdp(reader) => reader.recv_with_addr().await,
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Mux(reader) => reader.recv_with_addr().await,
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeVlessPacketAddr { reader, nat, .. } => {
                 let pkt = reader.recv().await?;
                 let (src, data) = decode_packet_addr(&pkt).map_err(|_| TunUdpError::Wire)?;
@@ -980,7 +923,6 @@ impl MultiTargetProxyReader {
                     .resolve_reply(src);
                 Ok((dest, data.to_vec()))
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeVmessPacketAddr { reader, nat, .. } => {
                 let pkt = reader.recv().await?;
                 let (src, data) = decode_packet_addr(&pkt).map_err(|_| TunUdpError::Wire)?;
@@ -996,7 +938,6 @@ impl MultiTargetProxyReader {
 
 pub(crate) enum MultiTargetProxyWriter {
     Trojan(Box<crate::trojan_udp::TrojanUdpWriter<tokio::io::WriteHalf<GatedRawIo>>>),
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeTrojan {
         writer: Box<
             crate::trojan_udp::TrojanUdpWriter<
@@ -1010,20 +951,15 @@ pub(crate) enum MultiTargetProxyWriter {
             >,
         >,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     Shadowsocks(Box<crate::shadowsocks_outbound::ShadowsocksUdpWriter>),
-    #[cfg(feature = "experimental-vless-raw-async")]
     SocksUdp(Box<crate::proxy_outbound::SocksUdpWriter>),
-    #[cfg(feature = "experimental-vless-raw-async")]
     Mux(Box<crate::outbound_mux_pool::MuxUdpWriter>),
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeVlessPacketAddr {
         io: tokio::io::WriteHalf<crate::outbound_mux_pool::RawMuxCarrierIo>,
         resolver: PacketAddrResolver,
         #[cfg(feature = "transport-ws")]
         _maintenance: Option<Arc<WsMaintAbortGuard>>,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     NativeVmessPacketAddr {
         writer: Box<VmessWriter<tokio::io::WriteHalf<crate::vless_raw_io::OwnedRawIo>>>,
         resolver: PacketAddrResolver,
@@ -1044,19 +980,14 @@ impl MultiTargetProxyWriter {
                     .map_err(|_| TunUdpError::Wire)?;
                 writer.send(&wire, payload).await.map_err(Into::into)
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeTrojan { writer, .. } => {
                 let wire = crate::trojan_udp::wire_destination(target)
                     .map_err(|_| TunUdpError::Wire)?;
                 writer.send(&wire, payload).await.map_err(Into::into)
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Shadowsocks(writer) => writer.send_to(target, payload).await.map_err(Into::into),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::SocksUdp(writer) => writer.send_to(target, payload).await,
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Mux(writer) => writer.send_to(target, payload).await,
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeVlessPacketAddr { io, resolver, .. } => {
                 let addr = resolver.resolve_target(target).await?;
                 let encoded = encode_packet_addr(addr, payload);
@@ -1067,7 +998,6 @@ impl MultiTargetProxyWriter {
                 io.flush().await?;
                 Ok(())
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeVmessPacketAddr {
                 writer, resolver, ..
             } => {
@@ -1081,7 +1011,6 @@ impl MultiTargetProxyWriter {
     pub(crate) async fn close(&mut self) -> Result<(), TunUdpError> {
         match self {
             Self::Trojan(writer) => writer.shutdown().await.map_err(Into::into),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeTrojan {
                 writer,
                 #[cfg(feature = "transport-ws")]
@@ -1094,18 +1023,13 @@ impl MultiTargetProxyWriter {
                 }
                 res.map_err(Into::into)
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Shadowsocks(writer) => writer.close().await.map_err(Into::into),
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::SocksUdp(writer) => writer.finish().await,
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Mux(writer) => writer.close().await,
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeVlessPacketAddr { io, .. } => {
                 let _ = io.shutdown().await;
                 Ok(())
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeVmessPacketAddr { writer, .. } => writer.finish().await,
         }
     }

@@ -11,9 +11,7 @@ use tokio::net::TcpStream;
 use weneed_config_adapter::{NativeHealthCheckMethod, NativeHealthCheckPlan};
 use weneed_reality_server_flight::CancellationToken;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite};
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::socks_raw_async_session::RawUploadReady;
 
 use super::MAX_UNIFIED_DELAY_DRAIN_BYTES;
@@ -21,7 +19,6 @@ use super::health_check::ParsedProbeUrl;
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) enum ProbeTransport {
     Vless(Box<crate::socks_raw_async_session::VlessRawUploadReady>),
     Shadowsocks(Box<crate::shadowsocks_outbound::ShadowsocksUploadReady>),
@@ -39,7 +36,6 @@ pub(super) enum ProbeTransport {
     DetourStream(Box<crate::socks_raw_async_session::DetourStreamReady>),
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 impl ProbeTransport {
     pub(super) fn from_raw_ready(ready: RawUploadReady) -> io::Result<Self> {
         match ready {
@@ -115,9 +111,7 @@ pub(super) enum ProbeStream {
         io: TcpStream,
         tls: Box<ClientConnection>,
     },
-    #[cfg(feature = "experimental-vless-raw-async")]
     Carrier(ProbeTransport),
-    #[cfg(feature = "experimental-vless-raw-async")]
     CarrierTls {
         io: ProbeTransport,
         tls: Box<ClientConnection>,
@@ -133,14 +127,12 @@ impl ProbeStream {
     ) -> io::Result<()> {
         match self {
             Self::Direct(tcp) => with_deadline(tcp.write_all(data), deadline, cancel).await,
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Carrier(c) => with_deadline(c.write_all_bytes(data), deadline, cancel).await,
             Self::DirectTls { io, tls } => {
                 tls.writer().write_all(data)?;
                 tls.writer().flush()?;
                 flush_tls_tcp(io, tls, deadline, cancel).await
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::CarrierTls { io, tls } => {
                 tls.writer().write_all(data)?;
                 tls.writer().flush()?;
@@ -157,10 +149,8 @@ impl ProbeStream {
     ) -> io::Result<usize> {
         match self {
             Self::Direct(tcp) => with_deadline(tcp.read(out), deadline, cancel).await,
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::Carrier(c) => with_deadline(c.read_bytes(out), deadline, cancel).await,
             Self::DirectTls { io, tls } => read_tls_tcp(io, tls, out, deadline, cancel).await,
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::CarrierTls { io, tls } => {
                 read_tls_carrier(io, tls, out, deadline, cancel).await
             }
@@ -197,7 +187,6 @@ impl ProbeStream {
                 }
                 flush_tls_tcp(io, tls, deadline, cancel).await
             }
-            #[cfg(feature = "experimental-vless-raw-async")]
             Self::CarrierTls { io, tls } => {
                 while tls.is_handshaking() {
                     flush_tls_carrier(io, tls, deadline, cancel).await?;
@@ -290,7 +279,6 @@ pub(super) async fn read_tls_tcp(
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) async fn flush_tls_carrier(
     io: &mut ProbeTransport,
     tls: &mut ClientConnection,
@@ -307,7 +295,6 @@ pub(super) async fn flush_tls_carrier(
     Ok(())
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(super) async fn read_tls_carrier(
     io: &mut ProbeTransport,
     tls: &mut ClientConnection,

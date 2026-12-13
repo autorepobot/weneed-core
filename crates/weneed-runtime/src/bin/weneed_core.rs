@@ -1874,14 +1874,13 @@ mod cli_signal_reload_tests {
         std::fs::write(&legacy_path, legacy_json).unwrap();
 
         let tun_args = WindowsTunCliArgs::default();
-        let err = match prepare_from_file(
+        let Err(err) = prepare_from_file(
             &legacy_path,
             GrpcResponsePolicy::Strict,
             None,
             &tun_args,
-        ) {
-            Ok(_) => panic!("CLI must reject retired legacy compatibility JSON"),
-            Err(err) => err,
+        ) else {
+            panic!("CLI must reject retired legacy compatibility JSON");
         };
         let diagnostic = load_core_config_json_at(legacy_json, &dir).unwrap_err();
         assert_eq!(diagnostic.path(), "$.inbounds");
