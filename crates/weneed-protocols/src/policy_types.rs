@@ -27,7 +27,8 @@ pub const MAX_CORE_INBOUNDS: usize = 256;
 /// Validated local resource and deadline policy for the initial Core Host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CoreHostPolicy {
-    max_socks_inbounds: usize,
+    max_socks_inbounds: u16,
+    session_record_capacity: u16,
     listener: SocksListenerPolicy,
     connect_poll_interval: Duration,
     resolver_cancellation_bound: Duration,
@@ -38,6 +39,31 @@ pub struct CoreHostPolicy {
 }
 
 impl CoreHostPolicy {
+    /// Upper bound on retained diagnostic records per Core generation.
+    pub const MAX_SESSION_RECORD_CAPACITY: usize = 4096;
+
+    /// Set the FIFO limit for completed native socket sessions. Zero disables
+    /// detailed records. Totals and task accounting are always collected.
+    ///
+    /// # Errors
+    /// Returns an error if the requested limit exceeds the per-Core maximum.
+    pub fn with_session_record_capacity(
+        mut self,
+        capacity: usize,
+    ) -> Result<Self, CoreHostPolicyError> {
+        if capacity > Self::MAX_SESSION_RECORD_CAPACITY {
+            return Err(CoreHostPolicyError::SessionRecordCapacityExceeded);
+        }
+        self.session_record_capacity = u16::try_from(capacity)
+            .map_err(|_| CoreHostPolicyError::SessionRecordCapacityExceeded)?;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub const fn session_record_capacity(self) -> usize {
+        self.session_record_capacity as usize
+    }
+
     #[must_use]
     pub fn with_config_limits(mut self, config: &CoreConfigPlan) -> Self {
         let configured = config.max_streams_per_connection() as usize;
@@ -112,7 +138,10 @@ impl CoreHostPolicy {
             return Err(CoreHostPolicyError::ListenerExceedsCoreShutdown);
         }
         Ok(Self {
-            max_socks_inbounds,
+            max_socks_inbounds: u16::try_from(max_socks_inbounds)
+                .map_err(|_| CoreHostPolicyError::TooManySocksInbounds)?,
+            session_record_capacity: u16::try_from(Self::MAX_SESSION_RECORD_CAPACITY)
+                .map_err(|_| CoreHostPolicyError::SessionRecordCapacityExceeded)?,
             listener,
             connect_poll_interval,
             resolver_cancellation_bound,
@@ -126,7 +155,7 @@ impl CoreHostPolicy {
     /// Return the maximum number of configured SOCKS listeners.
     #[must_use]
     pub const fn max_socks_inbounds(self) -> usize {
-        self.max_socks_inbounds
+        self.max_socks_inbounds as usize
     }
 
     /// Return the shared per-listener policy.
@@ -186,6 +215,8 @@ pub enum CoreHostPolicyError {
     ZeroSocksInbounds,
     /// The configured listener limit exceeds the fixed Core bound.
     TooManySocksInbounds,
+    /// The requested session history exceeds the per-Core maximum.
+    SessionRecordCapacityExceeded,
     /// Freedom connect cancellation cannot use a zero poll interval.
     ZeroConnectPollInterval,
     /// The injected resolver must advertise finite cooperative cancellation.
@@ -203,6 +234,7 @@ impl fmt::Display for CoreHostPolicyError {
         formatter.write_str(match self {
             Self::ZeroSocksInbounds => "Core SOCKS inbound capacity must be nonzero",
             Self::TooManySocksInbounds => "Core SOCKS inbound capacity is too large",
+            Self::SessionRecordCapacityExceeded => "Core session record capacity exceeds its limit",
             Self::ZeroConnectPollInterval => "Core connect poll interval must be nonzero",
             Self::ZeroResolverCancellationBound => {
                 "Core resolver cancellation bound must be nonzero"

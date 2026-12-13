@@ -228,16 +228,29 @@ impl CoreControl {
     }
 
     /// Request cancellation of one active raw session. Completion is observed
-    /// through its record and the original frontend join, not this return value.
+    /// through frontend accounting and, when enabled, its diagnostic record.
     #[must_use]
     pub fn cancel_native_raw_session(&self, id: usize) -> bool {
         let observer = lock_recover(&self.shared.state).native_raw_observer.clone();
         observer.is_some_and(|o| o.cancel_session(id))
     }
 
+    /// Cumulative classifications for this generation, independent of record
+    /// admission, overflow and consumption.
+    #[must_use]
+    pub fn native_session_totals(&self) -> Option<crate::CoreSessionTotals> {
+        let observer = lock_recover(&self.shared.state).native_raw_observer.clone();
+        observer.map(|observer| observer.session_totals())
+    }
 
+    /// Take the oldest retained session without draining the queue to a second owner.
+    #[must_use]
+    pub fn take_native_raw_socks_session(&self) -> Option<crate::CoreNativeRawSocksSessionRecord> {
+        let observer = lock_recover(&self.shared.state).native_raw_observer.clone();
+        observer.and_then(|observer| observer.take_session())
+    }
 
-
+    /// Transfer the remaining detail records in completion order.
     #[must_use]
     pub fn drain_native_raw_socks_sessions(
         &self,

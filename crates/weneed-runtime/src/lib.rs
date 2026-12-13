@@ -228,6 +228,9 @@ pub(crate) use weneed_protocols::ws_resolution;
 #[cfg(feature = "transport-ws")]
 pub use weneed_protocols::ws_transport;
 pub use tcp_outbound::raw::CoreNativeRawSocksPrepareError;
+pub use core_host_raw_native::statistics::{CoreSessionTotals, SessionCounts};
+#[cfg(feature = "transport-ws")]
+pub use core_host_raw_native::statistics::{WsRetirementGroup, WsRetirementTotals};
 pub use core_host_raw_native::{
     CoreNativeRawSocksReport, CoreNativeRawSocksSessionRecord, CoreNativeRawSocksSnapshot,
 };

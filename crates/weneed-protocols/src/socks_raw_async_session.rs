@@ -76,12 +76,17 @@ impl AsyncRawSocksSessionReport {
         }
     }
 
-    pub fn finalize_io(&mut self, io: VlessRawIoSnapshot) {
-        if let Some(failure) = io.first_failure
+    /// Retain the business outcome even when the caller does not need an I/O snapshot.
+    pub fn apply_first_failure(&mut self, failure: Option<VlessRawFailure>) {
+        if let Some(failure) = failure
             && failure.kind != VlessRawFailureKind::Cancelled
         {
             self.result = Err(RawSessionFailure::Transport(failure));
         }
+    }
+
+    pub fn finalize_io(&mut self, io: VlessRawIoSnapshot) {
+        self.apply_first_failure(io.first_failure);
         self.io = io;
     }
 }

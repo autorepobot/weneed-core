@@ -15,7 +15,7 @@ use weneed_reality_server_flight::CancellationToken;
 
 use crate::native_socks_frontend::NativeFrontendAccounting;
 use crate::native_socks_results::{
-    CoreNativeSocksMemorySnapshot, RecordHeap, q2_snapshot, q2_take_batch, q2_try_push,
+    CoreNativeSocksMemorySnapshot, RecordHeap, SessionRecords,
 };
 use crate::socks_async_auth::{SocksAsyncAuthObserver, SocksAsyncAuthReport, SocksAsyncAuthSnapshot};
 use crate::socks_async_session::AsyncSocksSessionEvent;
@@ -23,6 +23,9 @@ use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, AsyncRawSocksSe
 use crate::tcp_outbound::raw::RawDispatchBundle;
 use crate::vless_raw_state::{RawCounters, RawRegistry};
 use crate::{CoreHostPolicy, TcpDispatcherReport};
+use statistics::SessionSample;
+
+pub(crate) mod statistics;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CoreNativeRawSocksSnapshot {
@@ -63,6 +66,8 @@ pub struct CoreNativeRawSocksSnapshot {
     pub owner_panics: usize,
     pub accept_failures: usize,
     pub reports_completed: usize,
+    /// Sessions rejected by a full, enabled detail queue. Disabled recording
+    /// does not count as overflow.
     pub records_dropped: usize,
     pub session_errors: usize,
     pub close_errors: usize,
@@ -130,14 +135,55 @@ impl CoreNativeRawSocksReport {
                 .is_some_and(|a| a.join_panicked || a.snapshot.panics != 0)
     }
 }
+impl CoreNativeRawSocksSessionRecord {
+    fn heap(&self) -> RecordHeap {
+        let (string_len, string_capacity) = self
+            .report
+            .io
+            .negotiated_alpn_escaped
+            .as_ref()
+            .map_or((0, 0), |s| (s.len(), s.capacity()));
+        let (string_len, string_capacity) = self
+            .report
+            .protocol_session_id
+            .as_ref()
+            .map_or((string_len, string_capacity), |s| {
+                (string_len + s.len(), string_capacity + s.capacity())
+            });
+        let (string_len, string_capacity) = self
+            .report
+            .io
+            .matched_asn
+            .as_ref()
+            .map_or((string_len, string_capacity), |s| {
+                (string_len + s.len(), string_capacity + s.capacity())
+            });
+        #[cfg(feature = "transport-ws")]
+        let (string_len, string_capacity) =
+            self.report
+                .io
+                .ws_closure
+                .as_ref()
+                .map_or((string_len, string_capacity), |closure| {
+                    let (closure_len, closure_capacity) = closure.heap_bytes();
+                    (string_len + closure_len, string_capacity + closure_capacity)
+                });
+        RecordHeap {
+            string_len,
+            string_capacity,
+        }
+    }
+}
+
 struct ObservationState {
     snapshot: CoreNativeRawSocksSnapshot,
-    records: Vec<CoreNativeRawSocksSessionRecord>,
-    memory: CoreNativeSocksMemorySnapshot,
+    totals: statistics::CoreSessionTotals,
+    records: SessionRecords<CoreNativeRawSocksSessionRecord>,
 }
 pub(crate) struct CoreNativeRawSocksObserver {
     #[cfg(test)]
     test_fault: Option<RawCoreTestFault>,
+    record_capacity: usize,
     state: Mutex<ObservationState>,
     stop_at: OnceLock<Instant>,
     auth: OnceLock<SocksAsyncAuthObserver>,
@@ -152,22 +198,21 @@ pub(crate) struct CoreNativeRawSocksObserver {
     quic: Option<Arc<crate::vless_quic::client::ClientRegistry>>,
 }
 impl ObservationState {
-    fn new(active_capacity: usize, handshake_capacity: usize, queue_limit: usize) -> Self {
+    fn new(active_capacity: usize, handshake_capacity: usize) -> Self {
         Self {
             snapshot: CoreNativeRawSocksSnapshot {
                 active_capacity,
                 handshake_capacity,
                 ..Default::default()
             },
-            records: Vec::new(),
-            memory: CoreNativeSocksMemorySnapshot {
+            totals: statistics::CoreSessionTotals::default(),
+            records: SessionRecords::new(CoreNativeSocksMemorySnapshot {
                 record_bytes: std::mem::size_of::<CoreNativeRawSocksSessionRecord>(),
                 report_bytes: std::mem::size_of::<AsyncRawSocksSessionReport>(),
                 observer_bytes: std::mem::size_of::<CoreNativeRawSocksObserver>(),
                 observation_state_bytes: std::mem::size_of::<Self>(),
-                queue_limit,
                 ..Default::default()
-            },
+            }),
         }
     }
 }
@@ -181,10 +226,10 @@ impl CoreNativeRawSocksObserver {
         Self {
             #[cfg(test)]
             test_fault,
+            record_capacity: policy.session_record_capacity(),
             state: Mutex::new(ObservationState::new(
                 policy.listener().max_active_sessions(),
                 policy.listener().max_pending_handshakes(),
-                4096,
             )),
             stop_at: OnceLock::new(),
             auth: OnceLock::new(),
@@ -254,23 +299,26 @@ impl CoreNativeRawSocksObserver {
         }
         s
     }
+    fn state(&self) -> std::sync::MutexGuard<'_, ObservationState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn memory_snapshot(&self) -> CoreNativeSocksMemorySnapshot {
-        let s = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q2_snapshot(&s.records, s.memory)
+        self.state().records.snapshot(self.record_capacity)
     }
+
+    pub(crate) fn session_totals(&self) -> statistics::CoreSessionTotals {
+        self.state().totals.clone()
+    }
+
+    pub(crate) fn take_session(&self) -> Option<CoreNativeRawSocksSessionRecord> {
+        self.state().records.pop(CoreNativeRawSocksSessionRecord::heap)
+    }
+
     pub(crate) fn drain_sessions(&self) -> Vec<CoreNativeRawSocksSessionRecord> {
-        let mut s = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ObservationState {
-            records, memory, ..
-        } = &mut *s;
-        q2_take_batch(records, memory)
+        self.state().records.take_batch()
     }
+
     pub(crate) fn cancel_session(&self, id: usize) -> bool {
         self.registry.cancel(id)
     }
@@ -431,66 +479,40 @@ impl NativeFrontendAccounting for CoreNativeRawSocksObserver {
         peer_addr: SocketAddr,
         mut report: Self::Report,
     ) {
-        if let Some(facts) = self.registry.get(id) {
-            report.finalize_io(facts.snapshot());
-        }
-        let record = CoreNativeRawSocksSessionRecord {
-            id,
-            admitted_at,
-            peer_addr,
-            report,
+        let sample = if let Some(facts) = self.registry.get(id) {
+            if self.record_capacity == 0 {
+                let sample = facts.inspect_io(SessionSample::capture);
+                report.apply_first_failure(sample.first_failure);
+                sample
+            } else {
+                report.finalize_io(facts.snapshot());
+                SessionSample::capture(&report.io)
+            }
+        } else {
+            SessionSample::capture(&report.io)
         };
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state();
+        state.totals.record(sample);
         let s = &mut state.snapshot;
-        s.reports_completed += 1;
-        s.close_errors += usize::from(record.report.close_error.is_some());
-        match record.report.result {
+        s.reports_completed = s.reports_completed.saturating_add(1);
+        s.close_errors = s.close_errors.saturating_add(usize::from(report.close_error.is_some()));
+        match report.result {
             Ok(AsyncRawSocksSessionTermination::Blocked) => s.blocked += 1,
             Ok(AsyncRawSocksSessionTermination::AddressRejected) => s.address_rejected += 1,
             Ok(AsyncRawSocksSessionTermination::DirectionsClosed) => s.directions_closed += 1,
             Ok(AsyncRawSocksSessionTermination::Cancelled) => s.cancelled += 1,
             Err(_) => s.session_errors += 1,
         }
-        let ObservationState {
-            records, memory, ..
-        } = &mut *state;
-        let limit = memory.queue_limit;
-        let result =
-            q2_try_push(records, memory, limit, record, |r| {
-                let (string_len, string_capacity) = r
-                    .report
-                    .io
-                    .negotiated_alpn_escaped
-                    .as_ref()
-                    .map_or((0, 0), |s| (s.len(), s.capacity()));
-                let (string_len, string_capacity) = r.report.protocol_session_id.as_ref()
-                    .map_or((string_len, string_capacity), |s| (string_len + s.len(), string_capacity + s.capacity()));
-                let (string_len, string_capacity) = r
-                    .report
-                    .io
-                    .matched_asn
-                    .as_ref()
-                    .map_or((string_len, string_capacity), |s| {
-                        (string_len + s.len(), string_capacity + s.capacity())
-                    });
-                #[cfg(feature = "transport-ws")]
-                let (string_len, string_capacity) = r.report.io.ws_closure.as_ref().map_or(
-                    (string_len, string_capacity),
-                    |closure| {
-                        let (closure_len, closure_capacity) = closure.heap_bytes();
-                        (string_len + closure_len, string_capacity + closure_capacity)
-                    },
-                );
-                RecordHeap {
-                    string_len,
-                    string_capacity,
-                }
-            });
+        if self.record_capacity == 0 {
+            return;
+        }
+        let result = state.records.try_push_with(self.record_capacity, || {
+            let record = CoreNativeRawSocksSessionRecord { id, admitted_at, peer_addr, report };
+            let heap = record.heap();
+            (record, heap)
+        });
         if result.is_err() {
-            state.snapshot.records_dropped += 1;
+            state.snapshot.records_dropped = state.snapshot.records_dropped.saturating_add(1);
         }
         drop(state);
         drop(result);

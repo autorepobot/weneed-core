@@ -19,11 +19,8 @@ use weneed_socks_wire::SocksReplyCode;
 fn observer_for_capacity(active: usize, handshakes: usize) -> CoreNativeRawSocksObserver {
     CoreNativeRawSocksObserver {
         test_fault: None,
-        state: Mutex::new(ObservationState::new(
-            active,
-            handshakes,
-            active + handshakes,
-        )),
+        record_capacity: active + handshakes,
+        state: Mutex::new(ObservationState::new(active, handshakes)),
         stop_at: OnceLock::new(),
         auth: OnceLock::new(),
         registry: Arc::default(),
@@ -121,6 +118,127 @@ fn record(id: usize) -> CoreNativeRawSocksSessionRecord {
             },
         },
     }
+}
+
+#[test]
+fn disabled_and_overflowing_queues_keep_identical_terminal_facts() {
+    use crate::{
+        GrpcRequestEnd, GrpcResponseCompletion, VlessRawEncryptionHandshake, VlessRawFailure,
+        VlessRawFailureKind, VlessRawPhase, VlessRawSecurity,
+    };
+    let mut reference = None;
+    for limit in [0, 1, 4] {
+        let observer = observer_for_capacity(limit, 0);
+        for id in 1..=4 {
+            observer.registry.insert(id);
+            let facts = observer.registry.get(id).unwrap();
+            facts.update(|io| {
+                io.grpc_parent_generation = Some(1);
+                io.grpc_response_completion = Some(if id == 1 {
+                    GrpcResponseCompletion::LegacyMissingStatus
+                } else {
+                    GrpcResponseCompletion::GrpcStatusOk
+                });
+                io.grpc_request_end =
+                    (id == 2).then(|| GrpcRequestEnd::LocalEndSubmitted { at: Instant::now() });
+                io.security = Some(VlessRawSecurity::Reality);
+                io.authenticated_at = Some(Instant::now());
+                io.negotiated_tls_version = Some(0x0304);
+                io.negotiated_alpn_escaped = (id > 1).then(|| "h2".to_owned());
+                io.encryption_handshake_mode = Some(VlessRawEncryptionHandshake::OneRtt);
+                io.encryption_direct_read_committed = true;
+                io.encryption_direct_read_bytes = 64;
+                io.encryption_direct_write_accepted_bytes = u64::MAX;
+                if id == 3 {
+                    io.first_failure = Some(VlessRawFailure::new(
+                        VlessRawPhase::ResponseHeader,
+                        VlessRawFailureKind::HandshakeEof,
+                    ));
+                }
+            });
+            observer.record(record(id));
+            observer.registry.remove(id);
+        }
+        let snapshot = observer.snapshot();
+        let memory = observer.memory_snapshot();
+        assert_eq!(snapshot.reports_completed, 4);
+        assert_eq!(snapshot.session_errors, 2);
+        assert_eq!(snapshot.records_dropped, if limit == 1 { 3 } else { 0 });
+        assert_eq!(memory.queue_len, limit);
+        assert_eq!(memory.queue_limit, limit);
+        if limit == 0 {
+            assert_eq!(memory.queue_capacity_bytes, 0);
+            assert_eq!(memory.queue_growth_events, 0);
+            assert_eq!(memory.queue_string_capacity_bytes, 0);
+            assert_eq!(observer.take_session(), None);
+        }
+        let totals = observer.session_totals();
+        assert_eq!(
+            totals.first_failures.groups(),
+            &[(
+                (
+                    VlessRawPhase::ResponseHeader,
+                    VlessRawFailureKind::HandshakeEof
+                ),
+                1
+            )]
+        );
+        assert_eq!(totals.grpc_status_ok, 3);
+        assert_eq!(totals.grpc_legacy_missing_status, 1);
+        assert_eq!(totals.grpc_local_end_submitted, 1);
+        assert_eq!(totals.grpc_request_end_unobserved, 3);
+        assert_eq!(totals.reality_authenticated, 4);
+        assert_eq!(totals.reality_tls13, 4);
+        assert_eq!(totals.reality_alpn_absent, 1);
+        assert_eq!(totals.reality_alpn_h2, 3);
+        assert_eq!(totals.encryption_one_rtt, 4);
+        assert_eq!(totals.encryption_direct_reads, 4);
+        assert_eq!(totals.encryption_direct_read_bytes, 256);
+        assert_eq!(totals.encryption_direct_write_accepted_bytes, u64::MAX);
+        let drained = observer.drain_sessions();
+        assert_eq!(drained.len(), limit);
+        assert_eq!(observer.session_totals(), totals);
+        assert_eq!(reference.get_or_insert_with(|| totals.clone()), &totals);
+    }
+}
+
+#[test]
+fn individual_reads_share_the_exact_fifo_budget_with_batch_consumers() {
+    let observer = observer_for_capacity(2, 1);
+    for id in 1..=4 {
+        observer.record(record(id));
+    }
+    assert_eq!(observer.snapshot().records_dropped, 1);
+    let head = observer.take_session().unwrap();
+    assert_eq!(head.id, 1);
+    let released = head.heap();
+    let memory = observer.memory_snapshot();
+    assert_eq!(memory.queue_len, 2);
+    assert_eq!(memory.single_records_taken, 1);
+    assert_eq!(
+        memory.single_string_capacity_bytes_total,
+        released.string_capacity
+    );
+    observer.record(record(5));
+    assert_eq!(observer.memory_snapshot().queue_len, 3);
+    let tail = observer.drain_sessions();
+    assert_eq!(tail.iter().map(|r| r.id).collect::<Vec<_>>(), [2, 3, 5]);
+    assert_eq!(observer.memory_snapshot().queue_capacity_bytes, 0);
+    assert_eq!(observer.memory_snapshot().queue_string_capacity_bytes, 0);
+    observer.record(record(6));
+    assert_eq!(observer.take_session().unwrap().id, 6);
+    assert_eq!(observer.take_session(), None);
+    let snapshot = observer.snapshot();
+    let memory = observer.memory_snapshot();
+    assert_eq!(memory.queue_capacity, 0);
+    assert_eq!(memory.single_reads, 3);
+    assert_eq!(memory.single_records_taken, 2);
+    assert_eq!(memory.drained_records, 3);
+    assert_eq!(memory.queue_string_len_bytes, 0);
+    assert_eq!(
+        snapshot.reports_completed,
+        snapshot.records_dropped + memory.drained_records + memory.single_records_taken
+    );
 }
 
 #[test]

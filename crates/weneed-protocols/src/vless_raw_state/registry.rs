@@ -89,11 +89,15 @@ impl RawSessionFacts {
             }
         });
     }
+    /// Project immutable session facts without cloning owned diagnostic metadata.
+    /// The projection must not block or reenter the session.
+    pub fn inspect_io<T>(&self, project: impl FnOnce(&VlessRawIoSnapshot) -> T) -> T {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        project(&state)
+    }
+
     pub fn snapshot(&self) -> VlessRawIoSnapshot {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.inspect_io(Clone::clone)
     }
     pub fn set_tls_session_guard(
         &self,
