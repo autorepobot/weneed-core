@@ -20,6 +20,13 @@ static SYSTEM_OVERRIDE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 struct SystemOverrideGuard;
 
+impl SystemOverrideGuard {
+    fn install(endpoint: SocketAddr) -> Self {
+        system::set_test_system_endpoints(Some(vec![endpoint]));
+        Self
+    }
+}
+
 impl Drop for SystemOverrideGuard {
     fn drop(&mut self) {
         system::set_test_system_endpoints(None);
@@ -188,29 +195,189 @@ fn build_txt_response(req: &[u8], txt: &str, ttl: u32) -> Vec<u8> {
     out
 }
 
-fn spawn_udp_mock<F>(handler: F) -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicBool>, thread::JoinHandle<()>)
+#[derive(Debug, Default)]
+struct UdpMockStats {
+    stop: AtomicBool,
+    hits: AtomicUsize,
+    replies: AtomicUsize,
+    late_resets: AtomicUsize,
+    first_error: OnceLock<String>,
+}
+
+impl UdpMockStats {
+    // Only the worker records replies and resets. Cancelled race losers can
+    // receive at most one Windows port-unreachable error per delayed reply.
+    fn accept_late_reset(&self, delay: Option<Duration>, err: &std::io::Error) -> bool {
+        if cfg!(windows)
+            && delay.is_some_and(|d| !d.is_zero())
+            && err.raw_os_error() == Some(10054)
+            && self.late_resets.load(Ordering::Relaxed) < self.replies.load(Ordering::Relaxed)
+        {
+            self.late_resets.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+}
+
+struct UdpMock {
+    addr: SocketAddr,
+    stats: Arc<UdpMockStats>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl UdpMock {
+    fn lookup_ipv4(
+        &self,
+        parts: &ConfiguredNetworkParts,
+        plan: &PreparedDnsPlan,
+        scope: crate::ResolverScope,
+        cancel: &CancellationToken,
+        name: &str,
+        phase: &str,
+    ) -> Vec<IpAddr> {
+        let domain = DomainName::new(name).unwrap();
+        let start = Instant::now();
+        parts.resolver.lookup_with_context_scoped(
+            &domain,
+            ResolveQuery::IPV4,
+            start + Duration::from_secs(10),
+            cancel,
+            Some(scope),
+        ).unwrap_or_else(|err| {
+            panic!(
+                "{phase} system lookup for {name} failed: {err:?}, elapsed={:?}, configured_timeout={:?}, mock={}, owner={:?}",
+                start.elapsed(), plan.query_timeout(), self.diagnostics(), parts.owner.observer().snapshot()
+            )
+        })
+    }
+
+    fn hits(&self) -> usize {
+        self.stats.hits.load(Ordering::Acquire)
+    }
+
+    fn diagnostics(&self) -> String {
+        let exited = self
+            .worker
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished);
+        format!(
+            "endpoint={}, worker_exited={exited}, {:?}",
+            self.addr, self.stats
+        )
+    }
+
+    fn stop_and_join(&mut self) -> thread::Result<()> {
+        self.stats.stop.store(true, Ordering::Release);
+        self.worker.take().map_or(Ok(()), thread::JoinHandle::join)
+    }
+
+    fn finish(mut self) -> (usize, usize) {
+        let joined = self.stop_and_join().is_ok();
+        assert!(
+            joined && self.stats.first_error.get().is_none(),
+            "DNS mock failed: joined={joined}, {}",
+            self.diagnostics()
+        );
+        (self.hits(), self.stats.replies.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for UdpMock {
+    fn drop(&mut self) {
+        // Preserve the original assertion on unwind and never detach a worker.
+        let _ = self.stop_and_join();
+    }
+}
+
+fn spawn_udp_mock<F>(handler: F) -> UdpMock
+where
+    F: Fn(&[u8]) -> Vec<u8> + Send + 'static,
+{
+    spawn_udp_mock_with_delay(None, handler)
+}
+
+fn spawn_udp_mock_with_delay<F>(race_delay: Option<Duration>, handler: F) -> UdpMock
 where
     F: Fn(&[u8]) -> Vec<u8> + Send + 'static,
 {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = sock.local_addr().unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
-    let hits_c = Arc::clone(&hits);
-    let stop_c = Arc::clone(&stop);
-    let handle = thread::spawn(move || {
+    sock.set_read_timeout(Some(Duration::from_millis(30)))
+        .unwrap();
+    let stats = Arc::new(UdpMockStats::default());
+    let worker_stats = Arc::clone(&stats);
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let worker = thread::spawn(move || {
         let mut buf = [0u8; 2048];
-        while !stop_c.load(Ordering::Acquire) {
-            let Ok((len, peer)) = sock.recv_from(&mut buf) else {
-                continue;
+        if ready.send(()).is_err() {
+            return;
+        }
+        while !worker_stats.stop.load(Ordering::Acquire) {
+            let (len, peer) = match sock.recv_from(&mut buf) {
+                Ok(packet) => packet,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) if worker_stats.accept_late_reset(race_delay, &err) => continue,
+                Err(err) => {
+                    let _ = worker_stats.first_error.set(format!("recv_from: {err:?}"));
+                    break;
+                }
             };
-            hits_c.fetch_add(1, Ordering::AcqRel);
+            worker_stats.hits.fetch_add(1, Ordering::AcqRel);
+            if let Some(delay) = race_delay {
+                thread::sleep(delay);
+            }
             let reply = handler(&buf[..len]);
-            let _ = sock.send_to(&reply, peer);
+            let sent = sock.send_to(&reply, peer);
+            if !matches!(sent, Ok(bytes) if bytes == reply.len()) {
+                let _ = worker_stats
+                    .first_error
+                    .set(format!("send_to({peer}, {}): {sent:?}", reply.len()));
+                break;
+            }
+            worker_stats.replies.fetch_add(1, Ordering::Release);
         }
     });
-    (addr, hits, stop, handle)
+    let mock = UdpMock {
+        addr,
+        stats,
+        worker: Some(worker),
+    };
+    started
+        .recv_timeout(Duration::from_secs(5))
+        .expect("DNS mock worker did not start");
+    mock
+}
+
+#[test]
+fn udp_mock_limits_windows_resets_to_delayed_race_replies() {
+    let stats = UdpMockStats::default();
+    let reset = std::io::Error::from_raw_os_error(10054);
+    let delay = Some(Duration::from_millis(40));
+    assert!(!stats.accept_late_reset(delay, &reset));
+    stats.replies.store(1, Ordering::Release);
+    assert!(!stats.accept_late_reset(None, &reset));
+    assert!(!stats.accept_late_reset(Some(Duration::ZERO), &reset));
+    assert!(!stats.accept_late_reset(delay, &std::io::Error::from_raw_os_error(10053)));
+    assert_eq!(stats.accept_late_reset(delay, &reset), cfg!(windows));
+    assert!(!stats.accept_late_reset(delay, &reset));
+}
+
+#[test]
+fn dropping_udp_mock_joins_the_waiting_worker() {
+    let mock = spawn_udp_mock(<[u8]>::to_vec);
+    let state = Arc::downgrade(&mock.stats);
+    drop(mock);
+    assert!(state.upgrade().is_none());
 }
 
 #[test]
@@ -348,7 +515,7 @@ fn store_dns_cache_persists_all_resolver_classes_and_drops_digest_mismatch() {
 fn edns_downgrade_isolates_cache_and_forbids_do1_silent_fallback() {
     for rcode in [1_u16, 4_u16, 16_u16] {
         // Return FORMERR / NOTIMP / BADVERS whenever client sends OPT; return A 198.51.100.42 without OPT.
-        let (addr, hits, stop, handle) = spawn_udp_mock(move |req| {
+        let upstream = spawn_udp_mock(move |req| {
             if query_has_opt_record(req) {
                 build_a_response(req, rcode, false, None, 60)
             } else {
@@ -363,7 +530,7 @@ fn edns_downgrade_isolates_cache_and_forbids_do1_silent_fallback() {
                 "resolvers": [{
                     "tag": "edns-picky",
                     "type": "udp",
-                    "server": {"address": addr.ip().to_string(), "port": addr.port()},
+                    "server": {"address": upstream.addr.ip().to_string(), "port": upstream.addr.port()},
                     "retries": 0
                 }],
                 "final": "edns-picky"
@@ -392,7 +559,7 @@ fn edns_downgrade_isolates_cache_and_forbids_do1_silent_fallback() {
             None,
         )).unwrap();
         assert_eq!(ans1.addresses, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]);
-        let hits_after_first = hits.load(Ordering::Acquire);
+        let hits_after_first = upstream.hits();
         assert!(hits_after_first >= 2);
 
         // 2. Repeat DO=0 hits isolated no-OPT cache (no upstream traffic).
@@ -406,7 +573,7 @@ fn edns_downgrade_isolates_cache_and_forbids_do1_silent_fallback() {
             None,
         )).unwrap();
         assert_eq!(ans2.addresses, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]);
-        assert_eq!(hits.load(Ordering::Acquire), hits_after_first);
+        assert_eq!(upstream.hits(), hits_after_first);
 
         // 3. DO=1 must NEVER downgrade to no-OPT or reuse DO=0 no-OPT cache!
         let ing_do1 = build_ingress(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), dom.as_str(), 1, true, true);
@@ -422,8 +589,7 @@ fn edns_downgrade_isolates_cache_and_forbids_do1_silent_fallback() {
         assert_eq!(ans_do1.addresses, Vec::<IpAddr>::new());
         assert_eq!(ans_do1.records.as_ref().unwrap().rcode, rcode);
 
-        stop.store(true, Ordering::Release);
-        let _ = handle.join();
+        upstream.finish();
         parts.owner.finish().unwrap();
     }
 }
@@ -507,7 +673,7 @@ fn singleflight_short_waiter_isolation_and_disable_cache_sharing() {
 
 #[test]
 fn hosts_qtype_cname_synthesizes_cname_nodata_and_upstream_hop() {
-    let (up_addr, hits, stop, handle) = spawn_udp_mock(|req| {
+    let upstream = spawn_udp_mock(|req| {
         build_a_response(req, 0, false, Some(Ipv4Addr::new(192, 0, 2, 99)), 60)
     });
     let cfg = json!({
@@ -528,7 +694,7 @@ fn hosts_qtype_cname_synthesizes_cname_nodata_and_upstream_hop() {
                         }
                     }
                 },
-                {"tag": "u", "type": "udp", "server": {"address": up_addr.ip().to_string(), "port": up_addr.port()}}
+                {"tag": "u", "type": "udp", "server": {"address": upstream.addr.ip().to_string(), "port": upstream.addr.port()}}
             ],
             "rules": [
                 {"when": {"domainSuffix": ["hosts.test"]}, "action": {"type": "route", "resolver": "h"}}
@@ -590,10 +756,9 @@ fn hosts_qtype_cname_synthesizes_cname_nodata_and_upstream_hop() {
         None,
     )).unwrap();
     assert_eq!(ans_hop.addresses, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))]);
-    assert_eq!(hits.load(Ordering::Acquire), 1);
+    assert_eq!(upstream.hits(), 1);
 
-    stop.store(true, Ordering::Release);
-    let _ = handle.join();
+    upstream.finish();
     parts.owner.finish().unwrap();
 }
 
@@ -612,12 +777,10 @@ fn mdns_arpa_domain_and_neighbor_domain_plus_in_flight_loop() {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _reset = SystemOverrideGuard;
-
-    let (up_addr, hits, stop, handle) = spawn_udp_mock(|req| {
+    let upstream = spawn_udp_mock(|req| {
         build_a_response(req, 0, false, Some(Ipv4Addr::new(203, 0, 113, 88)), 30)
     });
-    system::set_test_system_endpoints(Some(vec![up_addr]));
+    let system_override = SystemOverrideGuard::install(upstream.addr);
 
     let cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -645,55 +808,28 @@ fn mdns_arpa_domain_and_neighbor_domain_plus_in_flight_loop() {
     let (auth, platform) = permissive_authority_and_platform();
     let parts = spawn_configured_network_with_platform(&prepared, platform).unwrap();
     let cancel = CancellationToken::new();
+    let lookup = |name, phase| {
+        upstream.lookup_ipv4(&parts, &prepared, auth.resolver_scope(), &cancel, name, phase)
+    };
 
-    // 1. neighborDomain resolves from NeighborResolver without calling upstream!
-    let nas_ips = parts.resolver.lookup_with_context_scoped(
-        &DomainName::new("nas.home.lan").unwrap(),
-        ResolveQuery::IPV4,
-        Instant::now() + Duration::from_secs(10),
-        &cancel,
-        Some(auth.resolver_scope()),
-    ).unwrap();
+    let nas_ips = lookup("nas.home.lan", "neighbor");
     assert_eq!(nas_ips, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 50, 25))]);
-    assert_eq!(hits.load(Ordering::Acquire), 0);
+    assert_eq!(upstream.hits(), 0);
 
-    // 2. Normal external domain queries system test endpoint and hits dynamic dns.cache on repeat.
-    let ext = DomainName::new("cached-sys.example").unwrap();
-    let first_ext = parts
-        .resolver
-        .lookup_with_context_scoped(
-            &ext,
-            ResolveQuery::IPV4,
-            Instant::now() + Duration::from_secs(10),
-            &cancel,
-            Some(auth.resolver_scope()),
-        )
-        .unwrap_or_else(|err| {
-            panic!(
-                "system lookup for {} failed (mock hits={}): {err:?}",
-                ext.as_str(),
-                hits.load(Ordering::Acquire)
-            )
-        });
-    assert_eq!(first_ext, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88))]);
-    let cached_ext = parts
-        .resolver
-        .lookup_with_context_scoped(
-            &ext,
-            ResolveQuery::IPV4,
-            Instant::now() + Duration::from_secs(10),
-            &cancel,
-            Some(auth.resolver_scope()),
-        )
-        .unwrap_or_else(|err| {
-            panic!(
-                "cached system lookup for {} failed (mock hits={}): {err:?}",
-                ext.as_str(),
-                hits.load(Ordering::Acquire)
-            )
-        });
-    assert_eq!(cached_ext, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88))]);
-    assert_eq!(hits.load(Ordering::Acquire), 1);
+    // One upstream request must populate the cache. A repeated lookup must use it.
+    let expected = [IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88))];
+    assert_eq!(lookup("cached-sys.example", "initial"), expected);
+    assert_eq!(upstream.hits(), 1, "{}", upstream.diagnostics());
+    let cold = parts.owner.observer().snapshot().unwrap().report;
+    assert_eq!(cold.udp_queries(), 1, "{cold:?}");
+    assert_eq!(lookup("cached-sys.example", "cached"), expected);
+    let report = parts.owner.finish().unwrap();
+    drop(system_override);
+    let counts = upstream.finish();
+    assert_eq!(counts, (1, 1), "unexpected upstream traffic: {report:?}");
+    assert_eq!(report.udp_queries(), cold.udp_queries(), "{report:?}");
+    // The dynamic lookup and owner publication both account for a cache hit.
+    assert!(report.cache_hits() > cold.cache_hits(), "{report:?}");
 
     // 3. 1-hop in-flight 4-tuple self-loop detection & SERVFAIL wire synthesis.
     let reg = Arc::new(loop_guard::LocalDnsIngressRegistry::empty());
@@ -756,10 +892,6 @@ fn mdns_arpa_domain_and_neighbor_domain_plus_in_flight_loop() {
         ing_reg.screen_static_ip_upstream("8.8.8.8:53".parse().unwrap(), &loop_guard::UpstreamDialSurface { detour: Some("proxy"), ..Default::default() }),
         loop_guard::EscapeProof::ProvenExternal
     );
-
-    stop.store(true, Ordering::Release);
-    let _ = handle.join();
-    parts.owner.finish().unwrap();
 }
 
 #[test]
@@ -768,7 +900,7 @@ fn mdns_arpa_domain_and_neighbor_domain_plus_in_flight_loop() {
     reason = "end-to-end reverse mapping TTL isolation and FakeIP race skip test"
 )]
 fn reverse_mapping_external_raw_ttl_view_isolation_and_race_fakeip_skip() {
-    let (addr, _, stop, handle) = spawn_udp_mock(|req| {
+    let upstream = spawn_udp_mock(|req| {
         if query_qtype(req) == Some(16) {
             build_txt_response(req, "v=spf1 -all", 60)
         } else {
@@ -783,7 +915,7 @@ fn reverse_mapping_external_raw_ttl_view_isolation_and_race_fakeip_skip() {
             "reverseMapping": true,
             "resolvers": [
                 {"tag": "fake", "type": "fakeIp", "settings": {"ipv4Range": "198.18.0.0/24"}},
-                {"tag": "real", "type": "udp", "server": {"address": addr.ip().to_string(), "port": addr.port()}}
+                {"tag": "real", "type": "udp", "server": {"address": upstream.addr.ip().to_string(), "port": upstream.addr.port()}}
             ],
             "rules": [
                 {"action": {"type": "setOptions", "rewriteTtlSecs": 600}},
@@ -875,8 +1007,7 @@ fn reverse_mapping_external_raw_ttl_view_isolation_and_race_fakeip_skip() {
         None
     );
 
-    stop.store(true, Ordering::Release);
-    let _ = handle.join();
+    upstream.finish();
     parts.owner.finish().unwrap();
 }
 
@@ -2020,12 +2151,10 @@ fn dns_rules_and_neighbor_domain_respect_find_neighbor_off() {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _reset = SystemOverrideGuard;
-
-    let (up_addr, hits, stop, handle) = spawn_udp_mock(|req| {
+    let upstream = spawn_udp_mock(|req| {
         build_a_response(req, 0, false, Some(Ipv4Addr::new(203, 0, 113, 199)), 30)
     });
-    system::set_test_system_endpoints(Some(vec![up_addr]));
+    let system_override = SystemOverrideGuard::install(upstream.addr);
 
     let make_case = |find_neighbor: &str| {
         let cfg = json!({
@@ -2123,7 +2252,7 @@ fn dns_rules_and_neighbor_domain_respect_find_neighbor_off() {
         )
         .unwrap();
     assert_eq!(nd_off, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 199))]);
-    assert_eq!(hits.load(Ordering::Acquire), 1);
+    assert_eq!(upstream.hits(), 1);
     parts_off.owner.finish().unwrap();
 
     // Positive control: `route.findNeighbor: "always"` matches MAC, hostname, and neighborDomain!
@@ -2168,11 +2297,10 @@ fn dns_rules_and_neighbor_domain_respect_find_neighbor_off() {
         )
         .unwrap();
     assert_eq!(nd_on, vec![IpAddr::V4(Ipv4Addr::new(10, 77, 0, 5))]);
-    assert_eq!(hits.load(Ordering::Acquire), 1, "neighborDomain hit must not touch upstream");
+    assert_eq!(upstream.hits(), 1, "neighborDomain hit must not touch upstream");
     parts_on.owner.finish().unwrap();
-
-    stop.store(true, Ordering::Release);
-    let _ = handle.join();
+    drop(system_override);
+    upstream.finish();
 }
 
 #[test]
@@ -2229,7 +2357,7 @@ fn dns_rules_trusted_peer_refresh_recomputes_truth_and_falls_back_on_failure() {
     {
         let hit_a = Arc::new(AtomicUsize::new(0));
         let hit_a_srv = Arc::clone(&hit_a);
-        let (addr_a, _, stop_a, h_a) = spawn_udp_mock(move |req| {
+        let server_a = spawn_udp_mock(move |req| {
             let n = hit_a_srv.fetch_add(1, Ordering::AcqRel) + 1;
             let ip = if n == 1 {
                 Ipv4Addr::new(198, 51, 100, 10)
@@ -2238,11 +2366,10 @@ fn dns_rules_trusted_peer_refresh_recomputes_truth_and_falls_back_on_failure() {
             };
             build_a_response(req, 0, false, Some(ip), 60)
         });
-        let (addr_b, _, stop_b, h_b) = spawn_udp_mock(|req| {
-            std::thread::sleep(Duration::from_millis(60));
+        let server_b = spawn_udp_mock_with_delay(Some(Duration::from_millis(60)), |req| {
             build_a_response(req, 0, false, Some(Ipv4Addr::new(203, 0, 113, 20)), 60)
         });
-        let (parts, auth) = make_race_plan(addr_a, addr_b);
+        let (parts, auth) = make_race_plan(server_a.addr, server_b.addr);
         let recheck_calls = Arc::new(AtomicUsize::new(0));
         let recheck_ctr = Arc::clone(&recheck_calls);
         parts.resolver.local_ingress_registry().set_test_trusted_peer_hook(
@@ -2274,10 +2401,8 @@ fn dns_rules_trusted_peer_refresh_recomputes_truth_and_falls_back_on_failure() {
         );
         assert_eq!(hit_a.load(Ordering::Acquire), 2);
         parts.owner.finish().unwrap();
-        stop_a.store(true, Ordering::Release);
-        stop_b.store(true, Ordering::Release);
-        let _ = h_a.join();
-        let _ = h_b.join();
+        server_a.finish();
+        server_b.finish();
     }
 
     // Case 2 (Negative 1): Peer rotates cleanly, refreshed probe_a answer changes to 192.0.2.55
@@ -2285,7 +2410,7 @@ fn dns_rules_trusted_peer_refresh_recomputes_truth_and_falls_back_on_failure() {
     {
         let hit_a = Arc::new(AtomicUsize::new(0));
         let hit_a_srv = Arc::clone(&hit_a);
-        let (addr_a, _, stop_a, h_a) = spawn_udp_mock(move |req| {
+        let server_a = spawn_udp_mock(move |req| {
             let n = hit_a_srv.fetch_add(1, Ordering::AcqRel) + 1;
             let ip = if n == 1 {
                 Ipv4Addr::new(198, 51, 100, 10)
@@ -2294,11 +2419,10 @@ fn dns_rules_trusted_peer_refresh_recomputes_truth_and_falls_back_on_failure() {
             };
             build_a_response(req, 0, false, Some(ip), 60)
         });
-        let (addr_b, _, stop_b, h_b) = spawn_udp_mock(|req| {
-            std::thread::sleep(Duration::from_millis(40));
+        let server_b = spawn_udp_mock_with_delay(Some(Duration::from_millis(40)), |req| {
             build_a_response(req, 0, false, Some(Ipv4Addr::new(203, 0, 113, 20)), 60)
         });
-        let (parts, auth) = make_race_plan(addr_a, addr_b);
+        let (parts, auth) = make_race_plan(server_a.addr, server_b.addr);
         let recheck_calls = Arc::new(AtomicUsize::new(0));
         let recheck_ctr = Arc::clone(&recheck_calls);
         parts.resolver.local_ingress_registry().set_test_trusted_peer_hook(
@@ -2328,10 +2452,8 @@ fn dns_rules_trusted_peer_refresh_recomputes_truth_and_falls_back_on_failure() {
         );
         assert_eq!(hit_a.load(Ordering::Acquire), 2);
         parts.owner.finish().unwrap();
-        stop_a.store(true, Ordering::Release);
-        stop_b.store(true, Ordering::Release);
-        let _ = h_a.join();
-        let _ = h_b.join();
+        server_a.finish();
+        server_b.finish();
     }
 
     // Case 3 (Negative 2): Peer is tampered / refresh fails for `when` dep -> must NOT SERVFAIL;
@@ -2339,15 +2461,14 @@ fn dns_rules_trusted_peer_refresh_recomputes_truth_and_falls_back_on_failure() {
     {
         let hit_a = Arc::new(AtomicUsize::new(0));
         let hit_a_srv = Arc::clone(&hit_a);
-        let (addr_a, _, stop_a, h_a) = spawn_udp_mock(move |req| {
+        let server_a = spawn_udp_mock(move |req| {
             hit_a_srv.fetch_add(1, Ordering::AcqRel);
             build_a_response(req, 0, false, Some(Ipv4Addr::new(198, 51, 100, 10)), 60)
         });
-        let (addr_b, _, stop_b, h_b) = spawn_udp_mock(|req| {
-            std::thread::sleep(Duration::from_millis(40));
+        let server_b = spawn_udp_mock_with_delay(Some(Duration::from_millis(40)), |req| {
             build_a_response(req, 0, false, Some(Ipv4Addr::new(203, 0, 113, 20)), 60)
         });
-        let (parts, auth) = make_race_plan(addr_a, addr_b);
+        let (parts, auth) = make_race_plan(server_a.addr, server_b.addr);
         let recheck_calls = Arc::new(AtomicUsize::new(0));
         let recheck_ctr = Arc::clone(&recheck_calls);
         parts.resolver.local_ingress_registry().set_test_trusted_peer_hook(
@@ -2383,16 +2504,14 @@ fn dns_rules_trusted_peer_refresh_recomputes_truth_and_falls_back_on_failure() {
             "strict pre-refresh peer check must not send an unauthorized retry query to tampered peer"
         );
         parts.owner.finish().unwrap();
-        stop_a.store(true, Ordering::Release);
-        stop_b.store(true, Ordering::Release);
-        let _ = h_a.join();
-        let _ = h_b.join();
+        server_a.finish();
+        server_b.finish();
     }
 
     // Case 4 (Negative 3): `when` is TRUE via request-only predicate, action is `Respond(a)`,
     // and `a`'s trustedPeer is tampered -> must deterministically terminate with SERVFAIL (rcode 2)!
     {
-        let (addr_a, _, stop_a, h_a) = spawn_udp_mock(|req| {
+        let server_a = spawn_udp_mock(|req| {
             build_a_response(req, 0, false, Some(Ipv4Addr::new(198, 51, 100, 10)), 60)
         });
         let cfg = json!({
@@ -2401,7 +2520,7 @@ fn dns_rules_trusted_peer_refresh_recomputes_truth_and_falls_back_on_failure() {
             "outbound": [{"tag": "direct", "protocol": "direct"}],
             "dns": {
                 "resolvers": [
-                    {"tag": "probe_a", "type": "udp", "server": {"address": addr_a.ip().to_string(), "port": addr_a.port()}},
+                    {"tag": "probe_a", "type": "udp", "server": {"address": server_a.addr.ip().to_string(), "port": server_a.addr.port()}},
                     {"tag": "h_final", "type": "hosts", "settings": {"entries": {"respond-fail.test": "198.51.100.250"}}}
                 ],
                 "rules": [
@@ -2448,8 +2567,7 @@ fn dns_rules_trusted_peer_refresh_recomputes_truth_and_falls_back_on_failure() {
         );
         assert_eq!(ans.addresses, Vec::<IpAddr>::new());
         parts.owner.finish().unwrap();
-        stop_a.store(true, Ordering::Release);
-        let _ = h_a.join();
+        server_a.finish();
     }
 }
 
@@ -2471,18 +2589,17 @@ fn dns_group_fastest_warm_cache_uses_and_invalidates_dhcp_dynamic_generation() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _reset = DhcpOverrideGuard;
 
-    let (up1_addr, up1_hits, stop1, h1) = spawn_udp_mock(|req| {
+    let up1 = spawn_udp_mock(|req| {
         build_a_response(req, 0, false, Some(Ipv4Addr::new(198, 51, 100, 31)), 60)
     });
-    let (up2_addr, up2_hits, stop2, h2) = spawn_udp_mock(|req| {
+    let up2 = spawn_udp_mock(|req| {
         build_a_response(req, 0, false, Some(Ipv4Addr::new(198, 51, 100, 32)), 60)
     });
-    let (slow_addr, slow_hits, stop_slow, h_slow) = spawn_udp_mock(|req| {
-        std::thread::sleep(Duration::from_millis(200));
+    let slow = spawn_udp_mock_with_delay(Some(Duration::from_millis(200)), |req| {
         build_a_response(req, 0, false, Some(Ipv4Addr::new(192, 0, 2, 99)), 60)
     });
 
-    dhcp::set_test_dhcp_endpoints(Some(vec![up1_addr]));
+    dhcp::set_test_dhcp_endpoints(Some(vec![up1.addr]));
 
     let cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -2491,7 +2608,7 @@ fn dns_group_fastest_warm_cache_uses_and_invalidates_dhcp_dynamic_generation() {
         "dns": {
             "resolvers": [
                 {"tag": "dhcp_m", "type": "dhcp"},
-                {"tag": "slow_m", "type": "udp", "server": {"address": slow_addr.ip().to_string(), "port": slow_addr.port()}, "disableCache": true},
+                {"tag": "slow_m", "type": "udp", "server": {"address": slow.addr.ip().to_string(), "port": slow.addr.port()}, "disableCache": true},
                 {"tag": "fast_g", "type": "group", "settings": {"strategy": "fastest", "members": ["dhcp_m", "slow_m"]}}
             ],
             "final": "fast_g"
@@ -2519,9 +2636,9 @@ fn dns_group_fastest_warm_cache_uses_and_invalidates_dhcp_dynamic_generation() {
         )
         .unwrap();
     assert_eq!(first, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 31))]);
-    assert_eq!(up1_hits.load(Ordering::Acquire), 1);
+    assert_eq!(up1.hits(), 1);
     std::thread::sleep(Duration::from_millis(250));
-    let slow_after_cold = slow_hits.load(Ordering::Acquire);
+    let slow_after_cold = slow.hits();
 
     // 2. Positive: Warm lookup under unchanged DHCP generation MUST hit `first_cached` at 0ms
     // (zero queries sent to up1 or slow_m)!
@@ -2536,16 +2653,16 @@ fn dns_group_fastest_warm_cache_uses_and_invalidates_dhcp_dynamic_generation() {
         )
         .unwrap();
     assert_eq!(second, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 31))]);
-    assert_eq!(up1_hits.load(Ordering::Acquire), 1, "warm group fastest hit must not re-query up1");
+    assert_eq!(up1.hits(), 1, "warm group fastest hit must not re-query up1");
     assert_eq!(
-        slow_hits.load(Ordering::Acquire),
+        slow.hits(),
         slow_after_cold,
         "warm group fastest hit must short-circuit without probing slow_m"
     );
 
     // 3. Negative: Rotating DHCP upstream changes `upstream_snapshot_gen` -> `first_cached` MUST
     // miss the stale up1 entry and resolve fresh from up2 (198.51.100.32)!
-    dhcp::set_test_dhcp_endpoints(Some(vec![up2_addr]));
+    dhcp::set_test_dhcp_endpoints(Some(vec![up2.addr]));
     let third = parts
         .resolver
         .lookup_with_context_scoped(
@@ -2557,9 +2674,9 @@ fn dns_group_fastest_warm_cache_uses_and_invalidates_dhcp_dynamic_generation() {
         )
         .unwrap();
     assert_eq!(third, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 32))]);
-    assert_eq!(up2_hits.load(Ordering::Acquire), 1);
+    assert_eq!(up2.hits(), 1);
     std::thread::sleep(Duration::from_millis(250));
-    let slow_after_rot = slow_hits.load(Ordering::Acquire);
+    let slow_after_rot = slow.hits();
 
     // 4. Positive again: Subsequent lookup under new up2 generation warms & hits cache cleanly!
     let fourth = parts
@@ -2573,23 +2690,20 @@ fn dns_group_fastest_warm_cache_uses_and_invalidates_dhcp_dynamic_generation() {
         )
         .unwrap();
     assert_eq!(fourth, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 32))]);
-    assert_eq!(up2_hits.load(Ordering::Acquire), 1);
-    assert_eq!(slow_hits.load(Ordering::Acquire), slow_after_rot);
+    assert_eq!(up2.hits(), 1);
+    assert_eq!(slow.hits(), slow_after_rot);
 
     parts.owner.finish().unwrap();
-    stop1.store(true, Ordering::Release);
-    stop2.store(true, Ordering::Release);
-    stop_slow.store(true, Ordering::Release);
-    let _ = h1.join();
-    let _ = h2.join();
-    let _ = h_slow.join();
+    up1.finish();
+    up2.finish();
+    slow.finish();
 }
 
 #[test]
 fn reverse_mapping_capture_domain_isolates_inbound_user_and_netns() {
     use weneed_routing_core::{InboundIdentity, InboundProtocol, InboundUser, OwnedInboundUser};
 
-    let (addr, _, stop, handle) = spawn_udp_mock(|req| {
+    let upstream = spawn_udp_mock(|req| {
         build_a_response(req, 0, false, Some(Ipv4Addr::new(198, 51, 100, 88)), 60)
     });
     let cfg = json!({
@@ -2599,7 +2713,7 @@ fn reverse_mapping_capture_domain_isolates_inbound_user_and_netns() {
         "dns": {
             "reverseMapping": true,
             "resolvers": [
-                {"tag": "real", "type": "udp", "server": {"address": addr.ip().to_string(), "port": addr.port()}}
+                {"tag": "real", "type": "udp", "server": {"address": upstream.addr.ip().to_string(), "port": upstream.addr.port()}}
             ],
             "final": "real"
         },
@@ -2700,8 +2814,7 @@ fn reverse_mapping_capture_domain_isolates_inbound_user_and_netns() {
     assert_ne!(injected, legitimate);
 
     parts.owner.finish().unwrap();
-    stop.store(true, Ordering::Release);
-    let _ = handle.join();
+    upstream.finish();
 }
 
 fn generate_test_ca_and_leaf(
@@ -3355,27 +3468,21 @@ fn dns_remote_udp_connect_timeout_bounds_silent_endpoint() {
 }
 
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "end-to-end G-16 test verifies dynamic resolver optimistic stale cache hit and async background refresh"
-)]
 fn dns_dynamic_optimistic_cache_triggers_background_refresh() {
     let _lock = SYSTEM_OVERRIDE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _guard = SystemOverrideGuard;
-
     let phase = Arc::new(AtomicUsize::new(1));
     let phase_srv = Arc::clone(&phase);
-    let (up_addr, hits, stop, handle) = spawn_udp_mock(move |req| {
+    let upstream = spawn_udp_mock(move |req| {
         if phase_srv.load(Ordering::Acquire) == 1 {
             build_a_response(req, 0, false, Some(Ipv4Addr::new(198, 51, 100, 31)), 1)
         } else {
             build_a_response(req, 0, false, Some(Ipv4Addr::new(198, 51, 100, 32)), 60)
         }
     });
-    system::set_test_system_endpoints(Some(vec![up_addr]));
+    let system_override = SystemOverrideGuard::install(upstream.addr);
 
     let cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -3404,87 +3511,45 @@ fn dns_dynamic_optimistic_cache_triggers_background_refresh() {
     let parts = spawn_configured_network_with_platform(&prepared, platform).unwrap();
     let scope = auth.resolver_scope();
     let cancel = CancellationToken::new();
+    let lookup = |name, phase| {
+        upstream.lookup_ipv4(&parts, &prepared, scope, &cancel, name, phase)
+    };
 
     // 1. Cold lookup populates 1s TTL cache for both domains.
-    let a1 = parts
-        .resolver
-        .lookup_with_context_scoped(
-            &DomainName::new("opt-bg.g16.test").unwrap(),
-            ResolveQuery::IPV4,
-            Instant::now() + Duration::from_secs(10),
-            &cancel,
-            Some(scope),
-        )
-        .unwrap();
+    let a1 = lookup("opt-bg.g16.test", "cold");
     assert_eq!(a1, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 31))]);
-    let b1 = parts
-        .resolver
-        .lookup_with_context_scoped(
-            &DomainName::new("no-opt.g16.test").unwrap(),
-            ResolveQuery::IPV4,
-            Instant::now() + Duration::from_secs(10),
-            &cancel,
-            Some(scope),
-        )
-        .unwrap();
+    let b1 = lookup("no-opt.g16.test", "cold");
     assert_eq!(b1, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 31))]);
-    let hits_after_cold = hits.load(Ordering::Acquire);
+    let hits_after_cold = upstream.hits();
 
     // 2. Let TTL=1s expire and switch mock upstream to 198.51.100.32.
     thread::sleep(Duration::from_millis(1200));
     phase.store(2, Ordering::Release);
 
     // Positive: optimistic stale hit immediately returns old IP AND triggers async background refresh.
-    let a2 = parts
-        .resolver
-        .lookup_with_context_scoped(
-            &DomainName::new("opt-bg.g16.test").unwrap(),
-            ResolveQuery::IPV4,
-            Instant::now() + Duration::from_secs(10),
-            &cancel,
-            Some(scope),
-        )
-        .unwrap();
+    let a2 = lookup("opt-bg.g16.test", "stale");
     assert_eq!(a2, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 31))]);
 
     // Poll briefly until background refresh commits new IP into cache.
     let mut refreshed = false;
     for _ in 0..30 {
         thread::sleep(Duration::from_millis(50));
-        let a3 = parts
-            .resolver
-            .lookup_with_context_scoped(
-                &DomainName::new("opt-bg.g16.test").unwrap(),
-                ResolveQuery::IPV4,
-                Instant::now() + Duration::from_secs(10),
-                &cancel,
-                Some(scope),
-            )
-            .unwrap();
+        let a3 = lookup("opt-bg.g16.test", "refresh");
         if a3 == vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 32))] {
             refreshed = true;
             break;
         }
     }
     assert!(refreshed, "dynamic optimistic stale hit must refresh cache in background");
-    assert!(hits.load(Ordering::Acquire) > hits_after_cold);
+    assert!(upstream.hits() > hits_after_cold);
 
     // Negative: disableOptimistic=true must NOT return stale IP, fetches fresh synchronously.
-    let b2 = parts
-        .resolver
-        .lookup_with_context_scoped(
-            &DomainName::new("no-opt.g16.test").unwrap(),
-            ResolveQuery::IPV4,
-            Instant::now() + Duration::from_secs(10),
-            &cancel,
-            Some(scope),
-        )
-        .unwrap();
+    let b2 = lookup("no-opt.g16.test", "synchronous refresh");
     assert_eq!(b2, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 32))]);
 
     parts.owner.finish().unwrap();
-    stop.store(true, Ordering::Release);
-    let _ = handle.join();
+    drop(system_override);
+    upstream.finish();
 }
 
 #[test]
@@ -3525,7 +3590,7 @@ fn dns_dhcp_cache_key_isolates_policy_client_subnet() {
     // must NOT cross-contaminate cache entries!
     let seq = Arc::new(AtomicUsize::new(0));
     let seq_srv = Arc::clone(&seq);
-    let (up_addr, hits, stop, handle) = spawn_udp_mock(move |req| {
+    let upstream = spawn_udp_mock(move |req| {
         let idx = seq_srv.fetch_add(1, Ordering::AcqRel);
         let ip = if idx == 0 {
             Ipv4Addr::new(198, 51, 100, 41)
@@ -3534,7 +3599,7 @@ fn dns_dhcp_cache_key_isolates_policy_client_subnet() {
         };
         build_a_response(req, 0, false, Some(ip), 60)
     });
-    dhcp::set_test_dhcp_endpoints(Some(vec![up_addr]));
+    dhcp::set_test_dhcp_endpoints(Some(vec![upstream.addr]));
 
     let cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -3579,7 +3644,7 @@ fn dns_dhcp_cache_key_isolates_policy_client_subnet() {
         ))
         .unwrap();
     assert_eq!(subnet_one_first.addresses, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 41))]);
-    assert_eq!(hits.load(Ordering::Acquire), 1);
+    assert_eq!(upstream.hits(), 1);
 
     // Different policy clientSubnet MUST miss cache and query upstream separately!
     let subnet_two_first = rt
@@ -3594,7 +3659,7 @@ fn dns_dhcp_cache_key_isolates_policy_client_subnet() {
         ))
         .unwrap();
     assert_eq!(subnet_two_first.addresses, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))]);
-    assert_eq!(hits.load(Ordering::Acquire), 2);
+    assert_eq!(upstream.hits(), 2);
 
     // Repeat client A -> hits its own isolated cache bucket without upstream query.
     let subnet_one_repeat = rt
@@ -3609,11 +3674,10 @@ fn dns_dhcp_cache_key_isolates_policy_client_subnet() {
         ))
         .unwrap();
     assert_eq!(subnet_one_repeat.addresses, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 41))]);
-    assert_eq!(hits.load(Ordering::Acquire), 2);
+    assert_eq!(upstream.hits(), 2);
 
     parts.owner.finish().unwrap();
-    stop.store(true, Ordering::Release);
-    let _ = handle.join();
+    upstream.finish();
 }
 
 #[test]
