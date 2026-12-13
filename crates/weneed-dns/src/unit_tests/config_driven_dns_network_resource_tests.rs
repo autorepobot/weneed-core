@@ -198,12 +198,16 @@ fn drain_owner_after_release(parts: &ConfiguredNetworkParts, release: &std_mpsc:
         .unwrap();
 }
 
-fn observe_atomic_at_least(counter: &AtomicUsize, expected: usize) -> usize {
+fn observe_doh_retirement(fixture: &DohFixture) -> (usize, usize) {
     let deadline = Instant::now() + Duration::from_secs(2);
-    while counter.load(Ordering::Acquire) < expected && Instant::now() < deadline {
+    loop {
+        let peer_closes = fixture.peer_closes.load(Ordering::Acquire);
+        let active = fixture.active_connections.load(Ordering::Acquire);
+        if (peer_closes, active) == (1, 0) || Instant::now() >= deadline {
+            return (peer_closes, active);
+        }
         thread::sleep(Duration::from_millis(5));
     }
-    counter.load(Ordering::Acquire)
 }
 
 fn native_literal_doh_plan(fixture: &DohFixture) -> PreparedDnsPlan {
@@ -275,8 +279,7 @@ fn normal_current_lookup_queue_full_still_retires_previous_doh_scope() {
         .into_iter()
         .map(|filler| filler.join().unwrap())
         .collect::<Vec<_>>();
-    let peer_closes_before_finish = observe_atomic_at_least(&fixture.peer_closes, 1);
-    let active_before_finish = fixture.active_connections.load(Ordering::Acquire);
+    let (peer_closes_before_finish, active_before_finish) = observe_doh_retirement(&fixture);
     let report = parts.owner.finish().unwrap();
     fixture.assert_healthy();
 
@@ -344,8 +347,7 @@ fn late_old_scope_cannot_overwrite_merged_doh_reconcile_demand() {
         .into_iter()
         .map(|filler| filler.join().unwrap())
         .collect::<Vec<_>>();
-    let peer_closes_before_finish = observe_atomic_at_least(&fixture.peer_closes, 1);
-    let active_before_finish = fixture.active_connections.load(Ordering::Acquire);
+    let (peer_closes_before_finish, active_before_finish) = observe_doh_retirement(&fixture);
     parts.owner.finish().unwrap();
     fixture.assert_healthy();
 
