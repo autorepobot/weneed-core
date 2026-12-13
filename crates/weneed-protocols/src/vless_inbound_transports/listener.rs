@@ -589,7 +589,7 @@ where
 
 #[allow(
     clippy::too_many_lines,
-    reason = "Dispatches all supported VLESS outer stream carriers in one boxed match"
+    reason = "Selects a single VLESS carrier future after outer security negotiation"
 )]
 pub(super) fn dispatch_vless_carrier_boxed<'a, D, O>(
     carrier: BoxVlessSyncCarrierIo,
@@ -606,282 +606,215 @@ where
     D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
-    let negotiated_alpn_owned = negotiated_alpn.map(<[u8]>::to_vec);
-    Box::pin(async move {
-        let VlessCarrierMeta {
-            outer_is_tls13_or_reality,
-            reality_direct,
-            conn_sni,
-            conn_alpn,
-            endpoint,
-        } = meta;
-        let VlessSessionContext {
-            local_addr,
-            deadline,
-            prepared,
-            services,
-            admitted_at,
-            cancellation,
-            observer,
-            streams,
-            ..
-        } = ctx;
-        let _ = (
-            &policy,
-            &negotiated_alpn_owned,
-            local_addr,
-            services,
-            streams,
-        );
-        match &prepared.transport {
-            VmessInboundTransport::Tcp(Some(tcp_header)) => {
-                let prefixed = match select_establishment(
-                    crate::tcp_http_header::accept_server(carrier, tcp_header),
-                    Some(deadline),
-                    cancellation,
-                )
-                .await
-                {
-                    Ok(stream) => stream,
-                    Err(err) => {
-                        drop(handshake_guard);
-                        if cancellation.is_cancelled() {
-                            return Ok(observe_cancel(report, observer, admitted_at));
-                        }
-                        return Err(handshake_read_err(err.kind()));
-                    }
-                };
-                serve_vless_protocol_io(
-                    prefixed,
-                    VlessCarrierMeta {
-                        outer_is_tls13_or_reality,
-                        reality_direct: None,
-                        conn_sni,
-                        conn_alpn,
-                        endpoint,
-                    },
-                    ctx,
-                    report,
-                    handshake_guard,
-                )
-                .await
-            }
-            VmessInboundTransport::Tcp(None) => {
-                serve_vless_protocol_io(
-                    carrier,
-                    VlessCarrierMeta {
-                        outer_is_tls13_or_reality,
-                        reality_direct,
-                        conn_sni,
-                        conn_alpn,
-                        endpoint,
-                    },
-                    ctx,
-                    report,
-                    handshake_guard,
-                )
-                .await
-            }
-            #[cfg(feature = "transport-ws")]
-            VmessInboundTransport::Ws(options) => {
-                let Ok(ws_stream) = crate::ws_transport::server_upgrade(
-                    carrier,
-                    options.clone(),
-                    deadline,
-                    cancellation.clone(),
-                )
-                .await
-                else {
+    let VlessCarrierMeta {
+        outer_is_tls13_or_reality,
+        reality_direct,
+        conn_sni,
+        conn_alpn,
+        endpoint,
+    } = meta;
+    let VlessSessionContext {
+        local_addr,
+        deadline,
+        prepared,
+        services,
+        admitted_at,
+        cancellation,
+        observer,
+        streams,
+        ..
+    } = ctx;
+    let _ = (&policy, negotiated_alpn, local_addr, services, streams);
+    // Select before allocating the future. A plain TCP stream can return
+    // the protocol future directly without retaining unrelated carrier state.
+    match &prepared.transport {
+        VmessInboundTransport::Tcp(Some(tcp_header)) => Box::pin(async move {
+            let prefixed = match select_establishment(
+                crate::tcp_http_header::accept_server(carrier, tcp_header),
+                Some(deadline),
+                cancellation,
+            )
+            .await
+            {
+                Ok(stream) => stream,
+                Err(err) => {
                     drop(handshake_guard);
                     if cancellation.is_cancelled() {
                         return Ok(observe_cancel(report, observer, admitted_at));
                     }
-                    prepared.state.raw.handshake_failure("WebSocket upgrade failed".into());
-                    return Err(handshake_read_err(io::ErrorKind::InvalidData));
-                };
-                let endpoint = endpoint.with_resolved_http_xff(
-                    prepared.trusted_proxies.as_deref(),
-                    ws_stream.xff_headers().iter().map(String::as_bytes),
-                    Some((&services.log_runtime, &prepared.tag)),
-                );
-                let (shared, maintenance) = crate::ws_transport::shared_with_maintenance(ws_stream);
-                let serve = serve_vless_protocol_io(
-                    shared,
-                    VlessCarrierMeta {
-                        outer_is_tls13_or_reality,
-                        reality_direct: None,
-                        conn_sni,
-                        conn_alpn,
-                        endpoint,
-                    },
-                    ctx,
-                    report,
-                    handshake_guard,
-                );
-                tokio::pin!(serve, maintenance);
-                let res = tokio::select! {
-                    biased;
-                    r = &mut serve => r,
-                    () = &mut maintenance => {
-                        if cancellation.is_cancelled() {
-                            Ok(AsyncRawSocksSessionTermination::Cancelled)
-                        } else {
-                            Err(handshake_read_err(io::ErrorKind::ConnectionAborted))
-                        }
+                    return Err(handshake_read_err(err.kind()));
+                }
+            };
+            serve_vless_protocol_io(
+                prefixed,
+                VlessCarrierMeta {
+                    outer_is_tls13_or_reality,
+                    reality_direct: None,
+                    conn_sni,
+                    conn_alpn,
+                    endpoint,
+                },
+                ctx,
+                report,
+                handshake_guard,
+            )
+            .await
+        }),
+        VmessInboundTransport::Tcp(None) => serve_vless_protocol_io(
+            carrier,
+            VlessCarrierMeta {
+                outer_is_tls13_or_reality,
+                reality_direct,
+                conn_sni,
+                conn_alpn,
+                endpoint,
+            },
+            ctx,
+            report,
+            handshake_guard,
+        ),
+        #[cfg(feature = "transport-ws")]
+        VmessInboundTransport::Ws(options) => Box::pin(async move {
+            let Ok(ws_stream) = crate::ws_transport::server_upgrade(
+                carrier,
+                options.clone(),
+                deadline,
+                cancellation.clone(),
+            )
+            .await
+            else {
+                drop(handshake_guard);
+                if cancellation.is_cancelled() {
+                    return Ok(observe_cancel(report, observer, admitted_at));
+                }
+                prepared.state.raw.handshake_failure("WebSocket upgrade failed".into());
+                return Err(handshake_read_err(io::ErrorKind::InvalidData));
+            };
+            let endpoint = endpoint.with_resolved_http_xff(
+                prepared.trusted_proxies.as_deref(),
+                ws_stream.xff_headers().iter().map(String::as_bytes),
+                Some((&services.log_runtime, &prepared.tag)),
+            );
+            let (shared, maintenance) = crate::ws_transport::shared_with_maintenance(ws_stream);
+            let serve = serve_vless_protocol_io(
+                shared,
+                VlessCarrierMeta {
+                    outer_is_tls13_or_reality,
+                    reality_direct: None,
+                    conn_sni,
+                    conn_alpn,
+                    endpoint,
+                },
+                ctx,
+                report,
+                handshake_guard,
+            );
+            tokio::pin!(serve, maintenance);
+            let res = tokio::select! {
+                biased;
+                r = &mut serve => r,
+                () = &mut maintenance => {
+                    if cancellation.is_cancelled() {
+                        Ok(AsyncRawSocksSessionTermination::Cancelled)
+                    } else {
+                        Err(handshake_read_err(io::ErrorKind::ConnectionAborted))
                     }
-                };
-                let retirement = maintenance.as_mut().get_mut().join_retirement().await;
-                prepared.state.raw.record_ws_retirement(retirement);
-                res
-            }
-            #[cfg(feature = "transport-httpupgrade")]
-            VmessInboundTransport::HttpUpgrade(plan) => {
-                let (stream, xff_headers) = match select_establishment(
-                    crate::http_upgrade::accept_with_xff(carrier, plan),
-                    Some(deadline),
-                    cancellation,
-                )
-                .await
-                {
-                    Ok(accepted) => accepted,
-                    Err(err) => {
-                        drop(handshake_guard);
-                        if cancellation.is_cancelled() {
-                            return Ok(observe_cancel(report, observer, admitted_at));
-                        }
-                        return Err(handshake_read_err(err.kind()));
+                }
+            };
+            let retirement = maintenance.as_mut().get_mut().join_retirement().await;
+            prepared.state.raw.record_ws_retirement(retirement);
+            res
+        }),
+        #[cfg(feature = "transport-httpupgrade")]
+        VmessInboundTransport::HttpUpgrade(plan) => Box::pin(async move {
+            let (stream, xff_headers) = match select_establishment(
+                crate::http_upgrade::accept_with_xff(carrier, plan),
+                Some(deadline),
+                cancellation,
+            )
+            .await
+            {
+                Ok(accepted) => accepted,
+                Err(err) => {
+                    drop(handshake_guard);
+                    if cancellation.is_cancelled() {
+                        return Ok(observe_cancel(report, observer, admitted_at));
                     }
-                };
-                let endpoint = endpoint.with_resolved_http_xff(
-                    prepared.trusted_proxies.as_deref(),
-                    xff_headers.iter().map(String::as_bytes),
-                    Some((&services.log_runtime, &prepared.tag)),
-                );
-                serve_vless_protocol_io(
-                    stream,
-                    VlessCarrierMeta {
-                        outer_is_tls13_or_reality,
-                        reality_direct: None,
-                        conn_sni,
-                        conn_alpn,
-                        endpoint,
-                    },
-                    ctx,
-                    report,
-                    handshake_guard,
-                )
-                .await
-            }
-            #[cfg(feature = "transport-legacy-http")]
-            VmessInboundTransport::Http1(plan) | VmessInboundTransport::H2(plan) => {
-                use weneed_config_adapter::LegacyHttpVersions;
-                let is_ordinary_tls =
-                    matches!(prepared.security, VmessInboundSecurity::Tls { .. });
-                let use_h2 = match plan.versions() {
-                    LegacyHttpVersions::H1Only => false,
-                    LegacyHttpVersions::H2Only => true,
-                    LegacyHttpVersions::H1AndH2 if is_ordinary_tls => {
-                        negotiated_alpn_owned.as_deref() == Some(b"h2")
-                    }
-                    LegacyHttpVersions::H1AndH2 => {
-                        let (is_h2, prefixed) = match select_establishment(
-                            crate::legacy_http::peek_is_h2c_preface(carrier),
-                            Some(deadline),
-                            cancellation,
-                        )
-                        .await
-                        {
-                            Ok(res) => res,
-                            Err(err) => {
-                                drop(handshake_guard);
-                                if cancellation.is_cancelled() {
-                                    return Ok(observe_cancel(report, observer, admitted_at));
-                                }
-                                return Err(handshake_read_err(err.kind()));
-                            }
-                        };
-                        let prefixed: BoxVlessSyncCarrierIo = Box::new(prefixed);
-                        if is_h2 {
+                    return Err(handshake_read_err(err.kind()));
+                }
+            };
+            let endpoint = endpoint.with_resolved_http_xff(
+                prepared.trusted_proxies.as_deref(),
+                xff_headers.iter().map(String::as_bytes),
+                Some((&services.log_runtime, &prepared.tag)),
+            );
+            serve_vless_protocol_io(
+                stream,
+                VlessCarrierMeta {
+                    outer_is_tls13_or_reality,
+                    reality_direct: None,
+                    conn_sni,
+                    conn_alpn,
+                    endpoint,
+                },
+                ctx,
+                report,
+                handshake_guard,
+            )
+            .await
+        }),
+        #[cfg(feature = "transport-legacy-http")]
+        VmessInboundTransport::Http1(plan) | VmessInboundTransport::H2(plan) => Box::pin(async move {
+            use weneed_config_adapter::LegacyHttpVersions;
+            let is_ordinary_tls =
+                matches!(prepared.security, VmessInboundSecurity::Tls { .. });
+            let use_h2 = match plan.versions() {
+                LegacyHttpVersions::H1Only => false,
+                LegacyHttpVersions::H2Only => true,
+                LegacyHttpVersions::H1AndH2 if is_ordinary_tls => {
+                    negotiated_alpn == Some(b"h2")
+                }
+                LegacyHttpVersions::H1AndH2 => {
+                    let (is_h2, prefixed) = match select_establishment(
+                        crate::legacy_http::peek_is_h2c_preface(carrier),
+                        Some(deadline),
+                        cancellation,
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => {
                             drop(handshake_guard);
-                            return serve_vless_legacy_h2(
-                                prefixed,
-                                plan,
-                                VlessH2CarrierContext {
-                                    outer_is_tls13_or_reality,
-                                    conn_sni: &conn_sni,
-                                    conn_alpn: &conn_alpn,
-                                    endpoint,
-                                    local_addr,
-                                    deadline,
-                                    prepared,
-                                    services,
-                                    policy,
-                                    cancellation,
-                                    streams,
-                                },
-                            )
-                            .await;
-                        }
-                        let (stream, xff_headers) = match select_establishment(
-                            crate::legacy_http::accept_h1_with_xff(prefixed, plan),
-                            Some(deadline),
-                            cancellation,
-                        )
-                        .await
-                        {
-                            Ok(accepted) => accepted,
-                            Err(err) => {
-                                drop(handshake_guard);
-                                if cancellation.is_cancelled() {
-                                    return Ok(observe_cancel(report, observer, admitted_at));
-                                }
-                                return Err(handshake_read_err(err.kind()));
+                            if cancellation.is_cancelled() {
+                                return Ok(observe_cancel(report, observer, admitted_at));
                             }
-                        };
-                        let endpoint = endpoint.with_resolved_http_xff(
-                            prepared.trusted_proxies.as_deref(),
-                            xff_headers.iter().map(String::as_bytes),
-                            Some((services.log_runtime.as_ref(), prepared.tag.as_ref())),
-                        );
-                        return serve_vless_protocol_io(
-                            stream,
-                            VlessCarrierMeta {
+                            return Err(handshake_read_err(err.kind()));
+                        }
+                    };
+                    let prefixed: BoxVlessSyncCarrierIo = Box::new(prefixed);
+                    if is_h2 {
+                        drop(handshake_guard);
+                        return serve_vless_legacy_h2(
+                            prefixed,
+                            plan,
+                            VlessH2CarrierContext {
                                 outer_is_tls13_or_reality,
-                                reality_direct: None,
-                                conn_sni,
-                                conn_alpn,
+                                conn_sni: &conn_sni,
+                                conn_alpn: &conn_alpn,
                                 endpoint,
+                                local_addr,
+                                deadline,
+                                prepared,
+                                services,
+                                policy,
+                                cancellation,
+                                streams,
                             },
-                            ctx,
-                            report,
-                            handshake_guard,
                         )
                         .await;
                     }
-                };
-                if use_h2 {
-                    drop(handshake_guard);
-                    serve_vless_legacy_h2(
-                        carrier,
-                        plan,
-                        VlessH2CarrierContext {
-                            outer_is_tls13_or_reality,
-                            conn_sni: &conn_sni,
-                            conn_alpn: &conn_alpn,
-                            endpoint,
-                            local_addr,
-                            deadline,
-                            prepared,
-                            services,
-                            policy,
-                            cancellation,
-                            streams,
-                        },
-                    )
-                    .await
-                } else {
                     let (stream, xff_headers) = match select_establishment(
-                        crate::legacy_http::accept_h1_with_xff(carrier, plan),
+                        crate::legacy_http::accept_h1_with_xff(prefixed, plan),
                         Some(deadline),
                         cancellation,
                     )
@@ -901,7 +834,7 @@ where
                         xff_headers.iter().map(String::as_bytes),
                         Some((services.log_runtime.as_ref(), prepared.tag.as_ref())),
                     );
-                    serve_vless_protocol_io(
+                    return serve_vless_protocol_io(
                         stream,
                         VlessCarrierMeta {
                             outer_is_tls13_or_reality,
@@ -914,22 +847,14 @@ where
                         report,
                         handshake_guard,
                     )
-                    .await
+                    .await;
                 }
-            }
-            #[cfg(feature = "transport-grpc")]
-            VmessInboundTransport::Grpc {
-                options,
-                limits,
-                drain_budget,
-            } => {
+            };
+            if use_h2 {
                 drop(handshake_guard);
-                serve_vless_grpc_h2(
+                serve_vless_legacy_h2(
                     carrier,
-                    observer.core_session_id().unwrap_or_default(),
-                    options,
-                    *limits,
-                    *drain_budget,
+                    plan,
                     VlessH2CarrierContext {
                         outer_is_tls13_or_reality,
                         conn_sni: &conn_sni,
@@ -945,31 +870,96 @@ where
                     },
                 )
                 .await
-            }
-            #[cfg(feature = "transport-xhttp")]
-            VmessInboundTransport::Xhttp(xhttp) => {
-                drop(handshake_guard);
-                Box::pin(crate::vmess_inbound_transports::serve_xhttp_tcp(
-                    carrier,
-                    xhttp,
-                    negotiated_alpn_owned.as_deref(),
-                    endpoint,
-                    deadline,
+            } else {
+                let (stream, xff_headers) = match select_establishment(
+                    crate::legacy_http::accept_h1_with_xff(carrier, plan),
+                    Some(deadline),
                     cancellation,
-                ))
+                )
+                .await
+                {
+                    Ok(accepted) => accepted,
+                    Err(err) => {
+                        drop(handshake_guard);
+                        if cancellation.is_cancelled() {
+                            return Ok(observe_cancel(report, observer, admitted_at));
+                        }
+                        return Err(handshake_read_err(err.kind()));
+                    }
+                };
+                let endpoint = endpoint.with_resolved_http_xff(
+                    prepared.trusted_proxies.as_deref(),
+                    xff_headers.iter().map(String::as_bytes),
+                    Some((services.log_runtime.as_ref(), prepared.tag.as_ref())),
+                );
+                serve_vless_protocol_io(
+                    stream,
+                    VlessCarrierMeta {
+                        outer_is_tls13_or_reality,
+                        reality_direct: None,
+                        conn_sni,
+                        conn_alpn,
+                        endpoint,
+                    },
+                    ctx,
+                    report,
+                    handshake_guard,
+                )
                 .await
             }
-            #[cfg(feature = "transport-mkcp")]
-            VmessInboundTransport::Mkcp { .. } => {
-                drop(handshake_guard);
-                Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into())
-            }
-            #[cfg(feature = "transport-quic")]
-            VmessInboundTransport::Quic(_) => {
-                drop(handshake_guard);
-                Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into())
-            }
-        }
-    })
+        }),
+        #[cfg(feature = "transport-grpc")]
+        VmessInboundTransport::Grpc {
+            options,
+            limits,
+            drain_budget,
+        } => Box::pin(async move {
+            drop(handshake_guard);
+            serve_vless_grpc_h2(
+                carrier,
+                observer.core_session_id().unwrap_or_default(),
+                options,
+                *limits,
+                *drain_budget,
+                VlessH2CarrierContext {
+                    outer_is_tls13_or_reality,
+                    conn_sni: &conn_sni,
+                    conn_alpn: &conn_alpn,
+                    endpoint,
+                    local_addr,
+                    deadline,
+                    prepared,
+                    services,
+                    policy,
+                    cancellation,
+                    streams,
+                },
+            )
+            .await
+        }),
+        #[cfg(feature = "transport-xhttp")]
+        VmessInboundTransport::Xhttp(xhttp) => Box::pin(async move {
+            drop(handshake_guard);
+            crate::vmess_inbound_transports::serve_xhttp_tcp(
+                carrier,
+                xhttp,
+                negotiated_alpn,
+                endpoint,
+                deadline,
+                cancellation,
+            )
+            .await
+        }),
+        #[cfg(feature = "transport-mkcp")]
+        VmessInboundTransport::Mkcp { .. } => Box::pin(async move {
+            drop(handshake_guard);
+            Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into())
+        }),
+        #[cfg(feature = "transport-quic")]
+        VmessInboundTransport::Quic(_) => Box::pin(async move {
+            drop(handshake_guard);
+            Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into())
+        }),
+    }
 }
 

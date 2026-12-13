@@ -648,6 +648,8 @@ where
         report.finish_session_time(admitted_at.elapsed());
         return report;
     };
+    // A suspended match keeps space for its largest arm on every connection.
+    // Pin the large handlers separately so only the selected slot pays for them.
     match slot {
         PreparedInboundSlot::Direct(direct) => {
             drop(handshake_guard);
@@ -752,7 +754,7 @@ where
                         report.finish_session_time(admitted_at.elapsed());
                         return report;
                     };
-                    serve_native_socks_io(
+                    Box::pin(serve_native_socks_io(
                         client,
                         dispatcher,
                         SocksSessionContext {
@@ -764,7 +766,7 @@ where
                             observer: observer.as_dyn_observer(),
                             streams,
                         },
-                    )
+                    ))
                     .await
                 }
                 ProxyProtocolKind::Mixed => {
@@ -886,7 +888,7 @@ where
         PreparedInboundSlot::AnyTls(anytls) => {
             let mut report = AsyncRawSocksSessionReport::new_report();
             let guard = handshake_guard.unwrap_or(HandshakeDropGuard(observer));
-            let result = crate::anytls_inbound::serve_anytls_direct_listener(
+            let result = Box::pin(crate::anytls_inbound::serve_anytls_direct_listener(
                 socket,
                 wire_buf,
                 endpoint,
@@ -900,7 +902,7 @@ where
                 streams,
                 &mut report,
                 guard,
-            )
+            ))
             .await;
             report.set_result(result);
             report.finish_session_time(admitted_at.elapsed());
@@ -1034,7 +1036,7 @@ where
         PreparedInboundSlot::HysteriaRealm(realm_in) => {
             let mut report = AsyncRawSocksSessionReport::new_report();
             let guard = handshake_guard.unwrap_or(HandshakeDropGuard(observer));
-            let result = crate::hysteria_realm::serve_hysteria_realm_tcp(
+            let result = Box::pin(crate::hysteria_realm::serve_hysteria_realm_tcp(
                 socket,
                 wire_buf,
                 endpoint,
@@ -1046,7 +1048,7 @@ where
                 observer,
                 &mut report,
                 guard,
-            )
+            ))
             .await;
             report.set_result(result);
             report.finish_session_time(admitted_at.elapsed());
