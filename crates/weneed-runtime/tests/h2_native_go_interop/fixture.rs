@@ -1,15 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Shared Go process launcher and XHTTP checks for default and explicit Tokio selection.
-//! Selected owners/policies derive from `core_host_process_interop.rs` at HEAD 7201437.
-//! No old tests are included. Public methods are intentionally limited to this target.
+//! Shared Go process launcher and XHTTP session and owner checks.
 use super::runtime_api;
 use aws_lc_rs::digest::{SHA256, digest};
 #[cfg(feature = "transport-xhttp")]
 use runtime_api::CoreRunReport;
 use runtime_api::{
-    AllowAllSocketPolicy, CoreHostPolicy, CoreInstance, CoreInstanceBuilder,
+    AllowAllSocketPolicy, CoreHostPolicy, CoreInstanceBuilder,
     CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose,
     RealityClientDeadlinePolicy, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
@@ -141,33 +139,14 @@ pub(crate) fn client_json(mode: &str, socks: SocketAddr, server: SocketAddr) -> 
         server.port()
     )
 }
+#[cfg(feature = "transport-xhttp")]
 fn exchange(
     socks: SocketAddr,
     target: SocketAddr,
     events: &Path,
     started: Instant,
-) -> Result<(), String> {
-    exchange_mode(socks, target, events, started, false)
-}
-
-fn exchange_mode(
-    socks: SocketAddr,
-    target: SocketAddr,
-    events: &Path,
-    started: Instant,
     packet: bool,
-) -> Result<(), String> {
-    exchange_mode_inner(socks, target, events, started, packet, None)
-}
-
-fn exchange_mode_inner(
-    socks: SocketAddr,
-    target: SocketAddr,
-    events: &Path,
-    started: Instant,
-    packet: bool,
-    observed_peer: Option<&mut Option<SocketAddr>>,
-) -> Result<(), String> {
+) -> Result<SocketAddr, String> {
     let IpAddr::V4(ip) = target.ip() else {
         return Err("target must be IPv4".to_owned());
     };
@@ -176,9 +155,7 @@ fn exchange_mode_inner(
     request.extend_from_slice(&target.port().to_be_bytes());
     request.extend_from_slice(b"process-uplink");
     let mut socket = TcpStream::connect(socks).map_err(display_error)?;
-    if let Some(peer) = observed_peer {
-        *peer = Some(socket.local_addr().map_err(display_error)?);
-    }
+    let peer = socket.local_addr().map_err(display_error)?;
     set_socket_timeouts(&socket)?;
     socket.write_all(&request).map_err(display_error)?;
     event(events, started, "generator_socks_and_pipeline_written")?;
@@ -217,7 +194,7 @@ fn exchange_mode_inner(
             "generator_packet_response_eof_before_socket_drop",
         )?;
     }
-    Ok(())
+    Ok(peer)
 }
 pub(crate) fn registered_peer(peer: Peer) -> Result<(PathBuf, String), String> {
     let (_label, env_name) = peer.identity();
@@ -230,59 +207,14 @@ pub(crate) fn registered_peer(peer: Peer) -> Result<(PathBuf, String), String> {
     Ok((binary, actual_hash))
 }
 
-fn start_default_core(
-    mode: &str,
-    server_address: SocketAddr,
-) -> Result<(CoreInstance, SocketAddr), String> {
-    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
-    let socks_address = socks_reservation.local_addr().map_err(display_error)?;
-    let plan = parse_native_config_json(&client_json(mode, socks_address, server_address))
-        .map_err(display_error)?;
-    let platform = PlatformNetwork::new(
-        Arc::new(AllowAllSocketPolicy),
-        PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::RealityTcp),
-    );
-    // The default selector dispatches native XHTTP to the shared outbound runtime.
-    let prepared =
-        CoreInstanceBuilder::new(plan, NeverResolver, FirstAddress, platform, core_policy())
-            .with_vless_client(client_security())
-            .prepare()
-            .map_err(display_error)?;
-    drop(socks_reservation);
-    Ok((prepared.start().map_err(display_error)?, socks_address))
-}
-
-#[cfg(feature = "transport-xhttp")]
-fn start_native_core(
-    mode: &str,
-    server_address: SocketAddr,
-) -> Result<(CoreInstance, SocketAddr), String> {
-    let socks_reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
-    let socks_address = socks_reservation.local_addr().map_err(display_error)?;
-    let plan = parse_native_config_json(&client_json(mode, socks_address, server_address))
-        .map_err(display_error)?;
-    let platform = PlatformNetwork::new(
-        Arc::new(AllowAllSocketPolicy),
-        PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::RealityTcp),
-    );
-    let prepared =
-        CoreInstanceBuilder::new(plan, NeverResolver, FirstAddress, platform, core_policy())
-            .with_vless_client(client_security())
-            .with_socks_execution_mode(runtime_api::CoreSocksExecutionMode::NativeVlessRawExperimental)
-            .prepare()
-            .map_err(display_error)?;
-    drop(socks_reservation);
-    Ok((prepared.start().map_err(display_error)?, socks_address))
-}
-
 #[cfg(feature = "transport-xhttp")]
 fn validate_native_core_report(
     report: &CoreRunReport,
     control: &runtime_api::CoreControl,
     mode: &str,
     directory: &Path,
-    expected_peer: Option<SocketAddr>,
-) -> Result<String, String> {
+    expected_peer: SocketAddr,
+) -> Result<serde_json::Value, String> {
     let native = report.native_raw_socks().ok_or("native outbound report missing")?;
     let snapshot = control.native_raw_socks_snapshot().ok_or("native owner snapshot missing")?;
     let tasks = native.xhttp_tcp_tasks.ok_or("H2 driver task accounting missing")?;
@@ -296,8 +228,10 @@ fn validate_native_core_report(
     let [record] = records.as_slice() else {
         return Err(format!("expected one complete H2 session, got {}", records.len()));
     };
-    if report.socks_execution_mode() != runtime_api::CoreSocksExecutionMode::NativeVlessRawExperimental
-        || !report.is_clean() || !native.clean || !native.resource_cleanup_clean
+    if mode != "packet-up" {
+        validate_core_report(report)?;
+    }
+    if !report.is_clean() || !native.clean || !native.resource_cleanup_clean
         || report.dispatcher().established() != 1
         || snapshot != native.snapshot || snapshot.accepted != 1 || snapshot.reports_completed != 1
         || snapshot.tasks_started != 1 || snapshot.tasks_finished != 1 || snapshot.tasks_joined != 1
@@ -315,7 +249,7 @@ fn validate_native_core_report(
     }
     let session = &record.report;
     let counts = &session.counters;
-    if record.id != 1 || expected_peer.is_some_and(|peer| record.peer_addr != peer)
+    if record.id != 1 || record.peer_addr != expected_peer
         || snapshot.directions_closed != 1
         || session.result != Ok(runtime_api::AsyncRawSocksSessionTermination::DirectionsClosed)
         || session.close_error.is_some() || session.io.first_failure.is_some()
@@ -337,7 +271,7 @@ fn validate_native_core_report(
         "tcp_connections_completed": report.platform().connects_completed(),
         "uplink_bytes": counts.uplink.committed_bytes, "downlink_bytes": counts.downlink.committed_bytes,
         "pipeline_committed": counts.pipeline_committed, "directions_closed": snapshot.directions_closed,
-    }).to_string())
+    }))
 }
 
 #[cfg(feature = "transport-xhttp")]
@@ -367,130 +301,6 @@ pub(crate) fn validate_observation(observed: ObservationTargetReport) -> Result<
     Ok(())
 }
 
-#[cfg(feature = "transport-xhttp")]
-pub(super) fn run(peer: Peer, mode: &str) -> Result<(), String> {
-    if !matches!(mode, "stream-one" | "stream-up") {
-        return Err("fixture only covers streaming gaps".to_owned());
-    }
-    run_selected(peer, mode, Execution::Default)
-}
-
-#[cfg(feature = "transport-xhttp")]
-#[derive(Clone, Copy)]
-enum Execution {
-    Default,
-    Native,
-}
-
-#[cfg(feature = "transport-xhttp")]
-impl Execution {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Default => "default-tokio",
-            Self::Native => "native-raw",
-        }
-    }
-    // Existing evidence scripts use "sync" for the default builder's
-    // directory, environment variable and JSON field. Both runs use Tokio.
-    fn prefix(self) -> &'static str {
-        match self {
-            Self::Default => "sync",
-            Self::Native => "native",
-        }
-    }
-    fn output_root(self) -> &'static str {
-        match self {
-            Self::Default => "WENEED_H2_GO_SYNC_DIR",
-            Self::Native => "WENEED_H2_GO_NATIVE_DIR",
-        }
-    }
-}
-
-#[cfg(feature = "transport-xhttp")]
-pub(super) fn run_native(peer: Peer, mode: &str) -> Result<(), String> {
-    if !matches!(mode, "packet-up" | "stream-one" | "stream-up") {
-        return Err("Native basic fixture requires one of the three H2 modes".to_owned());
-    }
-    run_selected(peer, mode, Execution::Native)
-}
-
-#[cfg(feature = "transport-xhttp")]
-fn selected_case_directory(
-    mode: &str,
-    label: &str,
-    prefix: &str,
-    execution: Execution,
-) -> Result<(String, PathBuf), String> {
-    let root = PathBuf::from(
-        std::env::var_os(execution.output_root())
-            .ok_or_else(|| format!("{} is required", execution.output_root()))?,
-    );
-    fs::create_dir_all(&root).map_err(display_error)?;
-    let case = format!(
-        "{prefix}-{mode}-{label}-{}-{}",
-        std::process::id(),
-        unix_millis()
-    );
-    let dir = root.join(&case);
-    fs::create_dir(&dir).map_err(display_error)?;
-    Ok((case, dir))
-}
-
-fn write_selected_peer_identity(
-    directory: &Path,
-    binary: &Path,
-    actual_hash: &str,
-    label: &str,
-    mode: &str,
-    execution_name: &str,
-) -> Result<(), String> {
-    fs::write(
-        directory.join("peer-identity.txt"),
-        format!(
-            "peer={label}\nsha256={actual_hash}\npath={}\nmode={mode}\nexecution={execution_name}\n",
-            binary.display()
-        ),
-    )
-    .map_err(display_error)?;
-    Ok(())
-}
-
-fn write_server_config(
-    config_path: &Path,
-    mode: &str,
-    server_address: SocketAddr,
-    observation_address: SocketAddr,
-) -> Result<(), String> {
-    fs::write(
-        config_path,
-        server_json(mode, server_address, observation_address),
-    )
-    .map_err(display_error)?;
-    Ok(())
-}
-
-#[cfg(feature = "transport-xhttp")]
-fn selected_core_fields(
-    execution: Execution,
-    core_report: &CoreRunReport,
-    native_control: Option<&runtime_api::CoreControl>,
-    mode: &str,
-    dir: &Path,
-) -> Result<String, String> {
-    match execution {
-        Execution::Default => {
-            validate_core_report(core_report)?;
-            Ok(String::new())
-        }
-        Execution::Native => {
-            let control = native_control
-                .ok_or_else(|| "Native Core control was not retained".to_owned())?;
-            let facts = validate_native_core_report(core_report, control, mode, dir, None)?;
-            Ok(format!(",\"native_observations\":{facts}"))
-        }
-    }
-}
-
 fn assert_case_listeners_rebound(
     server_address: SocketAddr,
     socks_address: SocketAddr,
@@ -508,107 +318,6 @@ fn assert_case_listeners_rebound(
     Ok(())
 }
 
-fn spawn_process_target(directory: &Path, started: Instant) -> Result<TargetFixture, String> {
-    TargetFixture::spawn(
-        b"process-uplink",
-        b"xhttp-ready",
-        b"process-downlink",
-        directory.join("target-events.tsv"),
-        started,
-    )
-}
-
-#[cfg(feature = "transport-xhttp")]
-fn run_selected(peer: Peer, mode: &str, execution: Execution) -> Result<(), String> {
-    let execution_name = execution.label();
-    let prefix = execution.prefix();
-    let (binary, actual_hash) = registered_peer(peer)?;
-    let (label, _) = peer.identity();
-    let (case, dir) = selected_case_directory(mode, label, prefix, execution)?;
-    let started = Instant::now();
-    let events = dir.join("core-generator-events.tsv");
-    write_selected_peer_identity(&dir, &binary, &actual_hash, label, mode, execution_name)?;
-    let observation = ObservationTarget::spawn()?;
-    let observation_address = observation.address;
-    let target = spawn_process_target(&dir, started)?;
-    let target_address = target.address();
-    let reservation = weneed_protocols::test_ports::reserve_v4_tcp().map_err(display_error)?;
-    let server_address = reservation.local_addr().map_err(display_error)?;
-    let config_path = dir.join("server.json");
-    write_server_config(&config_path, mode, server_address, observation_address)?;
-    let mut preflight = ManagedXray::spawn(
-        &binary,
-        &config_path,
-        dir.join("preflight.log"),
-        dir.join("preflight-process.txt"),
-        true,
-    )?;
-    if !preflight.wait_for_exit(PROCESS_EXIT_TIMEOUT)?.success() {
-        return Err(format!(
-            "Go config preflight failed; evidence at {}",
-            dir.display()
-        ));
-    }
-    drop(reservation);
-    let mut server = ManagedXray::spawn(
-        &binary,
-        &config_path,
-        dir.join("server.log"),
-        dir.join("server-process.txt"),
-        false,
-    )?;
-    wait_for_server_ready(server_address, &mut server)?;
-    let (core, socks_address) = match execution {
-        Execution::Default => start_default_core(mode, server_address)?,
-        Execution::Native => start_native_core(mode, server_address)?,
-    };
-    let native_control = matches!(execution, Execution::Native).then(|| core.control());
-    event(&events, started, &format!("{prefix}_core_started"))?;
-    let exchange_result = match execution {
-        Execution::Default => exchange(socks_address, target_address, &events, started),
-        Execution::Native => exchange_mode(
-            socks_address,
-            target_address,
-            &events,
-            started,
-            mode == "packet-up",
-        ),
-    };
-    let completion = match (&exchange_result, native_control.as_ref()) {
-        (Ok(()), Some(control)) => wait_native_completion(control, Instant::now() + IO_TIMEOUT),
-        _ => Ok(()),
-    };
-    let core_report = core.shutdown().map_err(display_error);
-    event(&events, started, "core_shutdown_returned")?;
-    // Long-lived Go server uses the same bounded controlled stop as the old fixture.
-    // Its exit status is recorded honestly; this is not a native Core normal-exit claim.
-    let server_result = server.terminate();
-    event(&events, started, "owned_go_server_stop_and_reap_returned")?;
-    let target_result = target.join();
-    let observation_result = observation.shutdown();
-    // Persist cleanup facts even when the application exchange failed.
-    fs::write(dir.join("outcome.txt"), format!("exchange={exchange_result:?}\ncore={core_report:?}\nserver={server_result:?}\ntarget={target_result:?}\nobservation={observation_result:?}\n")).map_err(display_error)?;
-    exchange_result?;
-    completion?;
-    let core_report = core_report?;
-    let native_fields = selected_core_fields(
-        execution, &core_report,
-        native_control.as_ref(),
-        mode,
-        &dir,
-    )?;
-    server_result?;
-    target_result?.map_err(display_error)?;
-    validate_observation(observation_result?)?;
-    assert_case_listeners_rebound(server_address, socks_address, target_address, observation_address)?;
-    fs::write(dir.join("result.json"), format!(r#"{{"schema":1,"status":"pass","execution":"{execution_name}","mode":"{mode}","peer":"{label}","peer_sha256":"{actual_hash}","uplink_bytes":14,"downlink_bytes":27,"target_eof_observed":true,"target_late_reply_after_eof_claimed":false,"core_clean":true,"go_process_reaped":true,"target_joined":true,"observation_joined":true,"all_listeners_rebound":true{native_fields}}}"#)).map_err(display_error)?;
-    println!(
-        "H2_{}_GO|case={case}|mode={mode}|peer={label}|status=pass|evidence={}",
-        prefix.to_ascii_uppercase(),
-        dir.display()
-    );
-    Ok(())
-}
 
 fn observer_wait(child: &mut Child, deadline: Instant) -> Result<ExitStatus, String> {
     loop {
@@ -972,24 +681,6 @@ struct TargetFixture {
 }
 
 impl TargetFixture {
-    pub(super) fn spawn(
-        expected_uplink: &'static [u8],
-        initial_downlink: &'static [u8],
-        downlink: &'static [u8],
-        events: PathBuf,
-        started: Instant,
-    ) -> Result<Self, String> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(display_error)?;
-        Self::spawn_bound(
-            listener,
-            expected_uplink,
-            initial_downlink,
-            downlink,
-            events,
-            started,
-        )
-    }
-
     fn spawn_bound(
         listener: TcpListener,
         expected_uplink: &'static [u8],
@@ -1363,8 +1054,6 @@ fn ordinary_observation_server_config(alpn_protocols: Vec<Vec<u8>>) -> Arc<Serve
 fn validate_core_report(report: &CoreRunReport) -> Result<(), String> {
     let platform = report.platform();
     if !report.is_clean()
-        || report.socks_execution_mode()
-            != runtime_api::CoreSocksExecutionMode::NativeVlessRawExperimental
         || report.dispatcher().established() != 1
         || platform.sockets_created() != 1
         || platform.policy_calls() != 1
@@ -1462,5 +1151,5 @@ fn display_error(error: impl std::fmt::Display) -> String {
 }
 
 #[cfg(feature = "transport-xhttp")]
-#[path = "fallback.rs"]
-pub(crate) mod fallback;
+#[path = "client_lifecycle.rs"]
+pub(crate) mod client_lifecycle;
