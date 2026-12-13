@@ -284,9 +284,9 @@ fn detect_gateway_ipv4(local_addr: SocketAddr) -> Option<Ipv4Addr> {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.get(1).copied() == Some("00000000")
                 && let Some(gw_hex) = cols.get(2)
-                && let Ok(gw_le) = u32::from_str_radix(gw_hex, 16)
+                && let Ok(gw) = u32::from_str_radix(gw_hex, 16)
             {
-                let ip = Ipv4Addr::from(gw_le.to_le_bytes());
+                let ip = Ipv4Addr::from(gw.to_ne_bytes());
                 if !ip.is_unspecified() {
                     return Some(ip);
                 }
