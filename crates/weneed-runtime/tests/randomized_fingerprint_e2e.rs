@@ -1199,8 +1199,8 @@ fn tls_randomized_dot_doh_and_remote_ruleset_https_loopback() {
     reason = "E2E test verifies REALITY requirePqKeyExchange silent fallback to dest and randomizedStrongShare single-PQ handshake"
 )]
 fn reality_require_pq_key_exchange_silent_fallback_and_randomized_strong_share_e2e() {
-    const ORDINARY_LEAF: &[u8] =
-        include_bytes!("../../weneed-reality-wire/tests/fixtures/ordinary-leaf.der");
+    const ORDINARY_LARGE_LEAF: &[u8] =
+        include_bytes!("../../weneed-reality-wire/tests/fixtures/ordinary-large-leaf.der");
     const ORDINARY_LEAF_KEY: &[u8] =
         include_bytes!("../../weneed-reality-wire/tests/fixtures/ordinary-leaf-key.pkcs8.der");
     let priv_key = [0x44u8; 32];
@@ -1274,7 +1274,7 @@ fn reality_require_pq_key_exchange_silent_fallback_and_randomized_strong_share_e
         .expect("tls13")
         .with_no_client_auth()
         .with_single_cert(
-            vec![CertificateDer::from(ORDINARY_LEAF)],
+            vec![CertificateDer::from(ORDINARY_LARGE_LEAF)],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ORDINARY_LEAF_KEY)),
         )
         .expect("ordinary leaf cert");
