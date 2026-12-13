@@ -258,6 +258,14 @@ fn recv_vless_udp_frame(s: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(body))
 }
 
+fn tcp_peer_closed(stream: &mut TcpStream) -> bool {
+    match stream.read(&mut [0u8; 1]) {
+        Ok(0) => true,
+        Err(err) => err.kind() == io::ErrorKind::ConnectionReset,
+        Ok(_) => false,
+    }
+}
+
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -393,6 +401,7 @@ fn socks5_udp_associate_and_sing_uot_enforce_rate_limit_and_udp_idle() {
         uot.read_exact(&mut body).unwrap();
         assert_eq!(body, msg);
 
+        uot.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         // Flood rate-dropped >64B packets every 250ms for 1.6s; MUST NOT refresh idle!
         let big = vec![0xCD; 200];
         let big_len = u16::try_from(big.len()).unwrap().to_be_bytes();
@@ -402,9 +411,7 @@ fn socks5_udp_associate_and_sing_uot_enforce_rate_limit_and_udp_idle() {
             let _ = uot.write_all(&big_len);
             let _ = uot.write_all(&big);
         }
-        uot.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut probe = [0u8; 8];
-        let closed = matches!(uot.read(&mut probe), Ok(0) | Err(_));
+        let closed = tcp_peer_closed(&mut uot);
         assert!(
             closed,
             "sing-UoT session must expire at outbound minNonZero 1s despite rate-dropped flood (elapsed {:?})",
@@ -509,14 +516,14 @@ fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
         read_vless_resp(&mut s);
         assert_eq!(recv_vless_udp_frame(&mut s).unwrap().unwrap(), b"vless-ok");
 
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         // > 64B burst dropped immediately & does NOT refresh 1s idle timeout
         let big = vec![0x55; 200];
         for _ in 0..5 {
             thread::sleep(Duration::from_millis(280));
             let _ = send_vless_udp_frame(&mut s, &big);
         }
-        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let closed = matches!(recv_vless_udp_frame(&mut s), Ok(None) | Err(_));
+        let closed = tcp_peer_closed(&mut s);
         assert!(closed, "VLESS native UDP must expire at outbound minNonZero 1s");
     }
 
@@ -539,14 +546,14 @@ fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
         assert_eq!(src, echo.addr);
         assert_eq!(body, b"pa-ok");
 
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         // > 64B burst dropped without refreshing 1s idle
         let big_p = weneed_vmess_wire::encode_packet_addr(echo.addr, &[0x77; 200]);
         for _ in 0..5 {
             thread::sleep(Duration::from_millis(280));
             let _ = send_vless_udp_frame(&mut s, &big_p);
         }
-        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let closed = matches!(recv_vless_udp_frame(&mut s), Ok(None) | Err(_));
+        let closed = tcp_peer_closed(&mut s);
         assert!(closed, "VLESS packetAddr UDP must expire at outbound minNonZero 1s");
     }
 
@@ -562,7 +569,7 @@ fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
         assert_eq!(recv_vless_udp_frame(&mut s).unwrap().unwrap(), b"no-relax");
 
         thread::sleep(Duration::from_millis(1400));
-        let closed = matches!(recv_vless_udp_frame(&mut s), Ok(None) | Err(_));
+        let closed = tcp_peer_closed(&mut s);
         assert!(
             closed,
             "outbound udpIdleTimeoutSecs=0 must NOT relax inbound udpIdleTimeoutSecs=1"
