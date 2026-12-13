@@ -9,6 +9,7 @@ use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
 };
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -33,6 +34,7 @@ impl WireTotals {
 }
 pub(super) struct Wire {
     socket: TcpStream,
+    read_timeout: Cell<Option<Duration>>,
     read: Context,
     written: Context,
     read_len: usize,
@@ -44,6 +46,7 @@ impl Wire {
         bound(&socket)?;
         Ok(Self {
             socket,
+            read_timeout: Cell::new(Some(IO)),
             read: Context::new(&SHA256),
             written: Context::new(&SHA256),
             read_len: 0,
@@ -186,7 +189,9 @@ impl AppSocket {
         json!({"local":self.wire().socket.local_addr().ok(),"read":self.wire().read_len,"written":self.wire().written_len})
     }
     pub fn set_read_timeout(&self, duration: Option<Duration>) -> io::Result<()> {
-        self.wire().socket.set_read_timeout(duration)
+        self.wire().socket.set_read_timeout(duration)?;
+        self.wire().read_timeout.set(duration);
+        Ok(())
     }
     pub fn set_write_timeout(&self, duration: Option<Duration>) -> io::Result<()> {
         self.wire().socket.set_write_timeout(duration)
@@ -206,7 +211,17 @@ impl AppSocket {
         self.wire().socket.shutdown(how)
     }
     pub fn raw_eof(&mut self) -> Result<(), String> {
-        self.set_read_timeout(Some(IO)).map_err(err)?;
+        if self.wire().read_timeout.get() != Some(IO) {
+            match self.set_read_timeout(Some(IO)) {
+                Ok(()) => {}
+                // macOS/XNU returns EINVAL for setsockopt(SO_RCVTIMEO) on a
+                // post-FIN socket; keep enforcing the strict raw EOF read below.
+                Err(error)
+                    if cfg!(target_os = "macos")
+                        && error.kind() == io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(err(error)),
+            }
+        }
         let mut tail = [0; 1];
         if self.wire_mut().read(&mut tail).map_err(err)? != 0 {
             return Err("unexpected raw bytes after inner TLS end".into());

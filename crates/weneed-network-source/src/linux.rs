@@ -1822,8 +1822,28 @@ fn parse_proc_net_addr(token: &str) -> Option<(IpAddr, u16)> {
     Some((ip, port))
 }
 
+fn pid_owns_socket_inode(fd_dir: &std::path::Path, target: &str) -> bool {
+    let Ok(fds) = std::fs::read_dir(fd_dir) else {
+        return false;
+    };
+    for fd_entry in fds.flatten() {
+        if let Ok(link) = std::fs::read_link(fd_entry.path())
+            && link.to_string_lossy() == target
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn find_pid_by_socket_inode(inode: u64) -> Option<u32> {
     let target = format!("socket:[{inode}]");
+    let self_pid = std::process::id();
+    // Probe the current process first so self-owned sockets avoid a full
+    // `/proc/<pid>/fd` scan under heavy parallel FD churn.
+    if pid_owns_socket_inode(std::path::Path::new("/proc/self/fd"), &target) {
+        return Some(self_pid);
+    }
     let entries = std::fs::read_dir("/proc").ok()?;
     for entry in entries.flatten() {
         let file_name = entry.file_name();
@@ -1833,16 +1853,11 @@ fn find_pid_by_socket_inode(inode: u64) -> Option<u32> {
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
-        let fd_dir = entry.path().join("fd");
-        let Ok(fds) = std::fs::read_dir(fd_dir) else {
+        if pid == self_pid {
             continue;
-        };
-        for fd_entry in fds.flatten() {
-            if let Ok(link) = std::fs::read_link(fd_entry.path())
-                && link.to_string_lossy() == target
-            {
-                return Some(pid);
-            }
+        }
+        if pid_owns_socket_inode(&entry.path().join("fd"), &target) {
+            return Some(pid);
         }
     }
     None

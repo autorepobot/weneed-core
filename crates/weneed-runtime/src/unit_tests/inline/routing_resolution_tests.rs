@@ -583,7 +583,7 @@ fn source_rewritten_propagates_to_ingress_context_and_suppresses_local_process_m
         let plan_direct = planner
             .plan_scoped(
                 &dst,
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(10),
                 &cancel,
                 None,
                 IngressRequest {
@@ -593,7 +593,7 @@ fn source_rewritten_propagates_to_ingress_context_and_suppresses_local_process_m
                 },
             )
             .await
-            .unwrap();
+            .expect("plan_scoped without source_rewritten should resolve local process within deadline");
         assert_eq!(
             plan_direct.outbound_index, 1,
             "direct local socket without source_rewritten should resolve local process and match direct"
@@ -604,7 +604,7 @@ fn source_rewritten_propagates_to_ingress_context_and_suppresses_local_process_m
         let plan_rewritten = planner
             .plan_scoped(
                 &dst,
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(10),
                 &cancel,
                 None,
                 IngressRequest {
@@ -614,7 +614,7 @@ fn source_rewritten_propagates_to_ingress_context_and_suppresses_local_process_m
                 },
             )
             .await
-            .unwrap();
+            .expect("plan_scoped with source_rewritten=true should complete within deadline");
         assert_eq!(
             plan_rewritten.outbound_index, 0,
             "source_rewritten=true must suppress local process lookup so not(processName) stays UNKNOWN"
