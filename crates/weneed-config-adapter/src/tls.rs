@@ -308,16 +308,18 @@ impl KtlsPlan {
     }
 }
 
-/// Validated TLS key exchange groups supported by native client TLS plans.
+/// Validated TLS key-exchange groups supported by native client and server TLS plans.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TlsKeyExchangeGroup {
+    SecP384r1MLKEM1024,
     X25519MLKEM768,
     SecP256r1MLKEM768,
-    SecP384r1MLKEM1024,
+    Mlkem1024,
+    Mlkem768,
+    P521,
+    P384,
     X25519,
     P256,
-    P384,
-    P521,
 }
 
 impl TlsKeyExchangeGroup {
@@ -325,43 +327,105 @@ impl TlsKeyExchangeGroup {
     #[must_use]
     pub fn parse(token: &str) -> Option<Self> {
         match token {
+            "SecP384r1MLKEM1024" | "secp384r1MLKEM1024" => Some(Self::SecP384r1MLKEM1024),
             "X25519MLKEM768" => Some(Self::X25519MLKEM768),
             "SecP256r1MLKEM768" | "secp256r1MLKEM768" => Some(Self::SecP256r1MLKEM768),
-            "SecP384r1MLKEM1024" | "secp384r1MLKEM1024" => Some(Self::SecP384r1MLKEM1024),
+            "MLKEM1024" => Some(Self::Mlkem1024),
+            "MLKEM768" => Some(Self::Mlkem768),
+            "P521" | "secp521r1" => Some(Self::P521),
+            "P384" | "secp384r1" => Some(Self::P384),
             "X25519" => Some(Self::X25519),
             "P256" | "secp256r1" => Some(Self::P256),
-            "P384" | "secp384r1" => Some(Self::P384),
-            "P521" | "secp521r1" => Some(Self::P521),
             _ => None,
         }
     }
 
-    /// Returns whether this group is a TLS 1.3 post-quantum hybrid key exchange.
+    /// Returns whether this group is a TLS 1.3 post-quantum key exchange
+    /// (covering all three hybrid PQ groups and both pure ML-KEM groups).
     #[must_use]
-    pub const fn is_pq_hybrid(self) -> bool {
+    pub const fn is_pq(self) -> bool {
         matches!(
             self,
-            Self::X25519MLKEM768 | Self::SecP256r1MLKEM768 | Self::SecP384r1MLKEM1024
+            Self::SecP384r1MLKEM1024
+                | Self::X25519MLKEM768
+                | Self::SecP256r1MLKEM768
+                | Self::Mlkem1024
+                | Self::Mlkem768
         )
     }
 
-    /// Returns whether this group is in the pure-modern Randomized pool.
+    /// Returns whether this group is a pure (non-hybrid) ML-KEM key exchange.
+    #[must_use]
+    pub const fn is_pure_pq(self) -> bool {
+        matches!(self, Self::Mlkem1024 | Self::Mlkem768)
+    }
+
+    /// Cryptographic security tier used by `keyExchangePreference: "preferStrongerTier"`:
+    /// Tier 3 = PQ (all 5 groups), Tier 2 = P-521 / P-384, Tier 1 = X25519 / P-256.
+    #[must_use]
+    pub const fn security_tier(self) -> u8 {
+        match self {
+            Self::SecP384r1MLKEM1024
+            | Self::X25519MLKEM768
+            | Self::SecP256r1MLKEM768
+            | Self::Mlkem1024
+            | Self::Mlkem768 => 3,
+            Self::P521 | Self::P384 => 2,
+            Self::X25519 | Self::P256 => 1,
+        }
+    }
+
+    /// Returns whether this group meets the `>= P-384` strength bar for TLS 1.3
+    /// strong initial key shares.
+    #[must_use]
+    pub const fn is_strong_tls13_group(self) -> bool {
+        self.security_tier() >= 2
+    }
+
+    /// Returns whether this group is in the 9-group modern Randomized pool.
     #[must_use]
     pub const fn is_randomized_modern_pool(self) -> bool {
-        !matches!(self, Self::SecP384r1MLKEM1024)
+        true
     }
 
     /// Returns the TLS wire `NamedGroup` codepoint.
     #[must_use]
     pub const fn wire_code(self) -> u16 {
         match self {
+            Self::SecP384r1MLKEM1024 => 0x11ed,
             Self::X25519MLKEM768 => 0x11ec,
             Self::SecP256r1MLKEM768 => 0x11eb,
-            Self::SecP384r1MLKEM1024 => 0x11ed,
+            Self::Mlkem1024 => 0x0202,
+            Self::Mlkem768 => 0x0201,
+            Self::P521 => 0x0019,
+            Self::P384 => 0x0018,
             Self::X25519 => 0x001d,
             Self::P256 => 0x0017,
-            Self::P384 => 0x0018,
-            Self::P521 => 0x0019,
+        }
+    }
+}
+
+/// Server TLS 1.3 key-exchange selection policy (`security.settings.keyExchangePreference`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TlsKeyExchangePreference {
+    /// Prefer an already-offered `key_share` in server order (0-HRR); HRR only if none offered.
+    #[default]
+    OfferedKeyShare,
+    /// Accept 0-HRR within the highest mutually reachable security tier; HRR to upgrade tiers.
+    PreferStrongerTier,
+    /// Strictly select the first mutually supported group in server order (HRR if unoffered).
+    ServerOrder,
+}
+
+impl TlsKeyExchangePreference {
+    /// Parses a native JSON `keyExchangePreference` value.
+    #[must_use]
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "offeredKeyShare" => Some(Self::OfferedKeyShare),
+            "preferStrongerTier" => Some(Self::PreferStrongerTier),
+            "serverOrder" => Some(Self::ServerOrder),
+            _ => None,
         }
     }
 }
@@ -637,6 +701,7 @@ pub struct RawTlsServerPlan {
     reject_unknown_sni: bool,
     tls12_cipher_suites: Option<Box<[Tls12CipherSuite]>>,
     key_exchange_groups: Option<Box<[TlsKeyExchangeGroup]>>,
+    key_exchange_preference: TlsKeyExchangePreference,
     ech: Option<Arc<ServerEchPlan>>,
     ktls: KtlsPlan,
     key_log_file: Option<Box<str>>,
@@ -790,6 +855,11 @@ impl RawTlsServerPlan {
     #[must_use]
     pub fn key_exchange_groups(&self) -> Option<&[TlsKeyExchangeGroup]> {
         self.key_exchange_groups.as_deref()
+    }
+
+    #[must_use]
+    pub const fn key_exchange_preference(&self) -> TlsKeyExchangePreference {
+        self.key_exchange_preference
     }
 
     #[must_use]
@@ -966,10 +1036,12 @@ impl TlsPlan {
         mut self,
         key_exchange_groups: Option<Box<[TlsKeyExchangeGroup]>>,
         tls12_cipher_suites: Option<Box<[Tls12CipherSuite]>>,
+        key_exchange_preference: TlsKeyExchangePreference,
     ) -> Self {
         if let Some(RawTlsPlan::Server(plan)) = self.raw.as_mut() {
             plan.key_exchange_groups = key_exchange_groups;
             plan.tls12_cipher_suites = tls12_cipher_suites;
+            plan.key_exchange_preference = key_exchange_preference;
         }
         self
     }
@@ -1025,6 +1097,7 @@ impl TlsPlan {
                 reject_unknown_sni: false,
                 tls12_cipher_suites: None,
                 key_exchange_groups: None,
+                key_exchange_preference: TlsKeyExchangePreference::OfferedKeyShare,
                 ech: None,
                 ktls: KtlsPlan::default(),
                 key_log_file: None,

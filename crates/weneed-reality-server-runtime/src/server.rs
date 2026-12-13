@@ -463,12 +463,22 @@ impl RealityServerRuntime {
     ) -> Result<AuthenticatedServerConfig, RuntimeError> {
         let material = self.certificate_template.material_for(authenticated);
         let (certified_key, certificate_resolver) = material.into_rustls_parts();
-        let mut config = ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified_key)));
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        // Isolate REALITY from ordinary TLS server group defaults and lock
+        // 0-HRR key exchange strictly to X25519MLKEM768 (+ X25519 when PQ is optional).
+        provider.kx_groups = if self.authenticator.requires_pq_key_exchange() {
+            vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]
+        } else {
+            vec![
+                rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+                rustls::crypto::aws_lc_rs::kx_group::X25519,
+            ]
+        };
+        let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified_key)));
+        config.key_exchange_preference = rustls::server::KeyExchangePreference::OfferedKeyShare;
         config.alpn_protocols = self.alpn_profile.protocols();
         if let Some(aes_hardware_override) = self.aes_hardware_override {
             config.aes_hardware_override = Some(aes_hardware_override);

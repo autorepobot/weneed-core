@@ -395,6 +395,18 @@ fn read_u16(buf: &[u8], pos: &mut usize) -> u16 {
 }
 
 fn assert_chrome_quic_wire(datagrams: &[(SocketAddr, Vec<u8>)], expected_alpn: &[&[u8]]) {
+    assert_chrome_quic_wire_with_aes(
+        datagrams,
+        expected_alpn,
+        rustls::crypto::has_aes_gcm_hardware(),
+    );
+}
+
+fn assert_chrome_quic_wire_with_aes(
+    datagrams: &[(SocketAddr, Vec<u8>)],
+    expected_alpn: &[&[u8]],
+    aes_hardware: bool,
+) {
     let mut by_client: BTreeMap<SocketAddr, Vec<&[u8]>> = BTreeMap::new();
     for (from, dgram) in datagrams {
         by_client.entry(*from).or_default().push(dgram.as_slice());
@@ -404,7 +416,7 @@ fn assert_chrome_quic_wire(datagrams: &[(SocketAddr, Vec<u8>)], expected_alpn: &
         "expected at least one captured client QUIC flow"
     );
     for flow in by_client.values() {
-        assert_chrome_quic_wire_single_flow(flow, expected_alpn);
+        assert_chrome_quic_wire_single_flow(flow, expected_alpn, aes_hardware);
     }
 }
 
@@ -412,7 +424,11 @@ fn assert_chrome_quic_wire(datagrams: &[(SocketAddr, Vec<u8>)], expected_alpn: &
     clippy::too_many_lines,
     reason = "single-flow RFC 9001 Initial decryptor and Chrome QUIC Parrot wire verifier"
 )]
-fn assert_chrome_quic_wire_single_flow(datagrams: &[&[u8]], expected_alpn: &[&[u8]]) {
+fn assert_chrome_quic_wire_single_flow(
+    datagrams: &[&[u8]],
+    expected_alpn: &[&[u8]],
+    aes_hardware: bool,
+) {
     let suite = match rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256 {
         rustls::SupportedCipherSuite::Tls13(s) => s.quic_suite().expect("QUIC initial suite"),
         rustls::SupportedCipherSuite::Tls12(_) => unreachable!(),
@@ -587,7 +603,15 @@ fn assert_chrome_quic_wire_single_flow(datagrams: &[&[u8]], expected_alpn: &[&[u
         .iter()
         .map(|&c| u16::from_be_bytes(c))
         .collect();
-    assert_eq!(suites, vec![0x1301, 0x1302, 0x1303]);
+    let expected_suites = if aes_hardware {
+        vec![0x1301, 0x1302, 0x1303]
+    } else {
+        vec![0x1303, 0x1301, 0x1302]
+    };
+    assert_eq!(
+        suites, expected_suites,
+        "Chrome QUIC suites must follow aes_hardware={aes_hardware}"
+    );
     pos += suites_byte_len;
     let compression_len = usize::from(body[pos]);
     pos += 1 + compression_len;
@@ -611,7 +635,13 @@ fn assert_chrome_quic_wire_single_flow(datagrams: &[&[u8]], expected_alpn: &[&[u
         .collect();
     assert!(!sigalgs.contains(&0x0807), "Chrome QUIC CH must not offer Ed25519");
     assert_eq!(exts[&0x002b], &[2, 0x03, 0x04], "TLS 1.3 only");
-    assert!(exts.contains_key(&0xfe0d), "GREASE ECH must be present");
+    let ech_ext = exts[&0xfe0d];
+    let ech_aead = u16::from_be_bytes([ech_ext[3], ech_ext[4]]);
+    let expected_aead = if aes_hardware { 0x0001 } else { 0x0003 };
+    assert_eq!(
+        ech_aead, expected_aead,
+        "Chrome QUIC GREASE ECH AEAD 0x{ech_aead:04x} must match aes_hardware={aes_hardware}"
+    );
     assert!(!exts.contains_key(&0x0029), "no PSK");
     assert!(!exts.contains_key(&0x002a), "no early_data");
 
@@ -1418,4 +1448,324 @@ fn e2e_doq_and_doh3_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
         "DoQ with Chrome QUIC Parrot must fail closed against Ed25519 server, got {chrome_res:?}"
     );
     assert_chrome_quic_wire(&ed_chrome_cap.snapshot_c2s(), &[b"doq"]);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "E2E test verifies Chrome QUIC Parrot AES-hardware override dual-state and SECP384R1 HRR CRYPTO stream continuity"
+)]
+fn chrome_quic_parrot_aes_override_dual_state_and_hrr_e2e() {
+    let dir = TempDirGuard::new("aes_hrr");
+    let pki = write_pki(&dir.0, "hrr", "hrr.quic.test", &PKCS_ECDSA_P256_SHA256);
+
+    // 1. Dual-state AES hardware override over real DoQ CoreInstance <-> CoreInstance loopback.
+    for aes_hw in [true, false] {
+        let doq_port = free_v4_udp_port();
+        let cap = UdpCaptureProxy::start(doq_port);
+        let srv_cfg = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "dns": {
+                "resolvers": [{
+                    "tag": "hosts-r",
+                    "type": "hosts",
+                    "settings": {"entries": {"aes.e2e.test": ["198.51.100.91"]}}
+                }],
+                "final": "hosts-r"
+            },
+            "inbound": [{
+                "tag": "doq-in",
+                "protocol": "dns",
+                "listen": {"address": "127.0.0.1", "port": doq_port},
+                "security": {
+                    "type": "tls",
+                    "settings": {
+                        "alpn": ["doq"],
+                        "certificates": [{
+                            "certFile": pki.cert.to_string_lossy(),
+                            "keyFile": pki.key.to_string_lossy()
+                        }]
+                    }
+                },
+                "settings": {"mode": "doq"}
+            }],
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {"final": "direct"}
+        });
+        let _srv = start_core(&srv_cfg.to_string(), &dir.0, 6);
+
+        let (local_udp, reservation) = dns_listener_port::reserve();
+        let cli_cfg = json!({
+            "general": {
+                "schema": {"major": 1, "minor": 0},
+                "trust": {"caCertFiles": [pki.ca.to_string_lossy()]}
+            },
+            "dns": {
+                "resolvers": [{
+                    "tag": "up-doq",
+                    "type": "quic",
+                    "server": {"address": "127.0.0.1", "port": cap.port},
+                    "tls": {"serverName": "hrr.quic.test", "fingerprint": "chrome"}
+                }],
+                "final": "up-doq"
+            },
+            "inbound": [{
+                "tag": "local-doq",
+                "protocol": "dns",
+                "listen": {"address": "127.0.0.1", "port": local_udp},
+                "settings": {"mode": "plain"}
+            }],
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {"final": "direct"}
+        });
+        drop(reservation);
+        let _cli = rustls::crypto::with_aes_hardware_override(Some(aes_hw), || {
+            start_core(&cli_cfg.to_string(), &dir.0, 6)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut resolved = None;
+        while Instant::now() < deadline && resolved.is_none() {
+            if let Ok(Some(ip)) = query_udp_dns_a(local_udp, "aes.e2e.test") {
+                resolved = Some(ip);
+            } else {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        assert_eq!(resolved, Some(Ipv4Addr::new(198, 51, 100, 91)));
+        assert_chrome_quic_wire_with_aes(&cap.snapshot_c2s(), &[b"doq"], aes_hw);
+    }
+
+    // 2. Chrome QUIC Parrot HRR E2E regression: server configures keyExchangeGroups: ["P384"]
+    //    (forces HRR against Chrome's [X25519MLKEM768, X25519] initial shares); assert
+    //    CH2.offset == CH1.len(), zero CRYPTO frame overlap, 1250B Initial padding, and full handshake.
+    let hrr_doq_port = free_v4_udp_port();
+    let hrr_cap = UdpCaptureProxy::start(hrr_doq_port);
+    let hrr_srv_cfg = json!({
+        "general": {"schema": {"major": 1, "minor": 0}},
+        "dns": {
+            "resolvers": [{
+                "tag": "hosts-r",
+                "type": "hosts",
+                "settings": {"entries": {"hrr.e2e.test": ["198.51.100.92"]}}
+            }],
+            "final": "hosts-r"
+        },
+        "inbound": [{
+            "tag": "doq-hrr-in",
+            "protocol": "dns",
+            "listen": {"address": "127.0.0.1", "port": hrr_doq_port},
+            "security": {
+                "type": "tls",
+                "settings": {
+                    "alpn": ["doq"],
+                    "keyExchangeGroups": ["P384"],
+                    "certificates": [{
+                        "certFile": pki.cert.to_string_lossy(),
+                        "keyFile": pki.key.to_string_lossy()
+                    }]
+                }
+            },
+            "settings": {"mode": "doq"}
+        }],
+        "outbound": [{"tag": "direct", "protocol": "direct"}],
+        "route": {"final": "direct"}
+    });
+    let _hrr_srv = start_core(&hrr_srv_cfg.to_string(), &dir.0, 6);
+
+    let (local_hrr_udp, reservation) = dns_listener_port::reserve();
+    let hrr_cli_cfg = json!({
+        "general": {
+            "schema": {"major": 1, "minor": 0},
+            "trust": {"caCertFiles": [pki.ca.to_string_lossy()]}
+        },
+        "dns": {
+            "resolvers": [{
+                "tag": "up-doq-hrr",
+                "type": "quic",
+                "server": {"address": "127.0.0.1", "port": hrr_cap.port},
+                "tls": {"serverName": "hrr.quic.test", "fingerprint": "chrome"}
+            }],
+            "final": "up-doq-hrr"
+        },
+        "inbound": [{
+            "tag": "local-doq-hrr",
+            "protocol": "dns",
+            "listen": {"address": "127.0.0.1", "port": local_hrr_udp},
+            "settings": {"mode": "plain"}
+        }],
+        "outbound": [{"tag": "direct", "protocol": "direct"}],
+        "route": {"final": "direct"}
+    });
+    drop(reservation);
+    let _hrr_cli = start_core(&hrr_cli_cfg.to_string(), &dir.0, 6);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut hrr_ip = None;
+    while Instant::now() < deadline && hrr_ip.is_none() {
+        if let Ok(Some(ip)) = query_udp_dns_a(local_hrr_udp, "hrr.e2e.test") {
+            hrr_ip = Some(ip);
+        } else {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    assert_eq!(hrr_ip, Some(Ipv4Addr::new(198, 51, 100, 92)));
+
+    let captured = hrr_cap.snapshot_c2s();
+    let mut by_client: BTreeMap<SocketAddr, Vec<&[u8]>> = BTreeMap::new();
+    for (from, dgram) in &captured {
+        by_client.entry(*from).or_default().push(dgram.as_slice());
+    }
+    assert!(!by_client.is_empty(), "expected captured HRR client QUIC flow");
+
+    let suite = match rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256 {
+        rustls::SupportedCipherSuite::Tls13(s) => s.quic_suite().expect("quic suite"),
+        rustls::SupportedCipherSuite::Tls12(_) => unreachable!("TLS 1.3 suite"),
+    };
+    let mut verified_hrr_flow = false;
+    for datagrams in by_client.values() {
+        let mut initial_keys: Option<rustls::quic::Keys> = None;
+        let mut retry_applied = false;
+        let mut frames: Vec<(u64, Vec<u8>)> = Vec::new();
+        for dgram in datagrams {
+            let mut off = 0usize;
+            while off < dgram.len() {
+                let first_enc = dgram[off];
+                if (first_enc & 0x80) == 0 || dgram.len() < off + 7 {
+                    break;
+                }
+                let pkt_type = (first_enc & 0x30) >> 4;
+                let dcid_len = usize::from(dgram[off + 5]);
+                let dcid_start = off + 6;
+                let scid_len_pos = dcid_start + dcid_len;
+                if dgram.len() <= scid_len_pos {
+                    break;
+                }
+                let dcid = &dgram[dcid_start..scid_len_pos];
+                let scid_len = usize::from(dgram[scid_len_pos]);
+                let mut pos = scid_len_pos + 1 + scid_len;
+                if dgram.len() < pos {
+                    break;
+                }
+                if pkt_type == 0 {
+                    assert_eq!(dgram.len(), 1250, "HRR Initial datagram must be padded to 1250B");
+                    let (token_len, _) = read_quic_varint(dgram, &mut pos).expect("token_len");
+                    pos += usize::try_from(token_len).expect("usize");
+                    let (pkt_len, _) = read_quic_varint(dgram, &mut pos).expect("pkt_len");
+                    let pkt_len = usize::try_from(pkt_len).expect("usize");
+                    let pn_offset = pos;
+                    let pkt_end = pn_offset + pkt_len;
+                    if initial_keys.is_none() {
+                        initial_keys = Some(suite.keys(
+                            dcid,
+                            rustls::Side::Server,
+                            rustls::quic::Version::V1,
+                        ));
+                        retry_applied = token_len > 0;
+                    } else if token_len > 0 && !retry_applied {
+                        retry_applied = true;
+                        frames.clear();
+                        initial_keys = Some(suite.keys(
+                            dcid,
+                            rustls::Side::Server,
+                            rustls::quic::Version::V1,
+                        ));
+                    }
+                    let keys = initial_keys.as_ref().expect("keys");
+                    let sample =
+                        &dgram[pn_offset + 4..pn_offset + 4 + keys.remote.header.sample_len()];
+                    let mut first = first_enc;
+                    let mut pn_scratch = [
+                        dgram[pn_offset],
+                        dgram[pn_offset + 1],
+                        dgram[pn_offset + 2],
+                        dgram[pn_offset + 3],
+                    ];
+                    keys.remote
+                        .header
+                        .decrypt_in_place(sample, &mut first, &mut pn_scratch)
+                        .expect("unmask");
+                    let pn_len = usize::from(first & 0x03) + 1;
+                    let mut pn = 0u64;
+                    for &b in &pn_scratch[..pn_len] {
+                        pn = (pn << 8) | u64::from(b);
+                    }
+                    let mut header = dgram[off..pn_offset + pn_len].to_vec();
+                    header[0] = first;
+                    header[pn_offset - off..pn_offset - off + pn_len]
+                        .copy_from_slice(&pn_scratch[..pn_len]);
+                    let mut payload = dgram[pn_offset + pn_len..pkt_end].to_vec();
+                    let plaintext = keys
+                        .remote
+                        .packet
+                        .decrypt_in_place(pn, &header, &mut payload)
+                        .expect("decrypt");
+                    let mut fpos = 0usize;
+                    while fpos < plaintext.len() {
+                        let (ft, _) = read_quic_varint(plaintext, &mut fpos).expect("ft");
+                        match ft {
+                            0x00 | 0x01 => {}
+                            0x06 => {
+                                let (c_off, _) =
+                                    read_quic_varint(plaintext, &mut fpos).expect("off");
+                                let (c_len, _) =
+                                    read_quic_varint(plaintext, &mut fpos).expect("len");
+                                let c_len = usize::try_from(c_len).expect("usize");
+                                let chunk = plaintext[fpos..fpos + c_len].to_vec();
+                                fpos += c_len;
+                                if !frames.iter().any(|(o, d)| *o == c_off && *d == chunk) {
+                                    frames.push((c_off, chunk));
+                                }
+                            }
+                            0x02 | 0x03 => {
+                                let _ = read_quic_varint(plaintext, &mut fpos);
+                                let _ = read_quic_varint(plaintext, &mut fpos);
+                                let (rc, _) = read_quic_varint(plaintext, &mut fpos).expect("rc");
+                                let _ = read_quic_varint(plaintext, &mut fpos);
+                                for _ in 0..rc {
+                                    let _ = read_quic_varint(plaintext, &mut fpos);
+                                    let _ = read_quic_varint(plaintext, &mut fpos);
+                                }
+                                if ft == 0x03 {
+                                    let _ = read_quic_varint(plaintext, &mut fpos);
+                                    let _ = read_quic_varint(plaintext, &mut fpos);
+                                    let _ = read_quic_varint(plaintext, &mut fpos);
+                                }
+                            }
+                            other => panic!("unexpected Initial frame 0x{other:x}"),
+                        }
+                    }
+                    off = pkt_end;
+                } else {
+                    let Some((pkt_len, _)) = read_quic_varint(dgram, &mut pos) else {
+                        break;
+                    };
+                    off = pos.saturating_add(usize::try_from(pkt_len).unwrap_or(dgram.len()));
+                }
+            }
+        }
+        frames.sort_by_key(|(o, _)| *o);
+        let mut crypto_stream = Vec::new();
+        for (offset, data) in &frames {
+            let offset_u = usize::try_from(*offset).expect("usize");
+            assert_eq!(
+                offset_u,
+                crypto_stream.len(),
+                "HRR CRYPTO frames must be contiguous with zero overlap"
+            );
+            crypto_stream.extend_from_slice(data);
+        }
+        assert_eq!(crypto_stream[0], 0x01, "expected CH1");
+        let ch1_len = 4
+            + ((usize::from(crypto_stream[1]) << 16)
+                | (usize::from(crypto_stream[2]) << 8)
+                | usize::from(crypto_stream[3]));
+        assert!(
+            frames.iter().any(|(o, _)| usize::try_from(*o).expect("usize") == ch1_len),
+            "CH2 must begin at exact offset == CH1.len() ({ch1_len})"
+        );
+        assert_eq!(crypto_stream[ch1_len], 0x01, "expected CH2 at CH1.len()");
+        verified_hrr_flow = true;
+    }
+    assert!(verified_hrr_flow, "expected at least one verified HRR flow");
 }

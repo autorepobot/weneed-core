@@ -701,7 +701,7 @@ fn prepare_resumption<'a>(
     // The Randomized profile preserves explicit session-ticket settings.
     if config
         .client_hello_profile
-        .is_some_and(|profile| profile != ClientHelloProfile::Randomized)
+        .is_some_and(|profile| !profile.is_randomized())
     {
         return None;
     }
@@ -1348,7 +1348,7 @@ impl ClientSessionValue {
         if config.client_hello_session_id_provider.is_some()
             || config
                 .client_hello_profile
-                .is_some_and(|profile| profile != ClientHelloProfile::Randomized)
+                .is_some_and(|profile| !profile.is_randomized())
         {
             return None;
         }

@@ -72,6 +72,7 @@ pub(super) fn reality_with_default(
     let mut fields = Map::new();
     let mut client_version = None;
     let mut disable_pq_key_exchange = false;
+    let mut require_pq_key_exchange = false;
     let mut unix_target: Option<crate::RealityTargetPlan> = None;
     let mut fallback_limits = crate::RealityFallbackLimits::default();
     let mut server_detour: Option<(Box<str>, String)> = None;
@@ -93,6 +94,14 @@ pub(super) fn reality_with_default(
                     "disablePqKeyExchange is only supported for outbound REALITY",
                 ));
             }
+            if settings.take_exact("keyExchangePreference").is_some() {
+                return Err(invalid(
+                    settings.field_path("keyExchangePreference"),
+                    "keyExchangePreference is not supported for REALITY",
+                ));
+            }
+            require_pq_key_exchange =
+                optional_bool(&mut settings, "requirePqKeyExchange")?.unwrap_or(false);
             let address_path = settings.field_path("dest");
             let dest = required_string(&mut settings, "dest")?;
             let is_unix_dest = looks_like_unix_or_fs_target(&dest);
@@ -232,6 +241,18 @@ pub(super) fn reality_with_default(
                     ));
                 }
             }
+            if settings.take_exact("requirePqKeyExchange").is_some() {
+                return Err(invalid(
+                    settings.field_path("requirePqKeyExchange"),
+                    "requirePqKeyExchange is only supported for inbound REALITY",
+                ));
+            }
+            if settings.take_exact("keyExchangePreference").is_some() {
+                return Err(invalid(
+                    settings.field_path("keyExchangePreference"),
+                    "keyExchangePreference is not supported for REALITY",
+                ));
+            }
             let server_name = required_string(&mut settings, "serverName")?;
             fields.insert(
                 "serverName".to_owned(),
@@ -253,8 +274,16 @@ pub(super) fn reality_with_default(
             client_version = Some(parsed_ver);
             optional_nonempty(&mut settings, &mut fields, "spiderX")?;
             optional_nonempty(&mut settings, &mut fields, "mldsa65Verify")?;
-            disable_pq_key_exchange = optional_bool(&mut settings, "disablePqKeyExchange")?.unwrap_or(false);
-            if let Some(fp) = take_native_fingerprint(&mut settings, default_fingerprint)? {
+            disable_pq_key_exchange =
+                optional_bool(&mut settings, "disablePqKeyExchange")?.unwrap_or(false);
+            let fp = take_native_fingerprint(&mut settings, default_fingerprint)?;
+            if disable_pq_key_exchange && fp == Some(BrowserFingerprint::RandomizedStrongShare) {
+                return Err(invalid(
+                    settings.field_path("disablePqKeyExchange"),
+                    "randomizedStrongShare cannot be combined with disablePqKeyExchange: true on REALITY",
+                ));
+            }
+            if let Some(fp) = fp {
                 fields.insert(
                     "fingerprint".to_owned(),
                     native_fingerprint_name(fp).into(),
@@ -281,6 +310,7 @@ pub(super) fn reality_with_default(
                     .with_fallback_limits(fallback_limits)
                     .with_native_routing(server_detour, server_domain_resolver)
                     .with_ktls(ktls)
+                    .with_require_pq_key_exchange(require_pq_key_exchange)
                     .with_key_log_file(key_log_file),
             )
         }

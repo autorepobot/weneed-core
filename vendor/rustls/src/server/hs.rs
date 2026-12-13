@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use pki_types::DnsName;
 
-use super::server_conn::ServerConnectionData;
+use super::server_conn::{KeyExchangePreference, ServerConnectionData};
 #[cfg(feature = "tls12")]
 use super::tls12;
 use crate::check::inappropriate_handshake_message;
@@ -23,8 +23,8 @@ use crate::msgs::enums::{Compression, ExtensionType, NamedGroup};
 use crate::msgs::handshake::SessionId;
 use crate::msgs::handshake::{
     ClientHelloPayload, EncryptedClientHello, HandshakeMessagePayload, HandshakePayload,
-    KeyExchangeAlgorithm, ProtocolName, Random, ServerExtensions, ServerExtensionsInput,
-    ServerNamePayload, SingleProtocolName, TransportParameters,
+    KeyExchangeAlgorithm, KeyShareEntry, ProtocolName, Random, ServerExtensions,
+    ServerExtensionsInput, ServerNamePayload, SingleProtocolName, TransportParameters,
 };
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist;
@@ -445,6 +445,7 @@ impl ExpectClientHello {
                 tls12_rsa_decrypter.is_some(),
                 cx.common.protocol,
                 client_hello.named_groups.as_deref().unwrap_or_default(),
+                client_hello.key_shares.as_deref().unwrap_or_default(),
                 &client_hello.cipher_suites,
             )
             .map_err(|incompat| {
@@ -452,10 +453,11 @@ impl ExpectClientHello {
                     .send_fatal_alert(AlertDescription::HandshakeFailure, incompat)
             })?;
 
-        // RFC 9846 section 4.2.4: the server must negotiate the same cipher suite it
-        // named in its HelloRetryRequest
-        if let Some(PreviousClientHello {
+        // RFC 8446 section 4.1.2 / 4.2.4: the server must negotiate the same
+        // cipher suite and key-exchange group it named in its HelloRetryRequest.
+        let skxg = if let Some(PreviousClientHello {
             suite: before_retry,
+            selected_kx_group,
             ..
         }) = self.previous_hello
         {
@@ -465,7 +467,30 @@ impl ExpectClientHello {
                     PeerMisbehaved::CipherSuiteDifferedOnRetry,
                 ));
             }
-        }
+            if version == ProtocolVersion::TLSv1_3 {
+                let pinned = self
+                    .config
+                    .provider
+                    .kx_groups
+                    .iter()
+                    .copied()
+                    .find(|group| {
+                        group.usable_for_version(ProtocolVersion::TLSv1_3)
+                            && group.name() == selected_kx_group
+                    })
+                    .ok_or_else(|| {
+                        cx.common.send_fatal_alert(
+                            AlertDescription::IllegalParameter,
+                            PeerMisbehaved::RefusedToFollowHelloRetryRequest,
+                        )
+                    })?;
+                Some(pinned)
+            } else {
+                skxg
+            }
+        } else {
+            skxg
+        };
 
         debug!("decided upon suite {suite:?}");
         cx.common.suite = Some(suite);
@@ -546,6 +571,7 @@ impl ExpectClientHello {
         tls12_rsa_decryption: bool,
         protocol: Protocol,
         client_groups: &[NamedGroup],
+        client_key_shares: &[KeyShareEntry],
         client_suites: &[CipherSuite],
     ) -> Result<(SupportedCipherSuite, Option<&'static dyn SupportedKxGroup>), PeerIncompatible> {
         // Determine which `KeyExchangeAlgorithm`s are theoretically possible, based
@@ -553,7 +579,6 @@ impl ExpectClientHello {
         let mut ecdhe_possible = false;
         let mut ffdhe_possible = false;
         let mut ffdhe_offered = false;
-        let mut supported_groups = Vec::with_capacity(client_groups.len());
 
         for offered_group in client_groups {
             let supported = self.config.provider.kx_groups.iter().find(|skxg| {
@@ -573,8 +598,6 @@ impl ExpectClientHello {
                     // is evaluated independently from the resolved private key.
                 }
             }
-
-            supported_groups.push(supported);
         }
 
         let first_supported_dhe_kxg =
@@ -654,26 +677,39 @@ impl ExpectClientHello {
             return Ok((*suite, None));
         }
 
-        // Finally, choose a key exchange group that is compatible with the selected cipher
-        // suite.
-        let maybe_skxg = supported_groups
-            .iter()
-            .find_map(|maybe_skxg| match maybe_skxg {
-                Some(skxg) => suite
-                    .usable_for_kx_algorithm(skxg.name().key_exchange_algorithm())
-                    .then_some(*skxg),
-                None => None,
-            });
-
         if selected_version == ProtocolVersion::TLSv1_3 {
-            // This unwrap is structurally guaranteed by the early return for `!ffdhe_possible && !ecdhe_possible`
-            return Ok((*suite, Some(*maybe_skxg.unwrap())));
+            let offered_groups: Vec<NamedGroup> = client_key_shares
+                .iter()
+                .map(|share| share.group)
+                .collect();
+            let skxg = select_tls13_kx_group(
+                &self.config.provider.kx_groups,
+                client_groups,
+                &offered_groups,
+                self.config.key_exchange_preference,
+            )
+            .ok_or(PeerIncompatible::NoKxGroupsInCommon)?;
+            return Ok((*suite, Some(skxg)));
         }
+
+        // TLS 1.2 has no key_share/HRR; choose C[0] in server order compatible
+        // with the selected cipher suite.
+        let maybe_skxg = self
+            .config
+            .provider
+            .kx_groups
+            .iter()
+            .copied()
+            .find(|skxg| {
+                skxg.usable_for_version(ProtocolVersion::TLSv1_2)
+                    && suite.usable_for_kx_algorithm(skxg.name().key_exchange_algorithm())
+                    && client_groups.contains(&skxg.name())
+            });
 
         // For TLS1.2, the server can unilaterally choose a DHE group if it has one and
         // there was no better option.
         match maybe_skxg {
-            Some(skxg) => Ok((*suite, Some(*skxg))),
+            Some(skxg) => Ok((*suite, Some(skxg))),
             None if suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::DHE) => {
                 // If kx for the selected cipher suite is DHE and no DHE groups are specified in the extension,
                 // the server is free to choose DHE params, we choose the first DHE kx group of the provider.
@@ -691,6 +727,7 @@ impl ExpectClientHello {
 pub(super) struct PreviousClientHello {
     pub(super) offered_psk: bool,
     pub(super) suite: CipherSuite,
+    pub(super) selected_kx_group: NamedGroup,
 }
 
 impl State<ServerConnectionData> for ExpectClientHello {
@@ -886,4 +923,202 @@ fn is_tls13_wire_suite(suite: CipherSuite) -> bool {
 
 fn is_chacha20_suite(suite: CipherSuite) -> bool {
     matches!(u16::from(suite), 0x1303 | 0xcca8..=0xccae)
+}
+
+/// Cryptographic security tier used by [`KeyExchangePreference::PreferStrongerTier`].
+pub(crate) fn kx_group_security_tier(group: NamedGroup) -> u8 {
+    match group {
+        NamedGroup::secp384r1MLKEM1024
+        | NamedGroup::X25519MLKEM768
+        | NamedGroup::secp256r1MLKEM768
+        | NamedGroup::MLKEM1024
+        | NamedGroup::MLKEM768
+        | NamedGroup::MLKEM512 => 3,
+        NamedGroup::secp521r1 | NamedGroup::secp384r1 => 2,
+        NamedGroup::X25519 | NamedGroup::secp256r1 => 1,
+        _ => 0,
+    }
+}
+
+/// Pure TLS 1.3 key-exchange group selector implementing [`KeyExchangePreference`].
+///
+/// - `C = S intersect client_groups` preserves server order `S` (filtered to TLS 1.3-usable groups).
+/// - `O = C intersect client_key_shares` preserves server order `S`.
+pub(crate) fn select_tls13_kx_group(
+    server_groups: &[&'static dyn SupportedKxGroup],
+    client_groups: &[NamedGroup],
+    client_key_shares: &[NamedGroup],
+    preference: KeyExchangePreference,
+) -> Option<&'static dyn SupportedKxGroup> {
+    let common: Vec<&'static dyn SupportedKxGroup> = server_groups
+        .iter()
+        .copied()
+        .filter(|skxg| {
+            skxg.usable_for_version(ProtocolVersion::TLSv1_3)
+                && client_groups.contains(&skxg.name())
+        })
+        .collect();
+    if common.is_empty() {
+        return None;
+    }
+
+    let is_offered =
+        |skxg: &&'static dyn SupportedKxGroup| client_key_shares.contains(&skxg.name());
+
+    match preference {
+        KeyExchangePreference::OfferedKeyShare => common
+            .iter()
+            .copied()
+            .find(is_offered)
+            .or_else(|| common.first().copied()),
+        KeyExchangePreference::PreferStrongerTier => {
+            let max_tier = common
+                .iter()
+                .map(|skxg| kx_group_security_tier(skxg.name()))
+                .max()?;
+            common
+                .iter()
+                .copied()
+                .find(|skxg| kx_group_security_tier(skxg.name()) == max_tier && is_offered(skxg))
+                .or_else(|| {
+                    common
+                        .iter()
+                        .copied()
+                        .find(|skxg| kx_group_security_tier(skxg.name()) == max_tier)
+                })
+        }
+        KeyExchangePreference::ServerOrder => common.first().copied(),
+    }
+}
+
+#[cfg(all(test, feature = "aws_lc_rs", not(feature = "fips")))]
+mod kx_preference_tests {
+    use super::*;
+    use crate::crypto::aws_lc_rs::kx_group;
+
+    fn server_9_groups() -> [&'static dyn SupportedKxGroup; 9] {
+        [
+            kx_group::SECP384R1MLKEM1024,
+            kx_group::X25519MLKEM768,
+            kx_group::SECP256R1MLKEM768,
+            kx_group::MLKEM1024,
+            kx_group::MLKEM768,
+            kx_group::SECP521R1,
+            kx_group::SECP384R1,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+        ]
+    }
+
+    #[test]
+    fn offered_key_share_prefers_server_order_among_offered_without_hrr() {
+        let server = server_9_groups();
+        let client_groups = [
+            NamedGroup::secp256r1,
+            NamedGroup::X25519,
+            NamedGroup::secp384r1,
+            NamedGroup::X25519MLKEM768,
+        ];
+        // Both X25519 and P-384 are offered; server order prefers P-384 over X25519, 0-HRR.
+        let picked = select_tls13_kx_group(
+            &server,
+            &client_groups,
+            &[NamedGroup::X25519, NamedGroup::secp384r1],
+            KeyExchangePreference::OfferedKeyShare,
+        )
+        .expect("common group");
+        assert_eq!(picked.name(), NamedGroup::secp384r1);
+
+        // No offered share matches -> HRR to C[0] in server order (X25519MLKEM768).
+        let hrr = select_tls13_kx_group(
+            &server,
+            &client_groups,
+            &[],
+            KeyExchangePreference::OfferedKeyShare,
+        )
+        .expect("common group");
+        assert_eq!(hrr.name(), NamedGroup::X25519MLKEM768);
+    }
+
+    #[test]
+    fn prefer_stronger_tier_accepts_same_tier_zero_hrr_and_upgrades_across_tiers() {
+        let server = server_9_groups();
+
+        // Same Tier 3 offered (X25519MLKEM768) while server prefers SecP384r1MLKEM1024 -> 0-HRR!
+        let same_t3 = select_tls13_kx_group(
+            &server,
+            &[NamedGroup::secp384r1MLKEM1024, NamedGroup::X25519MLKEM768, NamedGroup::X25519],
+            &[NamedGroup::X25519MLKEM768, NamedGroup::X25519],
+            KeyExchangePreference::PreferStrongerTier,
+        )
+        .expect("tier 3");
+        assert_eq!(same_t3.name(), NamedGroup::X25519MLKEM768);
+
+        // Client supports PQ (Tier 3) but only offered P-384 (Tier 2) -> HRR upgrade to Tier 3.
+        let upgrade_to_pq = select_tls13_kx_group(
+            &server,
+            &[NamedGroup::X25519MLKEM768, NamedGroup::secp384r1, NamedGroup::X25519],
+            &[NamedGroup::secp384r1],
+            KeyExchangePreference::PreferStrongerTier,
+        )
+        .expect("upgrade to PQ");
+        assert_eq!(upgrade_to_pq.name(), NamedGroup::X25519MLKEM768);
+
+        // Pure ML-KEM is also Tier 3: client supports MLKEM768 but only offered P-384 -> HRR to MLKEM768.
+        let upgrade_to_pure_mlkem = select_tls13_kx_group(
+            &server,
+            &[NamedGroup::secp384r1, NamedGroup::MLKEM768],
+            &[NamedGroup::secp384r1],
+            KeyExchangePreference::PreferStrongerTier,
+        )
+        .expect("upgrade to pure ML-KEM");
+        assert_eq!(upgrade_to_pure_mlkem.name(), NamedGroup::MLKEM768);
+
+        // No PQ in common; client supports P-521 & P-384 and offered P-384 (Tier 2) -> 0-HRR P-384.
+        let same_t2 = select_tls13_kx_group(
+            &server,
+            &[NamedGroup::secp521r1, NamedGroup::secp384r1, NamedGroup::X25519],
+            &[NamedGroup::secp384r1],
+            KeyExchangePreference::PreferStrongerTier,
+        )
+        .expect("tier 2 zero-hrr");
+        assert_eq!(same_t2.name(), NamedGroup::secp384r1);
+
+        // No PQ in common; client supports P-521 & P-384 but only offered X25519 (Tier 1) -> HRR to P-521.
+        let upgrade_t1_to_t2 = select_tls13_kx_group(
+            &server,
+            &[NamedGroup::X25519, NamedGroup::secp384r1, NamedGroup::secp521r1],
+            &[NamedGroup::X25519],
+            KeyExchangePreference::PreferStrongerTier,
+        )
+        .expect("upgrade tier 1 -> tier 2");
+        assert_eq!(upgrade_t1_to_t2.name(), NamedGroup::secp521r1);
+    }
+
+    #[test]
+    fn server_order_always_picks_first_common_in_server_order() {
+        let server = server_9_groups();
+        let picked = select_tls13_kx_group(
+            &server,
+            &[NamedGroup::X25519, NamedGroup::X25519MLKEM768, NamedGroup::secp384r1MLKEM1024],
+            &[NamedGroup::X25519MLKEM768, NamedGroup::X25519],
+            KeyExchangePreference::ServerOrder,
+        )
+        .expect("server order");
+        assert_eq!(picked.name(), NamedGroup::secp384r1MLKEM1024);
+    }
+
+    #[test]
+    fn empty_intersection_returns_none() {
+        let server = [kx_group::MLKEM1024];
+        assert!(
+            select_tls13_kx_group(
+                &server,
+                &[NamedGroup::X25519],
+                &[NamedGroup::X25519],
+                KeyExchangePreference::OfferedKeyShare,
+            )
+            .is_none()
+        );
+    }
 }

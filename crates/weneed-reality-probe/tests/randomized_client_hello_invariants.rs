@@ -23,8 +23,13 @@ use weneed_reality_wire::{RealitySessionIdProvider, UnixTimeError, UnixTimeSourc
 
 const ALLOWED_TLS13_SUITES: [u16; 3] = [0x1301, 0x1302, 0x1303];
 const ALLOWED_TLS12_SUITES: [u16; 6] = [0xc02b, 0xc02c, 0xcca9, 0xc02f, 0xc030, 0xcca8];
-const ALLOWED_MODERN_GROUPS: [u16; 6] = [0x11ec, 0x11eb, 0x001d, 0x0017, 0x0018, 0x0019];
+const ALLOWED_MODERN_GROUPS: [u16; 9] = [
+    0x11ed, 0x11ec, 0x11eb, 0x0202, 0x0201, 0x0019, 0x0018, 0x001d, 0x0017,
+];
 const PQ_GROUPS: [u16; 5] = [0x11ec, 0x11eb, 0x11ed, 0x0201, 0x0202];
+const PURE_PQ_GROUPS: [u16; 2] = [0x0201, 0x0202];
+const STRONG_AUTO_INITIAL_GROUPS: [u16; 5] = [0x11ed, 0x11ec, 0x11eb, 0x0019, 0x0018];
+const UNIVERSAL_CLASSICAL_FALLBACK: [u16; 3] = [0x001d, 0x0017, 0x0018];
 const ALLOWED_MODERN_SIGS: [u16; 10] = [
     0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0807, 0x0401, 0x0501, 0x0601,
 ];
@@ -355,8 +360,11 @@ fn assert_c223_invariants(hello: &DecodedClientHello, exp: &WireExpectation<'_>,
             } else {
                 real_count += 1;
                 let expected_len = match *group {
+                    0x11ed => 97 + 1568,
                     0x11ec => 1184 + 32,
-                    0x11eb => 1184 + 65,
+                    0x11eb => 65 + 1184,
+                    0x0202 => 1568,
+                    0x0201 => 1184,
                     0x001d => 32,
                     0x0017 => 65,
                     0x0018 => 97,
@@ -794,19 +802,52 @@ fn randomized_strips_sha1_signature_schemes_and_rejects_sha1_only_verifier() {
 }
 
 #[test]
-fn randomized_rejects_obsolete_or_standalone_mlkem_overrides() {
-    let mut cfg = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::randomized_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-    .unwrap()
-    .with_root_certificates(RootCertStore::empty())
-    .with_no_client_auth()
-    .with_client_hello_profile(ClientHelloProfile::Randomized);
-    cfg.explicit_key_exchange_groups = Some(vec![NamedGroup::secp384r1MLKEM1024]);
-    assert!(
-        ClientConnection::new(Arc::new(cfg), ServerName::try_from("bad.example").unwrap()).is_err()
-    );
+fn randomized_rejects_obsolete_groups_and_cbc_overrides() {
+    // Non-modern / unsupported groups (e.g. FFDHE2048, MLKEM512) must still be rejected.
+    for rejected_group in [NamedGroup::FFDHE2048, NamedGroup::MLKEM512] {
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::randomized_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .expect("versions")
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth()
+        .with_client_hello_profile(ClientHelloProfile::Randomized);
+        cfg.explicit_key_exchange_groups = Some(vec![rejected_group]);
+        assert!(
+            ClientConnection::new(
+                Arc::new(cfg),
+                ServerName::try_from("bad.example").expect("sni")
+            )
+            .is_err(),
+            "obsolete/unsupported group {rejected_group:?} must be rejected"
+        );
+    }
+
+    // All 9 modern negotiable groups (including SecP384r1MLKEM1024 and pure ML-KEM) are accepted.
+    for allowed_group in [
+        NamedGroup::secp384r1MLKEM1024,
+        NamedGroup::MLKEM1024,
+        NamedGroup::MLKEM768,
+    ] {
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::randomized_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .expect("versions")
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth()
+        .with_client_hello_profile(ClientHelloProfile::Randomized);
+        cfg.explicit_key_exchange_groups = Some(vec![allowed_group]);
+        assert!(
+            ClientConnection::new(
+                Arc::new(cfg),
+                ServerName::try_from("modern.example").expect("sni")
+            )
+            .is_ok(),
+            "modern 9-pool group {allowed_group:?} must be accepted"
+        );
+    }
 
     let mut cfg_cbc = ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::tls12_legacy_compatibility_provider().unwrap(),
@@ -1068,4 +1109,305 @@ fn randomized_real_tcp_loopback_handshakes_tls13_tls12_hrr_compression_and_resum
         saw_full && saw_hrr,
         "expected both 1-RTT hybrid reuse and HRR(X25519) across 40 trials (saw_full={saw_full}, saw_hrr={saw_hrr})"
     );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies hardened randomized and randomizedStrongShare wire invariants and HRR/REALITY handshakes"
+)]
+fn randomized_hardened_and_strong_share_invariants_and_hrr_loopback() {
+    // 1. Auto-sampled `Randomized` (randomizedHardened):
+    //    - full 9-group pool (pure ML-KEM never first/alone/initial share)
+    //    - ordinary TLS key_share[0] strictly > P-256; non-P384 attaches universal >= P-256 fallback
+    let tls_rand_cfg = Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::randomized_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .expect("versions")
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth()
+        .with_client_hello_profile(ClientHelloProfile::Randomized),
+    );
+    let mut saw_pure_mlkem = false;
+    let mut saw_p384_mlkem1024_share = false;
+    for iter in 0..400 {
+        let hello = emit_wire_hello(&tls_rand_cfg, "hardened.example");
+        assert_c223_invariants(
+            &hello,
+            &WireExpectation {
+                expect_tls12: true,
+                expect_tls13: true,
+                disable_pq: false,
+                reality: false,
+                expected_alpn: &[],
+                expect_psk_last: false,
+            },
+            iter,
+        );
+        let real_sg: Vec<u16> = hello
+            .supported_groups
+            .iter()
+            .copied()
+            .filter(|g| !is_grease_u16(*g))
+            .collect();
+        let real_ks: Vec<u16> = hello
+            .key_shares
+            .iter()
+            .map(|(g, _)| *g)
+            .filter(|g| !is_grease_u16(*g))
+            .collect();
+        assert!(real_sg.len() >= 2);
+        assert!(
+            !PURE_PQ_GROUPS.contains(&real_sg[0]),
+            "iter {iter}: pure ML-KEM must never be first in supported_groups"
+        );
+        if real_sg.iter().any(|g| PURE_PQ_GROUPS.contains(g)) {
+            saw_pure_mlkem = true;
+        }
+        assert!(
+            STRONG_AUTO_INITIAL_GROUPS.contains(&real_ks[0]),
+            "iter {iter}: key_share[0] 0x{:04x} must be strictly > P-256",
+            real_ks[0]
+        );
+        assert!(
+            !real_ks.iter().any(|g| PURE_PQ_GROUPS.contains(g)),
+            "iter {iter}: pure ML-KEM must never be offered as initial key_share"
+        );
+        if real_ks[0] == 0x11ed {
+            saw_p384_mlkem1024_share = true;
+        }
+        if real_ks[0] != 0x0018 {
+            assert_eq!(real_ks.len(), 2, "iter {iter}: non-P384 primary needs universal fallback");
+            assert!(
+                UNIVERSAL_CLASSICAL_FALLBACK.contains(&real_ks[1]),
+                "iter {iter}: fallback 0x{:04x} must be X25519/P256/P384",
+                real_ks[1]
+            );
+        }
+    }
+    assert!(saw_pure_mlkem, "expected pure ML-KEM in 9-group supported_groups sample");
+    assert!(saw_p384_mlkem1024_share, "expected SecP384r1MLKEM1024 initial key_share");
+
+    // 2. Auto-sampled `RandomizedStrongShare`:
+    //    - ordinary TLS: full 9-group supported_groups; ALL key_shares >= P-384 (never X25519 or P256)
+    //    - ordinary TLS + disablePqKeyExchange=true: legal, initial shares strictly in {P521, P384}
+    for disable_pq in [false, true] {
+        let mut strong_cfg = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::randomized_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .expect("versions")
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth()
+        .with_client_hello_profile(ClientHelloProfile::RandomizedStrongShare);
+        strong_cfg.disable_pq_key_exchange = disable_pq;
+        let strong_cfg = Arc::new(strong_cfg);
+
+        for iter in 0..300 {
+            let hello = emit_wire_hello(&strong_cfg, "strong.example");
+            assert_c223_invariants(
+                &hello,
+                &WireExpectation {
+                    expect_tls12: true,
+                    expect_tls13: true,
+                    disable_pq,
+                    reality: false,
+                    expected_alpn: &[],
+                    expect_psk_last: false,
+                },
+                iter,
+            );
+            let real_ks: Vec<u16> = hello
+                .key_shares
+                .iter()
+                .map(|(g, _)| *g)
+                .filter(|g| !is_grease_u16(*g))
+                .collect();
+            assert_ne!(
+                real_ks.len(),
+                0,
+                "randomizedStrongShare must emit at least one non-GREASE key_share"
+            );
+            for &g in &real_ks {
+                assert!(
+                    g != 0x001d && g != 0x0017 && !PURE_PQ_GROUPS.contains(&g),
+                    "disable_pq={disable_pq} iter={iter}: forbidden key_share 0x{g:04x} under randomizedStrongShare"
+                );
+                if disable_pq {
+                    assert!(
+                        matches!(g, 0x0018 | 0x0019),
+                        "disable_pq=true must only emit P384/P521 shares, got 0x{g:04x}"
+                    );
+                }
+            }
+            if real_ks.len() == 2 {
+                assert_ne!(real_ks[0], 0x0018);
+                assert_eq!(real_ks[1], 0x0018);
+            } else {
+                assert_eq!(real_ks.len(), 1);
+            }
+        }
+    }
+
+    // 3. REALITY under `Randomized` vs `RandomizedStrongShare`:
+    let server = PrivateKey::from_private_key(&X25519, &SERVER_PRIVATE).expect("server key");
+    let server_pub: [u8; 32] = server
+        .compute_public_key()
+        .expect("pub")
+        .as_ref()
+        .try_into()
+        .expect("32B");
+    let sid_provider: Arc<dyn ClientHelloSessionIdProvider> = Arc::new(
+        RealitySessionIdProvider::with_time_source(
+            [26, 6, 27],
+            server_pub,
+            &SHORT_ID,
+            Arc::new(FixedTime),
+        )
+        .expect("sid provider"),
+    );
+
+    // 3a. REALITY `Randomized` default -> ALWAYS [X25519MLKEM768, X25519]; disable_pq -> ALWAYS [X25519].
+    for disable_pq in [false, true] {
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::randomized_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .expect("versions")
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth()
+        .with_client_hello_profile(ClientHelloProfile::Randomized);
+        cfg.disable_pq_key_exchange = disable_pq;
+        let cfg = Arc::new(cfg.with_client_hello_session_id_provider(Arc::clone(&sid_provider)));
+        for iter in 0..200 {
+            let hello = emit_wire_hello(&cfg, "www.microsoft.com");
+            let real_ks: Vec<u16> = hello
+                .key_shares
+                .iter()
+                .map(|(g, _)| *g)
+                .filter(|g| !is_grease_u16(*g))
+                .collect();
+            let expected = if disable_pq {
+                vec![0x001d]
+            } else {
+                vec![0x11ec, 0x001d]
+            };
+            assert_eq!(
+                real_ks, expected,
+                "REALITY randomized key_share mismatch at disable_pq={disable_pq} iter={iter}"
+            );
+        }
+    }
+
+    // 3b. REALITY `RandomizedStrongShare` -> 100% strictly single [X25519MLKEM768] share,
+    //     and disablePqKeyExchange=true fails closed!
+    let strong_reality_cfg = Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::randomized_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .expect("versions")
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth()
+        .with_client_hello_profile(ClientHelloProfile::RandomizedStrongShare)
+        .with_client_hello_session_id_provider(Arc::clone(&sid_provider)),
+    );
+    let mut saw_strong_reality_pure_mlkem = false;
+    for iter in 0..300 {
+        let hello = emit_wire_hello(&strong_reality_cfg, "www.microsoft.com");
+        assert_c223_invariants(
+            &hello,
+            &WireExpectation {
+                expect_tls12: true,
+                expect_tls13: true,
+                disable_pq: false,
+                reality: true,
+                expected_alpn: &[],
+                expect_psk_last: false,
+            },
+            iter,
+        );
+        let real_ks: Vec<u16> = hello
+            .key_shares
+            .iter()
+            .map(|(g, _)| *g)
+            .filter(|g| !is_grease_u16(*g))
+            .collect();
+        assert_eq!(
+            real_ks,
+            vec![0x11ec],
+            "REALITY randomizedStrongShare must emit strictly single [X25519MLKEM768] share"
+        );
+        if hello.supported_groups.iter().any(|g| PURE_PQ_GROUPS.contains(g)) {
+            saw_strong_reality_pure_mlkem = true;
+        }
+    }
+    assert!(
+        saw_strong_reality_pure_mlkem,
+        "REALITY randomizedStrongShare should share full 9-group supported_groups pool"
+    );
+
+    let mut bad_strong_reality = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::randomized_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .expect("versions")
+    .with_root_certificates(RootCertStore::empty())
+    .with_no_client_auth()
+    .with_client_hello_profile(ClientHelloProfile::RandomizedStrongShare)
+    .with_client_hello_session_id_provider(sid_provider);
+    bad_strong_reality.disable_pq_key_exchange = true;
+    assert!(
+        ClientConnection::new(
+            Arc::new(bad_strong_reality),
+            ServerName::try_from("www.microsoft.com").expect("sni"),
+        )
+        .is_err(),
+        "REALITY randomizedStrongShare + disablePqKeyExchange must fail closed"
+    );
+
+    // 4. Ordinary TLS `RandomizedStrongShare` still connects via HRR to a legacy X25519-only server.
+    let cert =
+        generate_simple_self_signed(vec!["loopback.example".to_owned()]).expect("self-signed");
+    let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+    let key_bytes = cert.signing_key.serialize_der();
+    let mut roots = RootCertStore::empty();
+    roots.add(cert_der.clone()).expect("root");
+    let mut x25519_only_prov = rustls::crypto::aws_lc_rs::default_provider();
+    x25519_only_prov
+        .kx_groups
+        .retain(|g| g.name() == NamedGroup::X25519);
+    let srv_x25519 = Arc::new(
+        ServerConfig::builder_with_provider(Arc::new(x25519_only_prov))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert_der],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes)),
+            )
+            .expect("cert"),
+    );
+    let cli_strong = Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::randomized_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+        .with_client_hello_profile(ClientHelloProfile::RandomizedStrongShare),
+    );
+    for attempt in 0..8 {
+        assert_eq!(
+            run_tcp_echo_handshake(
+                &format!("strong-share-hrr-x25519 attempt {attempt}"),
+                Arc::clone(&cli_strong),
+                Arc::clone(&srv_x25519),
+            ),
+            HandshakeKind::FullWithHelloRetryRequest
+        );
+    }
 }

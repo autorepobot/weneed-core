@@ -1,0 +1,28 @@
+{
+  "schema": "weneed.rustls.client-server-kx-and-profiles.v1",
+  "upstream_version": "0.23.46",
+  "client_default_kx_freeze": {
+    "default_kx_groups": [
+      "X25519MLKEM768",
+      "X25519",
+      "SECP256R1",
+      "SECP384R1"
+    ],
+    "default_initial_key_shares": [
+      "X25519MLKEM768",
+      "X25519"
+    ],
+    "rationale": "Client default DEFAULT_KX_GROUPS remains pinned to upstream rustls 0.23.46 to preserve ecosystem compatibility and avoid extra HRR against non-PQ servers.",
+    "upgrade_review_required_for": ">= 0.23.48 / 0.23.49",
+    "upgrade_review_checklist": [
+      "Review whether default unprofiled client supported_groups and initial key_share (e.g., P-384 elevation or KeyShareSelector::PostQuantumAndClassical) should change.",
+      "Define explicit deprecation error or version-evolution handling for native JSON fingerprint helloRustls_0_23_46 without silent drift.",
+      "Re-verify non-REALITY server 9-group default order, server KeyExchangePreference selection, and REALITY server isolated group locks."
+    ]
+  },
+  "weneed_patches_summary": [
+    "Chrome133 QUIC AES-hardware-aware TLS 1.3 cipher suite order aligned with GREASE ECH AEAD.",
+    "Server KeyExchangePreference (OfferedKeyShare / PreferStrongerTier / ServerOrder) and pure select_tls13_kx_group.",
+    "9-group randomized_provider() and modular Randomized / RandomizedStrongShare client hello profiles."
+  ]
+}

@@ -117,7 +117,7 @@ fn emit_auth_client_hello(
         Some(_) => profile_versions.as_slice(),
         None => default_versions.as_slice(),
     };
-    let crypto_provider = if profile == Some(ClientHelloProfile::Randomized) {
+    let crypto_provider = if profile.is_some_and(ClientHelloProfile::is_randomized) {
         Arc::new(rustls::crypto::aws_lc_rs::randomized_provider())
     } else {
         Arc::new(rustls::crypto::aws_lc_rs::default_provider())

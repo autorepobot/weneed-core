@@ -133,7 +133,8 @@ fn profile(name: &str) -> Result<Option<ClientHelloProfile>> {
         "chrome" => Some(ClientHelloProfile::Chrome133),
         "firefox" => Some(ClientHelloProfile::Firefox148),
         "safari" => Some(ClientHelloProfile::Safari26_3),
-        "randomized" => Some(ClientHelloProfile::Randomized),
+        "randomized" | "randomizedHardened" => Some(ClientHelloProfile::Randomized),
+        "randomizedStrongShare" => Some(ClientHelloProfile::RandomizedStrongShare),
         "none" => None,
         _ => return Err("profile outside declared scope".into()),
     })
@@ -156,6 +157,9 @@ fn client_config(profile: Option<ClientHelloProfile>) -> Result<ClientConfig> {
         }
         Some(ClientHelloProfile::Randomized) => {
             Some(weneed_config_adapter::BrowserFingerprint::Randomized)
+        }
+        Some(ClientHelloProfile::RandomizedStrongShare) => {
+            Some(weneed_config_adapter::BrowserFingerprint::RandomizedStrongShare)
         }
         None => None,
         Some(_) => return Err("profile outside declared scope".into()),

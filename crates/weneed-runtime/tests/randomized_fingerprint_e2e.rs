@@ -1192,3 +1192,233 @@ fn tls_randomized_dot_doh_and_remote_ruleset_https_loopback() {
 
     let _ = core.shutdown();
 }
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "E2E test verifies REALITY requirePqKeyExchange silent fallback to dest and randomizedStrongShare single-PQ handshake"
+)]
+fn reality_require_pq_key_exchange_silent_fallback_and_randomized_strong_share_e2e() {
+    const ORDINARY_LEAF: &[u8] =
+        include_bytes!("../../weneed-reality-wire/tests/fixtures/ordinary-leaf.der");
+    const ORDINARY_LEAF_KEY: &[u8] =
+        include_bytes!("../../weneed-reality-wire/tests/fixtures/ordinary-leaf-key.pkcs8.der");
+    let priv_key = [0x44u8; 32];
+    let short_id = [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44];
+    let pq_policy = RealityServerPolicy::new(vec!["www.microsoft.com".to_owned()], vec![short_id])
+        .with_require_pq_key_exchange(true);
+    let authenticator = Arc::new(
+        RealityServerAuthenticator::new(&priv_key, pq_policy).expect("authenticator"),
+    );
+    let public_key = authenticator.public_key();
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(ORDINARY_ROOT)).expect("root");
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::randomized_provider());
+    let fallback_verifier: Arc<dyn ServerCertVerifier> =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .build()
+            .expect("verifier");
+
+    // 1. Authentication unit check:
+    //    - X25519-only client (disablePqKeyExchange=true) -> has_x25519_mlkem768_share == false -> Ok(None)
+    //    - RandomizedStrongShare client ([X25519MLKEM768] only) -> has_x25519_mlkem768_share == true -> Ok(Some)
+    let x25519_only_factory = RealityClientConnectionFactory::new(
+        [26, 6, 27],
+        public_key,
+        &short_id,
+        Arc::clone(&provider),
+        Arc::clone(&fallback_verifier),
+        Some(rustls::client::ClientHelloProfile::Randomized),
+    )
+    .expect("x25519 factory")
+    .with_disable_pq_key_exchange(true);
+    let strong_pq_factory = RealityClientConnectionFactory::new(
+        [26, 6, 27],
+        public_key,
+        &short_id,
+        Arc::clone(&provider),
+        Arc::clone(&fallback_verifier),
+        Some(rustls::client::ClientHelloProfile::RandomizedStrongShare),
+    )
+    .expect("strong pq factory");
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock");
+    let wire_x25519 = emit_reality_client_hello(&x25519_only_factory, "www.microsoft.com");
+    let mut acc_x = ClientHelloAccumulator::new(64 * 1024, 32 * 1024).expect("acc");
+    assert_eq!(acc_x.push(&wire_x25519).expect("push"), ClientHelloProgress::Complete);
+    let (parsed_x, _) = acc_x.into_parts().expect("parts");
+    assert!(!parsed_x.has_x25519_mlkem768_share());
+    assert!(
+        authenticator.authenticate_at(&parsed_x, now).expect("auth").is_none(),
+        "requirePqKeyExchange must silently return Ok(None) on X25519-only REALITY client"
+    );
+
+    let wire_pq = emit_reality_client_hello(&strong_pq_factory, "www.microsoft.com");
+    let mut acc_pq = ClientHelloAccumulator::new(64 * 1024, 32 * 1024).expect("acc");
+    assert_eq!(acc_pq.push(&wire_pq).expect("push"), ClientHelloProgress::Complete);
+    let (parsed_pq, _) = acc_pq.into_parts().expect("parts");
+    assert!(parsed_pq.has_x25519_mlkem768_share());
+    assert!(
+        authenticator.authenticate_at(&parsed_pq, now).expect("auth").is_some(),
+        "randomizedStrongShare single [X25519MLKEM768] share must authenticate under requirePqKeyExchange"
+    );
+
+    // 2. Live RealityServerRuntime TCP loopback:
+    //    - Connection 1: X25519-only client silently falls back to dest (no Alert/HRR, receives dest TLS!).
+    //    - Connection 2: randomizedStrongShare client authenticates with 0-HRR and echoes payload.
+    let target_cfg = Arc::new({
+        let mut cfg = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls13")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(ORDINARY_LEAF)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ORDINARY_LEAF_KEY)),
+        )
+        .expect("ordinary leaf cert");
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        cfg
+    });
+    let target_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target addr");
+    let _target = thread::spawn(move || {
+        while let Ok((mut tcp, _)) = target_listener.accept() {
+            let cfg = Arc::clone(&target_cfg);
+            thread::spawn(move || {
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut conn = ServerConnection::new(cfg).expect("server conn");
+                while conn.is_handshaking() {
+                    if conn.wants_read() {
+                        match conn.read_tls(&mut tcp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if conn.process_new_packets().is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    while conn.wants_write() {
+                        if conn.write_tls(&mut tcp).unwrap_or(0) == 0 {
+                            break;
+                        }
+                    }
+                    let _ = tcp.flush();
+                }
+                let mut drain = [0u8; 64];
+                while let Ok(n) = tcp.read(&mut drain) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let cert_tpl = Arc::new(
+        RealityCertificateTemplate::new(REALITY_CERTIFICATE.to_vec(), REALITY_PRIVATE_KEY.to_vec())
+            .expect("cert tpl"),
+    );
+    let srv_deadlines = FlightDeadlinePolicy::new(
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        Duration::from_secs(1),
+        Duration::from_millis(20),
+    )
+    .expect("deadlines");
+    let limits = RuntimeLimits::new(
+        64 * 1024,
+        32 * 1024,
+        FlightLimits::new(256 * 1024, 64, 16 * 1024, 4096).expect("flight limits"),
+    )
+    .expect("limits");
+    let runtime = Arc::new(RealityServerRuntime::new(
+        target_addr,
+        Arc::clone(&authenticator),
+        cert_tpl,
+        srv_deadlines,
+        limits,
+    ));
+
+    let srv_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind srv");
+    let srv_addr = srv_listener.local_addr().expect("srv addr");
+    let rt_handle = Arc::clone(&runtime);
+    let srv_join = thread::spawn(move || {
+        // Conn 1: X25519-only -> transparent fallback to dest (never Authenticated).
+        let (sock1, _) = srv_listener.accept().expect("accept 1");
+        let outcome1 = rt_handle
+            .accept(sock1, CancellationToken::new())
+            .expect("fallback accept");
+        assert!(
+            matches!(outcome1, AcceptedConnection::Fallback(_)),
+            "expected transparent Fallback for X25519-only client under requirePqKeyExchange"
+        );
+        if let AcceptedConnection::Fallback(relay) = outcome1 {
+            let _ = relay.relay();
+        }
+
+        // Conn 2: randomizedStrongShare -> Authenticated + echo.
+        let (sock2, _) = srv_listener.accept().expect("accept 2");
+        let AcceptedConnection::Authenticated(mut session) = rt_handle
+            .accept(sock2, CancellationToken::new())
+            .expect("pq accept")
+        else {
+            panic!("expected Authenticated for randomizedStrongShare PQ client");
+        };
+        let mut buf = [0u8; 10];
+        session.read_exact(&mut buf).expect("read");
+        assert_eq!(&buf, b"strong-pq!");
+        session.write_all(&buf).expect("write");
+        session.flush().expect("flush");
+    });
+
+    let cli_deadlines = RealityClientDeadlinePolicy::new(
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        Duration::from_millis(20),
+    )
+    .expect("cli deadlines");
+
+    // Client 1 (X25519-only): receives dest ordinary TLS fallback cleanly, zero Alert.
+    let x_connector = RealityClientConnector::new(
+        x25519_only_factory,
+        ServerName::try_from("www.microsoft.com").expect("sni").to_owned(),
+        cli_deadlines,
+    );
+    let fb_outcome = x_connector
+        .connect(srv_addr, CancellationToken::new())
+        .expect("fallback handshake to dest must succeed transparently");
+    assert!(
+        matches!(fb_outcome, EstablishedRealityClient::WebPkiFallback(_)),
+        "X25519-only client under requirePqKeyExchange must see WebPkiFallback (dest TLS), got {fb_outcome:?}"
+    );
+    drop(fb_outcome);
+
+    // Client 2 (randomizedStrongShare): authenticates with X25519MLKEM768 (0-HRR) and echoes.
+    let pq_connector = RealityClientConnector::new(
+        strong_pq_factory,
+        ServerName::try_from("www.microsoft.com").expect("sni").to_owned(),
+        cli_deadlines,
+    );
+    let EstablishedRealityClient::RealityAuthenticated(mut stream) = pq_connector
+        .connect(srv_addr, CancellationToken::new())
+        .expect("randomizedStrongShare handshake must succeed")
+    else {
+        panic!("expected RealityAuthenticated");
+    };
+    stream.write_all(b"strong-pq!").expect("write");
+    stream.flush().expect("flush");
+    let mut got = [0u8; 10];
+    stream.read_exact(&mut got).expect("read");
+    assert_eq!(&got, b"strong-pq!");
+    drop(stream);
+
+    srv_join.join().expect("server thread");
+}

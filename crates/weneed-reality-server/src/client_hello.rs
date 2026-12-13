@@ -58,6 +58,7 @@ pub struct ParsedClientHello {
     random: [u8; 32],
     encrypted_session_id: [u8; SESSION_ID_LEN],
     x25519_public_key: [u8; 32],
+    has_x25519_mlkem768_share: bool,
     server_name: String,
 }
 
@@ -66,6 +67,7 @@ impl fmt::Debug for ParsedClientHello {
         f.debug_struct("ParsedClientHello")
             .field("encoded_len", &self.encoded.len())
             .field("server_name", &self.server_name)
+            .field("has_x25519_mlkem768_share", &self.has_x25519_mlkem768_share)
             .field("authentication_material", &"[redacted]")
             .finish_non_exhaustive()
     }
@@ -95,6 +97,13 @@ impl ParsedClientHello {
     #[must_use]
     pub fn x25519_public_key(&self) -> &[u8; 32] {
         &self.x25519_public_key
+    }
+
+    /// Returns whether the first `ClientHello` offered an `X25519MLKEM768`
+    /// (`0x11ec`) `key_share` entry.
+    #[must_use]
+    pub const fn has_x25519_mlkem768_share(&self) -> bool {
+        self.has_x25519_mlkem768_share
     }
 
     #[must_use]
@@ -292,7 +301,7 @@ fn deframe_client_hello(
     }
 }
 
-fn parse_client_hello(encoded: Vec<u8>) -> Result<ParsedClientHello, ClientHelloError> {
+fn validate_client_hello_header(encoded: &[u8]) -> Result<(), ClientHelloError> {
     let Some(&[hs_type, b1, b2, b3]) = encoded.first_chunk::<4>() else {
         return Err(ClientHelloError::InvalidClientHello(
             "message is too short or has the wrong type",
@@ -309,6 +318,22 @@ fn parse_client_hello(encoded: Vec<u8>) -> Result<ParsedClientHello, ClientHello
             "handshake length does not match message",
         ));
     }
+    Ok(())
+}
+
+fn build_canonical_aad(encoded: &[u8], session_offset: usize) -> Result<Vec<u8>, ClientHelloError> {
+    let mut canonical_aad = encoded.to_vec();
+    let session_slot = canonical_aad
+        .get_mut(session_offset..session_offset + SESSION_ID_LEN)
+        .ok_or(ClientHelloError::InvalidClientHello(
+            "invalid session ID offset",
+        ))?;
+    session_slot.fill(0);
+    Ok(canonical_aad)
+}
+
+fn parse_client_hello(encoded: Vec<u8>) -> Result<ParsedClientHello, ClientHelloError> {
+    validate_client_hello_header(&encoded)?;
 
     let mut cursor = 4usize;
     let _legacy_version = read_u16(&encoded, &mut cursor, "missing legacy version")?;
@@ -380,14 +405,9 @@ fn parse_client_hello(encoded: Vec<u8>) -> Result<ParsedClientHello, ClientHello
         ));
     }
 
-    let (server_name, x25519_public_key) = parse_extensions(extensions)?;
-    let mut canonical_aad = encoded.clone();
-    let session_slot = canonical_aad
-        .get_mut(session_offset..session_offset + SESSION_ID_LEN)
-        .ok_or(ClientHelloError::InvalidClientHello(
-            "invalid session ID offset",
-        ))?;
-    session_slot.fill(0);
+    let (server_name, x25519_public_key, has_x25519_mlkem768_share) =
+        parse_extensions(extensions)?;
+    let canonical_aad = build_canonical_aad(&encoded, session_offset)?;
 
     Ok(ParsedClientHello {
         encoded,
@@ -395,11 +415,12 @@ fn parse_client_hello(encoded: Vec<u8>) -> Result<ParsedClientHello, ClientHello
         random,
         encrypted_session_id,
         x25519_public_key,
+        has_x25519_mlkem768_share,
         server_name,
     })
 }
 
-fn parse_extensions(extensions: &[u8]) -> Result<(String, [u8; 32]), ClientHelloError> {
+fn parse_extensions(extensions: &[u8]) -> Result<(String, [u8; 32], bool), ClientHelloError> {
     let mut cursor = 0usize;
     let mut server_name = None;
     let mut ordinary_x25519 = None;
@@ -446,10 +467,11 @@ fn parse_extensions(extensions: &[u8]) -> Result<(String, [u8; 32]), ClientHello
     }
 
     let server_name = server_name.ok_or(ClientHelloError::MissingServerName)?;
+    let has_x25519_mlkem768_share = hybrid_x25519.is_some();
     let x25519_public_key = ordinary_x25519
         .or(hybrid_x25519)
         .ok_or(ClientHelloError::MissingX25519Share)?;
-    Ok((server_name, x25519_public_key))
+    Ok((server_name, x25519_public_key, has_x25519_mlkem768_share))
 }
 
 fn parse_server_name(payload: &[u8]) -> Result<String, ClientHelloError> {

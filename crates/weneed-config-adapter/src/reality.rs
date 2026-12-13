@@ -7,7 +7,7 @@ use serde_json::Value;
 use weneed_routing_core::DnsResolverId;
 use zeroize::Zeroizing;
 
-use crate::fingerprint::parse_browser_fingerprint;
+use crate::fingerprint::parse_native_browser_fingerprint;
 use crate::json::{JsonObject, field_path};
 use crate::{ConfigError, ConfigErrorKind};
 
@@ -199,6 +199,7 @@ pub struct RealityServerPlan {
     detour_index: Option<usize>,
     domain_resolver: Option<DnsResolverId>,
     ktls: crate::tls::KtlsPlan,
+    require_pq_key_exchange: bool,
     details: Box<RealityServerDetails>,
 }
 
@@ -248,6 +249,17 @@ impl RealityServerPlan {
     #[must_use]
     pub const fn ktls(&self) -> crate::tls::KtlsPlan {
         self.ktls
+    }
+
+    #[must_use]
+    pub const fn require_pq_key_exchange(&self) -> bool {
+        self.require_pq_key_exchange
+    }
+
+    #[must_use]
+    pub const fn with_require_pq_key_exchange(mut self, require_pq_key_exchange: bool) -> Self {
+        self.require_pq_key_exchange = require_pq_key_exchange;
+        self
     }
 
     #[must_use]
@@ -368,6 +380,7 @@ impl fmt::Debug for RealityServerPlan {
             .field("detour_index", &self.detour_index)
             .field("domain_resolver", &self.domain_resolver)
             .field("ktls", &self.ktls)
+            .field("require_pq_key_exchange", &self.require_pq_key_exchange)
             .field("key_log_file", &self.details.key_log_file)
             .finish_non_exhaustive()
     }
@@ -562,6 +575,7 @@ fn validate_server(mut raw: RawReality) -> Result<RealityPlan, ConfigError> {
         detour_index: None,
         domain_resolver: None,
         ktls: crate::tls::KtlsPlan::default(),
+        require_pq_key_exchange: false,
         details: Box::new(RealityServerDetails {
             server_names: raw.server_names,
             private_key,
@@ -589,10 +603,14 @@ fn validate_client(raw: RawReality) -> Result<RealityPlan, ConfigError> {
     reject_common_unsupported(&raw)?;
     reject_server_fields(&raw)?;
 
-    let fingerprint = parse_browser_fingerprint(
-        &raw.fingerprint,
-        field_path(&raw.source_path, "fingerprint"),
-    )?;
+    let fingerprint = if raw.fingerprint.is_empty() {
+        None
+    } else {
+        parse_native_browser_fingerprint(
+            &raw.fingerprint,
+            field_path(&raw.source_path, "fingerprint"),
+        )?
+    };
     if raw.server_name.is_empty() {
         return Err(missing_field(&raw.source_path, "serverName"));
     }

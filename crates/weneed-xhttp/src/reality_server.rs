@@ -142,7 +142,8 @@ impl RealityServer {
                     plan.minimum_client_version(),
                     plan.maximum_client_version(),
                 )
-                .with_maximum_time_difference(plan.maximum_time_difference());
+                .with_maximum_time_difference(plan.maximum_time_difference())
+                .with_require_pq_key_exchange(plan.require_pq_key_exchange());
         let authenticator = Arc::new(RealityServerAuthenticator::new(plan.private_key(), policy)?);
         let public_key = authenticator.public_key();
         let certificate_template = if let Some(seed) = plan.mldsa65_seed() {

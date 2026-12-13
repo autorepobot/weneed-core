@@ -132,6 +132,7 @@ impl ConfigBuilder<ServerConfig, WantsServerCert> {
             record_size_limit: None,
             hello_retry_request_cookie: None,
             aes_hardware_override: crate::crypto::current_aes_hardware_override(),
+            key_exchange_preference: super::KeyExchangePreference::OfferedKeyShare,
         }
     }
 }

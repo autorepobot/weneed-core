@@ -552,6 +552,30 @@ pub struct ServerConfig {
 
     /// Optional deterministic override for host AES-GCM hardware detection.
     pub aes_hardware_override: Option<bool>,
+
+    /// Policy controlling TLS 1.3 key-exchange group selection when multiple
+    /// mutually supported groups exist.
+    pub key_exchange_preference: KeyExchangePreference,
+}
+
+/// Policy controlling how a TLS 1.3 server selects a key-exchange group from
+/// the mutually supported intersection `C = S intersect client.supported_groups`
+/// (preserving server order `S`) and offered subset `O = C intersect client.key_shares`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KeyExchangePreference {
+    /// Prefer an already-offered `key_share` (`O[0]`, 0-HRR in server order);
+    /// fall back to `C[0]` (HRR) only when `O` is empty.
+    #[default]
+    OfferedKeyShare,
+    /// Partition mutually supported groups into security tiers:
+    /// Tier 3 (post-quantum hybrid and pure ML-KEM) > Tier 2 (`P-521`, `P-384`)
+    /// > Tier 1 (`X25519`, `P-256`). Within the highest reachable tier in `C`,
+    /// accept an already-offered `key_share` in `O` (0-HRR in server order);
+    /// otherwise trigger HRR to the first group in `C` at that tier.
+    PreferStrongerTier,
+    /// Strictly select `C[0]` in server order, sending HRR if the client did
+    /// not offer a matching `key_share`.
+    ServerOrder,
 }
 
 impl ServerConfig {

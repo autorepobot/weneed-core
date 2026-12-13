@@ -541,7 +541,7 @@ pub(super) fn dns_server_tls(
         && server_extras
             .key_exchange_groups
             .as_deref()
-            .is_some_and(|g| !g.is_empty() && g.iter().all(|k| k.is_pq_hybrid()))
+            .is_some_and(|g| !g.is_empty() && g.iter().all(|k| k.is_pq()))
     {
         return Err(invalid(
             settings.field_path("keyExchangeGroups"),
@@ -810,7 +810,7 @@ fn tls(
             && ov
                 .key_exchange_groups
                 .as_deref()
-                .is_some_and(|g| !g.is_empty() && g.iter().all(|k| k.is_pq_hybrid()))
+                .is_some_and(|g| !g.is_empty() && g.iter().all(|k| k.is_pq()))
         {
             return Err(invalid(
                 &ov.groups_path,
@@ -845,7 +845,7 @@ fn tls(
                 && extras
                     .key_exchange_groups
                     .as_deref()
-                    .is_some_and(|g| !g.is_empty() && g.iter().all(|k| k.is_pq_hybrid()))
+                    .is_some_and(|g| !g.is_empty() && g.iter().all(|k| k.is_pq()))
             {
                 return Err(invalid(
                     settings.field_path("keyExchangeGroups"),
@@ -1225,7 +1225,7 @@ pub(super) fn dns_tls(
         && overrides
             .key_exchange_groups
             .as_deref()
-            .is_some_and(|g| !g.is_empty() && g.iter().all(|k| k.is_pq_hybrid()))
+            .is_some_and(|g| !g.is_empty() && g.iter().all(|k| k.is_pq()))
     {
         return Err(invalid(
             &overrides.groups_path,

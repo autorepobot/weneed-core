@@ -94,7 +94,11 @@ pub(super) fn handle_server_hello(
     // offered on the wire. Check against the latest ClientHello.
     if matches!(
         input.config.client_hello_profile,
-        Some(super::ClientHelloProfile::Golang1_26_8 | super::ClientHelloProfile::Randomized)
+        Some(
+            super::ClientHelloProfile::Golang1_26_8
+                | super::ClientHelloProfile::Randomized
+                | super::ClientHelloProfile::RandomizedStrongShare
+        )
     ) && !input
         .hello
         .offered_key_share_groups

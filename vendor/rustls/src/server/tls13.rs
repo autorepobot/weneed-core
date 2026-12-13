@@ -274,6 +274,7 @@ mod client_hello {
                             .preshared_key_offer
                             .is_some(),
                         suite: self.suite.common.suite,
+                        selected_kx_group: selected_kxg.name(),
                     }),
                     send_tickets: self.send_tickets,
                     extra_exts: self.extra_exts,

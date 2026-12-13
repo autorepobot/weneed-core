@@ -1763,6 +1763,7 @@ pub(super) fn compute_resolver_identity_digest(resolver: &super::NativeDnsResolv
             Some(crate::BrowserFingerprint::Safari26_3) => 3,
             Some(crate::BrowserFingerprint::Golang1_26_8) => 4,
             Some(crate::BrowserFingerprint::Randomized) => 5,
+            Some(crate::BrowserFingerprint::RandomizedStrongShare) => 6,
         });
         match tls.verify_server_names() {
             None => buf.push(0),

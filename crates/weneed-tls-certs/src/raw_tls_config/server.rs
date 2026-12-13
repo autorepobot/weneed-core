@@ -11,6 +11,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use weneed_config_adapter::{
     KtlsPlan, RawTlsServerPlan, ServerCertEntryPlan, ServerEchKeyEntry, ServerEchSource,
+    TlsKeyExchangePreference,
 };
 
 use crate::tls_client_auth::{
@@ -131,14 +132,31 @@ impl rustls::server::ResolvesServerCert for ScopedAddrCertResolver {
     }
 }
 
+/// Non-REALITY ordinary TLS server default key-exchange group list in
+/// cryptographic-strength descending order (hybrid PQ ahead of pure PQ).
+fn default_server_kx_groups(fips: bool) -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = vec![
+        kx_group::SECP384R1MLKEM1024,
+        kx_group::X25519MLKEM768,
+        kx_group::SECP256R1MLKEM768,
+        kx_group::MLKEM1024,
+        kx_group::MLKEM768,
+        kx_group::SECP521R1,
+        kx_group::SECP384R1,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+    ];
+    if fips {
+        groups.retain(|group| group.fips());
+    }
+    groups
+}
+
 fn server_crypto_provider(
     plan: &RawTlsServerPlan,
 ) -> Result<Arc<rustls::crypto::CryptoProvider>, RawTlsConfigError> {
-    let default = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    if plan.key_exchange_groups().is_none() && plan.tls12_cipher_suites().is_none() {
-        return Ok(default);
-    }
-    let mut selected = (*default).clone();
+    let mut selected = rustls::crypto::aws_lc_rs::default_provider();
     if let Some(suites) = plan.tls12_cipher_suites() {
         let needs_legacy = suites.iter().any(|requested| {
             let code = requested.wire_code();
@@ -169,6 +187,8 @@ fn server_crypto_provider(
             ordered.push(impl_group);
         }
         selected.kx_groups = ordered;
+    } else {
+        selected.kx_groups = default_server_kx_groups(selected.fips());
     }
     if let Some(suites) = plan.tls12_cipher_suites() {
         let mut filtered: Vec<rustls::SupportedCipherSuite> = selected
@@ -1457,6 +1477,17 @@ pub fn prepared_server_with_admission(
     }
     config.max_early_data_size = 0;
     config.ignore_client_order = false;
+    config.key_exchange_preference = match plan.key_exchange_preference() {
+        TlsKeyExchangePreference::OfferedKeyShare => {
+            rustls::server::KeyExchangePreference::OfferedKeyShare
+        }
+        TlsKeyExchangePreference::PreferStrongerTier => {
+            rustls::server::KeyExchangePreference::PreferStrongerTier
+        }
+        TlsKeyExchangePreference::ServerOrder => {
+            rustls::server::KeyExchangePreference::ServerOrder
+        }
+    };
     let (watched_ech, inline_ech) = prepare_server_ech(plan, registry.as_ref(), &mut config)?;
     if let Some(key_log_path) = plan.key_log_file() {
         config.key_log =

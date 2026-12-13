@@ -255,8 +255,9 @@ pub use tls::{
     AlpnCapability, ClientEchOuterAlpn, ClientEchPlan, ClientEchSource, KtlsPlan, RawTlsClientPlan,
     RawTlsOptions, RawTlsServerPlan, RemoteTlsTrustExpr, ServerCertEntryPlan, ServerEchKeyEntry,
     ServerEchPlan, ServerEchSource, StaticTlsMaterial, Tls12CipherSuite, TlsClientAuthPlan,
-    TlsClientTrust, TlsKeyExchangeGroup, TlsMaterial, TlsPlan, TlsVersions,
-    decode_ech_config_list_text, decode_server_ech_keys_text, parse_ech_config_list_public_names,
+    TlsClientTrust, TlsKeyExchangeGroup, TlsKeyExchangePreference, TlsMaterial, TlsPlan,
+    TlsVersions, decode_ech_config_list_text, decode_server_ech_keys_text,
+    parse_ech_config_list_public_names,
 };
 pub use trojan::TrojanOutboundPlan;
 pub use vless::{

@@ -238,13 +238,36 @@ fn randomized_preserves_caller_alpn_provider_pointers_and_overrides() {
         None,
         Some(&[Tls12CipherSuite::TlsRsaWithAes128GcmSha256]),
     ).is_err());
-    assert!(provider_with_overrides(
-        &original,
-        Some(BrowserFingerprint::Randomized),
-        false,
-        Some(&[TlsKeyExchangeGroup::SecP384r1MLKEM1024]),
-        None,
-    ).is_err());
+    // All 9 modern groups (including SecP384r1MLKEM1024 and pure ML-KEM) are permitted under randomized profiles.
+    for fp in [
+        BrowserFingerprint::Randomized,
+        BrowserFingerprint::RandomizedStrongShare,
+    ] {
+        assert_eq!(
+            profile(fp),
+            if fp == BrowserFingerprint::Randomized {
+                ClientHelloProfile::Randomized
+            } else {
+                ClientHelloProfile::RandomizedStrongShare
+            }
+        );
+        let with_9 = provider_with_overrides(
+            &original,
+            Some(fp),
+            false,
+            Some(&[
+                TlsKeyExchangeGroup::SecP384r1MLKEM1024,
+                TlsKeyExchangeGroup::Mlkem1024,
+                TlsKeyExchangeGroup::Mlkem768,
+            ]),
+            None,
+        )
+        .expect("randomized profiles must permit all 9 modern groups");
+        let names: Vec<rustls::NamedGroup> = with_9.kx_groups.iter().map(|g| g.name()).collect();
+        assert!(names.contains(&rustls::NamedGroup::secp384r1MLKEM1024));
+        assert!(names.contains(&rustls::NamedGroup::MLKEM1024));
+        assert!(names.contains(&rustls::NamedGroup::MLKEM768));
+    }
     for alpn in [
         vec![],
         vec![b"http/1.1".to_vec()],
@@ -487,8 +510,12 @@ fn tls12_only_fails_closed_for_frozen_fingerprints_and_preserves_randomized_and_
         );
     }
 
-    // Native rustls (None) and Randomized MUST still work on TLS 1.2-only and emit valid TLS 1.2 ClientHello.
-    for fp in [None, Some(BrowserFingerprint::Randomized)] {
+    // Native rustls (None), Randomized, and RandomizedStrongShare MUST still work on TLS 1.2-only.
+    for fp in [
+        None,
+        Some(BrowserFingerprint::Randomized),
+        Some(BrowserFingerprint::RandomizedStrongShare),
+    ] {
         let prov = provider(Arc::clone(&base_provider), fp).unwrap();
         let cfg = build_tls12_cfg(prov);
         let built = Arc::new(
@@ -512,4 +539,321 @@ fn tls12_only_fails_closed_for_frozen_fingerprints_and_preserves_randomized_and_
             );
         }
     }
+}
+
+fn drive_tls_pair(
+    client: &mut rustls::ClientConnection,
+    server: &mut rustls::ServerConnection,
+) {
+    let mut c2s = Vec::new();
+    let mut s2c = Vec::new();
+    for _ in 0..32 {
+        c2s.clear();
+        while client.wants_write() {
+            client.write_tls(&mut c2s).expect("client write_tls");
+        }
+        if !c2s.is_empty() {
+            let mut slice = c2s.as_slice();
+            while !slice.is_empty() {
+                server.read_tls(&mut slice).expect("server read_tls");
+                server.process_new_packets().expect("server process");
+            }
+        }
+        s2c.clear();
+        while server.wants_write() {
+            server.write_tls(&mut s2c).expect("server write_tls");
+        }
+        if !s2c.is_empty() {
+            let mut slice = s2c.as_slice();
+            while !slice.is_empty() {
+                client.read_tls(&mut slice).expect("client read_tls");
+                client.process_new_packets().expect("client process");
+            }
+        }
+        if !client.is_handshaking() && !server.is_handshaking() {
+            return;
+        }
+    }
+    panic!("TLS handshake failed to complete within 32 flights");
+}
+
+fn test_der_to_pem(label: &str, der: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = usize::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(usize::from);
+        let b2 = chunk.get(2).copied().map(usize::from);
+        b64.push(TABLE[b0 >> 2] as char);
+        b64.push(TABLE[((b0 & 0x03) << 4) | (b1.unwrap_or(0) >> 4)] as char);
+        b64.push(b1.map_or('=', |v| {
+            TABLE[((v & 0x0f) << 2) | (b2.unwrap_or(0) >> 6)] as char
+        }));
+        b64.push(b2.map_or('=', |v| TABLE[v & 0x3f] as char));
+    }
+    let mut pem = String::with_capacity(b64.len() + 64);
+    pem.push_str("-----BEGIN ");
+    pem.push_str(label);
+    pem.push_str("-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).expect("ascii"));
+        pem.push('\n');
+    }
+    pem.push_str("-----END ");
+    pem.push_str(label);
+    pem.push_str("-----\n");
+    pem
+}
+
+fn generate_kx_test_identity() -> (String, String, Arc<rustls::RootCertStore>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["kx.example".to_owned()])
+        .expect("generate self-signed cert");
+    let cert_pem = test_der_to_pem("CERTIFICATE", cert.cert.der().as_ref());
+    let key_pem = test_der_to_pem("PRIVATE KEY", &cert.signing_key.serialize_der());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).expect("add root");
+    (cert_pem, key_pem, Arc::new(roots))
+}
+
+fn parse_kx_server_plan(settings: &serde_json::Value) -> weneed_config_adapter::RawTlsServerPlan {
+    let doc = serde_json::json!({
+        "general": {"schema": {"major": 1, "minor": 0}},
+        "inbound": [{
+            "tag": "vless-in",
+            "protocol": "vless",
+            "listen": {"address": "127.0.0.1", "port": 1443},
+            "security": {"type": "tls", "settings": settings},
+            "settings": {"users": [{"uuid": "11111111-2222-3333-4444-555555555555"}]}
+        }],
+        "outbound": [{"tag": "direct", "protocol": "direct"}],
+        "route": {"final": "direct"}
+    });
+    let parsed = weneed_config_adapter::parse_native_config_json(&doc.to_string())
+        .expect("parse server config");
+    let weneed_config_adapter::StreamSecurityPlan::Tls(tls) =
+        parsed.inbounds()[0].stream().expect("stream").security()
+    else {
+        panic!("expected TLS inbound");
+    };
+    tls.raw_server().expect("raw server plan").clone()
+}
+
+fn run_kx_handshake(
+    srv: Arc<rustls::ServerConfig>,
+    roots: &Arc<rustls::RootCertStore>,
+    client_groups: &[rustls::NamedGroup],
+    tls12_only: bool,
+) -> (rustls::NamedGroup, rustls::HandshakeKind) {
+    let mut cli_prov = rustls::crypto::aws_lc_rs::default_provider();
+    cli_prov.kx_groups = client_groups
+        .iter()
+        .map(|&g| aws_kx_group_for_name(g).expect("kx group"))
+        .collect();
+    let versions: &[&rustls::SupportedProtocolVersion] = if tls12_only {
+        &[&rustls::version::TLS12]
+    } else {
+        &[&rustls::version::TLS13]
+    };
+    let cli_cfg = Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(cli_prov))
+            .with_protocol_versions(versions)
+            .expect("client versions")
+            .with_root_certificates(Arc::clone(roots))
+            .with_no_client_auth(),
+    );
+    let mut cli = rustls::ClientConnection::new(
+        cli_cfg,
+        rustls::pki_types::ServerName::try_from("kx.example").expect("sni"),
+    )
+    .expect("client conn");
+    let mut srv_conn = rustls::ServerConnection::new(srv).expect("server conn");
+    drive_tls_pair(&mut cli, &mut srv_conn);
+    (
+        srv_conn
+            .negotiated_key_exchange_group()
+            .expect("kx group")
+            .name(),
+        cli.handshake_kind().expect("handshake kind"),
+    )
+}
+
+#[test]
+fn server_default_nine_groups_decoupled_from_client_and_pure_mlkem_tls12_handshakes() {
+    let client_default_names: Vec<rustls::NamedGroup> = rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS
+        .iter()
+        .map(|g| g.name())
+        .collect();
+    assert_eq!(
+        client_default_names,
+        vec![
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::X25519,
+            rustls::NamedGroup::secp256r1,
+            rustls::NamedGroup::secp384r1,
+        ]
+    );
+
+    let (cert_pem, key_pem, roots) = generate_kx_test_identity();
+    let default_plan = parse_kx_server_plan(&serde_json::json!({
+        "certificates": [{"cert": cert_pem, "key": key_pem}]
+    }));
+    let default_srv = crate::raw_tls_config::prepared_server(&default_plan).expect("prepared server");
+    let server_default_names: Vec<rustls::NamedGroup> = default_srv
+        .crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|g| g.name())
+        .collect();
+    assert_eq!(
+        server_default_names,
+        vec![
+            rustls::NamedGroup::secp384r1MLKEM1024,
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::secp256r1MLKEM768,
+            rustls::NamedGroup::MLKEM1024,
+            rustls::NamedGroup::MLKEM768,
+            rustls::NamedGroup::secp521r1,
+            rustls::NamedGroup::secp384r1,
+            rustls::NamedGroup::X25519,
+            rustls::NamedGroup::secp256r1,
+        ]
+    );
+    assert_eq!(
+        default_srv.key_exchange_preference,
+        rustls::server::KeyExchangePreference::OfferedKeyShare
+    );
+
+    for pure_mlkem in [rustls::NamedGroup::MLKEM1024, rustls::NamedGroup::MLKEM768] {
+        assert_eq!(
+            run_kx_handshake(Arc::clone(&default_srv), &roots, &[pure_mlkem], false),
+            (pure_mlkem, rustls::HandshakeKind::Full)
+        );
+    }
+
+    let tls12_srv = crate::raw_tls_config::prepared_server(&parse_kx_server_plan(
+        &serde_json::json!({
+            "minVersion": "1.2",
+            "maxVersion": "1.2",
+            "certificates": [{"cert": cert_pem, "key": key_pem}]
+        }),
+    ))
+    .expect("tls12 server");
+    assert_eq!(
+        run_kx_handshake(
+            tls12_srv,
+            &roots,
+            &[
+                rustls::NamedGroup::X25519,
+                rustls::NamedGroup::secp256r1,
+                rustls::NamedGroup::secp521r1,
+            ],
+            true,
+        ),
+        (rustls::NamedGroup::secp521r1, rustls::HandshakeKind::Full)
+    );
+}
+
+#[test]
+fn server_key_exchange_preference_matrix_live_handshakes() {
+    let (cert_pem, key_pem, roots) = generate_kx_test_identity();
+    let default_srv = crate::raw_tls_config::prepared_server(&parse_kx_server_plan(
+        &serde_json::json!({
+            "certificates": [{"cert": cert_pem, "key": key_pem}]
+        }),
+    ))
+    .expect("default server");
+    let tier_srv = crate::raw_tls_config::prepared_server(&parse_kx_server_plan(
+        &serde_json::json!({
+            "keyExchangePreference": "preferStrongerTier",
+            "certificates": [{"cert": cert_pem, "key": key_pem}]
+        }),
+    ))
+    .expect("preferStrongerTier server");
+    let order_srv = crate::raw_tls_config::prepared_server(&parse_kx_server_plan(
+        &serde_json::json!({
+            "keyExchangePreference": "serverOrder",
+            "certificates": [{"cert": cert_pem, "key": key_pem}]
+        }),
+    ))
+    .expect("serverOrder server");
+
+    // OfferedKeyShare (default): 0-HRR on offered P-384 even when PQ is supported.
+    assert_eq!(
+        run_kx_handshake(
+            Arc::clone(&default_srv),
+            &roots,
+            &[rustls::NamedGroup::secp384r1, rustls::NamedGroup::X25519MLKEM768],
+            false,
+        ),
+        (rustls::NamedGroup::secp384r1, rustls::HandshakeKind::Full)
+    );
+    // PreferStrongerTier: same Tier 3 stays 0-HRR.
+    assert_eq!(
+        run_kx_handshake(
+            Arc::clone(&tier_srv),
+            &roots,
+            &[
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::secp384r1MLKEM1024,
+            ],
+            false,
+        ),
+        (rustls::NamedGroup::X25519MLKEM768, rustls::HandshakeKind::Full)
+    );
+    // PreferStrongerTier: Tier 2 offered while Tier 3 supported -> HRR upgrade to PQ.
+    assert_eq!(
+        run_kx_handshake(
+            Arc::clone(&tier_srv),
+            &roots,
+            &[rustls::NamedGroup::secp384r1, rustls::NamedGroup::X25519MLKEM768],
+            false,
+        ),
+        (
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::HandshakeKind::FullWithHelloRetryRequest
+        )
+    );
+    // PreferStrongerTier: same Tier 2 (P-384 offered, P-521 also supported) -> 0-HRR P-384.
+    assert_eq!(
+        run_kx_handshake(
+            Arc::clone(&tier_srv),
+            &roots,
+            &[rustls::NamedGroup::secp384r1, rustls::NamedGroup::secp521r1],
+            false,
+        ),
+        (rustls::NamedGroup::secp384r1, rustls::HandshakeKind::Full)
+    );
+    // PreferStrongerTier: Tier 1 offered while Tier 2 supported -> HRR upgrade to P-521.
+    assert_eq!(
+        run_kx_handshake(
+            Arc::clone(&tier_srv),
+            &roots,
+            &[
+                rustls::NamedGroup::X25519,
+                rustls::NamedGroup::secp384r1,
+                rustls::NamedGroup::secp521r1,
+            ],
+            false,
+        ),
+        (
+            rustls::NamedGroup::secp521r1,
+            rustls::HandshakeKind::FullWithHelloRetryRequest
+        )
+    );
+    // ServerOrder: strictly picks C[0] in server order (SecP384r1MLKEM1024 via HRR).
+    assert_eq!(
+        run_kx_handshake(
+            order_srv,
+            &roots,
+            &[
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::secp384r1MLKEM1024,
+            ],
+            false,
+        ),
+        (
+            rustls::NamedGroup::secp384r1MLKEM1024,
+            rustls::HandshakeKind::FullWithHelloRetryRequest
+        )
+    );
 }

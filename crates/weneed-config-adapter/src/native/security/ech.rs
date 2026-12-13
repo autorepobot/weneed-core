@@ -20,7 +20,8 @@ use crate::tls::{
 };
 use crate::{
     BrowserFingerprint, ConfigError, ConfigWarning, StreamSecurityPlan, Tls12CipherSuite,
-    TlsKeyExchangeGroup, TlsVersions, decode_ech_config_list_text, decode_server_ech_keys_text,
+    TlsKeyExchangeGroup, TlsKeyExchangePreference, TlsVersions, decode_ech_config_list_text,
+    decode_server_ech_keys_text,
 };
 
 const MAX_ECH_CONFIG_FILE_BYTES: usize = 256 * 1024;
@@ -133,7 +134,7 @@ pub(in crate::native) fn parse_client_hello_overrides(
     if disable_pq_key_exchange
         && key_exchange_groups
             .as_deref()
-            .is_some_and(|groups| groups.iter().any(|g| g.is_pq_hybrid()))
+            .is_some_and(|groups| groups.iter().any(|g| g.is_pq()))
     {
         return Err(invalid(
             &disable_pq_path,
@@ -219,6 +220,7 @@ pub(in crate::native) fn parse_key_log_file(
 pub(in crate::native) struct ServerTlsExtras {
     pub(in crate::native) reject_unknown_sni: bool,
     pub(in crate::native) key_exchange_groups: Option<Box<[TlsKeyExchangeGroup]>>,
+    pub(in crate::native) key_exchange_preference: TlsKeyExchangePreference,
     pub(in crate::native) tls12_cipher_suites: Option<Box<[Tls12CipherSuite]>>,
     pub(in crate::native) ech: Option<ServerEchPlan>,
     pub(in crate::native) ktls: KtlsPlan,
@@ -228,7 +230,11 @@ pub(in crate::native) struct ServerTlsExtras {
 impl ServerTlsExtras {
     pub(in crate::native) fn apply_to(self, plan: crate::TlsPlan) -> crate::TlsPlan {
         plan.with_reject_unknown_sni(self.reject_unknown_sni)
-            .with_server_crypto_overrides(self.key_exchange_groups, self.tls12_cipher_suites)
+            .with_server_crypto_overrides(
+                self.key_exchange_groups,
+                self.tls12_cipher_suites,
+                self.key_exchange_preference,
+            )
             .with_server_ech(self.ech)
             .with_server_ktls(self.ktls)
             .with_server_key_log_file(self.key_log_file)
@@ -244,6 +250,22 @@ pub(in crate::native) fn parse_server_tls_common_extras(
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<ServerTlsExtras, ConfigError> {
     let reject_unknown_sni = optional_bool(settings, "rejectUnknownSni")?.unwrap_or(false);
+    let pref_path = settings.field_path("keyExchangePreference");
+    let (key_exchange_preference, pref_explicit) = match optional_string(
+        settings,
+        "keyExchangePreference",
+    )? {
+        Some(token) => {
+            let parsed = TlsKeyExchangePreference::parse(&token).ok_or_else(|| {
+                invalid(
+                    &pref_path,
+                    "keyExchangePreference must be \"offeredKeyShare\", \"preferStrongerTier\", or \"serverOrder\"",
+                )
+            })?;
+            (parsed, true)
+        }
+        None => (TlsKeyExchangePreference::OfferedKeyShare, false),
+    };
     let (key_exchange_groups, tls12_cipher_suites, groups_path, suites_path) =
         parse_crypto_override_arrays(settings)?;
     let mut overrides = ClientHelloOverrideFields {
@@ -259,12 +281,34 @@ pub(in crate::native) fn parse_server_tls_common_extras(
         &mut overrides,
         warnings,
     )?;
+    if *versions == TlsVersions::Tls12
+        && pref_explicit
+        && key_exchange_preference != TlsKeyExchangePreference::OfferedKeyShare
+    {
+        warnings.push(ConfigWarning {
+            path: pref_path.clone(),
+            message: "keyExchangePreference has no effect when maxVersion is \"1.2\" (TLS 1.2 always selects the first mutually supported group in server order)".into(),
+        });
+    }
+    if key_exchange_preference == TlsKeyExchangePreference::PreferStrongerTier
+        && let Some(groups) = overrides.key_exchange_groups.as_deref()
+        && !groups.is_empty()
+    {
+        let first_tier = groups[0].security_tier();
+        if groups.iter().all(|g| g.security_tier() == first_tier) {
+            warnings.push(ConfigWarning {
+                path: pref_path,
+                message: "keyExchangePreference \"preferStrongerTier\" behaves identically to \"offeredKeyShare\" when keyExchangeGroups only contains a single security tier".into(),
+            });
+        }
+    }
     let ech = parse_server_ech(settings, *versions, directory, warnings)?;
     let ktls = parse_ktls(settings, false, is_pure_udp_or_unix, warnings)?;
     let key_log_file = parse_key_log_file(settings, directory, warnings)?;
     Ok(ServerTlsExtras {
         reject_unknown_sni,
         key_exchange_groups: overrides.key_exchange_groups,
+        key_exchange_preference,
         tls12_cipher_suites: overrides.tls12_cipher_suites,
         ech,
         ktls,
@@ -277,21 +321,36 @@ pub(in crate::native) fn warn_pq_vision_bypass(
     path: String,
     warnings: &mut Vec<ConfigWarning>,
 ) {
-    let StreamSecurityPlan::Tls(tls) = security else {
-        return;
-    };
-    let groups = tls
-        .raw_server()
-        .and_then(|s| s.key_exchange_groups())
-        .or_else(|| tls.raw_client().and_then(|c| c.key_exchange_groups()));
-    if let Some(groups) = groups
-        && !groups.is_empty()
-        && groups.iter().all(|g| g.is_pq_hybrid())
-    {
-        warnings.push(ConfigWarning {
-            path,
-            message: "high severity: TLS pure post-quantum keyExchangeGroups combined with flow \"vision\" causes inner TLS 1.3 traffic to bypass outer PQ encryption after 0x02 direct splice".into(),
-        });
+    match security {
+        StreamSecurityPlan::Tls(tls) => {
+            let groups = tls
+                .raw_server()
+                .and_then(|s| s.key_exchange_groups())
+                .or_else(|| tls.raw_client().and_then(|c| c.key_exchange_groups()));
+            if let Some(groups) = groups
+                && !groups.is_empty()
+                && groups.iter().all(|g| g.is_pq())
+            {
+                warnings.push(ConfigWarning {
+                    path,
+                    message: "high severity: TLS pure post-quantum keyExchangeGroups combined with flow \"vision\" causes inner TLS 1.3 traffic to bypass outer PQ encryption after 0x02 direct splice".into(),
+                });
+            }
+        }
+        StreamSecurityPlan::Reality(crate::RealityPlan::Server(server))
+            if server.require_pq_key_exchange() =>
+        {
+            let reality_path = path
+                .strip_suffix("keyExchangeGroups")
+                .map_or(path.clone(), |prefix| {
+                    format!("{prefix}requirePqKeyExchange")
+                });
+            warnings.push(ConfigWarning {
+                path: reality_path,
+                message: "high severity: REALITY requirePqKeyExchange combined with flow \"vision\" causes inner TLS 1.3 traffic to bypass outer PQ encryption after 0x02 direct splice".into(),
+            });
+        }
+        StreamSecurityPlan::None | StreamSecurityPlan::Reality(_) => {}
     }
 }
 
@@ -396,8 +455,8 @@ pub(in crate::native) fn validate_and_finalize_client_hello_overrides(
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<(), ConfigError> {
     if let Some(groups) = overrides.key_exchange_groups.as_deref() {
-        let any_pq = groups.iter().any(|g| g.is_pq_hybrid());
-        let all_pq = groups.iter().all(|g| g.is_pq_hybrid());
+        let any_pq = groups.iter().any(|g| g.is_pq());
+        let all_pq = groups.iter().all(|g| g.is_pq());
         if any_pq && *versions == TlsVersions::Tls12 {
             return Err(invalid(
                 &overrides.groups_path,
@@ -436,18 +495,29 @@ pub(in crate::native) fn validate_and_warn_fingerprint_override(
             BrowserFingerprint::Firefox148 => "TLS fingerprint \"firefox\" requires TLS 1.3 support and cannot be combined with maxVersion \"1.2\" (use \"rustls\" or \"randomized\")",
             BrowserFingerprint::Safari26_3 => "TLS fingerprint \"safari\" requires TLS 1.3 support and cannot be combined with maxVersion \"1.2\" (use \"rustls\" or \"randomized\")",
             BrowserFingerprint::Golang1_26_8 => "TLS fingerprint \"golang\" requires TLS 1.3 support and cannot be combined with maxVersion \"1.2\" (use \"rustls\" or \"randomized\")",
-            BrowserFingerprint::Randomized => unreachable!("randomized supports TLS 1.2"),
+            BrowserFingerprint::Randomized | BrowserFingerprint::RandomizedStrongShare => {
+                "randomized fingerprints support TLS 1.2"
+            }
         };
         return Err(invalid(fingerprint_path, msg));
     }
-    if fp == BrowserFingerprint::Randomized {
-        if let Some(groups) = overrides.key_exchange_groups.as_deref()
-            && groups.iter().any(|g| !g.is_randomized_modern_pool())
-        {
-            return Err(invalid(
-                &overrides.groups_path,
-                "randomized fingerprint only permits modern ECDHE (X25519/P-256/P-384/P-521) and X25519MLKEM768/SecP256r1MLKEM768 keyExchangeGroups",
-            ));
+    if fp.is_randomized() {
+        if let Some(groups) = overrides.key_exchange_groups.as_deref() {
+            if groups.iter().any(|g| !g.is_randomized_modern_pool()) {
+                return Err(invalid(
+                    &overrides.groups_path,
+                    "randomized fingerprint only permits the nine modern negotiable keyExchangeGroups",
+                ));
+            }
+            if fp == BrowserFingerprint::RandomizedStrongShare
+                && versions != TlsVersions::Tls12
+                && !groups.iter().any(|g| g.is_strong_tls13_group())
+            {
+                return Err(invalid(
+                    &overrides.groups_path,
+                    "randomizedStrongShare with TLS 1.3 requires at least one >= P-384 or PQ keyExchangeGroups entry",
+                ));
+            }
         }
         if let Some(suites) = overrides.tls12_cipher_suites.as_deref()
             && suites.iter().any(|s| !s.is_modern_ecdhe_aead())
@@ -474,6 +544,7 @@ pub(in crate::native) fn native_fingerprint_name(fp: BrowserFingerprint) -> &'st
         BrowserFingerprint::Firefox148 => "firefox",
         BrowserFingerprint::Safari26_3 => "safari",
         BrowserFingerprint::Randomized => "randomized",
+        BrowserFingerprint::RandomizedStrongShare => "randomizedStrongShare",
     }
 }
 
@@ -563,7 +634,8 @@ pub(in crate::native) fn parse_client_ech(
             BrowserFingerprint::Chrome133
             | BrowserFingerprint::Firefox148
             | BrowserFingerprint::Golang1_26_8
-            | BrowserFingerprint::Randomized,
+            | BrowserFingerprint::Randomized
+            | BrowserFingerprint::RandomizedStrongShare,
         ) => {}
     }
 

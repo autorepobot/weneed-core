@@ -201,17 +201,22 @@ pub fn golang_1_26_8_provider() -> Result<CryptoProvider, Error> {
     Ok(provider)
 }
 
-/// An AWS-LC `CryptoProvider` exposing only the pure-modern ECDHE and PQ-hybrid
-/// key-exchange groups and modern AEAD cipher suites used by
-/// [`crate::client::ClientHelloProfile::Randomized`] (no legacy/CBC suites).
+/// An AWS-LC `CryptoProvider` exposing all nine modern negotiable key-exchange
+/// groups (hybrid PQ, pure ML-KEM, and modern ECDHE) and modern AEAD cipher
+/// suites used by [`crate::client::ClientHelloProfile::Randomized`] and
+/// [`crate::client::ClientHelloProfile::RandomizedStrongShare`] (no legacy/CBC
+/// suites).
 pub fn randomized_provider() -> CryptoProvider {
     let mut kx_groups = alloc::vec![
+        kx_group::SECP384R1MLKEM1024,
         kx_group::X25519MLKEM768,
         kx_group::SECP256R1MLKEM768,
+        kx_group::MLKEM1024,
+        kx_group::MLKEM768,
+        kx_group::SECP521R1,
+        kx_group::SECP384R1,
         kx_group::X25519,
         kx_group::SECP256R1,
-        kx_group::SECP384R1,
-        kx_group::SECP521R1,
     ];
     if fips() {
         kx_groups.retain(|group| group.fips());

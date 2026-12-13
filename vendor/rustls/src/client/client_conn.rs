@@ -135,13 +135,27 @@ pub enum ClientHelloProfile {
     /// default GODEBUG, first full handshake without a session cache or ECH.
     /// Cipher preference follows Go's native AES/GCM hardware predicate.
     Golang1_26_8,
-    /// Per-connection CSPRNG-randomized TCP ClientHello policy (`C 223`).
+    /// Per-connection CSPRNG-randomized TCP ClientHello policy.
     ///
     /// Samples and shuffles only backend-supported cipher suites, signature
     /// schemes, named groups, and certificate compression algorithms while
-    /// preserving the caller's ALPN and protocol versions and enforcing
-    /// single-source `KeyShare ⊆ effectiveSupportedGroups` derivation.
+    /// preserving the caller's ALPN and protocol versions, enforcing
+    /// single-source `KeyShare subset of effectiveSupportedGroups` derivation, and
+    /// keeping `key_share[0]` strictly stronger than P-256 with a universal
+    /// classical fallback share.
     Randomized,
+    /// Per-connection CSPRNG-randomized TCP ClientHello policy with strictly
+    /// strong initial `key_share` entries (`>= P-384` for ordinary TLS;
+    /// single `[X25519MLKEM768]` for REALITY).
+    RandomizedStrongShare,
+}
+
+impl ClientHelloProfile {
+    /// Returns `true` for the randomized ClientHello profiles
+    /// ([`Self::Randomized`] and [`Self::RandomizedStrongShare`]).
+    pub const fn is_randomized(self) -> bool {
+        matches!(self, Self::Randomized | Self::RandomizedStrongShare)
+    }
 }
 
 /// A trait for the ability to store client session data, so that sessions
@@ -487,14 +501,18 @@ impl ClientConfig {
         self.client_hello_profile = Some(profile);
         self.alpn_protocols = match profile {
             ClientHelloProfile::Golang1_26_8 => Vec::new(),
-            ClientHelloProfile::Randomized => self.alpn_protocols,
+            ClientHelloProfile::Randomized | ClientHelloProfile::RandomizedStrongShare => {
+                self.alpn_protocols
+            }
             _ => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         };
         // Enabling profile-only decompressors must not change the default
         // ClientHello of configurations that have no browser profile.
         #[cfg(feature = "browser-profiles")]
         match profile {
-            ClientHelloProfile::Firefox148 | ClientHelloProfile::Randomized => {
+            ClientHelloProfile::Firefox148
+            | ClientHelloProfile::Randomized
+            | ClientHelloProfile::RandomizedStrongShare => {
                 self.cert_decompressors = vec![compress::ZLIB_DECOMPRESSOR];
                 #[cfg(feature = "brotli")]
                 self.cert_decompressors.push(compress::BROTLI_DECOMPRESSOR);

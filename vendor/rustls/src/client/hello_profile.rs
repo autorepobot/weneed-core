@@ -29,6 +29,9 @@ use crate::msgs::handshake::{
     PskKeyExchangeModes, SupportedEcPointFormats,
 };
 
+#[path = "hello_profile_randomized.rs"]
+mod randomized;
+
 const CHROME_ECH_PAYLOAD_LENGTHS: [usize; 4] = [144, 176, 208, 240];
 
 /// ALPS (`0x44cd`) body advertising `["h2"]`, as sent by Chrome 133 / uTLS.
@@ -134,49 +137,6 @@ impl EchInnerPolicy {
     }
 }
 
-const RANDOMIZED_TLS13_SUITES: [CipherSuite; 3] = [
-    CipherSuite::TLS13_AES_128_GCM_SHA256,
-    CipherSuite::TLS13_AES_256_GCM_SHA384,
-    CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
-];
-
-const RANDOMIZED_TLS12_ECDSA_AEAD: [u16; 3] = [0xc02b, 0xc02c, 0xcca9];
-const RANDOMIZED_TLS12_RSA_AEAD: [u16; 3] = [0xc02f, 0xc030, 0xcca8];
-
-const RANDOMIZED_MODERN_PQ_GROUPS: [NamedGroup; 2] = [
-    NamedGroup::X25519MLKEM768,
-    NamedGroup::secp256r1MLKEM768,
-];
-const RANDOMIZED_MODERN_ECDHE_GROUPS: [NamedGroup; 4] = [
-    NamedGroup::X25519,
-    NamedGroup::secp256r1,
-    NamedGroup::secp384r1,
-    NamedGroup::secp521r1,
-];
-
-const RANDOMIZED_CORE_SIG_SCHEMES: [SignatureScheme; 7] = [
-    SignatureScheme::ECDSA_NISTP256_SHA256,
-    SignatureScheme::ECDSA_NISTP384_SHA384,
-    SignatureScheme::RSA_PSS_SHA256,
-    SignatureScheme::RSA_PSS_SHA384,
-    SignatureScheme::RSA_PSS_SHA512,
-    SignatureScheme::ED25519,
-    SignatureScheme::RSA_PKCS1_SHA256,
-];
-
-const RANDOMIZED_MODERN_SIG_SCHEMES: [SignatureScheme; 10] = [
-    SignatureScheme::ECDSA_NISTP256_SHA256,
-    SignatureScheme::ECDSA_NISTP384_SHA384,
-    SignatureScheme::ECDSA_NISTP521_SHA512,
-    SignatureScheme::RSA_PSS_SHA256,
-    SignatureScheme::RSA_PSS_SHA384,
-    SignatureScheme::RSA_PSS_SHA512,
-    SignatureScheme::ED25519,
-    SignatureScheme::RSA_PKCS1_SHA256,
-    SignatureScheme::RSA_PKCS1_SHA384,
-    SignatureScheme::RSA_PKCS1_SHA512,
-];
-
 pub(super) struct ClientHelloProfileState {
     profile: ClientHelloProfile,
     is_quic: bool,
@@ -223,8 +183,9 @@ impl ClientHelloProfileState {
         if is_quic && profile == ClientHelloProfile::Chrome133 {
             return build_chrome_quic_state(config, extra_exts, random, real_ech);
         }
-        if profile == ClientHelloProfile::Randomized {
-            return build_randomized_state(
+        if profile.is_randomized() {
+            return randomized::build_randomized_state(
+                profile,
                 config,
                 random,
                 resuming_tls13_suite,
@@ -312,7 +273,8 @@ impl ClientHelloProfileState {
             | ClientHelloProfile::Firefox148
             | ClientHelloProfile::Safari26_3
             | ClientHelloProfile::Golang1_26_8
-            | ClientHelloProfile::Randomized => None,
+            | ClientHelloProfile::Randomized
+            | ClientHelloProfile::RandomizedStrongShare => None,
         };
         let mut state = Self {
             profile,
@@ -401,7 +363,7 @@ impl ClientHelloProfileState {
             &real_groups,
             is_reality,
             self.profile == ClientHelloProfile::Firefox148,
-            !is_pq_hybrid_group(real_groups[0]) && real_groups.len() >= 2 && self.profile == ClientHelloProfile::Firefox148,
+            !is_pq_group(real_groups[0]) && real_groups.len() >= 2 && self.profile == ClientHelloProfile::Firefox148,
             protocol,
         )?;
         self.preferred_initial_group = Some(derived.preferred_initial);
@@ -521,7 +483,7 @@ impl ClientHelloProfileState {
         if self.is_quic && self.profile == ClientHelloProfile::Chrome133 {
             return self.apply_chrome_quic_extensions(exts, initial_hello);
         }
-        if self.profile == ClientHelloProfile::Randomized {
+        if self.profile.is_randomized() {
             return self.apply_randomized_extensions(exts, initial_hello, retry_changes_group);
         }
         if self.profile == ClientHelloProfile::Golang1_26_8 {
@@ -732,19 +694,21 @@ impl ClientHelloProfileState {
                 alps: EchInnerAlps::None,
                 tls13_only_inner_cipher_suites: false,
             },
-            // Randomized under ECH is TLS 1.3 only on both sides; identical
-            // extensions are compressed and ALPS keeps its per-hello h2 gate.
-            ClientHelloProfile::Randomized => EchInnerPolicy {
-                ech_marker_first: false,
-                compress_go_block_only: false,
-                inner_supported_versions: None,
-                alps: if self.randomized_include_alps && self.supports_tls13 {
-                    EchInnerAlps::H2(ALPS_H2.to_vec())
-                } else {
-                    EchInnerAlps::None
-                },
-                tls13_only_inner_cipher_suites: true,
-            },
+            // Randomized profiles under ECH are TLS 1.3 only on both sides;
+            // identical extensions are compressed and ALPS keeps its per-hello h2 gate.
+            ClientHelloProfile::Randomized | ClientHelloProfile::RandomizedStrongShare => {
+                EchInnerPolicy {
+                    ech_marker_first: false,
+                    compress_go_block_only: false,
+                    inner_supported_versions: None,
+                    alps: if self.randomized_include_alps && self.supports_tls13 {
+                        EchInnerAlps::H2(ALPS_H2.to_vec())
+                    } else {
+                        EchInnerAlps::None
+                    },
+                    tls13_only_inner_cipher_suites: true,
+                }
+            }
             ClientHelloProfile::Safari26_3 => EchInnerPolicy {
                 ech_marker_first: false,
                 compress_go_block_only: false,
@@ -848,11 +812,19 @@ impl ClientHelloProfileState {
 
     fn base_cipher_suites(&self) -> Vec<CipherSuite> {
         if self.is_quic && self.profile == ClientHelloProfile::Chrome133 {
-            return vec![
-                CipherSuite::TLS13_AES_128_GCM_SHA256,
-                CipherSuite::TLS13_AES_256_GCM_SHA384,
-                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
-            ];
+            return if self.go_aes_gcm_preferred {
+                vec![
+                    CipherSuite::TLS13_AES_128_GCM_SHA256,
+                    CipherSuite::TLS13_AES_256_GCM_SHA384,
+                    CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                ]
+            } else {
+                vec![
+                    CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                    CipherSuite::TLS13_AES_128_GCM_SHA256,
+                    CipherSuite::TLS13_AES_256_GCM_SHA384,
+                ]
+            };
         }
         if self.profile == ClientHelloProfile::Golang1_26_8 {
             return go_cipher_suites(self.go_aes_gcm_preferred);
@@ -971,75 +943,7 @@ struct DerivedKeyShares {
     additional_key_shares: Vec<Box<dyn ActiveKeyExchange>>,
 }
 
-struct CsprngStream<'a> {
-    random: &'a dyn SecureRandom,
-    buf: [u8; 64],
-    pos: usize,
-}
-
-impl<'a> CsprngStream<'a> {
-    fn new(random: &'a dyn SecureRandom) -> Result<Self, Error> {
-        let mut buf = [0u8; 64];
-        random.fill(&mut buf)?;
-        Ok(Self {
-            random,
-            buf,
-            pos: 0,
-        })
-    }
-
-    fn next_byte(&mut self) -> Result<u8, Error> {
-        if self.pos >= self.buf.len() {
-            self.random.fill(&mut self.buf)?;
-            self.pos = 0;
-        }
-        let b = self.buf[self.pos];
-        self.pos += 1;
-        Ok(b)
-    }
-
-    fn next_u16(&mut self) -> Result<u16, Error> {
-        let lo = self.next_byte()?;
-        let hi = self.next_byte()?;
-        Ok(u16::from_le_bytes([lo, hi]))
-    }
-
-    fn uniform_usize(&mut self, upper: usize) -> Result<usize, Error> {
-        if upper <= 1 {
-            return Ok(0);
-        }
-        if upper <= 256 {
-            let limit = 256 - (256 % upper);
-            loop {
-                let b = usize::from(self.next_byte()?);
-                if b < limit {
-                    return Ok(b % upper);
-                }
-            }
-        }
-        let limit = 65536 - (65536 % upper);
-        loop {
-            let v = usize::from(self.next_u16()?);
-            if v < limit {
-                return Ok(v % upper);
-            }
-        }
-    }
-
-    fn bool_pct(&mut self, percent: u8) -> Result<bool, Error> {
-        Ok(self.uniform_usize(100)? < usize::from(percent))
-    }
-
-    fn shuffle<T>(&mut self, values: &mut [T]) -> Result<(), Error> {
-        for index in (1..values.len()).rev() {
-            let swap_with = self.uniform_usize(index + 1)?;
-            values.swap(index, swap_with);
-        }
-        Ok(())
-    }
-}
-
-fn is_pq_hybrid_group(group: NamedGroup) -> bool {
+fn is_pq_group(group: NamedGroup) -> bool {
     matches!(
         group,
         NamedGroup::X25519MLKEM768
@@ -1049,15 +953,6 @@ fn is_pq_hybrid_group(group: NamedGroup) -> bool {
             | NamedGroup::MLKEM768
             | NamedGroup::MLKEM1024
     )
-}
-
-fn is_randomized_modern_group(group: NamedGroup) -> bool {
-    RANDOMIZED_MODERN_PQ_GROUPS.contains(&group) || RANDOMIZED_MODERN_ECDHE_GROUPS.contains(&group)
-}
-
-fn is_modern_tls12_ecdhe_aead(suite: CipherSuite) -> bool {
-    let raw = u16::from(suite);
-    RANDOMIZED_TLS12_ECDSA_AEAD.contains(&raw) || RANDOMIZED_TLS12_RSA_AEAD.contains(&raw)
 }
 
 fn hybrid_classical_component(group: NamedGroup) -> Option<NamedGroup> {
@@ -1092,7 +987,7 @@ fn supported_backend_groups(
             continue;
         }
         let name = skxg.name();
-        if (config.disable_pq_key_exchange || !supports_tls13) && is_pq_hybrid_group(name) {
+        if (config.disable_pq_key_exchange || !supports_tls13) && is_pq_group(name) {
             continue;
         }
         if !groups.contains(&name) {
@@ -1115,7 +1010,7 @@ fn resolve_overridden_groups(
     let real_groups: Vec<NamedGroup> = if let Some(explicit) = &config.explicit_key_exchange_groups {
         let mut out = Vec::with_capacity(explicit.len());
         for group in explicit {
-            if config.disable_pq_key_exchange && is_pq_hybrid_group(*group) {
+            if config.disable_pq_key_exchange && is_pq_group(*group) {
                 return Err(profile_error(
                     "disablePqKeyExchange conflicts with explicit PQ keyExchangeGroups",
                 ));
@@ -1134,7 +1029,7 @@ fn resolve_overridden_groups(
         base_real_groups
             .iter()
             .copied()
-            .filter(|g| !(config.disable_pq_key_exchange && is_pq_hybrid_group(*g)))
+            .filter(|g| !(config.disable_pq_key_exchange && is_pq_group(*g)))
             .collect()
     };
 
@@ -1185,7 +1080,7 @@ fn derive_single_source_key_shares(
             if prefer_second_share {
                 if let Some(&second) = real_groups[1..]
                     .iter()
-                    .find(|g| !is_pq_hybrid_group(**g) && config.find_kx_group(**g, ProtocolVersion::TLSv1_3).is_some())
+                    .find(|g| !is_pq_group(**g) && config.find_kx_group(**g, ProtocolVersion::TLSv1_3).is_some())
                 {
                     additional_key_shares.push(
                         config
@@ -1221,7 +1116,7 @@ fn derive_single_source_key_shares(
     } else if prefer_second_share {
         if let Some(&next_classical) = real_groups[1..]
             .iter()
-            .find(|g| !is_pq_hybrid_group(**g) && config.find_kx_group(**g, ProtocolVersion::TLSv1_3).is_some())
+            .find(|g| !is_pq_group(**g) && config.find_kx_group(**g, ProtocolVersion::TLSv1_3).is_some())
         {
             additional_key_shares.push(
                 config
@@ -1236,526 +1131,6 @@ fn derive_single_source_key_shares(
         preferred_initial,
         reuses_hybrid_component_group,
         additional_key_shares,
-    })
-}
-
-fn select_randomized_groups(
-    rng: &mut CsprngStream<'_>,
-    config: &ClientConfig,
-    is_reality: bool,
-    supports_tls12: bool,
-    supports_tls13: bool,
-) -> Result<Vec<NamedGroup>, Error> {
-    if config.explicit_key_exchange_groups.is_some() {
-        let resolved = resolve_overridden_groups(config, &[], is_reality, Protocol::Tcp)?;
-        if resolved.iter().any(|g| !is_randomized_modern_group(*g)) {
-            return Err(profile_error(
-                "randomized explicit keyExchangeGroups only permits modern ECDHE and X25519MLKEM768/secp256r1MLKEM768",
-            ));
-        }
-        return Ok(resolved);
-    }
-
-    let mut available = supported_backend_groups(config, supports_tls12, supports_tls13);
-    available.retain(|g| is_randomized_modern_group(*g));
-    if available.is_empty() {
-        return Err(profile_error(
-            "randomized profile provider has no supported modern key-exchange groups",
-        ));
-    }
-
-    let mut pq_pool: Vec<NamedGroup> = available
-        .iter()
-        .copied()
-        .filter(|g| is_pq_hybrid_group(*g))
-        .collect();
-    let mut classical_pool: Vec<NamedGroup> = available
-        .iter()
-        .copied()
-        .filter(|g| !is_pq_hybrid_group(*g) && !matches!(g, NamedGroup::Unknown(_)))
-        .collect();
-
-    if is_reality {
-        if !classical_pool.contains(&NamedGroup::X25519) {
-            return Err(profile_error("REALITY randomized profile requires X25519"));
-        }
-        let mut tail_classical: Vec<NamedGroup> = classical_pool
-            .into_iter()
-            .filter(|g| *g != NamedGroup::X25519)
-            .collect();
-        rng.shuffle(&mut tail_classical)?;
-        let tail_len = rng.uniform_usize(tail_classical.len() + 1)?;
-        tail_classical.truncate(tail_len);
-
-        if supports_tls13
-            && !config.disable_pq_key_exchange
-            && pq_pool.contains(&NamedGroup::X25519MLKEM768)
-            && rng.bool_pct(70)?
-        {
-            let mut extra: Vec<NamedGroup> = pq_pool
-                .into_iter()
-                .filter(|g| *g != NamedGroup::X25519MLKEM768)
-                .collect();
-            rng.shuffle(&mut extra)?;
-            let extra_pq_len = rng.uniform_usize(extra.len() + 1)?;
-            extra.truncate(extra_pq_len);
-            extra.extend(tail_classical);
-            rng.shuffle(&mut extra)?;
-            let mut out = vec![NamedGroup::X25519MLKEM768, NamedGroup::X25519];
-            out.extend(extra);
-            return Ok(out);
-        }
-
-        let mut out = vec![NamedGroup::X25519];
-        out.extend(tail_classical);
-        return Ok(out);
-    }
-
-    rng.shuffle(&mut classical_pool)?;
-    let classical_len = if classical_pool.len() >= 2 {
-        2 + rng.uniform_usize(classical_pool.len() - 1)?
-    } else {
-        classical_pool.len()
-    };
-    let mut selected_classical: Vec<NamedGroup> = classical_pool.iter().copied().take(classical_len).collect();
-    // Ensure at least one universally deployed ECDHE curve remains present.
-    if !selected_classical
-        .iter()
-        .any(|g| matches!(g, NamedGroup::X25519 | NamedGroup::secp256r1))
-    {
-        if available.contains(&NamedGroup::X25519) {
-            selected_classical.push(NamedGroup::X25519);
-        } else if available.contains(&NamedGroup::secp256r1) {
-            selected_classical.push(NamedGroup::secp256r1);
-        }
-    }
-
-    let mut real_groups = if supports_tls13
-        && !config.disable_pq_key_exchange
-        && !pq_pool.is_empty()
-        && rng.bool_pct(75)?
-    {
-        rng.shuffle(&mut pq_pool)?;
-        let pq_len = 1 + rng.uniform_usize(pq_pool.len())?;
-        let selected_pq = &pq_pool[..pq_len];
-        if rng.bool_pct(80)? {
-            let mut combined = selected_pq.to_vec();
-            combined.extend(selected_classical);
-            combined
-        } else {
-            let mut combined = selected_pq.to_vec();
-            combined.extend(selected_classical);
-            rng.shuffle(&mut combined)?;
-            combined
-        }
-    } else {
-        selected_classical
-    };
-
-    if config.disable_pq_key_exchange || !supports_tls13 {
-        real_groups.retain(|g| !is_pq_hybrid_group(*g));
-    }
-    if real_groups.is_empty() {
-        return Err(profile_error(
-            "randomized group selection left no classical key-exchange groups",
-        ));
-    }
-    Ok(real_groups)
-}
-
-fn shuffle_tls13_suites(
-    rng: &mut CsprngStream<'_>,
-    suites: &mut [CipherSuite],
-    aes_hardware: bool,
-) -> Result<(), Error> {
-    if suites.len() <= 1 {
-        return Ok(());
-    }
-    if !aes_hardware && rng.bool_pct(75)? {
-        if let Some(pos) = suites
-            .iter()
-            .position(|s| *s == CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
-        {
-            suites.swap(0, pos);
-            rng.shuffle(&mut suites[1..])?;
-            return Ok(());
-        }
-    }
-    rng.shuffle(suites)
-}
-
-fn tls13_kdf_compatible(a: CipherSuite, b: CipherSuite) -> bool {
-    let is_sha384 = |s: CipherSuite| s == CipherSuite::TLS13_AES_256_GCM_SHA384;
-    is_sha384(a) == is_sha384(b)
-}
-
-fn select_randomized_cipher_suites(
-    rng: &mut CsprngStream<'_>,
-    config: &ClientConfig,
-    grease_cipher_suite: Option<CipherSuite>,
-    supports_tls12: bool,
-    supports_tls13: bool,
-    aes_hardware: bool,
-    resuming_tls13_suite: Option<CipherSuite>,
-) -> Result<Vec<CipherSuite>, Error> {
-    let supported: Vec<CipherSuite> = config
-        .provider
-        .cipher_suites
-        .iter()
-        .filter(|cs| cs.usable_for_protocol(Protocol::Tcp))
-        .map(|cs| cs.suite())
-        .collect();
-
-    let mut out = Vec::new();
-    if let Some(grease) = grease_cipher_suite {
-        out.push(grease);
-    }
-
-    if supports_tls13 {
-        let mut tls13: Vec<CipherSuite> = RANDOMIZED_TLS13_SUITES
-            .iter()
-            .copied()
-            .filter(|s| supported.contains(s))
-            .collect();
-        if tls13.is_empty() {
-            return Err(profile_error(
-                "randomized profile requires at least one modern TLS 1.3 AEAD cipher suite",
-            ));
-        }
-        if let Some(resumed) = resuming_tls13_suite.filter(|r| tls13.contains(r)) {
-            let mut compat_other = Vec::new();
-            let mut rest = Vec::new();
-            for s in tls13 {
-                if s == resumed {
-                    continue;
-                }
-                if tls13_kdf_compatible(s, resumed) {
-                    compat_other.push(s);
-                } else {
-                    rest.push(s);
-                }
-            }
-            rng.shuffle(&mut compat_other)?;
-            rng.shuffle(&mut rest)?;
-            let mut ordered = Vec::with_capacity(1 + compat_other.len() + rest.len());
-            ordered.push(resumed);
-            ordered.extend(compat_other);
-            ordered.extend(rest);
-            tls13 = ordered;
-        } else {
-            shuffle_tls13_suites(rng, &mut tls13, aes_hardware)?;
-        }
-        out.extend(tls13);
-    }
-
-    if supports_tls12 {
-        if let Some(explicit) = &config.explicit_tls12_cipher_suites {
-            let mut dedup = Vec::with_capacity(explicit.len());
-            for suite in explicit {
-                if is_tls13_suite(*suite)
-                    || !is_modern_tls12_ecdhe_aead(*suite)
-                    || !supported.contains(suite)
-                {
-                    return Err(profile_error(
-                        "randomized explicit TLS 1.2 cipherSuites only permits modern ECDHE AEAD suites supported by provider",
-                    ));
-                }
-                if !dedup.contains(suite) {
-                    dedup.push(*suite);
-                }
-            }
-            if dedup.is_empty() {
-                return Err(profile_error("explicit TLS 1.2 cipherSuites is empty"));
-            }
-            out.extend(dedup);
-        } else {
-            let mut ecdsa_aead: Vec<CipherSuite> = RANDOMIZED_TLS12_ECDSA_AEAD
-                .iter()
-                .copied()
-                .map(CipherSuite::from)
-                .filter(|s| supported.contains(s))
-                .collect();
-            let mut rsa_aead: Vec<CipherSuite> = RANDOMIZED_TLS12_RSA_AEAD
-                .iter()
-                .copied()
-                .map(CipherSuite::from)
-                .filter(|s| supported.contains(s))
-                .collect();
-            let mut tls12_selected = Vec::new();
-            rng.shuffle(&mut ecdsa_aead)?;
-            rng.shuffle(&mut rsa_aead)?;
-            if !ecdsa_aead.is_empty() {
-                let take_ecdsa = 1 + rng.uniform_usize(ecdsa_aead.len())?;
-                tls12_selected.extend(ecdsa_aead.into_iter().take(take_ecdsa));
-            }
-            if !rsa_aead.is_empty() {
-                let take_rsa = 1 + rng.uniform_usize(rsa_aead.len())?;
-                tls12_selected.extend(rsa_aead.into_iter().take(take_rsa));
-            }
-            if tls12_selected.is_empty() {
-                return Err(profile_error(
-                    "randomized profile requires at least one modern TLS 1.2 ECDHE AEAD cipher suite",
-                ));
-            }
-            rng.shuffle(&mut tls12_selected)?;
-            if !aes_hardware && rng.bool_pct(65)? {
-                if let Some(pos) = tls12_selected
-                    .iter()
-                    .position(|s| matches!(u16::from(*s), 0xcca8 | 0xcca9))
-                {
-                    tls12_selected.swap(0, pos);
-                }
-            }
-            out.extend(tls12_selected);
-        }
-    }
-
-    Ok(out)
-}
-
-fn select_randomized_signature_schemes(
-    rng: &mut CsprngStream<'_>,
-    config: &ClientConfig,
-    supports_tls13: bool,
-) -> Result<Vec<SignatureScheme>, Error> {
-    let mut supported = config.verifier.supported_verify_schemes();
-    supported.retain(|scheme| RANDOMIZED_MODERN_SIG_SCHEMES.contains(scheme));
-    if !supports_tls13 {
-        supported.retain(|scheme| scheme.algorithm().is_some());
-    }
-    if supported.is_empty() {
-        return Err(profile_error(
-            "randomized profile verifier has no modern signature schemes",
-        ));
-    }
-
-    let mut selected = Vec::new();
-    for core in RANDOMIZED_CORE_SIG_SCHEMES {
-        if supported.contains(&core) && !selected.contains(&core) {
-            selected.push(core);
-        }
-    }
-    let mut extra: Vec<SignatureScheme> = supported
-        .into_iter()
-        .filter(|scheme| !selected.contains(scheme))
-        .collect();
-    if !extra.is_empty() {
-        rng.shuffle(&mut extra)?;
-        let take_extra = if selected.is_empty() {
-            1 + rng.uniform_usize(extra.len())?
-        } else {
-            rng.uniform_usize(extra.len() + 1)?
-        };
-        selected.extend(extra.into_iter().take(take_extra));
-    }
-    if selected.is_empty() {
-        return Err(profile_error(
-            "randomized profile verifier has no modern signature schemes",
-        ));
-    }
-    rng.shuffle(&mut selected)?;
-    Ok(selected)
-}
-
-fn build_randomized_state(
-    config: &ClientConfig,
-    random: &'static dyn SecureRandom,
-    resuming_tls13_suite: Option<CipherSuite>,
-    real_ech: bool,
-) -> Result<ClientHelloProfileState, Error> {
-    let mut rng = CsprngStream::new(random)?;
-    // Real ECH requires TLS 1.3 on both hellos (RFC 9849 §6.1): no TLS 1.2
-    // suites, EMS, point formats or renegotiation_info are offered.
-    let supports_tls12 =
-        config.supports_version(ProtocolVersion::TLSv1_2, Protocol::Tcp) && !real_ech;
-    let supports_tls13 = config.supports_version(ProtocolVersion::TLSv1_3, Protocol::Tcp);
-    let is_reality = config.client_hello_session_id_provider.is_some();
-
-    let use_grease = rng.bool_pct(75)?;
-    let grease_cipher_suite = use_grease
-        .then(|| Ok::<_, Error>(CipherSuite::Unknown(grease_value(rng.next_u16()?))))
-        .transpose()?;
-    let grease_group = use_grease
-        .then(|| Ok::<_, Error>(NamedGroup::Unknown(grease_value(rng.next_u16()?))))
-        .transpose()?;
-    let grease_version = use_grease
-        .then(|| Ok::<_, Error>(grease_value(rng.next_u16()?)))
-        .transpose()?;
-    let (first_grease_extension, second_grease_extension) = if use_grease {
-        let first = grease_value(rng.next_u16()?);
-        let mut second = grease_value(rng.next_u16()?);
-        if second == first {
-            second ^= 0x1010;
-        }
-        (
-            Some(ExtensionType::Unknown(first)),
-            Some(ExtensionType::Unknown(second)),
-        )
-    } else {
-        (None, None)
-    };
-    let grease_key_share = supports_tls13 && grease_group.is_some() && rng.bool_pct(55)?;
-
-    let real_groups = select_randomized_groups(&mut rng, config, is_reality, supports_tls12, supports_tls13)?;
-    let mut effective_named_groups = Vec::with_capacity(real_groups.len() + 1);
-    if let Some(g) = grease_group {
-        effective_named_groups.push(g);
-    }
-    effective_named_groups.extend(real_groups.iter().copied());
-
-    let prefer_hybrid_reuse = rng.bool_pct(65)?;
-    let prefer_second_share = rng.bool_pct(35)?;
-    let derived_kx = derive_single_source_key_shares(
-        config,
-        &real_groups,
-        is_reality,
-        prefer_hybrid_reuse,
-        prefer_second_share,
-        Protocol::Tcp,
-    )?;
-
-    let aes_hardware = config.effective_has_aes_hardware();
-    let effective_cipher_suites = select_randomized_cipher_suites(
-        &mut rng,
-        config,
-        grease_cipher_suite,
-        supports_tls12,
-        supports_tls13,
-        aes_hardware,
-        resuming_tls13_suite,
-    )?;
-    let effective_signature_schemes =
-        select_randomized_signature_schemes(&mut rng, config, supports_tls13)?;
-
-    let effective_compression_algorithms = if supports_tls13
-        && !config.cert_decompressors.is_empty()
-        && rng.bool_pct(75)?
-    {
-        let mut algs = Vec::new();
-        for dec in &config.cert_decompressors {
-            let alg = dec.algorithm();
-            if !algs.contains(&alg) {
-                algs.push(alg);
-            }
-        }
-        rng.shuffle(&mut algs)?;
-        let count = 1 + rng.uniform_usize(algs.len())?;
-        algs.truncate(count);
-        Some(algs)
-    } else {
-        None
-    };
-
-    // Build GREASE ECH consistent with the outer first non-GREASE TLS 1.3 cipher suite (CVE-2026-27017).
-    let grease_ech = if supports_tls13
-        && config.ech_mode.is_none()
-        && use_grease
-        && rng.bool_pct(65)?
-        && config
-            .find_kx_group(NamedGroup::X25519, ProtocolVersion::TLSv1_3)
-            .is_some()
-    {
-        let first_tls13 = effective_cipher_suites
-            .iter()
-            .copied()
-            .find(|s| is_tls13_suite(*s));
-        let aead_id = if first_tls13 == Some(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256) {
-            HpkeAead::CHACHA20_POLY_1305
-        } else {
-            HpkeAead::AES_128_GCM
-        };
-        let config_id = rng.next_byte()?;
-        let enc = config
-            .find_kx_group(NamedGroup::X25519, ProtocolVersion::TLSv1_3)
-            .ok_or_else(|| profile_error("GREASE ECH requires X25519"))?
-            .start()?
-            .pub_key()
-            .to_vec();
-        let payload_len = CHROME_ECH_PAYLOAD_LENGTHS[rng.uniform_usize(4)?];
-        let mut payload = vec![0u8; payload_len];
-        random.fill(&mut payload)?;
-        Some(EncryptedClientHello::Outer(EncryptedClientHelloOuter {
-            cipher_suite: HpkeSymmetricCipherSuite {
-                kdf_id: HpkeKdf::HKDF_SHA256,
-                aead_id,
-            },
-            config_id,
-            enc: PayloadU16::new(enc),
-            payload: PayloadU16::new(payload),
-        }))
-    } else {
-        None
-    };
-
-    let randomized_include_sct = rng.bool_pct(50)?;
-    // ALPS is chosen per connection but only emitted by a hello whose final
-    // ALPN contains h2 (outer and inner are gated independently under ECH).
-    let randomized_include_alps = supports_tls13 && rng.bool_pct(50)?;
-    let randomized_padding_len = if supports_tls13 && rng.bool_pct(45)? {
-        16 + rng.uniform_usize(81)?
-    } else {
-        0
-    };
-
-    let mut middle_exts = vec![
-        ExtensionType::ServerName,
-        ExtensionType::ExtendedMasterSecret,
-        ExtensionType::RenegotiationInfo,
-        ExtensionType::EllipticCurves,
-        ExtensionType::ECPointFormats,
-        ExtensionType::SessionTicket,
-        ExtensionType::ALProtocolNegotiation,
-        ExtensionType::StatusRequest,
-        ExtensionType::SignatureAlgorithms,
-        ExtensionType::SCT,
-        ExtensionType::KeyShare,
-        ExtensionType::PSKKeyExchangeModes,
-        ExtensionType::SupportedVersions,
-        ExtensionType::CompressCertificate,
-        ExtensionType::ApplicationSettings,
-        ExtensionType::EncryptedClientHello,
-        ExtensionType::Cookie,
-        ExtensionType::EarlyData,
-    ];
-    rng.shuffle(&mut middle_exts)?;
-    let mut extension_order = Vec::with_capacity(middle_exts.len() + 3);
-    if let Some(first) = first_grease_extension {
-        extension_order.push(first);
-    }
-    extension_order.extend(middle_exts);
-    if let Some(second) = second_grease_extension {
-        extension_order.push(second);
-    }
-    if randomized_padding_len > 0 {
-        extension_order.push(ExtensionType::Padding);
-    }
-
-    Ok(ClientHelloProfileState {
-        profile: ClientHelloProfile::Randomized,
-        is_quic: false,
-        grease_cipher_suite,
-        grease_group,
-        grease_version,
-        first_grease_extension,
-        second_grease_extension,
-        grease_key_share,
-        extension_order,
-        grease_ech,
-        random,
-        go_aes_gcm_preferred: aes_hardware,
-        supports_tls12,
-        supports_tls13,
-        reuses_hybrid_component_group: derived_kx.reuses_hybrid_component_group,
-        effective_named_groups: Some(effective_named_groups),
-        effective_cipher_suites: Some(effective_cipher_suites),
-        effective_signature_schemes: Some(effective_signature_schemes),
-        effective_compression_algorithms,
-        randomized_include_sct,
-        randomized_include_alps,
-        randomized_padding_len,
-        preferred_initial_group: Some(derived_kx.preferred_initial),
-        additional_key_shares: derived_kx.additional_key_shares,
-        real_ech,
     })
 }
 
@@ -1966,7 +1341,9 @@ fn extension_order(profile: ClientHelloProfile) -> Vec<ExtensionType> {
         ClientHelloProfile::Safari26_3 => &[0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43, 27],
         // handshake_messages.go at go1.26.8. Absent SNI/ALPN/cookie are
         // omitted in place; the HRR cookie always precedes key_share.
-        ClientHelloProfile::Golang1_26_8 | ClientHelloProfile::Randomized => {
+        ClientHelloProfile::Golang1_26_8
+        | ClientHelloProfile::Randomized
+        | ClientHelloProfile::RandomizedStrongShare => {
             &[0, 11, 65281, 23, 18, 5, 10, 13, 50, 16, 43, 44, 51]
         }
     };
@@ -2023,142 +1400,6 @@ fn grease_ech(
     }))
 }
 
-fn validate_randomized_profile(
-    config: &ClientConfig,
-    extra_exts: &ClientExtensionsInput<'_>,
-) -> Result<(), Error> {
-    let supports_tls12 = config.supports_version(ProtocolVersion::TLSv1_2, Protocol::Tcp);
-    let supports_tls13 = config.supports_version(ProtocolVersion::TLSv1_3, Protocol::Tcp);
-    if !supports_tls12 && !supports_tls13 {
-        return Err(profile_error(
-            "randomized profile requires TLS 1.2 or TLS 1.3",
-        ));
-    }
-    let protocols = extra_exts.protocols.as_deref().unwrap_or_default();
-    if protocols
-        .iter()
-        .any(|p| p.as_ref().is_empty() || p.as_ref().len() > 255)
-        || protocols
-            .iter()
-            .map(|p| 1 + p.as_ref().len())
-            .sum::<usize>()
-            > 65535
-    {
-        return Err(profile_error(
-            "randomized profile ALPN entries must be 1..255 bytes with total <=65535",
-        ));
-    }
-    let is_reality = config.client_hello_session_id_provider.is_some();
-    if is_reality && !supports_tls13 {
-        return Err(profile_error("REALITY randomized profile requires TLS 1.3"));
-    }
-    let mut supported_groups = supported_backend_groups(config, supports_tls12, supports_tls13);
-    supported_groups.retain(|g| is_randomized_modern_group(*g));
-    if supported_groups.is_empty() {
-        return Err(profile_error(
-            "randomized profile provider has no supported modern key-exchange groups",
-        ));
-    }
-    if config.explicit_key_exchange_groups.is_none() && is_reality && !supported_groups.contains(&NamedGroup::X25519) {
-        return Err(profile_error("REALITY randomized profile requires X25519"));
-    }
-    if let Some(explicit) = &config.explicit_key_exchange_groups {
-        if explicit.is_empty() {
-            return Err(profile_error("explicit keyExchangeGroups must not be empty"));
-        }
-        let mut seen = Vec::with_capacity(explicit.len());
-        for group in explicit {
-            if config.disable_pq_key_exchange && is_pq_hybrid_group(*group) {
-                return Err(profile_error(
-                    "disablePqKeyExchange cannot be combined with explicit PQ keyExchangeGroups",
-                ));
-            }
-            if !is_randomized_modern_group(*group) {
-                return Err(profile_error(
-                    "randomized explicit keyExchangeGroups only permits modern ECDHE and X25519MLKEM768/secp256r1MLKEM768",
-                ));
-            }
-            if !supported_groups.contains(group) {
-                return Err(profile_error(
-                    "explicit keyExchangeGroups contains a group unsupported by active provider/version",
-                ));
-            }
-            if seen.contains(group) {
-                return Err(profile_error("duplicate entry in explicit keyExchangeGroups"));
-            }
-            seen.push(*group);
-        }
-        if is_reality
-            && !seen.contains(&NamedGroup::X25519)
-            && !( !config.disable_pq_key_exchange && seen.contains(&NamedGroup::X25519MLKEM768) )
-        {
-            return Err(profile_error(
-                "REALITY keyExchangeGroups requires X25519 or X25519MLKEM768",
-            ));
-        }
-    }
-    let supported_suites: Vec<CipherSuite> = config
-        .provider
-        .cipher_suites
-        .iter()
-        .filter(|cs| cs.usable_for_protocol(Protocol::Tcp))
-        .map(|cs| cs.suite())
-        .collect();
-    if supports_tls13
-        && !RANDOMIZED_TLS13_SUITES
-            .iter()
-            .any(|s| supported_suites.contains(s))
-    {
-        return Err(profile_error(
-            "randomized profile requires at least one modern TLS 1.3 AEAD cipher suite",
-        ));
-    }
-    if let Some(explicit_suites) = &config.explicit_tls12_cipher_suites {
-        if explicit_suites.is_empty() {
-            return Err(profile_error(
-                "explicit TLS 1.2 cipherSuites must not be empty",
-            ));
-        }
-        let mut seen = Vec::with_capacity(explicit_suites.len());
-        for s in explicit_suites {
-            if is_tls13_suite(*s)
-                || !is_modern_tls12_ecdhe_aead(*s)
-                || !supported_suites.contains(s)
-            {
-                return Err(profile_error(
-                    "randomized explicit cipherSuites only permits modern TLS 1.2 ECDHE AEAD suites supported by provider",
-                ));
-            }
-            if seen.contains(s) {
-                return Err(profile_error("duplicate entry in explicit cipherSuites"));
-            }
-            seen.push(*s);
-        }
-    } else if supports_tls12
-        && !supported_suites
-            .iter()
-            .any(|s| is_modern_tls12_ecdhe_aead(*s))
-    {
-        return Err(profile_error(
-            "randomized profile requires at least one modern TLS 1.2 ECDHE AEAD cipher suite",
-        ));
-    }
-    if !config
-        .verifier
-        .supported_verify_schemes()
-        .into_iter()
-        .any(|scheme| {
-            RANDOMIZED_MODERN_SIG_SCHEMES.contains(&scheme)
-                && (supports_tls13 || scheme.algorithm().is_some())
-        })
-    {
-        return Err(profile_error(
-            "randomized profile verifier has no modern signature schemes",
-        ));
-    }
-    Ok(())
-}
-
 fn validate_profile(
     profile: ClientHelloProfile,
     config: &ClientConfig,
@@ -2202,8 +1443,8 @@ fn validate_profile(
     if config.enable_early_data {
         return Err(profile_error("browser TCP profiles do not enable 0-RTT"));
     }
-    if profile == ClientHelloProfile::Randomized {
-        return validate_randomized_profile(config, extra_exts);
+    if profile.is_randomized() {
+        return randomized::validate_randomized_profile(profile, config, extra_exts);
     }
     if profile == ClientHelloProfile::Golang1_26_8 {
         return validate_go_profile(config, extra_exts);
@@ -2249,8 +1490,10 @@ fn validate_profile(
                 "Firefox148 requires Zlib, Brotli and Zstd certificate decompression"
             }
             ClientHelloProfile::Safari26_3 => "Safari26_3 requires Zlib certificate decompression",
-            ClientHelloProfile::Golang1_26_8 | ClientHelloProfile::Randomized => {
-                unreachable!("handled before browser check")
+            ClientHelloProfile::Golang1_26_8
+            | ClientHelloProfile::Randomized
+            | ClientHelloProfile::RandomizedStrongShare => {
+                "unexpected profile in browser compression check"
             }
         }));
     }
@@ -2327,7 +1570,9 @@ pub(super) fn compression_algorithms(
         ClientHelloProfile::Chrome133 => vec![Brotli],
         ClientHelloProfile::Firefox148 => vec![Zlib, Brotli, Zstd],
         ClientHelloProfile::Safari26_3 => vec![Zlib],
-        ClientHelloProfile::Golang1_26_8 | ClientHelloProfile::Randomized => Vec::new(),
+        ClientHelloProfile::Golang1_26_8
+        | ClientHelloProfile::Randomized
+        | ClientHelloProfile::RandomizedStrongShare => Vec::new(),
     }
 }
 
@@ -2344,7 +1589,9 @@ fn cipher_suites(profile: ClientHelloProfile) -> Vec<CipherSuite> {
             0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009,
             0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
         ],
-        ClientHelloProfile::Golang1_26_8 | ClientHelloProfile::Randomized => {
+        ClientHelloProfile::Golang1_26_8
+        | ClientHelloProfile::Randomized
+        | ClientHelloProfile::RandomizedStrongShare => {
             return go_cipher_suites(crate::crypto::has_aes_gcm_hardware());
         }
     };
@@ -2362,7 +1609,9 @@ fn signature_schemes(profile: ClientHelloProfile) -> Vec<SignatureScheme> {
         ClientHelloProfile::Safari26_3 => &[
             0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
         ],
-        ClientHelloProfile::Golang1_26_8 | ClientHelloProfile::Randomized => &[
+        ClientHelloProfile::Golang1_26_8
+        | ClientHelloProfile::Randomized
+        | ClientHelloProfile::RandomizedStrongShare => &[
             0x0804, 0x0403, 0x0807, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0503, 0x0603,
         ],
     };
@@ -2527,69 +1776,3 @@ fn go_cipher_suites(aes: bool) -> Vec<CipherSuite> {
 #[cfg(test)]
 #[path = "go1268_tests.rs"]
 mod go1268_tests;
-
-#[cfg(all(
-    test,
-    feature = "aws_lc_rs",
-    feature = "std",
-    feature = "tls12",
-    not(feature = "fips")
-))]
-mod randomized_tests {
-    use super::*;
-    use crate::client::ClientConnection;
-    use crate::sync::Arc;
-    use std::collections::HashSet;
-
-    #[test]
-    fn no_aes_hardware_weights_chacha20_first_frequently() {
-        let random = crate::crypto::aws_lc_rs::randomized_provider().secure_random;
-        let mut rng = CsprngStream::new(random).unwrap();
-        let mut no_aes_chacha_first = 0usize;
-        for _ in 0..200 {
-            let mut suites = RANDOMIZED_TLS13_SUITES.to_vec();
-            shuffle_tls13_suites(&mut rng, &mut suites, false).unwrap();
-            assert_eq!(suites.len(), 3);
-            if suites[0] == CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 {
-                no_aes_chacha_first += 1;
-            }
-        }
-        assert!(no_aes_chacha_first >= 120, "expected >=60% ChaCha20 first without AES hw, got {no_aes_chacha_first}/200");
-    }
-
-    #[test]
-    fn randomized_profile_enforces_single_source_keyshare_and_preserves_alpn() {
-        let mut config = ClientConfig::builder_with_provider(Arc::new(
-            crate::crypto::aws_lc_rs::randomized_provider(),
-        ))
-        .with_protocol_versions(&[&crate::version::TLS13, &crate::version::TLS12])
-        .unwrap()
-        .with_root_certificates(crate::RootCertStore::empty())
-        .with_no_client_auth()
-        .with_client_hello_profile(ClientHelloProfile::Randomized);
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let config = Arc::new(config);
-        let server_name = ServerName::try_from("randomized.test").unwrap();
-
-        let mut distinct_groups = HashSet::new();
-        for _ in 0..128 {
-            let mut conn = ClientConnection::new(Arc::clone(&config), server_name.clone()).unwrap();
-            let mut wire = Vec::new();
-            conn.write_tls(&mut wire).unwrap();
-            assert!(&wire[..3] == &[22, 3, 1]);
-            let mut acceptor = crate::server::Acceptor::default();
-            acceptor.read_tls(&mut wire.as_slice()).unwrap();
-            let accepted = acceptor.accept().unwrap().unwrap();
-            let hello = accepted.client_hello();
-            let alpn: Vec<&[u8]> = hello.alpn().map(Iterator::collect).unwrap_or_default();
-            assert_eq!(alpn, vec![b"h2".as_slice()]);
-            let sg = accepted
-                .client_hello()
-                .named_groups()
-                .expect("named_groups present")
-                .to_vec();
-            distinct_groups.insert(sg);
-        }
-        assert!(distinct_groups.len() > 8);
-    }
-}

@@ -189,6 +189,7 @@ fn compute_dns_tls_auth_identity(plan: &RawTlsClientPlan, roots: &RootCertStore)
         Some(BrowserFingerprint::Safari26_3) => 3,
         Some(BrowserFingerprint::Golang1_26_8) => 4,
         Some(BrowserFingerprint::Randomized) => 5,
+        Some(BrowserFingerprint::RandomizedStrongShare) => 6,
     };
     identity.update(&[
         version,

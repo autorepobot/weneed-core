@@ -21,6 +21,7 @@ pub struct RealityServerPolicy {
     minimum_client_version: Option<[u8; 3]>,
     maximum_client_version: Option<[u8; 3]>,
     maximum_time_difference: Option<Duration>,
+    require_pq_key_exchange: bool,
 }
 
 impl fmt::Debug for RealityServerPolicy {
@@ -35,6 +36,7 @@ impl fmt::Debug for RealityServerPolicy {
             .field("minimum_client_version", &self.minimum_client_version)
             .field("maximum_client_version", &self.maximum_client_version)
             .field("maximum_time_difference", &self.maximum_time_difference)
+            .field("require_pq_key_exchange", &self.require_pq_key_exchange)
             .finish()
     }
 }
@@ -49,6 +51,7 @@ impl RealityServerPolicy {
             minimum_client_version: None,
             maximum_client_version: None,
             maximum_time_difference: None,
+            require_pq_key_exchange: false,
         }
     }
 
@@ -69,6 +72,19 @@ impl RealityServerPolicy {
     pub fn with_maximum_time_difference(mut self, maximum: Option<Duration>) -> Self {
         self.maximum_time_difference = maximum.filter(|duration| !duration.is_zero());
         self
+    }
+
+    /// Requires the client's first `ClientHello` to offer an `X25519MLKEM768`
+    /// `key_share`; clients lacking it transparently fall back to `dest`.
+    #[must_use]
+    pub const fn with_require_pq_key_exchange(mut self, require: bool) -> Self {
+        self.require_pq_key_exchange = require;
+        self
+    }
+
+    #[must_use]
+    pub const fn require_pq_key_exchange(&self) -> bool {
+        self.require_pq_key_exchange
     }
 
     fn accepts_server_name(&self, server_name: &str) -> bool {
@@ -212,6 +228,12 @@ impl RealityServerAuthenticator {
         self.public_key
     }
 
+    /// Returns whether this authenticator enforces `X25519MLKEM768` PQ key exchange.
+    #[must_use]
+    pub const fn requires_pq_key_exchange(&self) -> bool {
+        self.policy.require_pq_key_exchange()
+    }
+
     /// Decrypts and validates one parsed `ClientHello`.
     ///
     /// `Ok(None)` means normal unauthenticated fallback. It intentionally combines
@@ -228,6 +250,11 @@ impl RealityServerAuthenticator {
         // Xray gates Reality authentication on the exact configured SNI before
         // attempting session-ID decryption. A mismatch is normal fallback.
         if !self.policy.accepts_server_name(client_hello.server_name()) {
+            return Ok(None);
+        }
+        // When PQ key exchange is required, silently fall back to dest if the
+        // first ClientHello lacks an X25519MLKEM768 key_share (never Alert/HRR).
+        if self.policy.require_pq_key_exchange && !client_hello.has_x25519_mlkem768_share() {
             return Ok(None);
         }
         let peer = UnparsedPublicKey::new(&X25519, client_hello.x25519_public_key());

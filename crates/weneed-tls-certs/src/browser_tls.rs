@@ -20,6 +20,7 @@ pub const fn profile(value: BrowserFingerprint) -> ClientHelloProfile {
         BrowserFingerprint::Safari26_3 => ClientHelloProfile::Safari26_3,
         BrowserFingerprint::Golang1_26_8 => ClientHelloProfile::Golang1_26_8,
         BrowserFingerprint::Randomized => ClientHelloProfile::Randomized,
+        BrowserFingerprint::RandomizedStrongShare => ClientHelloProfile::RandomizedStrongShare,
     }
 }
 
@@ -40,13 +41,15 @@ pub fn aws_kx_group_for_name(
 ) -> Option<&'static dyn rustls::crypto::SupportedKxGroup> {
     use rustls::crypto::aws_lc_rs::kx_group;
     match name {
+        rustls::NamedGroup::secp384r1MLKEM1024 => Some(kx_group::SECP384R1MLKEM1024),
         rustls::NamedGroup::X25519MLKEM768 => Some(kx_group::X25519MLKEM768),
         rustls::NamedGroup::secp256r1MLKEM768 => Some(kx_group::SECP256R1MLKEM768),
-        rustls::NamedGroup::secp384r1MLKEM1024 => Some(kx_group::SECP384R1MLKEM1024),
+        rustls::NamedGroup::MLKEM1024 => Some(kx_group::MLKEM1024),
+        rustls::NamedGroup::MLKEM768 => Some(kx_group::MLKEM768),
+        rustls::NamedGroup::secp521r1 => Some(kx_group::SECP521R1),
+        rustls::NamedGroup::secp384r1 => Some(kx_group::SECP384R1),
         rustls::NamedGroup::X25519 => Some(kx_group::X25519),
         rustls::NamedGroup::secp256r1 => Some(kx_group::SECP256R1),
-        rustls::NamedGroup::secp384r1 => Some(kx_group::SECP384R1),
-        rustls::NamedGroup::secp521r1 => Some(kx_group::SECP521R1),
         _ => None,
     }
 }
@@ -68,7 +71,7 @@ pub fn provider(
     if fingerprint.is_none() {
         return Ok(provider);
     }
-    if fingerprint == Some(BrowserFingerprint::Randomized) {
+    if fingerprint.is_some_and(BrowserFingerprint::is_randomized) {
         let mut selected = provider.as_ref().clone();
         let randomized = rustls::crypto::aws_lc_rs::randomized_provider();
         selected.kx_groups = randomized
@@ -136,11 +139,12 @@ pub fn provider_with_overrides(
     {
         return Ok(base);
     }
-    if fingerprint == Some(BrowserFingerprint::Randomized) {
+    let is_randomized = fingerprint.is_some_and(BrowserFingerprint::is_randomized);
+    if is_randomized {
         validate_randomized_overrides(&base, key_exchange_groups, tls12_cipher_suites)?;
     }
     let mut selected = base.as_ref().clone();
-    if fingerprint != Some(BrowserFingerprint::Randomized)
+    if !is_randomized
         && let Some(suites) = tls12_cipher_suites
     {
         let needs_upgrade = suites.iter().any(|requested| {
@@ -174,10 +178,10 @@ fn validate_randomized_overrides(
     tls12_cipher_suites: Option<&[Tls12CipherSuite]>,
 ) -> Result<(), rustls::Error> {
     if let Some(groups) = key_exchange_groups
-        && groups.contains(&TlsKeyExchangeGroup::SecP384r1MLKEM1024)
+        && groups.iter().any(|g| !g.is_randomized_modern_pool())
     {
         return Err(rustls::Error::General(
-            "randomized fingerprint only permits modern ECDHE and X25519MLKEM768/SecP256r1MLKEM768"
+            "randomized fingerprint only permits the nine modern negotiable key-exchange groups"
                 .into(),
         ));
     }
@@ -312,7 +316,9 @@ pub fn apply(
     if let Some(fingerprint) = fingerprint {
         let keeps_empty_alpn = matches!(
             fingerprint,
-            BrowserFingerprint::Golang1_26_8 | BrowserFingerprint::Randomized
+            BrowserFingerprint::Golang1_26_8
+                | BrowserFingerprint::Randomized
+                | BrowserFingerprint::RandomizedStrongShare
         );
         let configured_alpn = std::mem::take(&mut config.alpn_protocols);
         config = config.with_client_hello_profile(profile(fingerprint));
@@ -355,7 +361,7 @@ pub fn apply_native(
     };
     if let Some(fingerprint) = fingerprint {
         let profile_compatible = match fingerprint {
-            BrowserFingerprint::Randomized => true,
+            BrowserFingerprint::Randomized | BrowserFingerprint::RandomizedStrongShare => true,
             BrowserFingerprint::Golang1_26_8
             | BrowserFingerprint::Chrome133
             | BrowserFingerprint::Firefox148

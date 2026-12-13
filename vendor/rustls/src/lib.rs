@@ -647,8 +647,8 @@ pub mod server {
     pub use handy::ServerSessionMemoryCache;
     pub use handy::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage};
     pub use server_conn::{
-        Accepted, ClientHello, ProducesTickets, ResolvesServerCert, ServerConfig,
-        ServerConnectionData, ServerHandshakeFlightShape, StoresServerSessions,
+        Accepted, ClientHello, KeyExchangePreference, ProducesTickets, ResolvesServerCert,
+        ServerConfig, ServerConnectionData, ServerHandshakeFlightShape, StoresServerSessions,
         UnbufferedServerConnection,
     };
     #[cfg(feature = "std")]
