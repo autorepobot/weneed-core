@@ -99,6 +99,8 @@ pub mod pf_natlook;
 pub mod darwin;
 #[cfg(target_os = "freebsd")]
 pub mod freebsd;
+#[cfg(any(target_os = "freebsd", test))]
+mod freebsd_owner;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

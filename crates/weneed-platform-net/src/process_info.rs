@@ -80,6 +80,38 @@ impl ProcessLookupGate {
         }
         lookup_socket_owner(network, source, source_rewritten)
     }
+
+    /// Use the accepted socket endpoint when the ingress identifies a physical peer.
+    #[must_use]
+    pub fn lookup_ingress(
+        &self,
+        network: Network,
+        ingress: &IngressContext<'_>,
+    ) -> Option<SocketProcessOwner> {
+        if !self.should_collect() || ingress.source_rewritten {
+            return None;
+        }
+        let peer = if cfg!(target_os = "freebsd") {
+            client_socket_peer(network, ingress)
+        } else {
+            None
+        };
+        lookup_endpoint_owner(network, ingress.source?, peer)
+    }
+}
+
+fn client_socket_peer(network: Network, ingress: &IngressContext<'_>) -> Option<SocketAddr> {
+    use weneed_routing_core::InboundProtocol;
+
+    // A proxy target, a virtual TUN destination and a stream carrying UDP are
+    // not necessarily the peer of the local process's socket.
+    match (network, ingress.inbound?.protocol()) {
+        (Network::Tcp, InboundProtocol::Socks | InboundProtocol::Mixed | InboundProtocol::Http)
+        | (_, InboundProtocol::Direct) => ingress
+            .local_addr
+            .filter(|addr| !addr.ip().to_canonical().is_unspecified() && addr.port() != 0),
+        _ => None,
+    }
 }
 
 #[must_use]
@@ -91,15 +123,19 @@ pub fn lookup_socket_owner(
     if source_rewritten {
         return None;
     }
-    let source = source?;
+    lookup_endpoint_owner(network, source?, None)
+}
+
+fn lookup_endpoint_owner(
+    network: Network,
+    source: SocketAddr,
+    peer: Option<SocketAddr>,
+) -> Option<SocketProcessOwner> {
     let transport = match network {
         Network::Tcp => SocketTransport::Tcp,
         Network::Udp => SocketTransport::Udp,
     };
-    // Pass `destination = None`: proxy targets hold the remote destination rather than
-    // the local proxy socket endpoint, whereas `(source.ip, source.port)` identifies the
-    // local client socket (including UDP wildcard fallback).
-    find_socket_process_owner(transport, source, None)
+    find_socket_process_owner(transport, source, peer)
 }
 
 pub fn enrich_ingress<'a>(
@@ -708,6 +744,37 @@ fn collect_host_network_snapshot() -> HostNetworkSnapshot {
 mod tests {
     use super::*;
     use weneed_routing_core::{FindNeighborMode, HostInterfaceSnapshot};
+
+    #[test]
+    fn process_lookup_uses_only_matching_physical_ingress_endpoints() {
+        use weneed_routing_core::{InboundIdentity, InboundProtocol};
+        let socks = InboundIdentity::new("proxy", InboundProtocol::Socks);
+        let direct = InboundIdentity::new("local", InboundProtocol::Direct);
+        let tun = InboundIdentity::new("virtual", InboundProtocol::Tun);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1080));
+        let mut ingress = IngressContext {
+            source: Some(SocketAddr::from(([127, 0, 0, 1], 45000))),
+            inbound: Some(&socks),
+            local_addr: Some(peer),
+            ..IngressContext::default()
+        };
+        assert_eq!(client_socket_peer(Network::Tcp, &ingress), Some(peer));
+        assert_eq!(client_socket_peer(Network::Udp, &ingress), None);
+        ingress.inbound = Some(&direct);
+        assert_eq!(client_socket_peer(Network::Udp, &ingress), Some(peer));
+        ingress.inbound = Some(&tun);
+        assert_eq!(client_socket_peer(Network::Tcp, &ingress), None);
+        ingress.inbound = Some(&socks);
+        ingress.local_addr = Some(SocketAddr::from(([0; 4], 1080)));
+        assert_eq!(client_socket_peer(Network::Tcp, &ingress), None);
+        ingress.local_addr = Some(peer);
+        ingress.source_rewritten = true;
+        let gate = ProcessLookupGate {
+            mode: FindProcessMode::Always,
+            ..ProcessLookupGate::disabled()
+        };
+        assert_eq!(gate.lookup_ingress(Network::Tcp, &ingress), None);
+    }
 
     #[test]
     fn shared_route_env_wires_host_env_override_and_ntp_clock() {

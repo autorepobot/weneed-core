@@ -356,11 +356,9 @@ where
             ingress_ctx.inbound_domain = Some(false);
         }
         ingress_ctx.mapped_domain = mapped_domain.as_ref();
-        let resolved_owner = self.routes.lookup_process_owner(
-            resolved_target.network(),
-            ingress_ctx.source,
-            ingress_ctx.source_rewritten,
-        );
+        let resolved_owner = self
+            .routes
+            .lookup_process_owner(resolved_target.network(), &ingress_ctx);
         crate::process_info::enrich_ingress(&mut ingress_ctx, resolved_owner.as_ref());
         let normalized = resolved_target
             .normalize_native()
@@ -660,8 +658,13 @@ where
         let allow_ipv6_direct = self.allow_ipv6_direct;
         let legacy_owner = dispatcher.lookup_process_owner(
             target.network(),
-            ingress.source,
-            ingress.source_rewritten,
+            &IngressContext {
+                source: ingress.source,
+                local_addr: ingress.local_addr,
+                source_rewritten: ingress.source_rewritten,
+                inbound: ingress.inbound.as_deref().or_else(|| dispatcher.default_inbound()),
+                ..IngressContext::default()
+            },
         );
         let legacy_owner_cell = Arc::new(std::sync::OnceLock::new());
         if let Some(owner) = legacy_owner {

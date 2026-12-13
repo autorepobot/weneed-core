@@ -81,7 +81,29 @@ fn start_core(cfg_json: &str, dir: &Path) -> (CoreInstance, usize) {
     (prepared.start().unwrap(), warnings)
 }
 
+#[cfg(all(unix, not(target_os = "ios")))]
+fn independent_username() -> Option<&'static str> {
+    static USER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    USER.get_or_init(
+        || match std::process::Command::new("id").arg("-un").output() {
+            Ok(out) if out.status.success() => {
+                let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                (!name.is_empty() && name != weneed_network_source::effective_uid().to_string())
+                    .then_some(name)
+            }
+            #[cfg(target_os = "freebsd")]
+            other => panic!("independent `id -un` failed on FreeBSD: {other:?}"),
+            #[cfg(not(target_os = "freebsd"))]
+            _ => None,
+        },
+    )
+    .as_deref()
+}
+
 fn current_process_owner() -> SocketProcessOwner {
+    // Complete the independent check before any of these probes open a socket.
+    #[cfg(all(unix, not(target_os = "ios")))]
+    let expected_user = independent_username();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let srv_addr = listener.local_addr().unwrap();
     let client = TcpStream::connect(srv_addr).unwrap();
@@ -102,22 +124,12 @@ fn current_process_owner() -> SocketProcessOwner {
             Some(expected_uid),
             "socket owner os_uid must match effective_uid()"
         );
-        let id_out = std::process::Command::new("id").arg("-un").output();
-        match id_out {
-            Ok(out) if out.status.success() => {
-                let expected_user = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if !expected_user.is_empty() && expected_user != expected_uid.to_string() {
-                    assert_eq!(
-                        owner.os_user.as_deref(),
-                        Some(expected_user.as_str()),
-                        "socket owner os_user must match independent `id -un`"
-                    );
-                }
-            }
-            #[cfg(target_os = "freebsd")]
-            other => panic!("independent `id -un` failed on FreeBSD: {other:?}"),
-            #[cfg(not(target_os = "freebsd"))]
-            _ => {}
+        if let Some(name) = expected_user {
+            assert_eq!(
+                owner.os_user.as_deref(),
+                Some(name),
+                "socket owner os_user must match independent `id -un`"
+            );
         }
     }
     owner
@@ -262,37 +274,126 @@ impl Drop for EchoUdpServer {
     }
 }
 
-fn socks5_exchange(proxy_port: u16, target_port: u16, payload: &[u8]) -> Vec<u8> {
+fn connect_socks(proxy_port: u16) -> TcpStream {
     let deadline = Instant::now() + Duration::from_secs(6);
-    let mut stream = loop {
+    loop {
         match TcpStream::connect((Ipv4Addr::LOCALHOST, proxy_port)) {
             Ok(s) => {
                 s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-                break s;
+                return s;
             }
             Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
             Err(e) => panic!("failed connecting to socks5 127.0.0.1:{proxy_port}: {e}"),
         }
-    };
-    stream.write_all(&[0x05, 0x01, 0x00]).unwrap();
+    }
+}
+
+fn socks5_exchange(proxy_port: u16, target_port: u16, payload: &[u8]) -> Vec<u8> {
+    exchange_on(&mut connect_socks(proxy_port), target_port, payload).unwrap()
+}
+
+fn exchange_on(
+    stream: &mut TcpStream,
+    target_port: u16,
+    payload: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    stream.write_all(&[0x05, 0x01, 0x00])?;
     let mut method_rep = [0u8; 2];
-    stream.read_exact(&mut method_rep).unwrap();
-    assert_eq!(method_rep, [0x05, 0x00]);
+    stream.read_exact(&mut method_rep)?;
+    if method_rep != [0x05, 0x00] {
+        return Err(std::io::Error::other(format!(
+            "SOCKS5 greeting failed: {method_rep:?}"
+        )));
+    }
 
     let mut req = Vec::from([0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1]);
     req.extend_from_slice(&target_port.to_be_bytes());
-    stream.write_all(&req).unwrap();
+    stream.write_all(&req)?;
     let mut rep = [0u8; 10];
-    stream.read_exact(&mut rep).unwrap();
-    assert_eq!(rep[1], 0x00, "SOCKS5 CONNECT failed: {rep:?}");
+    stream.read_exact(&mut rep)?;
+    if rep[1] != 0x00 {
+        return Err(std::io::Error::other(format!(
+            "SOCKS5 CONNECT failed: {rep:?}"
+        )));
+    }
 
-    stream.write_all(payload).unwrap();
-    stream.flush().unwrap();
-    let mut out = vec![0u8; 256];
-    let n = stream.read(&mut out).unwrap();
-    out.truncate(n);
-    out
+    stream.write_all(payload)?;
+    stream.flush()?;
+    // All TCP fixtures prepend a two-byte tag. A TCP read can split the reply.
+    let mut out = vec![0u8; payload.len() + 2];
+    stream.read_exact(&mut out)?;
+    Ok(out)
+}
+
+fn assert_live_tcp_route(
+    proxy_port: u16,
+    target_port: u16,
+    expected: &SocketProcessOwner,
+    regex_path: &str,
+) {
+    let mut stream = connect_socks(proxy_port);
+    let source = stream.local_addr().unwrap();
+    let peer = stream.peer_addr().unwrap();
+    #[cfg(target_os = "freebsd")]
+    let watch = weneed_network_source::freebsd::owner_probe::Watch::start(source);
+    let reply = exchange_on(&mut stream, target_port, b"ping-tcp");
+
+    #[cfg(target_os = "freebsd")]
+    let recorded = watch.take();
+    #[cfg(target_os = "freebsd")]
+    let matched_owner = Some(recorded.iter().any(|entry| {
+        entry.peer == Some(peer)
+            && entry
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.pid == expected.pid && owner.os_uid == expected.os_uid)
+    }));
+    #[cfg(not(target_os = "freebsd"))]
+    let matched_owner = None::<bool>;
+    if matches!(&reply, Ok(bytes) if bytes == b"A:ping-tcp") && matched_owner != Some(false) {
+        return;
+    }
+
+    // Keep the real client alive. A fresh sample may differ from the original
+    // routing decision, so label each separately and never retry the request.
+    let describe = |owner: Option<&SocketProcessOwner>| {
+        let Some(owner) = owner else {
+            return "unknown".to_owned();
+        };
+        let pattern =
+            weneed_routing_core::DomainRegex::new_with_case(regex_path, cfg!(windows)).unwrap();
+        let path_matches = owner.process_path.as_deref().map(|path| {
+            if cfg!(windows) {
+                pattern.is_match(&path.replace('\\', "/"))
+            } else {
+                pattern.is_match(path)
+            }
+        });
+        format!(
+            "pid={:?}, uid={:?}, osUser={}, processName={}, processPath={}, processPathRegex={path_matches:?}",
+            owner.pid,
+            owner.os_uid,
+            owner.os_user == expected.os_user,
+            owner.process_name == expected.process_name,
+            owner.process_path == expected.process_path
+        )
+    };
+    #[cfg(target_os = "freebsd")]
+    for entry in recorded {
+        eprintln!(
+            "routing sample: peer={:?}, {}, {}",
+            entry.peer,
+            entry.snapshots,
+            describe(entry.owner.as_ref())
+        );
+    }
+    let fresh = find_socket_process_owner(SocketTransport::Tcp, source, Some(peer));
+    panic!(
+        "expected A:ping-tcp, got {reply:?}, source={source}, peer={peer}, matched_owner={matched_owner:?}, expected_pid={:?}, fresh sample: {}",
+        expected.pid,
+        describe(fresh.as_ref())
+    );
 }
 
 fn udp_direct_exchange(proxy_port: u16, payload: &[u8]) -> Vec<u8> {
@@ -410,8 +511,7 @@ fn live_tcp_and_udp_os_user_process_routing_auto() {
     let (core, warnings) = start_core(&cfg.to_string(), &dir.0);
     assert_eq!(warnings, 0);
 
-    let tcp_reply = socks5_exchange(socks_port, tcp_b.port, b"ping-tcp");
-    assert_eq!(tcp_reply, b"A:ping-tcp");
+    assert_live_tcp_route(socks_port, tcp_b.port, &owner, &regex_path);
     assert_eq!(tcp_a.hits.load(Ordering::Acquire), 1);
     assert_eq!(tcp_b.hits.load(Ordering::Acquire), 0);
 

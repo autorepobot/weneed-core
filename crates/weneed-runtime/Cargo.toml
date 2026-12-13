@@ -131,6 +131,7 @@ weneed-vision-core = { path = "../weneed-vision-core" }
 zeroize.workspace = true
 
 [dev-dependencies]
+weneed-network-source = { path = "../weneed-network-source", features = ["test-support"] }
 weneed-platform-net = { path = "../weneed-platform-net", features = ["test-support"] }
 weneed-tun-tcp = { path = "../weneed-tun-tcp", features = ["test-support"] }
 weneed-xhttp = { path = "../weneed-xhttp", features = ["test-support"] }

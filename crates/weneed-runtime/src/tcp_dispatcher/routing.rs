@@ -50,10 +50,9 @@ where
     pub(crate) fn lookup_process_owner(
         &self,
         network: weneed_routing_core::Network,
-        source: Option<SocketAddr>,
-        source_rewritten: bool,
+        ingress: &IngressContext<'_>,
     ) -> Option<crate::process_info::SocketProcessOwner> {
-        self.process_lookup.lookup(network, source, source_rewritten)
+        self.process_lookup.lookup_ingress(network, ingress)
     }
 
     pub(crate) fn emit_audit_event(
@@ -429,11 +428,7 @@ where
         };
         let target = self.resolve_fake_ip_target(target, &mut ingress)?;
         let target = target.as_ref();
-        let resolved_owner = self.process_lookup.lookup(
-            target.network(),
-            ingress.source,
-            ingress.source_rewritten,
-        );
+        let resolved_owner = self.process_lookup.lookup_ingress(target.network(), &ingress);
         crate::process_info::enrich_ingress(&mut ingress, resolved_owner.as_ref());
         let Some(router) = &self.router else {
             return Ok(Some(0));
@@ -579,11 +574,7 @@ where
         };
         let target = self.resolve_fake_ip_target(target, &mut ingress)?;
         let target = target.as_ref();
-        let resolved_owner = self.process_lookup.lookup(
-            target.network(),
-            ingress.source,
-            ingress.source_rewritten,
-        );
+        let resolved_owner = self.process_lookup.lookup_ingress(target.network(), &ingress);
         crate::process_info::enrich_ingress(&mut ingress, resolved_owner.as_ref());
         let selected =
             self.select_route_with_resolver(target, resolver, cancellation, &mut ingress)?;
