@@ -602,3 +602,180 @@ async fn dropped_shutdown_wait_cannot_refresh_original_five_second_deadline() {
     assert_eq!(counters.shutdowns.values().0, 0);
     assert_eq!(counters.io.values().0, 0);
 }
+
+#[tokio::test]
+async fn owned_raw_io_accepts_authenticated_non_vision_reality_ktls_and_rejects_invalid_states() {
+    use weneed_reality_wire::RealityCertificateVerification;
+    use weneed_transport_core::PhysicalRealityClientConnection;
+    use weneed_xhttp::reality_async::RustlsAsyncStream;
+    use weneed_xhttp::reality_async::direct_tests::make_test_reality_ktls_state;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = crate::NetworkAuthority::default();
+    let facts = Arc::new(RawSessionFacts::new());
+    let counters = Arc::new(RawCounters::default());
+
+    // 1. Authenticated non-Vision kTLS wrapped in RawIo::Network(RawIo::Reality(...)) succeeds with direct=None.
+    let socket = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (_peer1, _) = listener.accept().await.unwrap();
+    let lease1 = authority
+        .commit_candidate(authority.begin_candidate().unwrap())
+        .unwrap();
+    let ktls_stream = RustlsAsyncStream::<PhysicalRealityClientConnection, TcpStream>::from_test_ktls_state(
+        socket,
+        make_test_reality_ktls_state(Some(RealityCertificateVerification::RealityAuthenticated)),
+        false,
+    );
+    let raw_io = RawIo::with_tcp_socket(RawIo::Reality(Box::new(ktls_stream)), lease1, None);
+    let owned = OwnedRawIo::new(raw_io, Arc::clone(&facts), &counters)
+        .expect("authenticated non-Vision Reality kTLS must pass OwnedRawIo::new()");
+    assert!(owned.direct.is_none());
+    drop(owned);
+    assert_eq!(counters.io.values().0, 0);
+
+    // 2. Vision kTLS wrapped in RawIo::Network(RawIo::Reality(...)) is rejected.
+    let socket2 = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (_peer2, _) = listener.accept().await.unwrap();
+    let lease2 = authority
+        .commit_candidate(authority.begin_candidate().unwrap())
+        .unwrap();
+    let vision_stream = RustlsAsyncStream::<PhysicalRealityClientConnection, TcpStream>::from_test_ktls_state(
+        socket2,
+        make_test_reality_ktls_state(Some(RealityCertificateVerification::RealityAuthenticated)),
+        true,
+    );
+    let err = OwnedRawIo::new(
+        RawIo::with_tcp_socket(RawIo::Reality(Box::new(vision_stream)), lease2, None),
+        Arc::clone(&facts),
+        &counters,
+    )
+    .err()
+    .expect("Vision Reality kTLS must be rejected by OwnedRawIo::new()");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    // 3. Unauthenticated kTLS metadata is rejected.
+    let socket3 = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (_peer3, _) = listener.accept().await.unwrap();
+    let lease3 = authority
+        .commit_candidate(authority.begin_candidate().unwrap())
+        .unwrap();
+    let unauth_stream = RustlsAsyncStream::<PhysicalRealityClientConnection, TcpStream>::from_test_ktls_state(
+        socket3,
+        make_test_reality_ktls_state(None),
+        false,
+    );
+    let err = OwnedRawIo::new(
+        RawIo::with_tcp_socket(RawIo::Reality(Box::new(unauth_stream)), lease3, None),
+        Arc::clone(&facts),
+        &counters,
+    )
+    .err()
+    .expect("unauthenticated Reality kTLS must be rejected by OwnedRawIo::new()");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(counters.io.values().0, 0);
+}
+
+#[tokio::test]
+async fn owned_raw_io_anti_dpi_reality_enforces_direct_control_contract() {
+    use weneed_platform_net::anti_dpi::{AntiDpiTcpConfig, AntiDpiTcpStream, TcpSpoofBindContext};
+    use weneed_reality_wire::RealityCertificateVerification;
+    use weneed_transport_core::PhysicalRealityClientConnection;
+    use weneed_xhttp::reality_async::RustlsAsyncStream;
+    use weneed_xhttp::reality_async::direct_tests::make_test_reality_ktls_state;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = crate::NetworkAuthority::default();
+    let facts = Arc::new(RawSessionFacts::new());
+    let counters = Arc::new(RawCounters::default());
+    let make_anti_dpi = |sock| {
+        AntiDpiTcpStream::new(
+            sock,
+            AntiDpiTcpConfig {
+                fragment: None,
+                tls_spoof: None,
+                is_direct: false,
+                spoof_bind: TcpSpoofBindContext::default(),
+            },
+        )
+    };
+
+    // 1. Authenticated non-Vision kTLS on AntiDpiReality succeeds with direct=None.
+    let sock1 = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (_peer1, _) = listener.accept().await.unwrap();
+    let lease1 = authority
+        .commit_candidate(authority.begin_candidate().unwrap())
+        .unwrap();
+    let stream1 =
+        RustlsAsyncStream::<PhysicalRealityClientConnection, AntiDpiTcpStream>::from_test_ktls_state(
+            make_anti_dpi(sock1),
+            make_test_reality_ktls_state(Some(
+                RealityCertificateVerification::RealityAuthenticated,
+            )),
+            false,
+        );
+    let owned = OwnedRawIo::new(
+        RawIo::with_tcp_socket(RawIo::AntiDpiReality(Box::new(stream1)), lease1, None),
+        Arc::clone(&facts),
+        &counters,
+    )
+    .expect("authenticated non-Vision AntiDpiReality kTLS must pass OwnedRawIo::new()");
+    assert!(owned.direct.is_none());
+    drop(owned);
+
+    // 2. Vision kTLS on AntiDpiReality is rejected.
+    let sock2 = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (_peer2, _) = listener.accept().await.unwrap();
+    let lease2 = authority
+        .commit_candidate(authority.begin_candidate().unwrap())
+        .unwrap();
+    let stream2 =
+        RustlsAsyncStream::<PhysicalRealityClientConnection, AntiDpiTcpStream>::from_test_ktls_state(
+            make_anti_dpi(sock2),
+            make_test_reality_ktls_state(Some(
+                RealityCertificateVerification::RealityAuthenticated,
+            )),
+            true,
+        );
+    let err = OwnedRawIo::new(
+        RawIo::with_tcp_socket(RawIo::AntiDpiReality(Box::new(stream2)), lease2, None),
+        Arc::clone(&facts),
+        &counters,
+    )
+    .err()
+    .expect("Vision AntiDpiReality kTLS must be rejected");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    // 3. Unauthenticated kTLS on AntiDpiReality is rejected.
+    let sock3 = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (_peer3, _) = listener.accept().await.unwrap();
+    let lease3 = authority
+        .commit_candidate(authority.begin_candidate().unwrap())
+        .unwrap();
+    let stream3 =
+        RustlsAsyncStream::<PhysicalRealityClientConnection, AntiDpiTcpStream>::from_test_ktls_state(
+            make_anti_dpi(sock3),
+            make_test_reality_ktls_state(None),
+            false,
+        );
+    let err = OwnedRawIo::new(
+        RawIo::with_tcp_socket(RawIo::AntiDpiReality(Box::new(stream3)), lease3, None),
+        Arc::clone(&facts),
+        &counters,
+    )
+    .err()
+    .expect("unauthenticated AntiDpiReality kTLS must be rejected");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(counters.io.values().0, 0);
+}

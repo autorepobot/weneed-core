@@ -1185,7 +1185,7 @@ mod freebsd_socket_process {
     use std::ffi::CStr;
     use std::net::{IpAddr, SocketAddr};
 
-    struct Layout {
+    pub(super) struct Layout {
         head_size: usize,
         tcp_item_size: usize,
         udp_item_size: usize,
@@ -1197,7 +1197,11 @@ mod freebsd_socket_process {
         file_item_size: usize,
         data_offset: usize,
         pid_offset: usize,
+        uid_offset: usize,
+        type_offset: usize,
     }
+
+    const DTYPE_SOCKET: i16 = 2;
 
     #[repr(C)]
     struct RawPasswd {
@@ -1270,15 +1274,9 @@ mod freebsd_socket_process {
         None
     }
 
-    fn layout_for_host() -> Option<Layout> {
-        let release = sysctl_raw("kern.osrelease")?;
-        let text = String::from_utf8_lossy(&release);
-        let major = text
-            .split('.')
-            .next()
-            .and_then(|s| s.trim_matches('\0').parse::<u32>().ok())?;
+    pub(super) fn layout_for_major(major: u32) -> Option<Layout> {
         match major {
-            11 => Some(Layout {
+            11 if cfg!(target_pointer_width = "64") => Some(Layout {
                 head_size: 32,
                 tcp_item_size: 1304,
                 udp_item_size: 632,
@@ -1290,6 +1288,8 @@ mod freebsd_socket_process {
                 file_item_size: 80,
                 data_offset: 56,
                 pid_offset: 8,
+                uid_offset: 12,
+                type_offset: 32,
             }),
             12..=15 => Some(Layout {
                 head_size: 64,
@@ -1303,9 +1303,21 @@ mod freebsd_socket_process {
                 file_item_size: 128,
                 data_offset: 56,
                 pid_offset: 8,
+                uid_offset: 12,
+                type_offset: 32,
             }),
             _ => None,
         }
+    }
+
+    fn layout_for_host() -> Option<Layout> {
+        let release = sysctl_raw("kern.osrelease")?;
+        let text = String::from_utf8_lossy(&release);
+        let major = text
+            .split('.')
+            .next()
+            .and_then(|s| s.trim_matches('\0').parse::<u32>().ok())?;
+        layout_for_major(major)
     }
 
     #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -1380,38 +1392,73 @@ mod freebsd_socket_process {
         }
 
         let (_, socket_key) = best?;
-        let pid = find_pid_by_socket(&layout, socket_key)?;
-        if pid == 0 {
-            return None;
-        }
+        let (pid, uid) = find_pid_and_uid_by_socket(&layout, socket_key)?;
         let mut owner = crate::SocketProcessOwner {
             pid: Some(pid),
+            os_uid: Some(uid),
+            os_user: resolve_username(uid),
             ..Default::default()
         };
         if let Some(path) = pid_exec_path(pid) {
             owner.process_name = crate::extract_process_name(&path, false);
             owner.process_path = Some(path);
         }
-        let (uid, user) = pid_uid_and_user(pid);
-        owner.os_uid = uid;
-        owner.os_user = user.or_else(|| uid.and_then(resolve_username));
         Some(owner)
     }
 
-    fn find_pid_by_socket(layout: &Layout, socket_key: [u8; 8]) -> Option<u32> {
+    fn find_pid_and_uid_by_socket(layout: &Layout, socket_key: [u8; 8]) -> Option<(u32, u32)> {
         let files = sysctl_raw("kern.file")?;
+        parse_xfile_pid_and_uid(layout, &files, socket_key)
+    }
+
+    pub(super) fn parse_xfile_pid_and_uid(
+        layout: &Layout,
+        files: &[u8],
+        socket_key: [u8; 8],
+    ) -> Option<(u32, u32)> {
+        if files.is_empty() || !files.len().is_multiple_of(layout.file_item_size) {
+            return None;
+        }
+        let expected_size = u64::try_from(layout.file_item_size).ok()?;
         let mut offset = 0usize;
         while offset
             .checked_add(layout.file_item_size)
             .is_some_and(|end| end <= files.len())
         {
-            if files[offset + layout.data_offset..offset + layout.data_offset + 8] == socket_key {
-                let pid_bytes: [u8; 4] = files[offset + layout.pid_offset..offset + layout.pid_offset + 4]
-                    .try_into()
-                    .ok()?;
-                return Some(u32::from_ne_bytes(pid_bytes));
-            }
+            let record = files.get(offset..offset + layout.file_item_size)?;
             offset += layout.file_item_size;
+
+            let size_bytes: [u8; 8] = record.get(0..8)?.try_into().ok()?;
+            if u64::from_ne_bytes(size_bytes) != expected_size {
+                return None;
+            }
+            let type_bytes: [u8; 2] = record
+                .get(layout.type_offset..layout.type_offset + 2)?
+                .try_into()
+                .ok()?;
+            if i16::from_ne_bytes(type_bytes) != DTYPE_SOCKET {
+                continue;
+            }
+            if record.get(layout.data_offset..layout.data_offset + 8)? != socket_key.as_slice() {
+                continue;
+            }
+            let pid_bytes: [u8; 4] = record
+                .get(layout.pid_offset..layout.pid_offset + 4)?
+                .try_into()
+                .ok()?;
+            let pid = i32::from_ne_bytes(pid_bytes);
+            let Ok(pid) = u32::try_from(pid) else {
+                continue;
+            };
+            if pid == 0 {
+                continue;
+            }
+            let uid_bytes: [u8; 4] = record
+                .get(layout.uid_offset..layout.uid_offset + 4)?
+                .try_into()
+                .ok()?;
+            let uid = u32::from_ne_bytes(uid_bytes);
+            return Some((pid, uid));
         }
         None
     }
@@ -1439,23 +1486,6 @@ mod freebsd_socket_process {
         let slice = &buf[..size.min(buf.len())];
         let path = std::str::from_utf8(slice).ok()?.trim_end_matches('\0');
         (!path.is_empty()).then(|| path.to_owned())
-    }
-
-    fn pid_uid_and_user(pid: u32) -> (Option<u32>, Option<String>) {
-        let Ok(out) = std::process::Command::new("/bin/ps")
-            .args(["-o", "uid=", "-o", "user=", "-p", &pid.to_string()])
-            .output()
-        else {
-            return (None, None);
-        };
-        if !out.status.success() {
-            return (None, None);
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut parts = text.split_ascii_whitespace();
-        let uid = parts.next().and_then(|s| s.parse::<u32>().ok());
-        let user = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
-        (uid, user)
     }
 
     fn resolve_username(uid: u32) -> Option<String> {
@@ -1520,5 +1550,66 @@ mod tests {
                 "ifconfig {assigned} destroy failed: {status}"
             );
         }
+    }
+
+    #[test]
+    fn parse_xfile_pid_and_uid_handles_zero_and_nonzero_uids_and_rejects_invalid_records() {
+        let build_record = |size: usize, xf_size: u64, pid: i32, uid: u32, dtype: i16, key: [u8; 8]| {
+            let mut rec = vec![0_u8; size];
+            rec[0..8].copy_from_slice(&xf_size.to_ne_bytes());
+            rec[8..12].copy_from_slice(&pid.to_ne_bytes());
+            rec[12..16].copy_from_slice(&uid.to_ne_bytes());
+            rec[32..34].copy_from_slice(&dtype.to_ne_bytes());
+            rec[56..64].copy_from_slice(&key);
+            rec
+        };
+
+        let target_key = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let other_key = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x99];
+        let layout_15 = freebsd_socket_process::layout_for_major(15).expect("FreeBSD 15 layout");
+
+        // Skip non-socket descriptor, wrong socket key, and non-positive PIDs, then accept valid UID 0.
+        let mut table = Vec::new();
+        table.extend(build_record(128, 128, 100, 1000, 1, target_key)); // DTYPE_VNODE
+        table.extend(build_record(128, 128, 2222, 2000, 2, other_key)); // valid socket with different xf_data
+        table.extend(build_record(128, 128, 0, 1000, 2, target_key)); // pid == 0
+        table.extend(build_record(128, 128, -5, 1000, 2, target_key)); // negative pid
+        table.extend(build_record(128, 128, 4321, 0, 2, target_key)); // valid root uid 0
+        assert_eq!(
+            freebsd_socket_process::parse_xfile_pid_and_uid(&layout_15, &table, target_key),
+            Some((4321, 0))
+        );
+
+        // Non-zero UID matches cleanly.
+        let nonzero = build_record(128, 128, 9876, 1001, 2, target_key);
+        assert_eq!(
+            freebsd_socket_process::parse_xfile_pid_and_uid(&layout_15, &nonzero, target_key),
+            Some((9876, 1001))
+        );
+
+        // Mismatched xf_size, truncated table, and unknown OS major are rejected.
+        let bad_size = build_record(128, 80, 9876, 1001, 2, target_key);
+        assert_eq!(
+            freebsd_socket_process::parse_xfile_pid_and_uid(&layout_15, &bad_size, target_key),
+            None
+        );
+        assert_eq!(
+            freebsd_socket_process::parse_xfile_pid_and_uid(&layout_15, &nonzero[..100], target_key),
+            None
+        );
+        assert!(freebsd_socket_process::layout_for_major(99).is_none());
+
+        // FreeBSD 11 LP64 layout (80-byte record) is supported on 64-bit targets only.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let layout_11 = freebsd_socket_process::layout_for_major(11).expect("FreeBSD 11 LP64 layout");
+            let rec_11 = build_record(80, 80, 777, 0, 2, target_key);
+            assert_eq!(
+                freebsd_socket_process::parse_xfile_pid_and_uid(&layout_11, &rec_11, target_key),
+                Some((777, 0))
+            );
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        assert!(freebsd_socket_process::layout_for_major(11).is_none());
     }
 }

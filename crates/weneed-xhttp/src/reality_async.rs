@@ -323,16 +323,71 @@ where
             .clone())
     }
 
-    /// Optional Direct control for a transport that keeps using encrypted I/O under kTLS.
+    /// Grants a Reality Direct handle while the session stays on Rustls, or returns
+    /// `Ok(None)` when an authenticated non-Vision session has transitioned to kTLS.
     ///
     /// # Errors
-    /// Propagates a failure to authorize Direct on a non-kTLS transport.
+    ///
+    /// Returns `PermissionDenied` when the backend is transitioning, Vision is enabled
+    /// on kTLS, or Reality authentication/handshake completion is not satisfied.
     #[cfg(feature = "experimental-vless-raw-async")]
-    pub fn optional_direct_control(&mut self) -> io::Result<Option<RealityDirectControl>> {
-        if matches!(&self.state.connection, ConnectionBackend::Ktls(_)) {
-            return Ok(None);
+    pub fn direct_control_if_available(&mut self) -> io::Result<Option<RealityDirectControl>> {
+        match &self.state.connection {
+            ConnectionBackend::Rustls(_) => self.direct_control().map(Some),
+            ConnectionBackend::Ktls(state) => {
+                if self.state.vision_flow {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Reality Direct is unavailable when Vision is enabled on kTLS",
+                    ));
+                }
+                if state.metadata().reality_verification
+                    != Some(RealityCertificateVerification::RealityAuthenticated)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Reality Direct requires a Reality-authenticated kTLS session",
+                    ));
+                }
+                Ok(None)
+            }
+            ConnectionBackend::Transitioning => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Reality Direct is unavailable while TLS backend is transitioning",
+            )),
         }
-        self.direct_control().map(Some)
+    }
+
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        feature = "experimental-vless-raw-async"
+    ))]
+    pub fn from_test_ktls_state(
+        io: IO,
+        state: weneed_tls_certs::ktls_stream::ActiveKtlsState,
+        vision_flow: bool,
+    ) -> Self {
+        Self {
+            io,
+            state: Box::new(RustlsStreamState {
+                connection: ConnectionBackend::Ktls(Box::new(state)),
+                io_flags: StreamIoFlags::default(),
+                #[cfg(feature = "transport-xhttp")]
+                h2_peer_eof: false,
+                closure: TlsClosureSnapshot::default(),
+                tls_record: TlsRecordBoundary::default(),
+                direct_control: None,
+                write_framing: WriteFraming::Tls,
+                terminal_tls: None,
+                handshake_addrs: None,
+                ktls_plan: weneed_config_adapter::KtlsPlan { tx: true, rx: true },
+                vision_flow,
+                #[cfg(feature = "experimental-vless-raw-async")]
+                reality_close_observer: RealityCloseObserverState::Unset,
+            }),
+            #[cfg(target_os = "linux")]
+            tcp_probe: None,
+        }
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]

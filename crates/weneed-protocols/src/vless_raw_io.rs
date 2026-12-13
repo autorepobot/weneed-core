@@ -541,10 +541,11 @@ impl RawIo {
 
     fn take_reality_direct_control(&mut self) -> io::Result<Option<RealityDirectControl>> {
         match self {
-            Self::Reality(stream) => stream.optional_direct_control(),
-            Self::TfoReality(stream) => stream.optional_direct_control(),
+            Self::Reality(stream) => stream.direct_control_if_available(),
+            Self::AntiDpiReality(stream) => stream.direct_control_if_available(),
+            Self::TfoReality(stream) => stream.direct_control_if_available(),
             #[cfg(unix)]
-            Self::UnixReality(stream) => stream.optional_direct_control(),
+            Self::UnixReality(stream) => stream.direct_control_if_available(),
             Self::Prefixed(stream) => stream.io.take_reality_direct_control(),
             Self::Shadowsocks(stream) => stream.get_mut().take_reality_direct_control(),
             Self::Network(network) => network.inner.take_reality_direct_control(),

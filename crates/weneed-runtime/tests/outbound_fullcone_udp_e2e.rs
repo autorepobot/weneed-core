@@ -26,8 +26,8 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -205,7 +205,11 @@ impl LoopbackPki {
 /// exact original remote source preservation and whether 2 targets shared 1 server egress port.
 struct TaggedUdpEcho {
     addr: SocketAddrV4,
-    hits: Arc<std::sync::atomic::AtomicUsize>,
+    hits: Arc<AtomicUsize>,
+    recv_errors: Arc<AtomicUsize>,
+    send_errors: Arc<AtomicUsize>,
+    last_error: Arc<Mutex<Option<String>>>,
+    exited: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -218,8 +222,16 @@ impl TaggedUdpEcho {
         let SocketAddr::V4(addr) = sock.local_addr().unwrap() else {
             unreachable!();
         };
-        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::new(AtomicUsize::new(0));
         let hits_c = Arc::clone(&hits);
+        let recv_errors = Arc::new(AtomicUsize::new(0));
+        let recv_errors_c = Arc::clone(&recv_errors);
+        let send_errors = Arc::new(AtomicUsize::new(0));
+        let send_errors_c = Arc::clone(&send_errors);
+        let last_error = Arc::new(Mutex::new(None));
+        let last_error_c = Arc::clone(&last_error);
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_c = Arc::clone(&exited);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let handle = thread::spawn(move || {
@@ -233,23 +245,68 @@ impl TaggedUdpEcho {
                             peer.port(),
                             String::from_utf8_lossy(&buf[..n])
                         );
-                        let _ = sock.send_to(msg.as_bytes(), peer);
+                        if let Err(err) = sock.send_to(msg.as_bytes(), peer) {
+                            send_errors_c.fetch_add(1, Ordering::Relaxed);
+                            *last_error_c
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(format!("send_to({peer}): {err}"));
+                        }
                     }
                     Err(e)
                         if matches!(
                             e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::Interrupted
                         ) => {}
-                    Err(_) => break,
+                    // Windows UDP sockets may surface WSAECONNRESET (10054) from a prior ICMP
+                    // Port Unreachable; keep the shared echo thread alive across probes.
+                    Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::ConnectionReset => {
+                        recv_errors_c.fetch_add(1, Ordering::Relaxed);
+                        *last_error_c
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(format!("recv_from transient reset: {e}"));
+                    }
+                    Err(e) => {
+                        recv_errors_c.fetch_add(1, Ordering::Relaxed);
+                        *last_error_c
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(format!("recv_from exit: {e}"));
+                        break;
+                    }
                 }
             }
+            exited_c.store(true, Ordering::Release);
         });
         Self {
             addr,
             hits,
+            recv_errors,
+            send_errors,
+            last_error,
+            exited,
             stop,
             handle: Some(handle),
         }
+    }
+
+    fn diag(&self, hits_before: usize) -> String {
+        let total_hits = self.hits.load(Ordering::Relaxed);
+        let hits_delta = total_hits.saturating_sub(hits_before);
+        let recv_errors = self.recv_errors.load(Ordering::Relaxed);
+        let send_errors = self.send_errors.load(Ordering::Relaxed);
+        let exited = self.exited.load(Ordering::Acquire);
+        let last_error = self
+            .last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        format!(
+            "hits_delta={hits_delta}, total_hits={total_hits}, recv_errors={recv_errors}, send_errors={send_errors}, exited={exited}, last_error={last_error:?}"
+        )
     }
 }
 
@@ -586,8 +643,81 @@ fn run_tun_probe(
     })
 }
 
+struct MixedProbeCtx<'a> {
+    udp: &'a UdpSocket,
+    relay: SocketAddr,
+    label: &'a str,
+    echo_a: &'a TaggedUdpEcho,
+    echo_b: &'a TaggedUdpEcho,
+    first_echo_hits: usize,
+    second_echo_hits: usize,
+}
+
+fn probe_mixed_udp_target<F: FnMut(&[u8]) -> Option<u16>>(
+    ctx: &MixedProbeCtx<'_>,
+    pkt: &[u8],
+    tag_label: &str,
+    mut accept: F,
+) -> u16 {
+    let mut buf = [0u8; 2048];
+    let deadline = Instant::now() + IO_BOUND;
+    let retry_interval = Duration::from_millis(300);
+    let mut attempts = 0usize;
+    let mut last_send: Option<Instant> = None;
+    let mut last_err: Option<String> = None;
+    loop {
+        if last_send.is_none_or(|t| t.elapsed() >= retry_interval) {
+            ctx.udp.send_to(pkt, ctx.relay).unwrap();
+            attempts += 1;
+            last_send = Some(Instant::now());
+        }
+        match ctx.udp.recv_from(&mut buf) {
+            Ok((n, peer)) => {
+                if Instant::now() >= deadline {
+                    last_err = Some("received reply after probe deadline".to_owned());
+                } else if peer != ctx.relay {
+                    last_err = Some(format!(
+                        "ignored unexpected UDP peer {peer} != {}",
+                        ctx.relay
+                    ));
+                } else if let Some(port) = accept(&buf[..n]) {
+                    return port;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) || (cfg!(windows) && e.kind() == io::ErrorKind::ConnectionReset) =>
+            {
+                last_err = Some(format!(
+                    "kind={:?}, raw_os_error={:?}, msg={e}",
+                    e.kind(),
+                    e.raw_os_error()
+                ));
+            }
+            Err(e) => panic!(
+                "{}: {tag_label} recv failed after {attempts} attempts: {e} (echo_a=[{}], echo_b=[{}])",
+                ctx.label,
+                ctx.echo_a.diag(ctx.first_echo_hits),
+                ctx.echo_b.diag(ctx.second_echo_hits),
+            ),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}: {tag_label} timed out after {attempts} attempts (last_err={last_err:?}, echo_a=[{}], echo_b=[{}])",
+            ctx.label,
+            ctx.echo_a.diag(ctx.first_echo_hits),
+            ctx.echo_b.diag(ctx.second_echo_hits),
+        );
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "shared mixed-in SOCKS5 Full-Cone UDP probe helper taking explicit per-case routing, DNS, and echo fixture parameters"
 )]
 fn run_mixed_socks5_probe(
@@ -633,71 +763,89 @@ fn run_mixed_socks5_probe(
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     udp.set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
-    let mut buf = [0u8; 2048];
-
-    let mut recv_with_retry = |pkt: &[u8], tag_label: &str| -> Vec<u8> {
-        let deadline = Instant::now() + IO_BOUND;
-        loop {
-            udp.send_to(pkt, relay).unwrap();
-            match udp.recv_from(&mut buf) {
-                Ok((n, _)) => return buf[..n].to_vec(),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) && Instant::now() < deadline => {}
-                Err(e) => panic!("{label}: {tag_label} recv failed: {e}"),
-            }
-        }
+    let ctx = MixedProbeCtx {
+        udp: &udp,
+        relay,
+        label,
+        echo_a,
+        echo_b,
+        first_echo_hits: echo_a.hits.load(Ordering::Relaxed),
+        second_echo_hits: echo_b.hits.load(Ordering::Relaxed),
     };
 
     let (port_a, port_b) = if use_domains {
-        let raw_a = recv_with_retry(
-            &encode_socks5_udp_domain("echo-a.test", echo_a.addr.port(), b"dom-a"),
+        let first_expected_port = echo_a.addr.port();
+        let second_expected_port = echo_b.addr.port();
+        let port_a = probe_mixed_udp_target(
+            &ctx,
+            &encode_socks5_udp_domain("echo-a.test", first_expected_port, b"dom-a"),
             "domain echo_a",
+            |raw| {
+                let (dom, reply_port, pay) = decode_socks5_udp_domain(raw);
+                assert_eq!(dom, "echo-a.test", "{label}: wrong reply domain for A");
+                assert_eq!(
+                    reply_port, first_expected_port,
+                    "{label}: wrong reply port for A"
+                );
+                Some(parse_tagged_port(&pay, "A", "dom-a"))
+            },
         );
-        let (dom_a, first_reply_port, pay_a) = decode_socks5_udp_domain(&raw_a);
-        assert_eq!(dom_a, "echo-a.test", "{label}: wrong reply domain for A");
-        assert_eq!(
-            first_reply_port,
-            echo_a.addr.port(),
-            "{label}: wrong reply port for A"
+        let port_b = probe_mixed_udp_target(
+            &ctx,
+            &encode_socks5_udp_domain("echo-b.test", second_expected_port, b"dom-b"),
+            "domain echo_b",
+            |raw| {
+                let (dom, reply_port, pay) = decode_socks5_udp_domain(raw);
+                if dom == "echo-a.test" && reply_port == first_expected_port {
+                    // Only skip a genuine late duplicate reply from echo_a (tag, body, and port must all match).
+                    assert_eq!(
+                        parse_tagged_port(&pay, "A", "dom-a"),
+                        port_a,
+                        "{label}: unexpected payload on echo-a.test source while waiting for echo_b"
+                    );
+                    return None;
+                }
+                assert_eq!(dom, "echo-b.test", "{label}: wrong reply domain for B");
+                assert_eq!(
+                    reply_port, second_expected_port,
+                    "{label}: wrong reply port for B"
+                );
+                Some(parse_tagged_port(&pay, "B", "dom-b"))
+            },
         );
-        let port_a = parse_tagged_port(&pay_a, "A", "dom-a");
-
-        udp.set_read_timeout(Some(IO_BOUND)).unwrap();
-        udp.send_to(
-            &encode_socks5_udp_domain("echo-b.test", echo_b.addr.port(), b"dom-b"),
-            relay,
-        )
-        .unwrap();
-        let (n, _) = udp
-            .recv_from(&mut buf)
-            .unwrap_or_else(|e| panic!("{label}: domain echo_b recv failed: {e}"));
-        let (dom_b, second_reply_port, pay_b) = decode_socks5_udp_domain(&buf[..n]);
-        assert_eq!(dom_b, "echo-b.test", "{label}: wrong reply domain for B");
-        assert_eq!(
-            second_reply_port,
-            echo_b.addr.port(),
-            "{label}: wrong reply port for B"
-        );
-        let port_b = parse_tagged_port(&pay_b, "B", "dom-b");
         (port_a, port_b)
     } else {
-        let raw_a = recv_with_retry(&encode_socks5_udp_v4(echo_a.addr, b"mix-a"), "echo_a");
-        let (src_a, pay_a) = decode_socks5_udp_v4(&raw_a);
-        assert_eq!(src_a, echo_a.addr, "{label}: wrong reply source for A");
-        let port_a = parse_tagged_port(&pay_a, "A", "mix-a");
-
-        udp.set_read_timeout(Some(IO_BOUND)).unwrap();
-        udp.send_to(&encode_socks5_udp_v4(echo_b.addr, b"mix-b"), relay)
-            .unwrap();
-        let (n, _) = udp
-            .recv_from(&mut buf)
-            .unwrap_or_else(|e| panic!("{label}: echo_b recv failed: {e}"));
-        let (src_b, pay_b) = decode_socks5_udp_v4(&buf[..n]);
-        assert_eq!(src_b, echo_b.addr, "{label}: wrong reply source for B");
-        let port_b = parse_tagged_port(&pay_b, "B", "mix-b");
+        let first_addr = echo_a.addr;
+        let second_addr = echo_b.addr;
+        let port_a = probe_mixed_udp_target(
+            &ctx,
+            &encode_socks5_udp_v4(first_addr, b"mix-a"),
+            "echo_a",
+            |raw| {
+                let (src, pay) = decode_socks5_udp_v4(raw);
+                assert_eq!(src, first_addr, "{label}: wrong reply source for A");
+                Some(parse_tagged_port(&pay, "A", "mix-a"))
+            },
+        );
+        let port_b = probe_mixed_udp_target(
+            &ctx,
+            &encode_socks5_udp_v4(second_addr, b"mix-b"),
+            "echo_b",
+            |raw| {
+                let (src, pay) = decode_socks5_udp_v4(raw);
+                if src == first_addr {
+                    // Only skip a genuine late duplicate reply from echo_a (tag, body, and port must all match).
+                    assert_eq!(
+                        parse_tagged_port(&pay, "A", "mix-a"),
+                        port_a,
+                        "{label}: unexpected payload on echo_a source while waiting for echo_b"
+                    );
+                    return None;
+                }
+                assert_eq!(src, second_addr, "{label}: wrong reply source for B");
+                Some(parse_tagged_port(&pay, "B", "mix-b"))
+            },
+        );
         (port_a, port_b)
     };
 

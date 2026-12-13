@@ -654,3 +654,198 @@ fn peer_closed_write_error_recognizes_not_connected_and_apple_eprototype() {
         assert!(!is_peer_closed_write_error(&io::Error::from(kind)));
     }
 }
+
+/// Builds a userspace-backed `ActiveKtlsState` from a real in-memory TLS 1.3 handshake for
+/// cross-platform unit tests exercising `ConnectionBackend::Ktls` state machines.
+///
+/// # Panics
+///
+/// Panics if the local test certificate generation or in-memory TLS 1.3 handshake fails.
+#[cfg(all(
+    any(test, feature = "test-support"),
+    feature = "experimental-vless-raw-async"
+))]
+#[must_use]
+pub fn make_test_reality_ktls_state(
+    verification: Option<weneed_reality_wire::RealityCertificateVerification>,
+) -> weneed_tls_certs::ktls_stream::ActiveKtlsState {
+    use weneed_tls_certs::ktls_stream::{ActiveKtlsState, KtlsSessionMetadata, TlsProtoVersion};
+
+    let cert = rcgen::generate_simple_self_signed(vec!["ktls.test".to_owned()]).unwrap();
+    let der = rustls::pki_types::CertificateDer::from(cert.cert);
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der.clone()).unwrap();
+    let mut client_cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_cfg.enable_secret_extraction = true;
+    let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der], key.into())
+        .unwrap();
+    server_cfg.send_tls13_tickets = 0;
+
+    let mut client = ClientConnection::new(
+        Arc::new(client_cfg),
+        rustls::pki_types::ServerName::try_from("ktls.test").unwrap(),
+    )
+    .unwrap();
+    let mut server = ServerConnection::new(Arc::new(server_cfg)).unwrap();
+    for _ in 0..32 {
+        let mut wire = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut wire).unwrap();
+        }
+        if !wire.is_empty() {
+            let mut input = Cursor::new(wire);
+            while input.position() < input.get_ref().len() as u64 {
+                server.read_tls(&mut input).unwrap();
+                server.process_new_packets().unwrap();
+            }
+        }
+        let mut wire = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut wire).unwrap();
+        }
+        if !wire.is_empty() {
+            let mut input = Cursor::new(wire);
+            while input.position() < input.get_ref().len() as u64 {
+                client.read_tls(&mut input).unwrap();
+                client.process_new_packets().unwrap();
+            }
+        }
+        if !client.is_handshaking() && !server.is_handshaking() && !client.wants_write() {
+            break;
+        }
+    }
+    let secrets = client.dangerous_extract_secrets().unwrap();
+    let meta = KtlsSessionMetadata {
+        alpn_protocol: None,
+        protocol_version: Some(ProtocolVersion::TLSv1_3),
+        peer_certificates: None,
+        server_name: None,
+        reality_verification: verification,
+    };
+    ActiveKtlsState::from_extracted_userspace(
+        TlsProtoVersion::Tls13,
+        secrets,
+        meta,
+        Vec::new(),
+        None,
+    )
+    .unwrap()
+}
+
+#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[test]
+fn direct_control_if_available_enforces_backend_and_authentication_matrix() {
+    use weneed_reality_wire::RealityCertificateVerification;
+
+    // 1. Authenticated non-Vision kTLS: optional API yields Ok(None), strict API still rejects.
+    let mut auth_ktls = RustlsAsyncStream::<PhysicalRealityClientConnection, IoFixture>::from_test_ktls_state(
+        IoFixture::new(Vec::new()),
+        make_test_reality_ktls_state(Some(RealityCertificateVerification::RealityAuthenticated)),
+        false,
+    );
+    assert!(
+        auth_ktls.direct_control_if_available().unwrap().is_none(),
+        "authenticated non-Vision kTLS must return Ok(None)"
+    );
+    assert_eq!(
+        auth_ktls.direct_control().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied,
+        "strict direct_control() must continue rejecting active kTLS"
+    );
+
+    // 2. Vision on kTLS must be rejected.
+    let mut vision_ktls =
+        RustlsAsyncStream::<PhysicalRealityClientConnection, IoFixture>::from_test_ktls_state(
+            IoFixture::new(Vec::new()),
+            make_test_reality_ktls_state(Some(
+                RealityCertificateVerification::RealityAuthenticated,
+            )),
+            true,
+        );
+    assert_eq!(
+        vision_ktls.direct_control_if_available().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    // 3. Non-authenticated / missing verification metadata on kTLS must be rejected.
+    for invalid_verification in [
+        Some(RealityCertificateVerification::Pending),
+        Some(RealityCertificateVerification::WebPkiFallback),
+        None,
+    ] {
+        let mut unauth_ktls =
+            RustlsAsyncStream::<PhysicalRealityClientConnection, IoFixture>::from_test_ktls_state(
+                IoFixture::new(Vec::new()),
+                make_test_reality_ktls_state(invalid_verification),
+                false,
+            );
+        assert_eq!(
+            unauth_ktls.direct_control_if_available().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "kTLS with verification {invalid_verification:?} must be rejected"
+        );
+    }
+
+    // 4. Transitioning backend must be rejected.
+    let mut transitioning =
+        RustlsAsyncStream::<PhysicalRealityClientConnection, IoFixture>::from_test_ktls_state(
+            IoFixture::new(Vec::new()),
+            make_test_reality_ktls_state(Some(
+                RealityCertificateVerification::RealityAuthenticated,
+            )),
+            false,
+        );
+    transitioning.state.connection = ConnectionBackend::Transitioning;
+    assert_eq!(
+        transitioning
+            .direct_control_if_available()
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    // 5. Rustls handshaking / unauthenticated stream must be rejected.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let roots = webpki_roots::TLS_SERVER_ROOTS
+        .iter()
+        .cloned()
+        .collect::<rustls::RootCertStore>();
+    let fallback = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::clone(&provider),
+    )
+    .build()
+    .unwrap();
+    let factory = weneed_transport_core::RealityClientConnectionFactory::new(
+        [26, 6, 27],
+        [0x55; 32],
+        &[0x01, 0x02, 0x03, 0x04],
+        provider,
+        fallback,
+        None,
+    )
+    .unwrap();
+    let pending_conn = factory
+        .lease()
+        .unwrap()
+        .into_connection(rustls::pki_types::ServerName::try_from("ktls.test").unwrap())
+        .unwrap();
+    let mut pending_rustls = RustlsAsyncStream::new(IoFixture::new(Vec::new()), pending_conn);
+    assert_eq!(
+        pending_rustls
+            .direct_control_if_available()
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}

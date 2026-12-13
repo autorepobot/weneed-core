@@ -87,8 +87,40 @@ fn current_process_owner() -> SocketProcessOwner {
     let client = TcpStream::connect(srv_addr).unwrap();
     let _accepted = listener.accept().unwrap();
     let cli_addr = client.local_addr().unwrap();
-    find_socket_process_owner(SocketTransport::Tcp, cli_addr, None)
-        .expect("current process socket owner")
+    let owner = find_socket_process_owner(SocketTransport::Tcp, cli_addr, Some(srv_addr))
+        .expect("current process socket owner");
+    assert_eq!(
+        owner.pid,
+        Some(std::process::id()),
+        "socket owner PID must match current process PID"
+    );
+    #[cfg(all(unix, not(target_os = "ios")))]
+    {
+        let expected_uid = weneed_network_source::effective_uid();
+        assert_eq!(
+            owner.os_uid,
+            Some(expected_uid),
+            "socket owner os_uid must match effective_uid()"
+        );
+        let id_out = std::process::Command::new("id").arg("-un").output();
+        match id_out {
+            Ok(out) if out.status.success() => {
+                let expected_user = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !expected_user.is_empty() && expected_user != expected_uid.to_string() {
+                    assert_eq!(
+                        owner.os_user.as_deref(),
+                        Some(expected_user.as_str()),
+                        "socket owner os_user must match independent `id -un`"
+                    );
+                }
+            }
+            #[cfg(target_os = "freebsd")]
+            other => panic!("independent `id -un` failed on FreeBSD: {other:?}"),
+            #[cfg(not(target_os = "freebsd"))]
+            _ => {}
+        }
+    }
+    owner
 }
 
 struct EchoTcpServer {
@@ -396,7 +428,20 @@ fn windows_os_uid_and_not_os_uid_evaluate_unknown() {
     let dir = TempDirGuard::new("t2");
     let echo_a = EchoTcpServer::start(b"A:");
     let echo_b = EchoTcpServer::start(b"B:");
+    let echo_miss = EchoTcpServer::start(b"M:");
     let socks_port = free_tcp_port();
+
+    #[cfg(all(unix, not(target_os = "ios")))]
+    let non_matching_uid = {
+        let uid = weneed_network_source::effective_uid();
+        if uid == 42_000_001 {
+            42_000_002
+        } else {
+            42_000_001
+        }
+    };
+    #[cfg(not(all(unix, not(target_os = "ios"))))]
+    let non_matching_uid = 42_000_001_u32;
 
     let cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -410,6 +455,10 @@ fn windows_os_uid_and_not_os_uid_evaluate_unknown() {
         "route": {
             "findProcess": "auto",
             "rules": [
+                {
+                    "when": {"osUid": [non_matching_uid]},
+                    "action": {"type": "route", "outbound": "direct", "overridePort": echo_miss.port}
+                },
                 {
                     "when": {"osUid": [0, "1010000-1019999"]},
                     "action": {"type": "route", "outbound": "direct", "overridePort": echo_a.port}
@@ -425,6 +474,11 @@ fn windows_os_uid_and_not_os_uid_evaluate_unknown() {
 
     let (core, _) = start_core(&cfg.to_string(), &dir.0);
     let reply = socks5_exchange(socks_port, echo_b.port, b"uid-check");
+    assert_eq!(
+        echo_miss.hits.load(Ordering::Acquire),
+        0,
+        "non-matching osUid rule must never match"
+    );
     if cfg!(windows) {
         assert_eq!(reply, b"B:uid-check");
         assert_eq!(echo_a.hits.load(Ordering::Acquire), 0);

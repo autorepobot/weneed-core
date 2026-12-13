@@ -732,6 +732,10 @@ async fn authenticated_roundtrip_for_profile(
         let mut reply = [0_u8; 4];
         stream.read_exact(&mut reply).await.unwrap();
         assert_eq!(reply, *b"pong");
+        assert!(
+            stream.direct_control_if_available().unwrap().is_some(),
+            "authenticated Rustls Reality stream must yield Some(RealityDirectControl)"
+        );
         stream.shutdown().await.unwrap();
         drop(stream);
     } else {

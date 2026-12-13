@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 #[cfg(feature = "tun-tcp")]
 use std::net::UdpSocket;
@@ -22,7 +22,8 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::time::{Instant as TokioInstant, timeout_at};
 use weneed_config_adapter::{
     CertKeyType, load_core_config_json_at, trojan_account_id, trojan_password_sha224_hex,
 };
@@ -31,7 +32,7 @@ use weneed_routing_core::FirstAddress;
 
 use crate::cert_crypto::{SanEntry, sign_local_ca_leaf, validate_and_load_local_ca};
 use crate::fallback_capture::{CaptureTcpServer, ProxyHeader};
-use crate::reality_async::RustlsAsyncStream;
+use crate::reality_async::{RustlsAsyncStream, TlsFailureSource};
 #[cfg(feature = "tun-tcp")]
 use crate::trojan_protocol::{
     Address, Command, Destination, UdpDecoder, encode_native_udp_packet, encode_request_header,
@@ -297,6 +298,57 @@ fn prepare_core(
 fn start_core(cfg_json: &str, dir: &Path) -> CoreInstance {
     let (prepared, _) = prepare_core(cfg_json, dir);
     prepared.start().unwrap()
+}
+
+const CONTROL_DOMAIN: &str = "ok.trojan.test";
+
+struct ProbeLoopbackDns {
+    lookups: Arc<AtomicUsize>,
+}
+
+impl weneed_routing_core::Resolver for ProbeLoopbackDns {
+    fn lookup(
+        &self,
+        domain: &weneed_routing_core::DomainName,
+        _: weneed_routing_core::ResolveQuery,
+    ) -> Result<Vec<IpAddr>, weneed_routing_core::ResolveError> {
+        self.lookups.fetch_add(1, Ordering::AcqRel);
+        if domain.as_str().eq_ignore_ascii_case(CONTROL_DOMAIN)
+            || domain.as_str().eq_ignore_ascii_case("sp.udp-over-tcp.arpa")
+            || domain
+                .as_str()
+                .eq_ignore_ascii_case("sp.v2.udp-over-tcp.arpa")
+            || domain
+                .as_str()
+                .eq_ignore_ascii_case("sp.mux.sing-box.arpa")
+        {
+            Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        } else {
+            Err(weneed_routing_core::ResolveError::failed(
+                "unexpected test domain",
+            ))
+        }
+    }
+}
+
+fn start_core_with_resolver<R>(cfg_json: &str, dir: &Path, resolver: R) -> CoreInstance
+where
+    R: weneed_routing_core::Resolver + Send + Sync + 'static,
+{
+    let plan = load_core_config_json_at(cfg_json, dir).unwrap();
+    let platform = PlatformNetwork::new(
+        Arc::new(AllowAllSocketPolicy),
+        PlatformNetworkCoverage::all(),
+    );
+    let policy = test_policy();
+    let client_cfg = CoreVlessClientConfig::standard(None).unwrap();
+    CoreInstanceBuilder::new(plan, resolver, FirstAddress, platform, policy)
+        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
+        .with_vless_client(client_cfg)
+        .prepare()
+        .unwrap()
+        .start()
+        .unwrap()
 }
 
 struct EchoTcpServer {
@@ -660,24 +712,208 @@ fn tls_client_config_for_ca(ca_der: CertificateDer<'static>, alpn: &[&[u8]]) -> 
     Arc::new(cfg)
 }
 
+// A ready future can still succeed after timeout_at's deadline. Check both ends
+// and abandon the stream on timeout, since an exact read/write may be partial.
+async fn io_before<T>(
+    deadline: TokioInstant,
+    operation: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    if TokioInstant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let result = timeout_at(deadline, operation)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+    if TokioInstant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    result
+}
+
 async fn tls_connect_loopback(
     port: u16,
     cfg: Arc<ClientConfig>,
     sni: &str,
+    caller_deadline: Option<TokioInstant>,
 ) -> RustlsAsyncStream<rustls::ClientConnection> {
-    let mut tcp = None;
-    for _ in 0..40 {
-        if let Ok(s) = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
-            tcp = Some(s);
-            break;
+    let limit = TokioInstant::now() + Duration::from_secs(5);
+    let deadline = caller_deadline.map_or(limit, |outer| outer.min(limit));
+    let mut last_error = None;
+    let tcp = io_before(deadline, async {
+        loop {
+            match tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+                Ok(socket) => return Ok(socket),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    last_error = Some(err);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let conn = rustls::ClientConnection::new(cfg, ServerName::try_from(sni.to_owned()).unwrap())
-        .unwrap();
-    let mut tls = RustlsAsyncStream::from_client(tcp.unwrap(), conn);
-    tls.complete_client_handshake().await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|err| {
+        panic!("loopback connect to {port} failed: {err}, last retry: {last_error:?}")
+    });
+    let conn =
+        rustls::ClientConnection::new(cfg, ServerName::try_from(sni.to_owned()).unwrap()).unwrap();
+    let mut tls = RustlsAsyncStream::from_client(tcp, conn);
+    io_before(deadline, tls.complete_client_handshake())
+        .await
+        .unwrap_or_else(|err| panic!("TLS handshake on {port} failed: {err:?}"));
     tls
+}
+
+async fn write_probe<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
+    payload: &[u8],
+    deadline: TokioInstant,
+) -> io::Result<()> {
+    io_before(deadline, async {
+        stream.write_all(payload).await?;
+        stream.flush().await
+    })
+    .await
+}
+
+async fn read_smux_frame<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    deadline: TokioInstant,
+) -> io::Result<(u8, u32, Vec<u8>)> {
+    let mut header = [0u8; 8];
+    io_before(deadline, stream.read_exact(&mut header)).await?;
+    let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+    let sid = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        io_before(deadline, stream.read_exact(&mut body)).await?;
+    }
+    Ok((header[1], sid, body))
+}
+
+#[tokio::test]
+async fn trojan_probe_times_out_on_partial_smux_frames_and_backpressure() {
+    // Keep the other half open so stalled I/O cannot complete with EOF.
+    let frame = [1, 2, 3, 0, 1, 0, 0, 0, b'a', b'b', b'c'];
+    let limit = Duration::from_millis(50);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let ready = std::future::ready(Ok(()));
+        let expired = io_before(TokioInstant::now(), ready).await.unwrap_err();
+        assert_eq!(expired.kind(), io::ErrorKind::TimedOut);
+
+        for cut in [4, 9] {
+            let (mut tx, mut rx) = tokio::io::duplex(frame.len());
+            tx.write_all(&frame[..cut]).await.unwrap();
+            let err = read_smux_frame(&mut rx, TokioInstant::now() + limit)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::TimedOut,
+                "partial frame at {cut}"
+            );
+        }
+        let (mut tx, _rx) = tokio::io::duplex(1);
+        let err = write_probe(&mut tx, &frame, TokioInstant::now() + limit)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    })
+    .await
+    .expect("probe failed to enforce its own deadline");
+}
+
+async fn assert_allowed_tcp_echo(port: u16, cfg: Arc<ClientConfig>, target: &Destination) {
+    const PROBE: &[u8] = b"allowed-tcp";
+    let mut stream = tls_connect_loopback(port, cfg, "mux.trojan.test", None).await;
+    let mut req = encode_request_header(b"pw-mux", Command::TcpConnect, target).unwrap();
+    req.extend_from_slice(PROBE);
+    let deadline = TokioInstant::now() + Duration::from_secs(4);
+    write_probe(&mut stream, &req, deadline).await.unwrap();
+    let mut reply = [0u8; PROBE.len()];
+    io_before(deadline, stream.read_exact(&mut reply))
+        .await
+        .unwrap();
+    assert_eq!(reply, PROBE, "TCP control on listener {port}");
+}
+
+async fn assert_rejected_tls_session_closed(
+    server: &crate::CoreControl,
+    port: u16,
+    cfg: Arc<ClientConfig>,
+    payload: &[u8],
+    expected: io::ErrorKind,
+    context: &str,
+) {
+    let started = Instant::now();
+    let mut stream = tls_connect_loopback(port, cfg, "mux.trojan.test", None).await;
+    let peer = stream.inner_ref().local_addr().unwrap();
+    let deadline = TokioInstant::now() + Duration::from_secs(2);
+    let mut tmp = [0u8; 16];
+    let sent = write_probe(&mut stream, payload, deadline).await;
+    let (reading, result) = match sent {
+        Ok(()) => (true, io_before(deadline, stream.read(&mut tmp)).await),
+        Err(err) => (false, Err(err)),
+    };
+    let closure = stream.closure_snapshot();
+    let source = closure.first_failure.map(|event| event.source);
+    let closed = match &result {
+        Ok(0) => reading,
+        Err(err) => match err.kind() {
+            io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted => {
+                matches!(source, None | Some(TlsFailureSource::Io))
+            }
+            io::ErrorKind::UnexpectedEof => {
+                reading && source == Some(TlsFailureSource::MissingCloseNotify)
+            }
+            _ => false,
+        },
+        Ok(_) => false,
+    };
+    assert!(
+        closed,
+        "{context}: unexpected rejection result (reading={reading}, result={result:?}, closure={closure:?})"
+    );
+    drop(stream);
+
+    // A socket close alone cannot distinguish policy rejection from an early disconnect.
+    // Each probe uses a fresh connection and only this fixture consumes the server reports.
+    let report = io_before(deadline, async {
+        loop {
+            if let Some(record) = server
+                .drain_native_raw_socks_sessions()
+                .into_iter()
+                .find(|r| r.peer_addr == peer && r.admitted_at >= started)
+            {
+                break Ok(record.report);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|err| panic!("{context}: missing server report for {peer}: {err}"));
+    assert!(
+        report.timings.handshake_finished.is_some(),
+        "{context}: header was not parsed"
+    );
+    assert!(
+        report.timings.upload_ready.is_none(),
+        "{context}: request was forwarded"
+    );
+    let rejection =
+        crate::SocksSessionError::Handshake(crate::SocksHandshakeIoError::Read { kind: expected });
+    assert_eq!(
+        report.result,
+        Err(crate::RawSessionFailure::Frontend(rejection.into())),
+        "{context}: incorrect server rejection for {peer}"
+    );
 }
 
 fn http_api_request(
@@ -934,11 +1170,13 @@ fn trojan_native_group2_native_udp_full_cone_and_bounds() {
     let u2_port = udp2.port;
     let u1_hits = Arc::clone(&udp1.hits);
     rt.block_on(async move {
-        tokio::time::timeout(Duration::from_secs(10), Box::pin(async {
+        let deadline = TokioInstant::now() + Duration::from_secs(10);
+        timeout_at(deadline, Box::pin(async {
             let mut tls = tls_connect_loopback(
                 srv_port,
                 tls_client_config_for_ca(ca_der, &[]),
                 "udp.trojan.test",
+                Some(deadline),
             )
             .await;
             let dst1 = Destination::new(Address::Ipv4(Ipv4Addr::LOCALHOST), u1_port);
@@ -1059,21 +1297,21 @@ fn trojan_native_group3_fallbacks_fast_fail_and_proxy_protocol() {
         // 3a. < 58B non-hex HTTP probe ("GET /api HTTP/1.1\r\n\r\n", 21B) with socket kept OPEN:
         // must immediately fast-fail onto /api fallback + PROXY v2 WITHOUT waiting for 58B or timeout.
         let t0 = Instant::now();
+        let fast_fail_deadline = TokioInstant::from_std(t0 + Duration::from_secs(2));
         let mut s1 = tls_connect_loopback(
             srv_port,
             tls_client_config_for_ca(ca1, &[b"http/1.1"]),
             "fb.trojan.test",
+            Some(fast_fail_deadline),
         )
         .await;
-        s1.write_all(PATH_REQUEST).await.unwrap();
-        s1.flush().await.unwrap();
+        write_probe(&mut s1, PATH_REQUEST, fast_fail_deadline).await.unwrap();
         let mut resp1 = Vec::with_capacity(64);
         let mut tmp1 = [0u8; 64];
         loop {
-            let n = tokio::time::timeout(Duration::from_secs(2), s1.read(&mut tmp1))
+            let n = io_before(fast_fail_deadline, s1.read(&mut tmp1))
                 .await
-                .expect("short non-hex HTTP fallback waited instead of fast-failing")
-                .unwrap();
+                .expect("short non-hex HTTP fallback failed to respond within its deadline");
             if n == 0 {
                 break;
             }
@@ -1094,17 +1332,15 @@ fn trojan_native_group3_fallbacks_fast_fail_and_proxy_protocol() {
             srv_port,
             tls_client_config_for_ca(ca2, &[b"http/1.1"]),
             "other.trojan.test",
+            None,
         )
         .await;
-        s2.write_all(payload2.as_bytes()).await.unwrap();
-        s2.flush().await.unwrap();
+        let alpn_deadline = TokioInstant::now() + Duration::from_secs(2);
+        write_probe(&mut s2, payload2.as_bytes(), alpn_deadline).await.unwrap();
         let mut resp2 = Vec::with_capacity(64);
         let mut tmp2 = [0u8; 64];
         loop {
-            let n = tokio::time::timeout(Duration::from_secs(2), s2.read(&mut tmp2))
-                .await
-                .unwrap()
-                .unwrap();
+            let n = io_before(alpn_deadline, s2.read(&mut tmp2)).await.unwrap();
             if n == 0 {
                 break;
             }
@@ -1120,17 +1356,15 @@ fn trojan_native_group3_fallbacks_fast_fail_and_proxy_protocol() {
             srv_port,
             tls_client_config_for_ca(ca3, &[]),
             "fb.trojan.test",
+            None,
         )
         .await;
-        s3.write_all(RAW).await.unwrap();
-        s3.flush().await.unwrap();
+        let raw_deadline = TokioInstant::now() + Duration::from_secs(2);
+        write_probe(&mut s3, RAW, raw_deadline).await.unwrap();
         let mut resp3 = Vec::with_capacity(64);
         let mut tmp3 = [0u8; 64];
         loop {
-            let n = tokio::time::timeout(Duration::from_secs(2), s3.read(&mut tmp3))
-                .await
-                .unwrap()
-                .unwrap();
+            let n = io_before(raw_deadline, s3.read(&mut tmp3)).await.unwrap();
             if n == 0 {
                 break;
             }
@@ -1483,8 +1717,11 @@ fn trojan_native_group5_three_way_mux_xudp_limits_anti_nesting() {
     #[cfg(feature = "tun-tcp")]
     let u_mcool = free_v4_udp_port();
 
-    // srv1: sing-mux enabled + maxStreamsPerConnection=2 + trojanGoMux=true (default)
-    let srv1 = start_core(
+    let srv1_dns_lookups = Arc::new(AtomicUsize::new(0));
+
+    // srv1: sing-mux enabled + maxStreamsPerConnection=2 + trojanGoMux=true (default).
+    // Positive and rejected probes share a counting loopback resolver.
+    let srv1 = start_core_with_resolver(
         &format!(
             r#"{{
                 "general": {{"schema": {{"major": 1, "minor": 0}}, "limits": {{"maxStreamsPerConnection": 2}}}},
@@ -1521,6 +1758,9 @@ fn trojan_native_group5_three_way_mux_xudp_limits_anti_nesting() {
             }}"#
         ),
         &dir.0,
+        ProbeLoopbackDns {
+            lookups: Arc::clone(&srv1_dns_lookups),
+        },
     );
 
     #[cfg(feature = "tun-tcp")]
@@ -1626,24 +1866,15 @@ fn trojan_native_group5_three_way_mux_xudp_limits_anti_nesting() {
         .enable_all()
         .build()
         .unwrap();
-    let ca_a = pki.ca_der.clone();
-    let ca_b = pki.ca_der.clone();
-    let ca_c = pki.ca_der.clone();
+    let tls_cfg = tls_client_config_for_ca(pki.ca_der.clone(), &[]);
     let echo_p = echo_tcp.port;
-    let tcp_hits_before = echo_tcp.hits.load(Ordering::Acquire);
+    let echo_hits = Arc::clone(&echo_tcp.hits);
+    let server = srv1.control();
     rt.block_on(async move {
-        // Check 1: Trojan-Go 0x7F smux v1 TCP works on trj-mux-all AND blocks nested mux target inside substream.
-        let mut s_tgo = tls_connect_loopback(
-            p_smux_on,
-            tls_client_config_for_ca(ca_a, &[]),
-            "mux.trojan.test",
-        )
-        .await;
-        let dst_dummy = Destination::new(Address::Ipv4(Ipv4Addr::LOCALHOST), echo_p);
-        let hdr = encode_request_header(b"pw-mux", Command::Mux, &dst_dummy).unwrap();
-        s_tgo.write_all(&hdr).await.unwrap();
-
-        let send_smux = |cmd: u8, sid: u32, payload: &[u8]| -> Vec<u8> {
+        // A valid substream must keep working when a nested mux request is rejected.
+        let echo_target = Destination::new(Address::Ipv4(Ipv4Addr::LOCALHOST), echo_p);
+        let hdr = encode_request_header(b"pw-mux", Command::Mux, &echo_target).unwrap();
+        let smux_frame = |cmd: u8, sid: u32, payload: &[u8]| -> Vec<u8> {
             let mut out = Vec::with_capacity(8 + payload.len());
             out.push(1); // SMUX_VERSION_1
             out.push(cmd);
@@ -1652,92 +1883,114 @@ fn trojan_native_group5_three_way_mux_xudp_limits_anti_nesting() {
             out.extend_from_slice(payload);
             out
         };
-        // sid=1: SYN + Trojan TCP subheader + data
-        s_tgo.write_all(&send_smux(0, 1, &[])).await.unwrap();
-        let mut sub1 = crate::trojan_protocol::encode_mux_sub_header(Command::TcpConnect, &dst_dummy).unwrap();
+        let mut sub1 =
+            crate::trojan_protocol::encode_mux_sub_header(Command::TcpConnect, &echo_target).unwrap();
         sub1.extend_from_slice(b"tgo-echo");
-        s_tgo.write_all(&send_smux(2, 1, &sub1)).await.unwrap();
-
-        // sid=2: nested sing-mux target -> MUST be rejected cleanly while sid=1 keeps working!
-        s_tgo.write_all(&send_smux(0, 2, &[])).await.unwrap();
         let nested_dst = Destination::new(
             Address::Domain(b"sp.mux.sing-box.arpa".to_vec().into_boxed_slice()),
             444,
         );
         let sub2 = crate::trojan_protocol::encode_mux_sub_header(Command::TcpConnect, &nested_dst).unwrap();
-        s_tgo.write_all(&send_smux(2, 2, &sub2)).await.unwrap();
-        s_tgo.flush().await.unwrap();
+        let mut full_request = hdr.clone();
+        full_request.extend_from_slice(&smux_frame(0, 1, &[]));
+        full_request.extend_from_slice(&smux_frame(2, 1, &sub1));
 
-        let mut got_tgo = Vec::new();
-        let mut saw_sid2_fin = false;
-        let dl = tokio::time::Instant::now() + Duration::from_secs(4);
-        while (got_tgo.len() < b"tgo-echo".len() || !saw_sid2_fin)
-            && tokio::time::Instant::now() < dl
-        {
-            let mut f = [0u8; 8];
-            s_tgo.read_exact(&mut f).await.unwrap();
-            let flen = usize::from(u16::from_le_bytes([f[2], f[3]]));
-            let fsid = u32::from_le_bytes([f[4], f[5], f[6], f[7]]);
-            let mut body = vec![0u8; flen];
-            if flen > 0 {
-                s_tgo.read_exact(&mut body).await.unwrap();
-            }
-            if fsid == 1 && f[1] == 2 {
-                got_tgo.extend_from_slice(&body);
-            } else if fsid == 2 && f[1] == 1 {
-                saw_sid2_fin = true;
+        let hits_before = echo_hits.load(Ordering::Acquire);
+        let mut mux =
+            tls_connect_loopback(p_smux_on, Arc::clone(&tls_cfg), "mux.trojan.test", None).await;
+        let deadline = TokioInstant::now() + Duration::from_secs(4);
+        io_before(deadline, async {
+            mux.write_all(&full_request).await?;
+            mux.write_all(&smux_frame(0, 2, &[])).await?;
+            mux.write_all(&smux_frame(2, 2, &sub2)).await?;
+            mux.flush().await
+        })
+        .await
+        .expect("sending smux probes");
+        let mut echoed = Vec::new();
+        let mut nested_closed = false;
+        while echoed.len() < b"tgo-echo".len() || !nested_closed {
+            let (cmd, sid, body) = read_smux_frame(&mut mux, deadline)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("smux reply failed: {err:?}, echoed={echoed:?}, nested_closed={nested_closed}")
+                });
+            match (cmd, sid) {
+                (2, 1) => echoed.extend_from_slice(&body),
+                (1, 2) => nested_closed = true,
+                (2, 2) => panic!("nested smux unexpectedly returned data"),
+                _ => {}
             }
         }
-        assert_eq!(&got_tgo, b"tgo-echo");
-        assert!(saw_sid2_fin, "nested mux inside 0x7F substream was not closed");
+        assert!(TokioInstant::now() <= deadline, "late smux reply");
+        assert_eq!(echoed, b"tgo-echo");
+        let hits_after_mux = echo_hits.load(Ordering::Acquire);
+        assert_eq!(hits_after_mux, hits_before + 1);
+        assert_eq!(srv1_dns_lookups.load(Ordering::Acquire), 0, "nested mux reached DNS");
+        drop(mux);
 
-        // Check 2: trojanGoMux=false rejects 0x7F cleanly.
-        let mut s_off = tls_connect_loopback(
-            p_tgo_off,
-            tls_client_config_for_ca(ca_b, &[]),
-            "mux.trojan.test",
-        )
-        .await;
-        // The outer header is sufficient to reject Mux; substream writes can race the close.
-        s_off.write_all(&hdr).await.unwrap();
-        s_off.flush().await.unwrap();
-        let mut tmp = [0u8; 16];
-        let res = tokio::time::timeout(Duration::from_secs(2), s_off.read(&mut tmp)).await;
-        let closed = match &res {
-            Ok(Ok(0)) => true,
-            Ok(Err(err)) => matches!(
-                err.kind(),
-                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
-            ),
-            _ => false,
-        };
-        assert!(
-            closed,
-            "disabled Trojan-Go Mux should close after the request header: {res:?}"
-        );
-
-        // Check 3: Direct 0x01 + sp.udp-over-tcp.arpa and sp.v2.udp-over-tcp.arpa blocked on Trojan.
-        for uot_dom in ["sp.udp-over-tcp.arpa", "sp.v2.udp-over-tcp.arpa"] {
-            let mut s_uot = tls_connect_loopback(
-                p_smux_on,
-                tls_client_config_for_ca(ca_c.clone(), &[]),
-                "mux.trojan.test",
+        // Confirm the same listener accepts ordinary TCP, then test each rejection
+        // on a fresh connection, with and without pipelined substream frames.
+        assert_allowed_tcp_echo(p_tgo_off, Arc::clone(&tls_cfg), &echo_target).await;
+        let hits_after_tcp = echo_hits.load(Ordering::Acquire);
+        assert_eq!(hits_after_tcp, hits_after_mux + 1);
+        for (request, context) in [
+            (&hdr, "disabled Trojan-Go Mux with header only"),
+            (&full_request, "disabled Trojan-Go Mux with substream data"),
+        ] {
+            assert_rejected_tls_session_closed(
+                &server,
+                p_tgo_off,
+                Arc::clone(&tls_cfg),
+                request,
+                io::ErrorKind::PermissionDenied,
+                context,
             )
             .await;
-            let uot_dst = Destination::new(
-                Address::Domain(uot_dom.as_bytes().to_vec().into_boxed_slice()),
-                443,
-            );
-            let req = encode_request_header(b"pw-mux", Command::TcpConnect, &uot_dst).unwrap();
-            s_uot.write_all(&req).await.unwrap();
-            s_uot.flush().await.unwrap();
-            let mut b = [0u8; 8];
-            let r = tokio::time::timeout(Duration::from_secs(2), s_uot.read(&mut b)).await;
-            assert!(matches!(r, Ok(Ok(0) | Err(_))));
+            assert_eq!(echo_hits.load(Ordering::Acquire), hits_after_tcp, "{context}");
+            assert_eq!(srv1_dns_lookups.load(Ordering::Acquire), 0, "{context}");
+        }
+
+        // Exercise ordinary domain resolution on the UoT listener before asserting
+        // that the reserved domains never reach this resolver or the echo server.
+        let control_target = Destination::new(
+            Address::Domain(CONTROL_DOMAIN.as_bytes().to_vec().into_boxed_slice()),
+            echo_p,
+        );
+        assert_allowed_tcp_echo(p_smux_on, Arc::clone(&tls_cfg), &control_target).await;
+        let dns_after_control = srv1_dns_lookups.load(Ordering::Acquire);
+        let hits_after_control = echo_hits.load(Ordering::Acquire);
+        assert_eq!(dns_after_control, 1, "expected one lookup for {CONTROL_DOMAIN}");
+        assert_eq!(hits_after_control, hits_after_tcp + 1);
+
+        for domain in ["sp.udp-over-tcp.arpa", "sp.v2.udp-over-tcp.arpa"] {
+            for target_port in [echo_p, 443] {
+                let target = Destination::new(
+                    Address::Domain(domain.as_bytes().to_vec().into_boxed_slice()),
+                    target_port,
+                );
+                let mut req =
+                    encode_request_header(b"pw-mux", Command::TcpConnect, &target).unwrap();
+                req.extend_from_slice(b"uot-probe");
+                let context = format!("reserved UoT target {domain}:{target_port}");
+                assert_rejected_tls_session_closed(
+                    &server,
+                    p_smux_on,
+                    Arc::clone(&tls_cfg),
+                    &req,
+                    io::ErrorKind::InvalidData,
+                    &context,
+                )
+                .await;
+                assert_eq!(
+                    srv1_dns_lookups.load(Ordering::Acquire),
+                    dns_after_control,
+                    "{context}"
+                );
+                assert_eq!(echo_hits.load(Ordering::Acquire), hits_after_control, "{context}");
+            }
         }
     });
-    // Only sid=1 + 2 earlier TCP socks tests hit echo_tcp (nested/UoT never reached backend!).
-    let _ = tcp_hits_before;
 
     let _ = cli.shutdown();
     let _ = srv1.shutdown();

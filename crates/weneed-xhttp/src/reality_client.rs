@@ -1610,6 +1610,10 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(
+            stream.direct_control_if_available().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
             stream.reality_verification(),
             RealityCertificateVerification::Pending
         );

@@ -42,6 +42,7 @@ struct LocalAdaptiveTestDispatcher {
     epoch: AtomicU64,
     hosts: Mutex<HashMap<String, IpAddr>>,
     overrides: Mutex<HashMap<String, RouteOverrideRule>>,
+    proxy_open_modes: Mutex<Vec<bool>>,
 }
 
 impl LocalAdaptiveTestDispatcher {
@@ -50,6 +51,7 @@ impl LocalAdaptiveTestDispatcher {
             epoch: AtomicU64::new(1),
             hosts: Mutex::new(HashMap::new()),
             overrides: Mutex::new(HashMap::new()),
+            proxy_open_modes: Mutex::new(Vec::new()),
         })
     }
 
@@ -229,9 +231,13 @@ impl TunUdpDispatcher for LocalAdaptiveTestDispatcher {
 
     fn open_server_proxy_udp_association<'a>(
         &'a self,
-        _req: crate::udp_hooks::ServerProxyUdpOpenRequest,
+        req: crate::udp_hooks::ServerProxyUdpOpenRequest,
         _cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<ServerProxyUdpAssociation, TunUdpError>> {
+        self.proxy_open_modes
+            .lock()
+            .unwrap()
+            .push(req.allow_multi_target);
         Box::pin(async move {
             let (tx, rx) = mpsc::channel(32);
             Ok(ServerProxyUdpAssociation::MultiTarget {
@@ -978,4 +984,195 @@ fn udp_idle_precision_and_unlimited_sentinel() {
     assert_eq!(bucket_idle_ns(Some(Duration::from_nanos(1_999_999))), 1_999_999);
     assert_eq!(duration_ns(Duration::ZERO), 0);
     assert_eq!(duration_ns(Duration::MAX), u64::MAX);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_dropped_udp_upload_preserves_session_and_bucket_idle_timestamps() {
+    use crate::connection_policy::PolicyRateLimiter;
+    use weneed_config_adapter::NativeRateLimitPlan;
+
+    let dispatcher = LocalAdaptiveTestDispatcher::new();
+    let cancel = CancellationToken::new();
+    let limiter = Arc::new(PolicyRateLimiter::new(NativeRateLimitPlan {
+        upload_bytes_per_sec: 64,
+        download_bytes_per_sec: 0,
+        upload_burst_bytes: 64,
+        download_burst_bytes: 0,
+    }));
+    let config = AdaptiveUdpNatConfig::new(
+        dispatcher,
+        None,
+        None,
+        None,
+        None,
+        InboundUdpUser::None,
+        NativeTunUdpNatPlan::default(),
+        cancel,
+    )
+    .with_rate_limiter(Some(limiter))
+    .with_udp_idle_policy(Some(Duration::from_secs(10)), None);
+    let (pool, mut rx) = AdaptiveUdpNatPool::new(config);
+
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+
+    let first = pool
+        .send_to(ip_dest(target_addr.ip(), target_addr.port()), b"ok".to_vec())
+        .await
+        .unwrap();
+    assert!(!first.dropped && !first.blocked);
+
+    let mut buf = [0u8; 64];
+    let (n, src) = tokio::time::timeout(Duration::from_secs(2), target.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"ok");
+    target.send_to(b"reply", src).await.unwrap();
+    let rep = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected initial reply");
+    assert_eq!(rep.payload, b"reply");
+
+    let session_ts_before = pool.last_active_ns.load(Ordering::Acquire);
+    assert!(session_ts_before > 0);
+    let bucket_handles: Vec<Arc<AtomicU64>> = {
+        let guard = pool.session_idle.lock().unwrap();
+        guard
+            .bucket_idles
+            .values()
+            .map(|(_, ts)| Arc::clone(ts))
+            .collect()
+    };
+    assert_eq!(bucket_handles.len(), 1);
+    let bucket_ts_before = bucket_handles[0].load(Ordering::Acquire);
+    assert!(bucket_ts_before > 0);
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let dropped_outcome = pool
+        .send_to(
+            ip_dest(target_addr.ip(), target_addr.port()),
+            vec![0xCD; 200],
+        )
+        .await
+        .unwrap();
+    assert!(dropped_outcome.dropped, "oversized packet must be rate-dropped");
+    assert!(dropped_outcome.blocked);
+    assert_eq!(
+        pool.last_active_ns.load(Ordering::Acquire),
+        session_ts_before,
+        "rate-dropped upload must not refresh session last_active_ns"
+    );
+    assert_eq!(
+        bucket_handles[0].load(Ordering::Acquire),
+        bucket_ts_before,
+        "rate-dropped upload must not refresh bucket last_active_ns"
+    );
+
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_send_dual_target_first_packets_deliver_via_shared_proxy_and_direct_buckets() {
+    let dispatcher = LocalAdaptiveTestDispatcher::new();
+    let dispatcher_obs = Arc::clone(&dispatcher);
+    dispatcher.set_override(
+        "proxy-a.test",
+        RouteOverrideRule {
+            outbound_index: 1,
+            proxy_multi_target: true,
+            ..Default::default()
+        },
+    );
+    dispatcher.set_override(
+        "proxy-b.test",
+        RouteOverrideRule {
+            outbound_index: 1,
+            proxy_multi_target: true,
+            ..Default::default()
+        },
+    );
+    let cancel = CancellationToken::new();
+    let (pool, mut rx) = AdaptiveUdpNatPool::new(AdaptiveUdpNatConfig::new(
+        dispatcher,
+        None,
+        None,
+        None,
+        None,
+        InboundUdpUser::None,
+        NativeTunUdpNatPlan::default(),
+        cancel,
+    ));
+
+    // 1. Direct EIM bucket: single send to A, then single send to B with zero retries.
+    let target_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = target_a.local_addr().unwrap();
+    let addr_b = target_b.local_addr().unwrap();
+
+    pool.send_to(ip_dest(addr_a.ip(), addr_a.port()), b"first-a".to_vec())
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let (na, src_a) = tokio::time::timeout(Duration::from_secs(2), target_a.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..na], b"first-a");
+    target_a.send_to(b"ack-a", src_a).await.unwrap();
+    let rep_a = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("single-send direct target A reply");
+    assert_eq!(rep_a.source, ip_dest(addr_a.ip(), addr_a.port()));
+    assert_eq!(rep_a.payload, b"ack-a");
+
+    pool.send_to(ip_dest(addr_b.ip(), addr_b.port()), b"first-b".to_vec())
+        .await
+        .unwrap();
+    let (nb, src_b) = tokio::time::timeout(Duration::from_secs(2), target_b.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..nb], b"first-b");
+    assert_eq!(src_a.port(), src_b.port(), "direct EIM targets must share egress port");
+    target_b.send_to(b"ack-b", src_b).await.unwrap();
+    let rep_b = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("single-send direct target B reply");
+    assert_eq!(rep_b.source, ip_dest(addr_b.ip(), addr_b.port()));
+    assert_eq!(rep_b.payload, b"ack-b");
+
+    // 2. Shared multi-target ProxyBucket (UoT v2 model): single send to A, then single send to B.
+    let dest_pa = domain_dest("proxy-a.test", 5301);
+    let dest_pb = domain_dest("proxy-b.test", 5302);
+    pool.send_to(dest_pa.clone(), b"proxy-first-a".to_vec())
+        .await
+        .unwrap();
+    let rep_pa = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("single-send proxy target A reply");
+    assert_eq!(rep_pa.source, dest_pa);
+    assert_eq!(rep_pa.payload, b"proxy-first-a");
+
+    pool.send_to(dest_pb.clone(), b"proxy-first-b".to_vec())
+        .await
+        .unwrap();
+    let rep_pb = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("single-send proxy target B reply");
+    assert_eq!(rep_pb.source, dest_pb);
+    assert_eq!(rep_pb.payload, b"proxy-first-b");
+    assert_eq!(
+        pool.active_proxy_tasks(),
+        1,
+        "dual proxy targets must share a single active proxy NAT association"
+    );
+    assert_eq!(
+        *dispatcher_obs.proxy_open_modes.lock().unwrap(),
+        vec![true],
+        "dispatcher must open exactly one multi-target proxy association for both targets"
+    );
+
+    pool.close().await;
 }
