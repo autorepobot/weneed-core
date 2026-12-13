@@ -1,7 +1,6 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
-
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![forbid(clippy::undocumented_unsafe_blocks)]
 #![cfg_attr(
@@ -335,7 +334,9 @@ pub unsafe extern "C" fn weneed_core_create_json(
     out: *mut u64,
 ) -> Code {
     // SAFETY: The document, output and callback contracts are identical.
-    unsafe { weneed_core_create_json_with_session_capacity(json, length, 0, callback, context, out) }
+    unsafe {
+        weneed_core_create_json_with_session_capacity(json, length, 0, callback, context, out)
+    }
 }
 
 /// Prepares a native socket frontend with a bounded session FIFO.
@@ -357,8 +358,7 @@ pub unsafe extern "C" fn weneed_core_create_json_with_session_capacity(
     // writable for one `u64` and `json` is readable for `length` bytes disjoint from `out`.
     unsafe {
         write_result(out, || {
-            if !json.is_null()
-                && ranges_overlap(json.addr(), length, out.addr(), size_of::<u64>())
+            if !json.is_null() && ranges_overlap(json.addr(), length, out.addr(), size_of::<u64>())
             {
                 return Err(INVALID_ARGUMENT);
             }
@@ -389,8 +389,7 @@ pub unsafe extern "C" fn weneed_core_create_packet_json(
     // exclusively writable for one `u64` and `json` is readable for `length` bytes disjoint from `out`.
     unsafe {
         write_result(out, || {
-            if !json.is_null()
-                && ranges_overlap(json.addr(), length, out.addr(), size_of::<u64>())
+            if !json.is_null() && ranges_overlap(json.addr(), length, out.addr(), size_of::<u64>())
             {
                 return Err(INVALID_ARGUMENT);
             }
@@ -445,9 +444,8 @@ pub unsafe extern "C" fn weneed_core_submit_packets(
         // SAFETY: `packets` is verified non-null, aligned, disjoint from `accepted`, and
         // `count` is bounded by `MAX_BATCH`; viewing as `MaybeUninit<Packet>` avoids UB even
         // if a C caller left unused packet tail bytes uninitialized.
-        let input = unsafe {
-            slice::from_raw_parts(packets.cast::<MaybeUninit<Packet>>(), count as usize)
-        };
+        let input =
+            unsafe { slice::from_raw_parts(packets.cast::<MaybeUninit<Packet>>(), count as usize) };
         // SAFETY: Caller guarantees each slot's `len` and `bytes[..len]` are initialized and
         // immutable for the duration of this call.
         let copied = unsafe { channel.submit_uninit(input) }?;
@@ -748,11 +746,7 @@ pub unsafe extern "C" fn weneed_core_set_host_network_attributes(
         // SAFETY: Caller guarantees `raw.wifi_bssid` (when `raw.wifi_bssid_len > 0`) points to
         // `raw.wifi_bssid_len` stable readable bytes through return.
         let ap_bssid = unsafe {
-            parse_optional_utf8_field(
-                raw.wifi_bssid,
-                raw.wifi_bssid_len,
-                HOST_NET_MAX_BSSID_BYTES,
-            )?
+            parse_optional_utf8_field(raw.wifi_bssid, raw.wifi_bssid_len, HOST_NET_MAX_BSSID_BYTES)?
         };
         weneed_runtime::set_host_network_attributes_override(
             weneed_runtime::HostNetworkAttributesOverride {
@@ -799,7 +793,11 @@ mod ffi_boundary_tests {
         unsafe {
             assert_eq!(
                 weneed_core_create_with_session_capacity(
-                    1080, 4097, Some(allow_all), std::ptr::null_mut(), &raw mut handle,
+                    1080,
+                    4097,
+                    Some(allow_all),
+                    std::ptr::null_mut(),
+                    &raw mut handle,
                 ),
                 INVALID_ARGUMENT
             );
@@ -815,11 +813,18 @@ mod ffi_boundary_tests {
             assert_eq!(weneed_core_release(handle), OK);
             assert_eq!(
                 weneed_core_create_with_session_capacity(
-                    1080, 3, Some(allow_all), std::ptr::null_mut(), &raw mut handle,
+                    1080,
+                    3,
+                    Some(allow_all),
+                    std::ptr::null_mut(),
+                    &raw mut handle,
                 ),
                 OK
             );
-            assert_eq!(weneed_core_take_session(handle, output.as_mut_ptr()), PENDING);
+            assert_eq!(
+                weneed_core_take_session(handle, output.as_mut_ptr()),
+                PENDING
+            );
             assert_eq!(weneed_core_release(handle), OK);
         }
     }
@@ -967,7 +972,9 @@ mod ffi_boundary_tests {
         // Non-zero flags, non-zero reserved, bad enum, bad tristate all fail closed.
         assert_eq!(
             // SAFETY: Temporary `HostNetworkAttributes` is aligned, initialized, and immutable for the call.
-            unsafe { weneed_core_set_host_network_attributes(&HostNetworkAttributes { flags: 1, ..base }) },
+            unsafe {
+                weneed_core_set_host_network_attributes(&HostNetworkAttributes { flags: 1, ..base })
+            },
             INVALID_ARGUMENT
         );
         assert_eq!(
@@ -1089,7 +1096,10 @@ mod ffi_boundary_tests {
         );
         let active = weneed_runtime::current_host_network_attributes_override()
             .expect("host attributes override should be installed");
-        assert_eq!(active.network_type, Some(weneed_runtime::HostNetworkType::Wifi));
+        assert_eq!(
+            active.network_type,
+            Some(weneed_runtime::HostNetworkType::Wifi)
+        );
         assert_eq!(active.wifi_ssid.as_deref(), Some("Office-WiFi"));
         assert_eq!(active.wifi_bssid.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
         assert_eq!(active.network_is_expensive, Some(true));

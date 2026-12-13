@@ -21,12 +21,12 @@ use weneed_runtime::tun_core::{PreparedTunCore, TunCoreReport, TunTcpConfig};
 use weneed_runtime::{
     AsyncRawSocksSessionTermination, AsyncSocksSessionError, ConfiguredCoreInstanceBuilder,
     CoreControl, CoreHostPolicy, CoreInstanceBuilder, CoreLifecycleState, CoreRunReport,
-    CoreVlessClientConfig, NetworkAdmissionError, NetworkAuthority,
-    NetworkPath, NetworkSourceSnapshot, PathId, PlatformNetwork, PlatformNetworkCoverage,
-    PlatformNetworkError, PlatformNetworkPurpose, PlatformNetworkReport, PlatformPolicyError,
-    PlatformSocketDescriptor, PlatformSocketPolicy, PlatformSocketRef, PreparedCorePlan,
-    RawSessionFailure, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionError,
-    SocksSessionPolicy, TcpDispatchError,
+    CoreVlessClientConfig, NetworkAdmissionError, NetworkAuthority, NetworkPath,
+    NetworkSourceSnapshot, PathId, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkError,
+    PlatformNetworkPurpose, PlatformNetworkReport, PlatformPolicyError, PlatformSocketDescriptor,
+    PlatformSocketPolicy, PlatformSocketRef, PreparedCorePlan, RawSessionFailure,
+    SocksHandshakePolicy, SocksListenerPolicy, SocksSessionError, SocksSessionPolicy,
+    TcpDispatchError,
 };
 
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
@@ -86,15 +86,17 @@ impl HostPolicy {
         attempt_id: u64,
         raw_socket: usize,
     ) -> Result<(), PlatformPolicyError> {
-        let entered = self
-            .callback_state
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                if state & POLICY_CLOSED_BIT != 0 {
-                    return None;
-                }
-                let count = state & !POLICY_CLOSED_BIT;
-                count.checked_add(1).filter(|&next| next < POLICY_CLOSED_BIT)
-            });
+        let entered =
+            self.callback_state
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    if state & POLICY_CLOSED_BIT != 0 {
+                        return None;
+                    }
+                    let count = state & !POLICY_CLOSED_BIT;
+                    count
+                        .checked_add(1)
+                        .filter(|&next| next < POLICY_CLOSED_BIT)
+                });
         if entered.is_err() {
             return Err(PlatformPolicyError::Denied);
         }
@@ -102,9 +104,8 @@ impl HostPolicy {
         // SAFETY: `callback_state` holds a live in-flight count and was not sealed, so
         // `weneed_core_release` cannot succeed (and host cannot free `context`) until
         // `_in_flight` drops. The borrowed socket remains owned by Core through return.
-        let decision = unsafe {
-            (self.callback)(self.context, self.generation, attempt_id, raw_socket)
-        };
+        let decision =
+            unsafe { (self.callback)(self.context, self.generation, attempt_id, raw_socket) };
         if decision == 0 {
             Ok(())
         } else {
@@ -284,7 +285,12 @@ impl Instance {
         if config.tun().is_some() || !(single_socks || dns_only) {
             return Err(INVALID_ARGUMENT);
         }
-        Self::prepare(generation, policy, Preparation::Sockets { session_capacity }, config)
+        Self::prepare(
+            generation,
+            policy,
+            Preparation::Sockets { session_capacity },
+            config,
+        )
     }
 
     pub(super) fn prepare_packets(
@@ -576,7 +582,8 @@ impl Instance {
             if state.worker.is_none() {
                 return Err(BAD_STATE);
             }
-            let remaining = deadline.map_or(timeout, |dl| dl.saturating_duration_since(Instant::now()));
+            let remaining =
+                deadline.map_or(timeout, |dl| dl.saturating_duration_since(Instant::now()));
             if remaining.is_zero() {
                 return Err(PENDING);
             }
@@ -1038,7 +1045,11 @@ mod tests {
             if matches!(st.phase, RUNNING | STOPPED | FAILED) {
                 break;
             }
-            assert!(Instant::now() < deadline, "FFI timed out in phase {}", st.phase);
+            assert!(
+                Instant::now() < deadline,
+                "FFI timed out in phase {}",
+                st.phase
+            );
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(st.phase, RUNNING, "unexpected FFI phase={}", st.phase);
@@ -1084,7 +1095,10 @@ mod tests {
         assert!(policy.try_close());
         assert!(policy.try_close());
         assert_eq!(policy.in_flight(), 0);
-        assert_eq!(policy.invoke_callback(1, 0), Err(PlatformPolicyError::Denied));
+        assert_eq!(
+            policy.invoke_callback(1, 0),
+            Err(PlatformPolicyError::Denied)
+        );
         assert_eq!(calls.load(Ordering::Acquire), 0);
     }
 
@@ -1133,7 +1147,11 @@ mod tests {
             if matches!(st.phase, RUNNING | STOPPED | FAILED) {
                 break;
             }
-            assert!(Instant::now() < deadline, "FFI timed out in phase {}", st.phase);
+            assert!(
+                Instant::now() < deadline,
+                "FFI timed out in phase {}",
+                st.phase
+            );
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(st.phase, RUNNING);
@@ -1157,7 +1175,8 @@ mod tests {
         let obs_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             // SAFETY: `&raw mut obs_receipt` is aligned, exclusively writable storage.
-            let take_rc = unsafe { crate::weneed_core_take_observation(handle, &raw mut obs_receipt) };
+            let take_rc =
+                unsafe { crate::weneed_core_take_observation(handle, &raw mut obs_receipt) };
             if take_rc != PENDING {
                 assert_eq!(take_rc, OK);
                 break;
@@ -1216,8 +1235,8 @@ mod tests {
 
         // 1. Direct route: 127.0.0.1:<echo_port> succeeds through SOCKS5.
         {
-            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, free_socks_port))
-                .expect("connect socks");
+            let mut client =
+                TcpStream::connect((Ipv4Addr::LOCALHOST, free_socks_port)).expect("connect socks");
             client
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .expect("set timeout");
@@ -1280,9 +1299,15 @@ mod tests {
         }
 
         let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let address = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
-        let json = format!(r#"{{
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let address = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let json = format!(
+            r#"{{
             "general":{{"schema":{{"major":1,"minor":0}}}},
             "inbound":[{{"protocol":"dns","tag":"local-dns",
                 "listen":{{"address":"127.0.0.1","port":{},"networks":["udp"]}}}}],
@@ -1290,11 +1315,19 @@ mod tests {
                 "settings":{{"entries":{{"local.test":"192.0.2.42"}}}}}}],"final":"hosts"}},
             "outbound":[{{"tag":"direct","protocol":"direct"}}],
             "route":{{"final":"direct"}}
-        }}"#, address.port());
+        }}"#,
+            address.port()
+        );
         let mut handle = 0;
         // SAFETY: The JSON remains live during the call and handle is exclusive, aligned output.
         let rc = unsafe {
-            crate::weneed_core_create_json(json.as_ptr(), json.len(), Some(deny_dial), std::ptr::null_mut(), &raw mut handle)
+            crate::weneed_core_create_json(
+                json.as_ptr(),
+                json.len(),
+                Some(deny_dial),
+                std::ptr::null_mut(),
+                &raw mut handle,
+            )
         };
         assert_eq!(rc, OK);
         assert_eq!(crate::weneed_core_start(handle), OK);
@@ -1307,7 +1340,11 @@ mod tests {
         let size = client.recv(&mut response).unwrap();
         assert_eq!(&response[..2], &query[..2]);
         assert_eq!(&response[6..8], &[0, 1]);
-        assert!(response[..size].windows(4).any(|bytes| bytes == [192, 0, 2, 42]));
+        assert!(
+            response[..size]
+                .windows(4)
+                .any(|bytes| bytes == [192, 0, 2, 42])
+        );
         assert_eq!(crate::weneed_core_request_stop(handle), OK);
         let mut receipt = StopReceipt::default();
         // SAFETY: Receipt is exclusive, aligned output for the duration of the call.
@@ -1315,7 +1352,14 @@ mod tests {
         assert_eq!(code, OK);
         assert_eq!(receipt.clean, 1);
         assert_eq!((receipt.tasks_started, receipt.tasks_joined), (0, 0));
-        assert_eq!((receipt.active_sessions, receipt.active_leases, receipt.worker_threads), (0, 0, 0));
+        assert_eq!(
+            (
+                receipt.active_sessions,
+                receipt.active_leases,
+                receipt.worker_threads
+            ),
+            (0, 0, 0)
+        );
         assert_eq!(receipt.policy_calls, 0);
         assert_eq!(crate::weneed_core_release(handle), OK);
         drop(UdpSocket::bind(address).unwrap());

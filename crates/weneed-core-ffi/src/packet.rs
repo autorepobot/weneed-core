@@ -242,9 +242,8 @@ impl PacketChannel {
             }
             // SAFETY: `len` is in `1..=MTU`, `bytes` is a `[u8; MTU]` field inside `Packet`,
             // and caller guarantees `bytes[..len]` are initialized and immutable during this call.
-            let slice = unsafe {
-                std::slice::from_raw_parts((&raw const (*ptr).bytes).cast::<u8>(), len)
-            };
+            let slice =
+                unsafe { std::slice::from_raw_parts((&raw const (*ptr).bytes).cast::<u8>(), len) };
             validate_ip_bytes(slice)?;
             slices.push(slice);
         }
@@ -265,7 +264,10 @@ impl PacketChannel {
         // SAFETY: `&[Packet]` has identical layout to `&[MaybeUninit<Packet>]` and all fields
         // are initialized and immutable for the duration of the call.
         let uninit = unsafe {
-            std::slice::from_raw_parts(packets.as_ptr().cast::<MaybeUninit<Packet>>(), packets.len())
+            std::slice::from_raw_parts(
+                packets.as_ptr().cast::<MaybeUninit<Packet>>(),
+                packets.len(),
+            )
         };
         // SAFETY: All `Packet` fields are initialized in `&[Packet]`.
         unsafe { self.submit_uninit(uninit) }
@@ -464,10 +466,7 @@ mod tests {
         assert_eq!(ipv4_packet(mtu_u16).validate_ip(), Ok(()));
         assert_eq!(ipv6_packet(0, 40).validate_ip(), Ok(()));
         assert_eq!(ipv6_packet(24, 64).validate_ip(), Ok(()));
-        assert_eq!(
-            ipv6_packet(mtu_u16 - 40, mtu_u32).validate_ip(),
-            Ok(())
-        );
+        assert_eq!(ipv6_packet(mtu_u16 - 40, mtu_u32).validate_ip(), Ok(()));
     }
 
     #[test]
