@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Vision×Encryption and mixed-user sessions on the
-//! actual shared async server engine (feature `experimental-vless-raw-async`).
+//! actual shared async server engine.
 //! A client Core (SOCKS inbound + Vision×Encryption raw outbound) drives the
 //! server Core on the shared native runtime for both outer
 //! combinations with canned real-shaped TLS1.3 records. The async snapshot

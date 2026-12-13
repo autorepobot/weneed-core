@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
     feature = "tun-tcp",
-    feature = "experimental-vless-raw-async",
     feature = "transport-grpc"
 ))]
 

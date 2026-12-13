@@ -4,7 +4,6 @@
 
 #![cfg(all(
     feature = "tun-tcp",
-    feature = "experimental-vless-raw-async",
     feature = "transport-anytls",
     feature = "transport-hysteria2",
     feature = "transport-tuic"

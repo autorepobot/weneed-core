@@ -4,7 +4,6 @@
 //! Loopback integration tests: mKCP + TLS, transport.type="http",
 //! browser fingerprints with TLS 1.2-1.3 / sessionTickets, and minVersion="1.3" enforcement.
 
-#![cfg(feature = "experimental-vless-raw-async")]
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;

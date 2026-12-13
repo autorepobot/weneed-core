@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Portable application roles for the owned Windows-to-DD validation path.
-#![cfg(all(any(windows, target_os = "linux"), feature = "experimental-vless-raw-async"))]
+#![cfg(any(windows, target_os = "linux"))]
 
 #[path = "cross_host_app/mod.rs"]
 mod app;

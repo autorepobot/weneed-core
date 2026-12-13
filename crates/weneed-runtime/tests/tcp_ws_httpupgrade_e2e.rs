@@ -10,7 +10,6 @@
 #![forbid(unsafe_code)]
 #![cfg(all(
     feature = "tun-tcp",
-    feature = "experimental-vless-raw-async",
     feature = "transport-ws",
     feature = "transport-httpupgrade"
 ))]

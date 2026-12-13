@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#![cfg(all(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#![cfg(feature = "tun-tcp")]
 
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};

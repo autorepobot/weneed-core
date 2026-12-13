@@ -12,10 +12,9 @@ autotests = false
 
 [features]
 default = []
-experimental-vless-raw-async = ["weneed-runtime/experimental-vless-raw-async", "tokio/rt-multi-thread"]
 
 [dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 weneed-runtime = { path = "../weneed-runtime", features = [
     "tun-tcp",
     "transport-anytls",
@@ -51,12 +50,10 @@ workspace = true
 [[test]]
 name = "plain_vless_server_controls"
 path = "tests/plain_vless_server_controls.rs"
-required-features = ["experimental-vless-raw-async"]
 
 [[test]]
 name = "raw_core_controls"
 path = "tests/raw_core_controls.rs"
-required-features = ["experimental-vless-raw-async"]
 
 [[test]]
 name = "h2_peer_close_controls"
@@ -65,4 +62,3 @@ path = "tests/h2_peer_close_controls.rs"
 [[test]]
 name = "trojan_raw_core_tests"
 path = "tests/trojan_raw_core_tests.rs"
-required-features = ["experimental-vless-raw-async"]

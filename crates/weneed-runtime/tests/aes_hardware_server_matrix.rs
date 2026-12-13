@@ -1,10 +1,9 @@
-#![cfg(all(
+#![cfg(
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-    feature = "tun-tcp",
-    feature = "experimental-vless-raw-async"
-))]
+    feature = "tun-tcp"
+)]
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};

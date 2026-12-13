@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Real dual-Core acceptance for the async VLESS Encryption raw server
-//! engine (feature `experimental-vless-raw-async`): a client Core (SOCKS
+//! engine: a client Core (SOCKS
 //! inbound + encrypted VLESS raw outbound, `NativeVlessRawExperimental`)
 //! against the actual server Core on the shared native runtime for
 //! both outer combinations (no outer TLS, Reality). Covers client-first,

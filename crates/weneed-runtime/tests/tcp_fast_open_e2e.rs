@@ -8,7 +8,7 @@
 //! - multi-IP Happy Eyeballs with dead primary + live secondary and `dial.tcpFastOpen: true`
 
 #![forbid(unsafe_code)]
-#![cfg(all(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#![cfg(feature = "tun-tcp")]
 
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};

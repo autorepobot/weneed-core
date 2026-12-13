@@ -1,4 +1,4 @@
-#![cfg(all(windows, feature = "experimental-vless-raw-async"))]
+#![cfg(windows)]
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 

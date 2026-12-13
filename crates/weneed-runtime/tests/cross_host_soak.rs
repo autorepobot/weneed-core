@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Portable, paced C16 application device; existing Core artifacts stay external.
-#![cfg(all(any(windows, target_os = "linux"), feature = "experimental-vless-raw-async"))]
+#![cfg(any(windows, target_os = "linux"))]
 #![recursion_limit = "256"]
 
 use weneed_runtime as runtime_api;

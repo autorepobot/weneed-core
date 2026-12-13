@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", feature = "experimental-vless-raw-async"))]
+#![cfg(target_os = "linux")]
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 

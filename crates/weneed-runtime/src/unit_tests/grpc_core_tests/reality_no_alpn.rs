@@ -100,8 +100,7 @@ async fn connect(
     connector: &RealityClientConnector,
     address: SocketAddr,
 ) -> Result<NativeRealityEstablished, RealityClientRuntimeError> {
-    // This production entry is available under experimental-vless-raw-async;
-    // the shorthand connect_native also requires the separate H2 feature.
+    // The shorthand connect_native also requires the separate H2 feature.
     connector
         .connect_native_with_tcp_observation(
             address,

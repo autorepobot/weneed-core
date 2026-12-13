@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Linux-only continuous generator/target device; Core roles use the qualified resource ELF.
-#![cfg(all(target_os = "linux", feature = "experimental-vless-raw-async"))]
+#![cfg(target_os = "linux")]
 #![recursion_limit = "256"]
 
 use weneed_runtime as runtime_api;

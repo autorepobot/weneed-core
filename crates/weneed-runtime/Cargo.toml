@@ -11,7 +11,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["experimental-vless-raw-async"]
+default = []
 # Formal production feature set aligned with weneed-core-ffi (excludes experimental H1/H2 bench harnesses).
 production = [
     "tun-tcp",
@@ -27,17 +27,17 @@ production = [
     "transport-tuic",
 ]
 # IPv4 packet frontend using the existing native outbound owner.
-tun-tcp = ["experimental-vless-raw-async", "dep:weneed-windows-tun", "weneed-platform-net/tun-tcp", "weneed-dns/tun-tcp", "weneed-protocols/tun-tcp", "weneed-tun-platform/tun-tcp"]
+tun-tcp = ["dep:weneed-windows-tun", "weneed-platform-net/tun-tcp", "weneed-dns/tun-tcp", "weneed-protocols/tun-tcp", "weneed-tun-platform/tun-tcp"]
 # Formal config-driven WS/WSS on the existing shared byte-stream executor.
-transport-ws = ["experimental-vless-raw-async", "weneed-platform-net/transport-ws", "weneed-xhttp/transport-ws", "weneed-protocols/transport-ws", "weneed-tun-platform/transport-ws"]
+transport-ws = ["weneed-platform-net/transport-ws", "weneed-xhttp/transport-ws", "weneed-protocols/transport-ws", "weneed-tun-platform/transport-ws"]
 # VLESS over an HTTP/1.1 Upgrade to a raw byte stream.
-transport-httpupgrade = ["experimental-vless-raw-async", "weneed-platform-net/transport-httpupgrade", "weneed-xhttp/transport-httpupgrade", "weneed-protocols/transport-httpupgrade", "weneed-tun-platform/transport-httpupgrade"]
+transport-httpupgrade = ["weneed-platform-net/transport-httpupgrade", "weneed-xhttp/transport-httpupgrade", "weneed-protocols/transport-httpupgrade", "weneed-tun-platform/transport-httpupgrade"]
 # Formal gRPC Tun/TunMulti on the same Core byte-stream executor and H2 driver.
-transport-grpc = ["experimental-vless-raw-async", "dep:serde_json", "weneed-platform-net/transport-grpc", "weneed-xhttp/transport-grpc", "weneed-protocols/transport-grpc", "weneed-tun-platform/transport-grpc"]
+transport-grpc = ["dep:serde_json", "weneed-platform-net/transport-grpc", "weneed-xhttp/transport-grpc", "weneed-protocols/transport-grpc", "weneed-tun-platform/transport-grpc"]
 # Legacy VLESS over plaintext HTTP/1.1 and TLS HTTP/2.
-transport-legacy-http = ["experimental-vless-raw-async", "weneed-platform-net/transport-legacy-http", "weneed-protocols/transport-legacy-http", "weneed-tun-platform/transport-legacy-http"]
+transport-legacy-http = ["weneed-platform-net/transport-legacy-http", "weneed-protocols/transport-legacy-http", "weneed-tun-platform/transport-legacy-http"]
 # Config-driven XHTTP/SplitHTTP over HTTP/1.1 and HTTP/2.
-transport-xhttp = ["experimental-vless-raw-async", "weneed-platform-net/transport-xhttp", "weneed-xhttp/transport-xhttp", "weneed-protocols/transport-xhttp", "weneed-tun-platform/transport-xhttp"]
+transport-xhttp = ["weneed-platform-net/transport-xhttp", "weneed-xhttp/transport-xhttp", "weneed-protocols/transport-xhttp", "weneed-tun-platform/transport-xhttp"]
 # Config-driven XHTTP/SplitHTTP over HTTP/3 with ordinary QUIC TLS.
 transport-xhttp-h3 = [
     "transport-xhttp",
@@ -51,23 +51,19 @@ transport-xhttp-h3 = [
     "dep:quinn",
 ]
 # VLESS mKCP over UDP with bare and legacy packet framing.
-transport-mkcp = ["experimental-vless-raw-async", "weneed-platform-net/transport-mkcp", "weneed-xhttp/transport-mkcp", "weneed-protocols/transport-mkcp", "weneed-tun-platform/transport-mkcp"]
+transport-mkcp = ["weneed-platform-net/transport-mkcp", "weneed-xhttp/transport-mkcp", "weneed-protocols/transport-mkcp", "weneed-tun-platform/transport-mkcp"]
 # VLESS over QUIC bidirectional streams with TLS 1.3.
-transport-quic = ["experimental-vless-raw-async", "dep:quinn", "weneed-platform-net/transport-quic", "weneed-dns/transport-quic", "weneed-xhttp/transport-quic", "weneed-protocols/transport-quic", "weneed-tun-platform/transport-quic"]
+transport-quic = ["dep:quinn", "weneed-platform-net/transport-quic", "weneed-dns/transport-quic", "weneed-xhttp/transport-quic", "weneed-protocols/transport-quic", "weneed-tun-platform/transport-quic"]
 # AnyTLS client TCP outbound on the shared raw byte-stream executor.
-transport-anytls = ["experimental-vless-raw-async", "dep:weneed-anytls-session", "weneed-platform-net/transport-anytls", "weneed-protocols/transport-anytls", "weneed-tun-platform/transport-anytls"]
+transport-anytls = ["dep:weneed-anytls-session", "weneed-platform-net/transport-anytls", "weneed-protocols/transport-anytls", "weneed-tun-platform/transport-anytls"]
 # Hysteria 2 (direct & Realm) over shared QUIC/HTTP/3 transport.
 transport-hysteria2 = ["transport-xhttp-h3", "dep:serde_json", "weneed-platform-net/transport-hysteria2", "weneed-protocols/transport-hysteria2", "weneed-tun-platform/transport-hysteria2"]
 # TUIC v5 over shared QUIC transport.
 transport-tuic = ["transport-xhttp-h3", "dep:serde_json", "weneed-platform-net/transport-tuic", "weneed-protocols/transport-tuic", "weneed-tun-platform/transport-tuic"]
 # Explicit H1/plain application-bridge experiment; does not enable H3.
 experimental-h1-async = ["weneed-platform-net/experimental-h1-async", "weneed-xhttp/experimental-h1-async", "weneed-protocols/experimental-h1-async"]
-# Compatibility feature for downstream manifests and existing test target selection.
-# Runtime builds always include the shared Tokio owner, including without defaults.
-experimental-vless-raw-async = []
 # Metadata-only real Vision decode/read observation, explicitly enabled per Core.
 experimental-vision-observation = [
-    "experimental-vless-raw-async",
     "weneed-vision-core/experimental-observation",
     "weneed-xhttp/experimental-vision-observation",
     "weneed-protocols/experimental-vision-observation",
@@ -193,7 +189,6 @@ path = "examples/tls_profile_peer.rs"
 [[bench]]
 name = "vless_raw_qualification"
 harness = false
-required-features = ["experimental-vless-raw-async"]
 
 [[bench]]
 name = "foundation_concurrency"
@@ -218,19 +213,15 @@ required-features = ["experimental-vision-observation"]
 [[test]]
 name = "core_host_raw_server_controls"
 path = "tests/core_host_raw_server_controls.rs"
-required-features = ["experimental-vless-raw-async"]
 
 [[test]]
 name = "core_host_network_reality_controls"
 path = "tests/core_host_network_reality_controls.rs"
-required-features = ["experimental-vless-raw-async"]
 
 [[test]]
 name = "core_host_encryption_vision_controls"
 path = "tests/core_host_encryption_vision_controls.rs"
-required-features = ["experimental-vless-raw-async"]
 
 [[test]]
 name = "vmess_raw_tcp_interop"
 path = "tests/vmess_raw_tcp_interop.rs"
-required-features = ["experimental-vless-raw-async"]

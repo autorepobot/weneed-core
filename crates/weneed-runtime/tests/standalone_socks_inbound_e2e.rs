@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
-#![cfg(feature = "experimental-vless-raw-async")]
 
 //! Plain and advanced standalone SOCKS listeners share the native runtime.
 

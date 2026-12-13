@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Lifecycle tests for the config-driven REALITY VLESS raw TCP
-//! server inbound (feature `experimental-vless-raw-async`).
+//! server inbound.
 //!
 //! The delivered raw Native `CoreHost` client connects through Reality to the
 //! async `RealityVlessServer`. Coverage includes typed build rejections, exact

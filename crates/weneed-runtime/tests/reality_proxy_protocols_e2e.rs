@@ -10,7 +10,6 @@
 #![forbid(unsafe_code)]
 #![cfg(all(
     feature = "tun-tcp",
-    feature = "experimental-vless-raw-async",
     feature = "transport-ws",
     feature = "transport-httpupgrade",
     feature = "transport-legacy-http"
@@ -458,7 +457,6 @@ impl Drop for CamouflageTlsServer {
     }
 }
 
-#[cfg(feature = "experimental-vless-raw-async")]
 mod h2_camo {
     use super::*;
     use bytes::{Buf as _, Bytes};
@@ -1471,7 +1469,6 @@ fn reality_client_spider_x_and_general_trust_anti_mitm_e2e() {
     }
 
     // Phase D: H2 camouflage TLS server negotiates ALPN "h2", receives HTTP/2 GET /h2-spider, and closes cleanly
-    #[cfg(feature = "experimental-vless-raw-async")]
     {
         let h2_camo = h2_camo::H2CamouflageTlsServer::start(&pki, b"h2-ok".to_vec());
         let cli_port = free_v4_port();

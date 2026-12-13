@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#![cfg(all(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#![cfg(feature = "tun-tcp")]
 
 //! DSCP and host network attributes end-to-end tests:
 //! 1. DSCP capture: TUN TCP and UDP IPv4/IPv6 packets stamped with DSCP=46

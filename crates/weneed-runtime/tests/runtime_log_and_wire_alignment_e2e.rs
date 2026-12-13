@@ -4,10 +4,7 @@
 //! Runtime wire & module alignment checks (thread-name scan and wire defaults).
 
 #![forbid(unsafe_code)]
-#![cfg(all(
-    feature = "experimental-vless-raw-async",
-    feature = "transport-anytls"
-))]
+#![cfg(feature = "transport-anytls")]
 
 use std::collections::BTreeMap;
 use std::fs;

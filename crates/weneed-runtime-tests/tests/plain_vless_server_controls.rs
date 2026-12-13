@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! B-batch acceptance tests for the config-driven plaintext VLESS raw TCP
-//! server inbound (feature `experimental-vless-raw-async`).
+//! Acceptance tests for the config-driven plaintext VLESS raw TCP
+//! server inbound.
 //!
 //! Coverage: typed build rejections, policy validation, exact byte relay with
 //! ordered EOF for every capability-surface body (Plain / Vision / Encryption

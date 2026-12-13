@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use std::io::{self, Read, Write};
-#[cfg(feature="experimental-vless-raw-async")]
 #[path="vless_raw_native/reality_controls.rs"]
 mod vless_raw_native_controls;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};

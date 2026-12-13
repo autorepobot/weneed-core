@@ -4,7 +4,6 @@
 
 #![cfg(all(
     feature = "tun-tcp",
-    feature = "experimental-vless-raw-async",
     feature = "transport-xhttp-h3"
 ))]
 

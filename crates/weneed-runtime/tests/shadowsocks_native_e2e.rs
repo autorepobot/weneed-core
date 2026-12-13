@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#![cfg(feature = "experimental-vless-raw-async")]
 
 //! End-to-End Integration Suite for Native JSON `protocol: "shadowsocks"`.
 

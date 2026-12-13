@@ -12,7 +12,6 @@
 #![forbid(unsafe_code)]
 #![cfg(all(
     feature = "tun-tcp",
-    feature = "experimental-vless-raw-async",
     feature = "transport-legacy-http",
     feature = "transport-grpc"
 ))]
