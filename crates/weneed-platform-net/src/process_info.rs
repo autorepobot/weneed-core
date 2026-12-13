@@ -231,7 +231,7 @@ static TEST_HOST_ENV_OVERRIDE: Mutex<Option<HostNetworkSnapshot>> = Mutex::new(N
 #[derive(Debug, Default)]
 struct CachedHostEnv {
     native: Option<(Instant, HostNetworkSnapshot)>,
-    merged: Option<(u64, HostNetworkSnapshot)>,
+    merged: Option<(u64, Arc<HostNetworkSnapshot>)>,
 }
 
 #[derive(Debug, Default)]
@@ -277,18 +277,24 @@ impl RuntimeHostNetworkEnvProvider {
             }
         };
 
-        if let Some((merged_gen, snap)) = merged_cache
+        let snapshot = if let Some((merged_gen, snapshot)) = merged_cache
             && *merged_gen == HOST_ATTRS_GENERATION.load(Ordering::Acquire)
         {
-            return snap.clone();
-        }
-
-        // Read the override only after acquiring the commit lock. The setters
-        // never acquire this mutex, and no other reader can publish out of order.
-        let (applied_gen, attrs) = read_host_network_attributes_override_with_gen();
-        let merged = apply_host_attributes_override(native.clone(), attrs.as_deref());
-        *merged_cache = Some((applied_gen, merged.clone()));
-        merged
+            Arc::clone(snapshot)
+        } else {
+            // The setters never acquire this mutex. Reading the override and
+            // publishing here keeps cache refreshes ordered.
+            let (applied_gen, attrs) = read_host_network_attributes_override_with_gen();
+            let merged = Arc::new(apply_host_attributes_override(
+                native.clone(),
+                attrs.as_deref(),
+            ));
+            *merged_cache = Some((applied_gen, Arc::clone(&merged)));
+            merged
+        };
+        drop(cache);
+        // Only the Arc is cloned under the lock, not the owned result.
+        snapshot.as_ref().clone()
     }
 }
 
@@ -901,7 +907,10 @@ mod tests {
                 cache.native,
                 Some((start + Duration::from_millis(10), new.clone()))
             );
-            assert_eq!(cache.merged.as_ref().map(|(_, snap)| snap), Some(&new));
+            assert_eq!(
+                cache.merged.as_ref().map(|(_, snap)| snap.as_ref()),
+                Some(&new)
+            );
         });
         assert_eq!(
             provider.snapshot_with(clock, || panic!("warm cache unexpectedly probed")),
@@ -984,7 +993,13 @@ mod tests {
                     .map(|(ts, snap)| (*ts, snap.wifi_ssid.as_deref())),
                 Some((t1, Some("Second native")))
             );
-            assert_eq!(cache.merged, Some((expected_gen, final_read.clone())));
+            assert_eq!(
+                cache
+                    .merged
+                    .as_ref()
+                    .map(|(generation, snap)| (*generation, snap.as_ref())),
+                Some((expected_gen, &final_read))
+            );
             assert_eq!(final_read.wifi_ssid.as_deref(), Some("New override"));
             assert_eq!(final_read.network_is_expensive, Some(true));
             assert_eq!(final_read.wifi_bssid.as_deref(), Some("01:02:03:04:05:06"));
