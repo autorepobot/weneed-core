@@ -26,6 +26,23 @@ pub trait VisionDirectIo {
     fn enter_direct_write(&mut self) -> io::Result<()>;
 }
 
+// The standalone lifecycle fixture keeps TLS for the entire session.
+// Direct-capable tests use the authenticated async stream and its own control.
+#[cfg(any(test, feature = "test-support"))]
+impl VisionDirectIo for weneed_reality_server_runtime::CancellationAwareAuthenticatedSession {
+    fn direct_capability(&self) -> RawBypassCapability {
+        RawBypassCapability::Unavailable
+    }
+
+    fn enter_direct_read(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn enter_direct_write(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 impl VisionDirectIo for std::net::TcpStream {
     fn direct_capability(&self) -> RawBypassCapability {
         RawBypassCapability::BufferedCopy

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Thin runtime bridge connecting `weneed-dns` seams to `weneed-runtime`'s
-//! proxy detour dialers (`rule_set_fetcher` / `rule_set_manager`), shared QUIC
-//! client pools (`vless_quic::client`), and `config_driven_reality_h2` traits.
+//! proxy detour dialers (`rule_set_fetcher` / `rule_set_manager`)
+//! and shared QUIC client pools (`vless_quic::client`).
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -11,12 +11,11 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use weneed_config_adapter::{CoreConfigPlan, DnsPlan, OutboundHandlerPlan};
 use weneed_dns::config_driven_dns::{
-    ConfigDrivenDnsCapabilityError, ConfiguredDnsResolver, ConfiguredTcpDialer, PreparedDnsPlan,
-    configured_network_cancellation_bound,
+    ConfigDrivenDnsCapabilityError, ConfiguredDnsResolver, PreparedDnsPlan,
 };
 use weneed_dns::hooks::{
     DnsAsyncStream, DnsDetourClient, DnsDetourPreparer, register_dns_detour_preparer,
@@ -26,36 +25,11 @@ use weneed_dns::hooks::register_dns_udp_detour_opener;
 use weneed_platform_net::PlatformNetwork;
 use weneed_reality_server_flight::CancellationToken;
 
-use crate::config_driven_reality_h2::{ConfigDrivenResolver, ConfigDrivenTcpDialer};
 use crate::rule_set_fetcher::{ConnectedStream, PreparedDetour, dial_detour_host_tcp};
 use crate::rule_set_manager::{prepare_detours_map, prepare_dns_detours_from_outbounds};
 
 #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
 use weneed_dns::hooks::register_dns_quic_backend;
-
-// =========================================================================
-// 1. Local `config_driven_reality_h2` trait impls for `weneed-dns` types
-// =========================================================================
-
-impl ConfigDrivenResolver for ConfiguredDnsResolver {
-    fn cancellation_bound(&self) -> Duration {
-        configured_network_cancellation_bound()
-    }
-
-    fn cancel(&self) {
-        self.cancel_owner();
-    }
-}
-
-impl ConfigDrivenTcpDialer for ConfiguredTcpDialer {
-    fn cancellation_bound(&self) -> Duration {
-        configured_network_cancellation_bound()
-    }
-
-    fn cancel(&self) {
-        self.cancel_owner();
-    }
-}
 
 // =========================================================================
 // 2. DNS Detour Bridge (`rule_set_fetcher` / `rule_set_manager`)
@@ -523,6 +497,7 @@ pub fn prepare_dns_plan(
     weneed_dns::config_driven_dns::prepare_dns_plan(dns)
 }
 
+#[cfg(test)]
 pub fn prepare_dns_plan_with_remote(
     dns: Option<&DnsPlan>,
 ) -> Result<PreparedDnsPlan, ConfigDrivenDnsCapabilityError> {

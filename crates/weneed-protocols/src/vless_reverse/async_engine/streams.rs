@@ -15,7 +15,7 @@ use weneed_reality_server_flight::CancellationToken;
 use crate::native_socks_transport::{
     NativeSocksRead, NativeSocksWrite, NativeStreamingWrite,
 };
-use crate::vision_relay::{VisionDownlink, VisionUplink};
+use crate::vision_transforms::{VisionDownlink, VisionUplink};
 use crate::vless_raw_io::{RawReader, RawWriter, VlessRawUploadEnd};
 
 use super::super::ledger::WorkerPoolLedger;

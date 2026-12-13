@@ -511,6 +511,18 @@ impl<IO> RustlsAsyncStream<ServerConnection, IO>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
+    /// Resumes an authenticated test peer without losing a partial TLS record.
+    #[cfg(all(any(test, feature = "test-support"), feature = "experimental-vless-raw-async"))]
+    pub fn from_server_record_boundary(
+        io: IO,
+        connection: ServerConnection,
+        boundary: TlsRecordBoundary,
+    ) -> Self {
+        let mut stream = Self::new(io, connection);
+        stream.state.tls_record = boundary;
+        stream
+    }
+
     /// Only the authenticated Reality handshake owner can create this proof.
     /// Ordinary TLS construction never grants a raw bypass control.
     ///

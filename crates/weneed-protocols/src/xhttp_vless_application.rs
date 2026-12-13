@@ -17,8 +17,8 @@ use crate::plain_vless_tcp::{VlessTcpDispatch, VlessTcpService};
 use crate::server_network::ServerTcpTarget;
 use crate::vision_direct::VisionDirectIo;
 #[cfg(test)]
-use crate::vision_relay::vision_direction_transforms_with_capability;
-use crate::vision_relay::{
+use crate::vision_transforms::vision_direction_transforms_with_capability;
+use crate::vision_transforms::{
     VisionDownlink, VisionUplink, vision_direction_transforms_with_options,
 };
 use crate::xhttp_h1_application_router::XhttpH1VlessApplication;

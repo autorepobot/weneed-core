@@ -11,10 +11,31 @@ use weneed_routing_core::{AddressSelector, Dialer, FirstAddress, Resolver};
 
 use crate::config_driven_dns::{
     ConfiguredDnsResolver, ConfiguredNetworkOwner, ConfiguredNetworkSpawnError,
-    ConfiguredRealityTargetError, ConfiguredTcpDialer, PreparedDnsPlan, spawn_configured_network,
+    ConfiguredRealityTargetError, ConfiguredTcpDialer, PreparedDnsPlan,
+    configured_network_cancellation_bound, spawn_configured_network,
 };
 
 use super::finish_configured_owner;
+
+impl ConfigDrivenResolver for ConfiguredDnsResolver {
+    fn cancellation_bound(&self) -> Duration {
+        configured_network_cancellation_bound()
+    }
+
+    fn cancel(&self) {
+        self.cancel_owner();
+    }
+}
+
+impl ConfigDrivenTcpDialer for ConfiguredTcpDialer {
+    fn cancellation_bound(&self) -> Duration {
+        configured_network_cancellation_bound()
+    }
+
+    fn cancel(&self) {
+        self.cancel_owner();
+    }
+}
 
 /// Resolver admitted at the configuration-driven process boundary.
 ///

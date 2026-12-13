@@ -17,11 +17,11 @@ use crate::raw_server_async_session::RawAsyncServerEof;
 use crate::reality_async::RustlsAsyncStream;
 use crate::reality_direct::RealityDirectControl;
 use crate::reality_server_async_handshake::AuthenticatedRealityServerProof;
-use crate::vision_relay::{
+use crate::vision_transforms::{
     VisionDownlink, VisionUplink, vision_direction_transforms_with_options,
 };
 #[cfg(test)]
-use crate::vision_relay::vision_direction_transforms;
+use crate::vision_transforms::vision_direction_transforms;
 
 const RELAY_BYTES: usize = 16 * 1024;
 const RELAY_POLL_OPERATIONS: usize = 16;
@@ -60,6 +60,10 @@ impl RelayYield {
     }
 }
 
+/// Relays authenticated Vision traffic and preserves directional close semantics.
+///
+/// # Errors
+/// Returns a stream, framing or delivery error if either direction fails.
 #[allow(clippy::too_many_arguments, reason = "Authenticated owners and direction metadata remain within one session")]
 pub async fn relay_reality_vision(
     mut client: RustlsAsyncStream<ServerConnection, ObservedAsyncIo>,

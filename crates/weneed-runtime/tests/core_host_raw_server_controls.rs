@@ -4,8 +4,7 @@
 
 #![cfg(feature = "experimental-vless-raw-async")]
 
-#[path = "../src/unit_tests/test_ports.rs"]
-mod test_ports;
+use weneed_protocols::test_ports;
 
 mod core_host_raw_server_tests {
 use weneed_runtime::*;

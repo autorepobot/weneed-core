@@ -38,7 +38,7 @@ use crate::connection_budget::{ConnectionPermit, CoreResourceBudgets, StreamBudg
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::stats_hooks::DynStatsCollector;
 #[cfg(feature = "experimental-vless-raw-async")]
-use crate::vision_relay::{
+use crate::vision_transforms::{
     VisionDownlink, VisionUplink, vision_direction_transforms_with_capability,
     vision_direction_transforms_with_options,
 };

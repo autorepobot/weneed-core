@@ -20,7 +20,8 @@ use weneed_reality_server_runtime::{
 
 use crate::RealityServerBuildError;
 
-const TOTAL_DEADLINE: Duration = Duration::from_secs(10);
+/// Total handshake budget for a standalone REALITY listener.
+pub const REALITY_FLIGHT_DEADLINE: Duration = Duration::from_secs(10);
 const CLIENT_HELLO_DEADLINE: Duration = Duration::from_secs(3);
 const TARGET_DIAL_DEADLINE: Duration = Duration::from_secs(2);
 const TARGET_OBSERVATION_DEADLINE: Duration = Duration::from_secs(3);
@@ -157,7 +158,7 @@ impl RealityServer {
             .map(Vec::into_boxed_slice);
 
         let deadlines = FlightDeadlinePolicy::new(
-            TOTAL_DEADLINE,
+            REALITY_FLIGHT_DEADLINE,
             CLIENT_HELLO_DEADLINE,
             TARGET_DIAL_DEADLINE,
             TARGET_OBSERVATION_DEADLINE,
@@ -354,6 +355,13 @@ pub struct PreparedRealityServer {
 }
 
 impl PreparedRealityServer {
+    /// Public authentication material for clients of a prepared listener.
+    #[cfg(feature = "experimental-vless-raw-async")]
+    #[must_use]
+    pub fn take_verification_keys(&mut self) -> ([u8; 32], Option<Box<[u8]>>) {
+        (self.public_key, self.mldsa65_verify_key.take())
+    }
+
     /// The shared Core driver registers this socket with Tokio exactly once.
     /// In particular it never inherits a Windows mio selector association.
     ///

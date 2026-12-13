@@ -34,13 +34,15 @@ use weneed_vless_wire::{Address, Destination};
 
 use super::*;
 use crate::reality_async::EstablishedRealityAsyncStream;
+use crate::reality_h2_peer::{
+    RealityXhttpH2Endpoint, RealityXhttpH2EndpointPolicy, RealityXhttpH2EndpointReport,
+};
 use crate::{
     AllowAllSocketPolicy, CancellationToken, EstablishedRealityClient, H1BodyFraming,
     H1CodecLimits, H1HeadDecode, H1ServerPolicy, H1ServerTimeouts,
     PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose, RealityClientConnector,
     RealityClientDeadlinePolicy, RealityClientStream, RealityServer, RealityServerAlpnProfile,
-    RealityServerExecutionLimits, RealityServerRunReport, RealityXhttpH1ConnectionService,
-    RealityXhttpH2Endpoint, RealityXhttpH2EndpointPolicy, RealityXhttpH2EndpointReport,
+    RealityServerExecutionLimits, RealityServerRunReport,
     VlessOutboundRuntime,
     XhttpH1PacketApplicationRouter, XhttpH2ConnectionReport, XhttpSessionRegistry,
     decode_h1_response_head,
@@ -2035,8 +2037,8 @@ async fn authenticated_h1_roundtrip(fingerprint: &str) {
 
     let cancellation = CancellationToken::new();
     let router = XhttpH1PacketApplicationRouter::spawn(&xhttp, cancellation.clone()).unwrap();
-    let connection_service =
-        RealityXhttpH1ConnectionService::from_handler(router.clone(), h1_xhttp_server_policy());
+    let handler = Arc::new(router.clone());
+    let runtime = tokio::runtime::Handle::current();
     let (connection_reports, report_receiver) = sync_mpsc::channel();
     let server_cancellation = cancellation.clone();
     let server = thread::spawn(move || {
@@ -2045,9 +2047,17 @@ async fn authenticated_h1_roundtrip(fingerprint: &str) {
                 RealityServerExecutionLimits::new(8, 4, Duration::from_millis(20)).unwrap(),
                 &server_cancellation,
                 move |_peer, session, _connection_cancellation| -> io::Result<()> {
-                    let report = connection_service
-                        .serve(session)
-                        .map_err(io::Error::other)?;
+                    assert!(crate::xhttp_server::accepts_reality_alpn(
+                        session.negotiated_alpn(), true, false,
+                    ));
+                    let handoff = session.into_relay_handoff().map_err(io::Error::other)?;
+                    let (io, stop, _) = {
+                        let _entered = runtime.enter();
+                        EstablishedRealityAsyncStream::<ServerConnection>::from_authenticated_handoff(handoff)?
+                    };
+                    let report = runtime.block_on(Box::pin(crate::serve_h1_connection(
+                        io, Arc::clone(&handler), stop.clone(), stop, h1_xhttp_server_policy(),
+                    )));
                     connection_reports.send(report).map_err(|_| {
                         io::Error::new(io::ErrorKind::BrokenPipe, "H1 report receiver closed")
                     })
@@ -2114,7 +2124,7 @@ async fn authenticated_h1_roundtrip(fingerprint: &str) {
     client.shutdown().await;
 
     cancellation.cancel();
-    let server_report = server.join().unwrap();
+    let server_report = tokio::task::spawn_blocking(move || server.join().unwrap()).await.unwrap();
     let mut h1_reports = Vec::new();
     while let Ok(report) = report_receiver.try_recv() {
         h1_reports.push(report);
@@ -2167,8 +2177,6 @@ async fn reality_h1_rejects_selected_h2_before_any_http_request() {
     let xhttp = outbound.stream().unwrap().xhttp().unwrap().clone();
     let cancellation = CancellationToken::new();
     let router = XhttpH1PacketApplicationRouter::spawn(&xhttp, cancellation.clone()).unwrap();
-    let connection_service =
-        RealityXhttpH1ConnectionService::from_handler(router.clone(), h1_xhttp_server_policy());
     let (alpn_outcomes, alpn_receiver) = sync_mpsc::channel();
     let server_cancellation = cancellation.clone();
     let server = thread::spawn(move || {
@@ -2179,26 +2187,15 @@ async fn reality_h1_rejects_selected_h2_before_any_http_request() {
             .serve_classified(
                 RealityServerExecutionLimits::new(8, 4, Duration::from_millis(20)).unwrap(),
                 &server_cancellation,
-                move |_peer,
-                      session,
-                      _connection_cancellation|
-                      -> Result<(), crate::RealityXhttpH1ConnectionError> {
-                    let result = connection_service.serve(session);
-                    let outcome = match &result {
-                        Err(crate::RealityXhttpH1ConnectionError::AlpnMismatch) => Ok(()),
-                        other => Err(format!("{other:?}")),
-                    };
-                    alpn_outcomes
-                        .send(outcome)
-                        .map_err(|_| {
-                            crate::RealityXhttpH1ConnectionError::Runtime(io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "ALPN outcome receiver closed",
-                            ))
-                        })?;
-                    result.map(|_| ())
+                move |_peer, session, _connection_cancellation| -> io::Result<()> {
+                    let alpn = session.negotiated_alpn();
+                    let rejected = alpn == Some(b"h2".as_slice())
+                        && !crate::xhttp_server::accepts_reality_alpn(alpn, true, false);
+                    let outcome = if rejected { Ok(()) } else { Err(format!("unexpected ALPN {alpn:?}")) };
+                    alpn_outcomes.send(outcome).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "H1 requires a compatible ALPN"))
                 },
-                crate::RealityXhttpH1ConnectionError::is_cancellation,
+                |_error| false,
             )
             .unwrap()
     });

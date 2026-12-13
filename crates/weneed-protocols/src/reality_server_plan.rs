@@ -1,22 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Config-driven Reality-wrapped VLESS raw TCP server inbound.
-//!
-//! This is the Reality half of the raw server-inbound goal: one validated
-//! VLESS inbound with `streamSettings.security: "reality"` binds a production
-//! [`RealityServer`], serves it under explicit local budgets, and dispatches
-//! every authenticated session to the shared [`VlessTcpService`] application
-//! core (the same application boundary the plaintext form uses). Reality
-//! authentication, transparent fallback, and mldsa65 proofs keep the Stage D
-//! contract exactly; this module adds only the config-driven wiring. The
-//! default `Sync` execution path is untouched: this module exists only under
-//! the explicit `experimental-vless-raw-async` feature.
-//!
-//! The server half-close contract applies with Reality close semantics: a
-//! local application EOF becomes one flushed TLS `close_notify` toward the
-//! client (never a hidden one-direction teardown timer), and a target EOF is
-//! delivered to the client at once with the reverse direction preserved.
+//! Prepare the shared REALITY listener without binding or resolving until startup.
 
 use std::error::Error;
 use std::fmt;
@@ -24,11 +9,11 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 
-use weneed_reality_server_flight::CancellationToken;
 use weneed_config_adapter::{
     InboundHandlerPlan, InboundListenPlan, OutboundHandlerPlan, RealityPlan, RoutingPlan,
     StreamNetwork, StreamSecurityPlan,
 };
+use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{
     AddressSelector, DialError, Dialer, DomainName, ResolveError, ResolveQuery, Resolver,
 };
@@ -37,8 +22,7 @@ use crate::plain_vless_tcp::VlessTcpService;
 use crate::server_network::{ServerNetwork, ServerOperationContext};
 use crate::tcp_inbound::TcpInboundListener;
 use crate::{
-    PlainVlessTcpServiceError, PlainVlessTcpServiceTermination, RealityServer,
-    RealityServerBuildError, RealityServerExecutionLimits, RealityServerRunReport,
+    RealityServer, RealityServerBuildError, RealityServerExecutionLimits, RealityServerRunReport,
     RealityServerServeError,
 };
 
@@ -151,49 +135,20 @@ impl From<RealityServerBuildError> for RealityVlessServerBuildError {
     }
 }
 
-/// Per-session failure classification handed to the bounded Reality server.
-#[derive(Debug)]
-enum RealityVlessSessionFailure {
-    /// The owning server cancelled the whole session (never a half-close).
-    Cancelled,
-    /// The application service failed before or during the relay.
-    Service(PlainVlessTcpServiceError),
-}
-
-impl RealityVlessSessionFailure {
-    fn is_cancellation(&self) -> bool {
-        matches!(self, Self::Cancelled)
-    }
-}
-
-impl fmt::Display for RealityVlessSessionFailure {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Cancelled => formatter.write_str("Reality VLESS session was cancelled"),
-            Self::Service(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl Error for RealityVlessSessionFailure {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Cancelled => None,
-            Self::Service(error) => Some(error),
-        }
-    }
-}
-
 /// One bound config-driven Reality VLESS raw TCP server.
 pub struct RealityVlessServer<R, D, S> {
-    server: RealityServer,
+    listener: TcpInboundListener,
+    runtime: Arc<weneed_reality_server_runtime::RealityServerRuntime>,
+    network: Arc<ServerNetwork>,
+    public_key: [u8; 32],
+    mldsa65_verify_key: Option<Box<[u8]>>,
     service: Arc<VlessTcpService<SharedServerResolver<R>, D, S>>,
     limits: RealityServerExecutionLimits,
 }
 
 impl<R, D, S> RealityVlessServer<R, D, S>
 where
-    R: Resolver,
+    R: Resolver + 'static,
     D: Dialer<Connection = TcpStream>,
     S: AddressSelector,
 {
@@ -253,7 +208,6 @@ where
     ///
     /// # Errors
     /// Returns [`RealityVlessServerBuildError`] on invalid listener/stream/Reality config or service build failure.
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub fn prepare_plan_with_network(
         inbound: &InboundHandlerPlan,
         outbounds: &[OutboundHandlerPlan],
@@ -359,61 +313,31 @@ where
         })
     }
 
-    /// Returns the actual local listener address.
+    /// Returns the local address of the bound listener.
     ///
     /// # Errors
-    /// Returns the platform socket error when the address cannot be queried.
+    /// Returns the platform address query error.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.server.local_addr()
+        self.listener.socket.local_addr()
     }
 
-    /// Returns the public half of the configured Reality X25519 key.
+    /// Creates an observer with this listener's active and pending budgets.
+    #[must_use]
+    pub fn observer(&self) -> crate::raw_server_async_observe::RawServerAsyncObserver {
+        crate::raw_server_async_observe::RawServerAsyncObserver::new(
+            self.limits.max_active_connections(),
+            self.limits.max_concurrent_handshakes(),
+        )
+    }
+
     #[must_use]
     pub const fn public_key(&self) -> [u8; 32] {
-        self.server.public_key()
+        self.public_key
     }
 
-    /// Returns the public ML-DSA-65 proof key when the configuration carries
-    /// an mldsa65 seed (Stage D contract, inherited unchanged).
     #[must_use]
     pub fn mldsa65_verify_key(&self) -> Option<&[u8]> {
-        self.server.mldsa65_verify_key()
-    }
-
-    /// Runs the bounded blocking Reality listener until `cancellation` is
-    /// set, dispatching every authenticated session to the shared VLESS
-    /// application service and every unauthenticated one to the transparent
-    /// Stage D fallback.
-    ///
-    /// # Errors
-    /// Returns only listener or OS worker-creation failures. Per-connection
-    /// handshake, handler, relay, fallback, and panic outcomes are bounded in
-    /// the report.
-    pub fn serve(
-        self,
-        cancellation: &CancellationToken,
-    ) -> Result<RealityServerRunReport, RealityServerServeError>
-    where
-        R: Send + Sync + 'static,
-        D: Send + Sync + 'static,
-        S: Send + Sync + 'static,
-    {
-        let service = Arc::clone(&self.service);
-        self.server.serve_classified(
-            self.limits,
-            cancellation,
-            move |peer, session, _connection_cancellation| match service.handle_from(session, Some(peer)) {
-                Ok(
-                    PlainVlessTcpServiceTermination::EndOfStream
-                    | PlainVlessTcpServiceTermination::Blocked,
-                ) => Ok(()),
-                Ok(PlainVlessTcpServiceTermination::Cancelled) => {
-                    Err(RealityVlessSessionFailure::Cancelled)
-                }
-                Err(error) => Err(RealityVlessSessionFailure::Service(error)),
-            },
-            RealityVlessSessionFailure::is_cancellation,
-        )
+        self.mldsa65_verify_key.as_deref()
     }
 }
 
@@ -431,7 +355,7 @@ pub struct PreparedRealityVlessServer<R, D, S> {
 
 impl<R, D, S> PreparedRealityVlessServer<R, D, S>
 where
-    R: Resolver,
+    R: Resolver + 'static,
     D: Dialer<Connection = TcpStream>,
     S: AddressSelector,
 {
@@ -460,56 +384,42 @@ where
         cancellation: &CancellationToken,
     ) -> Result<RealityVlessServer<R, D, S>, RealityVlessServerBuildError> {
         let (resolved_target, startup_context) = self.resolve_before_bind(cancellation)?;
-        let server = self.server.with_resolved_target(resolved_target)?;
+        let mut prepared = self.server.with_resolved_target(resolved_target)?;
         if cancellation.is_cancelled() {
             return Err(RealityVlessServerBuildError::StartupCancelled);
         }
         if let Some(context) = startup_context.as_ref() {
-            context.check().map_err(|error| map_startup_context_error(&error))?;
+            context
+                .check()
+                .map_err(|error| map_startup_context_error(&error))?;
         }
-        let server = server.bind(self.listen_address)?;
-        let server = if let Some(control) = self.access_control {
-            server.with_peer_filter(move |peer| control.allows(peer))
-        } else {
-            server
-        };
-        if let Some(context) = startup_context.as_ref() {
-            context.check().map_err(|error| map_startup_context_error(&error))?;
-        }
-        Ok(RealityVlessServer {
-            server,
-            service: self.service,
-            limits: self.limits,
-        })
-    }
-
-    /// Core-only bind: resolution keeps the same startup scope; the listener
-    /// has no readiness registration until the shared driver consumes it.
-    ///
-    /// # Errors
-    /// Returns [`RealityVlessServerBuildError`] on startup cancellation, target DNS failure, or listener bind error.
-    pub fn bind_async_with_cancellation(
-        self,
-        cancellation: &CancellationToken,
-        network: Arc<ServerNetwork>,
-    ) -> Result<RealityVlessAsyncServer<R, D, S>, RealityVlessServerBuildError> {
-        let (resolved_target, startup_context) = self.resolve_before_bind(cancellation)?;
-        let prepared = self.server.with_resolved_target(resolved_target)?;
-        if cancellation.is_cancelled() {
-            return Err(RealityVlessServerBuildError::StartupCancelled);
-        }
-        if let Some(context) = startup_context.as_ref() {
-            context.check().map_err(|error| map_startup_context_error(&error))?;
-        }
+        let (public_key, mldsa65_verify_key) = prepared.take_verification_keys();
         let (listener, runtime) = prepared.bind_async(self.listen_address)?;
         if let Some(context) = startup_context.as_ref() {
-            context.check().map_err(|error| map_startup_context_error(&error))?;
+            context
+                .check()
+                .map_err(|error| map_startup_context_error(&error))?;
         }
+        // Standalone plans have no Core owner. Keep the caller's resolver and
+        // the same operation budget as the REALITY flight.
+        let network = self.network.unwrap_or_else(|| {
+            Arc::new(ServerNetwork::new(
+                crate::server_resolution::ServerResolutionBackend::legacy(self.resolver),
+                crate::PlatformNetwork::default(),
+                crate::reality_server::REALITY_FLIGHT_DEADLINE,
+                self.limits.cancellation_poll(),
+            ))
+        });
         let (resource_budgets, inbound_budget) = network.inbound_listener_budgets();
-        Ok(RealityVlessAsyncServer {
+        Ok(RealityVlessServer {
+            public_key,
+            mldsa65_verify_key,
             listener: TcpInboundListener::new(listener, self.access_control)
                 .with_budgets(resource_budgets, inbound_budget),
-            runtime, service: self.service, limits: self.limits, network,
+            runtime,
+            service: self.service,
+            limits: self.limits,
+            network,
         })
     }
 
@@ -538,28 +448,12 @@ where
     }
 }
 
-pub struct RealityVlessAsyncServer<R, D, S> {
-    listener: TcpInboundListener,
-    runtime: Arc<weneed_reality_server_runtime::RealityServerRuntime>,
-    service: Arc<VlessTcpService<SharedServerResolver<R>, D, S>>,
-    limits: RealityServerExecutionLimits,
-    network: Arc<ServerNetwork>,
-}
-
-impl<R, D, S> RealityVlessAsyncServer<R, D, S>
+impl<R, D, S> RealityVlessServer<R, D, S>
 where
     R: Resolver + Send + Sync + 'static,
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
 {
-    /// Returns the actual local listener address.
-    ///
-    /// # Errors
-    /// Returns the platform socket error when querying the local address fails.
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.socket.local_addr()
-    }
-
     /// Runs the bound async Reality VLESS server until `cancellation` triggers.
     ///
     /// # Errors
@@ -571,22 +465,33 @@ where
         observer: &crate::raw_server_async_observe::RawServerAsyncObserver,
     ) -> Result<RealityServerRunReport, RealityServerServeError> {
         let result = crate::raw_server_async::serve_reality_async(
-            self.listener, self.service, self.runtime, self.network, self.limits,
-            drain_budget, cancellation, observer,
+            self.listener,
+            self.service,
+            self.runtime,
+            self.network,
+            self.limits,
+            drain_budget,
+            cancellation,
+            observer,
         );
-        let report = crate::xhttp_runtime_bridge::reality_server_run_report_from_async_observer(observer);
+        let report =
+            crate::xhttp_runtime_bridge::reality_server_run_report_from_async_observer(observer);
         match result {
             Ok(()) => Ok(report),
             Err(crate::raw_server_async::RawAsyncServeFatal::Listener(source)) => {
                 Err(RealityServerServeError::Listener {
                     source: weneed_reality_server_runtime::RealityListenerError::Io {
-                        operation: "serving async Reality listener", source,
+                        operation: "serving async Reality listener",
+                        source,
                     },
                     report: Box::new(report),
                 })
             }
             Err(crate::raw_server_async::RawAsyncServeFatal::WorkerSpawn(source)) => {
-                Err(RealityServerServeError::WorkerSpawn { source, report: Box::new(report) })
+                Err(RealityServerServeError::WorkerSpawn {
+                    source,
+                    report: Box::new(report),
+                })
             }
         }
     }

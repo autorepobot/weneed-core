@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Real Core/SOCKS with the Vision body (flow=vision) through the raw client
-//! and production `relay_vision_tcp` over Reality. Native JSON forbids
+//! and production async Vision relay over Reality. Native JSON forbids
 //! unencrypted plaintext Vision without TLS/Reality or VLESS encryption; this
 //! suite covers Reality+Vision framing, half-close, cancellation, backpressure,
 //! Direct splice, and the native fail-closed plaintext rejection. Fixture
@@ -478,7 +478,7 @@ fn raw_core_vision_plaintext_large_full_duplex_exact() {
     assert_eq!(report.io.payload_write_accepted_bytes, 1024 * 1024);
 }
 
-// --- Reality + Vision through the production relay_vision_tcp ---
+// REALITY and Vision through the async server relay.
 
 const REALITY_SERVER_PRIVATE_KEY: &str = "EDJUdpi63P4BI0VniavN7_7cuph2VDIQDx4tPEtaaXg";
 const ORDINARY_LEAF: &[u8] =
@@ -544,7 +544,7 @@ struct OwnedRealityServer(weneed_config_adapter::CoreConfigPlan);
 impl std::ops::Deref for OwnedRealityServer {
     type Target = weneed_config_adapter::RealityServerPlan;
     fn deref(&self) -> &Self::Target {
-        match self.0.inbounds()[0].stream().map(|s| s.security()) {
+        match self.0.inbounds()[0].stream().map(weneed_config_adapter::StreamPlan::security) {
             Some(weneed_config_adapter::StreamSecurityPlan::Reality(RealityPlan::Server(plan))) => plan,
             _ => panic!("expected server plan"),
         }
@@ -649,8 +649,7 @@ fn start_reality(server: SocketAddr, public_key: &str) -> CoreInstance {
     prepared.start().unwrap()
 }
 
-/// Reality Vision peer: production authenticate, VLESS inbound codec, then the
-/// production `relay_vision_tcp` with its `CloseNotifyState` half-close handling.
+/// The authenticated peer exercises the production async Vision relay.
 fn vision_reality_peer(server: RealityServer, target: SocketAddr) -> thread::JoinHandle<()> {
     vision_reality_peer_with_cancel(server, target, false)
 }
@@ -678,10 +677,45 @@ fn vision_reality_peer_with_cancel(
         };
         let target_stream = TcpStream::connect_timeout(&target, BOUND).unwrap();
         bounded(&target_stream);
-        match relay_vision_tcp(session.into_relay_handoff().unwrap(), target_stream, user_id) {
+        let (connection, socket, cancellation, _, boundary) =
+            session.into_relay_handoff().unwrap().into_record_bounded_parts();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            use weneed_protocols::raw_server_async_observe::{ObservedAsyncIo, RawServerAsyncObserver};
+            use weneed_protocols::reality_server_async_app::relay_reality_vision;
+            use weneed_protocols::reality_server_async_handshake::AuthenticatedRealityServerProof;
+            use weneed_protocols::server_network::{ServerTargetLease, ServerTcpTarget};
+            use weneed_xhttp::reality_async::RustlsAsyncStream;
+
+            let observer = RawServerAsyncObserver::new(1, 1);
+            socket.set_nonblocking(true)?;
+            target_stream.set_nonblocking(true)?;
+            let (io, tls_boundary) =
+                ObservedAsyncIo::client_tls(tokio::net::TcpStream::from_std(socket)?, &observer);
+            let stream = RustlsAsyncStream::from_server_record_boundary(io, connection, boundary);
+            let target = ServerTcpTarget::new(
+                tokio::net::TcpStream::from_std(target_stream)?,
+                ServerTargetLease::new(None, None, None, None, None),
+            );
+            relay_reality_vision(
+                stream,
+                AuthenticatedRealityServerProof::new_authenticated(),
+                tls_boundary,
+                target,
+                Vec::new(),
+                user_id,
+                weneed_vision_core::PaddingParameters::default(),
+                &cancellation,
+                &observer,
+            )
+            .await
+        });
+        match result {
             Ok(_) => {}
-            Err(VisionRelayError::Io { source, .. })
-                if allow_cancel_reset && expected_cancel_io(&source) => {}
+            Err(error) if allow_cancel_reset && expected_cancel_io(&error) => {}
             Err(error) => panic!("Reality Vision relay failed: {error}"),
         }
     })
@@ -767,11 +801,7 @@ fn raw_core_vision_reality_download_eof_delayed_upload_survives_beyond_one_secon
     reality_vision_core(true);
 }
 
-/// Large framed body over Reality+Vision through the production
-/// `relay_vision_tcp`: 1 MiB each direction with independent half-close,
-/// proving the client codec/Reality stack at scale. (The r18-r19 fixed-Go
-/// "truncation" was this goal's own fill-buffer bug, fixed and evidenced in
-/// r22-r31; the Go download->late-upload loss remains a recorded limitation.)
+/// Transfer 1 MiB each way through the async Vision relay with independent half-closes.
 #[test]
 fn raw_core_vision_reality_large_exact_both_directions() {
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1115,7 +1145,7 @@ fn raw_core_vision_direct_reality_raw_record_tails_and_relay_order() {
         s.write_all(&t_d2).unwrap();
         let mut rest = Vec::new();
         s.read_to_end(&mut rest).unwrap();
-        assert_eq!(rest, t_rest, "relay_vision_tcp Direct upload must be byte-exact with zero trailing bytes");
+        assert_eq!(rest, t_rest, "Direct upload must be byte-exact with zero trailing bytes");
         s.write_all(&t_d3).unwrap();
         s.shutdown(Shutdown::Write).unwrap();
     });
@@ -1151,7 +1181,7 @@ fn raw_core_vision_direct_reality_raw_record_tails_and_relay_order() {
     socket.shutdown(Shutdown::Write).unwrap();
     let mut tail = Vec::new();
     socket.read_to_end(&mut tail).unwrap();
-    assert_eq!(tail, down_3, "download after upload EOF must arrive intact through relay_vision_tcp");
+    assert_eq!(tail, down_3, "download after upload EOF must arrive intact through the async Vision relay");
     let mut eof = [0u8; 1];
     assert_eq!(socket.read(&mut eof).unwrap(), 0, "zero bytes after download EOF");
     drop(socket);

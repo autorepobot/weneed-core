@@ -145,9 +145,7 @@ pub mod reality_async;
 pub mod reality_client;
 pub mod vless;
 pub mod vision_stream;
-pub mod vision_relay;
-pub mod reality_xhttp_h1;
-pub mod reality_xhttp_h2;
+pub mod vision_transforms;
 
 // =========================================================================
 // XHTTP / XMUX / Session Registry / H1-H2-H3 Family
@@ -208,10 +206,8 @@ pub use server_service::{
     RealityServerExecutionLimits, RealityServerExecutionPolicyError, RealityServerRunReport,
     RealityServerServeError,
 };
-pub use reality_xhttp_h1::{RealityXhttpH1ConnectionError, RealityXhttpH1ConnectionService};
-pub use reality_xhttp_h2::{RealityXhttpH2ConnectionError, RealityXhttpH2ConnectionService};
 pub use vision_direct::VisionDirectIo;
-pub use vision_relay::{VisionRelayError, relay_vision_tcp, relay_vision_tcp_with_padding};
+pub use vision_transforms::VisionRelayError;
 pub use vision_stream::{
     SystemPaddingEntropy, SystemPaddingEntropyError, VisionClientReadHalf, VisionClientWriteHalf,
     VisionStream, vision_client_halves,

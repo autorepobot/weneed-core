@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
+//! Standalone REALITY/H2 peer for lifecycle, interop and failure-injection tests.
+
 use std::collections::HashSet;
 use std::fmt;
 use std::io;
@@ -36,8 +38,13 @@ use crate::reality_server::validate_resolved_target;
 use crate::{XhttpH2ConnectionError, XhttpH2ConnectionReport};
 use crate::{
     RealityServer, RealityServerExecutionLimits, RealityServerRunReport, RealityServerServeError,
+    VlessInboundRuntime, VlessTcpService, XhttpH2ConnectionService,
+};
+
+mod endpoint;
+pub use endpoint::{
     RealityXhttpH2ConnectionError, RealityXhttpH2Endpoint, RealityXhttpH2EndpointBuildError,
-    RealityXhttpH2EndpointPolicy, VlessInboundRuntime, VlessTcpService, XhttpH2ConnectionService,
+    RealityXhttpH2EndpointPolicy, RealityXhttpH2EndpointReport,
 };
 
 mod errors_and_reports;
@@ -939,5 +946,4 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
-#[path = "../unit_tests/inline/config_driven_reality_h2_tests.rs"]
 mod tests;

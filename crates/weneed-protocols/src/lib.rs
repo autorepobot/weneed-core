@@ -76,8 +76,6 @@ pub use weneed_xhttp::reality_async;
 pub use weneed_xhttp::reality_client;
 pub use weneed_xhttp::reality_direct;
 pub use weneed_xhttp::reality_server;
-pub use weneed_xhttp::reality_xhttp_h1;
-pub use weneed_xhttp::reality_xhttp_h2;
 pub use weneed_xhttp::server_service;
 pub use weneed_xhttp::sing_mux;
 pub use weneed_xhttp::tcp;
@@ -85,7 +83,7 @@ pub use weneed_xhttp::tcp_http_header;
 #[cfg(any(feature = "transport-quic", feature = "transport-mkcp"))]
 pub use weneed_xhttp::udp_fake_header;
 pub use weneed_xhttp::vision_direct;
-pub use weneed_xhttp::vision_relay;
+pub use weneed_xhttp::vision_transforms;
 pub use weneed_xhttp::vision_stream;
 pub use weneed_xhttp::vless;
 pub use weneed_xhttp::vless_encryption_handshake;
@@ -345,6 +343,8 @@ pub mod vmess_raw_native;
 pub mod encryption_server_async_buffer;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod plain_vless_server;
+#[cfg(feature = "experimental-vless-raw-async")]
+pub mod vless_server_policy;
 pub mod plain_vless_tcp;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod raw_server_async;
@@ -373,8 +373,11 @@ pub mod reality_server_async_observe;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod reality_server_async_session;
 #[cfg(feature = "experimental-vless-raw-async")]
-pub mod reality_vless_server;
-pub mod reality_xhttp_h2_endpoint;
+pub mod reality_server_plan;
+#[cfg(any(test, feature = "test-support"))]
+pub mod reality_h2_peer;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_ports;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod tls_vless_server;
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -553,7 +556,7 @@ pub use plain_vless_server::{
 };
 pub use plain_vless_tcp::{
     PlainVlessTcpService, PlainVlessTcpServiceBuildError, PlainVlessTcpServiceError,
-    PlainVlessTcpServiceTermination, VlessTcpService,
+    VlessTcpService,
 };
 pub use platform_network::{
     AllowAllSocketPolicy, PlatformAddressFamily, PlatformIoErrorKind, PlatformNetwork,
@@ -578,14 +581,7 @@ pub use reality_server_async_cpu::RealityCpuSnapshot;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use reality_server_async_observe::RealityServerAsyncSnapshot;
 #[cfg(feature = "experimental-vless-raw-async")]
-pub use reality_vless_server::{RealityVlessServer, RealityVlessServerBuildError};
-pub use reality_xhttp_h1::{RealityXhttpH1ConnectionError, RealityXhttpH1ConnectionService};
-pub use reality_xhttp_h2::{RealityXhttpH2ConnectionError, RealityXhttpH2ConnectionService};
-pub use reality_xhttp_h2_endpoint::{
-    RealityXhttpH2Endpoint, RealityXhttpH2EndpointBuildError, RealityXhttpH2EndpointHandle,
-    RealityXhttpH2EndpointPolicy, RealityXhttpH2EndpointPolicyError, RealityXhttpH2EndpointReport,
-    RealityXhttpH2EndpointShutdownError,
-};
+pub use reality_server_plan::{RealityVlessServer, RealityVlessServerBuildError};
 pub use server_resolution::{LegacyResolutionSnapshot, legacy_resolution_snapshot};
 pub use server_service::{
     RealityServerExecutionLimits, RealityServerExecutionPolicyError, RealityServerRunReport,
@@ -643,7 +639,7 @@ pub use tls_vless_server::{
     TlsVlessServerRunReport, TlsVlessServerServeError,
 };
 pub use vision_direct::VisionDirectIo;
-pub use vision_relay::{VisionRelayError, relay_vision_tcp, relay_vision_tcp_with_padding};
+pub use vision_transforms::VisionRelayError;
 pub use vision_stream::{
     SystemPaddingEntropy, SystemPaddingEntropyError, VisionClientReadHalf, VisionClientWriteHalf,
     VisionStream, vision_client_halves,

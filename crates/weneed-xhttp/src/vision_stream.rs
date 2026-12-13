@@ -509,10 +509,7 @@ pub fn vision_client_halves_with_options<R: VisionDirectIo, W: VisionDirectIo>(
 }
 /// Server-role mirror of `vision_client_halves` for Direct-transition test
 /// fixtures: uplink reader + downlink writer over split transport halves,
-/// sharing one TLS classification summary (the production relay shares its
-/// summary the same way, vision_relay.rs:617-624; the earlier two-instance
-/// `VisionStream::server` fixture pattern does not, so it can never become
-/// Direct-eligible).
+/// sharing the same TLS classification summary as the paired Vision transforms.
 #[cfg(all(any(test, feature = "test-support"), feature = "experimental-vless-raw-async"))]
 #[must_use]
 pub fn vision_server_halves<R: VisionDirectIo, W: VisionDirectIo>(

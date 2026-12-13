@@ -263,7 +263,10 @@ fn start_server(server: TestServer) -> RunningServer {
     let address = server.local_addr().unwrap();
     let cancellation = CancellationToken::new();
     let owner_cancellation = cancellation.clone();
-    let owner = thread::spawn(move || server.serve(&owner_cancellation));
+    let owner = thread::spawn(move || {
+        let observer = server.observer();
+        server.serve_async(&owner_cancellation, Duration::from_secs(5), &observer)
+    });
     RunningServer {
         address,
         cancellation,

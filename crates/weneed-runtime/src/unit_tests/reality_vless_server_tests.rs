@@ -1,15 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! C-batch acceptance tests for the config-driven Reality VLESS raw TCP
+//! Lifecycle tests for the config-driven REALITY VLESS raw TCP
 //! server inbound (feature `experimental-vless-raw-async`).
 //!
 //! The delivered raw Native `CoreHost` client connects through Reality to the
-//! new `RealityVlessServer` form. Coverage: typed build rejections, exact
+//! async `RealityVlessServer`. Coverage includes typed build rejections, exact
 //! byte relay with ordered EOF (Plain / Vision / Encryption bodies), the
 //! half-close contract with Reality `close_notify` semantics (1200ms delayed
 //! pairs, upload end observed as `TlsCloseNotifyFlushed`), whole-session
-//! cancellation, transparent Stage D fallback, and mldsa65 proof carry-over.
+//! cancellation, transparent fallback, and ML-DSA-65 proof carry-over.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -173,7 +173,7 @@ fn observation_config() -> Arc<ServerConfig> {
 
 /// Observation target certificate with a 32KB custom extension: the mldsa65
 /// server flight needs a same-magnitude observed flight to fit its shaping
-/// budget (the Stage D mldsa65 test uses the same fixture shape).
+/// budget.
 fn large_observation_config() -> Arc<ServerConfig> {
     static CONFIG: std::sync::OnceLock<Arc<ServerConfig>> = std::sync::OnceLock::new();
     Arc::clone(CONFIG.get_or_init(|| {
@@ -212,7 +212,7 @@ fn large_observation_config() -> Arc<ServerConfig> {
 }
 
 /// TLS observation target answering the Reality fallback dial with a server
-/// flight, then sinking the connection (Stage D fixture shape).
+/// flight, then draining the connection.
 fn observation_peer_with(listener: TcpListener, config: Arc<ServerConfig>) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut socket = accept(&listener);
@@ -324,7 +324,10 @@ fn start_server(server: TestServer) -> RunningRealityServer {
     let mldsa65_verify_key = server.mldsa65_verify_key().map(<[u8]>::to_vec);
     let cancellation = CancellationToken::new();
     let owner_cancellation = cancellation.clone();
-    let owner = thread::spawn(move || server.serve(&owner_cancellation));
+    let owner = thread::spawn(move || {
+        let observer = server.observer();
+        server.serve(&owner_cancellation, Duration::from_secs(5), &observer)
+    });
     RunningRealityServer {
         address,
         public_key,
@@ -1116,3 +1119,91 @@ fn reality_server_fallback_preserves_transparent_relay() {
     assert_eq!(report.worker_panics(), 0);
 }
 
+mod listener_preparation {
+    use weneed_config_adapter::parse_native_config_json;
+
+    use super::{NoLocalDns, client_policy};
+    use crate::core_host_raw_server::prepare_vless_server_core;
+    use crate::server_network::ServerNetwork;
+    use std::sync::Arc;
+
+    const UUID1: &str = "00000000-0000-0000-0000-000000000001";
+    const UUID2: &str = "00000000-0000-0000-0000-000000000002";
+    const VISION: &str = "vision";
+    const ENC_PRIVATE_KEY: &str = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo";
+    const REALITY_KEY: &str = "EDJUdpi63P4BI0VniavN7_7cuph2VDIQDx4tPEtaaXg";
+
+    fn server_json(security: &str, encrypted: bool, flows: &[&str]) -> String {
+        let users = flows
+            .iter()
+            .enumerate()
+            .map(|(index, flow)| {
+                let id = if index == 0 { UUID1 } else { UUID2 };
+                if flow.is_empty() {
+                    format!(r#"{{"uuid":"{id}"}}"#)
+                } else {
+                    format!(r#"{{"uuid":"{id}","flow":"{flow}"}}"#)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let decryption = if encrypted {
+            format!(
+                r#","decryption":{{"mode":"random","ticketSecs":{{"min":60,"max":60}},"padding":[{{"probability":100,"minBytes":35,"maxBytes":35}}],"privateKeys":["{ENC_PRIVATE_KEY}"]}}"#
+            )
+        } else {
+            String::new()
+        };
+        let security_field = if security == "reality" {
+            format!(
+                r#","security":{{"type":"reality","settings":{{"dest":"127.0.0.1:4321","serverNames":["www.microsoft.com"],"privateKey":"{REALITY_KEY}","shortIds":["1020304050607080"]}}}}"#
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"{{"general":{{"schema":{{"major":1,"minor":0}}}},"inbound":[{{"tag":"server","protocol":"vless","listen":{{"address":"127.0.0.1","port":23456}},"settings":{{"users":[{users}]{decryption}}},"transport":{{"type":"tcp"}}{security_field}}}],"outbound":[{{"tag":"direct","protocol":"direct"}}],"route":{{"final":"direct"}}}}"#
+        )
+    }
+
+    #[test]
+    fn plain_vision_requires_encryption_before_listener_preparation() {
+        for flows in [&[VISION][..], &["", VISION][..]] {
+            assert!(parse_native_config_json(&server_json("none", false, flows)).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_listener_prepares_every_valid_account_mix() {
+        for security in ["none", "reality"] {
+            for encrypted in [false, true] {
+                for flows in [&[""][..], &[VISION][..], &["", VISION][..]] {
+                    if security == "none" && !encrypted && flows.contains(&VISION) {
+                        continue;
+                    }
+                    let json = server_json(security, encrypted, flows);
+                    let plan = parse_native_config_json(&json).unwrap();
+                    let policy = client_policy();
+                    let network = Arc::new(ServerNetwork::new(
+                        crate::server_resolution::ServerResolutionBackend::legacy(Arc::new(
+                            NoLocalDns,
+                        )),
+                        crate::PlatformNetwork::default(),
+                        policy.listener().session().establishment_timeout(),
+                        policy.connect_poll_interval(),
+                    ));
+                    prepare_vless_server_core(
+                        &plan,
+                        NoLocalDns,
+                        weneed_routing_core::FirstAddress,
+                        policy,
+                        network,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("security={security} encrypted={encrypted} flows={flows:?}: {error:?}")
+                    });
+                }
+            }
+        }
+    }
+}

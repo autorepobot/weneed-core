@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
+//! Bounded application owner for the REALITY/H2 interoperability tests.
+
 use std::any::Any;
 use std::error::Error;
 use std::fmt;
@@ -11,11 +13,17 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use tokio::runtime::Builder;
+use crate::reality_async::EstablishedRealityAsyncStream;
+use rustls::ServerConnection;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::runtime::{Builder, Handle};
 use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep, timeout};
 use weneed_config_adapter::XhttpPlan;
+use weneed_reality_server_runtime::{DeadlineError, RuntimeError};
 use weneed_routing_core::{AddressSelector, Dialer, Resolver};
 
 use crate::xhttp_h2_legacy::{
@@ -23,8 +31,8 @@ use crate::xhttp_h2_legacy::{
     XhttpH2LegacyExecutor,
 };
 use crate::{
-    CancellationAwareAuthenticatedSession, CancellationToken, RealityXhttpH2ConnectionError,
-    RealityXhttpH2ConnectionService, VlessTcpService, XhttpH2ConnectionReport,
+    CancellationAwareAuthenticatedSession, CancellationToken, VlessTcpService,
+    XhttpH2ConnectionError, XhttpH2ConnectionReport, XhttpH2ConnectionService,
     XhttpH2ConnectionServiceBuildError, XhttpVlessApplicationTermination,
 };
 
@@ -228,33 +236,137 @@ impl RealityXhttpH2EndpointReport {
     }
 }
 
-/// Cloneable connection-facing half of a persistent endpoint owner.
-///
-/// A blocking Reality worker may retain this handle. Logical XHTTP
-/// applications are transferred into the endpoint runtime while their HTTP/2
-/// request pumps remain on the physical parent.
+/// Failure while transferring one authenticated Reality session into H2.
+#[derive(Debug)]
+pub enum RealityXhttpH2ConnectionError {
+    /// A blocking handler tried to start beneath an existing Tokio runtime.
+    NestedTokioRuntime,
+    /// Clearing temporary Reality application deadlines failed.
+    Handoff(RuntimeError),
+    /// Registering the authenticated socket with Tokio failed.
+    AsyncIo(io::Error),
+    /// The physical H2 parent failed after successful ownership transfer.
+    H2(XhttpH2ConnectionError),
+}
+
+impl RealityXhttpH2ConnectionError {
+    /// Returns request accounting when the underlying H2 failure has it.
+    #[must_use]
+    pub fn report(&self) -> Option<&XhttpH2ConnectionReport> {
+        match self {
+            Self::H2(error) => error.report(),
+            Self::NestedTokioRuntime | Self::Handoff(_) | Self::AsyncIo(_) => None,
+        }
+    }
+
+    /// Returns true only when the typed error, rather than a later token
+    /// sample, proves that cancellation ended this physical parent.
+    #[must_use]
+    pub const fn is_cancellation(&self) -> bool {
+        matches!(
+            self,
+            Self::Handoff(RuntimeError::Deadline(DeadlineError::Cancelled { .. }))
+                | Self::H2(XhttpH2ConnectionError::CancelledDuringHandshake)
+        )
+    }
+}
+
+impl fmt::Display for RealityXhttpH2ConnectionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NestedTokioRuntime => formatter
+                .write_str("Reality XHTTP H2 blocking handler cannot run inside a Tokio runtime"),
+            Self::Handoff(error) => write!(formatter, "preparing Reality H2 handoff: {error}"),
+            Self::AsyncIo(error) => write!(formatter, "registering Reality H2 socket: {error}"),
+            Self::H2(error) => write!(formatter, "serving Reality H2 connection: {error}"),
+        }
+    }
+}
+
+impl Error for RealityXhttpH2ConnectionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NestedTokioRuntime => None,
+            Self::Handoff(error) => Some(error),
+            Self::AsyncIo(error) => Some(error),
+            Self::H2(error) => Some(error),
+        }
+    }
+}
+
+// Only the Reality H2 service selects strict TLS+TCP EOF after write close.
+// H1 and ordinary RustlsAsyncStream::poll_read retain their original behavior.
+struct H2ServerIo(EstablishedRealityAsyncStream<ServerConnection>);
+impl AsyncRead for H2ServerIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.0.poll_read_native_h2(cx, buf)
+    }
+}
+impl AsyncWrite for H2ServerIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Each physical parent uses the fixture owner's existing I/O and timer drivers.
 #[derive(Clone)]
 pub struct RealityXhttpH2EndpointHandle {
-    connection: RealityXhttpH2ConnectionService,
+    runtime: Handle,
+    connection: XhttpH2ConnectionService,
     legacy: XhttpH2LegacyExecutor,
 }
 
 impl RealityXhttpH2EndpointHandle {
-    /// Drives one authenticated Reality/H2 parent and transfers logical
-    /// applications to the persistent owner.
+    /// Hands an authenticated socket to the async H2 service.
     ///
     /// # Errors
-    ///
-    /// Returns the same typed handoff, runtime, TLS, or physical-H2 failure as
-    /// [`RealityXhttpH2ConnectionService::serve`].
+    /// Returns a typed handoff, registration or H2 session failure.
     pub fn serve(
         &self,
         session: CancellationAwareAuthenticatedSession,
     ) -> Result<XhttpH2ConnectionReport, RealityXhttpH2ConnectionError> {
+        if Handle::try_current().is_ok() {
+            return Err(RealityXhttpH2ConnectionError::NestedTokioRuntime);
+        }
+        let handoff = session
+            .into_relay_handoff()
+            .map_err(RealityXhttpH2ConnectionError::Handoff)?;
         let legacy = self.legacy.clone();
-        self.connection.serve(session, move |request| {
-            let legacy = legacy.clone();
-            async move { legacy.handle(request).await }
+        self.runtime.block_on(async {
+            let (io, stop, poll) =
+                EstablishedRealityAsyncStream::<ServerConnection>::from_authenticated_handoff(
+                    handoff,
+                )
+                .map_err(RealityXhttpH2ConnectionError::AsyncIo)?;
+            self.connection
+                .clone()
+                .with_normal_peer_close()
+                .serve_with_connection_cancellation(
+                    H2ServerIo(io),
+                    move |request| {
+                        let legacy = legacy.clone();
+                        async move { legacy.handle(request).await }
+                    },
+                    stop,
+                    poll,
+                    None,
+                )
+                .await
+                .map_err(RealityXhttpH2ConnectionError::H2)
         })
     }
 }
@@ -271,8 +383,8 @@ impl fmt::Debug for RealityXhttpH2EndpointHandle {
 /// Persistent process-level owner for Reality/H2 XHTTP applications.
 ///
 /// Construction creates a dedicated current-thread Tokio runtime on a named
-/// OS thread. The XHTTP registry and all logical VLESS tasks live there, so
-/// they cannot accidentally inherit a short-lived physical-parent runtime.
+/// OS thread. Its handle also drives the physical parents, so a caller may
+/// drop the runtime that launched the fixture without stopping the registry.
 /// Dropping or explicitly shutting down this value cancels the supplied
 /// process token and performs bounded owner/runtime teardown.
 ///
@@ -292,7 +404,6 @@ impl RealityXhttpH2Endpoint {
     pub fn h2_packet_backpressure_snapshot(&self) -> crate::H2PacketBackpressureSnapshot {
         self.handle
             .connection
-            .h2_service()
             .packet_backpressure_observer()
             .snapshot()
     }
@@ -558,7 +669,7 @@ where
     };
 
     let report = runtime.block_on(async move {
-        let connection = match RealityXhttpH2ConnectionService::spawn(&plan, cancellation.clone()) {
+        let connection = match XhttpH2ConnectionService::spawn(&plan, cancellation.clone()) {
             Ok(connection) => connection,
             Err(error) => {
                 let _ = startup.send(Err(RealityXhttpH2EndpointBuildError::ConnectionService(
@@ -577,7 +688,7 @@ where
                 }
             }
         });
-        let packet_backpressure = connection.h2_service().packet_backpressure_observer();
+        let packet_backpressure = connection.packet_backpressure_observer();
         let application_registry = connection.application_registry();
         let legacy = XhttpH2LegacyExecutor::spawn(
             &plan,
@@ -587,6 +698,7 @@ where
             policy.cancellation_poll_interval(),
         );
         let handle = RealityXhttpH2EndpointHandle {
+            runtime: Handle::current(),
             connection,
             legacy: legacy.clone(),
         };
@@ -831,7 +943,11 @@ fn observe_application_failure<E: fmt::Display + 'static>(index: usize, error: &
                     end -= 1;
                 }
                 self.0.push_str(&text[..end]);
-                if end < text.len() { Err(fmt::Error) } else { Ok(()) }
+                if end < text.len() {
+                    Err(fmt::Error)
+                } else {
+                    Ok(())
+                }
             }
         }
         let mut detail = BoundedDetail(String::with_capacity(MAX_DETAIL_BYTES));

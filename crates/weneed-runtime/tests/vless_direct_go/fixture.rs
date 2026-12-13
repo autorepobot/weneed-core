@@ -3,6 +3,11 @@
 
 //! Real TLS application endpoints and independently owned fixed-Go rendezvous.
 use super::{fixed, runtime_api::*};
+use weneed_protocols::reality_h2_peer::{
+    ConfigDrivenNetworkBuildFailure, ConfigDrivenNetworkDependencies, ConfigDrivenRealityH2Policy,
+    ConfigDrivenRealityH2Runtime, ConfigDrivenResolver, ConfigDrivenTcpDialer,
+    RealityXhttpH2EndpointPolicy,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
@@ -950,7 +955,7 @@ fn engine_evidence(
             if snapshot.is_some() {
                 "AsyncShared"
             } else {
-                "SyncBounded"
+                "MissingObserver"
             }
             .to_owned(),
             report.authenticated_completed(),

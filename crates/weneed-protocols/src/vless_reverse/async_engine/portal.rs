@@ -1043,7 +1043,7 @@ impl PortalRegistry {
                 ),
                 VlessBodyMode::Vision { user_id } => {
                     let (uplink, downlink) =
-                        crate::vision_relay::vision_direction_transforms_with_options(
+                        crate::vision_transforms::vision_direction_transforms_with_options(
                             user_id,
                             RawBypassCapability::Unavailable,
                             vision_padding,
@@ -1133,7 +1133,7 @@ impl PortalRegistry {
                 ),
                 VlessBodyMode::Vision { user_id } => {
                     let (uplink, downlink) =
-                        crate::vision_relay::vision_direction_transforms_with_options(
+                        crate::vision_transforms::vision_direction_transforms_with_options(
                             user_id,
                             RawBypassCapability::Unavailable,
                             vision_padding,

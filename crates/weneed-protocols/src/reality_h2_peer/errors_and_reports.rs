@@ -10,11 +10,14 @@ use std::time::Duration;
 use crate::config_driven_dns::{ConfigDrivenDnsCapabilityError, ConfiguredNetworkReport};
 use crate::{
     PlainVlessTcpServiceBuildError, RealityServerBuildError, RealityServerRunReport,
-    RealityXhttpH2ConnectionError, RealityXhttpH2EndpointReport, VlessRuntimeBuildError,
+    VlessRuntimeBuildError,
     XhttpH2ConnectionError, XhttpH2ConnectionReport, XhttpH2ConnectionServiceBuildError,
 };
 
-use super::{ConfigDrivenNetworkBuildFailure, MAX_INBOUND_TAG_BYTES};
+use super::{
+    ConfigDrivenNetworkBuildFailure, MAX_INBOUND_TAG_BYTES, RealityXhttpH2ConnectionError,
+    RealityXhttpH2EndpointReport,
+};
 
 /// Pre-bind reason that a typed plan cannot execute in the REALITY H2 owner.
 pub enum ConfigDrivenRealityH2CapabilityError {
@@ -407,7 +410,6 @@ impl From<ConfigDrivenRealityH2CapabilityError> for ConfigDrivenRealityH2BuildEr
 pub enum ConfigDrivenH2ParentFailure {
     NestedRuntime,
     Handoff,
-    Runtime,
     AsyncIo,
     HandshakeCancelled,
     HandshakeTimeout,
@@ -422,7 +424,6 @@ impl ConfigDrivenH2ParentFailure {
         match error {
             RealityXhttpH2ConnectionError::NestedTokioRuntime => Self::NestedRuntime,
             RealityXhttpH2ConnectionError::Handoff(_) => Self::Handoff,
-            RealityXhttpH2ConnectionError::Runtime(_) => Self::Runtime,
             RealityXhttpH2ConnectionError::AsyncIo(_) => Self::AsyncIo,
             RealityXhttpH2ConnectionError::H2(error) => match error {
                 XhttpH2ConnectionError::CancelledDuringHandshake => Self::HandshakeCancelled,

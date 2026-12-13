@@ -10,8 +10,7 @@
 //! listener owners with separate cancellation, permits and indexed reports;
 //! mixing a SOCKS client inbound with server inbounds is rejected at prepare.
 //! The engine binds its listener only at start, preserving the Core contract
-//! that prepare has zero socket effects. Explicit WS or gRPC selects the shared
-//! engine; other configurations retain their existing execution selection.
+//! that prepare has zero socket effects. RAW listeners run on the shared async executor.
 
 use std::error::Error;
 use std::fmt;
@@ -21,8 +20,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use weneed_config_adapter::{
-    CoreConfigPlan, InboundHandlerPlan, RealityPlan, StreamSecurityPlan, VlessFlow,
-    VlessInboundDecryptionPlan,
+    CoreConfigPlan, InboundHandlerPlan, RealityPlan, StreamSecurityPlan,
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{AddressSelector, Destination, DialError, Dialer, Resolver};
@@ -470,6 +468,7 @@ pub(crate) struct VlessServerCoreService {
 }
 
 impl VlessServerCoreService {
+    #[cfg(test)]
     fn spawn<F>(
         local_addr: SocketAddr,
         parent: &CancellationToken,
@@ -561,7 +560,7 @@ impl VlessServerCoreService {
         Ok(service)
     }
 
-    /// The async engine's bounded numeric observer; `None` for sync engines.
+    /// Each listener owns an observer. Groups expose their child observers separately.
     pub(crate) fn observer(&self) -> Option<RawServerAsyncObserver> {
         self.observer.clone()
     }
@@ -1283,7 +1282,6 @@ where
     R: Resolver + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
 {
-    let shared_async = reality_inbound_supports_async_engine(inbound);
     let limits = RealityServerExecutionLimits::new(
         policy.listener().max_active_sessions(),
         policy.listener().max_pending_handshakes(),
@@ -1297,7 +1295,7 @@ where
         resolver,
         UnscopedServerDialer,
         selector,
-        (limits, Arc::clone(&network)),
+        (limits, network),
     )
     .map_err(|error| CoreVlessServerPrepareError::Reality(error.describe()))?;
     let local_addr = prepared.bind_addr();
@@ -1310,40 +1308,21 @@ where
         listener: VlessListenerAddr::Tcp(local_addr),
         other_addrs: Vec::new(),
         starter: Box::new(move |parent| {
-            if shared_async {
-                let server = prepared
-                    .bind_async_with_cancellation(&parent, network)
-                    .map_err(reality_bind_failure)?;
-                let local_addr = server
-                    .local_addr()
-                    .map_err(CoreVlessServerStartError::LocalAddress)?;
-                let serve_observer = observer.clone();
-                return VlessServerCoreService::spawn_async(
-                    VlessServerEngineKind::Reality,
-                    local_addr,
-                    &parent,
-                    observer,
-                    move |stop| {
-                        server
-                            .serve(stop, drain_budget, &serve_observer)
-                            .map(VlessServerCoreReport::Reality)
-                            .map_err(reality_serve_failure)
-                    },
-                );
-            }
             let server = prepared
                 .bind_with_cancellation(&parent)
                 .map_err(reality_bind_failure)?;
             let local_addr = server
                 .local_addr()
                 .map_err(CoreVlessServerStartError::LocalAddress)?;
-            VlessServerCoreService::spawn_with_engine(
+            let serve_observer = observer.clone();
+            VlessServerCoreService::spawn_async(
                 VlessServerEngineKind::Reality,
                 local_addr,
                 &parent,
+                observer,
                 move |stop| {
                     server
-                        .serve(stop)
+                        .serve(stop, drain_budget, &serve_observer)
                         .map(VlessServerCoreReport::Reality)
                         .map_err(reality_serve_failure)
                 },
@@ -1360,35 +1339,6 @@ fn reality_bind_failure(error: RealityVlessServerBuildError) -> CoreVlessServerS
         }
         error => CoreVlessServerStartError::RealityBind(error),
     }
-}
-
-/// Authenticated body modes sharing one Reality listener: plaintext, Vision
-/// and every Encryption account mix (all-None, all-Vision, mixed) run on the
-/// shared async engine (including Encryption-only, Vision×Encryption, and mixed
-/// users).
-fn reality_inbound_supports_async_engine(inbound: &InboundHandlerPlan) -> bool {
-    let Some(vless) = inbound.vless() else {
-        return false;
-    };
-    vless
-        .users()
-        .iter()
-        .all(|user| matches!(user.flow(), VlessFlow::None | VlessFlow::Vision))
-}
-
-/// Engine selection for plaintext inbounds: a
-/// Vision-flow user without Encryption keeps the inbound on the proven sync
-/// executor; all-plain and every Encryption account mix (all-None,
-/// all-Vision, mixed) run on the shared async executor.
-fn plain_inbound_requires_sync_engine(inbound: &InboundHandlerPlan) -> bool {
-    let Some(vless) = inbound.vless() else {
-        return false;
-    };
-    matches!(vless.decryption(), VlessInboundDecryptionPlan::None)
-        && vless
-            .users()
-            .iter()
-            .any(|user| user.flow() != VlessFlow::None)
 }
 
 fn prepare_plain_server_core<R, S>(
@@ -1423,29 +1373,6 @@ where
     )
     .map_err(|error| CoreVlessServerPrepareError::Plain(error.describe()))?;
     let local_addr = prepared.bind_addr();
-    if plain_inbound_requires_sync_engine(inbound) {
-        return Ok(PreparedVlessServerCore {
-            listener: VlessListenerAddr::Tcp(local_addr),
-            other_addrs: Vec::new(),
-            starter: Box::new(move |parent| {
-                if parent.is_cancelled() {
-                    return Err(CoreVlessServerStartError::Cancelled);
-                }
-                let server = prepared
-                    .bind()
-                    .map_err(CoreVlessServerStartError::PlainBind)?;
-                let local_addr = server
-                    .local_addr()
-                    .map_err(CoreVlessServerStartError::LocalAddress)?;
-                VlessServerCoreService::spawn(local_addr, &parent, move |stop| {
-                    server
-                        .serve(stop)
-                        .map(VlessServerCoreReport::Plain)
-                        .map_err(plain_serve_failure)
-                })
-            }),
-        });
-    }
     let drain_budget = policy.listener().shutdown_timeout();
     let observer = RawServerAsyncObserver::new(
         plain_policy.max_active_connections(),
@@ -1588,98 +1515,5 @@ mod cancellation_tests {
             |_| panic!("a cancelled Core must not enter the serve worker"),
         );
         assert!(matches!(result, Err(CoreVlessServerStartError::Cancelled)));
-    }
-}
-
-#[cfg(test)]
-mod engine_selection_tests {
-    use weneed_config_adapter::parse_native_config_json;
-
-    use super::*;
-
-    const UUID1: &str = "00000000-0000-0000-0000-000000000001";
-    const UUID2: &str = "00000000-0000-0000-0000-000000000002";
-    const VISION: &str = "vision";
-    const ENC_PRIVATE_KEY: &str = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo";
-    const REALITY_KEY: &str = "EDJUdpi63P4BI0VniavN7_7cuph2VDIQDx4tPEtaaXg";
-
-    fn server_json(security: &str, encrypted: bool, flows: &[&str]) -> String {
-        let users = flows
-            .iter()
-            .enumerate()
-            .map(|(index, flow)| {
-                let id = if index == 0 { UUID1 } else { UUID2 };
-                if flow.is_empty() {
-                    format!(r#"{{"uuid":"{id}"}}"#)
-                } else {
-                    format!(r#"{{"uuid":"{id}","flow":"{flow}"}}"#)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let decryption = if encrypted {
-            format!(
-                r#","decryption":{{"mode":"random","ticketSecs":{{"min":60,"max":60}},"padding":[{{"probability":100,"minBytes":35,"maxBytes":35}}],"privateKeys":["{ENC_PRIVATE_KEY}"]}}"#
-            )
-        } else {
-            String::new()
-        };
-        let security_field = if security == "reality" {
-            format!(
-                r#","security":{{"type":"reality","settings":{{"dest":"127.0.0.1:4321","serverNames":["www.microsoft.com"],"privateKey":"{REALITY_KEY}","shortIds":["1020304050607080"]}}}}"#
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            r#"{{"general":{{"schema":{{"major":1,"minor":0}}}},"inbound":[{{"tag":"server","protocol":"vless","listen":{{"address":"127.0.0.1","port":23456}},"settings":{{"users":[{users}]{decryption}}},"transport":{{"type":"tcp"}}{security_field}}}],"outbound":[{{"tag":"direct","protocol":"direct"}}],"route":{{"final":"direct"}}}}"#
-        )
-    }
-
-    #[test]
-    fn plain_engine_selection_truth_table() {
-        // Native JSON rejects unencrypted Vision over plaintext TCP upfront.
-        for flows in [&[VISION][..], &["", VISION][..]] {
-            assert!(
-                parse_native_config_json(&server_json("none", false, flows)).is_err(),
-                "plain unencrypted Vision must be rejected at parse time: flows={flows:?}"
-            );
-        }
-        // (encrypted, user flows, requires the retained sync engine)
-        let cases: [(bool, &[&str], bool); 4] = [
-            (false, &[""], false),
-            (true, &[""], false),
-            (true, &[VISION], false),
-            (true, &["", VISION], false),
-        ];
-        for (encrypted, flows, expected) in cases {
-            let plan = parse_native_config_json(&server_json("none", encrypted, flows)).unwrap();
-            assert_eq!(
-                plain_inbound_requires_sync_engine(&plan.inbounds()[0]),
-                expected,
-                "plain encrypted={encrypted} flows={flows:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn reality_engine_selection_truth_table() {
-        // (encrypted, user flows, supports the shared async engine)
-        let cases: [(bool, &[&str], bool); 6] = [
-            (false, &[""], true),
-            (false, &[VISION], true),
-            (false, &["", VISION], true),
-            (true, &[""], true),
-            (true, &[VISION], true),
-            (true, &["", VISION], true),
-        ];
-        for (encrypted, flows, expected) in cases {
-            let plan = parse_native_config_json(&server_json("reality", encrypted, flows)).unwrap();
-            assert_eq!(
-                reality_inbound_supports_async_engine(&plan.inbounds()[0]),
-                expected,
-                "reality encrypted={encrypted} flows={flows:?}"
-            );
-        }
     }
 }

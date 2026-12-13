@@ -36,9 +36,10 @@ use weneed_routing_core::{
     Destination as RoutingDestination, DialError, Dialer, DomainName, FirstAddress, Host, Network,
     ResolveError, ResolveQuery, Resolver,
 };
+use weneed_protocols::plain_vless_tcp::PlainVlessTcpServiceTermination;
 use weneed_runtime::{
     EstablishedRealityClient, PlainVlessInboundRuntime, PlainVlessOutboundRuntime,
-    PlainVlessTcpService, PlainVlessTcpServiceTermination, RealityClientConnector,
+    PlainVlessTcpService, RealityClientConnector,
     RealityClientDeadlineError, RealityClientDeadlinePolicy, RealityClientPhase,
     RealityClientRuntimeError, RealityServer, RealityServerExecutionLimits, RealityServerRunReport,
     VisionStream, VlessBodyMode, VlessOutboundRuntime,

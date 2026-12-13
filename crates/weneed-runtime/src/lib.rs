@@ -105,11 +105,12 @@ mod dns_runtime_bridge;
 pub(crate) mod config_driven_dns {
     pub use weneed_dns::config_driven_dns::*;
     pub use crate::dns_runtime_bridge::{
-        prepare_dns_plan, prepare_dns_plan_with_remote,
-        prepare_dns_plan_with_remote_and_quic_limits,
+        prepare_dns_plan, prepare_dns_plan_with_remote_and_quic_limits,
     };
     #[cfg(test)]
-    pub use crate::dns_runtime_bridge::prepare_dns_plan_with_remote_and_quic;
+    pub use crate::dns_runtime_bridge::{
+        prepare_dns_plan_with_remote, prepare_dns_plan_with_remote_and_quic,
+    };
 }
 mod rule_set_fetcher;
 mod rule_set_manager;
@@ -117,7 +118,6 @@ mod rule_set_manager;
 #[path = "unit_tests/rule_set_runtime_tests.rs"]
 mod rule_set_runtime_tests;
 pub(crate) use weneed_protocols::dns_inbound;
-mod config_driven_reality_h2;
 pub(crate) use weneed_platform_net::connection_budget;
 pub use weneed_protocols::connection_policy;
 mod api_runtime_bridge;
@@ -469,15 +469,10 @@ pub use network_monitor::{
     NetworkChangeNotifier, NetworkChangeSource, NetworkFactReducer, NetworkMonitor,
     NetworkMonitorObserver, NetworkMonitorStatus,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
-pub(crate) use weneed_protocols::reality_vless_server;
 pub use weneed_transport_core::diag_observe as h2_diag_observe;
 pub(crate) use weneed_xhttp::reality_async;
 pub(crate) use weneed_xhttp::reality_client;
 pub(crate) use weneed_xhttp::reality_server;
-pub(crate) use weneed_xhttp::reality_xhttp_h1;
-pub(crate) use weneed_xhttp::reality_xhttp_h2;
-pub(crate) use weneed_protocols::reality_xhttp_h2_endpoint;
 pub(crate) use weneed_xhttp::server_service;
 pub(crate) use weneed_protocols::socks_frontend_io;
 pub(crate) use weneed_protocols::socks_handshake;
@@ -517,7 +512,6 @@ pub use server_resolution::{LegacyResolutionSnapshot, legacy_resolution_snapshot
 mod tcp_dispatcher;
 mod tcp_outbound;
 pub(crate) use weneed_xhttp::vision_direct;
-pub(crate) use weneed_xhttp::vision_relay;
 pub(crate) use weneed_xhttp::vision_stream;
 pub(crate) use weneed_xhttp::vless;
 #[cfg(test)]
@@ -577,16 +571,6 @@ pub use config_driven_dns::{
     ConfiguredTcpDialer, PreparedDnsPlan, prepare_dns_plan,
 };
 pub use rule_set_manager::{RuleSetManagerSnapshot, RuleSetStartupError};
-pub use config_driven_reality_h2::{
-    ConfigDrivenDnsNetworkFactory, ConfigDrivenEndpointBuildFailure, ConfigDrivenH2ParentFailure,
-    ConfigDrivenH2RunReport, ConfigDrivenNetworkBuildContext, ConfigDrivenNetworkBuildFailure,
-    ConfigDrivenNetworkBuildResult, ConfigDrivenNetworkContractError,
-    ConfigDrivenNetworkDependencies, ConfigDrivenNetworkFactory, ConfigDrivenRealityH2BuildError,
-    ConfigDrivenRealityH2CapabilityError, ConfigDrivenRealityH2Control,
-    ConfigDrivenRealityH2Policy, ConfigDrivenRealityH2RunReport, ConfigDrivenRealityH2Runtime,
-    ConfigDrivenRealityH2ShutdownError, ConfigDrivenResolver, ConfigDrivenTargetResolutionFailure,
-    ConfigDrivenTcpDialer,
-};
 pub use core_host::{
     ConfiguredCoreInstanceBuilder, CoreCleanupFailure, CoreControl, CoreHostPolicy,
     CoreHostPolicyError, CoreInstance, CoreInstanceBuilder, CoreLifecycleState,
@@ -615,7 +599,7 @@ pub use plain_vless_server::{
 };
 pub use plain_vless_tcp::{
     PlainVlessTcpService, PlainVlessTcpServiceBuildError, PlainVlessTcpServiceError,
-    PlainVlessTcpServiceTermination, VlessTcpService,
+    VlessTcpService,
 };
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use raw_server_async_observe::RawServerAsyncSnapshot;
@@ -626,7 +610,7 @@ pub use reality_server_async_cpu::RealityCpuSnapshot;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use reality_server_async_observe::RealityServerAsyncSnapshot;
 #[cfg(feature = "experimental-vless-raw-async")]
-pub use reality_vless_server::{RealityVlessServer, RealityVlessServerBuildError};
+pub use weneed_protocols::{RealityVlessServer, RealityVlessServerBuildError};
 #[cfg(all(test, feature = "experimental-vless-raw-async"))]
 #[path = "unit_tests/core_host_raw_server_tests.rs"]
 mod core_host_raw_server_tests;
@@ -651,13 +635,6 @@ pub use platform_network::{
 };
 pub use reality_client::{EstablishedRealityClient, RealityClientConnector, RealityClientStream};
 pub use reality_server::RealityServer;
-pub use reality_xhttp_h1::{RealityXhttpH1ConnectionError, RealityXhttpH1ConnectionService};
-pub use reality_xhttp_h2::{RealityXhttpH2ConnectionError, RealityXhttpH2ConnectionService};
-pub use reality_xhttp_h2_endpoint::{
-    RealityXhttpH2Endpoint, RealityXhttpH2EndpointBuildError, RealityXhttpH2EndpointHandle,
-    RealityXhttpH2EndpointPolicy, RealityXhttpH2EndpointPolicyError, RealityXhttpH2EndpointReport,
-    RealityXhttpH2EndpointShutdownError,
-};
 pub use server_service::{
     RealityServerExecutionLimits, RealityServerExecutionPolicyError, RealityServerRunReport,
     RealityServerServeError,
@@ -689,7 +666,7 @@ pub use tcp_dispatcher::{
     TcpDispatcherBuildError, TcpDispatcherReport,
 };
 pub use vision_direct::VisionDirectIo;
-pub use vision_relay::{VisionRelayError, relay_vision_tcp};
+pub use weneed_xhttp::VisionRelayError;
 pub use vision_stream::{
     SystemPaddingEntropy, SystemPaddingEntropyError, VisionClientReadHalf, VisionClientWriteHalf,
     VisionStream, vision_client_halves,
@@ -806,13 +783,6 @@ pub use xhttp_vless_application::{
 
 
 
-#[cfg(test)]
-pub(crate) mod h2_legacy_reset_test_proof {
-    pub(crate) use weneed_xhttp::h2_legacy_reset_test_proof::*;
-}
-
-
-
 #[cfg(all(test, feature = "experimental-vless-raw-async"))]
 #[path = "unit_tests/native_proxy_protocol_and_system_proxy_tests.rs"]
 mod native_proxy_protocol_and_system_proxy_tests;
@@ -875,5 +845,4 @@ mod cert_manager_runtime_tests;
 mod doq_core_tests;
 
 #[cfg(test)]
-#[path = "unit_tests/test_ports.rs"]
-pub(crate) mod test_ports;
+pub(crate) use weneed_protocols::test_ports;

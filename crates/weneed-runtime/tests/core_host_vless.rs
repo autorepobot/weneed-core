@@ -19,13 +19,16 @@ use weneed_routing_core::{
     Destination, DialError, Dialer, DomainName, FirstAddress, Host, ResolveError, ResolveQuery,
     Resolver,
 };
-use weneed_runtime::{
-    AllowAllSocketPolicy, ConfigDrivenNetworkBuildFailure, ConfigDrivenNetworkDependencies,
+use weneed_protocols::reality_h2_peer::{
+    ConfigDrivenNetworkBuildFailure, ConfigDrivenNetworkDependencies,
     ConfigDrivenRealityH2Policy, ConfigDrivenRealityH2RunReport, ConfigDrivenRealityH2Runtime,
-    ConfigDrivenResolver, ConfigDrivenTcpDialer, ConfiguredCoreInstanceBuilder, CoreHostPolicy,
+    ConfigDrivenResolver, ConfigDrivenTcpDialer, RealityXhttpH2EndpointPolicy,
+};
+use weneed_runtime::{
+    AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy,
     CoreInstance, CoreInstanceBuilder, CoreRunReport, CoreSocksExecutionMode,
     CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose,
-    RealityClientDeadlinePolicy, RealityServerExecutionLimits, RealityXhttpH2EndpointPolicy,
+    RealityClientDeadlinePolicy, RealityServerExecutionLimits,
     SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
 
@@ -905,7 +908,7 @@ fn socks_failure_to(listener: SocketAddr, target: SocketAddr) -> [u8; 10] {
 
 fn assert_general_failure(reply: &[u8; 10]) {
     assert!(
-        matches!(&reply[..4], [5, 1, 0, 1] | [5, 6, 0, 1]),
+        matches!(&reply[..4], [5, 1 | 6, 0, 1]),
         "unexpected SOCKS5 failure reply: {:?}",
         &reply[..4]
     );

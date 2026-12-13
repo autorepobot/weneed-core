@@ -6,7 +6,8 @@ use super::*;
 use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, Connection, RootCertStore, ServerConfig};
 use serde_json::{Value, json};
-use std::io::Cursor;
+use rustls::ServerConnection;
+use std::io::{self, Cursor, Read, Write};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{

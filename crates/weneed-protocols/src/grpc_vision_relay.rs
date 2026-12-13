@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use crate::encryption_direct::EncryptionDirectControl;
 use crate::grpc_transport::GrpcDeadlineHandle;
 use crate::raw_server_async_observe::{ObservedAsyncIo, RawServerAsyncObserver};
-use crate::vision_relay::vision_direction_transforms_with_options;
+use crate::vision_transforms::vision_direction_transforms_with_options;
 use crate::vless_encryption_server_async::{EncryptedServerReader, EncryptedServerWriter};
 use crate::vless_encryption_server_async_vision::{relay_downlink, relay_uplink};
 

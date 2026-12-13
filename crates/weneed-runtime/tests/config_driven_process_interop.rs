@@ -34,12 +34,13 @@ use weneed_runtime::{
     PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose, RealityClientDeadlinePolicy,
     SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
-use weneed_runtime::{
+use weneed_protocols::reality_h2_peer::{
     ConfigDrivenDnsNetworkFactory, ConfigDrivenNetworkBuildFailure, ConfigDrivenNetworkDependencies,
     ConfigDrivenRealityH2Policy, ConfigDrivenRealityH2RunReport, ConfigDrivenRealityH2Runtime,
-    ConfigDrivenResolver, ConfigDrivenTcpDialer, RealityServerExecutionLimits,
-    RealityXhttpH2EndpointPolicy,
+    ConfigDrivenResolver, ConfigDrivenTcpDialer, RealityXhttpH2EndpointPolicy,
+    RealityXhttpH2EndpointReport,
 };
+use weneed_runtime::RealityServerExecutionLimits;
 use weneed_vless_encryption::{X25519_KEY_LEN, x25519_public_key};
 
 // Only the new retaining case selects this existing held-process recorder.
@@ -2212,7 +2213,7 @@ fn check_xray_peer_completion(
     if retaining_control {
         let snapshot = report
             .endpoint()
-            .and_then(weneed_runtime::RealityXhttpH2EndpointReport::h2_packet_backpressure)
+            .and_then(RealityXhttpH2EndpointReport::h2_packet_backpressure)
             .ok_or_else(|| "missing final H2 packet backpressure report".to_owned())?;
         if !snapshot.is_drained()
             || snapshot.waiting.waits_started == 0

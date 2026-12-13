@@ -322,7 +322,10 @@ impl ServerOwner {
             .to_vec();
         let stop = CancellationToken::new();
         let worker_stop = stop.clone();
-        let owner = thread::spawn(move || server.serve(&worker_stop));
+        let owner = thread::spawn(move || {
+            let observer = server.observer();
+            server.serve(&worker_stop, Duration::from_secs(5), &observer)
+        });
         Ok(Self {
             address,
             public_key,

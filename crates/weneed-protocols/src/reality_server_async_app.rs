@@ -40,6 +40,8 @@ use crate::vless_encryption_server_async::{
 };
 #[path = "reality_server_async_vision.rs"]
 mod vision;
+#[cfg(any(test, feature = "test-support"))]
+pub use vision::relay_reality_vision;
 #[cfg(feature = "transport-xhttp")]
 pub use vision::relay_carried_vision;
 

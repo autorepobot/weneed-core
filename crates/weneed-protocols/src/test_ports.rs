@@ -2,10 +2,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #![forbid(unsafe_code)]
-#![allow(
-    dead_code,
-    reason = "shared test port allocator across feature-gated test modules"
-)]
 
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,20 +21,37 @@ fn next_candidate() -> u16 {
     BASE + (u16::try_from(start).unwrap() + u16::try_from(offset).unwrap()) % SPAN
 }
 
-pub(crate) fn reserve_v4_tcp() -> std::io::Result<TcpListener> {
+/// Reserves a loopback TCP listener outside the ephemeral port range.
+///
+/// # Errors
+/// Returns an address error if the entire test range is in use.
+pub fn reserve_v4_tcp() -> std::io::Result<TcpListener> {
     for _ in 0..SPAN {
         if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, next_candidate())) {
             return Ok(listener);
         }
     }
-    Err(std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "test TCP range exhausted"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrNotAvailable,
+        "test TCP range exhausted",
+    ))
 }
 
-pub(crate) fn free_v4_tcp_port() -> u16 {
+/// Finds an IPv4 TCP port for loopback tests.
+///
+/// # Panics
+/// Panics if the test range is exhausted or the bound address is unavailable.
+#[must_use]
+pub fn free_v4_tcp_port() -> u16 {
     reserve_v4_tcp().unwrap().local_addr().unwrap().port()
 }
 
-pub(crate) fn free_v6_tcp_port() -> u16 {
+/// Finds an IPv6 TCP port for loopback tests.
+///
+/// # Panics
+/// Panics if the test range is exhausted or the bound address is unavailable.
+#[must_use]
+pub fn free_v6_tcp_port() -> u16 {
     for _ in 0..SPAN {
         let port = next_candidate();
         if TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok() {
@@ -48,7 +61,12 @@ pub(crate) fn free_v6_tcp_port() -> u16 {
     panic!("test IPv6 TCP range exhausted");
 }
 
-pub(crate) fn reserve_v4_udp() -> UdpSocket {
+/// Finds an IPv4 UDP socket for loopback tests.
+///
+/// # Panics
+/// Panics if the test range is exhausted or the bound address is unavailable.
+#[must_use]
+pub fn reserve_v4_udp() -> UdpSocket {
     for _ in 0..SPAN {
         if let Ok(socket) = UdpSocket::bind((Ipv4Addr::LOCALHOST, next_candidate())) {
             return socket;
@@ -57,7 +75,12 @@ pub(crate) fn reserve_v4_udp() -> UdpSocket {
     panic!("test IPv4 UDP range exhausted");
 }
 
-pub(crate) fn free_v4_udp_port() -> u16 {
+/// Finds an IPv4 UDP port for loopback tests.
+///
+/// # Panics
+/// Panics if the test range is exhausted or the bound address is unavailable.
+#[must_use]
+pub fn free_v4_udp_port() -> u16 {
     reserve_v4_udp().local_addr().unwrap().port()
 }
 
@@ -77,7 +100,12 @@ fn test_reservations_survive_parallel_ephemeral_binds() {
     let _rebound_udp = UdpSocket::bind(udp_addr).unwrap();
 }
 
-pub(crate) fn free_v4_tcp_udp_port() -> u16 {
+/// Finds a loopback port available for both IPv4 TCP and UDP.
+///
+/// # Panics
+/// Panics if the test range is exhausted or the bound address is unavailable.
+#[must_use]
+pub fn free_v4_tcp_udp_port() -> u16 {
     for _ in 0..SPAN {
         let port = next_candidate();
         if let Ok(_tcp) = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
