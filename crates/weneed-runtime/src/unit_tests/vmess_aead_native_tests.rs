@@ -8,7 +8,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 #[cfg(feature = "tun-tcp")]
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "tun-tcp")]
 use std::sync::atomic::AtomicUsize;
@@ -210,9 +210,17 @@ impl Drop for EchoTcpServer {
 }
 
 #[cfg(feature = "tun-tcp")]
+#[derive(Debug, Default)]
+struct UdpEchoStats {
+    hits: AtomicUsize,
+    replies: AtomicUsize,
+    failure: std::sync::OnceLock<String>,
+}
+
+#[cfg(feature = "tun-tcp")]
 struct EchoUdpServer {
     port: u16,
-    hits: Arc<AtomicUsize>,
+    stats: Arc<UdpEchoStats>,
     stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
 }
@@ -224,9 +232,9 @@ impl EchoUdpServer {
         let port = sock.local_addr().unwrap().port();
         sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let hits = Arc::new(AtomicUsize::new(0));
+        let stats = Arc::new(UdpEchoStats::default());
         let stop_flag = Arc::clone(&stop);
-        let hits_flag = Arc::clone(&hits);
+        let worker = Arc::clone(&stats);
         let join = thread::Builder::new()
             .name("vmess-test-udp-echo".to_owned())
             .spawn(move || {
@@ -234,22 +242,34 @@ impl EchoUdpServer {
                 while !stop_flag.load(Ordering::Acquire) {
                     match sock.recv_from(&mut buf) {
                         Ok((n, peer)) => {
-                            hits_flag.fetch_add(1, Ordering::AcqRel);
-                            let _ = sock.send_to(&buf[..n], peer);
+                            worker.hits.fetch_add(1, Ordering::AcqRel);
+                            let sent = sock.send_to(&buf[..n], peer);
+                            if !matches!(sent, Ok(bytes) if bytes == n) {
+                                let _ = worker
+                                    .failure
+                                    .set(format!("send_to({peer}, {n}): {sent:?}"));
+                                break;
+                            }
+                            worker.replies.fetch_add(1, Ordering::Release);
                         }
                         Err(e)
                             if matches!(
                                 e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
                             ) => {}
-                        Err(_) => break,
+                        Err(err) => {
+                            let _ = worker.failure.set(format!("recv_from: {err:?}"));
+                            break;
+                        }
                     }
                 }
             })
             .unwrap();
         Self {
             port,
-            hits,
+            stats,
             stop,
             join: Some(join),
         }
@@ -263,6 +283,138 @@ impl Drop for EchoUdpServer {
         if let Some(h) = self.join.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(feature = "tun-tcp")]
+async fn receive_udp_echo(
+    socket: &tokio::net::UdpSocket,
+    relay: SocketAddr,
+    expected: &[u8],
+) -> std::io::Result<()> {
+    // Leave room for one extra byte so a truncated longer datagram cannot match.
+    let mut buf = vec![0; expected.len() + 1];
+    let (len, peer) = socket.recv_from(&mut buf).await?;
+    if peer != relay || &buf[..len] != expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unexpected UDP echo from {peer} (wanted {relay}), received {len} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "tun-tcp")]
+async fn probe_udp_first_packet(
+    relay: SocketAddr,
+    message: &str,
+    retry_after: Option<Duration>,
+    sources: &mut Vec<SocketAddr>,
+) -> std::io::Result<()> {
+    async fn send_once(
+        relay: SocketAddr,
+        payload: &[u8],
+        sources: &mut Vec<SocketAddr>,
+    ) -> std::io::Result<tokio::net::UdpSocket> {
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        sources.push(socket.local_addr()?);
+        if socket.send_to(payload, relay).await? != payload.len() {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        Ok(socket)
+    }
+
+    let first = send_once(relay, message.as_bytes(), sources).await?;
+    let reply = receive_udp_echo(&first, relay, message.as_bytes());
+    tokio::pin!(reply);
+    let Some(wait) = retry_after else {
+        return reply.await;
+    };
+    if let Ok(result) = tokio::time::timeout(wait, &mut reply).await {
+        return result;
+    }
+
+    // Direct UDP keys sessions by source address. Keep the first socket open so
+    // the second probe must create a fresh session and a late first reply is valid.
+    let alternate = format!("{message}-alternate");
+    let second = send_once(relay, alternate.as_bytes(), sources).await?;
+    tokio::select! {
+        biased;
+        result = reply => result,
+        result = receive_udp_echo(&second, relay, alternate.as_bytes()) => result,
+    }
+}
+
+#[cfg(feature = "tun-tcp")]
+#[tokio::test]
+async fn vmess_udp_probe_recovers_from_silence_without_warming_the_original_session() {
+    for answer_first in [false, true] {
+        let relay = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mut sources = Vec::new();
+        let probe = probe_udp_first_packet(
+            relay.local_addr().unwrap(),
+            "probe",
+            Some(Duration::from_millis(25)),
+            &mut sources,
+        );
+        let serve = async {
+            let mut buf = [0; 64];
+            let (n, first) = relay.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"probe");
+            let (n, second) = relay.recv_from(&mut buf).await.unwrap();
+            assert_ne!(
+                first, second,
+                "the fallback must start a new direct UDP session"
+            );
+            assert_eq!(&buf[..n], b"probe-alternate");
+            if answer_first {
+                relay.send_to(b"probe", first).await.unwrap();
+            } else {
+                relay.send_to(&buf[..n], second).await.unwrap();
+            }
+        };
+        let (reply, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(probe, serve) })
+                .await
+                .expect("no response to independent UDP probes");
+        reply.unwrap();
+        assert_eq!(sources.len(), 2);
+    }
+}
+
+#[cfg(feature = "tun-tcp")]
+#[tokio::test]
+async fn vmess_udp_probe_rejects_wrong_payload_or_source_without_retry() {
+    let relay = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let other = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    for wrong_source in [false, true] {
+        let mut sources = Vec::new();
+        let probe = probe_udp_first_packet(
+            relay.local_addr().unwrap(),
+            "probe",
+            Some(Duration::from_secs(2)),
+            &mut sources,
+        );
+        let serve = async {
+            let (_, peer) = relay.recv_from(&mut [0; 64]).await.unwrap();
+            if wrong_source {
+                other.send_to(b"probe", peer).await.unwrap();
+            } else {
+                relay.send_to(b"probe!", peer).await.unwrap();
+            }
+        };
+        let (reply, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(probe, serve) })
+                .await
+                .expect("invalid UDP response was ignored");
+        assert_eq!(reply.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(sources.len(), 1);
     }
 }
 
@@ -748,7 +900,7 @@ fn vmess_packet_addr_domain_without_fake_ip() {
     let mut recv = [0u8; 256];
     let (n, _) = sock.recv_from(&mut recv).unwrap();
     assert_eq!(&recv[..n], msg);
-    assert!(udp_echo.hits.load(Ordering::Acquire) >= 1);
+    assert!(udp_echo.stats.hits.load(Ordering::Acquire) >= 1);
 }
 
 #[cfg(all(
@@ -871,6 +1023,82 @@ fn verify_carrier_tcp_echo(label: &str, socks_port: u16, echo_port: u16) {
 }
 
 #[cfg(all(
+    feature = "tun-tcp",
+    feature = "transport-legacy-http",
+    feature = "transport-grpc",
+    feature = "transport-xhttp",
+    feature = "transport-xhttp-h3",
+    feature = "transport-mkcp",
+    feature = "transport-quic"
+))]
+fn verify_carrier_udp_echo(
+    label: &str,
+    cli: &CoreInstance,
+    udp_in_port: u16,
+    udp_echo: &EchoUdpServer,
+) {
+    let relay = SocketAddr::from((Ipv4Addr::LOCALHOST, udp_in_port));
+    let control = cli.control();
+    let drivers = || control.native_raw_socks_snapshot().unwrap().mkcp;
+    let before = drivers();
+    // Only mKCP gets one independent probe on silence. Both share the original 5s limit.
+    let retry_after = before.map(|_| Duration::from_secs(1));
+    let mut sources = Vec::with_capacity(2);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let budget = Duration::from_secs(5);
+    let result = rt.block_on(async {
+        tokio::time::timeout_at(
+            (started + budget).into(),
+            probe_udp_first_packet(
+                relay,
+                &format!("vmess-carrier-udp-{label}"),
+                retry_after,
+                &mut sources,
+            ),
+        )
+        .await
+    });
+    let elapsed = started.elapsed();
+    let after = drivers();
+    let diag = || format!(
+        "{label}: relay={relay}, sources={sources:?}, elapsed={elapsed:?}, echo_port={}, \
+         echo={:?}, worker_exited={}, mKCP before={before:?}, after={after:?}",
+        udp_echo.port,
+        udp_echo.stats,
+        udp_echo.join.as_ref().is_none_or(thread::JoinHandle::is_finished)
+    );
+    assert!(
+        matches!(result, Ok(Ok(()))) && elapsed <= budget,
+        "UDP roundtrip failed: {result:?}, {}",
+        diag()
+    );
+    assert!(
+        udp_echo.stats.hits.load(Ordering::Acquire) > 0 && udp_echo.stats.failure.get().is_none(),
+        "UDP echo worker failed: {}",
+        diag()
+    );
+    if let Some(start) = before {
+        let end = after.expect("mKCP driver monitor disappeared");
+        assert!(
+            end.started > start.started
+                && end.failed == start.failed
+                && end.path_revoked == start.path_revoked
+                && end.aborted == start.aborted
+                && end.panicked == start.panicked,
+            "mKCP UDP driver failure: {}",
+            diag()
+        );
+    }
+    if sources.len() > 1 {
+        eprintln!("UDP first-packet probe required a second session: {}", diag());
+    }
+}
+
+#[cfg(all(
     feature = "transport-legacy-http",
     feature = "transport-grpc",
     feature = "transport-xhttp",
@@ -961,25 +1189,13 @@ fn run_w2w_carrier_roundtrip(label: &str, case: &W2wCarrierCase<'_>) {
         "route": { "final": "vm-out" }
     })
     .to_string();
-    let _cli = start_core(&cli_cfg, &dir.0);
+    let cli = start_core(&cli_cfg, &dir.0);
 
     verify_carrier_tcp_echo(label, socks_port, tcp_echo.port);
 
-    // UDP roundtrip
     #[cfg(feature = "tun-tcp")]
-    {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let msg = format!("vmess-carrier-udp-{label}");
-        sock.send_to(msg.as_bytes(), (Ipv4Addr::LOCALHOST, udp_in_port))
-            .unwrap();
-        let mut recv = [0u8; 256];
-        let (n, _) = sock
-            .recv_from(&mut recv)
-            .unwrap_or_else(|err| panic!("{label}: UDP recv_from failed: {err:?}"));
-        assert_eq!(&recv[..n], msg.as_bytes(), "UDP echo mismatch on {label}");
-        assert!(udp_echo.hits.load(Ordering::Acquire) >= 1);
-    }
+    verify_carrier_udp_echo(label, &cli, udp_in_port, &udp_echo);
+    drop(cli);
 }
 
 #[cfg(all(
