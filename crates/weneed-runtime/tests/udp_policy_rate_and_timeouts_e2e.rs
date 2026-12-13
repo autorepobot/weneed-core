@@ -258,12 +258,23 @@ fn recv_vless_udp_frame(s: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(body))
 }
 
-fn tcp_peer_closed(stream: &mut TcpStream) -> bool {
-    match stream.read(&mut [0u8; 1]) {
+fn assert_tcp_peer_closed(
+    stream: &mut TcpStream,
+    first_write_error: Option<&io::Error>,
+    context: &str,
+) {
+    let read_started = Instant::now();
+    let read_result = stream.read(&mut [0u8; 1]);
+    let closed = match &read_result {
         Ok(0) => true,
         Err(err) => err.kind() == io::ErrorKind::ConnectionReset,
         Ok(_) => false,
-    }
+    };
+    assert!(
+        closed,
+        "{context}: read={read_result:?}, first_write_error={first_write_error:?}, read_elapsed={:?}",
+        read_started.elapsed(),
+    );
 }
 
 #[test]
@@ -405,18 +416,16 @@ fn socks5_udp_associate_and_sing_uot_enforce_rate_limit_and_udp_idle() {
         // Flood rate-dropped >64B packets every 250ms for 1.6s; MUST NOT refresh idle!
         let big = vec![0xCD; 200];
         let big_len = u16::try_from(big.len()).unwrap().to_be_bytes();
-        let start = Instant::now();
+        let mut first_write_error = None;
         for _ in 0..6 {
             thread::sleep(Duration::from_millis(250));
-            let _ = uot.write_all(&big_len);
-            let _ = uot.write_all(&big);
+            for bytes in [&big_len[..], &big[..]] {
+                if let Err(err) = uot.write_all(bytes) {
+                    first_write_error.get_or_insert(err);
+                }
+            }
         }
-        let closed = tcp_peer_closed(&mut uot);
-        assert!(
-            closed,
-            "sing-UoT session must expire at outbound minNonZero 1s despite rate-dropped flood (elapsed {:?})",
-            start.elapsed()
-        );
+        assert_tcp_peer_closed(&mut uot, first_write_error.as_ref(), "sing-UoT idle expiry");
     }
 
     core.control().shutdown_and_wait().unwrap();
@@ -519,12 +528,14 @@ fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
         s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         // > 64B burst dropped immediately & does NOT refresh 1s idle timeout
         let big = vec![0x55; 200];
+        let mut first_write_error = None;
         for _ in 0..5 {
             thread::sleep(Duration::from_millis(280));
-            let _ = send_vless_udp_frame(&mut s, &big);
+            if let Err(err) = send_vless_udp_frame(&mut s, &big) {
+                first_write_error.get_or_insert(err);
+            }
         }
-        let closed = tcp_peer_closed(&mut s);
-        assert!(closed, "VLESS native UDP must expire at outbound minNonZero 1s");
+        assert_tcp_peer_closed(&mut s, first_write_error.as_ref(), "VLESS native UDP idle expiry");
     }
 
     // B. VLESS packetAddr UDP: rateLimit drop + outbound minNonZero 1s idle eviction.
@@ -549,12 +560,14 @@ fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
         s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         // > 64B burst dropped without refreshing 1s idle
         let big_p = weneed_vmess_wire::encode_packet_addr(echo.addr, &[0x77; 200]);
+        let mut first_write_error = None;
         for _ in 0..5 {
             thread::sleep(Duration::from_millis(280));
-            let _ = send_vless_udp_frame(&mut s, &big_p);
+            if let Err(err) = send_vless_udp_frame(&mut s, &big_p) {
+                first_write_error.get_or_insert(err);
+            }
         }
-        let closed = tcp_peer_closed(&mut s);
-        assert!(closed, "VLESS packetAddr UDP must expire at outbound minNonZero 1s");
+        assert_tcp_peer_closed(&mut s, first_write_error.as_ref(), "VLESS packetAddr UDP idle expiry");
     }
 
     // C. Outbound explicit `udpIdleTimeoutSecs: 0` MUST NOT relax non-zero inbound `1s`!
@@ -569,11 +582,7 @@ fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
         assert_eq!(recv_vless_udp_frame(&mut s).unwrap().unwrap(), b"no-relax");
 
         thread::sleep(Duration::from_millis(1400));
-        let closed = tcp_peer_closed(&mut s);
-        assert!(
-            closed,
-            "outbound udpIdleTimeoutSecs=0 must NOT relax inbound udpIdleTimeoutSecs=1"
-        );
+        assert_tcp_peer_closed(&mut s, None, "VLESS zero must not relax inbound idle");
     }
 
     core.control().shutdown_and_wait().unwrap();
