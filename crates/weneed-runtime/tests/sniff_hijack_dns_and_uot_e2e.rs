@@ -291,7 +291,9 @@ struct TaggedUdpEcho {
 impl TaggedUdpEcho {
     fn start(tag: &'static str) -> Self {
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(25))).unwrap();
+        // On Windows a datagram can be lost at the end of a timed recv_from.
+        // Keep the application deadline independent of echo thread shutdown.
+        sock.set_nonblocking(true).unwrap();
         let SocketAddr::V4(addr) = sock.local_addr().unwrap() else {
             unreachable!();
         };
@@ -299,7 +301,7 @@ impl TaggedUdpEcho {
         let stop_flag = Arc::clone(&stop);
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 4096];
-            while !stop_flag.load(Ordering::Relaxed) {
+            while !stop_flag.load(Ordering::Acquire) {
                 match sock.recv_from(&mut buf) {
                     Ok((n, peer)) => {
                         let msg = format!(
@@ -307,14 +309,13 @@ impl TaggedUdpEcho {
                             peer.port(),
                             String::from_utf8_lossy(&buf[..n])
                         );
-                        let _ = sock.send_to(msg.as_bytes(), peer);
+                        assert_eq!(sock.send_to(msg.as_bytes(), peer).unwrap(), msg.len());
                     }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(_) => break,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::park_timeout(Duration::from_millis(1));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => panic!("UDP echo receive failed: {e}"),
                 }
             }
         });
@@ -328,9 +329,13 @@ impl TaggedUdpEcho {
 
 impl Drop for TaggedUdpEcho {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            let result = handle.join();
+            if !thread::panicking() {
+                result.expect("UDP echo thread panicked");
+            }
         }
     }
 }
