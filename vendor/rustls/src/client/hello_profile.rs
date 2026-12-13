@@ -2420,6 +2420,7 @@ fn validate_go_profile(
             target_arch = "powerpc64",
             target_arch = "riscv64",
             target_arch = "arm",
+            target_arch = "s390x",
             target_arch = "loongarch64"
         ))
     {
