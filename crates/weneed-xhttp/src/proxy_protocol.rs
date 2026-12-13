@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! `HAProxy` PROXY protocol v1/v2 outbound encoder (`L15-01`) and inbound
-//! async parser + 3-state client provenance (`Spec L398`).
+//! `HAProxy` PROXY protocol v1/v2 outbound encoder and inbound
+//! async parser + 3-state client provenance.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -18,14 +18,14 @@ const MAX_V1_HEADER_BYTES: usize = 107;
 const MAX_V2_PAYLOAD_BYTES: usize = 2048;
 
 /// Encoded PROXY protocol header together with an optional reason if it had to
-/// fall back to an addressless `UNKNOWN` (v1) / `LOCAL` (v2) header (`L15-01`).
+/// fall back to an addressless `UNKNOWN` (v1) / `LOCAL` (v2) header.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EncodedProxyProtocol {
     pub bytes: Vec<u8>,
     pub fallback_reason: Option<&'static str>,
 }
 
-/// Encodes a PROXY protocol header (`version`: `0`, `1`, or `2`) following `L15-01`:
+/// Encodes a PROXY protocol header (`version`: `0`, `1`, or `2`):
 /// - Never substitutes proxy/relay peer IPs for missing verified client IPs.
 /// - Emits `UNKNOWN` (v1) / `LOCAL` (v2) when `verified_source` is absent or its
 ///   canonicalized address family differs from `destination`.
@@ -110,7 +110,7 @@ pub fn encode_proxy_protocol_header(
     }
 }
 
-/// Three-state verified client endpoint provenance (`Spec L398`, `L366`, `L403`).
+/// Three-state verified client endpoint provenance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientProvenance {
     /// Physical socket peer normalized (`::ffff:a.b.c.d` unwrapped to IPv4).
@@ -295,7 +295,7 @@ pub fn effective_udp_peer_ip(
 }
 
 /// Preserved endpoint provenance and immutable physical listener socket identity across
-/// `acceptProxyProtocol`, `sniRouter`, and `inbound[].detour` (`Spec L366`, `L398`).
+/// `acceptProxyProtocol`, `sniRouter`, and `inbound[].detour`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InboundEndpointContext {
     pub physical_peer: Option<SocketAddr>,
@@ -547,11 +547,11 @@ impl InboundEndpointContext {
             .unwrap_or(self.socket_local)
     }
 
-    /// Resolves `trustedXForwardedFor` against raw `X-Forwarded-For` header values in declaration order (`Spec L551`).
+    /// Resolves `trustedXForwardedFor` against raw `X-Forwarded-For` header values in declaration order.
     ///
-    /// Strictly decouples physical peer provenance from the authorizable client IP (`R15-P1-01`):
+    /// Strictly decouples physical peer provenance from the authorizable client IP:
     /// when an outer trusted proxy omits `X-Forwarded-For`, supplies only trusted hops, or presents
-    /// malformed/non-IP tokens before reaching an untrusted hop (or fails `L15-02` Unix ACL runtime
+    /// malformed/non-IP tokens before reaching an untrusted hop (or fails Unix ACL runtime
     /// verification), `provenance` transitions to `ClientProvenance::UnverifiedProxy` so
     /// `verified_client()` returns `None` while `physical_peer` remains intact for diagnostic logs.
     #[must_use]
@@ -635,7 +635,7 @@ impl InboundEndpointContext {
     }
 }
 
-/// Strips trusted proxy hops right-to-left across merged `X-Forwarded-For` header values (`Spec L551`),
+/// Strips trusted proxy hops right-to-left across merged `X-Forwarded-For` header values,
 /// returning the first non-trusted canonicalized client IP or failing closed with `None`.
 #[must_use]
 pub fn strip_trusted_xff_right_to_left<'a, I>(
@@ -658,7 +658,7 @@ where
     None
 }
 
-/// Parsed inbound PROXY protocol v1/v2 header result (`Spec L398`).
+/// Parsed inbound PROXY protocol v1/v2 header result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ParsedProxyHeader {
     Address { src: SocketAddr, dst: SocketAddr },
@@ -666,7 +666,7 @@ pub enum ParsedProxyHeader {
 }
 
 /// Reads and validates an inbound `HAProxy` PROXY protocol v1 or v2 header without
-/// over-reading past the end of the header (`Spec L398`).
+/// over-reading past the end of the header.
 ///
 /// # Errors
 ///
@@ -1127,7 +1127,7 @@ mod tests {
         );
         #[cfg(unix)]
         {
-            // L15-02: missing live UnixAclAnchor/path on Unix fails closed.
+            // Missing live UnixAclAnchor/path on Unix fails closed.
             assert!(res_verified.is_unverified_proxy());
             assert_eq!(res_verified.verified_client(), None);
         }
@@ -1142,7 +1142,7 @@ mod tests {
     }
 
     #[test]
-    fn g17_detour_udp_peer_registry_preserves_client_ip_and_cleans_up_on_drop() {
+    fn detour_udp_peer_registry_preserves_client_ip_and_cleans_up_on_drop() {
         let srv: SocketAddr = "127.0.0.1:44101".parse().unwrap();
         let bridge: SocketAddr = "127.0.0.1:44102".parse().unwrap();
         let other_peer: SocketAddr = "127.0.0.1:44199".parse().unwrap();

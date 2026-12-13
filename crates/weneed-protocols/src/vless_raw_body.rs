@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Vision/Encryption sync codecs over in-memory facades, driven inline from
-//! the raw async session (A01 freeze: candidate 1; no threads, no channels,
+//! the raw async session (no threads or channels,
 //! every wait on the Core shared runtime).
 //!
-//! Facade contract (prototype proto-a01 evidence r01-r05):
+//! In-memory codec behavior:
 //! - read facade: empty && !eof => `WouldBlock` (both codecs resume cleanly);
 //!   empty && eof => Ok(0) (Vision finishes, encryption reaches its `CleanEof` state).
 //! - write facade: infallible append; a mid-frame transport failure would
@@ -32,13 +32,13 @@ use crate::vless_raw_state::{
 /// Maximum bytes pulled from the socket per fill (matches Vision's internal
 /// 16 KiB read buffer so one codec retry usually completes).
 pub const BODY_FILL_BYTES: usize = 16 * 1024;
-// A01 registered a 256 KiB HIGH_WATER ceiling; the implementation drains the
+// The original high-water limit was 256 KiB. The implementation drains the
 // facade fully on every write call instead, so the live bound is tighter: one
 // codec call expansion (Vision <= 64 KiB + padding, Encryption <= 8192 + 21 +
-// outbound_prefix). Recorded as a frozen-parameter refinement in the B01
-// checkpoint; no separate watermark state remains.
+// outbound_prefix). The facade therefore needs
+// no separate watermark state.
 
-/// Body wiring selected by the validated outbound configuration (A01).
+/// Body wiring selected by the validated outbound configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RawBodyKind {
     Plain,
@@ -121,7 +121,7 @@ impl Read for BodyFacadeRead {
     }
 }
 
-/// Write-side memory facade. Infallible by contract (A01 v6): the async owner
+/// Write-side memory facade. Infallible by contract: the async owner
 /// drains it and never exposes the codec to a transport error mid-frame.
 pub struct BodyFacadeWrite {
     buf: VecDeque<u8>,
@@ -175,7 +175,7 @@ impl Write for BodyFacadeWrite {
 }
 
 /// Actual occupancy of one ciphertext facade queue for the async server
-/// buffer registration (R2): logical queued bytes plus the real allocated
+/// buffer registration: logical queued bytes plus the real allocated
 /// capacity, reported after every codec-driving step.
 #[cfg(feature = "experimental-vless-raw-async")]
 pub trait FacadeQueue {
@@ -296,7 +296,7 @@ pub struct EncryptionHandshakeOutcome {
     pub mode: VlessRawEncryptionHandshake,
 }
 
-/// Resumable async client handshake driver (A01). Crypto steps are the exact
+/// Resumable async client handshake driver. Crypto steps are the exact
 /// pure functions of the sync handshake; flight fragmentation order and gap
 /// timing are preserved, with gaps as tokio sleeps instead of `thread::sleep`.
 /// The whole drive is wrapped by the caller in cancel/deadline supervision,

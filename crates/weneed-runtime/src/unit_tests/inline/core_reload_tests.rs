@@ -163,7 +163,7 @@ fn reload_preserves_state_store_across_disjoint_and_same_ports_while_blocking_ex
     assert_eq!(host.current_config_gen(), 1);
     assert_eq!(socks_round_trip(p1, echo_port, b"still-1"), b"still-1");
 
-    // L14-01 conflict guard test.
+    // Check reload conflicts after runtime mutations.
     assert_eq!(host.mark_runtime_mutation(), 2);
     let conflict1 = host.reload_with(CoreReloadOptions::default(), || {
         prepare(&make_config(p2, &state_dir, 0))
@@ -356,7 +356,7 @@ fn api_only_lifecycle_and_metrics_absence() {
     let s1 = String::from_utf8(body1).unwrap();
     assert!(s1.contains("\"bootId\":\"") && s1.contains("\"configGen\":1"), "{s1}");
 
-    // L07-01 metrics absence contract: stats.connections=false omits active connections metric
+    // With stats.connections=false, omit the active connections metric.
     let req_metrics = format!(
         "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nAuthorization: Bearer api-only-secret-0123\r\nConnection: close\r\n\r\n"
     );
@@ -365,7 +365,7 @@ fn api_only_lifecycle_and_metrics_absence() {
     let m2 = String::from_utf8(body2).unwrap();
     assert!(!m2.contains("weneed_active_connections"), "unexpected disabled metric: {m2}");
 
-    // L07-01 connections delete returns 409 Conflict when disabled
+    // Deleting a connection returns 409 Conflict when tracking is disabled.
     let req_del = format!(
         "DELETE /api/v1/connections HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nAuthorization: Bearer api-only-secret-0123\r\nX-Weneed-Api: 1\r\nConnection: close\r\n\r\n"
     );
@@ -652,7 +652,7 @@ fn sync_socks_inbounds_api_and() {
     assert_eq!(parse_json_field_u64(&add_txt, "configGen"), Some(2));
     assert!(!add_txt.contains("pw-bob"), "password leaked: {add_txt}");
 
-    // L14-01 stale If-Match -> 409 Conflict.
+    // A stale If-Match returns 409 Conflict.
     let (st_cfl, _, _) = api_write(
         api_port,
         "DELETE",
@@ -662,7 +662,7 @@ fn sync_socks_inbounds_api_and() {
     );
     assert_eq!(st_cfl, 409);
 
-    // L14-02 deleting both users without allowAnonymous keeps authRequired: true!
+    // Deleting both users without allowAnonymous keeps authRequired: true.
     let (d1, _, _) = api_write(
         api_port,
         "DELETE",
@@ -711,7 +711,7 @@ fn sync_socks_inbounds_api_and() {
     let metrics_s = String::from_utf8(metrics_body).unwrap();
     assert!(metrics_s.contains("weneed_config_gen 5"), "{metrics_s}");
 
-    // L14-01 signal reload restores `alice` and emits redacted diff warning on EventBus without pw-secret-sync!
+    // Signal reload restores `alice` and publishes a redacted diff on EventBus without pw-secret-sync.
     let mut sub = host
         .active_control()
         .unwrap()
@@ -918,7 +918,7 @@ fn inbounds_user_crud_kick_auth_mode_redaction_and_signal_diff() {
     assert!(String::from_utf8_lossy(&r_hdr).starts_with("HTTP/1.1 407 "));
     drop(rejected);
 
-    // 3. L14-02: Deleting last user on `mixed-in` without allowAnonymous keeps HTTP 407 until PUT /auth-mode!
+    // 3. Deleting the last user on `mixed-in` without allowAnonymous keeps HTTP 407 until PUT /auth-mode.
     let (st_del_mix, _, _) = api_call(
         api_port,
         "DELETE",
@@ -1132,7 +1132,7 @@ fn vless_live_users_redaction_and_immediate_kick() {
     assert!(acct2_id.starts_with("vless:"), "{acct2_id}");
     assert!(!add_txt.contains(uuid2), "POST response must redact raw UUID: {add_txt}");
 
-    // L04-03 read redaction vs writable /credential.
+    // Compare redacted reads with writable /credential access.
     let (st_list, _, b_list) = api_call(ro_port, "GET", "/api/v1/inbounds/vless-in/users", "");
     assert_eq!(st_list, 200);
     let list_txt = String::from_utf8(b_list).unwrap();
@@ -1879,7 +1879,7 @@ fn concurrent_reload_hosts_keep_fake_ip_leases_instance_scoped() {
 }
 
 #[test]
-fn c01_reload_addrs_overlap_detects_cross_family_dual_stack_ipv6_wildcard_vs_ipv4() {
+fn reload_addrs_overlap_detects_cross_family_dual_stack_ipv6_wildcard_vs_ipv4() {
     use super::addrs_overlap;
 
     let v6_any: SocketAddr = "[::]:18080".parse().unwrap();

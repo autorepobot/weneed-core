@@ -20,7 +20,7 @@ pub enum WorkerState {
     Draining,
 }
 
-/// `L04-09` layered drain timeout trigger.
+/// Layered drain timeout trigger.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DrainTrigger {
     Runtime,
@@ -28,9 +28,9 @@ pub enum DrainTrigger {
     Shutdown { shutdown_drain_secs: u64 },
 }
 
-/// Computes `L04-09` effective drain timeout for a pool's `drainTimeoutSecs`.
+/// Computes the effective drain timeout for a pool's `drainTimeoutSecs`.
 ///
-/// Per `L04-09`, `drainTimeoutSecs == 0` means `+∞` (no per-pool hard runtime
+/// `drainTimeoutSecs == 0` means `+∞` (no per-pool hard runtime
 /// deadline), so reload and shutdown triggers use `reloadDrainSecs` /
 /// `shutdownDrainSecs` directly instead of collapsing to `Duration::ZERO`.
 #[must_use]
@@ -485,7 +485,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a29_effective_drain_timeout_treats_zero_pool_timeout_as_infinity() {
+    fn effective_drain_timeout_treats_zero_pool_timeout_as_infinity() {
         // Runtime trigger: 0 stays Duration::ZERO (unlimited / no forced timer), >0 uses pool value.
         assert_eq!(
             effective_drain_timeout(0, DrainTrigger::Runtime),
@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn a29_ledger_tracks_drain_started_at_without_reset_and_detects_draining_idle() {
+    fn ledger_tracks_drain_started_at_without_reset_and_detects_draining_idle() {
         let mut ledger = WorkerPoolLedger::new(1, 2);
         let idle = ledger.register_active();
         assert!(!ledger.is_draining_idle(idle));

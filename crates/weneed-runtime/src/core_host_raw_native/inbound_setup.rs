@@ -850,7 +850,7 @@ pub(super) fn push_inbound_tcp_listeners(
 }
 
 #[cfg(test)]
-mod a14_primary_udp_only_tests {
+mod primary_udp_only_tests {
     use super::*;
 
     #[test]
@@ -858,7 +858,7 @@ mod a14_primary_udp_only_tests {
         clippy::too_many_lines,
         reason = "verifies A-14 UDP-only primary binding across direct, shadowsocks, and generic inbound helpers"
     )]
-    fn a14_udp_only_primary_binds_udp_and_not_tcp_across_direct_ss_and_generic() {
+    fn udp_only_primary_binds_udp_and_not_tcp_across_direct_ss_and_generic() {
         let cfg = weneed_config_adapter::parse_native_config_json(
             r#"{
                 "general": {"schema": {"major": 1, "minor": 0}},

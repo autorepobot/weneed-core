@@ -736,7 +736,7 @@ fn wg_key_pair(seed: u8) -> (String, String) {
     clippy::too_many_lines,
     reason = "sequential E2E Full-Cone UDP test matrix for VLESS xudp, xudpMux, packetAddr, and native fallback"
 )]
-fn cat1_vless_fullcone_xudp_packet_addr_and_native_fallback() {
+fn vless_fullcone_xudp_packet_addr_and_native_fallback() {
     let dir = TempDirGuard::new("cat1-vless");
     let pki = LoopbackPki::build(&dir, &["vless.fc.test", "127.0.0.1"]);
     let echo_a = TaggedUdpEcho::start("A");
@@ -984,7 +984,7 @@ fn cat1_vless_fullcone_xudp_packet_addr_and_native_fallback() {
     clippy::too_many_lines,
     reason = "sequential E2E Full-Cone UDP test matrix for VMess xudp, packetAddr, and native fallback"
 )]
-fn cat2_vmess_fullcone_xudp_packet_addr_and_native_fallback() {
+fn vmess_fullcone_xudp_packet_addr_and_native_fallback() {
     let dir = TempDirGuard::new("cat2-vmess");
     let echo_a = TaggedUdpEcho::start("A");
     let echo_b = TaggedUdpEcho::start("B");
@@ -1147,7 +1147,7 @@ fn cat2_vmess_fullcone_xudp_packet_addr_and_native_fallback() {
 }
 
 #[test]
-fn cat3_hysteria2_fullcone_and_isolation() {
+fn hysteria2_fullcone_and_isolation() {
     let dir = TempDirGuard::new("cat3-hy2");
     let pki = LoopbackPki::build(&dir, &["hy2.fc.test", "127.0.0.1"]);
     let echo_a = TaggedUdpEcho::start("A");
@@ -1248,7 +1248,7 @@ fn cat3_hysteria2_fullcone_and_isolation() {
 }
 
 #[test]
-fn cat4_tuic_fullcone_all_four_modes_and_isolation() {
+fn tuic_fullcone_all_four_modes_and_isolation() {
     let dir = TempDirGuard::new("cat4-tuic");
     let pki = LoopbackPki::build(&dir, &["tuic.fc.test", "127.0.0.1"]);
     let echo_a = TaggedUdpEcho::start("A");
@@ -1358,7 +1358,7 @@ fn cat4_tuic_fullcone_all_four_modes_and_isolation() {
     clippy::too_many_lines,
     reason = "sequential E2E Full-Cone UDP test matrix for SOCKS5 and Shadowsocks sing-UoTv2 isolation"
 )]
-fn cat5_socks_and_shadowsocks_uotv2_fullcone_and_isolation() {
+fn socks_and_shadowsocks_uotv2_fullcone_and_isolation() {
     let dir = TempDirGuard::new("cat5-socks-ss");
     let echo_a = TaggedUdpEcho::start("A");
     let echo_b = TaggedUdpEcho::start("B");
@@ -1540,7 +1540,7 @@ fn cat5_socks_and_shadowsocks_uotv2_fullcone_and_isolation() {
 }
 
 #[test]
-fn cat6_anytls_uotv1_fullcone_and_isolation() {
+fn anytls_uotv1_fullcone_and_isolation() {
     let dir = TempDirGuard::new("cat6-anytls-v1");
     let pki = LoopbackPki::build(&dir, &["anytls.fc.test", "127.0.0.1"]);
     let echo_a = TaggedUdpEcho::start("A");
@@ -1646,7 +1646,7 @@ fn cat6_anytls_uotv1_fullcone_and_isolation() {
     clippy::too_many_lines,
     reason = "sequential E2E Full-Cone UDP test matrix for sing-mux h2mux/smux and muxCool isolation"
 )]
-fn cat7_multiplex_sing_mux_and_mux_cool_fullcone_and_isolation() {
+fn multiplex_sing_mux_and_mux_cool_fullcone_and_isolation() {
     let dir = TempDirGuard::new("cat7-mux");
     let echo_a = TaggedUdpEcho::start("A");
     let echo_b = TaggedUdpEcho::start("B");
@@ -1845,7 +1845,7 @@ fn cat7_multiplex_sing_mux_and_mux_cool_fullcone_and_isolation() {
     clippy::too_many_lines,
     reason = "sequential E2E Full-Cone UDP test matrix for WireGuard outbound virtual port sharing, domain NAT, APDM, and udpConnect"
 )]
-fn cat8_wireguard_outbound_fullcone_and_isolation() {
+fn wireguard_outbound_fullcone_and_isolation() {
     let dir = TempDirGuard::new("cat8-wg");
     let echo_a = TaggedUdpEcho::start("A");
     let echo_b = TaggedUdpEcho::start("B");

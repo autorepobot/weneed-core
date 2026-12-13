@@ -144,7 +144,7 @@ fn find_windows_adapter<'a>(
 /// Pins a Windows socket to an adapter via `IP_UNICAST_IF` / `IPV6_UNICAST_IF`.
 ///
 /// When `verify_bound_ip` is `Some(ip)`, verifies `ip` is assigned to that adapter (unless
-/// it is loopback on the loopback adapter) and fails on wildcard binds (`Spec L382`).
+/// it is loopback on the loopback adapter) and fails on wildcard binds.
 ///
 /// # Errors
 /// Returns an error if the interface is unknown, `verify_bound_ip` mismatches, or `setsockopt` fails.

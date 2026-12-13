@@ -62,7 +62,7 @@ pub fn encode_h1_packet(
 }
 
 /// Locally staged request: concrete HTTP request plus body and the packet
-/// plan's per-attempt deadlines. Shared with the phase-3 H3 sink binding,
+/// plan's per-attempt deadlines. Shared with the H3 sink binding,
 /// which stages the identical request shape at HTTP/3.
 pub struct PreparedRequest {
     pub request: Request<()>,

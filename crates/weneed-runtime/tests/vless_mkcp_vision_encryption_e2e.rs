@@ -592,7 +592,7 @@ fn assert_socks5_udp_echo_ok(socks_port: u16, echo_addr: SocketAddr, label: &str
     clippy::too_many_lines,
     reason = "end-to-end mKCP encryption fixture covers plaintext 1-RTT/0-RTT, UDP, TLS xorpub, wrong-key, and none regression"
 )]
-fn g12_mkcp_native_encryption_plaintext_tls_udp_fail_closed_and_none_regression() {
+fn mkcp_native_encryption_plaintext_tls_udp_fail_closed_and_none_regression() {
     let dir = TempDirGuard::new("mkcp_enc");
     let pki = LoopbackPki::build(&dir, &["mkcp.g12.test", "127.0.0.1"]);
     let keys = test_keys();
@@ -738,7 +738,7 @@ fn g12_mkcp_native_encryption_plaintext_tls_udp_fail_closed_and_none_regression(
     clippy::similar_names,
     reason = "end-to-end VisionEncrypted matrix covers 10 mKCP/QUIC/HTTP/XHTTP carriers plus inner TLS 1.3 and fail-closed checks"
 )]
-fn g12_vision_encrypted_across_mkcp_quic_legacy_http_and_xhttp() {
+fn vision_encrypted_across_mkcp_quic_legacy_http_and_xhttp() {
     let dir = TempDirGuard::new("vision_enc");
     let pki = LoopbackPki::build(&dir, &["vision.g12.test", "127.0.0.1"]);
     let keys = test_keys();
@@ -984,7 +984,7 @@ fn g12_vision_encrypted_across_mkcp_quic_legacy_http_and_xhttp() {
 }
 
 #[test]
-fn g12_negative_constraints_strictly_preserved() {
+fn rejects_incompatible_vision_transports_mux_and_encrypted_httpupgrade_early_data() {
     let dir = TempDirGuard::new("neg");
     let pki = LoopbackPki::build(&dir, &["neg.g12.test", "127.0.0.1"]);
     let keys = test_keys();
@@ -1095,7 +1095,7 @@ fn g12_negative_constraints_strictly_preserved() {
 }
 
 #[test]
-fn g12_b08_encrypted_vision_allows_tcp_http_header() {
+fn encrypted_vision_allows_tcp_http_header() {
     let keys = test_keys();
     let enc = native_enc("native", "1rtt", &[&keys.x25519_pub]);
     let dec = native_dec("native", &[&keys.x25519_priv]);
@@ -1123,7 +1123,7 @@ fn g12_b08_encrypted_vision_allows_tcp_http_header() {
         "route": {"final": "d"}
     });
 
-    // Per B-08 (spec L688/L1596): with native VLESS encryption/decryption enabled,
+    // With native VLESS encryption/decryption enabled,
     // Vision allows any transport including TCP HTTP header over security: "none".
     assert!(
         parse_native_config_json(&out_cfg.to_string()).is_ok(),

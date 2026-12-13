@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Deterministic lifecycle controls for ASYNC-02/05/06. The only production
+//! Deterministic async server lifecycle tests. The only production
 //! seam is a test-only accept wrapper; normal builds call listener.accept
 //! directly. Socket traffic stays on IPv4 loopback, and blocked dial work has
 //! an independent fixture deadline so the old implementation fails cleanly.

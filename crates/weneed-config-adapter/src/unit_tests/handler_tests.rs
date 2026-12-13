@@ -4,7 +4,7 @@
 const ID: &str = "b820ce30-20e4-423e-8647-372a872d614f";
 
 #[test]
-fn d6a_native_allows_xhttp_shaping_and_negotiated_with_encryption() {
+fn native_allows_xhttp_shaping_and_negotiated_with_encryption() {
     let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let enc = serde_json::json!({
         "scheme": "mlkem768x25519plus",
@@ -73,7 +73,7 @@ fn d6a_native_allows_xhttp_shaping_and_negotiated_with_encryption() {
     clippy::too_many_lines,
     reason = "covers positive encrypted Vision/mKCP and negative unencrypted/HTTPUpgrade matrix in one fixture"
 )]
-fn d6a_native_enforces_vision_mkcp_and_httpupgrade_encryption_rules() {
+fn native_enforces_vision_mkcp_and_httpupgrade_encryption_rules() {
     let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let enc = serde_json::json!({
         "scheme": "mlkem768x25519plus",

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Pre-ClientHello raw-socket decoy packet injection (`tlsSpoof`, `Spec L1217`).
+//! Pre-ClientHello raw-socket decoy packet injection (`tlsSpoof`).
 
 use std::io;
 use std::net::SocketAddr;
@@ -137,7 +137,7 @@ const fn map_corrupt_kind(method: TlsSpoofMethod) -> TcpSpoofCorruptKind {
 /// Injects a fail-closed raw TCP decoy packet before writing `first_write`.
 ///
 /// For `is_direct == true`, non-TLS traffic and TLS whose `ClientHello` SNI matches
-/// `plan.server_name` pass through transparently (`Spec L1217`).
+/// `plan.server_name` pass through transparently.
 ///
 /// # Errors
 /// Returns `io::ErrorKind::InvalidInput` if `tlsSpoof` is enabled without a non-empty `serverName`,

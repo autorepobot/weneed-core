@@ -37,7 +37,7 @@ pub const DEFAULT_XHTTP_H3_CONN_RECEIVE_WINDOW: u64 = DEFAULT_QUIC_CLIENT_MAX_CO
 pub const DEFAULT_HY2_STREAM_RECEIVE_WINDOW: u64 = DEFAULT_QUIC_CLIENT_MAX_STREAM_RECEIVE_WINDOW;
 pub const DEFAULT_HY2_CONN_RECEIVE_WINDOW: u64 = DEFAULT_QUIC_CLIENT_MAX_CONN_RECEIVE_WINDOW;
 
-/// Lightweight fixed QUIC flow-control defaults for `DoQ` / `DoH3` DNS clients and servers (`G-24b`).
+/// Lightweight fixed QUIC flow-control defaults for `DoQ` / `DoH3` DNS clients and servers.
 pub const DEFAULT_QUIC_DNS_CLIENT_STREAM_RECEIVE_WINDOW: u64 = 262_144;
 pub const DEFAULT_QUIC_DOQ_CLIENT_CONN_RECEIVE_WINDOW: u64 = 1_048_576;
 pub const DEFAULT_QUIC_DOQ_CLIENT_SEND_WINDOW: u64 = 1_048_576;
@@ -185,7 +185,7 @@ impl NativeQuicWindowPlan {
     }
 
     /// Computes effective `(stream_receive_window, conn_receive_window, capped_send_window)`
-    /// honoring protocol defaults and non-zero `general.limits.quic` caps (`L224`, `L629`).
+    /// honoring protocol defaults and non-zero `general.limits.quic` caps.
     #[must_use]
     pub fn effective_windows(
         self,

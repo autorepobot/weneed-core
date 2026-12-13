@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Terminal Reality TLS controls registered below `reality_async`.
-//! Real TLS records, controlled IO Pending; DIR02 is the separate real-duplex
+//! Real TLS records with controlled I/O pending. A separate duplex test provides
 //! proof that Pending and wakes originate from physical bounded transport.
 
 #![allow(clippy::similar_names, reason = "Wakers, wake counters and read contexts are separate deterministic test facts")]

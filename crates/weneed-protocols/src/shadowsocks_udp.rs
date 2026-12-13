@@ -1281,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn b27_ss2022_client_retains_rotated_server_sessions_for_60s_and_guards_flood() {
+    fn ss2022_client_retains_rotated_server_sessions_for_60s_and_guards_flood() {
         let psk = Zeroizing::new(vec![0x33u8; 16]);
         let bloom = Arc::new(PingPongBloomFilter::new_client());
         let mut client = ShadowsocksUdpClientState::new(

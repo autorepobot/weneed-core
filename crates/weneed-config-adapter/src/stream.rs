@@ -68,7 +68,7 @@ pub(crate) enum NativeTransport {
     Xhttp(Box<XhttpPlan>),
 }
 
-/// Validated official `streamSettings` plan for the implemented R6 surface.
+/// Validated `streamSettings` plan for supported transports.
 #[derive(Debug)]
 pub struct StreamPlan {
     address: Option<String>,

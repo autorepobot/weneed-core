@@ -144,7 +144,7 @@ fn darwin_dns_mode_str(mode: NativeTunDnsMode) -> &'static str {
 }
 
 /// Attaches the embedded iOS `PacketFlow` channel, reconciles host vs config
-/// interface prefixes (`L02-06`), and records the atomic `IosPacketFlowHandoff`.
+/// interface prefixes, and records the atomic `IosPacketFlowHandoff`.
 pub(crate) fn resolve_ios_packet_flow_device(
     tun: &NativeTunPlan,
 ) -> io::Result<PacketFlowAttachResult> {
@@ -1213,7 +1213,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_ios_packet_flow_device_reconciles_l02_06_addresses() {
+    fn resolve_ios_packet_flow_device_reconciles_interface_addresses() {
         let host_v4 = vec![(Ipv4Addr::new(172, 19, 0, 1), 30)];
         let host_v6 = vec![("fd00:19::1".parse::<Ipv6Addr>().unwrap(), 126)];
 
@@ -1292,7 +1292,7 @@ mod tests {
         drop(io_match);
         close_ios_packet_flow(tag_match);
 
-        // 3. Explicit mismatch is rejected (L02-06).
+        // 3. Explicit mismatch is rejected.
         let tag_mismatch = "ios-pf-mismatch-runtime-test";
         close_ios_packet_flow(tag_mismatch);
         register_ios_packet_flow(tag_mismatch, 1500, host_v4, Vec::new()).unwrap();

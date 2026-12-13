@@ -3,7 +3,7 @@
 
 //! Metadata serialization and actual decoder/read-half boundary controls.
 //! Synthetic TLS records in these local controls are not TLS qualification;
-//! formal R10/R11 match the separately recorded real rustls target flight.
+//! the integration cases match the separately recorded real rustls target flight.
 
 use serde_json::{Value, json};
 use weneed_runtime::{VisionObservationDirection, VisionObservationEvent, VisionObservationSnapshot};

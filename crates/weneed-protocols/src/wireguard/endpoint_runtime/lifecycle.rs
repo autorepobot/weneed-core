@@ -188,7 +188,7 @@ impl WireguardEndpointRuntime {
 
     /// Resolves the canonical `WireguardEndpointRuntime` for outbound dials.
     ///
-    /// Never spawns a duplicate runtime when a Core `DetourHub` is bound (`A-01`).
+    /// Never spawns a duplicate runtime when a Core `DetourHub` is bound.
     pub(super) fn resolve_canonical_for_dial(self: &Arc<Self>) -> io::Result<Arc<Self>> {
         if self
             .stack_handle
@@ -766,7 +766,7 @@ impl WireguardEndpointRuntime {
         };
 
         let _ = self.maybe_warn_override_android_vpn_for_target(cfg!(target_os = "android"));
-        // Peer-level WireGuard outer sockets have no single inbound IP context; bindSourceMode skips per-flow binding (`L1194`).
+        // Peer-level WireGuard outer sockets have no single inbound IP context; bindSourceMode skips per-flow binding.
         let _ = self.plan.dial.bind_source_mode_code();
 
         let mut tasks = tokio::task::JoinSet::new();

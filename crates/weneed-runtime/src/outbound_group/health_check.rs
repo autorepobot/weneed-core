@@ -76,7 +76,7 @@ pub(crate) enum HealthCheckLeaf {
 }
 
 /// Default debounce window after an OS network topology change before triggering
-/// active-group health-check re-probes (`Spec L1639`: 1-2 seconds).
+/// active-group health-check re-probes (1-2 seconds).
 const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_millis(1500);
 
 /// Prepared health check engine owned by `PreparedCorePlan` until `start` spawns `HealthCheckManager`.
@@ -105,7 +105,7 @@ fn resolve_direct_linux_netns(
 }
 
 /// Returns `true` when explicit outbound dial options suppress TUN-inherited
-/// `autoDetectInterface` and FreeBSD `escapeRoutingTable` (`A-32`, Spec L1199/L1206).
+/// `autoDetectInterface` and FreeBSD `escapeRoutingTable`.
 #[must_use]
 pub(crate) fn dial_suppresses_tun_auto_detect(
     dial: &weneed_config_adapter::OutboundDialOptions,
@@ -534,9 +534,9 @@ async fn run_due_group_probes(
         if stop.is_cancelled() || parent_cancel.is_cancelled() {
             return false;
         }
-        // Spec L1639: OS network-change events wake active (non-idle) groups after debounce
+        // OS network changes wake active (non-idle) groups after debounce
         // without disturbing idle-paused groups; explicit manual/unhealthy wakes still force all,
-        // and new traffic on an idle-paused group wakes that group immediately (`B-30`).
+        // and new traffic on an idle-paused group wakes that group immediately.
         // Check `last_traffic_at` and transition `idle_paused` under a single lock so concurrent
         // incoming traffic cannot race with the pause transition.
         let (should_run, skip_for_idle) = {
@@ -735,7 +735,7 @@ pub(super) async fn probe_group(
                     res = execute_leaf_probe(&prep, leaf, &url, &hc, &combined) => res,
                 }
             } else {
-                // Nested loadBalance with multiple healthy/eligible members (`B-30`): probe all
+                // Nested loadBalance with multiple healthy/eligible members: probe all
                 // eligible leaves concurrently and treat the member healthy if any leaf passes.
                 let mut sub = tokio::task::JoinSet::new();
                 for leaf in probe_leaves {

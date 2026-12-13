@@ -107,7 +107,7 @@ impl NativeEndpointPlan {
     }
 }
 
-/// Phase-1 parsed `endpoints[]` item held before `dns` and `outbound` compilation completes.
+/// Parsed `endpoints[]` item held before `dns` and `outbound` compilation completes.
 pub(in crate::native) struct PendingWireguardEndpoint {
     pub tag: Box<str>,
     pub name: Option<Box<str>>,
@@ -133,7 +133,7 @@ pub(in crate::native) struct PendingWireguardEndpoint {
 }
 
 
-/// Phase-1 compiler for top-level `endpoints[]`: validates schema, global tag uniqueness vs `inbound`,
+/// Initial compiler for top-level `endpoints[]`: validates schema, global tag uniqueness vs `inbound`,
 /// and UDP listener collisions before `dns` and `outbound` are parsed.
 #[allow(
     clippy::too_many_lines,
@@ -339,7 +339,7 @@ pub(in crate::native) fn parse_endpoints_prelim(
     Ok(pending)
 }
 
-/// Phase-2 builder: validates endpoint tags vs `outbound`, links DNS resolvers, and inherits defaults.
+/// Endpoint linker: validates endpoint tags vs `outbound`, links DNS resolvers, and inherits defaults.
 #[allow(
     clippy::too_many_lines,
     reason = "finalizes endpoint tag checks, DNS links, detour default stripping, and merged WireGuard dial plans"
@@ -682,7 +682,7 @@ fn detour_reaches_non_direct(
 }
 
 /// Emits a gentle startup warning when a `WireGuard` endpoint omits `settings.mtu`
-/// (defaulting to `1408`) while `dial.detour` reaches any non-`direct` outbound (`B-33`).
+/// (defaulting to `1408`) while `dial.detour` reaches any non-`direct` outbound.
 pub(in crate::native) fn warn_wireguard_detour_default_mtu(
     outbounds: &[OutboundHandlerPlan],
     warnings: &mut Vec<ConfigWarning>,

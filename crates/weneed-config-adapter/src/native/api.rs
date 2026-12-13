@@ -42,7 +42,7 @@ const DEFAULT_UI_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_UI_MAX_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_RECOMMENDED_SECRET_LEN: usize = 16;
 
-/// Redacted management API shared secret (`L04-12` visible ASCII `0x21..=0x7E`).
+/// Redacted management API shared secret (visible ASCII `0x21..=0x7E`).
 #[derive(Clone, Eq, PartialEq)]
 pub struct ApiSecret(Zeroizing<String>);
 
@@ -1312,7 +1312,7 @@ mod api_validation_tests {
     };
 
     #[test]
-    fn a12_api_disabled_with_multiple_known_siblings_warns_and_ignores_while_unknown_fails() {
+    fn api_disabled_with_multiple_known_siblings_warns_and_ignores_while_unknown_fails() {
         let disabled_multi = json!({
             "general": {
                 "schema": {"major": 1, "minor": 0},
@@ -1368,7 +1368,7 @@ mod api_validation_tests {
     }
 
     #[test]
-    fn c01_dual_stack_ipv6_wildcard_collides_with_ipv4_api_and_inbound_listeners() {
+    fn dual_stack_ipv6_wildcard_collides_with_ipv4_api_and_inbound_listeners() {
         let v6_any: SocketAddr = "[::]:19091".parse().unwrap();
         let v4_any: SocketAddr = "0.0.0.0:19091".parse().unwrap();
         let v4_lo: SocketAddr = "127.0.0.1:19091".parse().unwrap();
@@ -1415,7 +1415,7 @@ mod api_validation_tests {
     }
 
     #[test]
-    fn c02_filesystem_unix_path_enforces_platform_sun_path_limits() {
+    fn filesystem_unix_path_enforces_platform_sun_path_limits() {
         let path_103 = format!("/tmp/{}", "a".repeat(98)); // len == 103
         let path_104 = format!("/tmp/{}", "a".repeat(99)); // len == 104
         let path_107 = format!("/tmp/{}", "a".repeat(102)); // len == 107

@@ -1192,7 +1192,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "drives live portal heartbeat loop through control session end and verifies ticker shutdown"
     )]
-    async fn a29_portal_heartbeat_stops_after_control_session_end() {
+    async fn portal_heartbeat_stops_after_control_session_end() {
         let (portal_io, peer_io) = tokio::io::duplex(64 * 1024);
         let (_, portal_w) = tokio::io::split(portal_io);
         let (peer_r, _peer_w) = tokio::io::split(peer_io);
@@ -1309,7 +1309,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a29_portal_idle_worker_closes_immediately_on_drain() {
+    async fn portal_idle_worker_closes_immediately_on_drain() {
         let pool = test_portal_pool(30);
         let (portal_io, peer_io) = tokio::io::duplex(64 * 1024);
         let (pr, pw) = tokio::io::split(portal_io);
@@ -1381,7 +1381,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a29_portal_runtime_drain_enforces_hard_deadline() {
+    async fn portal_runtime_drain_enforces_hard_deadline() {
         let pool = test_portal_pool(1);
         let (portal_io, peer_io) = tokio::io::duplex(64 * 1024);
         let (pr, pw) = tokio::io::split(portal_io);

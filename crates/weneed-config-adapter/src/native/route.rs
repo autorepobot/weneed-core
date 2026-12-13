@@ -1022,13 +1022,13 @@ fn options(
 mod route_extended_config_tests;
 
 #[cfg(test)]
-mod c12_route_audit_tests {
+mod route_validation_tests {
     use serde_json::json;
 
     use crate::parse_native_config_json;
 
     #[test]
-    fn c12_route_rejects_empty_dhcp_lease_files_and_warns_sub_rule_dead_rules() {
+    fn route_rejects_empty_dhcp_lease_files_and_warns_sub_rule_dead_rules() {
         let base_in = json!([{
             "tag": "s",
             "protocol": "socks",

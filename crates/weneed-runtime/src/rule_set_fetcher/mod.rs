@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! HTTP/1.1 & HTTPS remote rule-set fetcher with strict redirect/Origin scoping,
-//! `L16-01` bootstrap DNS, `EgressFilter` direct gating, and `L04-05`/`L08-01` cache validation.
+//! Bootstrap DNS, direct `EgressFilter` checks, and cache validation.
 
 use std::io;
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -919,7 +919,7 @@ pub(crate) async fn fetch_group_with_tls_auth_gen(
         };
         let (carrier, path_dns_digest) = connect_hop_carrier(&hop_ctx).await?;
 
-        // L04-05, L08-01 & G-09: Conditional validation only when same-Origin chain reaches
+        // Use conditional validation only when the same-origin chain reaches
         // cached canonical URI + matching DNS/path digest + matching TLS authentication generation.
         let conditional = cached.as_ref().filter(|c| {
             is_initial_origin

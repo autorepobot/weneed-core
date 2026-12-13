@@ -486,7 +486,7 @@ impl InboundAccountManager {
         out
     }
 
-    /// Formats a redacted high-visibility signal reload diff warning (`L14-01`, `L04-03`).
+    /// Formats a redacted high-visibility signal reload diff warning.
     /// Lists only `(inboundTag, accountId, name)` without raw passwords or 36-char UUIDs.
     #[must_use]
     pub fn format_signal_reload_diff_warning(prev: Option<&Self>, next: Option<&Self>) -> String {

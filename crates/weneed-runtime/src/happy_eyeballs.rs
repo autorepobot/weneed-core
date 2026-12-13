@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! RFC 8305 Happy Eyeballs v2 candidate ordering and staggered concurrent TCP dialing (`Spec L1214`).
+//! RFC 8305 Happy Eyeballs v2 candidate ordering and staggered concurrent TCP dialing.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -127,7 +127,7 @@ pub(crate) struct PlatformHappyEyeballsWin {
     pub(crate) is_fallback: bool,
 }
 
-/// Expands direct targets with `networkSelection` candidate interfaces (`Spec L1192`, `L1949`).
+/// Expands direct targets with `networkSelection` candidate interfaces.
 #[cfg(any(test, feature = "experimental-vless-raw-async"))]
 pub(crate) fn build_direct_attempts(
     base_platform: &PlatformNetwork,
@@ -421,7 +421,7 @@ pub(crate) struct HappyEyeballsRaceOptions<'a> {
 
 /// Dials ordered attempts either strictly sequentially (`!enabled`) or via staggered Happy Eyeballs
 /// concurrent racing (`delay_ms`, `max_concurrent_try`), returning the first connected socket and
-/// cancelling all remaining attempts (`Spec L1214`).
+/// cancelling all remaining attempts.
 #[cfg(any(test, feature = "experimental-vless-raw-async"))]
 pub(crate) async fn race_happy_eyeballs<V>(
     attempts: Vec<HappyEyeballsAttempt>,
@@ -813,7 +813,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn d5e_race_happy_eyeballs_platform_tfo_single_candidate() {
+    async fn race_happy_eyeballs_platform_tfo_single_candidate() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let dial_cfg = crate::platform_network::OutboundDialConfig {
@@ -876,7 +876,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn d5e_race_happy_eyeballs_platform_tfo_multi_candidate_races_past_dead() {
+    async fn race_happy_eyeballs_platform_tfo_multi_candidate_races_past_dead() {
         let dial_cfg = crate::platform_network::OutboundDialConfig {
             tcp_fast_open: Some(true),
             ..crate::platform_network::OutboundDialConfig::default()

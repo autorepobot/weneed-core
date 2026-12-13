@@ -211,7 +211,7 @@ fn assert_tls_then_raw(wire: &[u8], raw: &[u8]) {
 #[test]
 #[allow(clippy::too_many_lines, reason = "The paired real-TLS setup and physical backpressure receipts remain in one deterministic witness")]
 #[allow(clippy::similar_names, reason = "Each direction's wake counter and its associated waker are distinct test facts")]
-fn dir02_terminal_direct_flush_progresses_under_two_sided_backpressure() {
+fn terminal_direct_flush_progresses_under_two_sided_backpressure() {
     let (client_connection, server_connection): (ClientConnection, ServerConnection) =
         super::direct_tests::established_tls_pair();
     let (left_io, right_io) = tokio::io::duplex(TRANSPORT_CAPACITY);

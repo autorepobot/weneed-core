@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! mTLS request authentication context, bounded drain helpers, and independent bounded FIFO
-//! retired `sessionId` tombstone table for XHTTP (`serverClientAuthGen` + `L04-10`).
+//! retired `sessionId` tombstone table for XHTTP (`serverClientAuthGen` and mTLS principal identity).
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;

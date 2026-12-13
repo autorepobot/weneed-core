@@ -532,7 +532,7 @@ async fn cold_start_group(
         });
     }
 
-    // L08-04: Never block cold-start if no declaration in the group is referenced.
+    // Skip cold-start blocking when no declaration in the group is referenced.
     if !group.any_referenced {
         let msg = format!(
             "warning: unreferenced remote rule set {} left unloaded at cold start",

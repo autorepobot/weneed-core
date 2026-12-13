@@ -718,11 +718,11 @@ fn http_outbound_alpn_is_compatible(
 }
 
 #[cfg(test)]
-mod c10_http_outbound_alpn_tests {
+mod http_outbound_alpn_tests {
     use super::*;
 
     #[test]
-    fn c10_http_outbound_alpn_skips_post_auth_rejection_on_reality_and_keeps_tls_strict() {
+    fn http_outbound_alpn_skips_post_auth_rejection_on_reality_and_keeps_tls_strict() {
         for (alpn, tls_h1, tls_h2) in [
             (None, true, false),
             (Some(b"".as_slice()), true, false),

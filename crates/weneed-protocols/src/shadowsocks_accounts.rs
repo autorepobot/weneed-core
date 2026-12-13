@@ -28,7 +28,7 @@ use crate::shadowsocks_stream::{ServerEihLookup, ServerKeyCandidate, ServerRelay
 
 const MAX_SHADOWSOCKS_LIVE_ACCOUNTS: usize = 1024;
 
-/// Redacted view of one live Shadowsocks inbound account (`L04-03`).
+/// Redacted view of one live Shadowsocks inbound account.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShadowsocksUserView {
     pub account_id: Box<str>,
@@ -405,7 +405,7 @@ impl ShadowsocksInboundRuntime {
         }
     }
 
-    /// Retrieves full user credential for high-privilege admin API (`L04-03`, multi-user only).
+    /// Retrieves full user credential for high-privilege admin API (multi-user only).
     #[must_use]
     pub fn get_user_credential(
         &self,
@@ -429,7 +429,7 @@ impl ShadowsocksInboundRuntime {
             })
     }
 
-    /// Dynamically adds a user on `Ss2022MultiUser` or `LegacyMultiUser` inbounds (`L14-01`).
+    /// Dynamically adds a user on `Ss2022MultiUser` or `LegacyMultiUser` inbounds.
     ///
     /// # Errors
     /// Returns a sanitized validation error if single-user/relay, duplicate, malformed, or full.
@@ -656,7 +656,7 @@ impl ShadowsocksInboundRuntime {
         kicked
     }
 
-    /// Returns a redacted snapshot keyed by `accountId` for reload-diff reporting (`L14-01`, `L04-03`).
+    /// Returns a redacted snapshot keyed by `accountId` for reload-diff reporting.
     #[must_use]
     pub fn snapshot_digest_map(
         &self,

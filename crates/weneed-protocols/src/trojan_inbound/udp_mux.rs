@@ -718,7 +718,7 @@ mod trojan_udp_mux_edge_tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
-    fn a15_trojan_go_mux_carrier_and_substreams_enforce_max_user_connections_without_self_lock() {
+    fn trojan_go_mux_carrier_and_substreams_enforce_max_user_connections_without_self_lock() {
         let json = r#"{
             "general": {
                 "schema": {"major": 1, "minor": 0},

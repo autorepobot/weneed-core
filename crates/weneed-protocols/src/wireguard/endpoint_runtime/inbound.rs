@@ -35,7 +35,7 @@ use crate::{AdmittedPolicySession, TcpDispatchError};
 
 impl WireguardEndpointRuntime {
     /// Derives virtual-stack `(handshake_timeout, idle_timeout)` from `endpoints[].policy` /
-    /// `general.connectionPolicy`, preserving `Duration::ZERO` as unlimited (`B-31`).
+    /// `general.connectionPolicy`, preserving `Duration::ZERO` as unlimited.
     pub(crate) fn effective_stack_timeouts(&self) -> (Duration, Duration) {
         let vals = self
             .policy_enforcer
@@ -47,7 +47,7 @@ impl WireguardEndpointRuntime {
     }
 
     /// Derives per-flow inbound dispatch handshake deadline duration from
-    /// `peers[].policy` > `endpoints[].policy` > `general.connectionPolicy` (`B-31`).
+    /// `peers[].policy` > `endpoints[].policy` > `general.connectionPolicy`.
     pub(crate) fn effective_inbound_handshake_timeout(
         &self,
         user_policy: Option<&str>,
@@ -78,7 +78,7 @@ impl WireguardEndpointRuntime {
         }
     }
 
-    /// Evaluates the full 5-level UDP idle timeout chain for inbound WireGuard UDP relays (`B-31`):
+    /// Evaluates the full 5-level UDP idle timeout chain for inbound WireGuard UDP relays:
     /// route `udpTimeoutSecs` > explicit `endpoints[].settings.udpTimeoutSecs` >
     /// `minNonZero(peer/endpoint/global policy, outbound policy)`.
     #[cfg(feature = "tun-tcp")]
@@ -966,7 +966,7 @@ impl WireguardEndpointRuntime {
             Err(err) => (None, Err(err)),
             Ok(Some(plan)) => {
                 // Reuse the already-planned sniff-aware route (preserving UDP/QUIC SNI routing,
-                // overrideAddress/overridePort, resolver_scope, and udpTimeoutSecs override; A-07/B-31).
+                // overrideAddress/overridePort, resolver_scope, and udpTimeoutSecs override).
                 let timeout_override = plan.udp_timeout_secs_override;
                 let res = if matches!(
                     plan.outbound_kind,
@@ -1289,7 +1289,7 @@ impl WireguardEndpointRuntime {
                     .await;
             }
             WgIcmpRouteTarget::Blocked => {
-                // Explicit reject/blackhole/blocked ICMP route: drop immediately (`B-34`).
+                // Explicit reject/blackhole/blocked ICMP route: drop immediately.
                 // Never forward through `udp_dispatcher.forward_icmp_echo(...)`.
             }
             WgIcmpRouteTarget::Direct {

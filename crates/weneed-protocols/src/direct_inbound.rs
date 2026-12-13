@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Native `protocol: "direct"` raw TCP/UDP port-forwarding and injected stream inbound (`L915-932`).
+//! Native `protocol: "direct"` raw TCP/UDP port-forwarding and injected stream inbound.
 
 use std::collections::BTreeMap;
 #[cfg(feature = "tun-tcp")]
@@ -53,7 +53,7 @@ const MAX_DIRECT_UDP_SESSIONS: usize = 1024;
 #[cfg(feature = "tun-tcp")]
 const DIRECT_UDP_CHANNEL_CAPACITY: usize = 64;
 
-/// Prepared runtime state for one `protocol: "direct"` inbound handler (`L915-932`).
+/// Prepared runtime state for one `protocol: "direct"` inbound handler.
 pub struct PreparedDirectInbound {
     identity: Arc<InboundIdentity>,
     plan: DirectInboundPlan,
@@ -107,7 +107,7 @@ impl PreparedDirectInbound {
         self.plan.udp_timeout_secs()
     }
 
-    /// Selects target for traffic arriving on this `direct` inbound's own physical listener (`L919`, `L925-932`).
+    /// Selects target for traffic arriving on this `direct` inbound's own physical listener.
     pub fn select_own_listener_target(
         &self,
         socket_local_port: u16,
@@ -134,7 +134,7 @@ impl PreparedDirectInbound {
         (host, port, unassigned_host)
     }
 
-    /// Selects target for traffic injected from an upstream `detour` or `sniRouter` (`Spec L366`, `L1087`).
+    /// Selects target for traffic injected from an upstream `detour` or `sniRouter`.
     /// Never consults `portMap` and never defaults port to `socket_local_port`.
     /// When `overrideAddress`/`overridePort`/`overrideTargets` are not specified, preserves `outer_target`.
     pub fn select_injected_target(
@@ -1037,7 +1037,7 @@ mod direct_inbound_edge_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn b18_direct_udp_tightens_with_outbound_only_when_inbound_and_route_omit_timeout() {
+    async fn direct_udp_tightens_with_outbound_only_when_inbound_and_route_omit_timeout() {
         let policy_enforcer = Arc::new(PolicyEnforcer::new(
             weneed_config_adapter::NativeConnectionPolicyPlan::default(),
             Arc::new(weneed_platform_net::NtpClock::new(false)),

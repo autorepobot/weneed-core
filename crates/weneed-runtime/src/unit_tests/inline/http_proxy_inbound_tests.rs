@@ -337,7 +337,7 @@ fn native_multi_inbound_http_mixed_ipv4_ipv6_and_tls_alpn_sni() {
     assert!(bound_addrs.contains(&mixed_v6_addr), "missing IPv6 mixed listener {mixed_v6_addr}: {bound_addrs:?}");
     assert!(bound_addrs.contains(&mixed_addr), "missing IPv4 mixed listener {mixed_addr}: {bound_addrs:?}");
 
-    // 1. L667 ALPN + rejectUnknownSni on HTTP TLS & SOCKS TLS.
+    // 1. ALPN + rejectUnknownSni on HTTP TLS & SOCKS TLS.
     let bad_alpn_ok = tls_connect(http_addr, ca_der.clone(), "proxy.local", &[b"h2"])
         .and_then(|mut s| {
             s.write_all(b"GET http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
@@ -366,7 +366,7 @@ fn native_multi_inbound_http_mixed_ipv4_ipv6_and_tls_alpn_sni() {
     assert_eq!(g, [5, 0]);
     drop(s_tls);
 
-    // 2. HTTP 407 UTF-8 Basic auth (L03-01), 501 (L03-03), anti-smuggling 400, hop-by-hop strip.
+    // 2. HTTP 407 UTF-8 Basic auth, 501 for unsupported schemes, anti-smuggling 400, hop-by-hop stripping.
     {
         let mut c = tls_connect(http_addr, ca_der.clone(), "proxy.local", &[b"http/1.1"]).unwrap();
         c.write_all(b"GET http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")

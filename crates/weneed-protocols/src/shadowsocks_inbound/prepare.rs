@@ -1156,7 +1156,7 @@ mod shadowsocks_prepare_edge_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn a17_prepared_shadowsocks_honors_security_handshake_timeout_secs() {
+    fn prepared_shadowsocks_honors_security_handshake_timeout_secs() {
         use base64ct::{Base64, Encoding};
         let pem_wrap = |label: &str, der: &[u8]| -> String {
             let b64 = Base64::encode_string(der);
@@ -1223,7 +1223,7 @@ mod shadowsocks_prepare_edge_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn b22_bare_tcp_rst_io_preserves_coalesced_prefix_and_downcast_and_rst() {
+    async fn bare_tcp_rst_io_preserves_coalesced_prefix_and_downcast_and_rst() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (cli_res, acc_res) =

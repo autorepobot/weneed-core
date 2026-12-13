@@ -20,7 +20,7 @@ use weneed_routing_core::{Destination, Host};
 /// Maximum memory budget (2 MiB) retained across all active `connectionNotes`.
 pub const MAX_CONNECTION_NOTES_BYTES: usize = 2 * 1024 * 1024;
 
-/// Formats a VLESS UUID using its L04-03 SHA-256 12-hex-char redacted identity.
+/// Formats a VLESS UUID using its SHA-256 12-hex-char redacted identity.
 #[must_use]
 pub fn format_vless_account_id(uuid: &[u8; 16]) -> String {
     let digest = weneed_xhttp::hooks::sha256_bytes(uuid);

@@ -1207,7 +1207,7 @@ fn raw_core_vision_direct_reality_raw_record_tails_and_relay_order() {
     ));
 }
 
-/// C3 for Reality Direct without Encryption. After upload FIN, wait 1200 ms
+/// Reality Direct without Encryption. After upload FIN, wait 1200 ms
 /// (longer than Go's roughly 1 s teardown window) and verify the exact reply.
 #[test]
 fn raw_core_vision_direct_reality_upload_eof_delayed_reply_survives_beyond_one_second() {
@@ -1287,7 +1287,7 @@ fn raw_core_vision_direct_reality_upload_eof_delayed_reply_survives_beyond_one_s
     ));
 }
 
-/// C3 in the reverse direction. After raw download FIN the client waits
+/// Reverse direction. After raw download FIN the client waits
 /// 1200 ms before uploading. Verify exact upload bytes.
 #[test]
 fn raw_core_vision_direct_reality_download_eof_delayed_upload_survives_beyond_one_second() {

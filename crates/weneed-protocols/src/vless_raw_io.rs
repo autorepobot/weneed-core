@@ -1189,7 +1189,7 @@ fn io_failure(facts: &RawSessionFacts, phase: VlessRawPhase, error: &io::Error) 
 }
 
 /// Validated response owner: the plain memory codec (Plain body) or the bare
-/// outbound session validator (Vision/Encryption bodies, A01). `VMess` keeps its
+/// outbound session validator (Vision/Encryption bodies). `VMess` keeps its
 /// incremental header state beside its body decoder because both share one
 /// `ClientResponse` owner.
 pub enum RawResponseOwner {
@@ -1233,7 +1233,7 @@ impl RawResponseOwner {
     }
 }
 
-/// Direction-local body wiring (A01 freeze, candidate 1): plain passthrough
+/// Direction-local body wiring: plain passthrough
 /// or a sync codec over an in-memory facade, always driven inline from the
 /// async reader/writer below. No threads, no channels.
 pub enum RawBodyReader {
@@ -1635,7 +1635,7 @@ pub fn split_vmess_with_security(
     )
 }
 
-/// Directional split with explicit body wiring (A01). Socket owner, facts and
+/// Directional split with explicit body wiring. Socket owner, facts and
 /// counters discipline are identical for every body mode.
 #[allow(
     clippy::too_many_arguments,
@@ -1789,7 +1789,7 @@ impl RawReader {
                     } else {
                         // Field-disjoint borrows: fill is only read, body is
                         // only pushed. The fill buffer keeps its length for
-                        // the next read (r22-r29 diagnosis: a take/clear dance
+                        // the next read (taking and clearing it
                         // here emptied it and faked EOF on the second fill).
                         let slice = self.fill.get(..n).ok_or_else(|| {
                             io::Error::new(

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Runtime client ECH resolution, outer-cert authentication, `retry_configs` 1x recovery,
-//! and XHTTP download credential/header gating (`merged-184`).
+//! and XHTTP download credential/header gating.
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};

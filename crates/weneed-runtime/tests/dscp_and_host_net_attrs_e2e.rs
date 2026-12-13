@@ -5,11 +5,11 @@
 #![cfg(all(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
 
 //! DSCP and host network attributes end-to-end tests:
-//! 1. D-3a (`dscp` real capture): TUN TCP & TUN UDP IPv4/IPv6 packets stamped with DSCP=46
+//! 1. DSCP capture: TUN TCP and UDP IPv4/IPv6 packets stamped with DSCP=46
 //!    match `route.rules` (`dscp: [46]`) while other DSCP values (10, 0) miss; `dscp: None`
 //!    evaluates as `UNKNOWN` (does not match `dscp: [0]` or `dscp: [46]`). Also verifies
 //!    UDP route-bucket caching separates packets carrying different DSCP markings.
-//! 2. D-3b (`wifiSsid`, `wifiBssid`, `networkIsExpensive`, `networkIsConstrained`, `networkType`):
+//! 2. Host attributes (`wifiSsid`, `wifiBssid`, `networkIsExpensive`, `networkIsConstrained`, `networkType`):
 //!    `set_host_network_attributes_override` and `clear_host_network_attributes_override`
 //!    immediately drive BOTH `route.rules` and `dns.rules` (bypassing `HOST_ENV_CACHE_TTL`),
 //!    and clearing gracefully falls back to native OS probing without panicking on Wi-Fi-less hosts.

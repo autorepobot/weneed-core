@@ -291,7 +291,7 @@ pub(super) async fn serve_socks_bind_io(
         crate::SocksConnectHost::Ip(ip) => {
             let ip = ip.to_canonical();
             if ip.is_unspecified() {
-                // Enforce non-loopback wildcard BIND guard on effective bind IP (L763/L765).
+                // Enforce non-loopback wildcard BIND guard on effective bind IP.
                 if !bind_ip.is_loopback() && !bind_plan.allow_any_peer {
                     return if send_bind_reply_io_dyn(
                         &mut socket,

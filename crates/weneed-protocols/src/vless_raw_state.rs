@@ -40,7 +40,7 @@ pub enum VlessRawPhase {
     Connect,
     Authentication,
     /// VLESS Encryption client handshake (flight write, gap sleeps, server
-    /// prefix read) before the VLESS request header (A01 freeze).
+    /// prefix read) before the VLESS request header.
     EncryptionHandshake,
     RequestHeader,
     ResponseHeader,

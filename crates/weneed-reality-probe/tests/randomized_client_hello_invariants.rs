@@ -421,7 +421,7 @@ fn emit_wire_hello(config: &Arc<ClientConfig>, sni: &str) -> DecodedClientHello 
     clippy::too_many_lines,
     reason = "statistical invariant test exercises randomized ClientHello pool across all profiles"
 )]
-fn tls_randomized_2600_packets_enforce_all_c223_and_pure_modern_invariants() {
+fn randomized_tls_client_hellos_preserve_wire_and_modern_profile_invariants() {
     let mut seen_ech_aes = 0usize;
     let mut seen_ech_chacha = 0usize;
     let mut distinct_ext_orders = HashSet::new();
@@ -641,7 +641,7 @@ fn tls_randomized_2600_packets_enforce_all_c223_and_pure_modern_invariants() {
 }
 
 #[test]
-fn reality_randomized_2500_packets_guarantee_x25519_and_c223_invariants() {
+fn randomized_reality_client_hellos_preserve_x25519_and_wire_invariants() {
     let server = PrivateKey::from_private_key(&X25519, &SERVER_PRIVATE).unwrap();
     let server_pub: [u8; 32] = server.compute_public_key().unwrap().as_ref().try_into().unwrap();
     let sid_provider: Arc<dyn ClientHelloSessionIdProvider> = Arc::new(

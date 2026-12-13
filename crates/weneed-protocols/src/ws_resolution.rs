@@ -772,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn a37_ws_physical_resolution_honors_ipv6_and_ip_strategy() {
+    fn ws_physical_resolution_honors_ipv6_and_ip_strategy() {
         let v4: IpAddr = "198.51.100.10".parse().unwrap();
         let v6: IpAddr = "2001:db8::10".parse().unwrap();
 
@@ -866,7 +866,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a37_scoped_server_resolver_honors_ipv6_and_ip_strategy() {
+    async fn scoped_server_resolver_honors_ipv6_and_ip_strategy() {
         let v4: IpAddr = "198.51.100.20".parse().unwrap();
         let v6: IpAddr = "2001:db8::20".parse().unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));

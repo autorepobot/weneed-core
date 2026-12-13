@@ -25,7 +25,7 @@ pub enum HttpProxyVersion {
     H2,
 }
 
-/// Validated raw UTF-8 Basic authentication credentials for `protocol: "http"` outbound (`L1081`, `L03-01`).
+/// Validated raw UTF-8 Basic authentication credentials for `protocol: "http"` outbound.
 #[derive(Clone, Eq, PartialEq)]
 pub struct HttpBasicCredentials {
     username: String,
@@ -54,7 +54,7 @@ impl fmt::Debug for HttpBasicCredentials {
     }
 }
 
-/// Validated `protocol: "http"` outbound plan (`L1074-1083`).
+/// Validated `protocol: "http"` outbound plan.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HttpOutboundPlan {
     address: AddressPlan,
@@ -120,7 +120,7 @@ impl HttpOutboundPlan {
     }
 }
 
-/// Selected SOCKS outbound protocol version (`L1090`).
+/// Selected SOCKS outbound protocol version.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SocksOutboundVersion {
     V4,
@@ -129,7 +129,7 @@ pub enum SocksOutboundVersion {
     V5,
 }
 
-/// UDP encapsulation mode for SOCKS5 outbounds (`L1093`).
+/// UDP encapsulation mode for SOCKS5 outbounds.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SocksUdpEncoding {
     #[default]
@@ -138,7 +138,7 @@ pub enum SocksUdpEncoding {
     SingUotV2,
 }
 
-/// Validated `protocol: "socks"` outbound plan (`L1084-1094`).
+/// Validated `protocol: "socks"` outbound plan.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SocksOutboundPlan {
     address: AddressPlan,

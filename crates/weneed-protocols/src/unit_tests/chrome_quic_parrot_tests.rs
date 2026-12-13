@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! D-6b wire-level capture & protocol-layer unit tests for Official Chrome QUIC Parrot,
+//! Wire capture and protocol tests for Official Chrome QUIC Parrot,
 //! strictly aligned with `apernet-quic-go-fixed`.
 
 use std::collections::{BTreeMap, HashSet};
@@ -711,7 +711,7 @@ fn assert_chrome_quic_initial_flight(flight: &DecodedInitialFlight, expected_alp
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d6b_wire_capture_chrome_parrot_initial_packets_and_randomization() {
+async fn wire_capture_chrome_parrot_initial_packets_and_randomization() {
     let pki = generate_pki(&PKCS_ECDSA_P256_SHA256);
     let server_cfg = build_server_config(&pki, &[b"h3"]);
     let server = quinn::Endpoint::server(server_cfg, (Ipv4Addr::LOCALHOST, 0).into())
@@ -800,7 +800,7 @@ async fn d6b_wire_capture_chrome_parrot_initial_packets_and_randomization() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d6b_wire_capture_disabled_restores_stock_quinn_and_accepts_ed25519() {
+async fn wire_capture_disabled_restores_stock_quinn_and_accepts_ed25519() {
     let pki = generate_pki(&PKCS_ED25519);
     let server_cfg = build_server_config(&pki, &[b"h3"]);
     let server = quinn::Endpoint::server(server_cfg, (Ipv4Addr::LOCALHOST, 0).into())
@@ -885,7 +885,7 @@ async fn d6b_wire_capture_disabled_restores_stock_quinn_and_accepts_ed25519() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d6b_chrome_parrot_rsa_and_ecdsa_handshake_data_and_100_bidi_streams() {
+async fn chrome_parrot_rsa_and_ecdsa_handshake_data_and_100_bidi_streams() {
     for alg in [&PKCS_ECDSA_P256_SHA256, &PKCS_RSA_SHA256] {
         let pki = generate_pki(alg);
         let server_cfg = build_server_config(&pki, &[b"h3"]);
@@ -949,7 +949,7 @@ async fn d6b_chrome_parrot_rsa_and_ecdsa_handshake_data_and_100_bidi_streams() {
 }
 
 #[test]
-fn d6b_tls_bridge_and_quic_client_config_fail_closed_on_non_chrome() {
+fn tls_bridge_and_quic_client_config_fail_closed_on_non_chrome() {
     let base_plan = |fp: Option<BrowserFingerprint>| NativeRemoteTlsPlan {
         fingerprint: fp,
         disable_pq_key_exchange: false,

@@ -115,7 +115,7 @@ impl VmessOutboundPlan {
         self.native.as_ref()
     }
 
-    /// Reports whether this outbound supports TCP relay (`L10-05`).
+    /// Reports whether this outbound supports TCP relay.
     #[must_use]
     pub const fn tcp_relay(&self) -> bool {
         match &self.native {
@@ -124,7 +124,7 @@ impl VmessOutboundPlan {
         }
     }
 
-    /// Reports whether this outbound supports UDP relay (`L10-05`).
+    /// Reports whether this outbound supports UDP relay.
     #[must_use]
     pub const fn udp_relay(&self) -> bool {
         match &self.native {

@@ -981,7 +981,7 @@ async fn tun_dns_sibling_tun_ips_correlates_ipv4_and_ipv6_client_identities() {
 }
 
 #[test]
-fn c09_tun_dns_hijack_all_excludes_loopback_and_host_interface_ips() {
+fn tun_dns_hijack_all_excludes_loopback_and_host_interface_ips() {
     let (mut tun_dns, owner) = frontend(TunDnsConfig::default());
     let host_lan_v4: IpAddr = "192.168.50.10".parse().unwrap();
     let host_lan_v6: IpAddr = "fd00:50::10".parse().unwrap();

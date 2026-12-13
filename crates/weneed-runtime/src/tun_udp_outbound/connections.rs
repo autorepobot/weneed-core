@@ -1132,7 +1132,7 @@ impl ProtocolMultiTargetUdpWriter for MultiTargetProxyWriter {
 }
 
 /// Links a parent session cancellation token with an optional `outbound[].group`
-/// `interruptExisting: true` cancellation handle (`A-02`).
+/// `interruptExisting: true` cancellation handle.
 pub(super) fn link_group_cancellation(
     parent: &CancellationToken,
     group_cancel: Option<crate::outbound_group::GroupCancellation>,

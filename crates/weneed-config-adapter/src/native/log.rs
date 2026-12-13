@@ -565,7 +565,7 @@ fn parse_rotation(mut obj: JsonObject) -> Result<NativeLogRotationPlan, ConfigEr
 
     obj.finish()?;
 
-    // L138: when both triggers are omitted (including `"rotation": {}`), enable both defaults.
+    // When both triggers are omitted (including `"rotation": {}`), enable both defaults.
     let (max_bytes, interval_secs) = if max_bytes.is_none() && interval_secs.is_none() {
         (
             NonZeroU64::new(DEFAULT_ROTATION_MAX_BYTES),

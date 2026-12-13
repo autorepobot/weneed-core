@@ -23,7 +23,7 @@ use crate::ntp_sync::{NtpClock, system_now_unix_ms};
 
 const MAX_ANYTLS_LIVE_ACCOUNTS: usize = 1024;
 
-/// Redacted view of one live `AnyTLS` inbound account (`L04-03`: never exposes raw password).
+/// Redacted view of one live `AnyTLS` inbound account. Never exposes the raw password.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AnyTlsUserView {
     pub account_id: Box<str>,
@@ -557,7 +557,7 @@ impl AnyTlsInboundRuntime {
         kicked
     }
 
-    /// Returns a redacted snapshot keyed by `accountId` for reload-diff reporting (`L14-01`).
+    /// Returns a redacted snapshot keyed by `accountId` for reload-diff reporting.
     #[must_use]
     pub fn snapshot_digest_map(
         &self,

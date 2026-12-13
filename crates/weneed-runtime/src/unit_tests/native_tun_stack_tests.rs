@@ -2099,7 +2099,7 @@ fn memory_packet_io_dualstack_ipv6_fakeip_sibling_and_self_loop_guard() {
         assert!(report.cleanup_clean, "{report:#?}");
         c1.stop().await.unwrap();
 
-        // C2. Drive end-to-end sibling IPv4 DNS -> IPv6 TCP on a clean link
+        // Drive end-to-end sibling IPv4 DNS -> IPv6 TCP on a clean link
         let (dev_sib, mut app_sib) = MemoryPacketIo::pair(MTU, 64).unwrap();
         let core_sib = PreparedTunCore::prepare(
             &plan,

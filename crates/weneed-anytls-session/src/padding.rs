@@ -900,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_lines_enforce_c213_and_match_default_md5() {
+    fn strict_padding_scheme_rejects_invalid_lines_and_matches_default_md5() {
         let default_lines = DEFAULT_PADDING_SCHEME.split('\n').collect::<Vec<_>>();
         let strict = PaddingScheme::parse_strict_lines(&default_lines).unwrap();
         assert_eq!(strict.md5_hex(), "75cff2ad89aadf5e257059ee571ebe11");

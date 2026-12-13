@@ -2845,7 +2845,7 @@ fn doh_dot_and_remote_ruleset_emit_real_browser_fingerprints() {
             assert_wire_fingerprint_matches(fp, &cap[0], expected_alpn, &format!("{fp}/{tag}"));
         }
 
-        // C. QUIC DoQ & DoH3 enable Chrome QUIC Parrot for "chrome" (D-6b) and stay
+        // C. QUIC DoQ & DoH3 enable Chrome QUIC Parrot for "chrome" and stay
         // fail-closed for all other non-rustls fingerprints.
         for quic_dns_type in ["quic", "h3"] {
             let doc = json!({
@@ -2991,7 +2991,7 @@ fn native_runtime_ech_all_five_fingerprints_hrr_and_retry() {
 
     // Part A: All 5 ECH-capable fingerprints across HTTPS (dual), HTTP/1.1 default, explicit outerAlpn ["h2","http/1.1"], and explicit outerAlpn [].
     for fp in ["rustls", "chrome", "firefox", "golang", "randomized"] {
-        // A1: HTTP/1.1 outbound (same ALPN shape as WSS): omitted outerAlpn, explicit ["h2","http/1.1"], explicit [].
+        // HTTP/1.1 outbound (same ALPN shape as WSS): omitted outerAlpn, explicit ["h2","http/1.1"], explicit [].
         obs.lock().unwrap().clear();
         let p_def = free_loopback_port();
         let p_exp = free_loopback_port();
@@ -3092,7 +3092,7 @@ fn native_runtime_ech_all_five_fingerprints_hrr_and_retry() {
         }
         core.shutdown().unwrap();
 
-        // A2: HTTPS remote ruleSet (ALPN ["h2", "http/1.1"], omitted outerAlpn) -> Chrome Outer & Inner ALPS both present & compressed!
+        // HTTPS remote ruleSet (ALPN ["h2", "http/1.1"], omitted outerAlpn) -> Chrome Outer & Inner ALPS both present & compressed!
         obs.lock().unwrap().clear();
         let rs_cfg = json!({
             "general": {"schema": {"major": 1, "minor": 0}},

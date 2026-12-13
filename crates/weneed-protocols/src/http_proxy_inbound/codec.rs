@@ -454,7 +454,7 @@ pub(super) fn resolve_proxy_target(req: &ParsedProxyRequest, allow_transparent: 
         return HttpTarget::RejectStatus(StatusCode::BAD_REQUEST, "invalid proxy request-target");
     };
     if !scheme.eq_ignore_ascii_case("http") {
-        // L03-03: non-http:// ordinary proxy URIs return 501 Not Implemented.
+        // Ordinary proxy requests with non-http:// URIs return 501 Not Implemented.
         return HttpTarget::RejectStatus(
             StatusCode::NOT_IMPLEMENTED,
             "unsupported proxy URI scheme",

@@ -13,7 +13,7 @@ use crate::socks::{
     ConnectReplyMode, ProxyProtocolKind, ProxyUserStore, SocksAuthenticatedAccount,
 };
 
-/// Validated settings for one native `protocol: "http"` inbound (`L718-726`).
+/// Validated settings for one native `protocol: "http"` inbound.
 #[derive(Clone)]
 pub struct HttpInboundPlan {
     store: Arc<ProxyUserStore>,
@@ -143,7 +143,7 @@ impl fmt::Debug for HttpInboundPlan {
     }
 }
 
-/// Validated settings for one native `protocol: "mixed"` (HTTP/1.1 + SOCKS) inbound (`L767-776`).
+/// Validated settings for one native `protocol: "mixed"` (HTTP/1.1 + SOCKS) inbound.
 #[derive(Clone)]
 pub struct MixedInboundPlan {
     socks: crate::SocksInboundPlan,

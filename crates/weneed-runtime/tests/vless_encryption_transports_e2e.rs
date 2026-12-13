@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Milestone D-6a: VLESS native `encryption` / `decryption` loopback bidirectional E2E tests
+//! VLESS native `encryption` / `decryption` loopback bidirectional E2E tests
 //! covering XHTTP (H1/H2/H3, packet-up/stream-up/stream-one/auto/xmux + native REALITY/H2),
 //! legacy HTTP (H1/H2), and QUIC transport,
 //! across plaintext, TLS, and REALITY, including 1-RTT, 0-RTT, padding, XOR modes,
@@ -605,7 +605,7 @@ fn native_client_doc(
     clippy::too_many_lines,
     reason = "end-to-end matrix verifying XHTTP/H1 packet-up, stream-up, stream-one across plaintext/TLS, 1-RTT/0-RTT/padding/XOR, fail-closed, and none regression"
 )]
-fn d6a_xhttp_h1_encryption_modes_and_fail_closed() {
+fn xhttp_h1_encryption_modes_and_fail_closed() {
     let dir = TempDirGuard::new("xhttp_h1");
     let echo = EchoTcpServer::start();
     let keys = test_keys();
@@ -806,7 +806,7 @@ fn d6a_xhttp_h1_encryption_modes_and_fail_closed() {
     clippy::too_many_lines,
     reason = "end-to-end matrix verifying XHTTP/H2 packet-up, stream-up, stream-one, auto, xmux across h2c/TLS/REALITY, fail-closed, and none regression"
 )]
-fn d6a_xhttp_h2_encryption_modes_xmux_auto_and_fail_closed() {
+fn xhttp_h2_encryption_modes_xmux_auto_and_fail_closed() {
     let dir = TempDirGuard::new("xhttp_h2");
     let echo = EchoTcpServer::start();
     let keys = test_keys();
@@ -1137,7 +1137,7 @@ fn xhttp_reality_h2_native_dispatch_encryption_and_fail_closed() {
     clippy::too_many_lines,
     reason = "end-to-end matrix verifying XHTTP/H3 packet-up, stream-up, stream-one across 1-RTT/0-RTT/padding/hybrid, fail-closed, and none regression"
 )]
-fn d6a_xhttp_h3_encryption_modes_and_fail_closed() {
+fn xhttp_h3_encryption_modes_and_fail_closed() {
     let dir = TempDirGuard::new("xhttp_h3");
     let echo = EchoTcpServer::start();
     let keys = test_keys();
@@ -1279,7 +1279,7 @@ fn d6a_xhttp_h3_encryption_modes_and_fail_closed() {
     clippy::too_many_lines,
     reason = "end-to-end matrix verifying legacy HTTP H1 and H2 (plaintext/TLS/REALITY), fail-closed, and none regression"
 )]
-fn d6a_legacy_http_h1_h2_encryption_and_fail_closed() {
+fn legacy_http_h1_h2_encryption_and_fail_closed() {
     let dir = TempDirGuard::new("legacy_http");
     let echo = EchoTcpServer::start();
     let keys = test_keys();
@@ -1734,7 +1734,7 @@ fn quic_transport_encryption_and_fail_closed() {
 }
 
 #[test]
-fn d6a_illegal_combinations_strictly_rejected() {
+fn rejects_invalid_vless_encryption_keys_and_incompatible_transport_options() {
     let dir = TempDirGuard::new("negatives");
     let keys = test_keys();
     let pki = self_signed_pki(&["neg.d6a.test", "127.0.0.1"]);

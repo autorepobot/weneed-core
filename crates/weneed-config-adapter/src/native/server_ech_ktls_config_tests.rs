@@ -554,7 +554,7 @@ fn fingerprint_rustls_and_defaults_skip_quic_and_ech() {
     let StreamSecurityPlan::Tls(tcp_t) = plan.outbounds()[0].stream().unwrap().security() else { panic!(); };
     assert_eq!(tcp_t.fingerprint(), Some(BrowserFingerprint::Chrome133));
     let StreamSecurityPlan::Tls(quic_t) = plan.outbounds()[1].stream().unwrap().security() else { panic!(); };
-    // D-6b: Chrome default outbound fingerprint is inherited by QUIC carriers (Chrome QUIC Parrot).
+    // Chrome default outbound fingerprint is inherited by QUIC carriers (Chrome QUIC Parrot).
     assert_eq!(quic_t.fingerprint(), Some(BrowserFingerprint::Chrome133));
     let StreamSecurityPlan::Tls(ech_t) = plan.outbounds()[2].stream().unwrap().security() else { panic!(); };
     // Real ECH composes with chrome, so the global default is inherited with ECH too.
@@ -563,7 +563,7 @@ fn fingerprint_rustls_and_defaults_skip_quic_and_ech() {
     let StreamSecurityPlan::Reality(crate::RealityPlan::Client(rc)) = plan.outbounds()[3].stream().unwrap().security() else { panic!(); };
     assert!(rc.fingerprint().is_some());
 
-    // D-6b: Explicit "chrome" on DoQ and DoH3 must succeed (enabling Chrome QUIC Parrot),
+    // Explicit "chrome" on DoQ and DoH3 must succeed (enabling Chrome QUIC Parrot),
     // while non-Chrome fingerprints ("firefox", "safari", "golang", "randomized") must fail closed.
     let ok_chrome_dns = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -622,7 +622,7 @@ fn fingerprint_rustls_and_defaults_skip_quic_and_ech() {
         assert!(parse_native_config_json(&bad_doh3.to_string()).is_err(), "DoH3 must reject {bad_fp}");
     }
 
-    // D-6b: Non-Chrome global default ("firefox") must still be auto-skipped by QUIC outbounds.
+    // Non-Chrome global default ("firefox") must still be auto-skipped by QUIC outbounds.
     let firefox_default_doc = json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
@@ -944,7 +944,7 @@ fn fingerprint_ech_matrix_and_default_inheritance() {
     clippy::too_many_lines,
     reason = "D-6b config matrix covers Hysteria 2, TUIC, XHTTP/H3, VLESS QUIC, default inheritance, fail-closed non-Chrome rejection, and overridden quic warnings"
 )]
-fn d6b_chrome_quic_parrot_config_matrix_and_overridden_quic_warnings() {
+fn chrome_quic_parrot_config_matrix_and_overridden_quic_warnings() {
     // 1) Explicit "chrome" succeeds across Hy2, TUIC, XHTTP/H3, VLESS QUIC and warns on overridden quic fields.
     let doc = json!({
         "general": {"schema": {"major": 1, "minor": 0}},

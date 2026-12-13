@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Windows dynamic `wlanapi.dll` Wi-Fi SSID/BSSID and metered/constrained network probes (D-3b).
+//! Windows dynamic `wlanapi.dll` Wi-Fi SSID/BSSID and metered/constrained network probes.
 //!
 //! `wlanapi.dll` is NEVER statically linked; it is loaded dynamically via `LoadLibraryExW`
 //! with `LOAD_LIBRARY_SEARCH_SYSTEM32` so Windows Server / Nano / Wi-Fi-less hosts degrade

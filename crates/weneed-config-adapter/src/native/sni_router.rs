@@ -13,7 +13,7 @@ use crate::{ConfigError, ConfigWarning, InboundHandlerPlan, TunHostPlatform};
 
 const DEFAULT_SNI_ROUTER_TIMEOUT_MS: u64 = 5_000;
 
-/// Normalized SNI matching pattern in `sniRouter.settings.rules[].sni` (`L943`).
+/// Normalized SNI matching pattern in `sniRouter.settings.rules[].sni`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum SniPattern {
     Exact(String),
@@ -36,21 +36,21 @@ impl SniPattern {
     }
 }
 
-/// External destination endpoint for `sniRouter` (`host:port` TCP or Unix/abstract domain socket, `L1107`).
+/// External destination endpoint for `sniRouter` (`host:port` TCP or Unix/abstract domain socket).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SniRouterDestTarget {
     Tcp(DirectTarget),
     Unix(Box<str>),
 }
 
-/// External pass-through target (`dest` + optional `proxyProtocol`) for `sniRouter` (`L943`).
+/// External pass-through target (`dest` + optional `proxyProtocol`) for `sniRouter`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SniRouterDest {
     pub target: SniRouterDestTarget,
     pub proxy_protocol: u8,
 }
 
-/// Destination for one `sniRouter` rule or `default` (`L943-944`).
+/// Destination for one `sniRouter` rule or `default`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SniRouterTarget {
     Inbound {
@@ -66,7 +66,7 @@ pub enum SniRouterTarget {
     Dest(SniRouterDest),
 }
 
-/// One SNI matching rule (`sni` patterns + target) in `sniRouter` (`L943`).
+/// One SNI matching rule (`sni` patterns + target) in `sniRouter`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SniRouterRule {
     patterns: Vec<SniPattern>,
@@ -93,7 +93,7 @@ impl SniRouterRule {
     }
 }
 
-/// Validated `protocol: "sniRouter"` inbound plan (`L933-947`).
+/// Validated `protocol: "sniRouter"` inbound plan.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SniRouterInboundPlan {
     sniff_timeout_ms: u64,
@@ -152,7 +152,7 @@ impl SniRouterInboundPlan {
         self.acme_ip_rules.push(rule);
     }
 
-    /// Selects target using exact > longest single-label wildcard > declaration order (`L943`).
+    /// Selects target using exact > longest single-label wildcard > declaration order.
     #[must_use]
     pub fn match_sni(&self, raw_sni: &str) -> Option<&SniRouterTarget> {
         let normalized = raw_sni
@@ -189,7 +189,7 @@ impl SniRouterInboundPlan {
         }
     }
 
-    /// Validates static ECH `public_name` conflict and inner-name misrouting rules (`B-19`, Spec L1111 ②).
+    /// Validates static ECH `public_name` conflict and inner-name misrouting rules.
     #[allow(
         clippy::too_many_lines,
         reason = "keeps ECH target discovery, public_name conflict check, and inner-name warning pass cohesive"

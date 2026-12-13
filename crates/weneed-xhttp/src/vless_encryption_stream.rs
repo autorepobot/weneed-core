@@ -120,7 +120,7 @@ impl<S> EncryptedVlessStream<S> {
 
     /// Sum of the record codec's own heap buffer capacities: inbound wire,
     /// decrypted plaintext, outbound prefix and any pending record buffers.
-    /// Read-only registration support for the async server driver (R2); the
+    /// Read-only registration support for the async server driver; the
     /// sync engine never calls this.
     #[cfg(feature = "experimental-vless-raw-async")]
     pub fn registered_buffer_capacity(&self) -> usize {

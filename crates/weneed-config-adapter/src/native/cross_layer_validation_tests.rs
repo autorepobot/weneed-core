@@ -116,12 +116,12 @@ fn has_warning(plan: &crate::CoreConfigPlan, needle: &str) -> bool {
 }
 
 // =========================================================================
-// A-30: xhttp Negotiated is NOT pure UDP; SS !tcpRelay is pure UDP only
-//       when udpEncoding == native && !multiplex.enabled
+// Negotiated XHTTP can use TCP. Shadowsocks with !tcpRelay is UDP-only
+// when udpEncoding == native && !multiplex.enabled.
 // =========================================================================
 
 #[test]
-fn a30_xhttp_negotiated_and_ss_uot_are_not_pure_udp() {
+fn xhttp_negotiated_and_ss_uot_are_not_pure_udp() {
     // 1. Negative: xhttp auto (Negotiated) cannot detour through a UDP-only outbound
     //    because Negotiated requires TCP/H2 fallback and is NEVER pure UDP/H3.
     let neg_via_udp_only = base_doc(
@@ -224,12 +224,12 @@ fn a30_xhttp_negotiated_and_ss_uot_are_not_pure_udp() {
 }
 
 // =========================================================================
-// A-31: Inherited defaults.outbound.{bindInterface, netns} silently skipped
-//       on server.unixPath, while explicit per-outbound fields still error
+// Ignore inherited defaults.outbound.{bindInterface, netns} for server.unixPath
+// but reject those fields when set explicitly on the outbound.
 // =========================================================================
 
 #[test]
-fn a31_unix_outbound_skips_inherited_bind_interface_and_netns_but_rejects_explicit() {
+fn unix_outbound_skips_inherited_bind_interface_and_netns_but_rejects_explicit() {
     // Positive: inherited bindInterface + netns from general.defaults.outbound are silently skipped.
     let inherited_ok = json!({
         "general": {
@@ -305,12 +305,12 @@ fn a31_unix_outbound_skips_inherited_bind_interface_and_netns_but_rejects_explic
 }
 
 // =========================================================================
-// A-35 (config): Unencrypted VLESS outbound Vision + TLS auto-derives 1.3
-//                and rejects explicit non-1.3 minVersion/maxVersion
+// Unencrypted VLESS Vision over TLS defaults to TLS 1.3
+// and rejects any other explicit minVersion or maxVersion.
 // =========================================================================
 
 #[test]
-fn a35_vless_outbound_vision_tls13_auto_derive_and_reject_12() {
+fn vless_outbound_vision_tls13_auto_derive_and_reject_12() {
     // Positive 1: omitted minVersion/maxVersion auto-derives TLS 1.3.
     let omitted = base_doc(
         min_socks_inbound(29021),
@@ -384,12 +384,12 @@ fn a35_vless_outbound_vision_tls13_auto_derive_and_reject_12() {
 }
 
 // =========================================================================
-// A-36: VLESS udpRelay: false + udpEncoding, xudpMux + !udpRelay / != xudp,
-//       and no spurious udpEncoding warning when explicitly set to default xudp
+// Check VLESS udpEncoding with udpRelay disabled and reject xudpMux
+// without XUDP relay. Explicit default xudp must not cause a warning.
 // =========================================================================
 
 #[test]
-fn a36_vless_udp_encoding_and_xudp_mux_validation_and_warning() {
+fn vless_udp_encoding_and_xudp_mux_validation_and_warning() {
     // Negative 1: udpRelay: false + explicit udpEncoding rejected.
     let bad_udp_enc = base_doc(
         min_socks_inbound(29031),
@@ -470,8 +470,8 @@ fn a36_vless_udp_encoding_and_xudp_mux_validation_and_warning() {
 }
 
 // =========================================================================
-// A-39: hopping.ips vs single-stack dial.ipStrategy across all QUIC outbounds,
-//       and hopping.ips + TLS without serverName when verifyServerNames or insecure
+// Check hopping.ips against single-stack dial.ipStrategy for QUIC outbounds
+// and test TLS without serverName when verifyServerNames or insecure is set.
 // =========================================================================
 
 #[test]
@@ -479,7 +479,7 @@ fn a36_vless_udp_encoding_and_xudp_mux_validation_and_warning() {
     clippy::too_many_lines,
     reason = "covers hopping.ips ipStrategy conflicts and TLS verifyServerNames/insecure matrix across protocols"
 )]
-fn a39_hopping_ip_strategy_conflict_and_tls_verify_server_names_or_insecure() {
+fn hopping_ip_strategy_conflict_and_tls_verify_server_names_or_insecure() {
     // Negative 1: Hysteria2 IPv4 hopping.ips + dial.ipStrategy: "ipv6Only" rejected.
     let hy2_conflict = base_doc(
         min_socks_inbound(29041),
@@ -648,12 +648,12 @@ fn a39_hopping_ip_strategy_conflict_and_tls_verify_server_names_or_insecure() {
 }
 
 // =========================================================================
-// A-40: xhttp single-socket feasibility with dial.detour, UDP socket sharing
-//       dial comparison, and same-endpoint tls.insecure download inheritance
+// Check XHTTP single-socket feasibility with dial.detour, UDP socket sharing
+// criteria, and tls.insecure inheritance for same-endpoint downloads.
 // =========================================================================
 
 #[test]
-fn a40_xhttp_download_socket_sharing_and_insecure_tls_inheritance() {
+fn xhttp_download_socket_sharing_and_insecure_tls_inheritance() {
     // Negative: xhttp H3 download with different dial.bindInterface cannot share a single
     // UDP socket with main when xmux.maxOutboundConnections == 1.
     let diff_iface = json!({
@@ -726,11 +726,11 @@ fn a40_xhttp_download_socket_sharing_and_insecure_tls_inheritance() {
 }
 
 // =========================================================================
-// A-42 (native/mod.rs): sniRouter -> dns & hijackDns self-loop detection
+// Detect DNS self-loops through sniRouter and hijackDns
 // =========================================================================
 
 #[test]
-fn a42_sni_router_dns_and_hijack_dns_self_loop_rejected() {
+fn sni_router_dns_and_hijack_dns_self_loop_rejected() {
     // Negative 1: DNS resolver pointing at sniRouter TCP listener that forwards to a DoT dns inbound.
     let sni_to_dns_loop = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -824,12 +824,12 @@ fn a42_sni_router_dns_and_hijack_dns_self_loop_rejected() {
 }
 
 // =========================================================================
-// B-01 (+ P3-03): autoDetectInterface + netns rejected; explicit opt-out
-//                 networkSelection: {"strategy": "default"} allowed
+// Reject autoDetectInterface with netns. Allow an explicit opt-out via
+// networkSelection: {"strategy": "default"}.
 // =========================================================================
 
 #[test]
-fn b01_auto_detect_netns_conflict_and_network_selection_default_opt_out() {
+fn auto_detect_netns_conflict_and_network_selection_default_opt_out() {
     // Negative 1: same-level autoDetectInterface: true + netns rejected.
     let bad_pair = json!({
         "general": {
@@ -901,12 +901,12 @@ fn b01_auto_detect_netns_conflict_and_network_selection_default_opt_out() {
 }
 
 // =========================================================================
-// B-05: unused networkNamespaces scan includes dns_inbounds, dns.resolvers,
-//       and endpoints (WireGuard)
+// Detect unused networkNamespaces after scanning dns_inbounds, dns.resolvers,
+// and WireGuard endpoints.
 // =========================================================================
 
 #[test]
-fn b05_unused_netns_scan_covers_dns_inbounds_resolvers_and_endpoints() {
+fn unused_netns_scan_covers_dns_inbounds_resolvers_and_endpoints() {
     let cfg = json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
@@ -961,12 +961,12 @@ fn b05_unused_netns_scan_covers_dns_inbounds_resolvers_and_endpoints() {
 }
 
 // =========================================================================
-// B-07: PQ-only keyExchangeGroups + explicit minVersion: "1.2" rejected on
-//       DNS inbounds, QUIC/H3, and DNS resolvers (cipherSuites warning intact)
+// Reject PQ-only keyExchangeGroups with an explicit minVersion of "1.2" on
+// DNS inbounds, QUIC/H3, and DNS resolvers. Keep the cipherSuites warning.
 // =========================================================================
 
 #[test]
-fn b07_pq_only_kex_with_explicit_min_version_12_rejected_across_tls_surfaces() {
+fn pq_only_kex_with_explicit_min_version_12_rejected_across_tls_surfaces() {
     // Negative 1: DNS inbound DoT with minVersion: "1.2" + PQ-only keyExchangeGroups.
     let dns_in_pq_12 = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -1060,11 +1060,11 @@ fn b07_pq_only_kex_with_explicit_min_version_12_rejected_across_tls_surfaces() {
 }
 
 // =========================================================================
-// B-08: VLESS Vision + encryption PQ bypass warning & TCP HTTP header
+// Check the PQ bypass warning and TCP HTTP header support for encrypted VLESS Vision
 // =========================================================================
 
 #[test]
-fn b08_vless_vision_with_encryption_pq_warning_and_tcp_http_header() {
+fn vless_vision_with_encryption_pq_warning_and_tcp_http_header() {
     let dec_str = "mlkem768x25519plus.native.600s.oN2g2u4V6B8d0F2h4J6l8N0p2R4t6V8x0Z2b4D6f8H0";
     let enc_str = "mlkem768x25519plus.native.1rtt.oN2g2u4V6B8d0F2h4J6l8N0p2R4t6V8x0Z2b4D6f8H0";
     // Positive 1: Vision + encryption + security: "none" + TCP HTTP header is ALLOWED.
@@ -1149,13 +1149,13 @@ fn b08_vless_vision_with_encryption_pq_warning_and_tcp_http_header() {
 }
 
 // =========================================================================
-// B-09: Public plaintext VLESS L17-01 warning & detour/sniRouter target
-//       accessControl must NOT suppress exposure warnings
+// A public plaintext VLESS inbound must warn even behind a detour or sniRouter.
+// The target's accessControl must not suppress exposure warnings.
 // =========================================================================
 
 #[test]
-fn b09_public_plaintext_vless_warns_and_detour_target_acl_does_not_suppress() {
-    // 1. Publicly bound plaintext VLESS without decryption emits high-severity L17-01 warning.
+fn public_plaintext_vless_warns_and_detour_target_acl_does_not_suppress() {
+    // 1. Public plaintext VLESS without decryption triggers a high-severity warning.
     let pub_vless = base_doc(
         json!([{
             "tag": "v-pub",
@@ -1173,7 +1173,7 @@ fn b09_public_plaintext_vless_warns_and_detour_target_acl_does_not_suppress() {
         plan.warnings()
     );
 
-    // 2. Loopback plaintext VLESS does NOT emit L17-01 warning.
+    // 2. Loopback plaintext VLESS does not trigger an exposure warning.
     let local_vless = base_doc(
         json!([{
             "tag": "v-local",
@@ -1188,7 +1188,7 @@ fn b09_public_plaintext_vless_warns_and_detour_target_acl_does_not_suppress() {
     assert!(!has_warning(&plan_local, "high severity:"));
 
     // 3. Unrestricted public direct inbound -> detour -> plaintext VLESS whose own accessControl
-    //    restricts to 127.0.0.1 MUST STILL emit L17-01 warning (target ACL is not checked on detour).
+    // restricts to 127.0.0.1 must still warn because detours bypass the target ACL.
     let detour_masked = base_doc(
         json!([
             {
@@ -1220,11 +1220,11 @@ fn b09_public_plaintext_vless_warns_and_detour_target_acl_does_not_suppress() {
 }
 
 // =========================================================================
-// B-10: Shadowsocks relay & pure-UDP inbound reject ANY explicit multiplex
+// Shadowsocks relay and UDP-only inbounds reject explicit multiplex settings
 // =========================================================================
 
 #[test]
-fn b10_shadowsocks_relay_and_pure_udp_inbound_reject_any_explicit_multiplex() {
+fn shadowsocks_relay_and_pure_udp_inbound_reject_any_explicit_multiplex() {
     for mux_val in [json!({}), json!({"enabled": false}), Value::Null] {
         let relay = base_doc(
             json!([{
@@ -1284,12 +1284,12 @@ fn b10_shadowsocks_relay_and_pure_udp_inbound_reject_any_explicit_multiplex() {
 }
 
 // =========================================================================
-// B-13: vlessReverse-bound outbound forward isolation across dial.detour,
-//       xhttp.download.dial.detour, dns.resolvers[].detour, and hy2 realm.detour
+// Keep vlessReverse-bound outbounds isolated across dial.detour,
+// xhttp.download.dial.detour, dns.resolvers[].detour, and hy2 realm.detour.
 // =========================================================================
 
 #[test]
-fn b13_vless_reverse_outbound_isolation_across_all_detour_refs() {
+fn vless_reverse_outbound_isolation_across_all_detour_refs() {
     let rev_vless_ob = json!({
         "tag": "rev-vless",
         "protocol": "vless",
@@ -1378,12 +1378,12 @@ fn b13_vless_reverse_outbound_isolation_across_all_detour_refs() {
 }
 
 // =========================================================================
-// B-15: Dotted VLESS encryption/decryption string validates ticketSecs <= 65535,
-//       total delayAfter.maxMs <= 30000, and uses closed_ticket_range = true
+// Validate dotted VLESS encryption and decryption settings. Require ticketSecs <= 65535,
+// total delayAfter.maxMs <= 30000, and closed_ticket_range = true.
 // =========================================================================
 
 #[test]
-fn b15_vless_dotted_encryption_bounds_and_closed_ticket_range() {
+fn vless_dotted_encryption_bounds_and_closed_ticket_range() {
     let key = "oN2g2u4V6B8d0F2h4J6l8N0p2R4t6V8x0Z2b4D6f8H0";
 
     // Negative 1: ticketSecs > 65535 rejected on dotted string.
@@ -1450,7 +1450,7 @@ fn b15_vless_dotted_encryption_bounds_and_closed_ticket_range() {
 }
 
 // =========================================================================
-// B-19: sniRouter static ECH public_name conflict and inner-name warnings
+// sniRouter static ECH public_name conflict and inner-name warnings
 // =========================================================================
 
 #[test]
@@ -1458,7 +1458,7 @@ fn b15_vless_dotted_encryption_bounds_and_closed_ticket_range() {
     clippy::too_many_lines,
     reason = "covers sniRouter ECH shared public_name, conflicting target, inner-name warning, and clean cases"
 )]
-fn b19_sni_router_ech_public_name_conflict_and_inner_name_warnings() {
+fn sni_router_ech_public_name_conflict_and_inner_name_warnings() {
     let ech_a = ech_server_keys_pem("ech-outer.example");
     let ech_b = ech_server_keys_pem("ech-other.example");
 
@@ -1601,12 +1601,12 @@ fn b19_sni_router_ech_public_name_conflict_and_inner_name_warnings() {
 }
 
 // =========================================================================
-// B-23: FreeBSD TUN escapeRoutingTable treats omitted default as 1 and
-//       validates multi-TUN agreement even when defaults.routingTable is None
+// FreeBSD TUN defaults escapeRoutingTable to 1 and checks that all TUNs agree
+// even if defaults.routingTable is absent.
 // =========================================================================
 
 #[test]
-fn b23_freebsd_escape_routing_table_default_one_and_multi_tun_agreement() {
+fn freebsd_escape_routing_table_default_one_and_multi_tun_agreement() {
     // Negative 1: omitted platform.freebsd (defaults to 1) conflicts with defaults.outbound.routingTable = 2.
     let conflict_default = json!({
         "general": {
@@ -1710,12 +1710,12 @@ fn b23_freebsd_escape_routing_table_default_one_and_multi_tun_agreement() {
 }
 
 // =========================================================================
-// B-24: SOCKS/Mixed versions without "5" warns on udpAdvertiseAddress/udpPort,
-//       and native UDP ASSOCIATE with TLS/unixPath/PROXY emits security warning
+// Without SOCKS5, SOCKS and Mixed warn about udpAdvertiseAddress and udpPort.
+// Native UDP ASSOCIATE with TLS, unixPath or PROXY triggers a security warning.
 // =========================================================================
 
 #[test]
-fn b24_socks_mixed_non_v5_udp_warnings_and_udp_associate_topology_warning() {
+fn socks_mixed_non_v5_udp_warnings_and_udp_associate_topology_warning() {
     // 1. Positive (with warning): socks & mixed with versions: ["4"] + udpAdvertiseAddress/udpPort
     //    succeed with warnings (NOT hard errors!).
     let non_v5_warn = base_doc(
@@ -1799,11 +1799,11 @@ fn b24_socks_mixed_non_v5_udp_warnings_and_udp_associate_topology_warning() {
 }
 
 // =========================================================================
-// B-29: ech.outerAlpn rejects > 16 entries and > 255 byte tokens
+// ech.outerAlpn rejects more than 16 entries or tokens longer than 255 bytes
 // =========================================================================
 
 #[test]
-fn b29_ech_outer_alpn_bounds_enforced() {
+fn ech_outer_alpn_bounds_enforced() {
     let ech_cfg = ech_config_list_b64("outer.example");
 
     // Negative 1: 17 entries rejected.
@@ -1871,11 +1871,11 @@ fn b29_ech_outer_alpn_bounds_enforced() {
 }
 
 // =========================================================================
-// C-03: tcpFastOpenQueueLength warns when effective tcpFastOpen is not true
+// tcpFastOpenQueueLength warns when effective tcpFastOpen is not true
 // =========================================================================
 
 #[test]
-fn c03_tfo_queue_length_warns_when_tfo_omitted_and_stays_silent_when_inherited_true() {
+fn tfo_queue_length_warns_when_tfo_omitted_and_stays_silent_when_inherited_true() {
     // 1. Omitted tcpFastOpen + explicit tcpFastOpenQueueLength -> emits warning.
     let omitted_tfo = base_doc(
         json!([{
@@ -1914,11 +1914,11 @@ fn c03_tfo_queue_length_warns_when_tfo_omitted_and_stays_silent_when_inherited_t
 }
 
 // =========================================================================
-// C-04: REALITY relative ./ and ../ Unix paths + mldsa65Seed == privateKey
+// REALITY relative ./ and ../ Unix paths + mldsa65Seed == privateKey
 // =========================================================================
 
 #[test]
-fn c04_reality_relative_unix_dest_and_mldsa65_seed_private_key_collision() {
+fn reality_relative_unix_dest_and_mldsa65_seed_private_key_collision() {
     // Positive: ./ and ../ relative paths in REALITY server dest are recognized as Unix sockets.
     let rel_dest = base_doc(
         json!([{
@@ -1995,11 +1995,11 @@ fn c04_reality_relative_unix_dest_and_mldsa65_seed_private_key_collision() {
 }
 
 // =========================================================================
-// C-05: Explicit JSON null on forbidden transport/multiplex/security rejected
+// Reject explicit JSON null for forbidden transport, multiplex and security fields
 // =========================================================================
 
 #[test]
-fn c05_explicit_null_on_forbidden_transport_multiplex_security_rejected() {
+fn explicit_null_on_forbidden_transport_multiplex_security_rejected() {
     let cases = [
         json!({"tag": "h", "protocol": "http", "listen": {"address": "127.0.0.1", "port": 29201}, "transport": null}),
         json!({"tag": "s", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": 29202}, "multiplex": null}),
@@ -2050,12 +2050,12 @@ fn c05_explicit_null_on_forbidden_transport_multiplex_security_rejected() {
 }
 
 // =========================================================================
-// C-06: mixed inbound >255B password allowed when versions excludes "5",
-//       rejected when versions includes "5"
+// Mixed inbounds accept passwords longer than 255 bytes when versions excludes "5"
+// but reject them when versions includes "5".
 // =========================================================================
 
 #[test]
-fn c06_mixed_overlong_password_only_errors_when_socks5_enabled() {
+fn mixed_overlong_password_only_errors_when_socks5_enabled() {
     let long_pw = "p".repeat(300);
 
     // Positive: mixed with versions: ["4"] (HTTP Basic + SOCKS4 only) allows >255B password.
@@ -2095,8 +2095,8 @@ fn c06_mixed_overlong_password_only_errors_when_socks5_enabled() {
 }
 
 // =========================================================================
-// C-10 (config): Outbound L17-01 plaintext warnings differentiate direct vs
-//                protected detour vs exposed detour/group
+// Plaintext outbound warnings distinguish direct traffic from detours
+// and distinguish protected detours from exposed detours or groups.
 // =========================================================================
 
 #[test]
@@ -2104,7 +2104,7 @@ fn c06_mixed_overlong_password_only_errors_when_socks5_enabled() {
     clippy::too_many_lines,
     reason = "covers direct, TLS-detoured, plaintext-detoured, and group-detoured plaintext-exposure warning cases"
 )]
-fn c10_outbound_plaintext_l17_warnings_differentiate_detour_protection() {
+fn outbound_plaintext_warnings_differentiate_detour_protection() {
     // 1. Plaintext VLESS outbound via TLS-protected detour: first hop protected, final hop exposed.
     let via_tls = base_doc(
         min_socks_inbound(29221),
@@ -2199,7 +2199,7 @@ fn c10_outbound_plaintext_l17_warnings_differentiate_detour_protection() {
         plan_grp.warnings()
     );
 
-    // 4. Direct plaintext outbound (no detour) still emits standard direct L17-01 warning.
+    // 4. Direct plaintext outbounds without a detour still trigger the standard exposure warning.
     let direct_plain = base_doc(
         min_socks_inbound(29224),
         json!([{

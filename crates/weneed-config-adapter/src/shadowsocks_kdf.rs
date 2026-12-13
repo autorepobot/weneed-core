@@ -12,7 +12,7 @@
 use base64ct::{Base64, Base64Unpadded, Encoding};
 use zeroize::{Zeroize, Zeroizing};
 
-/// Domain-separated `accountId` (`L04-03`):
+/// Domain-separated `accountId`:
 /// `shadowsocks:<SHA256("weneed-account-id:shadowsocks:" || canonicalKeyBytes)_hex_12>`.
 #[must_use]
 pub fn shadowsocks_account_id(canonical_key_bytes: &[u8]) -> Box<str> {

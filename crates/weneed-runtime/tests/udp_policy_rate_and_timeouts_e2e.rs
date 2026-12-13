@@ -10,7 +10,7 @@
 ))]
 
 //! UDP policy rate-limit and timeout regression tests:
-//! Verifies `general.connectionPolicy` full UDP `rateLimit` (`L09-05`, drop without refreshing NAT
+//! Verifies `general.connectionPolicy` full UDP `rateLimit` (drop without refreshing NAT
 //! idle), `udpIdleTimeoutSecs` (including 5-level precedence, outbound `minNonZero` tightening,
 //! outbound `0` never relaxing non-zero inbound, TUN default `300s` & explicit `0` unlimited),
 //! Hy2/TUIC inherited vs explicit `udpIdleTimeoutSecs`, and TUN TCP inbound `policy`.
@@ -263,7 +263,7 @@ fn recv_vless_udp_frame(s: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
     clippy::too_many_lines,
     reason = "end-to-end fixture validates SOCKS5 UDP ASSOCIATE and sing-UoT rateLimit and udpIdleTimeoutSecs together"
 )]
-fn g07_socks5_udp_associate_and_sing_uot_enforce_rate_limit_and_udp_idle() {
+fn socks5_udp_associate_and_sing_uot_enforce_rate_limit_and_udp_idle() {
     let echo = UdpEchoServer::start();
     let echo_v4 = match echo.addr {
         SocketAddr::V4(v4) => v4,
@@ -350,7 +350,7 @@ fn g07_socks5_udp_associate_and_sing_uot_enforce_rate_limit_and_udp_idle() {
         let (n, _) = client_udp.recv_from(&mut rbuf).unwrap();
         assert_eq!(&rbuf[10..n], b"ping-small");
 
-        // Negative L09-05 ExceedsBurst: 200-byte payload (> 64B burst) MUST be dropped immediately.
+        // ExceedsBurst: immediately drop a 200-byte payload that exceeds the 64B burst.
         let oversized = encode_socks5_udp_v4(echo_v4, &[0xAB; 200]);
         client_udp.send_to(&oversized, relay_addr).unwrap();
         assert!(
@@ -368,7 +368,7 @@ fn g07_socks5_udp_associate_and_sing_uot_enforce_rate_limit_and_udp_idle() {
 
     // 2. SOCKS5 sing-UoT v2 connected: inbound policy udpIdleTimeoutSecs=0 (unlimited), outbound
     //    policy udpIdleTimeoutSecs=1s -> minNonZero tightens to 1s. Sending rate-dropped >burst
-    //    packets MUST NOT refresh the 1s idle timeout (L09-05)!
+    // packets MUST NOT refresh the 1s idle timeout!
     {
         let mut uot = socks5_connect_domain(
             SocketAddr::from((Ipv4Addr::LOCALHOST, port_uot)),
@@ -421,7 +421,7 @@ fn g07_socks5_udp_associate_and_sing_uot_enforce_rate_limit_and_udp_idle() {
     clippy::similar_names,
     reason = "end-to-end fixture exercises VLESS native UDP, packetAddr, outbound minNonZero tightening, and 0 non-relax"
 )]
-fn g07_vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
+fn vless_udp_packet_addr_and_outbound_min_non_zero_and_zero_non_relax() {
     let echo = UdpEchoServer::start();
     let echo_v4 = match echo.addr {
         SocketAddr::V4(v4) => v4,
@@ -586,7 +586,7 @@ fn encode_pem(label: &str, der: &[u8]) -> String {
 }
 
 #[test]
-fn g07_hysteria2_and_tuic_explicit_vs_inherited_udp_idle_config_plan() {
+fn hysteria2_and_tuic_explicit_vs_inherited_udp_idle_config_plan() {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert_params = rcgen::CertificateParams::new(vec!["test.local".to_owned()]).unwrap();
     let cert = cert_params.self_signed(&key).unwrap();
@@ -718,7 +718,7 @@ async fn try_recv_udp(link: &mut MemoryPacketIo, wait: Duration) -> Option<UdpDa
     clippy::too_many_lines,
     reason = "end-to-end TUN fixture verifies UDP default 300s, 0 unlimited, rateLimit, outbound minNonZero, and TUN TCP policy"
 )]
-async fn g07_tun_udp_default_300s_zero_unlimited_rate_limit_outbound_min_non_zero_and_tun_tcp_policy() {
+async fn tun_udp_default_300s_zero_unlimited_rate_limit_outbound_min_non_zero_and_tun_tcp_policy() {
     // 1. TunUdpConfig default MUST be 300s (spec default), and 0 (unlimited) MUST pass validate().
     assert_eq!(TunUdpConfig::default().idle_timeout, Duration::from_secs(300));
     let zero_cfg = TunUdpConfig {
@@ -728,7 +728,7 @@ async fn g07_tun_udp_default_300s_zero_unlimited_rate_limit_outbound_min_non_zer
     zero_cfg.validate().unwrap();
 
     // 2. Native TUN with explicit udpTimeoutSecs=0 AND policy udpIdleTimeoutSecs=0 starts cleanly,
-    //    enforces TUN UDP rateLimit (L09-05), tightens UDP idle via outbound minNonZero (1s),
+    // enforces TUN UDP rateLimit, tightens UDP idle via outbound minNonZero (1s),
     //    and enforces TUN TCP inbound policy connIdleTimeoutSecs=1s!
     let echo = UdpEchoServer::start();
     let tcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -970,7 +970,7 @@ fn read_mux_cool_frame(stream: &mut TcpStream) -> io::Result<(u16, u8, Option<Ve
     clippy::similar_names,
     reason = "end-to-end fixture exercises Mux.Cool, sing-mux, VMess, and Shadowsocks UDP policy enforcement"
 )]
-fn g07_mux_cool_sing_mux_vmess_and_shadowsocks_udp_enforce_rate_limit_and_outbound_idle() {
+fn mux_cool_sing_mux_vmess_and_shadowsocks_udp_enforce_rate_limit_and_outbound_idle() {
     let echo = UdpEchoServer::start();
     let echo_v4 = match echo.addr {
         SocketAddr::V4(v4) => v4,

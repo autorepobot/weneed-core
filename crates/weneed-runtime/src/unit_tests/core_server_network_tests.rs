@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! A9 Core-level ownership and configured DNS/platform wiring controls.
+//! Core-level ownership and configured DNS/platform wiring tests.
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -12,7 +12,7 @@ use super::*;
 mod reality_async;
 
 #[test]
-fn a9_configured_builder_without_dns_keeps_the_existing_server_entry() {
+fn configured_builder_without_dns_keeps_the_existing_server_entry() {
     let port = free_port();
     let plan = parse_native_config_json(&plain_server_json(port)).unwrap();
     let platform = server_platform();
@@ -59,7 +59,7 @@ fn domain_request(
 
 
 #[test]
-fn a9_core_configured_hosts_freedom_domain_uses_protection_and_source_bind() {
+fn core_configured_hosts_freedom_domain_uses_protection_and_source_bind() {
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let target_address = target.local_addr().unwrap();
     let target_owner = thread::spawn(move || {
@@ -133,7 +133,7 @@ fn a9_core_configured_hosts_freedom_domain_uses_protection_and_source_bind() {
 }
 
 #[test]
-fn a9_core_policy_denial_prevents_target_accept_after_configured_resolution() {
+fn core_policy_denial_prevents_target_accept_after_configured_resolution() {
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = free_port();
     let counting = CountingPolicy::new(Some(PlatformNetworkPurpose::FreedomTcp));
@@ -272,7 +272,7 @@ impl Drop for HeldDns {
 }
 
 #[test]
-fn a9_core_stop_cancels_configured_dns_and_late_answer_cannot_dial() {
+fn core_stop_cancels_configured_dns_and_late_answer_cannot_dial() {
     let mut dns = HeldDns::new();
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = free_port();
@@ -310,7 +310,7 @@ fn a9_core_stop_cancels_configured_dns_and_late_answer_cannot_dial() {
 }
 
 #[test]
-fn a9_core_reality_startup_uses_configured_dns_before_listener_bind() {
+fn core_reality_startup_uses_configured_dns_before_listener_bind() {
     let mut dns = HeldDns::new();
     let observation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = free_port();

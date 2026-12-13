@@ -360,7 +360,7 @@ pub(super) async fn run_acme_provider_worker(
                 );
             }
             Ok(AcmeOrderOutcome::AlreadyReplaced(replaced_cid)) => {
-                // L06-06: First inspect local/shared storage to see if an updated cert already landed
+                // First inspect local/shared storage to see if an updated cert already landed
                 if let Some((disk_ck, disk_meta)) =
                     load_warm_cert(&acme.plan.data_dir, &fp, Some(&live_reload.ntp_clock()))
                     && disk_meta.ari_cert_id.as_deref() != Some(replaced_cid.as_str())

@@ -17,7 +17,7 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// A resizable capacity shared by the owners of live connections or streams.
 /// `limit == 0` disables admission capping while still accurately tracking `occupied`
-/// so live-reload limit shrinking can enter read-only over-budget transient (`Spec L225`).
+/// so live-reload limit shrinking can enter read-only over-budget transient.
 #[derive(Debug)]
 pub struct ConnectionBudget {
     limit: AtomicU32,
@@ -192,7 +192,7 @@ impl PerIpConnectionBudget {
             < limit
     }
 
-    /// Reserves a slot for `peer_ip` (`None` for Unix domain sockets, which are exempt per Spec L219).
+    /// Reserves a slot for `peer_ip` (`None` for exempt Unix domain sockets).
     /// Always tracks canonical IP occupancy even when `limit == 0` so reload shrinking works without race.
     pub fn reserve(self: &Arc<Self>, peer_ip: Option<IpAddr>) -> Option<PerIpPermit> {
         let Some(ip) = peer_ip else {
@@ -223,7 +223,7 @@ pub struct PerIpPermit {
 }
 
 impl PerIpPermit {
-    /// Atomically migrates a QUIC connection's `maxConnectionsPerIp` slot on validated cross-IP migration (`Spec L236`).
+    /// Atomically migrates a QUIC connection's `maxConnectionsPerIp` slot on validated cross-IP migration.
     pub fn try_migrate_ip(&mut self, new_ip: IpAddr) -> bool {
         let Some(old_ip) = self.ip else {
             return true;
@@ -285,7 +285,7 @@ impl InboundSessionPermit {
     }
 }
 
-/// Canonical per-session UDP destination key (`Spec L223`).
+/// Canonical per-session UDP destination key.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum UdpDestKey {
     Ip(IpAddr, u16),
@@ -323,7 +323,7 @@ impl UdpDestKey {
 
 const UNLIMITED_TRACKED_UDP_DEST_CAP: usize = 8192;
 
-/// Per-UDP-session distinct destination table enforcing `general.limits.maxUdpDestinationsPerSession` (`Spec L223`).
+/// Per-UDP-session distinct destination table enforcing `general.limits.maxUdpDestinationsPerSession`.
 #[derive(Debug)]
 pub struct UdpDestinationTracker {
     budgets: Option<Arc<CoreResourceBudgets>>,
@@ -340,7 +340,7 @@ impl UdpDestinationTracker {
     }
 
     /// Returns `true` if `key` is already active or within the live destination cap.
-    /// Existing mappings remain usable even if live reload shrinks the limit (`Spec L223`).
+    /// Existing mappings remain usable even if live reload shrinks the limit.
     pub fn allow_or_insert(&mut self, key: UdpDestKey) -> bool {
         if self.seen.contains(&key) {
             return true;
@@ -420,7 +420,7 @@ impl CoreResourceBudgets {
         })
     }
 
-    /// Commits new `general.limits` in place after reload validation and startup succeed (`Spec L225`).
+    /// Commits new `general.limits` in place after reload validation and startup succeed.
     pub fn apply_limits(&self, limits: &GeneralLimits) {
         self.inbound_total.set_limit(limits.max_connections);
         self.per_ip.set_limit(limits.max_connections_per_ip);
@@ -464,7 +464,7 @@ impl CoreResourceBudgets {
     }
 
     /// Admits one physical outer inbound transport session (`maxConnections` + `maxInboundConnections` + `maxConnectionsPerIp`).
-    /// Pass `peer_ip = None` for Unix domain sockets (exempt from `maxConnectionsPerIp` per `Spec L219`).
+    /// Pass `peer_ip = None` for Unix domain sockets (exempt from `maxConnectionsPerIp`).
     pub fn admit_outer_inbound(
         &self,
         per_inbound: &Arc<ConnectionBudget>,

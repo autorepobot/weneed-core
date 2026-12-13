@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Milestone D3.1 loopback integration tests: mKCP + TLS, transport.type="http",
+//! Loopback integration tests: mKCP + TLS, transport.type="http",
 //! browser fingerprints with TLS 1.2-1.3 / sessionTickets, and minVersion="1.3" enforcement.
 
 #![cfg(feature = "experimental-vless-raw-async")]

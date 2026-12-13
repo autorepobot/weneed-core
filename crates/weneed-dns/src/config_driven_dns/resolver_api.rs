@@ -439,7 +439,7 @@ impl ConfiguredDnsResolver {
             .map_err(LookupFailure::scoped_resolve_error)
     }
 
-    /// Resolves a domain for remote rule-set bootstrap (`L16-01`): unloaded
+    /// Resolves a domain for remote rule-set bootstrap: unloaded
     /// dynamic rule sets evaluate to `Truth::Unknown`, and any future `fakeIp`
     /// action is skipped on this path.
     ///

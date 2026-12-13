@@ -903,7 +903,7 @@ where
     let mut subs: BTreeMap<u16, InboundSubEntry> = BTreeMap::new();
     let mut sub_tasks = JoinSet::new();
     let per_conn_limit = usize::try_from(ctx.max_streams_per_connection).unwrap_or(usize::MAX);
-    // Spec L835/L848: VLESS Vision account receiving empty `addons.flow == ""` with `Command = 3`
+    // A VLESS Vision account receiving empty `addons.flow == ""` with `Command = 3`
     // is permitted only as single-session XUDP (`SessionID == 0 && TargetNetwork == 0x02`).
     let empty_flow_vision_xudp_only = !ctx.is_vision && !ctx.tcp_relay;
     let mut empty_flow_vision_first_seen = false;

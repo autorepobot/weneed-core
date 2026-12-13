@@ -298,8 +298,8 @@ fn is_dual_browser_alpn(alpn: &[Vec<u8>]) -> bool {
 }
 
 /// Go and Randomized keep the caller's actual ALPN, including raw TLS's empty
-/// default. Frozen browser profiles keep a caller-provided ALPN (spec L1573:
-/// e.g. `["h2"]`; ALPS is then gated by the final ALPN inside rustls) and fall
+/// default. Frozen browser profiles keep a caller-provided ALPN (for
+/// example `["h2"]`, with ALPS gated by the final ALPN inside rustls) and fall
 /// back to their frozen `["h2","http/1.1"]` template only when no ALPN was
 /// configured. The raw/WS HTTP/1.1 adapter narrows the browser dual offer to
 /// `["http/1.1"]`.
@@ -330,12 +330,12 @@ pub fn apply(
 
 /// Applies `ClientHelloProfile` when the configured TLS version range satisfies
 /// the profile's `vendor/rustls` invariants, always with the exact final ALPN
-/// (including an explicit `["h2"]` or `[]` on a browser template, spec L1573,
+/// (including an explicit `["h2"]` or `[]` on a browser template,
 /// whose deviation warning is emitted by the config layer).
 ///
 /// Fails closed (returns `Err`) instead of silently falling back to native
 /// rustls when a frozen browser/Go fingerprint is combined with TLS 1.2-only
-/// (`!supports_tls12_and_13`, spec L1445). `BrowserFingerprint::Randomized`
+/// (`!supports_tls12_and_13`). `BrowserFingerprint::Randomized`
 /// supports TLS 1.2-only and preserves its randomized `ClientHello` profile.
 ///
 /// # Errors

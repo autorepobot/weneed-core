@@ -1743,7 +1743,7 @@ mod dns_inbound_policy_tests {
     }
 
     #[tokio::test]
-    async fn g04_dot_ip_san_uses_socket_local_not_proxy_route_local() {
+    async fn dot_ip_san_uses_socket_local_not_proxy_route_local() {
         let real_socket_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let spoofed_proxy_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
         let (cert_spoof_pem, key_spoof_pem, der_spoof) =
@@ -1799,7 +1799,7 @@ mod dns_inbound_policy_tests {
         clippy::too_many_lines,
         reason = "end-to-end G-04 test verifies listen.netns fail-closed on regular and hostSelection listeners plus loopback start"
     )]
-    fn g04_dns_inbound_listen_netns_fail_closed_and_loopback_ok() {
+    fn dns_inbound_listen_netns_fail_closed_and_loopback_ok() {
         let make_resolver = |cfg: &weneed_config_adapter::CoreConfigPlan| {
             let plan = prepare_dns_plan_with_remote_and_quic_limits(
                 cfg.dns(),

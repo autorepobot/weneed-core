@@ -222,7 +222,7 @@ impl FreedomOutboundPlan {
     }
 }
 
-/// Protocol-specific outbound settings admitted by R6F.
+/// Supported protocol-specific outbound settings.
 #[derive(Debug)]
 pub enum OutboundProtocolPlan {
     Vless(VlessOutboundPlan),
@@ -293,11 +293,11 @@ pub enum InboundProtocolPlan {
     Direct(crate::native::DirectInboundPlan),
     /// Native pre-TLS SNI demultiplexing router inbound settings.
     SniRouter(crate::native::SniRouterInboundPlan),
-    /// Native VLESS reverse bridge inbound settings (`L898-914`).
+    /// Native VLESS reverse bridge inbound settings.
     VlessReverse(crate::native::NativeVlessReverseInboundPlan),
-    /// Native transparent REDIRECT TCP inbound settings (`P:L965-969`).
+    /// Native transparent REDIRECT TCP inbound settings.
     Redirect(crate::native::RedirectInboundPlan),
-    /// Native transparent TPROXY TCP/UDP inbound settings (`P:L970-979`).
+    /// Native transparent TPROXY TCP/UDP inbound settings.
     Tproxy(crate::native::TproxyInboundPlan),
 }
 
@@ -327,7 +327,7 @@ impl InboundProtocolPlan {
     }
 }
 
-/// Optional physical socket binding parameters shared by inbound listeners (`P:L345`).
+/// Optional physical socket binding parameters shared by inbound listeners.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InboundSocketOptions {
     pub bind_interface: Option<Box<str>>,
@@ -364,14 +364,14 @@ impl InboundSocketOptions {
     }
 }
 
-/// One normalized IP/CIDR/range/wildcard filter term in `inbound[].listen[].address` (`Spec L376, L407`).
+/// One normalized IP/CIDR/range/wildcard filter term in `inbound[].listen[].address`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InboundHostSelectionTerm {
     pub interval: IpInterval,
     pub path: Box<str>,
 }
 
-/// Dynamic host-interface IP selection expression for `inbound[].listen[].address` (`Spec L407`).
+/// Dynamic host-interface IP selection expression for `inbound[].listen[].address`.
 #[derive(Clone, Debug)]
 pub struct InboundHostSelectionPlan {
     pub terms: Box<[InboundHostSelectionTerm]>,
@@ -381,7 +381,7 @@ pub struct InboundHostSelectionPlan {
     pub options: InboundSocketOptions,
 }
 
-/// Stream-oriented Unix domain socket endpoint bound by an inbound (`Spec L378-379`).
+/// Stream-oriented Unix domain socket endpoint bound by an inbound.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InboundUnixSocketPlan {
     pub path: Box<str>,
@@ -418,7 +418,7 @@ impl InboundUnixSocketPlan {
     }
 }
 
-/// Validated `inbound[].detour` target binding for in-memory plaintext stream injection (`Spec L366`).
+/// Validated `inbound[].detour` target binding for in-memory plaintext stream injection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InboundDetourPlan {
     pub tag: Box<str>,
@@ -428,7 +428,7 @@ pub struct InboundDetourPlan {
     pub supports_udp: bool,
 }
 
-/// DNS discovery mechanism for dynamic `server.address`/`server.port` resolution (`Spec L1176`).
+/// DNS discovery mechanism for dynamic `server.address`/`server.port` resolution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ServerDiscoveryType {
     /// DNS `SRV` record (`QTYPE = 33`, RFC 2782 priority/weight selection).
@@ -462,7 +462,7 @@ impl ServerDiscoveryType {
     }
 }
 
-/// Which endpoint component(s) `server.discovery` overwrites before physical dialing (`Spec L1176`).
+/// Which endpoint component(s) `server.discovery` overwrites before physical dialing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ServerDiscoveryOverride {
     #[default]
@@ -496,7 +496,7 @@ impl ServerDiscoveryOverride {
     }
 }
 
-/// Validated `outbound[].server.discovery` configuration (`Spec L1176`).
+/// Validated `outbound[].server.discovery` configuration.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ServerDiscoveryPlan {
     pub kind: ServerDiscoveryType,
@@ -504,7 +504,7 @@ pub struct ServerDiscoveryPlan {
     pub override_mode: ServerDiscoveryOverride,
 }
 
-/// Validated outbound remote network or Unix domain socket endpoint (`Spec L1176`).
+/// Validated outbound remote network or Unix domain socket endpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OutboundServerEndpointPlan {
     Tcp {
@@ -562,7 +562,7 @@ impl OutboundServerEndpointPlan {
     }
 }
 
-/// Optional physical socket binding and dial parameters for outbound dials (`P:L1034-1043`).
+/// Optional physical socket binding and dial parameters for outbound dials.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct OutboundDialOptions {
     pub bind_interface: Option<Box<str>>,

@@ -230,7 +230,7 @@ impl Security {
         match self {
             Self::Plain => alpn.is_none(),
             Self::Tls => alpn == Some(b"h2"),
-            // Spec L1589: REALITY mirrors target ALPN; never reject post-auth ALPN mismatch.
+            // REALITY mirrors the target ALPN and accepts a post-auth ALPN mismatch.
             Self::Reality => true,
         }
     }
@@ -1296,7 +1296,7 @@ mod tests {
     use super::Security;
 
     #[test]
-    fn c10_xhttp_h2_security_accepts_alpn_skips_post_auth_rejection_on_reality() {
+    fn xhttp_h2_security_accepts_alpn_skips_post_auth_rejection_on_reality() {
         for (alpn, plain, tls, reality) in [
             (None, true, false, true),
             (Some(b"".as_slice()), false, false, true),

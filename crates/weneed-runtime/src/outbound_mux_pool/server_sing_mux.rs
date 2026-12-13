@@ -1071,14 +1071,14 @@ pub(super) async fn handle_sing_mux_substream(
 }
 
 #[cfg(test)]
-mod w2_sing_mux_audit_tests {
+mod sing_mux_session_tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
     use weneed_config_adapter::{NativeAccountControl, NativeConnectionPolicyPlan};
     use weneed_protocols::connection_policy::PolicyEnforcer;
 
     #[test]
-    fn a15_mux_carrier_does_not_self_lock_at_max_user_connections_one() {
+    fn sing_mux_carrier_avoids_deadlock_with_one_user_connection() {
         let mut policy_cfg = NativeConnectionPolicyPlan::default();
         policy_cfg.global.max_user_connections = 1;
         let enforcer = Arc::new(PolicyEnforcer::new(
@@ -1115,7 +1115,7 @@ mod w2_sing_mux_audit_tests {
     }
 
     #[test]
-    fn b20_forbidden_nested_mux_and_trojan_magic_domains_rejected() {
+    fn forbidden_nested_mux_and_trojan_magic_domains_rejected() {
         // Forbidden across ALL protocols (any port, case-insensitive, trailing-dot normalized).
         for dom in [
             "sp.udp-over-tcp.arpa",

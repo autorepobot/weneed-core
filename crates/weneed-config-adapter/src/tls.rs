@@ -227,7 +227,7 @@ const HTTP1_ALPN: &str = "http/1.1";
 #[cfg(feature = "experimental-h3")]
 const H3_ALPN: &str = "h3";
 
-/// A registered ALPN capability (G-03).
+/// A registered ALPN capability.
 ///
 /// Regular XHTTP TLS always supports H2 and H1. Enabling `experimental-h3`
 /// registers `h3` so the parser can build an H3 outbound skeleton.

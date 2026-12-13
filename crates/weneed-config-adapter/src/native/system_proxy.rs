@@ -39,7 +39,7 @@ pub(super) fn parse_quic(mut obj: JsonObject) -> Result<NativeQuicGeneralPlan, C
     Ok(NativeQuicGeneralPlan { gso, ecn })
 }
 
-/// Validates `general.networkNamespaces` (`L334-348`) for an explicit host OS flag.
+/// Validates `general.networkNamespaces` for an explicit host OS flag.
 ///
 /// # Errors
 /// Returns a [`ConfigError`] if non-empty entries are configured on a non-Linux host,
@@ -132,14 +132,14 @@ pub fn parse_network_namespaces_for_os(
     Ok(tags)
 }
 
-/// Kind of declared `general.networkNamespaces[]` entry (`P:L334-348`).
+/// Kind of declared `general.networkNamespaces[]` entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NativeNetworkNamespaceKind {
     Existing { path: Box<str> },
     Unshare { pid_file: Option<Box<str>> },
 }
 
-/// Validated `general.networkNamespaces[]` entry (`P:L334-348`).
+/// Validated `general.networkNamespaces[]` entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeNetworkNamespacePlan {
     pub tag: Box<str>,
@@ -271,7 +271,7 @@ pub enum NativeSystemProxyTargetKind {
     Socks,
 }
 
-/// Validated `general.systemProxy` runtime plan (`L321-333`, `L06-07`, `L04-06`).
+/// Validated `general.systemProxy` runtime plan.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeSystemProxyPlan {
     inbound_tag: String,

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! C2 non-FIPS send integration controls with public synthetic test material.
+//! Non-FIPS send integration tests with public synthetic test material.
 //! Logged runs may set `WENEED_C2_TEST_DOMAIN`; ordinary tests use deterministic fixtures.
 use aws_lc_rs::aead;
 use rustls::crypto::aws_lc_rs::cipher_suite;

@@ -395,7 +395,7 @@ fn socks5_banner_retry(
 }
 
 #[test]
-fn d5e_direct_outbound_tfo_client_speaks_first_and_server_speaks_first_e2e() {
+fn direct_outbound_tfo_client_speaks_first_and_server_speaks_first_e2e() {
     let dir = TempDirGuard::new("direct");
     let echo = EchoTcpServer::start();
     let banner = BannerTcpServer::start(b"220 D5E-DIRECT-BANNER\r\n", b"QUIT\r\n", b"221 BYE\r\n");
@@ -436,7 +436,7 @@ fn d5e_direct_outbound_tfo_client_speaks_first_and_server_speaks_first_e2e() {
 }
 
 #[test]
-fn d5e_vless_tls_proxy_outbound_tfo_e2e() {
+fn vless_tls_proxy_outbound_tfo_e2e() {
     let dir = TempDirGuard::new("vless-tls");
     let pki = write_loopback_pki(&dir.0, "tfo-tls.loopback.test");
     let echo = EchoTcpServer::start();
@@ -504,7 +504,7 @@ fn d5e_vless_tls_proxy_outbound_tfo_e2e() {
 }
 
 #[test]
-fn d5e_direct_outbound_tfo_multi_ip_happy_eyeballs_races_past_dead_primary() {
+fn direct_outbound_tfo_multi_ip_happy_eyeballs_races_past_dead_primary() {
     let dir = TempDirGuard::new("he-tfo");
     // Reserve an unused port on 127.0.0.1 (dead primary) and bind the live echo server on
     // 127.0.0.2 with that exact port so Happy Eyeballs races [127.0.0.1:port, 127.0.0.2:port].

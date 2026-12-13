@@ -722,7 +722,7 @@ fn query_udp_dns_a(dns_port: u16, domain: &str) -> std::io::Result<Option<Ipv4Ad
     clippy::too_many_lines,
     reason = "E2E test verifies Hysteria 2 Chrome QUIC Parrot across ECDSA, RSA, Ed25519 fail-closed, and rustls fallback"
 )]
-fn d6b_e2e_hysteria2_chrome_parrot_ecdsa_rsa_ed25519_and_disabled() {
+fn e2e_hysteria2_chrome_parrot_ecdsa_rsa_ed25519_and_disabled() {
     let dir = TempDirGuard::new("hy2");
     let echo = EchoTcpServer::start();
 
@@ -936,7 +936,7 @@ fn d6b_e2e_hysteria2_chrome_parrot_ecdsa_rsa_ed25519_and_disabled() {
     clippy::too_many_lines,
     reason = "E2E test verifies TUIC Chrome QUIC Parrot wire format, 0-RTT suppression, Ed25519 fail-closed, and rustls fallback"
 )]
-fn d6b_e2e_tuic_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
+fn e2e_tuic_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
     let dir = TempDirGuard::new("tuic");
     let echo = EchoTcpServer::start();
 
@@ -1063,7 +1063,7 @@ fn d6b_e2e_tuic_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
     clippy::too_many_lines,
     reason = "E2E test verifies both VLESS XHTTP/H3 and VLESS QUIC Chrome QUIC Parrot wire format in one loopback harness"
 )]
-fn d6b_e2e_xhttp_h3_and_vless_quic_chrome_parrot_wire_verified() {
+fn e2e_xhttp_h3_and_vless_quic_chrome_parrot_wire_verified() {
     let dir = TempDirGuard::new("xhttp_h3_quic");
     let echo = EchoTcpServer::start();
     let pki = write_pki(&dir.0, "vless_ec", "vless.d6b.test", &PKCS_ECDSA_P256_SHA256);
@@ -1173,7 +1173,7 @@ fn d6b_e2e_xhttp_h3_and_vless_quic_chrome_parrot_wire_verified() {
     clippy::too_many_lines,
     reason = "E2E test verifies DoQ and DoH3 Chrome QUIC Parrot wire capture, Ed25519 fail-closed, and rustls fallback"
 )]
-fn d6b_e2e_doq_and_doh3_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
+fn e2e_doq_and_doh3_chrome_parrot_wire_verified_and_ed25519_fail_closed() {
     let dir = TempDirGuard::new("dns_quic");
     let pki = write_pki(&dir.0, "dns_ec", "dns.d6b.test", &PKCS_ECDSA_P256_SHA256);
 

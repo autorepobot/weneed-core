@@ -22,7 +22,7 @@ use weneed_routing_core::Network;
 
 use crate::LogRuntime;
 
-/// Spec `L377`: maximum expanded physical sockets per listen group.
+/// Maximum number of physical sockets after expanding one listen group.
 pub const MAX_LISTEN_SOCKETS_PER_GROUP: usize = 1024;
 
 // Include the longest nested fixture name and the trailing NUL in sun_path.
@@ -76,7 +76,7 @@ fn socket_fixture_reserves_space_for_nested_paths_and_nul() {
     assert_eq!(socket_test_path(Path::new(&"測".repeat(32)), name), root.join(name));
 }
 
-/// L15-02 portable Unix socket + parent directory permission check.
+/// Portable permission check for a Unix socket and its parent directory.
 #[must_use]
 pub fn unix_acl_mode_is_safe(
     sock_mode: u32,
@@ -148,7 +148,7 @@ pub fn build_abstract_sun_path(path_str: &str) -> Result<Vec<u8>, InvalidAbstrac
     }
 }
 
-/// Bound filesystem `unixPath` `(dev, ino, owner, mode)` anchor for L15-02 runtime verification.
+/// Bound filesystem `unixPath` `(dev, ino, owner, mode)` anchor for runtime ACL verification.
 #[cfg(unix)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnixAclAnchor {
@@ -163,7 +163,7 @@ pub struct UnixAclAnchor {
 
 #[cfg(unix)]
 impl UnixAclAnchor {
-    /// Synchronously verifies socket inode, UID, mode, and parent directory invariant (`L15-02`).
+    /// Synchronously verifies socket inode, UID, mode, and parent directory invariant.
     #[must_use]
     pub fn verify_runtime(&self, path: &Path) -> bool {
         use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
@@ -214,7 +214,7 @@ pub fn cleanup_owned_unix_path(path: &Path, sdev: u64, sino: u64) {
     }
 }
 
-/// Binds a Unix domain socket listener (filesystem or `@`/`@@` abstract) enforcing `L15-02` ACLs.
+/// Binds a Unix domain socket listener (filesystem or `@`/`@@` abstract) and enforces socket ACLs.
 ///
 /// # Errors
 /// Returns an `io::Error` if the abstract path is invalid, parent/socket ACL checks fail,
@@ -383,7 +383,7 @@ fn to_network_source_tuning(
     is_ipv6: bool,
     is_transparent: bool,
 ) -> SocketTuningOptions<'_> {
-    // Spec L381: omitted `dualStack` defaults to `false` (IPV6_V6ONLY = 1) uniformly across all platforms.
+    // Omitted `dualStack` defaults to `false` (IPV6_V6ONLY = 1) on every platform.
     let ipv6_only = is_ipv6.then_some(!options.dual_stack.unwrap_or(false));
     let tcp_keep_alive = options
         .tcp_keep_alive
@@ -743,7 +743,7 @@ pub type ExpandedListenTarget = (
     InboundSocketOptions,
 );
 
-/// Expands an `InboundHostSelectionPlan` at startup against active non-TUN host interface IPs (`Spec L407-L420`).
+/// Expands an `InboundHostSelectionPlan` at startup against active non-TUN host interface IPs.
 ///
 /// # Errors
 /// Returns an `io::Error` if host interface enumeration fails, a term matches no host IPs,

@@ -328,10 +328,10 @@ impl PreparedDnsPlan {
     }
 }
 
-/// Compiles the bounded R7P configured-DNS profile without starting any resource.
+/// Compiles the bounded configured-DNS profile without starting any resource.
 ///
-/// R7P adds literal `tcp+local` transport while preserving the inherited
-/// R7O/R7N Classic DNS behavior.
+/// The literal `tcp+local` transport preserves the existing
+/// classic DNS behavior.
 ///
 /// # Errors
 ///

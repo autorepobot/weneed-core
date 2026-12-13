@@ -1281,7 +1281,7 @@ fn acme_http01_tls_alpn01_ip_sni_router_ari_and_already_replaced() {
         certs_by_id: std::collections::HashMap<String, String>,
     }
 
-    // Verify L06-05 TlsAlpn01Coordinator mutex serialization
+    // Verify TlsAlpn01Coordinator mutex serialization.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

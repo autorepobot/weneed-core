@@ -6,8 +6,8 @@
 //! `VlessTcpService` code path; this owner only moves that computation onto a
 //! constant number of dedicated workers with bounded queues, an absolute
 //! deadline and whole-server cancellation. Mirrors the proven
-//! `SocksAsyncAuthOwner` shape (design §3.5/§5.3): every worker owns its
-//! receiver outright (no shared receiver, no mutex) — the c13 lesson is that
+//! `SocksAsyncAuthOwner` shape: every worker owns its
+//! receiver outright (no shared receiver, no mutex). For reliable delivery,
 //! the reply path must stay on the exact shape the auth owner already proves
 //! in production.
 
@@ -23,7 +23,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::plain_vless_tcp::{EstablishTarget, PlainVlessTcpServiceError};
 
-// Compile-time proof for the bridge's cross-thread payload (design §3.5):
+// Compile-time proof for the bridge's cross-thread payload:
 // the boxed job and its reply travel between runtime tasks and bridge
 // workers, so both payload types must be Send.
 const _: () = {
@@ -32,7 +32,7 @@ const _: () = {
     assert_send::<EstablishTarget>();
 };
 
-/// Constant bridge worker count (design §3.5: constant thread floor,
+/// Constant bridge worker count (fixed thread floor,
 /// deadline-bound queueing under slow upstreams, `peak_pending_handshakes`
 /// and the bridge queue peak stay observable). With a handshake budget of
 /// one, a single (queue, worker) pair runs; otherwise two pairs split the
@@ -43,7 +43,7 @@ pub const RAW_SERVER_ESTABLISH_WORKERS: usize = 2;
 pub type EstablishJob =
     Box<dyn FnOnce() -> Result<EstablishTarget, PlainVlessTcpServiceError> + Send>;
 
-/// Typed bridge-side establishment outcome (design §4.1 mapping).
+/// Typed bridge-side establishment outcome.
 #[derive(Debug)]
 pub enum RawAsyncEstablishError {
     /// Whole-server cancellation observed before or while queued.
@@ -196,7 +196,7 @@ pub struct RawServerEstablishHandle {
 impl RawServerEstablishHandle {
     /// Submits one establishment job under the session's absolute deadline and
     /// the whole-server cancellation. `deadline: None` keeps the plaintext
-    /// contract (routing/DNS/dial bounded by cancellation only, design §5.2).
+    /// contract (routing/DNS/dial bounded by cancellation only).
     ///
     /// # Errors
     /// Returns cancellation, deadline expiry, bridge unavailability, worker panic,
@@ -257,7 +257,7 @@ impl RawServerEstablishHandle {
 /// releases nothing. Round-robin (not permit availability) is what keeps two
 /// back-to-back jobs on different queues: a worker taking its job frees the
 /// slot at once, so availability alone would bounce every job onto queue 0
-/// (c16 lesson: both blockers landed on one worker and `active` never
+/// (both blockers landed on one worker and `active` never
 /// reached two).
 async fn reserve_on<'a>(
     senders: &'a [mpsc::Sender<EstablishCommand>],

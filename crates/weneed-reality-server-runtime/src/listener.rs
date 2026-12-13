@@ -229,7 +229,7 @@ impl PendingRealityConnection {
         &self.cancellation
     }
 
-    /// Runs the bounded Stage D handshake from the original accept instant.
+    /// Runs the bounded Reality handshake from the original accept instant.
     ///
     /// # Errors
     ///

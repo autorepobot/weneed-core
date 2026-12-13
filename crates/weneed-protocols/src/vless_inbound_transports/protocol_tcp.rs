@@ -1630,7 +1630,7 @@ mod vless_protocol_tcp_edge_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a23_vision_peek_and_carrier_require_wire_sent_user_id_when_route_id_set() {
+    async fn vision_peek_and_carrier_require_wire_sent_user_id_when_route_id_set() {
         let canonical_uuid: [u8; 16] = [
             0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
             0x00, 0x00,
@@ -1712,7 +1712,7 @@ mod vless_protocol_tcp_edge_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a15_vless_mux_policy_watch_cancels_carrier_on_eviction_and_allows_substream() {
+    async fn vless_mux_policy_watch_cancels_carrier_on_eviction_and_allows_substream() {
         let json = r#"{
             "general": {
                 "schema": {"major": 1, "minor": 0},

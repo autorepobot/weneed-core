@@ -1136,7 +1136,7 @@ mod trojan_prepare_edge_tests {
     }
 
     #[test]
-    fn b20_trojan_rejects_packet_addr_and_all_nested_mux_uot_magic_domains() {
+    fn trojan_rejects_packet_addr_and_all_nested_mux_uot_magic_domains() {
         for (host, port) in [
             (b"sp.packet-addr.v2fly.arpa".as_slice(), 0),
             (b"SP.PACKET-ADDR.V2FLY.ARPA.".as_slice(), 443),
@@ -1155,7 +1155,7 @@ mod trojan_prepare_edge_tests {
     }
 
     #[test]
-    fn b20_trojan_allows_normal_domain_and_ip_substream_targets() {
+    fn trojan_allows_normal_domain_and_ip_substream_targets() {
         assert!(!is_forbidden_mux_substream_dest(&trojan_domain_dest(
             b"example.com",
             443

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! gRPC `:authority` fallback precedence at the prepared endpoint boundary (`Spec L1468`/`L1512`).
+//! gRPC `:authority` fallback precedence at the prepared endpoint boundary.
 use super::helpers::grpc_default_authority;
 use serde_json::{Value, json};
 

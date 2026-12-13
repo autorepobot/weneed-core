@@ -824,7 +824,7 @@ async fn idle_cap_stop_join_and_last_pool_reference_have_distinct_exit_evidence(
 }
 
 #[tokio::test]
-async fn g09_grpc_pool_evicts_parent_on_tls_auth_gen_and_not_after_expiry() {
+async fn grpc_pool_evicts_parent_on_tls_auth_gen_and_not_after_expiry() {
     use std::sync::atomic::AtomicU64;
 
     bounded(async {

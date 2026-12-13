@@ -1038,7 +1038,7 @@ fn parse_status_code(path: &str, token: &str) -> Result<u16, ConfigError> {
 }
 
 /// Validates and resolves all `outbound[].group` references, runs global 3-color DFS
-/// cycle detection, and computes transitive `L10-05` `(supports_tcp, supports_udp)` projections.
+/// cycle detection, and computes transitive `(supports_tcp, supports_udp)` projections.
 #[allow(
     clippy::too_many_lines,
     reason = "three-pass group linker resolves member/fallback indices, runs 3-color cycle DFS, and computes transitive capability projections"
@@ -1178,7 +1178,7 @@ pub(super) fn resolve_and_validate_groups(
     }
 
     // Pass 4: Emit gentle startup warning for WireGuard endpoints whose omitted mtu defaults to 1408
-    // over a non-direct dial.detour (B-33).
+    // over a non-direct dial.detour.
     super::wireguard::warn_wireguard_detour_default_mtu(outbounds, warnings);
 
     Ok(())

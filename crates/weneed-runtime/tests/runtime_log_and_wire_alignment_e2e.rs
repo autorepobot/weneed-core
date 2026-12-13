@@ -87,15 +87,15 @@ fn start_sync_core(cfg_json: &str, dir: &Path) -> weneed_runtime::CoreInstance {
 }
 
 #[test]
-fn w3_w4_anytls_empty_client_and_http_407_proxy_realm() {
-    // W3: weneed-anytls-session defaults to empty client and serializes `client=`
+fn anytls_defaults_to_empty_client_and_http_407_uses_proxy_realm() {
+    // AnyTLS defaults to an empty client and serializes `client=`.
     assert_eq!(DEFAULT_CLIENT_VERSION, "");
     let scheme = PaddingScheme::default_scheme().unwrap();
     let encoded = Settings::new(DEFAULT_CLIENT_VERSION, &scheme).unwrap().encode().unwrap();
     let encoded_text = String::from_utf8(encoded).unwrap();
     assert!(encoded_text.contains("\nclient=\n"), "{encoded_text:?}");
 
-    // W4: HTTP & Mixed proxy 407 Proxy-Authenticate uses Basic realm="proxy", charset="UTF-8"
+    // HTTP and Mixed proxy 407 responses use Basic realm="proxy", charset="UTF-8".
     let dir = TempDirGuard::new("w4_407");
     let p_http = free_v4_port();
     let p_mixed = free_v4_port();

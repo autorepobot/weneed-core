@@ -271,7 +271,7 @@ fn invalid_selector_fails_before_dial() {
 }
 
 #[test]
-fn dial_failure_is_not_retried_inside_r3() {
+fn outbound_dispatch_does_not_retry_dial_failures() {
     let resolver = FakeResolver::default();
     let dialer = FakeDialer::with_results([Err(DialError::new("unreachable")), Ok(())]);
 

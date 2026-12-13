@@ -3,7 +3,7 @@
 
 //! Real Core/SOCKS with the VLESS Encryption body through the raw client:
 //! resumable async handshake driver + `EncryptedVlessStream` over the in-memory
-//! facade (A01 freeze). Peer fixtures use the production VLESS inbound codec
+//! facade. Peer fixtures use the production VLESS inbound codec
 //! with real decryption (plaintext, split record-state relay) and the
 //! production `relay_encrypted_tcp` over Reality.
 use crate::*;
@@ -165,7 +165,7 @@ fn encryption_inbound() -> VlessInboundRuntime {
 }
 
 /// Plaintext encryption peer: production inbound codec, then a two-thread
-/// relay over the direction-split encrypted record state (C1/C2 preserved).
+/// relay over the direction-split encrypted record state.
 fn encryption_peer(
     listener: TcpListener,
     target: SocketAddr,
@@ -1316,7 +1316,7 @@ fn raw_core_vision_encryption_direct_cancel_after_upload_eof_is_whole_session_no
     );
 }
 
-/// C3 with Reality and stacked Direct. After upload EOF and `close_notify`,
+/// Reality with stacked Direct. After upload EOF and `close_notify`,
 /// the target waits 1200 ms before replying. Verify exact reply bytes.
 #[test]
 fn raw_core_vision_encryption_direct_reality_upload_eof_delayed_reply_survives_beyond_one_second() {
@@ -1393,7 +1393,7 @@ fn raw_core_vision_encryption_direct_reality_upload_eof_delayed_reply_survives_b
     ));
 }
 
-/// C3 in the reverse direction. After clean download EOF the client waits
+/// Reverse direction. After clean download EOF the client waits
 /// 1200 ms before uploading. Verify exact upload bytes.
 #[test]
 fn raw_core_vision_encryption_direct_reality_download_eof_delayed_upload_survives_beyond_one_second() {
@@ -1447,7 +1447,7 @@ fn raw_core_vision_encryption_direct_reality_download_eof_delayed_upload_survive
     let mut down = Vec::new();
     socket.read_to_end(&mut down).unwrap();
     assert_eq!(down, download);
-    // C2 detects RUST-ENCRYPTED-VISION-RELAY-STARVATION-20260926. The tee measured
+    // Check for encrypted Vision relay starvation. The tee measured
     // download EOF after about 12.5 s with the defect and 2 to 3 s on the healthy
     // path. The 10 s cap separates the regression from handshake and batching costs.
     assert!(

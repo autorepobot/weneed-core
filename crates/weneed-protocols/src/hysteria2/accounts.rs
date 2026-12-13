@@ -23,7 +23,7 @@ use crate::ntp_sync::{NtpClock, system_now_unix_ms};
 
 const MAX_HYSTERIA2_LIVE_ACCOUNTS: usize = 1024;
 
-/// Redacted view of one live `Hysteria 2` inbound account (`L04-03`: never exposes raw password).
+/// Redacted view of one live `Hysteria 2` inbound account. Never exposes the raw password.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hysteria2UserView {
     pub account_id: Box<str>,
@@ -260,7 +260,7 @@ impl Hysteria2InboundRuntime {
         })
     }
 
-    /// Lists all configured live accounts without exposing raw secrets (`L04-03`).
+    /// Lists all configured live accounts without exposing raw secrets.
     #[must_use]
     pub fn list_users(&self) -> Vec<Hysteria2UserView> {
         let state = self
@@ -486,7 +486,7 @@ impl Hysteria2InboundRuntime {
         Ok((view, revoke.then_some(self_id), warnings))
     }
 
-    /// Deletes an existing user and cancels active sessions (`L14-02`).
+    /// Deletes an existing user and cancels active sessions.
     ///
     /// # Errors
     /// Returns [`Hysteria2PatchError`] when not found or deleting the last user without `allow_anonymous`.

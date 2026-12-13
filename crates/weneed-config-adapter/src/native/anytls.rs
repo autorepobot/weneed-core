@@ -57,7 +57,7 @@ pub fn anytls_password_sha256(password: &str) -> [u8; 32] {
     sha256_bytes(password.as_bytes())
 }
 
-/// Derives domain-separated non-credential `AnyTLS` `accountId` (`L04-03`):
+/// Derives domain-separated non-credential `AnyTLS` `accountId`:
 /// `anytls:<SHA256("weneed-account-id:anytls:" + password)_hex_12>`.
 #[must_use]
 pub fn anytls_account_id(password: &str) -> Box<str> {

@@ -26,7 +26,7 @@ pub struct Config {
     pub observation: SocketAddr,
     pub up: usize,
     pub down: usize,
-    /// Body wiring under test: none (plain), vision, or encryption (A01/C/E).
+    /// Body wiring under test: none (plain), vision, or encryption.
     pub body: String,
     /// Client encryption string when body=encryption (apparatus-registered).
     pub encryption: Option<String>,

@@ -685,7 +685,7 @@ pub fn decode_control_message(bytes: &[u8]) -> Result<ControlMessage, ReverseWir
 }
 
 // ---------------------------------------------------------------------------
-// 4-state worker pool ledger & L04-09 layered drain deadlines
+// Four-state worker pool ledger and layered drain deadlines
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

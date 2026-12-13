@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Stage C composition for the experimental Rustls Reality server.
+//! Session composition for the experimental Rustls Reality server.
 //!
 //! This crate owns policy and adaptation. The `weneed-reality-server-flight` crate
 //! remains a policy-free incremental observer, while Rustls remains the sole

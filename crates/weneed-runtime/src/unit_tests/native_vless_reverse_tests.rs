@@ -714,7 +714,7 @@ fn reverse_portal_bridge_e2e_tcp_udp_and_uuid_isolation() {
     }
     assert!(got_udp, "reverse UDP relay failed to echo datagram");
 
-    // 3. L1125 strict forward/reverse UUID wire isolation in BOTH directions.
+    // 3. Check forward/reverse UUID isolation on the wire in both directions.
     let parse_uuid = |s: &str| -> [u8; 16] {
         let hex: String = s.chars().filter(|c| *c != '-').collect();
         let mut out = [0u8; 16];

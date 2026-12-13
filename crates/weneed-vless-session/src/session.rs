@@ -20,7 +20,7 @@ pub struct RequestMetadata {
 }
 
 impl RequestMetadata {
-    /// Creates typed request metadata; R1 validates command/destination shape.
+    /// Creates typed request metadata. The wire codec validates the command and destination.
     #[must_use]
     pub fn new(command: Command, destination: Option<Destination>, addons: HeaderAddons) -> Self {
         Self {

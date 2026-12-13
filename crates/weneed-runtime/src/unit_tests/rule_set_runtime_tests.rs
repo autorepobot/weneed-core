@@ -598,7 +598,7 @@ fn rule_set_conditional_304_respects_final_uri_and_path_digest() {
         .unwrap();
         assert_eq!(second, FetchOutcome::NotModified);
 
-        // Changed final_uri must omit conditional headers (L04-05/L08-01).
+        // Changed final_uri must omit conditional headers.
         let _third = fetch_group(
             group,
             None,
@@ -860,7 +860,7 @@ fn rule_set_safety_reject_retains_deny_and_persists_anchor_across_restart() {
     let snap = mgr.finish();
     assert!(snap.safety_rejects >= 1);
 
-    // L04-04 anchor continuity: persisted deny anchor stays bound to v1 sha inside profile dir; ACL anchor updated to v2 sha.
+    // Check anchor continuity. Keep the deny anchor bound to the v1 hash in the profile directory and update the ACL anchor to v2.
     let store = crate::config_driven_dns::state_store::open(
         plan.rule_sets().unwrap().state.as_ref().unwrap(),
     )
@@ -952,11 +952,11 @@ fn rule_set_local_auto_reload_updates_and_preserves_on_invalid_or_oversized() {
     clippy::too_many_lines,
     reason = "end-to-end CoreHost SOCKS5 remote rule-set routing and unreferenced skip test"
 )]
-fn rule_set_core_host_socks5_routes_via_remote_set_and_skips_unreferenced_l08_04() {
+fn socks5_routes_via_remote_rule_set_and_skips_unreferenced_sets() {
     let dir = TempDirGuard::new("corehost");
     let state_dir = dir.path().join("state");
 
-    // Closed port proves unreferenced remote rule set never blocks cold-start (L08-04).
+    // Closed port proves unreferenced remote rule set never blocks cold-start.
     let dead_port = free_loopback_port();
     let socks_port = free_loopback_port();
 
@@ -1665,7 +1665,7 @@ fn rule_set_remote_empty_and_event_bus_safety_diff_and_tun_encroachment() {
     clippy::too_many_lines,
     reason = "end-to-end G-09 remote ruleSet test verifies tlsAuthGen conditional headers, stale 304 rejection, and mid-flight guard"
 )]
-fn g09_remote_ruleset_tls_auth_gen_conditional_and_inflight_guard() {
+fn remote_ruleset_tls_auth_gen_conditional_and_inflight_guard() {
     use std::sync::atomic::AtomicU64;
     use crate::rule_set_fetcher::fetch_group_with_tls_auth_gen;
 

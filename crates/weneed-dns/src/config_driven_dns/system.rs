@@ -846,7 +846,7 @@ fn build_outcome_from_dbus_records(
     let dnssec_authenticated =
         super::resolved_dbus::dbus_flags_confirm_dnssec_authenticated(dbus_flags);
     // Set RFC 4035 AD bit (0x0020) ONLY when `systemd-resolved` D-Bus flags prove DNSSEC
-    // authentication for a unicast DNS answer (D-5c).
+    // authentication for a unicast DNS answer.
     let wire_flags: u16 = if dnssec_authenticated { 0x81a0 } else { 0x8180 };
     let mut packet = Vec::with_capacity(512);
     packet.extend_from_slice(&0_u16.to_be_bytes());

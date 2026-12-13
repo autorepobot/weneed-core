@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 
-//! Cross-platform TPROXY UDP Adaptive NAT pool wiring and idle-timeout policy helpers (`A-27`).
+//! Cross-platform TPROXY UDP Adaptive NAT pool wiring and idle-timeout policy helpers.
 //!
 //! Shared between Linux `transparent_inbound` runtime and cross-platform unit tests so
 //! EIM/ADM/APDM mapping, EIF/ADF/APDF filtering, `DATA_UNMAPPED` accounting, unlimited
@@ -37,7 +37,7 @@ use crate::tun_udp_outbound::TunUdpDispatcher;
 
 /// Resolves the per-inbound TPROXY UDP NAT session cap from `settings.udpNat.maxSessions`.
 ///
-/// Spec (`L1142`): omitted or `0` (`None`) means no per-inbound cap (governed by global
+/// An omitted or zero limit (`None`) means no per-inbound cap (governed by global
 /// `general.limits.maxUdpSessions`); explicit positive values apply verbatim without a 4096 clamp.
 #[must_use]
 pub const fn effective_tproxy_udp_max_sessions(
@@ -50,7 +50,7 @@ pub const fn effective_tproxy_udp_max_sessions(
 /// explicit inbound override (`tproxy.settings.udpTimeoutSecs`, Level 3).
 ///
 /// When `explicit_udp_timeout_secs` is `None`, `AdaptiveUdpNatPool` tightens `udp_idle_base`
-/// against each matched outbound's `policy.udpIdleTimeoutSecs` via `minNonZero` (Spec `L1142`).
+/// against each matched outbound's `policy.udpIdleTimeoutSecs` via `minNonZero`.
 #[cfg(feature = "tun-tcp")]
 #[allow(
     clippy::option_option,

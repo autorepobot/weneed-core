@@ -1998,7 +1998,7 @@ pub fn probe_linux_userns_state() -> io::Result<LinuxUsernsPrivilegeState> {
     })
 }
 
-/// Enters an unprivileged `CLONE_NEWUSER` sandbox on the single-threaded main thread (`L347`),
+/// Enters an unprivileged `CLONE_NEWUSER` sandbox on the single-threaded main thread,
 /// mapping current UID/GID 1:1 while deliberately **not** calling `CLONE_NEWNET` on the main process.
 ///
 /// # Errors

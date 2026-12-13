@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Pure-safe QUIC Initial packet `ClientHello` capture for multi-key server ECH selection (`B-06`).
+//! Pure-safe QUIC Initial packet `ClientHello` capture for multi-key server ECH selection.
 //!
 //! Decodes RFC 9001 QUIC v1 (`0x00000001`) and RFC 9369 QUIC v2 (`0x6b3343cf`) Initial packets
 //! using `rustls`'s built-in QUIC initial cipher suite, reassembles CRYPTO frames across single- or

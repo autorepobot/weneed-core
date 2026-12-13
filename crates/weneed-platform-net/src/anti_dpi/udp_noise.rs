@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Session-start and idle-reset UDP noise packet generator (`udpNoise`, `Spec L1216`).
+//! Session-start and idle-reset UDP noise packet generator (`udpNoise`).
 
 use std::future::Future;
 use std::io;

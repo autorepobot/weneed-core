@@ -58,7 +58,7 @@ fn wait_snapshot(
 }
 
 #[test]
-fn a9_legacy_cancel_returns_but_original_worker_remains_tracked_until_release() {
+fn legacy_cancel_returns_but_original_worker_remains_tracked_until_release() {
     let pool = Arc::new(LegacyResolutionPool::new(LEGACY_WORKER_LIMIT));
     let (resolver, entered, release) = blocked();
     let cancellation = CancellationToken::new();
@@ -97,7 +97,7 @@ fn a9_legacy_cancel_returns_but_original_worker_remains_tracked_until_release() 
 }
 
 #[test]
-fn a9_legacy_deadline_does_not_relabel_running_os_work_as_finished() {
+fn legacy_deadline_does_not_relabel_running_os_work_as_finished() {
     let pool = Arc::new(LegacyResolutionPool::new(LEGACY_WORKER_LIMIT));
     let (resolver, entered, release) = blocked();
     let caller_pool = Arc::clone(&pool);
@@ -127,7 +127,7 @@ fn a9_legacy_deadline_does_not_relabel_running_os_work_as_finished() {
 }
 
 #[test]
-fn a9_legacy_admission_waits_without_extra_workers_and_recovers_capacity() {
+fn legacy_admission_waits_without_extra_workers_and_recovers_capacity() {
     let pool = Arc::new(LegacyResolutionPool::new(LEGACY_WORKER_LIMIT));
     let mut releases = Vec::new();
     for _ in 0..LEGACY_WORKER_LIMIT {
@@ -188,7 +188,7 @@ fn a9_legacy_admission_waits_without_extra_workers_and_recovers_capacity() {
 }
 
 #[test]
-fn a9_backend_reconstruction_reuses_one_process_admission_registry() {
+fn backend_reconstruction_reuses_one_process_admission_registry() {
     let original = Arc::clone(legacy_pool());
     for _ in 0..32 {
         let backend = ServerResolutionBackend::legacy(Arc::new(ReadyResolver));
@@ -199,7 +199,7 @@ fn a9_backend_reconstruction_reuses_one_process_admission_registry() {
 }
 
 #[test]
-fn a9_legacy_full_admission_can_be_cancelled_without_starting_a_job() {
+fn legacy_full_admission_can_be_cancelled_without_starting_a_job() {
     let pool = Arc::new(LegacyResolutionPool::new(1));
     let (resolver, entered, release) = blocked();
     let first_pool = Arc::clone(&pool);
@@ -251,7 +251,7 @@ fn a9_legacy_full_admission_can_be_cancelled_without_starting_a_job() {
 }
 
 #[test]
-fn a9_legacy_scoped_route_lookup_preserves_injected_resolver() {
+fn legacy_scoped_route_lookup_preserves_injected_resolver() {
     let backend = ServerResolutionBackend::legacy(Arc::new(ReadyResolver));
     let resolver = backend.scoped(Instant::now() + WAIT, &CancellationToken::new());
     assert_eq!(
@@ -268,7 +268,7 @@ fn a9_legacy_scoped_route_lookup_preserves_injected_resolver() {
 }
 
 #[test]
-fn a9_configured_unstarted_slot_is_not_silently_replaced_by_legacy_dns() {
+fn configured_unstarted_slot_is_not_silently_replaced_by_legacy_dns() {
     let backend = ServerResolutionBackend::configured(Arc::new(OnceLock::new()));
     let scoped = backend.scoped(Instant::now() + WAIT, &CancellationToken::new());
     assert!(backend.is_configured());
@@ -282,7 +282,7 @@ fn a9_configured_unstarted_slot_is_not_silently_replaced_by_legacy_dns() {
 }
 
 #[test]
-fn a9_legacy_abandon_counts_completed_unreceived_result_exactly_once() {
+fn legacy_abandon_counts_completed_unreceived_result_exactly_once() {
     let pool = LegacyResolutionPool::new(1);
     let completed = AtomicU8::new(COMPLETED);
     pool.abandon(&completed);
@@ -298,7 +298,7 @@ fn a9_legacy_abandon_counts_completed_unreceived_result_exactly_once() {
 }
 
 #[test]
-fn a9_legacy_published_hard_error_is_not_relabelled_by_later_cancellation() {
+fn legacy_published_hard_error_is_not_relabelled_by_later_cancellation() {
     let pool = LegacyResolutionPool::new(1);
     let state = AtomicU8::new(COMPLETED);
     let cancellation = CancellationToken::new();
@@ -327,7 +327,7 @@ fn a9_legacy_published_hard_error_is_not_relabelled_by_later_cancellation() {
 }
 
 #[tokio::test]
-async fn d2b_detour_domain_preserves_raw_domain_without_touching_local_dns() {
+async fn detour_domain_preserves_raw_domain_without_touching_local_dns() {
     let authority = crate::NetworkAuthority::default();
     let backend = ServerResolutionBackend::configured(Arc::new(OnceLock::new()));
     let resolver = ServerEndpointResolver::new(

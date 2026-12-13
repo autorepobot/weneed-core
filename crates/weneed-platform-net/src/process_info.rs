@@ -136,7 +136,7 @@ pub fn enrich_ingress<'a>(
 
 const HOST_ENV_CACHE_TTL: Duration = Duration::from_secs(1);
 
-/// Host-pushed network attributes overlay (D-3b) for platforms where host shells
+/// Host-pushed network attributes overlay for platforms where host shells
 /// (Android `ConnectivityManager`/`WifiManager`, iOS/macOS `NEPathMonitor`, Windows/Linux
 /// host applications) push authoritative Wi-Fi SSID/BSSID and metered/constrained
 /// status into Core.

@@ -360,7 +360,7 @@ mod http_upgrade_edge_tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     #[test]
-    fn b12_resolved_xff_rewrites_peer_and_emits_unix_error_log_when_untrusted() {
+    fn resolved_xff_rewrites_peer_and_emits_unix_error_log_when_untrusted() {
         let json = r#"{
             "general": {
                 "schema": {"major": 1, "minor": 0}

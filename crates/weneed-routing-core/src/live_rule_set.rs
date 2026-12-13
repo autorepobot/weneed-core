@@ -435,7 +435,7 @@ impl LiveIpSet {
         }
     }
 
-    /// Restores a previously persisted baseline before evaluating cold-start candidates (`L04-04`).
+    /// Restores a previously persisted baseline before evaluating cold-start candidates.
     pub fn seed_persisted_baseline(&self, set: Arc<IpSet>, accepted_hash: [u8; 32]) {
         let LiveIpSetInner::Dynamic(dynamic) = &self.inner else {
             return;

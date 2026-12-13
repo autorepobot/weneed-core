@@ -1091,7 +1091,7 @@ pub(super) fn decode_uuid(text: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// Dynamic VLESS user validation parameters matching native startup validation (`L14-01`).
+/// Dynamic VLESS user validation parameters matching native startup validation.
 pub struct VlessLiveUserInput<'a> {
     pub raw_uuid: &'a str,
     pub name: &'a str,
@@ -1116,7 +1116,7 @@ pub struct VlessLiveUserValidated {
 ///
 /// # Errors
 /// Returns a concise validation error if UUID decoding, 16/14-byte uniqueness, `flow`,
-/// UUID-vs-name namespace isolation (`L787`), time window, or `policy` fails.
+/// UUID-vs-name namespace isolation, time window, or `policy` fails.
 pub fn validate_vless_live_user(
     input: &VlessLiveUserInput<'_>,
     existing_ids: &[[u8; 16]],
@@ -1183,7 +1183,7 @@ pub fn validate_vless_live_user(
     })
 }
 
-/// Validates mutable fields on `PATCH /api/v1/inbounds/{tag}/users/{id}` for VLESS (`L14-01`/`L787`).
+/// Validates mutable fields on `PATCH /api/v1/inbounds/{tag}/users/{id}` for VLESS.
 ///
 /// # Errors
 /// Returns a concise error if `name`, `flow`, `policy`, or `notBefore`/`expiresAt` violates schema rules.

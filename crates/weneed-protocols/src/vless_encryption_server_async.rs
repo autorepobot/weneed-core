@@ -50,7 +50,7 @@ const ENCRYPTED_LENGTH_LEN: usize = 18;
 /// Socket fill buffer for the encrypted read pump; bounded like the client
 /// asset's body fill and the relay direction buffers.
 pub const ENCRYPTED_READ_FILL_BYTES: usize = 16 * 1024;
-/// Header read bounds identical to the plaintext async accept (design §5.6).
+/// Header read bounds identical to the plaintext async accept.
 pub const HEADER_READ_BOUND_BYTES: usize = 4 * 1024;
 const HEADER_READ_CHUNK_BYTES: usize = 1024;
 
@@ -93,7 +93,7 @@ fn io_failure(error: io::Error) -> ServerEncryptionHandshakeError {
 }
 
 /// Supervised exact read: every wait is cancellation/deadline aware with the
-/// accept-anchored budget shared by the whole handshake (sync §3.3 parity).
+/// accept-anchored budget shared by the whole handshake.
 async fn read_exact_supervised<IO: AsyncRead + Unpin>(
     io: &mut IO,
     out: &mut [u8],
@@ -223,7 +223,7 @@ where
     let relay_len = runtime
         .iv_and_relays_len()
         .map_err(ServerEncryptionHandshakeError::Handshake)?;
-    // R2: connection-temporary handshake reads registered at actual capacity.
+    // Register temporary handshake reads at actual capacity.
     let mut handshake_lease = EncryptionBufferLease::new(buffers, EncryptionBufferKind::Handshake);
     let mut iv_and_relays = Zeroizing::new(vec![0_u8; relay_len]);
     handshake_lease.set(0, iv_and_relays.capacity());
@@ -236,7 +236,7 @@ where
     let mut next = Zeroizing::new(vec![0_u8; prelude.next_ciphertext_len()]);
     handshake_lease.set(0, iv_and_relays.capacity() + next.capacity());
     read_exact_supervised(io, &mut next, deadline, cancellation).await?;
-    // R1: the ticket expiry sample is taken where the input completes,
+    // Sample ticket expiry where the input completes,
     // before the ticket-store lock, exactly like the pre-batch sync engine.
     let now = runtime.now_seconds();
     let mut random = SystemRandom::new();
@@ -307,7 +307,7 @@ pub struct EncryptedServerReader<R> {
     direct_read_committed: bool,
 }
 
-/// Session-lifetime buffer leases of the encrypted read half (R2): the fill
+/// Session-lifetime buffer leases of the encrypted read half: the fill
 /// buffer, the ciphertext facade queue and the record-codec state, each at
 /// actual capacity, zeroed exactly when the half drops.
 struct ReaderRegistration {
@@ -335,7 +335,7 @@ impl ReaderRegistration {
     }
 }
 
-/// Session-lifetime buffer leases of the encrypted write half (R2).
+/// Session-lifetime buffer leases of the encrypted write half.
 struct WriterRegistration {
     facade: EncryptionBufferLease,
     codec: EncryptionBufferLease,
@@ -381,7 +381,7 @@ impl<R: AsyncRead + Unpin> EncryptedServerReader<R> {
     }
 
     /// Publishes the actual facade queue and codec state capacities after
-    /// every codec-driving step (R2: session-lifetime owners).
+    /// every codec-driving step (session-lifetime owners).
     fn refresh_registration(&mut self) {
         let (bytes, capacity) = {
             let queue = self.codec.get_mut();
@@ -472,7 +472,7 @@ pub struct EncryptedServerWriter<W> {
 
 impl<W> EncryptedServerWriter<W> {
     /// Publishes the actual facade queue and codec state capacities after
-    /// every codec-driving step (R2: session-lifetime owners).
+    /// every codec-driving step (session-lifetime owners).
     fn refresh_registration(&mut self) {
         let (bytes, capacity) = {
             let queue = self.codec.get_mut();
@@ -703,7 +703,7 @@ pub struct DecryptedAccept {
     pub uplink_prefix: Vec<u8>,
     /// The header/uplink-prefix allocation stays registered at actual
     /// capacity until the session owner drops this accept: relay end,
-    /// cancel, or error (R2 owner-lifetime accounting).
+    /// cancel, or error (owner-lifetime accounting).
     header_lease: EncryptionBufferLease,
 }
 

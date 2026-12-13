@@ -705,7 +705,7 @@ impl PreparedTlsClient {
 }
 
 /// Enforces the post-handshake negotiated `TLSv1_3` runtime gate for unencrypted
-/// Vision (`RawBodyKind::Vision`) over TLS (Spec L1596/L1597).
+/// Vision (`RawBodyKind::Vision`) over TLS.
 ///
 /// Even when the underlying TLS client config permitted `Tls12And13` and the
 /// peer negotiated TLS 1.2, unencrypted VLESS/Trojan Vision rejects non-`TLSv1_3`
@@ -798,7 +798,7 @@ mod tests {
     }
 
     #[test]
-    fn a35_enforce_unencrypted_vision_tls13_matrix() {
+    fn enforce_unencrypted_vision_tls13_matrix() {
         let make_facts = |ver: Option<rustls::ProtocolVersion>| {
             let f = RawSessionFacts::new();
             f.update(|s| s.negotiated_tls_version = ver.map(u16::from));
@@ -827,7 +827,7 @@ mod tests {
             .is_ok()
         );
 
-        // Encrypted Vision + outer TLS 1.2 is allowed (Spec L1596), as is Plain + TLS 1.2.
+        // Encrypted Vision + outer TLS 1.2 is allowed, as is Plain + TLS 1.2.
         for body in [RawBodyKind::VisionEncrypted, RawBodyKind::Plain, RawBodyKind::Encrypted] {
             assert!(
                 enforce_unencrypted_vision_tls13(
@@ -851,7 +851,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a35_prepared_tls_client_require_tls13_rejects_tls12_and_accepts_tls13() {
+    async fn prepared_tls_client_require_tls13_rejects_tls12_and_accepts_tls13() {
         for (proto, expect_ok) in [
             (&rustls::version::TLS12, false),
             (&rustls::version::TLS13, true),
@@ -903,7 +903,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a35_unencrypted_vless_vision_endpoint_rejects_tls12_on_begin_and_reverse() {
+    async fn unencrypted_vless_vision_endpoint_rejects_tls12_on_begin_and_reverse() {
         for is_reverse in [false, true] {
             let (server_cfg, tls12_and_13_client) = test_tls_configs(&rustls::version::TLS12);
             let (addr, server_thread) = spawn_single_tls_server(server_cfg);
@@ -976,7 +976,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn d5e_tls_client_tfo_connect_uses_tfo_tls_ktls_probe_and_roundtrips() {
+    async fn tls_client_tfo_connect_uses_tfo_tls_ktls_probe_and_roundtrips() {
         use std::io::Write as _;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 

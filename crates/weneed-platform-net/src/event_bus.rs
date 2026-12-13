@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Bounded ring-buffer event stream (`L07-06`: `bootId`, monotonic `seq`, `minReplaySeq`, `gap` frames).
+//! Bounded ring-buffer event stream with `bootId`, monotonic `seq`, `minReplaySeq`, and `gap` frames.
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
@@ -56,7 +56,7 @@ impl EventBusState {
     }
 }
 
-/// Process-unique, reload-continuous event bus with non-blocking ring eviction (`L07-06`).
+/// Process-unique, reload-continuous event bus with non-blocking ring eviction.
 pub struct EventBus {
     boot_id: Box<str>,
     capacity: usize,
@@ -144,7 +144,7 @@ impl EventBus {
     }
 
     /// Advances `minReplaySeq` on credential/mTLS/ACL epoch rotation so stale sessions
-    /// reconnecting across an authentication change receive `reason: "authChanged"` (`L07-06`).
+    /// reconnecting across an authentication change receive `reason: "authChanged"`.
     pub fn advance_auth_boundary(&self) -> u64 {
         let bound = {
             let mut state = self

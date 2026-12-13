@@ -85,7 +85,7 @@ pub(super) fn parse_canonical_decimal_port(raw: &str, path: &str) -> Result<u16,
     Ok(value)
 }
 
-/// Validated `protocol: "direct"` inbound plan (`L915-932`).
+/// Validated `protocol: "direct"` inbound plan.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DirectInboundPlan {
     override_address: Option<AddressPlan>,

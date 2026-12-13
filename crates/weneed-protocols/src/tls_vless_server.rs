@@ -233,7 +233,7 @@ where
     /// Validates plans and static certificate/key files, then binds once.
     /// Relative material paths are rejected. Rebuild the instance to reload.
     /// The standalone caller owns the cancellation/deadline behavior of its
-    /// injected resolver/dialer; Core uses the A9 scoped network boundary.
+    /// injected resolver/dialer; Core uses the scoped network boundary.
     ///
     /// # Errors
     /// Returns a typed shape, credential, application-service or bind failure.

@@ -666,7 +666,7 @@ mod multi_tun_netns_tests {
         clippy::too_many_lines,
         reason = "A-32 test covers all 9 TUN autoDetectInterface and FreeBSD escape FIB suppression triggers"
     )]
-    fn a32_dial_platform_builder_suppresses_tun_auto_detect_and_escape_fib() {
+    fn dial_platform_builder_suppresses_tun_auto_detect_and_escape_fib() {
         use std::net::{IpAddr, Ipv4Addr};
         use weneed_config_adapter::{NativeBindSourceMode, OutboundDialOptions};
         use weneed_routing_core::{IpPrefix, NetworkSelectionPlan, NetworkSelectionStrategy};

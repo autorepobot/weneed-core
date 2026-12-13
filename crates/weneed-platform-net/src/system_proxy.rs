@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! OS system proxy ownership (`general.systemProxy`), partial rollback, and
-//! external-change preservation (`L04-06`, `L06-07`).
+//! external-change preservation.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ use crate::LogRuntime;
 pub const DEFAULT_WINDOWS_INTERNET_SETTINGS_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
-/// Default LAN & loopback bypass list written when `general.systemProxy.bypass` is omitted (`L331`).
+/// Default LAN & loopback bypass list written when `general.systemProxy.bypass` is omitted.
 pub const DEFAULT_WINDOWS_SYSTEM_PROXY_BYPASS: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;[::1];<local>";
 
 #[cfg(windows)]
@@ -140,7 +140,7 @@ impl WindowsRegistryProxyBackend {
         Self { reg_key }
     }
 
-    /// Creates a backend targeting an explicit registry key (`L04-06` isolated testing).
+    /// Creates a backend targeting an explicit registry key for isolated tests.
     ///
     /// # Errors
     /// Rejects keys outside `HKCU\` or containing whitespace/control characters.
@@ -482,7 +482,7 @@ thread_local! {
 }
 
 /// Scoped guard active during `CoreReloadHost::reload_with` to hand over system-proxy
-/// baseline & ownership across hot reloads without flicker or external-edit loss (`L04-06`).
+/// baseline & ownership across hot reloads without flicker or external-edit loss.
 pub struct SystemProxyHandoffGuard {
     pushed: bool,
     prev: Option<Arc<Mutex<HandoffSlotState>>>,
@@ -556,7 +556,7 @@ fn mark_handoff_candidate_adopted() {
     });
 }
 
-/// Active OS system-proxy transaction guard owned by `CoreOwned` until shutdown (`L04-06`).
+/// Active OS system-proxy transaction guard owned by `CoreOwned` until shutdown.
 pub struct SystemProxyGuard {
     slot: Option<Arc<Mutex<HandoffSlotState>>>,
 }
@@ -623,7 +623,7 @@ impl SystemProxyGuard {
     }
 
     /// Applies `plan` against an explicit [`SystemProxyBackend`] with partial-failure rollback
-    /// and reload baseline preservation (`L04-06`).
+    /// and reload baseline preservation.
     ///
     /// # Errors
     /// Returns an `io::Error` if reading or writing any attribute fails after rolling back
@@ -843,7 +843,7 @@ impl SystemProxyGuard {
     }
 
     /// Restores managed attributes whose current value still matches what this guard wrote,
-    /// preserving any external modifications (`L04-06`).
+    /// preserving any external modifications.
     pub fn restore(&mut self) {
         if let Some(slot) = self.slot.take() {
             restore_slot(&slot);
@@ -1149,7 +1149,7 @@ fn resolved_bypass_list(
     }
 }
 
-/// macOS `networksetup` backend managing all enabled system network services (`L322-333`, `L04-06`).
+/// macOS `networksetup` backend managing all enabled system network services.
 pub struct MacOsNetworkSetupBackend {
     runner: Arc<dyn CommandRunner>,
     services: Vec<String>,

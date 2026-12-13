@@ -501,7 +501,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn b03_parse_trust_ca_cert_dirs_warns_on_subdir_empty_plain_text_and_corrupt_pem() {
+    fn parse_trust_ca_cert_dirs_warns_on_subdir_empty_plain_text_and_corrupt_pem() {
         let uniq = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

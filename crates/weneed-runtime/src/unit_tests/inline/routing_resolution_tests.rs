@@ -1627,7 +1627,7 @@ fn proxy_netns_dns_hijack_and_routing_capture_domain_keys_match_and_isolate() {
     clippy::too_many_lines,
     reason = "end-to-end B-35 test verifying both EventBus auditTag and access log emission for non-ICMP reject(reply) and ICMP hijackDns"
 )]
-fn b35_non_icmp_reject_reply_and_icmp_hijack_dns_emit_rejected_access_log_and_audit_tag() {
+fn non_icmp_reject_reply_and_icmp_hijack_dns_emit_rejected_access_log_and_audit_tag() {
     use weneed_routing_core::ResolveError;
 
     struct NoopResolver;

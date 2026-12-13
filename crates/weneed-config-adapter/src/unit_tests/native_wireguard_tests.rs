@@ -1115,7 +1115,7 @@ fn wireguard_and_tun_stack_matrix_defaults_weneed_allows_smoltcp_and_rejects_ret
         );
     }
 
-    // 2. Symmetric WireGuard endpoints[type="wireguard"].settings.stack (L1724):
+    // 2. Symmetric WireGuard endpoints[type="wireguard"].settings.stack:
     //    omitted / "weneed" -> Weneed, "smoltcp" -> Smoltcp, retired / unknown -> Fail-Closed.
     let make_wg = |stack: Option<&str>| {
         let mut settings = json!({

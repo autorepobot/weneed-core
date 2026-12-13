@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! A9 cancellation and rollback exercised through the new Reality Core owner.
+//! Exercise scoped network cancellation and rollback through the Reality Core owner.
 use super::*;
 
 include!("reality_server_async_network_test_fixtures.rs");

@@ -20,7 +20,7 @@ use crate::simple_tls::serve_standalone_alpn01_connection;
 use super::local_ca::LocalCaProviderState;
 use super::store::DynamicCertSlot;
 
-// ---------- Challenge Registries & L06-05 Serialization ----------
+// ---------- Challenge Registries and Serialization ----------
 
 pub(super) fn normalize_http01_host(raw: &str) -> Option<String> {
     let t = raw.trim();
@@ -103,7 +103,7 @@ type AlpnSlotLocks = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 
 pub struct TlsAlpn01Coordinator {
     active: RwLock<Vec<ActiveAlpn01Challenge>>,
-    /// L06-05 serialization mutexes keyed by `(listener_key, challenge_sni)`.
+    /// Serialization mutexes keyed by `(listener_key, challenge_sni)`.
     slot_locks: Mutex<AlpnSlotLocks>,
 }
 

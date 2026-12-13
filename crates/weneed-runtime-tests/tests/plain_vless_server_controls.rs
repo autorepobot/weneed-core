@@ -783,7 +783,7 @@ fn plain_server_vision_download_eof_delayed_upload_survives_beyond_one_second() 
     let mut down = Vec::new();
     client.read_to_end(&mut down).unwrap();
     assert_eq!(down, b"down");
-    // C2 liveness regression line: the download EOF must arrive promptly; the
+    // Check relay liveness. The download EOF must arrive promptly. The
     // delivered relay keeps this at one poll cycle, never seconds.
     assert!(started.elapsed() <= Duration::from_secs(10));
     thread::sleep(DELAY);

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Native pre-TLS SNI demultiplexing router inbound (`protocol: "sniRouter"`, `L933-947`).
+//! Native pre-TLS SNI demultiplexing router inbound (`protocol: "sniRouter"`).
 
 use std::io;
 use std::net::SocketAddr;

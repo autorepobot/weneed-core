@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Milestone D3.2b (D3-D) loopback integration tests:
+//! REALITY proxy loopback integration tests:
 //! - http / socks / mixed inbound & outbound over REALITY
 //! - vless over ws, httpupgrade, and http (H1 & H2) over REALITY with default ALPN None
 //! - server fallback features: proxyProtocol 1 & 2, fallbackLimits pacing, reality.detour

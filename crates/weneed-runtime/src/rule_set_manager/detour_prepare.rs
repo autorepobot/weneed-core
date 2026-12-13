@@ -789,7 +789,7 @@ fn prepare_wireguard_detour(
     } else if let Some(parent_hub) = env.parent_detour_hub.as_ref() {
         // Core attached a `DetourHub` before `prepare_wireguard_endpoints` registers the
         // canonical runtime. Never spawn an unstarted duplicate WireGuard runtime; delegate
-        // all dials lazily to `parent_hub.wireguard_runtime(&tag)` (`A-01`).
+        // all dials lazily to `parent_hub.wireguard_runtime(&tag)`.
         let ep_plan = source
             .wireguard_endpoint(&wg_plan.tag)
             .unwrap_or(wg_plan);
@@ -1348,7 +1348,7 @@ pub(super) fn prepare_detours_from_source(
 }
 
 #[cfg(all(test, feature = "experimental-vless-raw-async"))]
-mod a01_a09_a32_detour_tests {
+mod detour_runtime_reuse_and_routing_tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::{Duration, Instant};
@@ -1476,7 +1476,7 @@ mod a01_a09_a32_detour_tests {
         clippy::too_many_lines,
         reason = "A-01 test verifies canonical DetourHub reuse across Full, OutboundsOnly, late registration, and fail-closed paths"
     )]
-    async fn a01_detour_prepare_reuses_canonical_wireguard_runtime_and_outbounds_only_hub() {
+    async fn detour_prepare_reuses_canonical_wireguard_runtime_and_outbounds_only_hub() {
         let plan = parse_native_config_json(&wg_config_json(true, true)).unwrap();
         let wg_idx = plan
             .outbounds()
@@ -1592,7 +1592,7 @@ mod a01_a09_a32_detour_tests {
     }
 
     #[test]
-    fn a09_detour_prepare_reuses_live_reload_ntp_clock_offset() {
+    fn detour_prepare_reuses_live_reload_ntp_clock_offset() {
         let cfg = serde_json::json!({
             "general": {
                 "schema": {"major": 1, "minor": 0},
@@ -1638,7 +1638,7 @@ mod a01_a09_a32_detour_tests {
         clippy::too_many_lines,
         reason = "A-32 test covers all 9 TUN autoDetectInterface and FreeBSD escape FIB suppression triggers"
     )]
-    fn a32_detour_dial_env_build_platform_suppresses_tun_auto_detect_and_escape_fib() {
+    fn detour_dial_env_build_platform_suppresses_tun_auto_detect_and_escape_fib() {
         let cfg = serde_json::json!({
             "general": {"schema": {"major": 1, "minor": 0}},
             "inbound": [{

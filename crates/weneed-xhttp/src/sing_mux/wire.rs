@@ -489,7 +489,7 @@ pub struct StreamRequest {
 
 impl StreamRequest {
     /// Returns `true` when `dest` targets a forbidden nested-multiplex, `sing-UoT`,
-    /// `Mux.Cool`, or `packetAddr` magic domain (`B-20`).
+    /// `Mux.Cool`, or `packetAddr` magic domain.
     #[must_use]
     pub fn is_forbidden_substream_dest(dest: &Destination) -> bool {
         let Address::Domain(domain) = &dest.address else {
@@ -504,7 +504,7 @@ impl StreamRequest {
     }
 
     /// Returns `true` when this `sing-mux` substream request targets a forbidden
-    /// nested-multiplex, `sing-UoT`, `Mux.Cool`, or `packetAddr` magic domain (`B-20`).
+    /// nested-multiplex, `sing-UoT`, `Mux.Cool`, or `packetAddr` magic domain.
     #[must_use]
     pub fn is_forbidden_substream_destination(&self) -> bool {
         Self::is_forbidden_substream_dest(&self.destination)
@@ -724,7 +724,7 @@ mod sing_mux_wire_edge_tests {
     }
 
     #[test]
-    fn b20_rejects_nested_mux_uot_and_packet_addr_magic_domains_on_any_port() {
+    fn rejects_nested_mux_uot_and_packet_addr_magic_domains_on_any_port() {
         for (host, port) in [
             ("sp.udp-over-tcp.arpa", 0),
             ("SP.UDP-OVER-TCP.ARPA", 443),
@@ -751,7 +751,7 @@ mod sing_mux_wire_edge_tests {
     }
 
     #[test]
-    fn b20_allows_normal_targets_and_preserves_outer_sing_mux_detection() {
+    fn allows_normal_targets_and_preserves_outer_sing_mux_detection() {
         for dest in [
             domain_dest("example.com", 443),
             domain_dest("mux.example.com", 444),

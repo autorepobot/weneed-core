@@ -11,14 +11,14 @@
 ))]
 
 //! Deterministic offline loopback adaptive UDP NAT test matrix:
-//! - `S01`: Server true Full-Cone EIM port sharing + EIF `DATA_UNMAPPED` unsolicited stranger delivery
-//! - `S02`: Server `EIF` vs `ADF` vs `APDF` filtering matrix through full `CoreInstance`
-//! - `S03`: Server `EIM` vs `ADM` vs `APDM` mapping matrix through full `CoreInstance`
-//! - `S04`: Dual-domain collision onto identical `127.0.0.1:P` -> distinct server egress ports & reverse-order exact domain restoration (zero crosstalk), while non-colliding same-IP diff-port stays EIM
-//! - `S05`: Domain <-> literal IP collision in BOTH orders (`Domain -> Ip` and `Ip -> Domain`)
-//! - `S06`: All 9 proxy UDP inbounds end-to-end (`Trojan`, `Shadowsocks bare UDP & UoT`, `AnyTLS UoT`, `Hysteria 2`, `TUIC v5 native & UoT`, `VLESS PacketAddr & XUDP`, `VMess PacketAddr`, `SOCKS5 UDP ASSOCIATE & UoT`, `Mixed UDP ASSOCIATE & HTTP UoT`) + `general.defaults.inbound.udpNat` inheritance, `{}` reset, explicit `settings.udpNat`, and `maxSessions` cap & release
-//! - `S07`: Server route `setOptions` `udpNat` partial override anti-swallowing while primary `EIM/EIF` bucket stays intact
-//! - `S08`: Concurrent `Barrier(8)` collision burst (8 domains -> 8 distinct egress ports -> reverse replies `7..=0`) + zero-leak teardown & re-admission under `maxSessions: 1`
+//! - Server true Full-Cone EIM port sharing + EIF `DATA_UNMAPPED` unsolicited stranger delivery
+//! - Server `EIF` vs `ADF` vs `APDF` filtering matrix through full `CoreInstance`
+//! - Server `EIM` vs `ADM` vs `APDM` mapping matrix through full `CoreInstance`
+//! - Dual-domain collision onto identical `127.0.0.1:P` -> distinct server egress ports & reverse-order exact domain restoration (zero crosstalk), while non-colliding same-IP diff-port stays EIM
+//! - Domain <-> literal IP collision in BOTH orders (`Domain -> Ip` and `Ip -> Domain`)
+//! - All 9 proxy UDP inbounds end-to-end (`Trojan`, `Shadowsocks bare UDP & UoT`, `AnyTLS UoT`, `Hysteria 2`, `TUIC v5 native & UoT`, `VLESS PacketAddr & XUDP`, `VMess PacketAddr`, `SOCKS5 UDP ASSOCIATE & UoT`, `Mixed UDP ASSOCIATE & HTTP UoT`) + `general.defaults.inbound.udpNat` inheritance, `{}` reset, explicit `settings.udpNat`, and `maxSessions` cap & release
+//! - Server route `setOptions` `udpNat` partial override anti-swallowing while primary `EIM/EIF` bucket stays intact
+//! - Concurrent `Barrier(8)` collision burst (8 domains -> 8 distinct egress ports -> reverse replies `7..=0`) + zero-leak teardown & re-admission under `maxSessions: 1`
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -1353,11 +1353,11 @@ impl MultiTargetClient for VlessXudpClient {
 }
 
 // ===========================================================================
-// S01: Server True Full-Cone EIM + EIF DATA_UNMAPPED
+// Server True Full-Cone EIM + EIF DATA_UNMAPPED
 // ===========================================================================
 
 #[test]
-fn s01_server_eim_full_cone_and_eif_data_unmapped() {
+fn server_full_cone_shares_mappings_and_accepts_unsolicited_datagrams() {
     let dir = TempDirGuard::new("s01");
     let p_trojan = free_tcp_port();
     let p_socks = free_tcp_port();
@@ -1456,11 +1456,11 @@ fn s01_server_eim_full_cone_and_eif_data_unmapped() {
 }
 
 // ===========================================================================
-// S02: Server Filtering Matrix (EIF vs ADF vs APDF)
+// Server Filtering Matrix (EIF vs ADF vs APDF)
 // ===========================================================================
 
 #[test]
-fn s02_server_filtering_matrix_eif_adf_apdf() {
+fn server_udp_filtering_supports_independent_address_and_port_restrictions() {
     let dir = TempDirGuard::new("s02");
     let p_eif = free_tcp_port();
     let p_adf = free_tcp_port();
@@ -1552,11 +1552,11 @@ fn s02_server_filtering_matrix_eif_adf_apdf() {
 }
 
 // ===========================================================================
-// S03: Server Mapping Matrix (EIM vs ADM vs APDM)
+// Server Mapping Matrix (EIM vs ADM vs APDM)
 // ===========================================================================
 
 #[test]
-fn s03_server_mapping_matrix_eim_adm_apdm() {
+fn server_udp_mappings_support_independent_address_and_port_restrictions() {
     let dir = TempDirGuard::new("s03");
     let p_eim = free_tcp_port();
     let p_adm = free_tcp_port();
@@ -1631,11 +1631,11 @@ fn s03_server_mapping_matrix_eim_adm_apdm() {
 }
 
 // ===========================================================================
-// S04: Dual-Domain Collision -> On-Demand Isolation & Reverse-Order Exact Restoration
+// Dual-Domain Collision -> On-Demand Isolation & Reverse-Order Exact Restoration
 // ===========================================================================
 
 #[test]
-fn s04_server_dual_domain_collision_reverse_reply_no_crosstalk() {
+fn server_restores_distinct_domains_when_replies_arrive_in_reverse_order() {
     let dir = TempDirGuard::new("s04");
     let p_trojan = free_tcp_port();
     let p_socks = free_tcp_port();
@@ -1747,11 +1747,11 @@ fn s04_server_dual_domain_collision_reverse_reply_no_crosstalk() {
 }
 
 // ===========================================================================
-// S05: Domain <-> Literal IP Collision in Both Orders
+// Domain <-> Literal IP Collision in Both Orders
 // ===========================================================================
 
 #[test]
-fn s05_server_domain_and_literal_ip_collision_both_orders() {
+fn server_isolates_domain_and_literal_ip_collisions_in_either_order() {
     let dir = TempDirGuard::new("s05");
     let p_socks = free_tcp_port();
     let (shared, shared_addr) = bind_target_udp(Ipv4Addr::LOCALHOST);
@@ -1823,7 +1823,7 @@ fn s05_server_domain_and_literal_ip_collision_both_orders() {
     clippy::too_many_lines,
     reason = "sequential E2E matrix covering all 9 proxy UDP inbounds and udpNat inheritance, reset, and maxSessions cap"
 )]
-fn s06_all_nine_proxy_inbounds_adaptive_udp_nat_and_c227_inheritance() {
+fn all_nine_proxy_inbounds_support_adaptive_udp_nat_and_inherit_defaults() {
     let dir = TempDirGuard::new("s06");
     let pki = LoopbackPki::build(&["w3b.local.test", "127.0.0.1"]);
 
@@ -2320,11 +2320,11 @@ fn s06_all_nine_proxy_inbounds_adaptive_udp_nat_and_c227_inheritance() {
 }
 
 // ===========================================================================
-// S07: Server Route `setOptions` `udpNat` Partial Override Anti-Swallowing
+// Server Route `setOptions` `udpNat` Partial Override Anti-Swallowing
 // ===========================================================================
 
 #[test]
-fn s07_server_route_udp_nat_override_anti_swallowing() {
+fn server_applies_udp_nat_route_overrides_without_reusing_incompatible_mappings() {
     let dir = TempDirGuard::new("s07");
     let p_socks = free_tcp_port();
 
@@ -2412,11 +2412,11 @@ fn s07_server_route_udp_nat_override_anti_swallowing() {
 }
 
 // ===========================================================================
-// S08: Concurrent Barrier(8) Collision Burst & Zero-Leak Teardown
+// Concurrent Barrier(8) Collision Burst & Zero-Leak Teardown
 // ===========================================================================
 
 #[test]
-fn s08_concurrent_barrier8_collision_burst_and_zero_leak_teardown() {
+fn server_isolates_eight_concurrent_udp_collisions_and_releases_session_slots() {
     let dir = TempDirGuard::new("s08");
     let p_socks = free_tcp_port();
     let (shared, shared_addr) = bind_target_udp(Ipv4Addr::LOCALHOST);

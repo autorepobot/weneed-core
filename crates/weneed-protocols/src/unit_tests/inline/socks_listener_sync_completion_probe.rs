@@ -23,7 +23,7 @@ struct State {
     overflow: bool,
 }
 
-// One bounded observed C1 session per prepared Core. No global lookup,
+// Observe one bounded session per prepared Core. No global lookup,
 // credentials, dispatcher replacement, polling loop or extra thread.
 #[derive(Default)]
 pub struct SyncSessionCompletionProbe {

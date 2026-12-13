@@ -989,7 +989,7 @@ fn assert_server_wire_transport_params(
     clippy::too_many_lines,
     reason = "E2E test verifies universal transport.type=quic client/server windows, Chrome Parrot 6M/15M lock, custom init<max, and 3 MiB duplex transfer across VLESS, Trojan, and VMess"
 )]
-fn g24b_e2e_universal_quic_transport_windows_and_3mb_duplex() {
+fn e2e_universal_quic_transport_windows_and_3mb_duplex() {
     let dir = TempDirGuard::new("transport_quic");
     let echo = EchoTcpServer::start();
     let pki = write_ecdsa_pki(&dir.0, "g24b_quic", "g24b-quic.local.test");
@@ -1231,7 +1231,7 @@ fn g24b_e2e_universal_quic_transport_windows_and_3mb_duplex() {
     clippy::too_many_lines,
     reason = "E2E test verifies live DoQ and DoH3 queries plus wire-decrypted client and server TransportParameters with zero VarInt::MAX"
 )]
-fn g24b_e2e_doq_and_doh3_wire_bounded_windows_client_and_server() {
+fn e2e_doq_and_doh3_wire_bounded_windows_client_and_server() {
     let dir = TempDirGuard::new("dns_quic_windows");
     let pki = write_ecdsa_pki(&dir.0, "g24b_dns", "dns.g24b.local.test");
 

@@ -420,7 +420,7 @@ impl WsPlan {
 
         settings.finish()?;
 
-        // Startup HTTP/1.1 wire budget checks (SSoT L563 / L1467).
+        // Startup HTTP/1.1 wire budget checks.
         let encoded_early_len = if max_early_data > 0 {
             (max_early_data as usize * 4).div_ceil(3)
         } else {

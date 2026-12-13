@@ -406,7 +406,7 @@ fn single_stack_ip_strategy_rejects_mismatched_dns_family_pool() {
 }
 
 #[test]
-fn g07_tcp_dispatcher_bind_wait_timeout_honors_global_inbound_and_user_profiles() {
+fn tcp_dispatcher_bind_wait_timeout_honors_global_inbound_and_user_profiles() {
     use crate::socks_session::SocksSessionDispatcher as _;
 
     let plan = weneed_config_adapter::parse_native_config_json(

@@ -474,7 +474,7 @@ impl RawEndpoint {
                 }
                 RawBodyKind::Encrypted | RawBodyKind::VisionEncrypted => {
                     // Resumable encryption handshake on the connected transport,
-                    // then the request header inside encrypted records (A01).
+                    // then the request header inside encrypted records.
                     let vless = self.vless_runtime(&facts)?;
                     let encryption = vless.encryption().ok_or_else(|| {
                         facts.fail(VlessRawFailure::new(

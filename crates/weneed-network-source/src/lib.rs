@@ -1076,7 +1076,7 @@ mod spoof_packet_tests {
     }
 }
 
-/// Pure Darwin `NET_RT_DUMP` routing-table parser and interface media/type classifier (D-5c).
+/// Pure Darwin `NET_RT_DUMP` routing-table parser and interface media/type classifier.
 /// Compiled on macOS/iOS and under `cfg(test)` on all targets so unit tests verify the
 /// binary routing parser and media classifier on Windows hosts too.
 #[cfg(any(target_os = "macos", target_os = "ios", test))]

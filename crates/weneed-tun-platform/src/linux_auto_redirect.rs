@@ -5,7 +5,7 @@
 
 //! Pure Linux TUN `autoRedirect` nftables script and `ip rule` specification builders.
 //!
-//! Authoritative mark semantics (Native JSON spec L206 & L1166):
+//! Mark semantics for native JSON:
 //! - `inputMark` (default `8227`): marks incoming/forwarded packets in `chain prerouting`
 //!   for capture into the TUN routing table (`ip rule fwmark <inputMark> lookup <table>`).
 //! - `outputMark` (default `8228`): **escape mark** applied via `SO_MARK` to Weneed's own

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Registered ordinary TLS Core coverage for the existing A9 network boundary.
+//! TLS Core tests for the scoped network boundary.
 use super::{fixture::*, runtime_api::*};
 use serde_json::{Value, json};
 use std::io::{Read, Write};

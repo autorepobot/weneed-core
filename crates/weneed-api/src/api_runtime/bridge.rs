@@ -244,7 +244,7 @@ struct GenerationLockState {
 }
 
 /// Shared optimistic-concurrency generation & dirty-mutation guard synchronized
-/// across [`ApiControlBridge`] generations and [`crate::CoreReloadHost`] (`L14-01`).
+/// across [`ApiControlBridge`] generations and [`crate::CoreReloadHost`].
 pub struct RuntimeGenerationState {
     state: Mutex<GenerationLockState>,
     config_gen_atomic: AtomicU64,
@@ -371,7 +371,7 @@ impl RuntimeGenerationState {
             .store(has_runtime_mutations, Ordering::Release);
     }
 
-    /// Validates `L14-01` reload preconditions (`expectedConfigGen` and uncommitted runtime mutations).
+    /// Validates reload preconditions (`expectedConfigGen` and uncommitted runtime mutations).
     ///
     /// # Errors
     /// Returns `(current_config_gen, has_runtime_mutations)` when rejected with `409 Conflict`.

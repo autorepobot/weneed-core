@@ -196,7 +196,7 @@ impl ClientEncryptionRuntime {
 
     /// Starts the client handshake as a pure step: ticket-slot read, clock
     /// sample and flight construction, never IO. The raw async driver owns
-    /// all flight writes, gap sleeps and the server-prefix read (A01).
+    /// all flight writes, gap sleeps and the server-prefix read.
     ///
     /// # Errors
     ///
@@ -320,7 +320,7 @@ impl ServerEncryptionRuntime {
     /// Clock sample for the handshake drivers. Each driver takes this once
     /// where the `next` ciphertext finishes reading (the pre-batch sync
     /// position), then passes it into the ticket commit steps; a ticket-lock
-    /// wait afterwards can never move the expiry judgment (review R1).
+    /// wait afterwards can never move the expiry judgment.
     #[must_use]
     pub fn now_seconds(&self) -> u64 {
         self.clock.now_seconds()
@@ -349,7 +349,7 @@ impl ServerEncryptionRuntime {
     /// `now` is the caller's pre-lock sample taken where the `next`
     /// ciphertext finished reading, so the expiry judgment matches the
     /// pre-batch sync engine even when the lock wait crosses the expiry
-    /// moment (review R1).
+    /// moment.
     ///
     /// # Errors
     ///
@@ -373,7 +373,7 @@ impl ServerEncryptionRuntime {
     /// Commits a one-RTT transition with the same lock discipline and the
     /// same caller-supplied pre-lock sample; the granted ticket's
     /// `expires_at = now + seconds` therefore starts where the client input
-    /// completed, exactly like the pre-batch sync engine (review R1).
+    /// completed, exactly like the pre-batch sync engine.
     ///
     /// # Errors
     ///
@@ -424,7 +424,7 @@ impl ServerEncryptionRuntime {
         let mut next = Zeroizing::new(vec![0_u8; prelude.next_ciphertext_len()]);
         stream.read_exact(&mut next)?;
         // Pre-batch position: the expiry sample is taken where the input
-        // completes, before the ticket-store lock (review R1).
+        // completes, before the ticket-store lock.
         let now = self.now_seconds();
         let mut random = SystemRandom::new();
 

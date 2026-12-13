@@ -72,7 +72,7 @@ fn make_include_tags_test_collector() -> Arc<StatsCollector> {
 }
 
 #[test]
-fn include_tags_vless_l04_03_and_online_ips_respect_plan() {
+fn tag_inclusion_vless_account_redaction_and_online_ips_respect_plan() {
     let collector = make_include_tags_test_collector();
 
     let vless_uuid = [0x12u8; 16];

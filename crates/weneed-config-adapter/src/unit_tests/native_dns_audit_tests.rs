@@ -22,7 +22,7 @@ use crate::{
     clippy::too_many_lines,
     reason = "covers full B-01 positive opt-out matrix and negative conflict cases in one table"
 )]
-fn b01_dns_dial_rejects_auto_detect_with_netns_and_allows_default_network_selection_opt_out() {
+fn dns_dial_rejects_auto_detect_with_netns_and_allows_default_network_selection_opt_out() {
     let base_in = json!([{
         "tag": "s",
         "protocol": "socks",
@@ -139,7 +139,7 @@ fn b01_dns_dial_rejects_auto_detect_with_netns_and_allows_default_network_select
     clippy::too_many_lines,
     reason = "verifies A-42 static self-loop matrix across Unix/abstract sockets, netns, sniRouter SNI rules, DoH paths, and dualStack"
 )]
-fn a42_static_self_loop_detects_unix_path_and_discriminates_protocol_sni_and_doh_path() {
+fn static_self_loop_detects_unix_path_and_discriminates_protocol_sni_and_doh_path() {
     let unix_server = |path: &str, netns: Option<&str>| {
         let mut dial = NativeRemoteDnsDialPlan::default();
         dial.outbound.netns = netns.map(Box::<str>::from);
@@ -403,7 +403,7 @@ fn a42_static_self_loop_detects_unix_path_and_discriminates_protocol_sni_and_doh
 }
 
 #[test]
-fn c12_dns_ddr_dead_rule_check_excludes_respond_action() {
+fn dns_ddr_dead_rule_check_excludes_respond_action() {
     // 1. A DDR `respond` rule placed AFTER an unconditional catch-all rule MUST emit
     //    an unreachable dead-rule warning (because DDR pre-gate does not accept `respond`).
     let cfg = json!({

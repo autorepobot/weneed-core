@@ -13,7 +13,7 @@ const MAX_PATH_BYTES: usize = 8 * 1024;
 const MAX_USER_AGENT_BYTES: usize = 1024;
 const DEFAULT_USER_AGENT: &str = "grpc-go/1.68.0";
 
-/// Optional HTTP/2 multi-connection pool configuration for native outbound gRPC (`SSoT:L1503`).
+/// Optional HTTP/2 multi-connection pool configuration for native outbound gRPC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GrpcPoolPlan {
     pub max_connections: u32,

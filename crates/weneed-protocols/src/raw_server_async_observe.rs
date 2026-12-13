@@ -525,7 +525,7 @@ impl RawServerAsyncObserver {
         &self.0
     }
 
-    /// Registration handle for the encrypted-session buffer leases (R2).
+    /// Registration handle for the encrypted-session buffer leases.
     #[must_use]
     pub fn encryption_buffers(&self) -> &Arc<EncryptionServerBufferState> {
         &self.0.encryption_buffers
@@ -1072,7 +1072,7 @@ enum IoOperation {
 
 /// TLS record-boundary tracking fed by the same ciphertext reads that rustls
 /// consumes, so an EOF-time boundary answer is identical to the sync owner's
-/// `TlsRecordBoundary` by construction. Registered deviation D-1: the async
+/// `TlsRecordBoundary` by construction. The async
 /// split hides the adapter's private boundary state, so the raw-read layer
 /// mirrors the 5-byte header/payload length framing (no protocol decisions).
 #[derive(Default)]

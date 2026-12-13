@@ -1279,7 +1279,7 @@ fn multiplex_udp_xudp_and_vision() {
             }
             assert!(got_udp, "Vision + Command::Mux must allow UDP XUDP sub-stream");
 
-            // Per A-24 (spec L835/L846): Vision + Command::Mux receiving a TCP sub-stream
+            // Vision + Command::Mux receiving a TCP sub-stream
             // must immediately disconnect the carrier connection (not keep it alive).
             let p2 = encoder.prepare(&tcp_frame, 0, VisionCommand::Continue).unwrap();
             let write_disconnected = match tls.write_all(p2.bytes()).and_then(|()| tls.flush()) {

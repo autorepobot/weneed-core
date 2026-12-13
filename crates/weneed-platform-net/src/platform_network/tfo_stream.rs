@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Deferred TCP Fast Open (`SYN`-with-data) async stream state machine (`D-5e`).
+//! Deferred TCP Fast Open (`SYN`-with-data) async stream state machine.
 //!
 //! Pure safe Rust (`#![forbid(unsafe_code)]` at crate root); all OS FFI lives inside
 //! `weneed-network-source`.

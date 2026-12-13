@@ -456,7 +456,7 @@ impl<S> fmt::Debug for ConfiguredCoreInstanceBuilder<S> {
 }
 
 #[cfg(all(test, feature = "tun-tcp"))]
-mod a09_tun_ntp_tests {
+mod tun_ntp_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -468,7 +468,7 @@ mod a09_tun_ntp_tests {
     };
 
     #[test]
-    fn a09_tun_plan_installs_live_reload_ntp_clock_and_inherits_synced_offset_on_reload() {
+    fn tun_plan_installs_live_reload_ntp_clock_and_inherits_synced_offset_on_reload() {
         let poll = Duration::from_millis(10);
         let handshake = SocksHandshakePolicy::new(Duration::from_secs(2), poll).unwrap();
         let session = SocksSessionPolicy::new(handshake, Duration::from_secs(3), poll).unwrap();

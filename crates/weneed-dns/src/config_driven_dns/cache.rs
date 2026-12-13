@@ -272,7 +272,7 @@ impl AnswerCache {
         if max_bytes == 0 {
             return self.capacity;
         }
-        // ~1 KiB soft budget per retained DNS answer when `general.limits.maxMemoryBytes` is finite (`Spec L224`).
+        // ~1 KiB soft budget per retained DNS answer when `general.limits.maxMemoryBytes` is finite.
         let mem_cap = usize::try_from((max_bytes / 1024).max(1)).unwrap_or(usize::MAX);
         self.capacity.min(mem_cap)
     }

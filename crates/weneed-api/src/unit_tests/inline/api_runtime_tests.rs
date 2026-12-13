@@ -130,7 +130,7 @@ fn api_security_gates_and_ws_tickets() {
     assert!(store.consume(&ticket, 2, 10, false), "exact binding must succeed once");
     assert!(!store.consume(&ticket, 2, 10, false), "ticket replay must fail");
 
-    // 4. Pre-dispatch Origin, L04-01 CSRF write gate, and L04-02 ?token= rejection.
+    // 4. Check Origin before dispatch, enforce CSRF protection on writes, and reject ?token=.
     let st = test_state(false, Some("0123456789abcdef"), &["https://panel.example"]);
     let mut h_bad_origin = HeaderMap::new();
     h_bad_origin.insert(ORIGIN, "https://attacker.example".parse().unwrap());
@@ -528,12 +528,12 @@ fn clash_compat_live_fields_and_prometheus_metrics_and_unix_acl() {
     let clash_proxies = handlers::render_clash_proxies(&endpoint);
     assert!(clash_proxies.contains("\"direct\""), "{clash_proxies}");
 
-    // L07-01: connections tracking is false -> weneed_active_streams MUST be absent!
+    // Disabled connection tracking must omit weneed_active_streams.
     let metrics = handlers::render_prometheus_metrics(&endpoint);
     assert!(metrics.contains("weneed_up 1"), "{metrics}");
     assert!(!metrics.contains("weneed_active_streams"), "{metrics}");
 
-    // L15-02 ACL mode validator check.
+    // Check Unix socket ACL mode validation.
     assert!(unix_acl_mode_is_safe(0o600, 0o600, true, Some(0o700)));
     assert!(!unix_acl_mode_is_safe(0o666, 0o600, true, Some(0o700)));
     assert!(!unix_acl_mode_is_safe(0o600, 0o600, true, Some(0o777)));
@@ -726,7 +726,7 @@ fn prometheus_active_streams_tracks_live_stream_budget_independently_of_connecti
     clippy::too_many_lines,
     reason = "verifies A-04 outbound group UI hidden/icon serialization across weneedHttp and clashCompat endpoints"
 )]
-fn a04_outbound_group_ui_hidden_and_icon_exposed_in_weneed_and_clash_api() {
+fn outbound_group_ui_hidden_and_icon_exposed_in_weneed_and_clash_api() {
     struct StaticGroups(Vec<crate::OutboundGroupSnapshot>);
 
     impl crate::ApiOutboundGroupController for StaticGroups {
@@ -880,7 +880,7 @@ fn a04_outbound_group_ui_hidden_and_icon_exposed_in_weneed_and_clash_api() {
     clippy::too_many_lines,
     reason = "verifies A-13 live auth revocation across both idle HTTP chunked and WebSocket /logs streams"
 )]
-async fn a13_idle_clash_logs_http_and_ws_streams_disconnect_on_live_auth_gen_revocation() {
+async fn idle_clash_logs_http_and_ws_streams_disconnect_on_live_auth_gen_revocation() {
     for ws_key in [None, Some("dGhlIHNhbXBsZSBub25jZQ==".to_owned())] {
         let cfg = r#"{"general":{"schema":{"major":1,"minor":0},"api":{"enabled":true,"readOnly":true,"protocols":["clashCompat"],"listen":{"address":"127.0.0.1","port":19133}}}}"#;
         let plan = load_core_config_json(cfg).unwrap();

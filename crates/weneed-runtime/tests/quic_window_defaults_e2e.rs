@@ -631,7 +631,7 @@ fn assert_client_initial_windows(
     clippy::too_many_lines,
     reason = "E2E test verifies G-24 client/server window defaults, multi-MB transfer, custom init<max auto-tuning, and Chrome Parrot 6M/15M lock across Hysteria 2, TUIC, and XHTTP/H3"
 )]
-fn g24_e2e_hy2_tuic_xhttp_h3_windows_autotune_and_chrome_lock() {
+fn e2e_hy2_tuic_xhttp_h3_windows_autotune_and_chrome_lock() {
     let dir = TempDirGuard::new("all3");
     let echo = EchoTcpServer::start();
     let pki = write_ecdsa_pki(&dir.0, "g24_ec", "g24.local.test");

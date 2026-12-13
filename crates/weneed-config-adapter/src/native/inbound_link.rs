@@ -465,7 +465,7 @@ pub(super) fn resolve_inbounds_sni_and_detours(
     }
 
     // Propagate abstract Unix (`@` / `@@`) listener constraints across `inbound.detour`
-    // and `sniRouter` edges so listenerless/inner HTTP & DoH targets obey `trustedXForwardedFor` `R12-P1-03`.
+    // and `sniRouter` edges so listenerless/inner HTTP & DoH targets obey `trustedXForwardedFor`.
     let mut rev_inbounds: Vec<Vec<usize>> = vec![Vec::new(); socket_inbounds.len()];
     let mut rev_dns_sni: Vec<Vec<usize>> = vec![Vec::new(); dns_inbounds.len()];
     for (src_idx, inb) in socket_inbounds.iter().enumerate() {

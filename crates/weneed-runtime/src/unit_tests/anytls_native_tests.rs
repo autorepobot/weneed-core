@@ -2088,7 +2088,7 @@ fn anytls_native_group8_redaction_and_inbound_user() {
     s_u.read_exact(&mut out_u).unwrap();
     assert_eq!(&out_u, b"ANON:lo");
 
-    // Verify L04-03 redaction across /inbounds, /inbounds/{tag}/users, /connections, and /stats
+    // Verify credential redaction across /inbounds, /inbounds/{tag}/users, /connections, and /stats
     let (_, inb_body) = http_api_request(api_port, "GET", "/api/v1/inbounds", secret, None);
     let (st_users, users_body) =
         http_api_request(api_port, "GET", "/api/v1/inbounds/a-usr/users", secret, None);

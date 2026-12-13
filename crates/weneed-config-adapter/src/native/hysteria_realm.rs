@@ -50,7 +50,7 @@ pub fn validate_realm_id(raw: &str, path: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Derives domain-separated non-credential Hysteria Realm `accountId` (`L04-03`):
+/// Derives domain-separated non-credential Hysteria Realm `accountId`:
 /// `hysteriaRealm:<SHA256("weneed-account-id:hysteriaRealm:" + token)_hex_12>`.
 #[must_use]
 pub fn hysteria_realm_account_id(token: &str) -> Box<str> {

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! G-24 live loopback protocol-layer tests for unified QUIC window defaults,
+//! Live loopback protocol tests for unified QUIC window defaults,
 //! server-side `init -> max` auto-tuning, XHTTP/H3 inbound/outbound transport wiring,
 //! and Chrome QUIC Parrot fixed `6 MiB / 15 MiB` lock.
 
@@ -191,7 +191,7 @@ pub(super) async fn delayed_loopback(
     clippy::too_many_lines,
     reason = "live loopback test verifies XHTTP/H3 server quinn_config init windows, client defaults, and 4 MiB transfer"
 )]
-async fn g24_xhttp_h3_server_quinn_config_advertises_init_and_completes_multi_mb_transfer() {
+async fn xhttp_h3_server_quinn_config_advertises_init_and_completes_multi_mb_transfer() {
     let pki = make_ecdsa_pki();
     let cfg = serde_json::json!({
         "general": {"schema": {"major": 1, "minor": 0}},
@@ -334,7 +334,7 @@ async fn g24_xhttp_h3_server_quinn_config_advertises_init_and_completes_multi_mb
     clippy::too_many_lines,
     reason = "live loopback test verifies server init->max auto-tuning growth over delayed UDP relay"
 )]
-async fn g24_live_loopback_server_autotune_grows_init_to_max_without_stalling() {
+async fn live_loopback_server_autotune_grows_init_to_max_without_stalling() {
     const INIT_STREAM: u64 = 65_536;
     const MAX_STREAM: u64 = 524_288;
     const INIT_CONN: u64 = 131_072;
@@ -467,7 +467,7 @@ async fn g24_live_loopback_server_autotune_grows_init_to_max_without_stalling() 
     clippy::too_many_lines,
     reason = "live loopback test verifies Chrome QUIC Parrot client locks 6 MiB / 15 MiB fixed even with explicit window overrides"
 )]
-async fn g24_live_loopback_chrome_parrot_client_locks_6m_15m_fixed_even_with_overrides() {
+async fn live_loopback_chrome_parrot_client_locks_6m_15m_fixed_even_with_overrides() {
     const CHROME_STREAM: u64 = 6_291_456;
     const CHROME_CONN: u64 = 15_728_640;
     const TOTAL_BYTES: usize = 2 * 1024 * 1024;
@@ -598,7 +598,7 @@ async fn g24_live_loopback_chrome_parrot_client_locks_6m_15m_fixed_even_with_ove
     clippy::too_many_lines,
     reason = "verifies universal transport.type=quic client/server windows, Chrome Parrot 15 MiB budget cost, custom init<max, and global limits clamping"
 )]
-fn g24b_vless_quic_client_server_windows_chrome_cost_and_limits() {
+fn vless_quic_client_server_windows_chrome_cost_and_limits() {
     use crate::quic_shared::QuicMemoryBudget;
     use crate::vless_quic::{
         DEFAULT_VLESS_QUIC_SEND_WINDOW, client::Client as VlessQuicClient,
@@ -832,7 +832,7 @@ fn g24b_vless_quic_client_server_windows_chrome_cost_and_limits() {
     clippy::too_many_lines,
     reason = "live delayed-UDP test verifies vless_quic server transport_config_with_quic_plan auto-tunes init->max"
 )]
-async fn g24b_vless_quic_live_delayed_udp_server_autotune_init_to_max() {
+async fn vless_quic_live_delayed_udp_server_autotune_init_to_max() {
     use crate::vless_quic::transport_config_with_quic_plan;
 
     const INIT_STREAM: u64 = 65_536;
@@ -975,7 +975,7 @@ async fn g24b_vless_quic_live_delayed_udp_server_autotune_init_to_max() {
     clippy::too_many_lines,
     reason = "verifies PreparedDnsQuic DoQ and DoH3 fixed lightweight windows, Chrome Parrot lock, accurate memory_cost, and global limits clamping"
 )]
-async fn g24b_dns_quic_client_bounded_windows_and_memory_cost() {
+async fn dns_quic_client_bounded_windows_and_memory_cost() {
     use crate::quic_shared::QuicMemoryBudget;
     use crate::vless_quic::client::PreparedDnsQuic;
     use weneed_config_adapter::{

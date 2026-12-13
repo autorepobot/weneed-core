@@ -1455,7 +1455,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a29_bridge_idle_worker_closes_immediately_on_drain_frame() {
+    async fn bridge_idle_worker_closes_immediately_on_drain_frame() {
         let pool = test_bridge_pool(30);
         let worker_id = pool.0.ledger.lock().unwrap().register_connecting();
         let (bridge_io, mut peer_io) = tokio::io::duplex(64 * 1024);
@@ -1517,7 +1517,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a29_bridge_runtime_drain_enforces_hard_deadline_and_reaps_when_idle() {
+    async fn bridge_runtime_drain_enforces_hard_deadline_and_reaps_when_idle() {
         // Sub-case A: finite drainTimeoutSecs == 1 forces close even with an active substream.
         let pool = test_bridge_pool(1);
         let worker_id = pool.0.ledger.lock().unwrap().register_connecting();

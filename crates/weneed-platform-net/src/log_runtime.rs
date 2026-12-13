@@ -1542,7 +1542,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "G-23 test verifies text/json matchedAsn output, None omission, newline sanitization, and disabled channel"
     )]
-    fn g23_access_log_outputs_matched_asn_in_text_and_json_formats() {
+    fn access_log_outputs_matched_asn_in_text_and_json_formats() {
         let uniq = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

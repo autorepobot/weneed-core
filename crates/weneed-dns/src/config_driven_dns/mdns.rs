@@ -869,7 +869,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a44_mdns_dial_platform_binds_each_configured_interface_independently() {
+    fn mdns_dial_platform_binds_each_configured_interface_independently() {
         let base_platform = PlatformNetwork::new(
             std::sync::Arc::new(crate::AllowAllSocketPolicy),
             crate::PlatformNetworkCoverage::all(),
@@ -893,7 +893,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a44_mdns_fanout_succeeds_from_second_interface_when_first_fails_or_is_empty() {
+    async fn mdns_fanout_succeeds_from_second_interface_when_first_fails_or_is_empty() {
         let expected_ip: IpAddr = "192.0.2.44".parse().unwrap();
         let f_fail: std::pin::Pin<Box<dyn std::future::Future<Output = LookupOutcome> + Send>> =
             Box::pin(async { LookupOutcome::failure(LookupFailure::Network) });

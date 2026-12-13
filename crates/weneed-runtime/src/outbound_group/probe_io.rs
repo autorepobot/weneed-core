@@ -370,7 +370,7 @@ pub(super) async fn run_http_probe(
         return Ok(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     }
 
-    // L07-05 unifiedDelay: single timeoutSecs total budget, 2 sequential HTTP/1.1 requests.
+    // unifiedDelay shares a single timeoutSecs budget across two sequential HTTP/1.1 requests.
     let t1 = Instant::now();
     let req1 = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {user_agent}\r\nConnection: keep-alive\r\n\r\n",
@@ -544,7 +544,7 @@ pub(super) async fn read_http_head(
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad status"))?;
         if (100..=199).contains(&status) {
-            // Spec L1635: skip interim 1xx headers and evaluate the first non-1xx final response.
+            // Skip interim 1xx headers and evaluate the first non-1xx final response.
             buf.drain(..header_end);
             interim_count += 1;
             if interim_count > MAX_INTERIM_RESPONSES {

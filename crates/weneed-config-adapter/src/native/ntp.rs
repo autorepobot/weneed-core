@@ -79,7 +79,7 @@ impl PendingNtp {
                     "NTP detour outbound does not support UDP relay",
                 ));
             }
-            // L08-02: warn when NTP detour relies on TLS/REALITY (including QUIC TLS protocols
+            // Warn when an NTP detour relies on TLS/REALITY (including QUIC TLS protocols
             // such as Hysteria 2 and TUIC) before clock synchronization.
             let reachable = super::group::collect_reachable_outbounds(idx, outbounds);
             let uses_tls_or_reality = reachable.iter().any(|&member_idx| {
@@ -260,7 +260,7 @@ mod tests {
     use crate::parse_native_config_json;
 
     #[test]
-    fn b04_ntp_warns_for_hysteria2_and_tuic_detours_and_ignores_stale_refs_when_disabled() {
+    fn ntp_warns_for_hysteria2_and_tuic_detours_and_ignores_stale_refs_when_disabled() {
         let base_in = json!([{
             "tag": "s",
             "protocol": "socks",
@@ -295,7 +295,7 @@ mod tests {
             disabled_plan.warnings()
         );
 
-        // 2. Enabled NTP detoured through Hysteria 2 must emit L08-02 high-severity TLS/REALITY warning.
+        // 2. NTP detoured through Hysteria 2 must trigger a high-severity TLS/REALITY warning.
         let hy2_cfg = json!({
             "general": {
                 "schema": {"major": 1, "minor": 0},
@@ -324,7 +324,7 @@ mod tests {
             hy2_plan.warnings()
         );
 
-        // 3. Enabled NTP detoured through TUIC (via selector group too) must emit L08-02 warning.
+        // 3. NTP detoured through TUIC must trigger the same warning, including via a selector.
         let tuic_cfg = json!({
             "general": {
                 "schema": {"major": 1, "minor": 0},

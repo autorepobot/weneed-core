@@ -262,7 +262,7 @@ fn assert_drained(snapshot: &RawServerAsyncSnapshot) {
     assert_eq!(snapshot.dispatch_failures, 0);
     assert_eq!(snapshot.relay_failures, 0);
 }
-/// R2: every Encryption buffer registration returns to zero once the
+/// Every Encryption buffer registration returns to zero once the
 /// session owners drop — cancel, error and clean-stop paths alike.
 fn assert_encryption_buffers_recycled(snapshot: &RawServerAsyncSnapshot) {
     let buffers = &snapshot.encryption_buffers;
@@ -352,7 +352,7 @@ fn server_encryption(xor: &str) -> ServerEncryptionRuntime {
 }
 
 /// Server runtime with an explicit ticket-lifetime window (`3-3` gives a
-/// deterministic three-second grant), used by the R1 clock-sample boundary tests.
+/// deterministic three-second grant), used by the clock-sample boundary tests.
 fn server_encryption_with_window(xor: &str, min_secs: u64, max_secs: u64) -> ServerEncryptionRuntime {
     let decryption = serde_json::json!({
         "scheme": "mlkem768x25519plus",
@@ -1375,7 +1375,7 @@ fn accept_decrypted_requires_encryption_configured_inbound() {
     assert!(found_invalid_input, "the typed InvalidInput must be preserved: {message}");
 }
 
-/// R1 (independent review): the ticket expiry judgment uses the clock sample
+/// Ticket expiry uses the clock sample
 /// taken where the `next` ciphertext finishes reading (pre-lock). Holding
 /// the ticket lock across the three-second expiry must not turn a
 /// resumption that was valid at input time into an `ExpiredTicket` rejection.
@@ -1429,7 +1429,7 @@ fn encrypted_sync_ticket_expiry_uses_pre_lock_sample() {
     client_thread.join().unwrap();
 }
 
-/// R1 (independent review): same boundary through the async driver on the
+/// Exercise the same expiry boundary through the async driver on the
 /// shared runtime — the sample is taken after the supervised `next` read,
 /// before the ticket-store lock.
 #[test]
@@ -1490,7 +1490,7 @@ fn encrypted_async_ticket_expiry_uses_pre_lock_sample() {
     holder.join().unwrap();
 }
 
-/// R1 unit boundary (deterministic, no wall-clock dependence): the shared
+/// Deterministic expiry check without wall-clock dependence: the shared
 /// commit steps judge expiry and start the granted lifetime from the
 /// caller-supplied sample. Window `3-3` ⇒ `expires_at = insert_now + 3`.
 #[test]
@@ -1523,7 +1523,7 @@ fn encrypted_ticket_commit_steps_use_the_passed_clock_sample() {
     );
 }
 
-/// R2 (independent review): every driver-owned allocation is registered at
+/// Every driver-owned allocation is registered at
 /// actual capacity with its owner lifetime — non-zero while its owner lives,
 /// zero exactly at drop, peaks retained for the boundedness audit.
 #[test]
@@ -1608,7 +1608,7 @@ fn encrypted_async_buffer_registration_activity_and_reclaim() {
         assert!(drained.ticket_cache_service_owned);
     });
 }
-/// R3 (independent review): with an explicit non-zero padding gap the first
+/// With an explicit non-zero padding gap the first
 /// session's flight wait is a cancellable per-fragment sleep — a second full
 /// handshake on the same current-thread scheduler still completes, and
 /// cancelling the first session during its flight write is typed. Closes the
@@ -1707,7 +1707,7 @@ fn encrypted_async_nonzero_gap_second_handshake_progresses_and_cancel_typed() {
     );
 }
 
-/// R3 (independent review): after the upload direction is half-closed and
+/// After the upload direction is half-closed and
 /// the target has observed the exact bytes plus EOF, cancelling still ends
 /// the whole session — the relay-parked cancel evidence is extended past
 /// the half-close boundary. Permanent twin of the review diagnostic
@@ -1761,7 +1761,7 @@ fn encrypted_async_upload_eof_then_cancel_drains_whole_session() {
     drop(transport);
 }
 
-/// R3 (independent review): a corrupted padding body fails authentication at
+/// A corrupted padding body fails authentication at
 /// the Encryption layer (typed Handshake error, never routed), and the same
 /// server runtime then serves a healthy handshake.
 #[test]
@@ -1815,7 +1815,7 @@ fn encrypted_async_padding_authentication_failure_is_typed_and_recovers() {
     });
 }
 
-/// R3 (independent review): after the write side accepted plaintext into a
+/// After the write side accepted plaintext into a
 /// pending ciphertext drain, a hard transport error is terminal — the same
 /// plaintext is never re-sealed and the nonce never re-advances; the
 /// registered facade bytes stay exactly the first seal's ciphertext.

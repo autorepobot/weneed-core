@@ -10,7 +10,7 @@ fn dummy_inbound() -> serde_json::Value {
 }
 
 #[test]
-fn spec_l1831_un_detoured_dynamic_ech_requires_domain_resolver() {
+fn dynamic_ech_without_detour_requires_domain_resolver() {
     let missing = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
         "inbound": dummy_inbound(),
@@ -235,7 +235,7 @@ fn bootstrap_graph_rejects_cycles_across_detour_forced_local_dns_and_sni_router(
 
 #[test]
 #[allow(clippy::too_many_lines, reason = "bootstrap graph literal-IP non-edge and pass-through acceptance matrix")]
-fn bootstrap_graph_accepts_literal_ip_non_edge_l16_01_and_pass_through_outbounds() {
+fn bootstrap_graph_skips_literal_ip_dependencies_and_accepts_pass_through_outbounds() {
     // 1. Literal-IP Non-Edge: doh(1.1.1.1, detour=socks5(127.0.0.1)) inheriting defaults.domainResolver="doh"
     let literal_ip_non_edge = json!({
         "general": {
@@ -263,7 +263,7 @@ fn bootstrap_graph_accepts_literal_ip_non_edge_l16_01_and_pass_through_outbounds
     load_core_config_json(&literal_ip_non_edge.to_string())
         .expect("literal-IP proxy with inherited defaults domainResolver must not cycle");
 
-    // 2. L16-01: dns.rules references remote ruleSet whose fetch resolves via dns.final
+    // 2. dns.rules references remote ruleSet whose fetch resolves via dns.final
     let l16_01 = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
         "inbound": dummy_inbound(),

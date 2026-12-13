@@ -446,7 +446,7 @@ fn chrome133_profile_honors_explicit_alpn_and_rejects_malformed_alpn_token() {
     };
     let server_name = ServerName::try_from("example.com").unwrap().to_owned();
 
-    // Spec L1573 + P0-01: explicit ["h2"] and [] stay on Chrome133 (ALPS gated on h2).
+    // Explicit ["h2"] and [] keep Chrome133 with ALPS gated on h2.
     for (alpn, expect_alps) in [
         (vec![b"h2".to_vec()], true),
         (vec![b"http/1.1".to_vec()], false),

@@ -438,7 +438,7 @@ pub trait NativeSocksDispatcher: Send + Sync {
 
     /// Admits an outer multiplexed carrier connection (`anytls`, `hysteria2`, `tuic`,
     /// `sing-mux`, `muxCool`, Trojan `smux`) against account validity and `ipLimit` WITHOUT
-    /// consuming a `maxUserConnections` slot (`Spec L193`).
+    /// consuming a `maxUserConnections` slot.
     ///
     /// # Errors
     ///

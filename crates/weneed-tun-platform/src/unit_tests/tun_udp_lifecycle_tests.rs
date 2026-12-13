@@ -245,7 +245,7 @@ async fn udp_global_response_queue_pressure_drops_without_blocking_stop() {
     clippy::too_many_lines,
     reason = "G-17 test verifies route udpTimeoutSecs positive override, zero unlimited, and None fallback on legacy TUN UDP session"
 )]
-async fn g17_legacy_tun_udp_session_applies_route_udp_timeout_override_and_zero_unlimited() {
+async fn legacy_tun_udp_session_applies_route_udp_timeout_override_and_zero_unlimited() {
     struct OverrideDispatcher(Option<u64>);
 
     impl TunUdpDispatcher for OverrideDispatcher {

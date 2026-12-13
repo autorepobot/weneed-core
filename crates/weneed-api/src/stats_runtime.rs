@@ -559,7 +559,7 @@ impl StatsCollector {
     /// Requests forcible closure of one tracked active connection by numeric ID.
     ///
     /// # Errors
-    /// Returns [`StatsConnectionsDisabledError`] when `general.stats.connections` is disabled (`L07-01`).
+    /// Returns [`StatsConnectionsDisabledError`] when `general.stats.connections` is disabled.
     pub fn close_connection(&self, id: u64) -> Result<bool, StatsConnectionsDisabledError> {
         if !self.inner.connections_enabled() {
             return Err(StatsConnectionsDisabledError);
@@ -580,7 +580,7 @@ impl StatsCollector {
     /// Requests forcible closure of all tracked active connections.
     ///
     /// # Errors
-    /// Returns [`StatsConnectionsDisabledError`] when `general.stats.connections` is disabled (`L07-01`).
+    /// Returns [`StatsConnectionsDisabledError`] when `general.stats.connections` is disabled.
     pub fn close_all_connections(&self) -> Result<usize, StatsConnectionsDisabledError> {
         if !self.inner.connections_enabled() {
             return Err(StatsConnectionsDisabledError);

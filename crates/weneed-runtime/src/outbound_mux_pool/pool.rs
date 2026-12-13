@@ -659,7 +659,7 @@ mod mux_pool_policy_tests {
     use std::sync::atomic::AtomicU64;
 
     #[tokio::test]
-    async fn g09_outbound_mux_carrier_entry_evicts_on_tls_auth_gen_client_cert_gen_and_expiry() {
+    async fn outbound_mux_carrier_entry_evicts_on_tls_auth_gen_client_cert_gen_and_expiry() {
         let (a, _b) = tokio::io::duplex(4096);
         let cancel = CancellationToken::new();
         let sess = MuxCoolClientSession::start(

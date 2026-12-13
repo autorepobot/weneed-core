@@ -353,7 +353,7 @@ pub(super) fn stop_server(
 /// Bounded shutdown that also expects `cancelled` still-parked sessions: a
 /// Core stop cancels them as whole sessions (typed cancellation, never a
 /// relay failure), the report and the async snapshot agree on the count, and
-/// every Encryption buffer registration drains with its owner (R2).
+/// every Encryption buffer registration drains with its owner.
 pub(super) fn stop_server_with_cancel(
     core: CoreInstance,
     control: &CoreControl,
@@ -980,7 +980,7 @@ fn burst_sixteen(socks: SocketAddr, target: TcpListener, control: &CoreControl) 
     assert!(held.handshakes <= held.handshake_capacity);
     assert!(held.active <= held.active_capacity);
     assert!(held.bridge_inflight <= held.bridge_inflight_capacity);
-    // R2 (independent review): the C16 held point proves live Encryption
+    // Holding sixteen sessions open demonstrates live Encryption
     // buffer activity at actual capacity with bounded short-pressure peaks.
     // Every established session owns exactly one fill buffer; handshake,
     // header, facade and codec registrations were driven non-zero by real
@@ -1095,12 +1095,12 @@ fn encrypted_core_concurrency_burst_recycle_control() {
     }
 }
 
-/// R3 (independent review): with the upload direction half-closed and the
+/// With the upload direction half-closed and the
 /// EOF already proven at the target, stopping the server Core cancels the
 /// still-open download direction as one whole session: typed cancellation in
 /// the report and the async snapshot (never a relay failure), the client
 /// transport observing the close, and every Encryption buffer registration
-/// drained with its owner (R2). The review control
+/// drained with its owner. The review control
 /// `review_cancel_after_proven_upload_eof_is_whole_session` stays the named
 /// cross-check; the former matrix row half-close mis-mapping is closed by
 /// the real half-close here.
@@ -1147,7 +1147,7 @@ fn reality_encrypted_core_upload_eof_then_cancel_is_whole_session() {
     join_observation(observation_owners);
 }
 
-/// R3 (independent review): a slow session held mid-relay by its target does
+/// A slow session held mid-relay by its target does
 /// not block a healthy session on the same server Core, for both outer
 /// combinations. The held point is deterministic (the target-side barrier
 /// fires only after the slow upload arrived); the healthy session then

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Atomic configuration hot-reload host (`CoreReloadHost`) with `StateStore` handoff,
-//! `general.lifecycle.reloadDrainSecs` bounded generation retirement, and `L14-01`
+//! `general.lifecycle.reloadDrainSecs` bounded generation retirement, and
 //! optimistic concurrency control (`configGen` / `hasRuntimeMutations`).
 
 use std::error::Error;
@@ -150,7 +150,7 @@ impl CoreReloadHost {
         self.gen_state.has_runtime_mutations()
     }
 
-    /// Record an ephemeral runtime API/control mutation (`L14-01`), advancing `configGen`
+    /// Record an ephemeral runtime API/control mutation, advancing `configGen`
     /// and arming the `hasRuntimeMutations` conflict guard.
     pub fn mark_runtime_mutation(&mut self) -> u64 {
         self.gen_state.mark_manual_mutation()
@@ -184,7 +184,7 @@ impl CoreReloadHost {
     /// Atomically validate, prepare, and cut over to a candidate configuration.
     ///
     /// # Errors
-    /// Returns [`CoreReloadError::Conflict`] before any candidate work if `L14-01`
+    /// Returns [`CoreReloadError::Conflict`] before any candidate work if
     /// optimistic concurrency checks fail, or [`CoreReloadError::Prepare`] /
     /// [`CoreReloadError::Start`] if candidate construction fails (keeping the active
     /// generation running whenever listeners are disjoint).

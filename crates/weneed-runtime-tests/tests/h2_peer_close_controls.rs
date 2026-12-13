@@ -160,7 +160,7 @@ fn tail_bytes(tail: Tail, ping: &[u8]) -> Vec<u8> {
         // Complete HEADERS frame, incomplete HPACK header block: requires a
         // CONTINUATION with END_HEADERS. Distinct from truncated frame bytes.
         Tail::IncompleteHeaderBlockEof => frame(1, 1, 1, &[0x88]),
-        // Stream zero DATA is already forbidden by original H2 L0 semantics.
+        // HTTP/2 forbids DATA on stream zero.
         // This does not reinterpret ignorable DATA on old/reset streams.
         Tail::NonzeroDataOnStreamZero => frame(0, 0, 0, b"unexpected-payload"),
         Tail::BadPingLength => frame(6, 0, 0, b"seven!!"),

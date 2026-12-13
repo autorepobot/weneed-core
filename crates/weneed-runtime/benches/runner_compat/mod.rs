@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Standard libtest runner-argument compatibility for the `harness = false`
-//! benchmark targets in this package (audit finding G-04).
+//! benchmark targets in this package.
 //!
 //! `cargo test --all-targets` executes every bench binary directly and
 //! forwards whatever follows `--` (for example `--list`). The benches keep

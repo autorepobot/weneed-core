@@ -153,7 +153,7 @@ fn select_load_balance_step(
             if let Some(hit) = st.sticky.get_valid(&key_str, now, eligible_contains) {
                 hit
             } else {
-                // Spec L1674-1675: initial, expired, and failover picks use weighted random.
+                // Initial, expired, and failover picks use weighted random selection.
                 let seed = random_u64();
                 let pick = select_weighted_by_u64(&eligible, member_weights, seed);
                 let (ttl_secs, is_idle) = if let Some(idle) = sticky_idle_secs {
@@ -223,7 +223,7 @@ pub(super) fn select_step(
 }
 
 pub(super) fn fallback_target_index(slot: &GroupSlot, network: RouteNetwork) -> usize {
-    // Spec L1656/L1667/L1682: when `fallbackOutbound` is configured, delegate solely to it
+    // When `fallbackOutbound` is configured, delegate solely to it
     // (if it lacks target L4/ICMP capability, fail closed with RouteRejected rather than
     // silently falling back a third time to `first_l4`).
     if let Some(fb_idx) = slot.plan.fallback_outbound_index() {

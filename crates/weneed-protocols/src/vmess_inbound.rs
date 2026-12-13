@@ -2121,7 +2121,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for VmessServerWriteHalf<W> {
 #[cfg(test)]
 mod vmess_inbound_edge_tests {
     #[test]
-    fn b21_raw_tcp_plain_is_true_only_for_tcp_sockets_not_unix_or_duplex() {
+    fn raw_tcp_plain_is_true_only_for_tcp_sockets_not_unix_or_duplex() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

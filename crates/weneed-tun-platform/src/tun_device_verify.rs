@@ -4,7 +4,7 @@
 
 
 //! Pure-safe cross-platform TUN kernel readback, interface verification, and duplicate-device
-//! detection helpers (`A-28`, `L06-01`).
+//! detection helpers.
 //!
 //! Shared across Darwin (`darwin_tun_runtime`), FreeBSD (`freebsd_tun_runtime`), and Linux
 //! (`linux_tun_runtime`) so every verification invariant is exercised directly by cross-platform
@@ -268,7 +268,7 @@ pub fn verify_and_readback_existing_tun_interface(
     Ok((v4, v6, actual_mtu))
 }
 
-/// Detects duplicate underlying TUN devices across multiple TUN inbounds (`L06-01`) using both
+/// Detects duplicate underlying TUN devices across multiple TUN inbounds using both
 /// resolved `(netns, actual_ifname)` and safe `MetadataExt` `(netns, dev, ino)` identity.
 #[derive(Clone, Debug, Default)]
 pub struct TunDuplicateDeviceTracker {
@@ -277,7 +277,7 @@ pub struct TunDuplicateDeviceTracker {
 }
 
 impl TunDuplicateDeviceTracker {
-    /// Registers one resolved TUN device and rejects duplicates across TUN inbounds (`L06-01`).
+    /// Registers one resolved TUN device and rejects duplicates across TUN inbounds.
     ///
     /// # Errors
     /// Returns `AlreadyExists` when another TUN inbound in the same namespace resolves to the
@@ -494,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_device_tracker_enforces_l06_01_by_ifname_and_dev_ino() {
+    fn duplicate_device_tracker_checks_interface_name_and_device_inode_pair() {
         let mut tracker = TunDuplicateDeviceTracker::default();
         // Linux `/dev/net/tun` char-device FDs omit `dev_ino` (`None`) so distinct TUN interfaces
         // in the same netns (`tun0` + `tun1`) succeed while duplicate kernel `actual_ifname` fails.

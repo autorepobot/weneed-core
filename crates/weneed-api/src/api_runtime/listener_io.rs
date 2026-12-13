@@ -527,7 +527,7 @@ async fn serve_http_io(
             }
         };
 
-        // Gate 1: Auth generation, mTLS cert expiry/revocation, Unix runtime ACL (L15-02).
+        // Gate 1: Auth generation, mTLS cert expiry/revocation, Unix runtime ACL.
         #[cfg(unix)]
         {
             let _ = enforce_unix_acl_tick(&phys);
@@ -549,7 +549,7 @@ async fn serve_http_io(
             break;
         }
 
-        // Gate 2: Loopback TCP Host check (anti-DNS-rebinding, L258).
+        // Gate 2: Check the loopback TCP Host to prevent DNS rebinding.
         let host_hdr = req.headers.get(HOST).and_then(|v| v.to_str().ok()).map(str::to_owned);
         if st.transport.is_tcp
             && st.transport.is_loopback
@@ -563,7 +563,7 @@ async fn serve_http_io(
             break;
         }
 
-        // Gate 3: Pre-dispatch Origin & CORS check (L258).
+        // Gate 3: Pre-dispatch Origin & CORS check.
         let (cors_headers, origin_ok, normalized_origin) = evaluate_origin_and_cors(
             &req.headers,
             &st,
@@ -616,7 +616,7 @@ async fn serve_http_io(
             continue;
         }
 
-        // Gate 4: L04-01 non-simple write CSRF gate on TCP mutations.
+        // Gate 4: Require non-simple requests for TCP mutations to prevent CSRF.
         if st.transport.is_tcp
             && matches!(req.method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE)
             && let Err((status, msg)) = check_write_csrf_gate(&req, &st, normalized_origin.as_deref())
@@ -629,7 +629,7 @@ async fn serve_http_io(
             break;
         }
 
-        // Gate 5: Credentials (Bearer secret / L04-02 ws-ticket / clash ?token= / mTLS).
+        // Gate 5: Credentials (Bearer secret / ws-ticket / clash ?token= / mTLS).
         if let Err((status, msg)) = verify_credentials(&req, &st, &meta) {
             st.bridge
                 .event_bus
@@ -796,7 +796,7 @@ pub(super) fn verify_unix_acl_runtime(state: &ApiEndpointState) -> bool {
     anchor.verify_runtime(std::path::Path::new(path_str))
 }
 
-/// Evaluates `L15-02` regular `unixPath` ACL and revokes active streams / bumps auth epoch on tamper.
+/// Checks `unixPath` permissions, revokes active streams and advances the auth epoch on tampering.
 #[cfg(unix)]
 pub(super) fn enforce_unix_acl_tick(phys: &ApiPhysicalListener) -> bool {
     let cur = phys.current_state();

@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Actual-capacity registration for the async VLESS Encryption server driver
-//! (independent review R2, batch contract §3.2). Every driver-owned
+//! at the point of allocation. Every driver-owned
 //! allocation is leased at its real `Vec`/`VecDeque` capacity and classified
 //! by owner lifetime: handshake/header buffers are connection-temporary,
 //! fill/facade/codec state lives exactly as long as its session half. The
 //! service-level ticket/replay cache stays owned by `ServerEncryptionRuntime`
 //! and is named in the snapshot instead of being gauge-registered per
-//! connection (§3.3: it need not masquerade as zero; the Core-stop owner
+//! connection (it need not appear as zero and the Core-stop owner
 //! recycles it).
 
 use std::sync::Arc;
@@ -109,7 +109,7 @@ impl EncryptionServerBufferState {
     }
 }
 
-/// Registered allocation class, one per owner lifetime (design §6).
+/// Registered allocation class, one per owner lifetime.
 #[derive(Clone, Copy)]
 pub enum EncryptionBufferKind {
     /// Connection-temporary handshake input and response owners.

@@ -3,9 +3,9 @@
 
 //! Native HTTP/1.1, Mixed (HTTP/1.1 + SOCKS4/4a/5), and TLS proxy inbound runtime.
 //!
-//! Enforces strict anti-smuggling HTTP/1.1 parsing, raw UTF-8 Basic auth (`L03-01`),
+//! Enforces strict anti-smuggling HTTP/1.1 parsing, raw UTF-8 Basic auth,
 //! bidirectional hop-by-hop header stripping and re-framing, `CONNECT` (`sing-uot`,
-//! `connectReply: onDial | onRoute`), and post-handshake TLS ALPN/SNI rules (`L667`).
+//! `connectReply: onDial | onRoute`), and post-handshake TLS ALPN/SNI rules.
 
 mod codec;
 mod session;

@@ -305,7 +305,7 @@ impl GroupSlot {
                     return false;
                 };
                 // Pick fastest healthy member with RTT, or first healthy unprobed member,
-                // or delegate to fallbackOutbound when all members are unhealthy (B-30).
+                // or delegate to fallbackOutbound when all members are unhealthy.
                 let mut best: Option<(usize, u64)> = None;
                 for (pos, health) in state.health.iter().enumerate() {
                     if !self.is_member_eligible_l4(pos, active_net, &state.health) {

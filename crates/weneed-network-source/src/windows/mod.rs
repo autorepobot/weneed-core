@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Enumeration bodies derive from the preserved WP01 collector (2026-11-09).
+// Adapter enumeration follows the Windows network collector.
 // Unsafe is confined to this platform boundary; borrowed OS pointers never escape.
 mod process_owner;
 mod security;

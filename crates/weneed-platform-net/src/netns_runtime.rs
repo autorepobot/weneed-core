@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Linux `general.networkNamespaces` privilege checks, atomic `pidFile` helpers,
-//! and reload holder reuse/migration (`L335-349`, `L06-03`, `L347`).
+//! and reload holder reuse/migration.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -59,7 +59,7 @@ impl UnsharePrivilegeInput {
 }
 
 /// Evaluates whether the current Linux process may create/enter an unshared `netns`,
-/// and whether single-threaded `CLONE_NEWUSER` entry is required first (`L347`).
+/// and whether single-threaded `CLONE_NEWUSER` entry is required first.
 ///
 /// Returns `Ok(false)` when already capable (`CAP_SYS_ADMIN` or already inside an unprivileged userns),
 /// `Ok(true)` when completely unprivileged and single-threaded (`threads == 1`),
@@ -95,7 +95,7 @@ pub const fn evaluate_unshare_privilege(
 }
 
 /// Bootstraps Linux `CLONE_NEWUSER` on a single-threaded CLI process before Tokio threads spawn
-/// whenever `config_json` declares at least one `type: "unshare"` namespace (`L347`).
+/// whenever `config_json` declares at least one `type: "unshare"` namespace.
 ///
 /// No-op on non-Linux hosts or when no `unshare` namespace is declared.
 ///
@@ -291,7 +291,7 @@ impl<Ops: UnsharePlatformOps> UnsharedRegistryHandle<Ops> {
             *guard = None;
         }
 
-        // L06-03: Check if previous generation holds a live holder for the same tag.
+        // Check whether the previous generation holds a live holder for the same tag.
         if let Some(prev) = prev_handoff
             && let Some(prev_arc) = prev.get_slot(tag)
         {
@@ -709,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn privilege_decision_matrix_enforces_l347() {
+    fn unshare_checks_capabilities_user_namespace_and_thread_count() {
         assert_eq!(
             evaluate_unshare_privilege(UnsharePrivilegeInput {
                 capabilities: UnshareCapabilityLevel::CapSysAdmin,

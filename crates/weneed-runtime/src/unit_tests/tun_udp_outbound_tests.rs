@@ -1399,7 +1399,7 @@ async fn direct_icmp_echo_forwarding_and_reject_delay_contract() {
     clippy::too_many_lines,
     reason = "concurrent 8-flow full-cone FakeIP collision isolation and cleanup test"
 )]
-async fn t15_direct_full_cone_concurrent_barrier8_collision_isolation_and_cleanup() {
+async fn direct_full_cone_isolates_eight_concurrent_collisions_and_reclaims_mappings() {
     use std::collections::{HashMap, HashSet};
     use serde_json::json;
 
@@ -1892,7 +1892,7 @@ async fn icmp_route_network_does_not_match_udp_and_reject_reply_synthesizes_echo
     clippy::too_many_lines,
     reason = "G-15 verifies async/sync direct TCP rejectDelaySecs timing, cancellation, and zero-delay negative cases"
 )]
-async fn g15_direct_tcp_egress_filter_reject_delay_timing_and_cancellation() {
+async fn direct_tcp_egress_filter_reject_delay_timing_and_cancellation() {
     use crate::native_socks_transport::NativeDispatch;
     use crate::{PendingSocksConnect, SocksConnectHost};
 
@@ -2196,7 +2196,7 @@ fn build_g23_test_asn_mmdb(ip: std::net::Ipv4Addr, asn: u32, org: &str) -> Vec<u
     clippy::too_many_lines,
     reason = "G-23 tests TUN UDP allow/reject access logs (legacy + full-cone + bucket reject) and matchedAsn across text & json"
 )]
-async fn g23_tun_udp_access_log_allow_reject_and_matched_asn() {
+async fn tun_udp_access_log_allow_reject_and_matched_asn() {
     use std::time::{SystemTime, UNIX_EPOCH};
     use weneed_config_adapter::{NativeTunUdpNatPolicy, load_core_config_json_at};
     use weneed_routing_core::{InboundIdentity, InboundProtocol};
@@ -2564,7 +2564,7 @@ async fn g23_tun_udp_access_log_allow_reject_and_matched_asn() {
     clippy::too_many_lines,
     reason = "G-17 integration test covers route udpTimeoutSecs, when.localIp/localPort on direct/tproxy UDP, and TUN/WG ICMP dscp/overrideAddress/networkSelection"
 )]
-async fn g17_udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
+async fn udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
     use weneed_config_adapter::{NativeTunUdpNatPolicy, parse_native_config_json};
     use weneed_protocols::udp_hooks::{TunIcmpEchoRequest, with_udp_inbound_local_addr};
     use weneed_routing_core::{InboundIdentity, InboundProtocol, NetworkSelectionStrategy};

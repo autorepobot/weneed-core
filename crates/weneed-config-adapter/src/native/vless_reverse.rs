@@ -27,7 +27,7 @@ const DEFAULT_MAX_WORKERS: u32 = 32;
 const DEFAULT_SCALE_UP_STREAMS: u32 = 16;
 const DEFAULT_RECONNECT_INTERVAL_SECS: u64 = 3;
 
-/// Validated `protocol: "vlessReverse"` Bridge inbound plan (`L898-914`).
+/// Validated `protocol: "vlessReverse"` Bridge inbound plan.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeVlessReverseInboundPlan {
     outbound_tag: Box<str>,
@@ -96,7 +96,7 @@ impl NativeVlessReverseInboundPlan {
     }
 }
 
-/// Validated `protocol: "vlessReverse"` Portal outbound plan (`L1112-1126`).
+/// Validated `protocol: "vlessReverse"` Portal outbound plan.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeVlessReverseOutboundPlan {
     inbound_tag: Box<str>,
@@ -1188,7 +1188,7 @@ pub(super) fn finalize_and_validate(
         bridge_indices.push(in_idx);
     }
 
-    // Enforce forward isolation for bound VLESS outbounds (`L907`).
+    // Enforce forward isolation for bound VLESS outbounds.
     if !bound_outbounds.is_empty() {
         let bound_tag_refs: HashMap<&str, usize> = bound_outbound_tags
             .iter()
@@ -1351,7 +1351,7 @@ pub(super) fn finalize_and_validate(
         }
     }
 
-    // Warn when Bridge traffic (without detour) can statically reach an unfiltered direct outbound (`L900`).
+    // Warn when Bridge traffic (without detour) can statically reach an unfiltered direct outbound.
     for &in_idx in &bridge_indices {
         let Some(inbound) = inbounds.get(in_idx) else {
             continue;
@@ -1401,7 +1401,7 @@ pub(super) fn finalize_and_validate(
         }
     }
 
-    // 2. Validate Portal outbounds -> resolve VLESS inbound & bind users 1:1 (`L1118-1119`).
+    // 2. Validate Portal outbounds -> resolve VLESS inbound & bind users 1:1.
     let mut portal_bound_per_inbound: HashMap<usize, HashSet<[u8; 16]>> = HashMap::new();
     let mut resolved_keys_per_inbound: HashMap<usize, Vec<[u8; 16]>> = HashMap::new();
 

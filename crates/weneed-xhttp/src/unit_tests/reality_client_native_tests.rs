@@ -1647,7 +1647,7 @@ async fn assert_reality_tfo_roundtrip(
 
 #[cfg(all(test, feature = "experimental-vless-raw-async"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d5e_reality_client_connect_native_platform_uses_tfo_for_client_hello() {
+async fn reality_client_connect_native_platform_uses_tfo_for_client_hello() {
     let platform = PlatformNetwork::default().with_outbound_dial(
         crate::platform_network::OutboundDialConfig {
             tcp_fast_open: Some(true),

@@ -900,7 +900,7 @@ fn append_hex_prefix_6(out: &mut String, digest: &[u8; 32]) {
     }
 }
 
-/// Derives non-credential stable VLESS `accountId` (`L04-03`): `vless:<sha256_hex_12>`.
+/// Derives non-credential stable VLESS `accountId`: `vless:<sha256_hex_12>`.
 #[must_use]
 pub fn vless_account_id(uuid: &[u8; 16]) -> Box<str> {
     let digest = sha256_bytes(uuid);
@@ -910,7 +910,7 @@ pub fn vless_account_id(uuid: &[u8; 16]) -> Box<str> {
     out.into_boxed_str()
 }
 
-/// Derives non-credential stable `VMess` `accountId` (`L04-03`): `vmess:<sha256_hex_12>`.
+/// Derives non-credential stable `VMess` `accountId`: `vmess:<sha256_hex_12>`.
 #[must_use]
 pub fn vmess_account_id(uuid: &[u8; 16]) -> Box<str> {
     let canonical = crate::vless::format_canonical_vless_uuid(uuid);

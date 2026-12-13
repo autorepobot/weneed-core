@@ -958,7 +958,7 @@ fn outbound_groups_plan() {
     assert_eq!(*sticky_idle_secs, None);
     assert_eq!(member_weights.as_slice(), &[3, 1]);
 
-    // 2. L10-05 projection + urlTest zero-TCP warning + detour capability/bootstrap check.
+    // 2. Check TCP/UDP capabilities, urlTest groups without TCP, and detour bootstrap.
     let udp_only_group_doc = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
         "ruleSets": [{"tag": "rem", "type": "remote", "settings": {"url": "https://example.com/r.txt", "format": "textIp", "detour": "udp-only"}}],
@@ -1170,7 +1170,7 @@ fn ntp_and_connection_policy_plans() {
     assert_eq!(plan.ntp().detour_index, Some(1));
     assert!(plan.ntp().domain_resolver.is_some());
 
-    // L08-02 TLS detour warning, unused profile warning, <1500 burst warning, past/disabled account warning
+    // TLS detour warning, unused profile warning, <1500 burst warning, past/disabled account warning
     let msgs: Vec<&str> = plan.warnings().iter().map(|w| w.message.as_ref()).collect();
     assert!(msgs.iter().any(|m| m.contains("TLS/REALITY")), "{msgs:?}");
     assert!(msgs.iter().any(|m| m.contains("unused")), "{msgs:?}");
@@ -1628,18 +1628,18 @@ fn api_validation_auth_cors_plaintext_and_collisions() {
     assert!(!disabled_plan.api().enabled);
     assert!(disabled_plan.warnings().iter().any(|w| w.path == "$.general.api"));
 
-    // 4. Rejections: L04-12 whitespace/non-ASCII secret, loopback writable without auth, non-loopback readOnly without auth,
+    // 4. Rejections: whitespace/non-ASCII secret, loopback writable without auth, non-loopback readOnly without auth,
     //    non-loopback plaintext without allowInsecurePlaintext, inbound collision, mTLS-only writable with '*', invalid CORS/pipe.
     let cert_pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_owned();
     let key_pem = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n".to_owned();
     let ca_pem = "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n".to_owned();
 
     let bad_configs = [
-        // L04-12 whitespace in secret
+        // Whitespace in the API secret
         json!({
             "general": {"schema": {"major": 1, "minor": 0}, "api": {"enabled": true, "secret": "bad secret", "listen": {"address": "127.0.0.1", "port": 19100}}}
         }),
-        // L04-12 non-ASCII secret
+        // Non-ASCII characters in the API secret
         json!({
             "general": {"schema": {"major": 1, "minor": 0}, "api": {"enabled": true, "secret": "密码1234567890", "listen": {"address": "127.0.0.1", "port": 19100}}}
         }),
@@ -1655,7 +1655,7 @@ fn api_validation_auth_cors_plaintext_and_collisions() {
         json!({
             "general": {"schema": {"major": 1, "minor": 0}, "api": {"enabled": true, "secret": "0123456789abcdef", "listen": {"address": "192.0.2.10", "port": 19100}}}
         }),
-        // L04-01: mTLS-only writable HTTP listener with cors.allowOrigins: ["*"]
+        // An mTLS-only writable HTTP listener with cors.allowOrigins: ["*"]
         json!({
             "general": {
                 "schema": {"major": 1, "minor": 0},
@@ -1847,7 +1847,7 @@ fn http_mixed_inbound_tls_alpn_connect_reply_and_user_validation() {
         assert!(parse_native_config_json(&cfg.to_string()).is_err(), "expected error for {cfg}");
     }
 
-    // 3. L14-02: deleting last user keeps auth_required=true unless allowAnonymous=true.
+    // 3. Deleting the last user keeps auth_required=true unless allowAnonymous=true.
     let store = http_plan.user_store();
     let del_locked = store.delete_user("http:alice-中文", false).unwrap();
     assert_eq!(del_locked.remaining_users, 0);
@@ -2009,7 +2009,7 @@ fn general_quic_network_namespaces_and_system_proxy() {
         assert!(parse_native_config_json(&win_socks.to_string()).is_err());
     }
 
-    // 5. L06-07: systemProxy target inbound must expose at least one host-reachable TCP listener outside isolated netns.
+    // 5. systemProxy target inbound must expose at least one host-reachable TCP listener outside isolated netns.
     let netns_only = json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
@@ -2480,7 +2480,7 @@ fn certificate_providers_multi_cert_and_reachability() {
     let warn_plan = parse_native_config_json(&lca_warn.to_string()).unwrap();
     assert!(warn_plan.warnings().iter().any(|w| w.message.contains("high severity")));
 
-    // 3. L16-02 rejects unrouted in-place tlsAlpn01 name and names the offending domain
+    // 3. Reject an unrouted in-place tlsAlpn01 name and report the offending domain.
     let unrouted_l16 = json!({
         "general": {"schema": {"major": 1, "minor": 0}, "state": {"enabled": true, "dir": dir.to_string_lossy()}},
         "certificates": [{"tag": "a", "type": "acme", "settings": {"domains": ["one.example", "missing.example"]}}],
@@ -2494,7 +2494,7 @@ fn certificate_providers_multi_cert_and_reachability() {
     let err_l16 = parse_native_config_json(&unrouted_l16.to_string()).unwrap_err();
     assert!(err_l16.to_string().contains("missing.example"), "got {err_l16}");
 
-    // 4. Rejections: clientCert non-static, secret non-leakage on bad eab/url, TLD wildcard, port collision, overlapping http01 domains, wildcard+alpn, ip+dns01, cf invalid validityDays, L08-02 deadlock
+    // 4. Rejections: clientCert non-static, secret non-leakage on bad eab/url, TLD wildcard, port collision, overlapping http01 domains, wildcard+alpn, ip+dns01, cf invalid validityDays, cold-start deadlock
     for (label, cfg_val, secret_needle) in [
         (
             "non-static clientCert",
@@ -4278,7 +4278,7 @@ fn dual_stack_hijack_dns_embedded_channel_routing_table_and_protect_path() {
     clippy::too_many_lines,
     reason = "end-to-end AnyTLS inbound, outbound, fallback, and live user validation matrix"
 )]
-fn anytls_c213_inbound_outbound_validation_and_linkage() {
+fn anytls_inbound_outbound_validation_and_linkage() {
     use super::anytls::{
         AnyTlsLiveUserInput, anytls_account_id, anytls_password_sha256, match_fallback,
         validate_anytls_live_user,
@@ -4398,7 +4398,7 @@ fn anytls_c213_inbound_outbound_validation_and_linkage() {
     });
     let plan = parse_native_config_json(&valid_cfg.to_string()).unwrap();
 
-    // Verify inbound plan, password preservation, L04-03 domain-separated accountId, fallbacks, & Debug redaction.
+    // Verify inbound plan, password preservation, domain-separated accountId, fallbacks, & Debug redaction.
     let InboundProtocolPlan::AnyTls(in_tls) = plan.inbounds()[0].protocol() else { panic!() };
     assert_eq!(in_tls.users().len(), 3);
     assert_eq!(in_tls.users()[0].password(), "  pw with spaces  ");
@@ -4446,7 +4446,7 @@ fn anytls_c213_inbound_outbound_validation_and_linkage() {
     assert!(grp.supports_tcp());
     assert!(grp.supports_udp());
 
-    // 2. Empty inbound users warning, pushPaddingScheme: false warning, public none L17-01 warning, external inbound none warning.
+    // 2. Empty inbound users warning, pushPaddingScheme: false warning, public none exposure warning, external inbound none warning.
     let warn_cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
         "inbound": [{
@@ -5912,7 +5912,7 @@ fn trojan_inbound_outbound_validation_security_carriers_mux_ss_and_warnings() {
     assert!(!cin.trojan_go_mux());
     assert_eq!(cin.shadowsocks().unwrap().method(), TrojanShadowsocksCipher::Aes128Gcm);
 
-    // Tiered L17-01 security warnings: plaintext high vs SS no-PFS medium, inbound & outbound, plus empty users warning.
+    // Warn about empty users and grade inbound and outbound exposure as high for plaintext and medium for SS without PFS.
     let warn_cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
         "inbound": [
@@ -6693,7 +6693,7 @@ fn certificates_cert_key_and_vless_reverse() {
     };
     assert!(acme_plan.detour_solely_self_dependent);
 
-    // 2. `vlessReverse` Portal detour pointing at a VLESS inbound using this ACME provider -> L08-02 deadlock when uncached.
+    // 2. `vlessReverse` Portal detour pointing at a VLESS inbound using this ACME provider -> cold-start deadlock when uncached.
     let rev_dd = dir.join("acme-rev");
     std::fs::create_dir_all(&rev_dd).unwrap();
     let rev_uuid = "11111111-1111-4111-8111-111111111111";
@@ -6750,7 +6750,7 @@ fn certificates_cert_key_and_vless_reverse() {
 }
 
 #[test]
-fn d2a_inbound_listen_multi_port_range_and_detour_cycle_guard() {
+fn inbound_listen_multi_port_range_and_detour_cycle_guard() {
     let multi_port_cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
         "inbound": [
@@ -6811,7 +6811,7 @@ fn d2a_inbound_listen_multi_port_range_and_detour_cycle_guard() {
     clippy::too_many_lines,
     reason = "end-to-end outbound server unix path platform and conflict validation matrix"
 )]
-fn d2b_outbound_server_unix_path_platform_and_conflict_validation() {
+fn outbound_server_unix_path_platform_and_conflict_validation() {
     use crate::{TunHostPlatform, parse_native_config_json_for_platform};
 
     let uuid = "11111111-1111-4111-8111-111111111111";
@@ -7530,7 +7530,7 @@ fn standalone_http_inbound_udp_relay_defaults_true_parses_udp_nat_and_warns_when
 }
 
 #[test]
-fn c1_combined_trust_stores_parse_and_reject_invalid() {
+fn combined_trust_stores_parse_and_reject_invalid() {
     let base_inbound = json!([{
         "tag": "socks-in",
         "protocol": "socks",
@@ -7596,7 +7596,7 @@ fn c1_combined_trust_stores_parse_and_reject_invalid() {
     clippy::too_many_lines,
     reason = "end-to-end C2 Android user-CA empty PEM bundle and hash-named caCertDirs validation suite"
 )]
-fn c2_android_user_ca_empty_bundle_and_hash_named_dir_hardening() {
+fn android_user_ca_empty_bundle_and_hash_named_dir_hardening() {
     use base64ct::{Base64, Encoding};
 
     let dir = std::env::temp_dir().join(format!(
@@ -7967,7 +7967,7 @@ fn tun_auto_redirect_mark_conflicts_enforced_across_default_and_named_netns() {
     clippy::too_many_lines,
     reason = "G-09 fetch identity test covers general.trust inheritance, caCertFiles, caCertDirs contents, and HTTP/insecure isolation"
 )]
-fn g09_remote_ruleset_fetch_identity_tracks_general_trust_and_ca_dir_contents() {
+fn remote_ruleset_fetch_identity_tracks_general_trust_and_ca_dir_contents() {
     use base64ct::{Base64, Encoding};
     let dir = std::env::temp_dir().join(format!(
         "weneed-g09-identity-{}",
@@ -8095,7 +8095,7 @@ fn g09_remote_ruleset_fetch_identity_tracks_general_trust_and_ca_dir_contents() 
     clippy::too_many_lines,
     reason = "G-24 matrix validates client/server defaults, single-sided derivations, global clamps, fail-closed rejections, and Chrome Parrot warnings across all 4 window fields"
 )]
-fn g24_quic_window_resolution_and_validation_matrix() {
+fn quic_window_resolution_and_validation_matrix() {
     use crate::{
         DEFAULT_HY2_CONN_RECEIVE_WINDOW, DEFAULT_HY2_STREAM_RECEIVE_WINDOW,
         DEFAULT_QUIC_CLIENT_INIT_CONN_RECEIVE_WINDOW,
@@ -8593,7 +8593,7 @@ fn g24_quic_window_resolution_and_validation_matrix() {
     clippy::too_many_lines,
     reason = "G-24b matrix verifies new DNS/Chrome QUIC window constants, universal transport.type=quic flat window parsing across VLESS/VMess/Trojan/SS, fail-closed validation, and Chrome Parrot override warnings"
 )]
-fn g24b_quic_transport_window_parity_and_dns_constants() {
+fn quic_transport_window_parity_and_dns_constants() {
     use crate::{
         CHROME_PARROT_CONN_RECEIVE_WINDOW, CHROME_PARROT_STREAM_RECEIVE_WINDOW,
         DEFAULT_QUIC_DNS_CLIENT_STREAM_RECEIVE_WINDOW, DEFAULT_QUIC_DOH3_CLIENT_CONN_RECEIVE_WINDOW,

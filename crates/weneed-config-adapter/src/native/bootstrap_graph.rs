@@ -69,7 +69,7 @@ pub(super) struct BootstrapGraphInputs<'a> {
     pub(super) api: &'a NativeApiPlan,
 }
 
-/// Validates global static bootstrap dependency cycles (`Spec L1831–L1834`) across DNS resolvers,
+/// Validates global static bootstrap dependency cycles across DNS resolvers,
 /// outbounds (`detour`, strategy groups, `xhttp.download`, `hysteria2.realm`, `wireguard`, forced
 /// local-DNS leaves), remote `ruleSets`, `certificates`, `ntp`, `api.ui`, and local ingress
 /// `sniRouter` / `fallbacks` / REALITY domain `dest` branches.
@@ -354,7 +354,7 @@ impl GraphContext<'_> {
                 resolver_l4,
                 true,
             );
-            // Local ingress / sniRouter / fallback / REALITY domain dest check (`L02-03`, `L1834`):
+            // Local ingress / sniRouter / fallback / REALITY domain dest check:
             // applies when an un-detoured stream-TCP resolver targets a local listener.
             if is_stream_tcp && server.detour_index.is_none() {
                 let matched_inbounds = self.find_matching_local_domain_dest_inbounds(
@@ -574,7 +574,7 @@ impl GraphContext<'_> {
         let outer_l4 = outbound_outer_l4(ob);
         if let Some(_disc) = own_discovery {
             // `server.discovery` always executes locally via `dial.domainResolver` or built-in DNS,
-            // even when `dial.detour` is configured (`Spec L1176, L1181`).
+            // even when `dial.detour` is configured.
             if let Some(r) = own_resolver {
                 self.push_edge(from, Node::Resolver(r.index()));
             } else {

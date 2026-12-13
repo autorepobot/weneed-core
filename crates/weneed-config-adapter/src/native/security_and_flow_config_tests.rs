@@ -452,7 +452,7 @@ fn vless_reverse_detour_source_supports_udp() {
 
 #[test]
 fn shadowsocks_pure_udp_rejects_multiplex_only_tcp_and_allows_udp_mux() {
-    // Negative (B-25 / Spec L1387-1388, L1394): tcpRelay: false + multiplex enabled + onlyTcp: true
+    // Negative: tcpRelay: false + multiplex enabled + onlyTcp: true
     // produces an empty/dead multiplex configuration and must fail.
     let bad_only_tcp = minimal_doc(
         json!([{"tag": "s", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": 24501}}]),
@@ -466,7 +466,7 @@ fn shadowsocks_pure_udp_rejects_multiplex_only_tcp_and_allows_udp_mux() {
     );
     assert!(parse_native_config_json(&bad_only_tcp).is_err());
 
-    // Positive (B-25): tcpRelay: false + multiplex enabled + onlyTcp: false (or omitted) carries
+    // Positive: tcpRelay: false + multiplex enabled + onlyTcp: false (or omitted) carries
     // UDP over sing-mux cleanly.
     let ok_udp_mux = minimal_doc(
         json!([{"tag": "s", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": 24502}}]),

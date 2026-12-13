@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! `general.api` management plane runtime (`weneedHttp`, `clashCompat`, `prometheus`),
-//! browser depth defense (`Host`, `Origin`/CORS, `L04-01` write gate, `L04-02` WS tickets),
+//! browser defenses (`Host`, `Origin`/CORS, CSRF checks on writes, single-use WebSocket tickets),
 //! mTLS/auth generation revocation, and zero-downtime hot-reload listener handoff.
 
 use std::collections::VecDeque;
@@ -160,7 +160,7 @@ struct AuthFingerprint {
     read_only: bool,
 }
 
-/// L15-02 portable Unix socket + parent directory permission check.
+/// Portable permission check for a Unix socket and its parent directory.
 #[must_use]
 pub fn unix_acl_mode_is_safe(
     sock_mode: u32,

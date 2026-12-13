@@ -23,7 +23,7 @@ pub enum PolicyRejectReason {
     IpLimitExceeded,
 }
 
-/// Enforces that accounts with `ipLimit > 0` reject sessions lacking a verified client IP (`Spec L398`).
+/// Enforces that accounts with `ipLimit > 0` reject sessions lacking a verified client IP.
 #[must_use]
 pub fn check_ip_limit_client_ip(
     client_ip: Option<IpAddr>,
@@ -43,7 +43,7 @@ pub async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-/// Reason a UDP datagram was dropped immediately without refreshing NAT idle (`L09-05`).
+/// Reason a UDP datagram was dropped immediately without refreshing NAT idle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UdpRateDrop {
     ExceedsBurst,
@@ -308,7 +308,7 @@ impl PolicyRateLimiter {
         Ok(())
     }
 
-    /// `L09-05` UDP upload rate check: never waits, drops oversize payload immediately.
+    /// UDP upload rate check: never waits and immediately drops oversized payloads.
     ///
     /// # Errors
     ///
@@ -320,7 +320,7 @@ impl PolicyRateLimiter {
             .try_take_udp_datagram(payload_len, Instant::now())
     }
 
-    /// `L09-05` UDP download rate check: never waits, drops oversize payload immediately.
+    /// UDP download rate check: never waits and immediately drops oversized payloads.
     ///
     /// # Errors
     ///
@@ -597,7 +597,7 @@ impl PolicyEnforcer {
 
     /// Admit an outer multiplexed carrier connection (`anytls`, `hysteria2`, `tuic`,
     /// `sing-mux`, `muxCool`, Trojan `smux`) enforcing `enabled`/`notBefore`/`expiresAt`
-    /// and `ipLimit` WITHOUT occupying a `maxUserConnections` slot (`Spec L193`).
+    /// and `ipLimit` WITHOUT occupying a `maxUserConnections` slot.
     ///
     /// Each inner logical TCP stream or UDP session carried on top of this outer carrier MUST
     /// acquire a real counted `maxUserConnections` slot via
@@ -993,7 +993,7 @@ impl AdmittedPolicySession {
     }
 
     /// Atomically revalidates and migrates this session's `ipLimit` slot when a QUIC peer IP
-    /// migrates after RFC 9000 path validation (Spec L236).
+    /// migrates after RFC 9000 path validation.
     ///
     /// - Same canonical IP / IPv6 prefix (NAT rebinding): no-op `Ok(())`.
     /// - `max_ips > 0` with `new_ip == None`: Fail-Closed `Err(PolicyRejectReason::IpLimitExceeded)`.
@@ -1208,7 +1208,7 @@ impl Drop for AdmittedPolicySession {
     }
 }
 
-/// Typed rejection reason for atomic QUIC path migration revalidation (`Spec L236`).
+/// Typed rejection reason for atomic QUIC path migration revalidation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QuicMigrationRejectReason {
     ClientCertInvalid,
@@ -1218,7 +1218,7 @@ pub enum QuicMigrationRejectReason {
     SkipAuthExemptionLost,
 }
 
-/// Atomically revalidates all source-sensitive QUIC path migration policies for `new_ip` (`Spec L236`):
+/// Atomically revalidates all source-sensitive QUIC path migration policies for `new_ip`:
 /// 1. `listen.accessControl`
 /// 2. `maxConnectionsPerIp` (`InboundSessionPermit::try_migrate_ip`)
 /// 3. `ipLimit` (`AdmittedPolicySession::try_migrate_ip`)
@@ -1296,13 +1296,13 @@ pub const fn effective_relay_buffer_bytes(raw: usize) -> usize {
     }
 }
 
-/// Effective `L25` stream timeouts and relay buffer size computed from `MergedSessionPolicy`.
+/// Effective stream timeouts and relay buffer size computed from `MergedSessionPolicy`.
 #[derive(Clone, Debug)]
 pub struct EffectiveStreamTimeouts {
     pub conn_idle: Option<Duration>,
-    /// When `uplinkOnlySecs == 0`, falls back to `conn_idle` (`L25`).
+    /// When `uplinkOnlySecs == 0`, falls back to `conn_idle`.
     pub uplink_only: Option<Duration>,
-    /// When `downlinkOnlySecs == 0`, falls back to `conn_idle` (`L25`).
+    /// When `downlinkOnlySecs == 0`, falls back to `conn_idle`.
     pub downlink_only: Option<Duration>,
     /// Effective UDP session idle timeout (`udpIdleTimeoutSecs: 0` -> unlimited / `None`).
     pub udp_idle: Option<Duration>,

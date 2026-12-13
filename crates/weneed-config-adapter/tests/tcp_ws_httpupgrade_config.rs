@@ -271,7 +271,7 @@ fn ws_native_spec_rules() {
     assert!(ws.heartbeat_empty_frame());
     assert_eq!(ws.heartbeat_period(), 5);
 
-    // 2. responseHeaders permanently forbids Sec-WebSocket-Protocol (L03-04).
+    // 2. responseHeaders permanently forbids Sec-WebSocket-Protocol.
     assert!(parse(&inbound_doc(
         "vless",
         json!({"users": [{"uuid": UUID}]}),

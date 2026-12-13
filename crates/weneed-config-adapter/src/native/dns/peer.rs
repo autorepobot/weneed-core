@@ -1108,7 +1108,7 @@ pub(super) fn validate_tls_spoof_for_encrypted_dns(
     Ok(())
 }
 
-/// Scoped physical endpoint for a local DNS ingress entry (`L02-01` / `A-42`).
+/// Scoped physical endpoint for a local DNS ingress entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::native) enum LocalDnsIngressEndpoint {
     Ip {
@@ -1123,7 +1123,7 @@ pub(in crate::native) enum LocalDnsIngressEndpoint {
     },
 }
 
-/// Protocol and `DoH` path discriminator for a local DNS ingress entry (`L02-01` / `A-42`).
+/// Protocol and `DoH` path discriminator for a local DNS ingress entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::native) enum LocalDnsIngressProtocol {
     PlainUdp,
@@ -1137,7 +1137,7 @@ pub(in crate::native) enum LocalDnsIngressProtocol {
     HijackUdp,
 }
 
-/// Optional `sniRouter` SNI discrimination filter for a local DNS ingress entry (`L02-01` / `A-42`).
+/// Optional `sniRouter` SNI discrimination filter for a local DNS ingress entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::native) enum LocalDnsSniFilter {
     Any,
@@ -1145,7 +1145,7 @@ pub(in crate::native) enum LocalDnsSniFilter {
     DefaultExcluding(Box<[SniPattern]>),
 }
 
-/// Structured local DNS ingress descriptor used for static self-loop checks (`L02-01` / `A-42`).
+/// Structured local DNS ingress descriptor used for static self-loop checks.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::native) struct LocalDnsIngressEntry {
     pub(in crate::native) endpoint: LocalDnsIngressEndpoint,
@@ -1258,7 +1258,7 @@ fn push_inbound_tcp_and_unix_entries(
 
 /// Collects structured local DNS ingress entries across DNS inbounds (TCP/UDP/Unix), TUN DNS
 /// overlays, `sniRouter -> dns` / `sniRouter -> hijackDns` chains, and `hijackDns`-capable
-/// `direct`/`redirect`/`tproxy` inbounds (`L02-01` / `A-42`).
+/// `direct`/`redirect`/`tproxy` inbounds.
 #[allow(
     clippy::too_many_lines,
     reason = "collects all four local DNS ingress classes (DNS inbounds, TUN overlays, sniRouter chains, hijackDns inbounds) in one pass"
@@ -1493,7 +1493,7 @@ pub(super) struct LocalDnsIngressSnapshot<'a> {
 }
 
 /// Checks if a remote resolver statically self-loops into local DNS ingress endpoints, with full
-/// `unixPath`, `netns`, `dualStack`, protocol, SNI, and DoH-path discrimination (`L02-01` / `A-42`).
+/// `unixPath`, `netns`, `dualStack`, protocol, SNI, and DoH-path discrimination.
 #[allow(
     clippy::too_many_lines,
     reason = "handles Unix abstract/filesystem sockets, structured IP/SNI/DoH-path entries, and legacy SocketAddr fallback together"

@@ -121,7 +121,7 @@ impl DomainPatternPlan {
     }
 }
 
-/// One normalized SAN identifier managed by an `acme` provider (`L1641`).
+/// One normalized SAN identifier managed by an `acme` provider.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum AcmeIdentifierPlan {
     DnsExact(String),
@@ -580,7 +580,7 @@ impl<'a> Certificates<'a> {
     }
 
     /// Synthesizes transparent RFC 8738 §6 reverse `.in-addr.arpa` / `.ip6.arpa` routes
-    /// into `sniRouter` tables when an internal TLS inbound uses in-place `tlsAlpn01` on IP literals (`L1660`).
+    /// into `sniRouter` tables when an internal TLS inbound uses in-place `tlsAlpn01` on IP literals.
     #[allow(
         clippy::too_many_lines,
         reason = "synthesizes RFC 8738 reverse-IP SNI routes across inbound TCP listeners, DNS listeners, and sniRouter tables"
@@ -757,7 +757,7 @@ impl<'a> Certificates<'a> {
         // 1. Validate standalone challenge listeners against TCP sockets & cross-provider overlaps.
         validate_standalone_challenges(&self.providers, &all_tcp_sockets)?;
 
-        // 2. Link detour / domainResolver and run L08-02 cold-start deadlock check.
+        // 2. Link detour / domainResolver and check for cold-start deadlocks.
         let mut ordered_tags: Vec<String> = self.providers.keys().cloned().collect();
         ordered_tags.sort();
         for tag in &ordered_tags {
@@ -834,7 +834,7 @@ impl<'a> Certificates<'a> {
             }
         }
 
-        // 3. L16-02 per-name reachability validation for in-place tlsAlpn01 providers.
+        // 3. Validate each name served by an in-place tlsAlpn01 provider.
         validate_l16_02_inplace_alpn_reachability(
             &self.providers,
             inbounds,
@@ -842,7 +842,7 @@ impl<'a> Certificates<'a> {
             api,
         )?;
 
-        // 4. Emit unused / static-clientCert ocspStapling warnings (`L1630`, `L1636`).
+        // 4. Emit unused / static-clientCert ocspStapling warnings.
         for (tag, slot) in &self.providers {
             let as_server = self.used_as_server.contains(tag);
             let as_client = self.used_as_client.contains(tag);
@@ -1305,7 +1305,7 @@ fn validate_l16_02_inplace_alpn_reachability(
             ));
         }
 
-        // L16-02: validate every managed name / RFC 8738 reverse-IP SNI individually.
+        // Validate each managed name or RFC 8738 reverse-IP SNI individually.
         for id in &acme.domains {
             let Some(c_sni) = id.tls_alpn_challenge_sni() else {
                 continue;

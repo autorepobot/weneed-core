@@ -1020,7 +1020,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "end-to-end G-09 test verifies live loopback HTTP/2 TLS proxy pool eviction on CA hot-reload and NTP expiry"
     )]
-    async fn g09_http2_proxy_pool_evicts_stale_tls_connection_on_gen_bump_and_expiry() {
+    async fn http2_proxy_pool_evicts_stale_tls_connection_on_gen_bump_and_expiry() {
         use base64ct::{Base64, Encoding};
         use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, date_time_ymd};
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};

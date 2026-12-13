@@ -76,7 +76,7 @@ pub(super) fn serve_static_ui(
     })
 }
 
-/// Follows L04-11 immutable release pointer `.current` when present inside `ui.dir`.
+/// Follows the immutable release pointer `.current` when present inside `ui.dir`.
 fn resolve_ui_active_root(base_dir: &Path) -> PathBuf {
     let ptr = base_dir.join(".current");
     let Ok(meta) = fs::symlink_metadata(&ptr) else {
@@ -886,7 +886,7 @@ pub(in crate::api_runtime) fn render_prometheus_metrics(state: &ApiEndpointState
 
     append_prom_outbound_groups(&mut out, &groups);
 
-    // L07-01: strictly omit disabled stats scopes rather than emitting fabricated zeroes!
+    // Omit disabled stats scopes so callers can distinguish them from zero counts.
     if handles.stats.inbound_enabled() {
         append_prom_scope_metrics(&mut out, "inbound", &snap.inbound);
     }

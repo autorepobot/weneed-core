@@ -5,7 +5,7 @@
 //! the accept loop with dual semaphore capacity, and the engine serve entry
 //! points. The Core's existing `vless-server-inbound` thread is the runtime
 //! owner; every connection is exactly one session task on the shared
-//! executor (design §3.1-§3.3).
+//! executor.
 
 use std::future::Future;
 use std::io;
@@ -51,7 +51,7 @@ pub const RAW_SERVER_DRIVER_WORKERS: usize = 2;
 
 /// Bounded runtime shutdown wait. After the ordered drain no tasks remain and
 /// this is instant; it exists so a fatal accept-loop panic can never turn the
-/// runtime drop into an unbounded wait on parked session tasks (c02 lesson:
+/// runtime drop into an unbounded wait on parked session tasks (failure path:
 /// panic → unwind → runtime drop hanging on I/O-parked tasks → Core
 /// `finish` worker join hanging → 900s forced reclamation).
 const RAW_SERVER_RUNTIME_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
@@ -749,8 +749,8 @@ pub fn serve_owned_with_worker_stack<F: Future<Output = Option<io::Error>>>(
 
 /// Accept loop with the dual semaphore capacity: when either budget is full
 /// the accept future parks before touching the listener, so the kernel
-/// backlog stays the only wait queue (design §3.2, sync `wait_for_capacity`
-/// equivalence).
+/// backlog remains the only wait queue, matching the synchronous
+/// `wait_for_capacity` behavior.
 pub async fn run_raw_server<R, D, S>(
     listener: TcpInboundListener<tokio::net::TcpListener>,
     engine: RawServerEngine<R, D, S>,

@@ -486,7 +486,7 @@ pub(super) fn query_param(query: Option<&str>, target_key: &str) -> Option<Resul
     None
 }
 
-/// Validates loopback `Host` (`127.0.0.1`, `[::1]`, or `localhost`, optional matching `:port`) to defeat DNS rebinding (`L258`).
+/// Validates loopback `Host` (`127.0.0.1`, `[::1]`, or `localhost`, optional matching `:port`) to defeat DNS rebinding.
 pub(super) fn validate_loopback_host(host_header: Option<&str>, listen_port: u16) -> Result<(), StatusCode> {
     let raw = host_header.ok_or(StatusCode::FORBIDDEN)?.trim();
     if raw.is_empty() {

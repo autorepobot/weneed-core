@@ -134,7 +134,7 @@ use crate::tls_stream::DnsTlsStream as RustlsAsyncStream;
 use weneed_config_adapter::parse_native_config_json;
 
 #[test]
-fn a9_scoped_pre_cancel_does_not_admit_or_open_dns_io() {
+fn scoped_pre_cancel_does_not_admit_or_open_dns_io() {
     let fixture = UdpFixture::spawn(UdpBehavior::Silent);
     let parts = spawn_configured_network(&classic_plan(fixture.address, 2_000, false)).unwrap();
     let cancellation = CancellationToken::new();
@@ -157,7 +157,7 @@ fn a9_scoped_pre_cancel_does_not_admit_or_open_dns_io() {
 }
 
 #[test]
-fn a9_scoped_udp_cancel_keeps_owner_alive_and_discards_late_cache() {
+fn scoped_udp_cancel_keeps_owner_alive_and_discards_late_cache() {
     let answer = "127.0.0.2".parse::<IpAddr>().unwrap();
     let fixture = UdpFixture::spawn(UdpBehavior::DelayFirst {
         address: answer,
@@ -204,7 +204,7 @@ fn a9_scoped_udp_cancel_keeps_owner_alive_and_discards_late_cache() {
 }
 
 #[test]
-fn a9_scoped_deadline_closes_configured_tcp_without_resetting_budget() {
+fn scoped_deadline_closes_configured_tcp_without_resetting_budget() {
     let fixture = TcpFixture::spawn(TcpBehavior::Silent);
     let parts =
         spawn_configured_network(&tcp_local_plan(fixture.address, 2_000, false)).unwrap();
@@ -234,7 +234,7 @@ fn a9_scoped_deadline_closes_configured_tcp_without_resetting_budget() {
 }
 
 #[test]
-fn a9_scoped_cancel_wins_paused_publication_without_stopping_next_lookup() {
+fn scoped_cancel_wins_paused_publication_without_stopping_next_lookup() {
     let answer = "127.0.0.3".parse::<IpAddr>().unwrap();
     let fixture = UdpFixture::spawn(UdpBehavior::Answer {
         address: answer,
@@ -276,7 +276,7 @@ fn a9_scoped_cancel_wins_paused_publication_without_stopping_next_lookup() {
 }
 
 #[test]
-fn a9_scoped_dial_cancel_drops_unpublished_connected_socket() {
+fn scoped_dial_cancel_drops_unpublished_connected_socket() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let target = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
@@ -315,7 +315,7 @@ fn a9_scoped_dial_cancel_drops_unpublished_connected_socket() {
 }
 
 #[test]
-fn a9_scoped_doh_body_cancel_resets_request_and_preserves_owner() {
+fn scoped_doh_body_cancel_resets_request_and_preserves_owner() {
     let fixture = DohFixture::spawn(DohBehavior::SilentResponseBody);
     let dns = serde_json::json!({
         "ipStrategy": "ipv4Only",

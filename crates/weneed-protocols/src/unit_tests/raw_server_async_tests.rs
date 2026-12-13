@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Phase-0 controls for the raw async server engine (design §9, unique test
-//! names 1-14). All sockets are IPv4 loopback; every fixture read/write is
+//! Raw async server tests cover admission, deadlines, and shutdown.
+//! All sockets use IPv4 loopback. Every fixture read and write is
 //! bounded. Controls pin: dual capacity/backlog, absolute establishment
 //! deadline, typed cancellation without relabelling, bridge queue/deadline/
 //! cancel/panic accounting, directional half-close, d83 counted-write
@@ -338,7 +338,7 @@ fn async_accept_stops_when_handshake_budget_full() {
         running.observer.snapshot().handshakes == 2
     }));
     let third = silent_client(running.address);
-    // Geometry note (c16): the "still blocked" window must sit far inside the
+    // The "still blocked" window must sit far inside the
     // handshake deadline, including poll/scheduler jitter. 250ms inside a
     // 1000ms deadline leaves 750ms of slack; the earlier 120ms-inside-250ms
     // shape raced the deadline firing and misread a correct admission as a
@@ -353,8 +353,8 @@ fn async_accept_stops_when_handshake_budget_full() {
     drop(third);
     // The third client is also silent: its dropped socket becomes a typed
     // header EOF failure. Wait for it BEFORE stopping so the outcome cannot
-    // race with the stop cancellation (c19: the test previously expected two
-    // failures and read three; the production count was correct).
+    // race with stop cancellation. An earlier test expected two
+    // failures but observed three. The production count was correct.
     assert!(poll_until(Duration::from_secs(2), || {
         running.observer.snapshot().handshake_failures == 3
     }));
@@ -458,7 +458,7 @@ fn async_cancellation_during_header_read_is_typed_not_relabeled() {
     assert!(poll_until(Duration::from_secs(2), || {
         running.observer.snapshot().handshake_failures == 1
     }));
-    // Scenario C (folded header shapes, design §5.6 note): garbage is a typed
+    // Scenario C (folded header shapes): garbage is a typed
     // wire failure, and EOF before any byte is a typed incomplete header.
     let mut garbage = silent_client(running.address);
     garbage.write_all(&[0x07, 0x07, 0x07, 0x07]).unwrap();
@@ -515,7 +515,7 @@ fn async_bridge_queue_honors_deadline_and_cancel_order() {
         // Release gate for the blocker jobs: the test releases two tokens on
         // the success path; on ANY unwind the sender drops and the jobs
         // proceed with a disconnected recv, so a failing assertion can never
-        // leave a worker parked and hang bridge shutdown (c16 lesson).
+        // leave a worker parked and hang bridge shutdown.
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
         let blocker = |gate: &std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>| -> EstablishJob {
@@ -675,7 +675,7 @@ fn async_relay_plain_directional_eof_independence() {
         socket.read_to_end(&mut received).unwrap();
         assert_eq!(received, xorshift_payload(0xA55A, 16 * 1024));
         // The reverse direction stays open after the upload EOF: the fixture's
-        // 1200ms delayed reverse data must still arrive (design §5.1).
+        // 1200ms delayed reverse data must still arrive.
         thread::sleep(Duration::from_millis(1200));
         socket.write_all(b"reverse").unwrap();
         socket.shutdown(Shutdown::Write).unwrap();
@@ -1093,7 +1093,7 @@ fn async_tasks_started_equals_joined_and_permits_zero_after_drain() {
     }));
     // One still-pending handshake cancelled by the server stop. The client
     // must stay connected through the stop: dropping it first would end the
-    // session as a typed header-EOF failure instead (c19: that made
+    // session as a typed header-EOF failure instead (raising
     // handshake_failures 2, not the expected 1).
     let pending = silent_client(running.address);
     assert!(poll_until(Duration::from_secs(2), || {

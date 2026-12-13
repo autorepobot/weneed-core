@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Original A9 private-hook control, with the original module path.
+//! Private network hook test with its original module path.
 use std::sync::Mutex;
 use super::*;
 include!("core_server_network_test_fixtures.rs");
@@ -10,7 +10,7 @@ include!("core_server_network_test_fixtures.rs");
 mod reality_async;
 
 #[test]
-fn a9_core_partial_start_failure_joins_dns_owner_and_releases_server_listener() {
+fn core_partial_start_failure_joins_dns_owner_and_releases_server_listener() {
     let port = free_port();
     let counting = CountingPolicy::new(None);
     let prepared = configured_server(

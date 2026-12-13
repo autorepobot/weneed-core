@@ -6,7 +6,7 @@
 //! establishment deadline and whole-server cancellation on every read; the
 //! existing sync `decode_request` parser runs on a `&[u8]` cursor, so there
 //! is exactly one header parser and pipelined body bytes after the header
-//! become the uplink initial payload (design §3.4).
+//! become the uplink initial payload.
 
 use std::io;
 use std::net::TcpStream;
@@ -21,7 +21,7 @@ use crate::plain_vless_tcp::{PlainVlessTcpServiceError, VlessTcpService};
 use crate::raw_server_async_session::select_establishment;
 
 /// Hard bound for one VLESS request header (protocol maximum is far below;
-/// this is defense in depth, design §5.6).
+/// this is defense in depth).
 const HEADER_READ_BOUND_BYTES: usize = 4 * 1024;
 const HEADER_READ_CHUNK_BYTES: usize = 1024;
 

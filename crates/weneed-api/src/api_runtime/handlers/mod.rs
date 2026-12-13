@@ -115,7 +115,7 @@ pub(super) fn verify_credentials(
         || req.path == "/events"
         || req.path == "/ws-ticket";
     if has_weneed && is_weneed_path && has_query_param(req.query.as_deref(), "token") {
-        // L04-02: native weneedHttp strictly forbids ?token= query secrets; use POST /api/v1/ws-ticket.
+        // Native weneedHttp rejects ?token= query secrets. Use POST /api/v1/ws-ticket.
         return Err((
             StatusCode::BAD_REQUEST,
             "weneedHttp forbids '?token=' query credentials; use Authorization Bearer or POST /api/v1/ws-ticket",
@@ -147,7 +147,7 @@ pub(super) fn verify_credentials(
         return Err((StatusCode::UNAUTHORIZED, "invalid API secret"));
     }
 
-    // 2. weneedHttp single-use WebSocket ticket on /events (L04-02).
+    // 2. weneedHttp single-use WebSocket ticket on /events.
     if has_weneed
         && req.is_ws_upgrade
         && matches!(req.path.as_str(), "/api/v1/events" | "/events")
@@ -165,7 +165,7 @@ pub(super) fn verify_credentials(
         return Err((StatusCode::UNAUTHORIZED, "invalid or expired WS ticket"));
     }
 
-    // 3. clashCompat ?token=<percent_decoded> (L04-02 compatibility for third-party dashboards).
+    // 3. clashCompat ?token=<percent_decoded> for third-party dashboards.
     if has_clash
         && let Some(tok_res) = query_param(req.query.as_deref(), "token")
     {

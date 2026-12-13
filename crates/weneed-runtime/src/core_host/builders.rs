@@ -261,7 +261,7 @@ impl<R, S> CoreInstanceBuilder<R, S> {
 }
 
 /// Collects every Linux `netns` reference across TUNs, inbounds, DNS inbounds, outbounds,
-/// `WireGuard` endpoints, and DNS resolvers (`B-05`).
+/// `WireGuard` endpoints, and DNS resolvers.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn collect_referenced_netns(config: &CoreConfigPlan) -> Vec<&str> {
     let mut out = Vec::new();
@@ -926,14 +926,14 @@ where
 }
 
 #[cfg(test)]
-mod b05_netns_prepare_tests {
+mod network_namespace_preparation_tests {
     use serde_json::json;
     use weneed_config_adapter::{TunHostPlatform, parse_native_config_json_for_platform};
 
     use super::collect_referenced_netns;
 
     #[test]
-    fn b05_collect_referenced_netns_includes_wireguard_endpoints_and_dns_resolvers() {
+    fn collect_referenced_netns_includes_wireguard_endpoints_and_dns_resolvers() {
         let cfg = json!({
             "general": {
                 "schema": {"major": 1, "minor": 0},

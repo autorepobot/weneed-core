@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! P2-03 regression: the accepted socket's Core establishment budget also
+//! The accepted socket's Core establishment budget also
 //! bounds REALITY `ClientHello` capture. The original Flight policy's longer
 //! deadline cannot retain the sole parent admission slot after that budget.
 use super::*;

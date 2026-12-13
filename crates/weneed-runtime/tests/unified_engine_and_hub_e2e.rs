@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Milestone D5 unified Sync/PreparedNativeRawCore hub, /dev/pf redirect config,
+//! Unified Sync/PreparedNativeRawCore hub, /dev/pf redirect config,
 //! mixed Vision/non-Vision TLS 1.2..=1.3, ML-KEM-768, routeId, packetAddr, Vision XUDP/xudpMux,
 //! and VLESS pure-TCP fallbacks end-to-end tests.
 
@@ -146,7 +146,7 @@ fn test_policy() -> CoreHostPolicy {
         })
 }
 
-/// Boots a Core instance using **default `CoreSocksExecutionMode::Sync`** (verifying `D5` unified
+/// Boots a Core instance using **default `CoreSocksExecutionMode::Sync`** (verifying unified
 /// routing onto `PreparedNativeRawCore` without `NativeVlessRawExperimental`).
 fn start_sync_core(cfg_json: &str, dir: &Path) -> CoreInstance {
     assert_eq!(CoreSocksExecutionMode::default(), CoreSocksExecutionMode::Sync);
@@ -658,7 +658,7 @@ fn parse_uuid_bytes(uuid: &str) -> [u8; 16] {
     clippy::too_many_lines,
     reason = "sequential E2E test exercising co-hosted multiprotocol runtime and fragmented sniRouter ClientHello"
 )]
-fn d5_cohosted_multiprotocol_runtime_and_sni_router_fragmented_client_hello() {
+fn cohosted_multiprotocol_runtime_and_sni_router_fragmented_client_hello() {
     let dir = TempDirGuard::new("cohost");
     let pki = LoopbackPki::build(&["hub.test", "sni.hub.test"]);
     let ca_path = dir.0.join("ca.crt");
@@ -902,7 +902,7 @@ fn d5_cohosted_multiprotocol_runtime_and_sni_router_fragmented_client_hello() {
     clippy::too_many_lines,
     reason = "sequential E2E test verifying mixed VLESS Vision and plain accounts across TLS 1.2 and TLS 1.3"
 )]
-fn d5_mixed_vless_vision_and_plain_on_tls12_to_tls13() {
+fn mixed_vless_vision_and_plain_on_tls12_to_tls13() {
     let dir = TempDirGuard::new("mixed_tls");
     let pki = LoopbackPki::build(&["mixed.hub.test"]);
     std::fs::write(dir.0.join("ca.crt"), &pki.ca_pem).unwrap();
@@ -1023,7 +1023,7 @@ fn d5_mixed_vless_vision_and_plain_on_tls12_to_tls13() {
 }
 
 #[test]
-fn d5_vless_mlkem768_decryption_encryption_tcp_vision_and_udp() {
+fn vless_mlkem768_decryption_encryption_tcp_vision_and_udp() {
     let dir = TempDirGuard::new("mlkem");
     let mlkem_seed = [0x5Au8; 64];
     let mlkem_pub = mlkem768_public_key_from_seed(&mlkem_seed).unwrap();
@@ -1115,7 +1115,7 @@ fn d5_vless_mlkem768_decryption_encryption_tcp_vision_and_udp() {
 }
 
 #[test]
-fn d5_vless_route_id_from_uuid_and_outbound_route_id() {
+fn vless_route_id_from_uuid_and_outbound_route_id() {
     let dir = TempDirGuard::new("route_id");
     let echo_101 = EchoTcpServer::start_with_prefix(b"R101:");
     let echo_202 = EchoTcpServer::start_with_prefix(b"R202:");
@@ -1189,7 +1189,7 @@ fn d5_vless_route_id_from_uuid_and_outbound_route_id() {
 }
 
 #[test]
-fn d5_vless_udp_packet_addr_and_vision_xudp_mux() {
+fn vless_udp_packet_addr_and_vision_xudp_mux() {
     let dir = TempDirGuard::new("udp_mux");
     let pki = LoopbackPki::build(&["udp.hub.test"]);
     std::fs::write(dir.0.join("ca.crt"), &pki.ca_pem).unwrap();
@@ -1292,7 +1292,7 @@ fn d5_vless_udp_packet_addr_and_vision_xudp_mux() {
 }
 
 #[test]
-fn d5_vless_pure_tcp_fallbacks_path_and_default() {
+fn vless_pure_tcp_fallbacks_path_and_default() {
     let dir = TempDirGuard::new("fallbacks");
     let pki = LoopbackPki::build(&["fb.hub.test"]);
     std::fs::write(dir.0.join("ca.crt"), &pki.ca_pem).unwrap();
@@ -1393,7 +1393,7 @@ fn d5_vless_pure_tcp_fallbacks_path_and_default() {
     clippy::too_many_lines,
     reason = "sequential E2E test verifying TUN and standalone proxy inbounds coexisting on the unified hub"
 )]
-fn d5_tun_and_standalone_proxy_inbounds_coexist_on_unified_hub() {
+fn tun_and_standalone_proxy_inbounds_coexist_on_unified_hub() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use weneed_routing_core::{DomainName, ResolveError, ResolveQuery, Resolver};
     use weneed_runtime::tun_core::PreparedTunCore;

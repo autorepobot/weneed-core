@@ -932,7 +932,7 @@ mod multi_ip_happy_eyeballs_tests {
     }
 
     #[tokio::test]
-    async fn d5e_connect_plain_tcp_platform_tfo_echo_and_banner() {
+    async fn connect_plain_tcp_platform_tfo_echo_and_banner() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let platform = tfo_test_platform();
@@ -1033,7 +1033,7 @@ mod multi_ip_happy_eyeballs_tests {
     }
 
     #[tokio::test]
-    async fn d5e_connect_plain_tcp_platform_suppresses_tfo_for_antidpi_and_multi_ip() {
+    async fn connect_plain_tcp_platform_suppresses_tfo_for_antidpi_and_multi_ip() {
         let platform = tfo_test_platform();
         let cancel = CancellationToken::new();
         let facts = RawSessionFacts::new();

@@ -1011,7 +1011,7 @@ where
                     (err, Duration::ZERO)
                 })?;
                 addresses.dedup();
-                // Spec L11-03: hard intersection between resolved pool and outbound effective family.
+                // Intersect the resolved pool with the outbound's effective address family.
                 addresses.retain(|address| allow_family(*address));
                 if addresses.is_empty() {
                     return Err((TcpDispatchError::DnsNoAddress, Duration::ZERO));

@@ -294,7 +294,7 @@ fn grpc_native_pool_and_rules() {
         );
     }
 
-    // 2. L03-10 inbound 4 modes:
+    // 2. Four inbound gRPC path modes:
     // (a) Single absolute path "/api/v1/stream" -> binds Tun only, rejects TunMulti.
     let single = parse(&inbound_doc(
         "vless",
@@ -331,7 +331,7 @@ fn grpc_native_pool_and_rules() {
     assert_eq!(pm_grpc.tun_path_opt(), None);
     assert_eq!(pm_grpc.tun_multi_path_opt(), Some("/b/y"));
 
-    // Invalid L03-10 paths (coincident paths, empty method around '|', single segment, trailing '/', outbound '|', empty {}).
+    // Invalid gRPC paths (coincident paths, empty method around '|', single segment, trailing '/', outbound '|', empty {}).
     for bad_svc in [
         json!("/"),
         json!("/single"),

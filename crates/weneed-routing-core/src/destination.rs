@@ -52,7 +52,7 @@ impl DomainName {
     /// canonical lowercase ASCII Punycode via UTS #46 (`AsciiDenyList::EMPTY`,
     /// `Hyphens::Allow`, `DnsLength::Ignore`) so DNS QNAMEs containing
     /// underscores (e.g. `_acme-challenge.*`, `_dns.resolver.arpa`, SRV) remain
-    /// valid (`L05-03`) while all downstream routing/DNS/SNI consumers see
+    /// valid while all downstream routing/DNS/SNI consumers see
     /// canonical ASCII.
     ///
     /// # Errors
@@ -219,7 +219,7 @@ impl TryFrom<&RequestHeader> for Destination {
     }
 }
 
-/// Invalid destination at the R1/R3 boundary.
+/// Invalid destination at the routing boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DestinationError {
     /// Domain is empty.
@@ -290,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn domain_name_new_preserves_l05_03_underscore_qnames_ascii_and_idn() {
+    fn domain_name_preserves_underscores_in_ascii_and_internationalized_dns_names() {
         for qname in [
             "_acme-challenge.example.com",
             "_dns.resolver.arpa",

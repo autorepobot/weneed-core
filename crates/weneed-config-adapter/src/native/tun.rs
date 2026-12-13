@@ -676,7 +676,7 @@ impl NativeTunPlan {
     }
 
     /// Returns `true` when this TUN uses the iOS embedded FFI `PacketFlow` path
-    /// (`L06-09`): iOS platform without `externalDevice`, `fileDescriptor`, or `autoRoute`.
+    /// on iOS without `externalDevice`, `fileDescriptor`, or `autoRoute`.
     #[must_use]
     pub const fn is_ios_embedded_packet_flow(&self) -> bool {
         matches!(self.host_platform, TunHostPlatform::Ios)

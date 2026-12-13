@@ -314,7 +314,7 @@ impl RoutingPlan {
         self.native_rules.as_deref()
     }
 
-    /// Builds an R3 router without reinterpreting public JSON.
+    /// Builds a router from the compiled plan without reinterpreting public JSON.
     #[must_use]
     pub fn build_router<R: Resolver>(&self, resolver: R) -> Router<R> {
         let router = Router::new(

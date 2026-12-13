@@ -125,7 +125,7 @@ pub fn current_inbound_source_context() -> Option<InboundSourceContext> {
     INBOUND_SOURCE_CONTEXT.try_with(|ctx| *ctx).ok()
 }
 
-/// Resolved multi-NIC candidates for `networkSelection` (`Spec L1192`).
+/// Resolved multi-NIC candidates for `networkSelection`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NetworkSelectionCandidates {
     NoneNeeded,

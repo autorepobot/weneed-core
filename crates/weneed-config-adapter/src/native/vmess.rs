@@ -300,13 +300,13 @@ impl NativeVmessOutboundPlan {
         self.authenticated_length
     }
 
-    /// Reports whether TCP traffic forwarding is enabled (`L10-05`).
+    /// Reports whether TCP traffic forwarding is enabled.
     #[must_use]
     pub const fn tcp_relay(&self) -> bool {
         self.tcp_relay
     }
 
-    /// Reports whether UDP traffic forwarding is enabled (`L10-05`).
+    /// Reports whether UDP traffic forwarding is enabled.
     #[must_use]
     pub const fn udp_relay(&self) -> bool {
         self.udp_relay
@@ -880,7 +880,7 @@ fn needs_public_warning(address: &AddressPlan) -> bool {
     }
 }
 
-/// Dynamic VMess user validation parameters matching native startup validation (`L14-01`).
+/// Dynamic VMess user validation parameters matching native startup validation.
 pub struct VmessLiveUserInput<'a> {
     pub raw_uuid: &'a str,
     pub name: &'a str,
@@ -949,7 +949,7 @@ pub fn validate_vmess_live_user(
     })
 }
 
-/// Validates mutable fields on `PATCH /api/v1/inbounds/{tag}/users/{id}` for VMess (`L14-01`).
+/// Validates mutable fields on `PATCH /api/v1/inbounds/{tag}/users/{id}` for VMess.
 ///
 /// # Errors
 /// Returns a concise error if `name` collides with another account's UUID or a non-empty `flow` is supplied.

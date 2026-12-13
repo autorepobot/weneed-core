@@ -680,7 +680,7 @@ fn mtls_admission_wakes_immediately_on_rotation_and_ntp_clock_expiry() {
     clippy::too_many_lines,
     reason = "end-to-end C1 trust test verifies combined root store dedup and live reload across extra CAs"
 )]
-fn c1_combined_trust_stores_merge_dedup_and_support_auto_reload() {
+fn combined_trust_stores_merge_dedup_and_support_auto_reload() {
     use std::collections::HashSet;
 
     let make_cfg = |trust_json: &str| {
@@ -819,7 +819,7 @@ fn c1_combined_trust_stores_merge_dedup_and_support_auto_reload() {
     clippy::too_many_lines,
     reason = "end-to-end C2 trust test verifies empty bundle, atomic rename reloads, corrupt rollback, and rapid updates"
 )]
-fn c2_android_user_ca_atomic_replace_empty_bundle_and_rollback() {
+fn android_user_ca_atomic_replace_empty_bundle_and_rollback() {
     let dir = temp_dir("c2-atomic-user-ca");
     let bundle_path = dir.join("android-user-cas.pem");
     let tmp_path = dir.join("android-user-cas.pem.tmp");
@@ -938,7 +938,7 @@ fn c2_android_user_ca_atomic_replace_empty_bundle_and_rollback() {
     clippy::too_many_lines,
     reason = "end-to-end C2 directory trust test verifies Android hash-named PEM/DER files, garbage tolerance, and autoReload"
 )]
-fn c2_android_cacerts_added_dir_hash_named_pem_der_and_garbage_tolerance() {
+fn android_cacerts_added_dir_hash_named_pem_der_and_garbage_tolerance() {
     let dir = temp_dir("c2-cacerts-added");
     let cacerts_dir = dir.join("cacerts-added");
     fs::create_dir_all(&cacerts_dir).unwrap();
@@ -1054,7 +1054,7 @@ fn c2_android_cacerts_added_dir_hash_named_pem_der_and_garbage_tolerance() {
     clippy::too_many_lines,
     reason = "end-to-end G-09 guard test verifies 3-level chain notAfter, clientCert reload, and CA reload"
 )]
-fn g09_client_tls_session_guard_evicts_on_tls_auth_gen_client_cert_gen_and_chain_not_after() {
+fn client_tls_session_guard_evicts_on_tls_auth_gen_client_cert_gen_and_chain_not_after() {
     use rcgen::date_time_ymd;
 
     let dir = temp_dir("g09-session-guard");
@@ -1212,7 +1212,7 @@ fn g09_client_tls_session_guard_evicts_on_tls_auth_gen_client_cert_gen_and_chain
 }
 
 #[test]
-fn b03_ca_cert_dir_emits_warnings_for_subdir_empty_plain_text_and_unrecognized_files() {
+fn ca_cert_dir_emits_warnings_for_subdir_empty_plain_text_and_unrecognized_files() {
     let dir = temp_dir("b03-ca-dir-warnings");
     let (ca_pem, _, _, _, _) = ca_and_leaf("b03.test");
     fs::write(dir.join("valid.pem"), &ca_pem).unwrap();

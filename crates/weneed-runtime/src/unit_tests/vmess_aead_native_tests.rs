@@ -707,7 +707,7 @@ fn vmess_packet_addr_domain_without_fake_ip() {
     .to_string();
     let _srv = start_core(&srv_cfg, &dir.0);
 
-    // Client direct UDP listener forwards domain target `udp-c217.test` via packetAddr,
+    // The direct UDP listener forwards the domain target via `packetAddr`,
     // resolved through client's non-fakeIp hosts DNS (per local-resolution IP-lock contract).
     let cli_cfg = json!({
         "dns": {

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! In-memory `inbound[].detour` stream and packet chaining (`Spec L366`, `L1075`, `L1084`, `L1087`).
+//! In-memory `inbound[].detour` stream and packet chaining.
 
 #[cfg(feature = "tun-tcp")]
 use std::collections::HashMap;
@@ -314,7 +314,7 @@ impl NativeSocksDispatcher for DetouringTcpDispatcher {
             .outbound_tag(outbound_index)
     }
 
-    /// Only the terminal inbound enters `route.rules` (`Spec L366`).
+    /// Only the terminal inbound enters `route.rules`.
     fn precheck_static_route(
         &self,
         _pending: &PendingSocksConnect,
@@ -1563,7 +1563,7 @@ mod udp_detour_source_tests {
     use super::*;
 
     #[tokio::test]
-    async fn g17_detour_udp_carrier_bridge_preserves_real_client_source_and_cleans_up() {
+    async fn detour_udp_carrier_bridge_preserves_real_client_source_and_cleans_up() {
         let real_client: SocketAddr = "203.0.113.77:55555".parse().unwrap();
         let outer_local: SocketAddr = "198.51.100.5:8443".parse().unwrap();
         let cancel = CancellationToken::new();
@@ -1727,7 +1727,7 @@ mod udp_detour_source_tests {
             }
         }
 
-        // --- Part 1 (B-18): DetouringUdpDispatcher -> Direct propagates direct.udp_timeout_secs() ---
+        // --- Direct UDP dispatch inherits the outbound timeout when the route omits it ---
         let json = r#"{
             "general": {
                 "schema": {"major": 1, "minor": 0},
@@ -1846,7 +1846,7 @@ mod udp_detour_source_tests {
             (services, ss, udp_disp)
         };
 
-        // B-18 Positive: route returned None -> DetouringUdpDispatcher propagates direct's udpTimeoutSecs (42).
+        // No route override: DetouringUdpDispatcher uses the direct outbound's udpTimeoutSecs (42).
         {
             let sent = Arc::new(AtomicUsize::new(0));
             let (root, _, _) = make_root_services(None, Some(Duration::from_secs(30)), sent);
@@ -1863,7 +1863,7 @@ mod udp_detour_source_tests {
             assert_eq!(open.udp_timeout_secs_override, Some(42));
         }
 
-        // B-18 Negative/Precedence: route returned Some(7) -> DetouringUdpDispatcher preserves Some(7).
+        // Explicit route override: DetouringUdpDispatcher preserves Some(7).
         {
             let sent = Arc::new(AtomicUsize::new(0));
             let (root, _, _) = make_root_services(Some(7), Some(Duration::from_secs(30)), sent);
@@ -1880,7 +1880,7 @@ mod udp_detour_source_tests {
             assert_eq!(open.udp_timeout_secs_override, Some(7));
         }
 
-        // --- Part 2 (A-21): detour UDP -> bare shadowsocks honors policy_watch, udp_idle_policy ---
+        // --- Detoured UDP over bare Shadowsocks honors policy_watch and udp_idle_policy ---
         {
             let sent = Arc::new(AtomicUsize::new(0));
             let (root, ss, udp_disp) =

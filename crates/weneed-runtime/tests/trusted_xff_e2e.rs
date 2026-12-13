@@ -407,7 +407,7 @@ fn trusted_xff_core_to_core_matrix() {
         }
     }
 
-    // Topology B (R15-P1-01 fail-closed UnverifiedProxy must NOT match srcIp=127.0.0.1/32)
+    // Topology B (UnverifiedProxy must fail closed and never match srcIp=127.0.0.1/32)
     // + Topology C (untrusted peer ignores spoofed XFF).
     for (label, trusted_list, rule_cidr, xff_val, should_pass) in [
         ("r15-p1-01-missing-must-not-match-physical", &["127.0.0.1/32"][..], "127.0.0.1/32", None, false),
@@ -783,7 +783,7 @@ fn xhttp_split_stream_up_forged_get_and_r16_delayed_first_byte() {
             let mut h2 = connect_h2_retry(srv_port).await;
             let pad_ref = format!("https://pad.test/?x_padding={}", "X".repeat(120));
 
-            // Case 1: Forged allowed XFF on GET + denied XFF on POST (+ delayed first byte R16-P1-02) -> MUST REJECT!
+            // Case 1: Forged allowed XFF on GET + denied XFF on POST (+ delayed first byte) -> MUST REJECT!
             let sid_bad = "11111111-1111-4111-8111-111111111111";
             let get_bad = http::Request::builder()
                 .method(http::Method::GET)
@@ -823,7 +823,7 @@ fn xhttp_split_stream_up_forged_get_and_r16_delayed_first_byte() {
                 "{proto} xhttp leaked forged GET XFF into POST routing!"
             );
 
-            // Case 2: Denied XFF on GET + allowed multi-hop XFF on POST + 80ms delayed first uplink byte (R16-P1-02) -> MUST SUCCEED!
+            // Case 2: Denied XFF on GET + allowed multi-hop XFF on POST + 80ms delayed first uplink byte -> MUST SUCCEED!
             let sid_ok = "22222222-2222-4222-8222-222222222222";
             let get_ok = http::Request::builder()
                 .method(http::Method::GET)

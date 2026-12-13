@@ -468,7 +468,7 @@ fn vless_mux_cool_udp_and_xudp_substreams_enforce_max_conns_and_expires_at() {
     let vless_port = free_tcp_port();
     let expires_at = rfc3339_utc_after(3);
 
-    // Per A-15 (spec L193/L698): outer VLESS Command::Mux carrier does not occupy a
+    // The outer VLESS Command::Mux carrier does not occupy a
     // maxUserConnections slot; only inner logical substreams count. With maxUserConnections=1:
     // substream 1 succeeds (no self-lock), concurrent substream 2 is rejected with MuxStatus::End,
     // and releasing substream 1 frees the slot for substream 3.

@@ -2355,7 +2355,7 @@ mod wg_icmp_dscp_tests {
     use super::*;
 
     #[test]
-    fn g17_wg_inspect_l3_packet_extracts_icmp_dscp_for_ipv4_and_ipv6() {
+    fn wg_inspect_l3_packet_extracts_icmp_dscp_for_ipv4_and_ipv6() {
         let mut v4 = build_icmp_echo_packet(
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
             IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),

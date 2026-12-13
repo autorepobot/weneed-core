@@ -8,7 +8,7 @@ include!("core_host_raw_server_test_fixtures.rs");
 include!("core_host_raw_server_json_test_fixtures.rs");
 
 #[path = "core_server_network_private_tests.rs"]
-mod network_a9;
+mod scoped_network_hooks;
 
 #[path = "reality_server_async_private_core_tests.rs"]
 mod reality_async_core;

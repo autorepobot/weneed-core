@@ -438,7 +438,7 @@ fn run_actual_two_direction_fairness(end_after_fin: bool) {
         let control = RealityDirectControl::default();
         // A valid End frame makes subsequent uplink input transparent. These
         // are scheduler/byte-count controls, with real Direct qualification
-        // supplied by DIR02 and the registered genuine TLS/Core cases.
+        // supplied by the duplex backpressure test and the TLS/Core integration cases.
         let mut encoder = FrameEncoder::new(USER);
         let prefix = encoder.prepare(&[0x53], 0, VisionCommand::End).unwrap().into_bytes();
         {

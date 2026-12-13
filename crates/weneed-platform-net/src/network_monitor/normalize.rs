@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Bounded WP01 fact reconciliation. Complete replaces, Partial merges,
+//! Bounded network state reconciliation. Complete replaces, Partial merges,
 //! Unknown retains facts but cannot publish. Only a current view is retained.
 use super::{Completeness, FactScope, Observation, ScopeSnapshot};
 #[cfg(any(windows, test))]
@@ -809,7 +809,7 @@ fn normalize(
             .parse::<u32>()
             .map_err(|error| format!("DAD state parse failed: {error}"))?;
         let valid_lifetime = match fact.get("valid_lifetime_nonzero").map(String::as_str) {
-            // Earlier injected WP01 observations did not carry this fact.
+            // Earlier injected network observations did not carry this fact.
             None | Some("true") => true,
             Some("false") => false,
             Some(_) => return Err("invalid address lifetime-validity fact".into()),

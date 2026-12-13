@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let events = sink.clone();
     let abort = weneed_reality_server_flight::CancellationToken::new();
     let worker_abort = abort.clone();
-    // One fixed fixture owner, already present at the pre-Core P0 observation.
+    // One fixed fixture owner, already present at the baseline observation before Core startup.
     // Product threads and this apparatus thread remain separately declared.
     let owner = thread::Builder::new()
         .name(format!("raw-{}-fixture", config.role))

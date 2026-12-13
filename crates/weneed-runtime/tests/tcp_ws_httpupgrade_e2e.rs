@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Milestone D4.1 loopback integration tests:
+//! TCP, WebSocket, and `HTTPUpgrade` loopback integration tests:
 //! - tcp `header.type: "http"` request/response match & 400 Bad Request rejection
-//! - ws path-suffix 0-RTT, custom header 0-RTT, literal Sec-WebSocket-Protocol L03-04 negotiation,
+//! - ws path-suffix 0-RTT, custom header 0-RTT, literal Sec-WebSocket-Protocol negotiation,
 //!   responseHeaders / requestHeaders, and emptyFrame heartbeat
 //! - httpupgrade pipelined outbound 0-RTT (omitted earlyDataHeaderName) and padded+unpadded inbound
 
@@ -492,7 +492,7 @@ fn ws_native_path_suffix_custom_header_and_literal_subprotocol_e2e() {
         drop(srv);
     }
 
-    // 3. Literal Sec-WebSocket-Protocol L03-04 single-token negotiation (wire probe)
+    // 3. Literal Sec-WebSocket-Protocol single-token negotiation (wire probe)
     {
         let srv_port = free_v4_port();
         let srv_cfg = json!({

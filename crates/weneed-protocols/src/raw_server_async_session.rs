@@ -4,7 +4,7 @@
 //! One raw async server session task: typed cancellation/deadline errors,
 //! permit ownership, and the plain/TLS establishment + relay orchestration.
 //! Counter classification points mirror `run_plain_connection` and
-//! `run_tls_connection` line by line (design §3.3/§5.2).
+//! `run_tls_connection` line by line.
 
 use std::error::Error;
 use std::fmt;
@@ -47,13 +47,13 @@ use crate::vless_encryption_server_async::{
 #[path = "unit_tests/raw_server_async_cancellation_tests.rs"]
 mod cancellation_tests;
 
-/// rustls send buffer cap, unchanged from the sync TLS server (design §5.5).
+/// rustls send buffer cap, unchanged from the sync TLS server.
 const TLS_SEND_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Whole-server cancellation observed by the async engine. The kind is
 /// deliberately not `Interrupted` during establishment so tokio's
-/// `write_all`/`read_exact` Interrupted-retry can never swallow it (design
-/// §5.2); in the async engine cancellation arrives through select arms, never
+/// `write_all`/`read_exact` retry handling cannot swallow it.
+/// Cancellation arrives through select arms in the async engine, never
 /// through the I/O error channel.
 #[derive(Debug)]
 pub struct RawAsyncServerCancelled;
@@ -118,7 +118,7 @@ pub fn is_raw_async_cancellation(mut error: &(dyn Error + 'static)) -> bool {
 
 /// Runs one establishment-phase I/O future against the single absolute
 /// deadline and whole-server cancellation; progress never refreshes the
-/// deadline (design §5.2).
+/// deadline.
 ///
 /// # Errors
 /// Returns cancellation, establishment deadline expiry, or the inner future's I/O error.
@@ -277,8 +277,8 @@ enum EstablishPhase {
     Failed,
 }
 
-/// Bridge submission and the sync-identical dispatch classification (design
-/// §5.2/§5.3). Plaintext passes `deadline: None` (routing/DNS/dial bounded by
+/// Bridge submission uses the same dispatch classification as the sync path.
+/// Plaintext passes `deadline: None` (routing/DNS/dial bounded by
 /// cancellation only); TLS passes the shared establishment deadline.
 #[allow(
     clippy::too_many_arguments,
@@ -1082,7 +1082,7 @@ pub async fn run_tls_session<R, D, S>(
 /// body-mode validation, destination extraction, bridge dispatch, target
 /// preparation, response encode and the counted response flush. Extraction
 /// moves code only; every classification text and its order is byte-identical
-/// to the inline form (design §3.3 parity with the sync owners). Plaintext
+/// to the inline form and matches the synchronous implementation. Plaintext
 /// passes `bridge_deadline: None` (dispatch bounded by cancellation only);
 /// TLS passes the shared establishment deadline to both phases.
 #[allow(
@@ -1212,7 +1212,7 @@ pub async fn respond_plain<IO: AsyncWrite + Unpin>(
 }
 
 /// TLS-session accept with the missing-notify/truncated-record rewrap at EOF
-/// (design §5.5). Extraction moves code only; the classification order is
+/// preserves the classification order, which is
 /// byte-identical to the inline form.
 async fn accept_over_tls<R, D, S>(
     stream: RustlsAsyncStream<ServerConnection, ObservedAsyncIo>,
@@ -1303,7 +1303,7 @@ mod raw_tls_session_edge_tests {
         clippy::too_many_lines,
         reason = "Positive and negative raw TLS multi-key ECH integration test"
     )]
-    async fn b06_raw_tls_establish_selects_secondary_ech_key_and_rejects_unknown_key() {
+    async fn raw_tls_establish_selects_secondary_ech_key_and_rejects_unknown_key() {
         let mut params = rcgen::CertificateParams::new(vec![
             "outer.ech.test".to_owned(),
             "inner.ech.test".to_owned(),

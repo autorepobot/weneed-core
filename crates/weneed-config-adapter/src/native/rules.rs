@@ -727,7 +727,7 @@ impl RuleSets {
                     ));
                 }
                 // Static bootstrap self-cycle check: detour pointing directly or through groups
-                // to a `direct` outbound whose egressFilter references this remote rule set (`L1621`).
+                // to a `direct` outbound whose egressFilter references this remote rule set.
                 let reachable = super::group::collect_reachable_outbounds(idx, outbounds);
                 if reachable.iter().any(|&member_idx| {
                     outbounds.get(member_idx).is_some_and(|member| {
@@ -1829,13 +1829,13 @@ pub(super) fn valid_rule_set_tag(tag: &str) -> bool {
 mod rule_sets_extended_config_tests;
 
 #[cfg(test)]
-mod a41_tls_spoof_platform_tests {
+mod tls_spoof_platform_tests {
     use serde_json::json;
 
     use crate::{TunHostPlatform, parse_native_config_json_for_platform};
 
     #[test]
-    fn a41_tls_spoof_enabled_fails_closed_on_windows_macos_ios_freebsd_and_allows_linux() {
+    fn tls_spoof_enabled_fails_closed_on_windows_macos_ios_freebsd_and_allows_linux() {
         let cfg = json!({
             "general": {"schema": {"major": 1, "minor": 0}},
             "inbound": [{

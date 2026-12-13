@@ -649,7 +649,7 @@ where
 /// FIFO ticket gate ordering the two relay directions' client acquisitions.
 /// std `Mutex` on Windows (SRWLOCK) permits barging: a hot polling loop that
 /// re-locks immediately after releasing can starve a queued waiter for seconds
-/// (RUST-ENCRYPTED-VISION-RELAY-STARVATION-20260926). The gate grants turns in arrival order, so a waiter
+/// when relaying encrypted Vision traffic. The gate grants turns in arrival order, so a waiter
 /// queued while the other direction polls is served within one poll cycle.
 /// With no waiter, behavior matches a plain mutex; the gate's own inner mutex
 /// is held only for counter updates, never across I/O.

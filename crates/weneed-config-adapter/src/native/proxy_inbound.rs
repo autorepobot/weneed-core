@@ -204,7 +204,7 @@ pub(super) fn parse_mixed(
     )?;
     let udp_opt = optional_bool(&mut settings, "udpRelay")?;
     // On `mixed`, `udpRelay` also controls HTTP-branch `sing-uot` v1/v2 even when SOCKS
-    // `versions` omits `"5"` (Spec L780); only SOCKS5-specific `udpAdvertiseAddress` and
+    // `versions` omits `"5"`; only SOCKS5-specific `udpAdvertiseAddress` and
     // `udpPort` are ignored with a warning when version 5 is not enabled.
     let udp_relay = udp_opt.unwrap_or(true);
     let mut udp_advertise_host = parse_udp_advertise_host(&mut settings, "udpAdvertiseAddress")?;

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Phase-0 TLS controls for the raw async server engine (design §9, unique
-//! test names 15-21). Real rustls peers on IPv4 loopback; bounded fixture
+//! TLS tests for the raw async server engine use
+//! real rustls peers on IPv4 loopback with bounded fixture
 //! I/O. Controls pin: absolute handshake deadline, typed cancellation
 //! (non-Interrupted kind), TLS1.3-only negotiation with ALPN observation,
 //! missing-`close_notify` vs truncated record classification, ciphertext
@@ -295,7 +295,7 @@ fn tls_async_establishment_cancel_during_handshake_typed() {
         ))
         .unwrap_err();
     // The establishment-phase cancellation keeps a non-Interrupted kind so no
-    // I/O retry helper anywhere can swallow it (design §5.2).
+    // I/O retry helper anywhere can swallow it.
     assert_eq!(error.kind(), io::ErrorKind::Other);
     assert!(is_raw_async_cancellation(&error));
     peer.join().unwrap();
@@ -588,7 +588,7 @@ fn tls_async_close_deadline_single_and_close_notify_exactly_once() {
     assert_eq!(snapshot.tcp_write_shutdowns, 1);
     assert_eq!(snapshot.close_notify_received, 1);
 
-    // Scenario B (deterministic, c19 lesson): the socket-level close-block
+    // The original attempt to block socket closure relied on a setup whose
     // geometry proved unreliable — loopback kernel buffers absorbed the whole
     // 16KiB ciphertext despite 1024B buffer requests, the close completed and
     // the relay then pended on the silent uplink past the observation bound.

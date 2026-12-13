@@ -120,7 +120,7 @@ fn cert_key_0600_and_runtime_expired_warm_cache_rejected() {
     .unwrap();
     let chain_pem = pem_encode("CERTIFICATE", leaf_der.as_ref());
 
-    // Dummy initial cert/key to pass static L08-02 file presence while testing expired runtime warm cache.
+    // Dummy initial cert/key to pass static file presence checks while testing expired runtime warm cache.
     let esc_dir = data_dir.to_string_lossy().replace('\\', "\\\\");
     let cfg = format!(
         r#"{{
@@ -1578,7 +1578,7 @@ fn acme_directory_external_account_required_local_preflight() {
 }
 
 #[test]
-fn a11_acme_new_order_replaces_only_sent_when_directory_supports_ari() {
+fn acme_new_order_replaces_only_sent_when_directory_supports_ari() {
     use super::acme::build_acme_new_order_payload;
     use weneed_config_adapter::{AcmeDirectoryWire, AcmeIdentifierPlan};
 
@@ -1619,7 +1619,7 @@ fn a11_acme_new_order_replaces_only_sent_when_directory_supports_ari() {
     clippy::too_many_lines,
     reason = "end-to-end OCSP worker test covers static disk reload immediate wake and expired staple clearing on both static and dynamic workers"
 )]
-fn b02_ocsp_workers_wake_on_static_reload_and_clear_expired_staples() {
+fn ocsp_workers_wake_on_static_reload_and_clear_expired_staples() {
     use super::workers::{run_dynamic_ocsp_worker, run_static_ocsp_worker};
     use aws_lc_rs::digest::{self, SHA1_FOR_LEGACY_USE_ONLY};
     use aws_lc_rs::signature::Ed25519KeyPair;

@@ -1279,7 +1279,7 @@ fn dns_resolver_network_selection_fails_closed_when_unmatched_and_exempts_loopba
         }
     }
 
-    // Positive: loopback server is exempt from networkSelection per Spec L1190 and succeeds.
+    // Loopback servers bypass networkSelection and should connect successfully.
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = sock.local_addr().unwrap();
     sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
@@ -3359,7 +3359,7 @@ fn dns_remote_udp_connect_timeout_bounds_silent_endpoint() {
     clippy::too_many_lines,
     reason = "end-to-end G-16 test verifies dynamic resolver optimistic stale cache hit and async background refresh"
 )]
-fn dns_g16_dynamic_optimistic_cache_triggers_background_refresh() {
+fn dns_dynamic_optimistic_cache_triggers_background_refresh() {
     let _lock = SYSTEM_OVERRIDE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -3492,7 +3492,7 @@ fn dns_g16_dynamic_optimistic_cache_triggers_background_refresh() {
     clippy::too_many_lines,
     reason = "end-to-end G-16 test verifies dhcp cache key isolation by effective policy.clientSubnet"
 )]
-fn dns_g16_dhcp_cache_key_isolates_policy_client_subnet() {
+fn dns_dhcp_cache_key_isolates_policy_client_subnet() {
     struct DhcpResetGuard;
     impl Drop for DhcpResetGuard {
         fn drop(&mut self) {
@@ -3621,7 +3621,7 @@ fn dns_g16_dhcp_cache_key_isolates_policy_client_subnet() {
     clippy::too_many_lines,
     reason = "loopback h2c direct DoH test validates 2xx acceptance, Content-Type enforcement, and Content-Encoding rejection"
 )]
-fn dns_g16_doh_h2_direct_validates_status_content_type_and_encoding() {
+fn dns_doh_h2_direct_validates_status_content_type_and_encoding() {
     struct LoopbackDetourStream(tokio::net::TcpStream);
 
     impl tokio::io::AsyncRead for LoopbackDetourStream {
@@ -3850,7 +3850,7 @@ fn dns_g16_doh_h2_direct_validates_status_content_type_and_encoding() {
     clippy::too_many_lines,
     reason = "end-to-end G-09 test verifies DoT pool eviction, GenerationClientSessionStore, and dns.cache flush on CA reload"
 )]
-fn g09_dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
+fn dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::io::Write as _;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -4042,7 +4042,7 @@ fn g09_dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
         );
 
         // Negative: hot-reload CA1 -> CA2 (advancing tls_auth_gen).
-        // Both dns.cache AND idle DoT TLS connection must be evicted; querying cached.g09.test
+        // Evict both the DNS cache entry and the idle DoT connection. A repeat query
         // must NOT serve stale cache AND must NOT reuse the old idle DoT socket -> fails TLS!
         {
             let mut f = std::fs::File::create(&ca_file).unwrap();
@@ -4082,7 +4082,7 @@ fn g09_dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
     clippy::too_many_lines,
     reason = "verifies A-08 general.userAgent wiring across DoH H1 wire, H1 resolver, H2 direct detour, H2 pooled, and explicit per-resolver header override"
 )]
-fn a08_general_user_agent_flows_to_doh_h1_h2_and_respects_per_resolver_override() {
+fn general_user_agent_flows_to_doh_h1_h2_and_respects_per_resolver_override() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // 1. Direct H1 wire encoder defaults to curl/8.12.1 (never Go-http-client/1.1).
@@ -4235,7 +4235,7 @@ fn a08_general_user_agent_flows_to_doh_h1_h2_and_respects_per_resolver_override(
     clippy::too_many_lines,
     reason = "verifies A-43 direct-detour DoH http/1.1 ALPN fallback, h2-only rejection, and real ECH with 1x retry_configs"
 )]
-fn a43_direct_detour_https_supports_http1_alpn_fallback_and_ech_retry_configs() {
+fn direct_detour_https_supports_http1_alpn_fallback_and_ech_retry_configs() {
     use base64ct::{Base64, Encoding as _};
     use rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES;
     use rustls::crypto::hpke::HpkePrivateKey;
@@ -4499,7 +4499,7 @@ fn a43_direct_detour_https_supports_http1_alpn_fallback_and_ech_retry_configs() 
             .unwrap();
 
         // Positive: alpn=["h2","http/1.1"] with stale ECH config -> retries once with retry_configs,
-        // decrypts inner SNI ("doh-inner.a43.test"), and succeeds via HTTP/1.1 ALPN fallback!
+        // decrypts the configured inner SNI, and succeeds via HTTP/1.1 ALPN fallback.
         let plan_ok = make_plan(json!(["h2", "http/1.1"]));
         let native_dns = plan_ok.dns().unwrap().native().unwrap();
         let weneed_config_adapter::NativeDnsResolverKind::Https(https_plan) =
@@ -4556,7 +4556,7 @@ fn a43_direct_detour_https_supports_http1_alpn_fallback_and_ech_retry_configs() 
 }
 
 #[test]
-fn b35_edns_capability_registry_isolates_distinct_unix_socket_paths() {
+fn edns_capability_registry_isolates_distinct_unix_socket_paths() {
     let mut caps = cache::EdnsCapabilityRegistry::default();
     let (auth, _) = permissive_authority_and_platform();
     let scope = Some(auth.resolver_scope());
@@ -4586,7 +4586,7 @@ fn b35_edns_capability_registry_isolates_distinct_unix_socket_paths() {
 }
 
 #[test]
-fn d5e_dns_over_tcp_uses_deferred_tfo_and_returns_valid_response() {
+fn dns_over_tcp_uses_deferred_tfo_and_returns_valid_response() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -4724,7 +4724,7 @@ async fn spawn_dot_tfo_test_server(
 }
 
 #[test]
-fn d5e_dot_uses_deferred_tfo_for_tls_client_hello_and_dns_exchange() {
+fn dot_uses_deferred_tfo_for_tls_client_hello_and_dns_exchange() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

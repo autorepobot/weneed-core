@@ -266,7 +266,7 @@ pub enum VlessOutboundEncryptionPlan {
     },
 }
 
-/// Formats a 16-byte VLESS UUID into canonical 36-char lowercase hyphenated text (`L04-03`).
+/// Formats a 16-byte VLESS UUID into canonical 36-char lowercase hyphenated text.
 #[must_use]
 pub fn format_canonical_vless_uuid(id: &[u8; 16]) -> String {
     format!(
@@ -325,7 +325,7 @@ impl VlessInboundUserPlan {
         &self.control
     }
 
-    /// Deterministic non-credential account identifier (`vless:<sha256_hex_12>`, `L04-03`).
+    /// Deterministic non-credential account identifier (`vless:<sha256_hex_12>`).
     #[must_use]
     pub fn account_id(&self) -> &str {
         &self.account_id

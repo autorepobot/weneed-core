@@ -35,7 +35,7 @@ fn sha256_bytes(input: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Redacted view of one live `VMess` inbound account (`L04-03`: never exposes raw UUID).
+/// Redacted view of one live `VMess` inbound account. Never exposes the raw UUID.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VmessUserView {
     pub account_id: Box<str>,
@@ -666,7 +666,7 @@ impl VmessInboundRuntime {
         kicked
     }
 
-    /// Returns a redacted snapshot keyed by `accountId` for reload-diff reporting (`L14-01`).
+    /// Returns a redacted snapshot keyed by `accountId` for reload-diff reporting.
     #[must_use]
     pub fn snapshot_digest_map(
         &self,

@@ -24,7 +24,7 @@ pub enum SocksAuthPlan {
     Password,
 }
 
-/// Reply timing policy for proxy `CONNECT` requests (`L709-716`).
+/// Reply timing policy for proxy `CONNECT` requests.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ConnectReplyMode {
     /// Send proxy `CONNECT` reply only after route resolution + target/carrier readiness (or sniff/sing-uot exception).
@@ -85,7 +85,7 @@ pub struct SocksAuthenticatedAccount {
     pub control: NativeAccountControl,
 }
 
-/// Redacted view of one configured HTTP / SOCKS / Mixed account for management API reads (`L04-03`).
+/// Redacted view of one configured HTTP / SOCKS / Mixed account for management API reads.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProxyUserView {
     pub account_id: Box<str>,
@@ -101,7 +101,7 @@ pub struct ProxyAccountMutationOutcome {
     pub revoke_sessions: bool,
 }
 
-/// Result of deleting an existing live proxy account via management API (`L14-02`).
+/// Result of deleting an existing live proxy account via management API.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProxyAccountDeleteOutcome {
     pub account_id: Box<str>,
@@ -310,7 +310,7 @@ impl ProxyUserStore {
         })
     }
 
-    /// Constant-time raw UTF-8 HTTP Basic authentication (`L03-01`).
+    /// Constant-time raw UTF-8 HTTP Basic authentication.
     /// Never matches SOCKS4 empty-password accounts (`account.password.is_empty()`).
     #[must_use]
     pub fn authenticate_http_basic_at(
@@ -368,7 +368,7 @@ impl ProxyUserStore {
             .map(|acc| acc.control.clone())
     }
 
-    /// Lists all configured/live accounts without exposing passwords (`L04-03`).
+    /// Lists all configured/live accounts without exposing passwords.
     #[must_use]
     pub fn list_users(&self) -> Vec<ProxyUserView> {
         let guard = self
@@ -391,7 +391,7 @@ impl ProxyUserStore {
             .collect()
     }
 
-    /// Looks up one user by canonical `<protocol>:<username>` or bare `<username>` (`L04-03`).
+    /// Looks up one user by canonical `<protocol>:<username>` or bare `<username>`.
     #[must_use]
     pub fn get_user(&self, id_or_username: &str) -> Option<ProxyUserView> {
         let guard = self
@@ -410,11 +410,11 @@ impl ProxyUserStore {
         })
     }
 
-    /// Adds a new user dynamically via `POST /api/v1/inbounds/{tag}/users` (`L14-01`).
+    /// Adds a new user dynamically via `POST /api/v1/inbounds/{tag}/users`.
     ///
     /// # Errors
     /// Enforces all startup username uniqueness, RFC 7617 / RFC 1929 / SOCKS4 byte limits,
-    /// `versions` reachability (`L706` ③), and capacity bounds.
+    /// `versions` reachability, and capacity bounds.
     pub fn add_user(
         &self,
         mut username: Zeroizing<String>,
@@ -471,7 +471,7 @@ impl ProxyUserStore {
         })
     }
 
-    /// Patches an existing user's password or policy/validity fields via `PATCH /users/{id}` (`L14-01`).
+    /// Patches an existing user's password or policy/validity fields via `PATCH /users/{id}`.
     ///
     /// # Errors
     /// Returns [`ProxyAccountError::NotFound`] or [`ProxyAccountError::Validation`].
@@ -587,8 +587,8 @@ impl ProxyUserStore {
         })
     }
 
-    /// Deletes a live user while upholding `L14-02` (never silently degrading last-user deletion
-    /// into an anonymous open proxy unless `allow_anonymous == true`).
+    /// Deleting the last live user must never turn the proxy
+    /// into an anonymous open proxy unless `allow_anonymous == true`.
     ///
     /// # Errors
     /// Returns [`ProxyAccountError::NotFound`] or [`ProxyAccountError::Validation`].
@@ -627,7 +627,7 @@ impl ProxyUserStore {
             guard.auth_required = false;
             became_anonymous = true;
         }
-        // Note: if remaining_users == 0 && !allow_anonymous, auth_required stays TRUE (L14-02)!
+        // If remaining_users == 0 && !allow_anonymous, auth_required stays true.
         Ok(ProxyAccountDeleteOutcome {
             account_id,
             remaining_users,
@@ -635,7 +635,7 @@ impl ProxyUserStore {
         })
     }
 
-    /// Explicitly switches authentication gate (`L14-02`).
+    /// Explicitly switches authentication gate.
     ///
     /// # Errors
     /// Rejects disabling auth without `allow_anonymous: true` or while users still exist.
@@ -668,7 +668,7 @@ impl ProxyUserStore {
     }
 
     /// Computes redacted `<protocol>:<username>` diff between the live store and its startup
-    /// declarative snapshot (`L14-01` signal reload warning).
+    /// declarative snapshot for the signal-triggered reload warning.
     #[must_use]
     pub fn diff_from_initial(&self) -> ProxyUserDiff {
         let guard = self
@@ -711,7 +711,7 @@ impl ProxyUserStore {
     }
 
     /// Exports redacted live account digests (`<protocol>:<username> -> (username, password_sha256, control)`)
-    /// for computing `L14-01` signal-reload diffs without exposing raw passwords.
+    /// for computing signal-reload diffs without exposing raw passwords.
     #[must_use]
     pub fn redacted_digests(&self) -> RedactedProxyDigests {
         let guard = self
@@ -1011,13 +1011,13 @@ impl SocksInboundPlan {
         &self.bind
     }
 
-    /// Whether SOCKS5 `UDP ASSOCIATE` / `sing-uot` UDP relay is enabled (`Spec L747`).
+    /// Whether SOCKS5 `UDP ASSOCIATE` / `sing-uot` UDP relay is enabled.
     #[must_use]
     pub const fn udp_relay(&self) -> bool {
         self.udp_relay
     }
 
-    /// Optional explicit IP advertised in SOCKS5 `UDP ASSOCIATE` reply (`Spec L749`).
+    /// Optional explicit IP advertised in SOCKS5 `UDP ASSOCIATE` reply.
     /// Returns `None` when omitted or when a domain name is configured (use [`Self::udp_advertise_host`]).
     #[must_use]
     pub const fn udp_advertise_address(&self) -> Option<IpAddr> {
@@ -1027,13 +1027,13 @@ impl SocksInboundPlan {
         }
     }
 
-    /// Optional explicit IP or domain name advertised in SOCKS5 `UDP ASSOCIATE` reply (`Spec L749`).
+    /// Optional explicit IP or domain name advertised in SOCKS5 `UDP ASSOCIATE` reply.
     #[must_use]
     pub const fn udp_advertise_host(&self) -> Option<&crate::AddressPlan> {
         self.udp_advertise_host.as_ref()
     }
 
-    /// Optional port ranges for ephemeral SOCKS5 `UDP ASSOCIATE` sockets (`Spec L750`).
+    /// Optional port ranges for ephemeral SOCKS5 `UDP ASSOCIATE` sockets.
     #[must_use]
     pub fn udp_port_ranges(&self) -> Option<&[(u16, u16)]> {
         self.udp_port_ranges.as_deref()

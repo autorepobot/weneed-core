@@ -431,7 +431,7 @@ pub(super) fn parse_wireguard_settings(
     // 5. amnezia (parse early for MTU padding checks and WARP coexistence check)
     let amnezia = parse_amnezia(take_object(&mut settings, "amnezia")?, warnings)?;
 
-    // 6. mtu (unconditional default 1408 matching spec L1722; 1280..=65535 if IPv6 present, else 576..=65535)
+    // 6. mtu defaults to 1408. The range is 1280..=65535 with IPv6 and 576..=65535 otherwise.
     let mtu_path = settings.field_path("mtu");
     let default_mtu = 1408;
     let (mtu, mtu_explicit) = if let Some(val) = settings.take_exact("mtu") {

@@ -111,7 +111,7 @@ pub struct NativeMdnsPlan {
     pub dial: NativeLocalDnsDialPlan,
 }
 
-/// Linux `systemd-resolved` D-Bus resolver takeover configuration (`P:L1503-1506`).
+/// Linux `systemd-resolved` D-Bus resolver takeover configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeResolvedDnsPlan {
     pub tag: Box<str>,
@@ -1354,4 +1354,4 @@ mod dns_extended_config_tests;
 
 #[cfg(test)]
 #[path = "../unit_tests/native_dns_audit_tests.rs"]
-mod w1_dns_audit_tests;
+mod dns_validation_tests;

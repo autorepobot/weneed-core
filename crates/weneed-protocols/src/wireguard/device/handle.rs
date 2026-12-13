@@ -21,7 +21,7 @@ use super::engine::DeviceEngine;
 
 pub(super) const MAX_STAGED_PACKETS_PER_PEER: usize = 64;
 
-/// Single UDP noise packet generator entry for `dial.udpNoise` (`L1216`).
+/// Single UDP noise packet generator entry for `dial.udpNoise`.
 #[derive(Clone, Debug)]
 pub struct WgUdpNoisePacket {
     pub static_payload: Option<Box<[u8]>>,
@@ -31,7 +31,7 @@ pub struct WgUdpNoisePacket {
     pub apply_to: u8, // 0 = both, 1 = ipv4, 2 = ipv6
 }
 
-/// Runtime UDP noise configuration for `dial.udpNoise` (`L1216`).
+/// Runtime UDP noise configuration for `dial.udpNoise`.
 #[derive(Clone, Debug)]
 pub struct WgUdpNoiseConfig {
     pub reset_secs: InclusiveRange,
@@ -108,7 +108,7 @@ impl WgUdpNoiseConfig {
 /// Outer packet transport attached to a [`WgDevice`].
 pub enum WgOuterTransport {
     UdpSockets(Vec<Arc<UdpSocket>>),
-    /// Outer UDP sockets with explicit per-socket `dual_stack` capability flags (`A-06`).
+    /// Outer UDP sockets with explicit per-socket `dual_stack` capability flags.
     UdpSocketsWithMeta(Vec<(Arc<UdpSocket>, bool)>),
     InMemory(InMemoryWgEndpointIo),
     Channel {
@@ -289,7 +289,7 @@ impl WgDevice {
         Self::spawn_with_runtime_options(config, outer, workers, udp_noise, None)
     }
 
-    /// Starts a WireGuard device with runtime `endpoint_refresh_notify` hook for handshake timeouts (`B-32`).
+    /// Starts a WireGuard device with runtime `endpoint_refresh_notify` hook for handshake timeouts.
     ///
     /// # Errors
     /// Returns an error if the local key is invalid or `allowedIps` collides across peers.

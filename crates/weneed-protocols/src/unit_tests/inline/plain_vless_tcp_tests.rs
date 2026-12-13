@@ -276,7 +276,7 @@ fn cancelled_encrypted_target_write_retry_does_not_need_downlink_stop() {
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
 }
 /// A waiting download takes its turn before the 10 ms upload poller can reacquire the gate.
-/// Regression test for RUST-ENCRYPTED-VISION-RELAY-STARVATION-20260926.
+/// Regression test for writer starvation in the encrypted Vision relay.
 #[test]
 fn fair_turn_gate_serves_waiters_in_ticket_order() {
     let turn = FairTurn::new();

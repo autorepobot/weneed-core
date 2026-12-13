@@ -968,7 +968,7 @@ pub(super) fn compute_wireguard_start_order(
 }
 
 #[cfg(all(test, feature = "transport-ws"))]
-mod a37_native_ws_scoped_resolution_tests {
+mod native_ws_scoped_resolution_tests {
     use super::*;
     use std::net::IpAddr;
     use std::time::Duration;
@@ -1005,7 +1005,7 @@ mod a37_native_ws_scoped_resolution_tests {
     }
 
     #[test]
-    fn a37_native_non_tun_ws_outbound_uses_scoped_resolution_and_accepts_ipv6_non_asis() {
+    fn native_non_tun_ws_outbound_uses_scoped_resolution_and_accepts_ipv6_non_asis() {
         let native = weneed_config_adapter::parse_native_config_json(
             r#"{
                 "general": {"schema": {"major": 1, "minor": 0}},

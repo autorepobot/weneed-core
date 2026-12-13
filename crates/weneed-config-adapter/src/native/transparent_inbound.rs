@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Native `protocol: "redirect"` and `protocol: "tproxy"` inbound plans (`P:L965-979`).
+//! Native `protocol: "redirect"` and `protocol: "tproxy"` inbound plans.
 
 use super::tun::{self, NativeTunUdpNatPlan};
 use super::integer;
 use crate::json::JsonObject;
 use crate::{ConfigError, ConfigWarning};
 
-/// Validated `protocol: "redirect"` inbound plan (`P:L965-969`).
+/// Validated `protocol: "redirect"` inbound plan.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RedirectInboundPlan {}
 
-/// Validated `protocol: "tproxy"` inbound plan (`P:L970-979`).
+/// Validated `protocol: "tproxy"` inbound plan.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TproxyInboundPlan {
     owns_tcp: bool,

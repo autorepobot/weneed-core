@@ -7,7 +7,7 @@
 )]
 
 //! Embedded iOS `NEPacketTunnelProvider` (`NEPacketTunnelFlow`) FFI packet channel and
-//! atomic `(prefixes, captureScope, dns, httpProxy)` handoff registry (`L06-09` & `L02-06`).
+//! atomic `(prefixes, captureScope, dns, httpProxy)` handoff registry.
 //!
 //! Unlike POSIX file descriptors, Apple's public `NEPacketTunnelFlow` API exposes discrete L3
 //! packets without exposing an internal kernel utun file descriptor. The Swift host extension

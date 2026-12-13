@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Independent P2 coverage of the unauthenticated, threaded fallback relay.
+//! Independent coverage of the unauthenticated, threaded fallback relay.
 //! Ordinary verified TLS is only the client/target protocol; no VLESS request
 //! or Reality proof is sent, and authenticated-session counts must stay zero.
 use super::*;

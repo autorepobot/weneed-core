@@ -185,7 +185,7 @@ impl StreamingRelayReport<TestWriter> for TestReport {
 }
 
 // This is a real TCP commit_reply producer control, not a real Core or H2
-// session. The per-Core seam wiring is separately provided for later K4.
+// session. The per-Core observer is wired separately.
 struct PartialReplyObserver {
     prefix: Option<usize>,
     committed: std::sync::atomic::AtomicUsize,

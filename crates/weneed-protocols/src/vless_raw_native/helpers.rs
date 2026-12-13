@@ -103,7 +103,7 @@ fn parse_endpoint_host_port(endpoint: &str) -> Option<(&str, u16)> {
 
 #[cfg(feature = "transport-grpc")]
 pub(super) fn grpc_default_authority(outbound: &OutboundHandlerPlan, endpoint: &str) -> String {
-    // Spec L1468/L1512 fallback chain when explicit `grpc.authority` is omitted:
+    // Fallback chain when explicit `grpc.authority` is omitted:
     // 1. TLS `serverName` or REALITY `serverName` (NOT `verifyServerNames`)
     // 2. `server.address` + optional `:port` (bracket IPv6 literals, omit default `:80`/`:443`)
     // 3. `server.unixPath` -> `"localhost"`
@@ -931,7 +931,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "verifies RealityTcp purpose enforcement across multi-candidate and tcpFragment dial paths"
     )]
-    async fn b28_reality_multi_candidate_and_tcp_fragment_use_reality_tcp_purpose() {
+    async fn reality_multi_candidate_and_tcp_fragment_use_reality_tcp_purpose() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accept_task = tokio::spawn(async move {

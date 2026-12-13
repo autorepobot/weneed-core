@@ -594,7 +594,7 @@ where
     }
 
     /// Ordinary TLS inherits its accept-to-established deadline through the
-    /// same A9 route, resolver and platform dialer used by the other servers.
+    /// same scoped route, resolver and platform dialer used by the other servers.
     ///
     /// # Errors
     /// Returns VLESS authentication, policy, routing, DNS, deadline, or dial failures.
@@ -812,7 +812,7 @@ where
     }
 
     /// The async establish bridge's entry into the identical routing,
-    /// scoped-DNS and single-dial stage (design §4.2).
+    /// scoped-DNS and single-dial stage.
     ///
     /// # Errors
     /// Returns a network error if the server network context cannot be started.
@@ -978,7 +978,7 @@ pub enum VlessTcpDispatch<T> {
 }
 
 /// Routing, scoped-DNS and single-dial outcome shared by the sync dispatch
-/// and the async establish bridge (design §4.2: pure extraction).
+/// and the async establish bridge.
 #[derive(Debug)]
 pub enum EstablishTarget {
     Connected(Box<ServerTcpTarget<TcpStream>>),
@@ -1242,7 +1242,7 @@ mod plain_vless_edge_tests {
     }
 
     #[test]
-    fn a19_admit_vless_policy_fails_closed_when_client_ip_absent_and_ip_limit_set() {
+    fn admit_vless_policy_fails_closed_when_client_ip_absent_and_ip_limit_set() {
         let json = r#"{
             "general": {
                 "schema": {"major": 1, "minor": 0},
@@ -1285,7 +1285,7 @@ mod plain_vless_edge_tests {
         .with_policy_enforcer(enforcer);
         service.log_runtime = Some(Arc::clone(&log_rt));
 
-        // B-12 accessors check:
+        // Verify the service exposes its configured inbound settings.
         assert_eq!(service.inbound_tag(), "vless-a19");
         assert!(service.log_runtime().is_some());
 
@@ -1308,7 +1308,7 @@ mod plain_vless_edge_tests {
         let lim_auth = make_auth([0x11_u8; 16]);
         let unlim_auth = make_auth([0x22_u8; 16]);
 
-        // Negative (A-19): client_ip == None with ipLimit > 0 MUST fail closed!
+        // Without a client IP, a positive ipLimit must fail closed.
         assert!(
             service.admit_vless_policy(None, Some(&lim_auth)).is_err(),
             "ipLimit > 0 must fail closed when client_ip is None"

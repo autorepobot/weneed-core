@@ -101,7 +101,7 @@ pub enum RuleSetKeyError {
     Io,
 }
 
-/// Process-lifetime or persisted 32-byte HMAC-SHA256 key (`L04-04` & cache integrity).
+/// Process-lifetime or persisted 32-byte HMAC-SHA256 key for baseline and cache integrity.
 pub struct HmacKey {
     bytes: Zeroizing<[u8; 32]>,
 }
@@ -418,7 +418,7 @@ pub fn write_rule_set_cache(
     write_atomic_file(path, &out, true)
 }
 
-/// Reads an HMAC-signed `L04-04` persisted consumer safety baseline, returning `Some(IpSet)` only
+/// Reads an HMAC-signed persisted consumer safety baseline, returning `Some(IpSet)` only
 /// when MAC validates, `raw_cache_sha256` binds to the current raw cache bytes, and decoded
 /// interval hash matches `accepted_canonical_hash`.
 #[must_use]
@@ -472,7 +472,7 @@ pub fn read_safety_anchor(
     (set.canonical_hash() == accepted_hash).then_some(set)
 }
 
-/// Persists an HMAC-signed `L04-04` consumer safety anchor for `ref_identity`.
+/// Persists an HMAC-signed consumer safety anchor for `ref_identity`.
 ///
 /// # Errors
 /// Returns an [`io::Error`] if the anchor directory cannot be created, any length
@@ -745,7 +745,7 @@ mod tests {
             CacheReadOutcome::CorruptOrTampered
         ));
 
-        // L04-04 anchor binding check.
+        // Check that the safety anchor stays bound to its reference.
         let set: IpSet = [IpInterval::new(
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
             IpAddr::V4(Ipv4Addr::new(10, 255, 255, 255)),

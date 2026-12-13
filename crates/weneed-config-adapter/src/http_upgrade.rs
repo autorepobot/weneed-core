@@ -330,7 +330,7 @@ impl HttpUpgradePlan {
             });
         }
 
-        // Startup HTTP/1.1 wire budget checks (SSoT L570 / L1474).
+        // Startup HTTP/1.1 wire budget checks.
         let req_start_line_len = 4 + target.len() + 11;
         let encoded_early_len = early_data
             .as_ref()

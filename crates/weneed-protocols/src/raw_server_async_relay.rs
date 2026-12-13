@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Async bidirectional relay for the raw async server (design §3.6/§5.1).
+//! Async bidirectional relay for the raw async server.
 //! Two direction futures live inside the single session task; the executor
 //! alternates them, so no per-connection thread, mutex or FIFO gate exists.
 //! Directional EOF propagates independently (plain FIN, TLS `close_notify`),
 //! cancellation is always the whole-session outcome, and target writes are
 //! counted-exact by construction: `write_all` advances only by successful
-//! counts and any error is terminal without retry or replay (design §5.4).
+//! counts and any error is terminal without retry or replay.
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ use crate::raw_server_async_observe::{
 use crate::raw_server_async_session::{RawAsyncServerDeadline, RawAsyncServerEof};
 use crate::reality_async::RustlsAsyncStream;
 
-/// Per-direction application relay buffer (design §5.6, unchanged from sync).
+/// Per-direction application relay buffer (unchanged from sync).
 const RELAY_BUFFER_BYTES: usize = 16 * 1024;
 
 /// A session-local read boundary. Only target reads stop synthetically;
@@ -394,7 +394,7 @@ where
 /// before its counted target write. A clean TLS EOF (`close_notify` seen by
 /// rustls, delivered as `Ok(0)`) is counted; a TLS EOF without `close_notify`
 /// keeps the missing-notify/truncated-record distinction via the shared
-/// record-boundary tracker (design §5.5).
+/// record-boundary tracker.
 ///
 /// # Errors
 /// Returns client read, target write/shutdown, or malformed TLS EOF errors.
@@ -495,7 +495,7 @@ where
 
 /// Client write-direction termination. Plaintext is a bare TCP FIN. TLS is
 /// flush + one `close_notify` + FIN under the single close deadline that is
-/// established only here and never refreshed (design §5.1/§5.2).
+/// established only here and never refreshed.
 ///
 /// # Errors
 /// Returns shutdown I/O errors or a timeout error if `close_timeout` expires.

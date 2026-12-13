@@ -703,7 +703,7 @@ impl AdaptiveUdpNatPool {
             return Err(TunUdpError::Wire);
         }
 
-        // L09-05: UDP rateLimit drops immediately without refreshing NAT idle timeout.
+        // UDP rate limiting drops packets immediately without refreshing the NAT idle timeout.
         if let Some(limiter) = self.rate_limiter.as_ref()
             && limiter.try_consume_udp_upload(payload.len()).is_err()
         {

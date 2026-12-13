@@ -73,7 +73,7 @@ pub const fn mbps_to_bps(mbps: u64) -> u64 {
     mbps.saturating_mul(HY2_BYTES_PER_MBPS)
 }
 
-/// Derives domain-separated non-credential Hysteria 2 `accountId` (`L04-03`):
+/// Derives domain-separated non-credential Hysteria 2 `accountId`:
 /// `hysteria2:<SHA256("weneed-account-id:hysteria2:" + password)_hex_12>`.
 #[must_use]
 pub fn hysteria2_account_id(password: &str) -> Box<str> {

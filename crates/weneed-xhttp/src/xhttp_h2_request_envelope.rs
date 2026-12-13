@@ -49,7 +49,7 @@ const ACCESS_CONTROL_REQUEST_HEADERS: HeaderName =
 const REFERER: HeaderName = HeaderName::from_static("referer");
 const DEFAULT_RESPONSE_PADDING_HEADER: HeaderName = HeaderName::from_static("x-padding");
 
-/// Request-level public H2 envelope around the R7C application router.
+/// Request-level public H2 envelope around the application router.
 ///
 /// This value intentionally does not bind a socket or execute the official raw
 /// Legacy stream. It owns the outer XHTTP handler order: host, path, CORS,

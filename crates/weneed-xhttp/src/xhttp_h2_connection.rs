@@ -658,7 +658,7 @@ where
 ///
 /// Legacy requests stay connection-local and are passed intact to `legacy`.
 /// Enhanced application sessions are sent through a bounded Tokio channel;
-/// the receiver must own and drive R7E independently of this physical H2
+/// the receiver must own and drive each session independently of the physical H2
 /// connection. This separation is required for reliable GET/parent recovery.
 #[derive(Clone)]
 pub struct XhttpH2ConnectionService {
@@ -1234,7 +1234,7 @@ enum ConnectionLoopFailure {
     Connection(h2::Error),
 }
 
-/// E3 v5 observation-only detail: classifies one server-side h2 connection
+/// Observation only: classifies one server-side h2 connection
 /// error into a bounded kind + wire reason string. Pure read.
 fn diag_detail_of_h2_error(error: &h2::Error) -> String {
     let kind = if error.is_io() {

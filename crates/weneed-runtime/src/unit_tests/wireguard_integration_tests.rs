@@ -2661,7 +2661,7 @@ fn wg_merged_mixed_group_api_coexistence_and_hot_reload() {
         );
     }
 
-    // Coexistence of /api/v1/endpoints + /api/v1/inbounds + monotonic configGen CAS + L04-03 redaction.
+    // Coexistence of /api/v1/endpoints + /api/v1/inbounds + monotonic configGen CAS + credential redaction.
     let (st_ep, body_ep) = http_api_request(actual_api_port, "GET", "/api/v1/endpoints", api_secret, None, None);
     let (st_in, body_in) = http_api_request(actual_api_port, "GET", "/api/v1/inbounds", api_secret, None, None);
     let (st_conns, body_conns) = http_api_request(actual_api_port, "GET", "/api/v1/connections", api_secret, None, None);
@@ -3742,7 +3742,7 @@ fn socks5_half_close_echo_with_retry(
     clippy::too_many_lines,
     reason = "end-to-end WireGuard dual-stack (weneed default + smoltcp fallback), MemoryGovernor, IPv4+IPv6 TCP half-close/UDP/ICMP, and fail-closed rejection suite"
 )]
-fn wg_c228_dual_stack_weneed_default_smoltcp_fallback_memory_governor_and_fail_closed() {
+fn wireguard_dual_stack_checks_default_stack_smoltcp_fallback_and_hard_memory_limits() {
     use std::net::Ipv6Addr;
     use weneed_config_adapter::NativeTunStack;
 

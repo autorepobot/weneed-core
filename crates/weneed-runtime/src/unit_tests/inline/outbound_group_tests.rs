@@ -1105,7 +1105,7 @@ fn network_change_event_wakes_active_health_checks_after_debounce_and_skips_idle
                 dns_slot: None,
             },
         );
-        // Verify default Spec L1639 debounce is 1.5s before overriding for fast deterministic test.
+        // Verify the default 1.5s debounce before shortening it for a deterministic test.
         assert_eq!(prepared.network_change_debounce, Duration::from_millis(1500));
         let prepared = prepared.with_network_change_debounce(Duration::from_millis(80));
 
@@ -1164,7 +1164,7 @@ fn network_change_event_wakes_active_health_checks_after_debounce_and_skips_idle
     clippy::too_many_lines,
     reason = "G-08 covers transitive ICMP projection, mixed groups, health degradation, and rejection"
 )]
-fn g08_outbound_group_icmp_projection_and_selection() {
+fn outbound_group_icmp_projection_and_selection() {
     use base64ct::Encoding as _;
     let wg_priv_a = base64ct::Base64::encode_string(&[0x11u8; 32]);
     let wg_pub_a = base64ct::Base64::encode_string(&[0x22u8; 32]);
@@ -1394,7 +1394,7 @@ fn g08_outbound_group_icmp_projection_and_selection() {
     clippy::too_many_lines,
     reason = "G-18 test verifies fallbackOutbound fail-closed semantics and stickySessions weighted-random distribution"
 )]
-fn g18_fallback_outbound_fail_closed_and_sticky_sessions_weighted_random() {
+fn fallback_outbound_fail_closed_and_sticky_sessions_weighted_random() {
     let json = serde_json::json!({
         "general": {"schema": {"major": 1, "minor": 0}},
         "inbound": [{
@@ -1459,7 +1459,7 @@ fn g18_fallback_outbound_fail_closed_and_sticky_sessions_weighted_random() {
             .0,
         2
     );
-    // Negative (G-18): UDP must fail closed with RouteRejected because fallbackOutbound (`http-fb`)
+    // Negative: UDP must fail closed with RouteRejected because fallbackOutbound (`http-fb`)
     // lacks UDP capability — must NOT silently fall back to `members[0]` (`d0`).
     assert_eq!(
         reg.resolve_outbound(3, &udp_dst, &IngressContext::default())
@@ -1474,7 +1474,7 @@ fn g18_fallback_outbound_fail_closed_and_sticky_sessions_weighted_random() {
         0
     );
 
-    // G-18 stickySessions weighted random:
+    // Weighted random selection with stickySessions:
     // 1. Within TTL, repeated calls for the same key stay pinned to the initial pick.
     let same_dst = Destination::new(
         Network::Tcp,
@@ -1528,7 +1528,7 @@ fn g18_fallback_outbound_fail_closed_and_sticky_sessions_weighted_random() {
     clippy::too_many_lines,
     reason = "G-18 test verifies healthCheck skipping interim 1xx headers and default 200..=599 rejection of 1xx"
 )]
-fn g18_health_check_skips_interim_1xx_and_rejects_default_1xx() {
+fn health_check_skips_interim_1xx_and_rejects_default_1xx() {
     let default_hc = NativeHealthCheckPlan::default();
     assert!(!default_hc.status_matches(100));
     assert!(!default_hc.status_matches(101));
@@ -1617,7 +1617,7 @@ fn g18_health_check_skips_interim_1xx_and_rejects_default_1xx() {
 }
 
 #[test]
-fn a03_load_balance_inbound_user_hashes_hysteria2_account_id() {
+fn load_balance_inbound_user_hashes_hysteria2_account_id() {
     use weneed_config_adapter::{
         NativeLoadBalanceHashKey as HashKey, NativeLoadBalanceStrategy as Strategy,
         NativePublicSuffixScope::{All, Icann},
@@ -1704,7 +1704,7 @@ fn a03_load_balance_inbound_user_hashes_hysteria2_account_id() {
     clippy::too_many_lines,
     reason = "verifies all three B-30 fixes: nested LB/fallback probe resolution, idle_paused wake, and fallbackOutbound + UDP-only failover interrupt/epoch"
 )]
-fn b30_nested_probe_resolution_idle_wake_and_fallback_udp_failover() {
+fn nested_probe_resolution_idle_wake_and_fallback_udp_failover() {
     let json = serde_json::json!({
         "general": {"schema": {"major": 1, "minor": 0}},
         "inbound": [{
@@ -1888,13 +1888,13 @@ fn b30_nested_probe_resolution_idle_wake_and_fallback_udp_failover() {
 }
 
 #[test]
-fn c11_unified_delay_propagates_cancellation_instead_of_swallowing() {
+fn unified_delay_propagates_cancellation_instead_of_swallowing() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        // Positive (C-11 fix): cancellation during unifiedDelay 2nd request MUST return Err(Interrupted).
+        // Cancelling the second unifiedDelay request must return Err(Interrupted).
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
@@ -1975,7 +1975,7 @@ fn c11_unified_delay_propagates_cancellation_instead_of_swallowing() {
     clippy::too_many_lines,
     reason = "A-32 test covers all 9 TUN autoDetectInterface and FreeBSD escape FIB suppression triggers"
 )]
-fn a32_build_escape_platform_suppresses_tun_auto_detect_and_escape_fib() {
+fn build_escape_platform_suppresses_tun_auto_detect_and_escape_fib() {
     use weneed_config_adapter::{NativeBindSourceMode, OutboundDialOptions};
     use weneed_routing_core::{IpPrefix, NetworkSelectionPlan, NetworkSelectionStrategy};
 

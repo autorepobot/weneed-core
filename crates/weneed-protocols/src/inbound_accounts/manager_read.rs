@@ -466,7 +466,7 @@ impl InboundAccountManager {
         out
     }
 
-    /// Lists all live users for one inbound without exposing secrets (`L04-03`).
+    /// Lists all live users for one inbound without exposing secrets.
     ///
     /// # Errors
     /// Returns [`InboundAccountError::InboundNotFound`] if the tag does not exist.
@@ -553,7 +553,7 @@ impl InboundAccountManager {
         }
     }
 
-    /// Looks up one user without exposing credentials (`L04-03`).
+    /// Looks up one user without exposing credentials.
     ///
     /// # Errors
     /// Returns [`InboundAccountError::InboundNotFound`] or [`InboundAccountError::UserNotFound`].
@@ -603,7 +603,7 @@ impl InboundAccountManager {
         }
     }
 
-    /// Retrieves full VLESS/AnyTLS/Hysteria2/HysteriaRealm/Trojan/VMess credential for a writable admin caller and emits an audit event (`L04-03`).
+    /// Retrieves full VLESS/AnyTLS/Hysteria2/HysteriaRealm/Trojan/VMess credential for a writable admin caller and emits an audit event.
     ///
     /// # Errors
     /// Returns `NotFound` or `Unsupported` when invoked on proxy inbounds.
@@ -779,7 +779,7 @@ impl InboundAccountManager {
         }
     }
 
-    /// Retrieves full VLESS UUID credential for a writable admin caller and emits an audit event (`L04-03`).
+    /// Retrieves full VLESS UUID credential for a writable admin caller and emits an audit event.
     ///
     /// # Errors
     /// Returns `NotFound` or `Unsupported` when invoked on non-VLESS inbounds.

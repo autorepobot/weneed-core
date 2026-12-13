@@ -231,7 +231,7 @@ impl NetworkSource for TestSource {
 }
 
 #[test]
-fn wp01_source_drives_instance_authority_and_stop() {
+fn network_source_drives_instance_authority_updates_and_shutdown() {
     let source = Arc::new(TestSource {
         snapshot: Mutex::new(snapshot(7, 1, 1, vec![path(1, 1)], 1)),
         stopped: AtomicBool::new(false),

@@ -450,7 +450,7 @@ impl AsyncWrite for InboundClientIo {
 }
 
 /// Performs server TLS handshake, optional `rejectUnknownSni` SAN validation, client-auth check,
-/// and `L667` strict post-handshake ALPN validation for HTTP / Mixed / SOCKS inbounds.
+/// and strict post-handshake ALPN validation for HTTP / Mixed / SOCKS inbounds.
 ///
 /// # Errors
 ///
@@ -797,7 +797,7 @@ mod http_proxy_tls_accept_tests {
         clippy::too_many_lines,
         reason = "Positive and negative PROXY-protocol IP-SAN TLS handshake test"
     )]
-    async fn a16_no_sni_ip_san_selects_socket_local_ip_not_proxy_route_local_ip() {
+    async fn no_sni_ip_san_selects_socket_local_ip_not_proxy_route_local_ip() {
         // Positive: server cert has IP SAN 127.0.0.1 (physical socket_local), while PROXY header
         // rewrote route_local to 198.51.100.42. No-SNI client connecting to 127.0.0.1 must succeed.
         {

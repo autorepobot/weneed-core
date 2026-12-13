@@ -77,7 +77,7 @@ pub fn format_canonical_tuic_uuid(id: &[u8; 16]) -> String {
     out
 }
 
-/// Derives domain-separated non-credential TUIC `accountId` (`L04-03`):
+/// Derives domain-separated non-credential TUIC `accountId`:
 /// `tuic:<SHA256("weneed-account-id:tuic:" + uuid_16B)_hex_12>`.
 #[must_use]
 pub fn tuic_account_id(uuid: &[u8; 16]) -> Box<str> {

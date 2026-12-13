@@ -19,7 +19,7 @@ use super::types::{
 };
 
 impl InboundAccountManager {
-    /// Adds a live user to an inbound (`L14-01`). Caller must hold `RuntimeGenerationState` lock.
+    /// Adds a live user to an inbound. Caller must hold `RuntimeGenerationState` lock.
     ///
     /// # Errors
     /// Returns [`InboundAccountError`] on missing inbound or invalid user specification.
@@ -195,7 +195,7 @@ impl InboundAccountManager {
     }
 
     /// Patches an existing live user and immediately kicks active sessions if disabled, expired,
-    /// password/flow changed, or policy profile changed (`L14-01`).
+    /// password/flow changed, or policy profile changed.
     ///
     /// # Errors
     /// Returns [`InboundAccountError`] on missing inbound/user or invalid fields.
@@ -454,7 +454,7 @@ impl InboundAccountManager {
         }
     }
 
-    /// Deletes a live user while upholding `L14-02` and immediately kicks active sessions.
+    /// Deletes a live user, preserves authentication requirements, and immediately kicks active sessions.
     ///
     /// # Errors
     /// Returns [`InboundAccountError`] on missing inbound/user or invalid deletion constraint.
@@ -658,7 +658,7 @@ impl InboundAccountManager {
         }
     }
 
-    /// Switches HTTP/SOCKS/Mixed authentication mode (`L14-02`).
+    /// Switches HTTP/SOCKS/Mixed authentication mode.
     ///
     /// # Errors
     /// Returns `NotFound`, `Unsupported` on VLESS/AnyTLS/VMess, or `Validation` if missing `allowAnonymous: true` or non-empty accounts.

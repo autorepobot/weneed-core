@@ -20,7 +20,7 @@ pub struct ApiReloadRequest {
     pub inline_config_json: Option<String>,
 }
 
-/// Optional nullable update in a JSON `PATCH` payload (`L14-01`).
+/// Optional nullable update in a JSON `PATCH` payload.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum ApiNullableUpdate<T> {
     #[default]
@@ -104,7 +104,7 @@ impl fmt::Debug for ApiUserPatchRequest {
     }
 }
 
-/// Typed payload decoded from `DELETE /api/v1/inbounds/{tag}/users/{id}` (`L14-02`).
+/// Typed payload decoded from `DELETE /api/v1/inbounds/{tag}/users/{id}`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ApiUserDeleteRequest {
     pub expected_config_gen: Option<u64>,
@@ -112,7 +112,7 @@ pub struct ApiUserDeleteRequest {
     pub cascade: bool,
 }
 
-/// Typed payload decoded from `PUT /api/v1/inbounds/{tag}/auth-mode` (`L14-02`).
+/// Typed payload decoded from `PUT /api/v1/inbounds/{tag}/auth-mode`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ApiInboundAuthModeRequest {
     pub expected_config_gen: Option<u64>,

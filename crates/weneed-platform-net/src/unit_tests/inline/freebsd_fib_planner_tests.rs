@@ -433,7 +433,7 @@ fn freebsd_ci_scenarios_parse_and_plan_cleanly() {
     clippy::too_many_lines,
     reason = "end-to-end FreeBSD multi-FIB test covers udp.bind_all_fibs, resolvconf -x, mirror conflict scan, IPv6 loopback, direct routes, and escape-FIB loopback diagnostics together"
 )]
-fn freebsd_fib_planner_enforces_udp_bind_all_fibs_resolvconf_x_mirror_conflicts_ipv6_loopback_and_l11_01()
+fn freebsd_fib_planner_checks_udp_bind_all_fibs_dns_mirror_conflicts_and_loopback_routes()
 {
     let mirror_tun = parse_freebsd(&serde_json::json!({
         "address": ["172.19.0.1/30", "fd00:19::1/126"],
@@ -606,7 +606,7 @@ Destination                       Gateway                       Flags     Netif 
         "TUN's own subnet must not be mirrored onto escape FIB"
     );
 
-    // 4. escapeMode "readOnly" emits L11-01 high-severity warning when my_fibnum != 0 && escapeRoutingTable != 0 lacks lo0 loopback.
+    // 4. In "readOnly" mode, warn at high severity if my_fibnum and escapeRoutingTable are nonzero and the escape FIB lacks lo0.
     let ro_tun = parse_freebsd(&serde_json::json!({
         "address": ["172.19.0.1/30", "fd00:19::1/126"],
         "mtu": 1500,

@@ -4,7 +4,7 @@
 //! Unconditional TUIC v5 inbound user credential store and live account runtime.
 //!
 //! Tracks decoded 16-byte UUIDs + raw UTF-8 passwords (`TLS_ExportKeyingMaterial`), enforces
-//! constant-time UUID & token checks, `L04-03` redacted `accountId` views (`tuic:<12hex>`),
+//! constant-time UUID & token checks, redacted `accountId` views (`tuic:<12hex>`),
 //! UUID-vs-name namespace isolation, and immediate revocation on disable/expiry/delete/kick.
 
 use std::sync::{Arc, RwLock};
@@ -33,7 +33,7 @@ pub fn ct_eq_16(lhs: &[u8; 16], rhs: &[u8; 16]) -> bool {
 
 const MAX_TUIC_LIVE_ACCOUNTS: usize = 1024;
 
-/// Redacted view of one live TUIC v5 inbound account (`L04-03`: never exposes UUID/password).
+/// Redacted view of one live TUIC v5 inbound account. Omits the UUID and password.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TuicUserView {
     pub account_id: Box<str>,
@@ -451,7 +451,7 @@ impl TuicInboundRuntime {
         Ok((view, revoke.then_some(self_id), warnings))
     }
 
-    /// Deletes an existing user and revokes active sessions (`L14-02`).
+    /// Deletes an existing user and revokes active sessions.
     ///
     /// # Errors
     /// Returns [`TuicPatchError`] when missing or removing the final account without `allow_anonymous`.

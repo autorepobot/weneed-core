@@ -82,7 +82,7 @@ pub struct InboundSummaryView {
     pub externally_reachable: bool,
 }
 
-/// Redacted view of one live user across proxy, VLESS, `AnyTLS`, Hysteria, or Trojan inbounds (`L04-03`).
+/// Redacted view of one live user across proxy, VLESS, `AnyTLS`, Hysteria, or Trojan inbounds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagedUserView {
     Proxy {
@@ -250,7 +250,7 @@ pub struct Hysteria2CredentialView {
     pub password: Zeroizing<Box<str>>,
 }
 
-/// High-privilege response from `GET /api/v1/inbounds/{tag}/users/{id}/credential` for Trojan (L04-03: never exposes 56B SHA-224 wire hash).
+/// High-privilege response from `GET /api/v1/inbounds/{tag}/users/{id}/credential` for Trojan (never exposes 56B SHA-224 wire hash).
 pub struct TrojanCredentialView {
     pub tag: Box<str>,
     pub account_id: Box<str>,
@@ -275,7 +275,7 @@ pub struct VmessCredentialView {
     pub uuid: Zeroizing<Box<str>>,
 }
 
-/// High-privilege response from `GET /api/v1/inbounds/{tag}/users/{id}/credential` for Shadowsocks (L04-03).
+/// High-privilege response from `GET /api/v1/inbounds/{tag}/users/{id}/credential` for Shadowsocks.
 pub struct ShadowsocksCredentialView {
     pub tag: Box<str>,
     pub account_id: Box<str>,
@@ -314,7 +314,7 @@ pub struct UserMutationResult {
     pub warnings: Vec<String>,
 }
 
-/// Outcome returned when deleting a live user (`L14-02`).
+/// Outcome returned when deleting a live user.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UserDeleteResult {
     pub tag: Box<str>,
@@ -346,7 +346,7 @@ pub struct EndpointSummaryView {
     pub enabled_peer_count: usize,
 }
 
-/// Redacted view of one live `WireGuard` peer (`L04-03` — never exposes `privateKey`/`preSharedKey`/`headerProtectionKey`).
+/// Redacted view of one live `WireGuard` peer. Omits `privateKey`, `preSharedKey`, and `headerProtectionKey`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WireguardPeerView {
     pub account_id: Box<str>,
@@ -559,8 +559,8 @@ pub struct InboundAccountRuntimes {
     pub wireguard_endpoints: BTreeMap<Box<str>, Arc<WireguardEndpointRuntime>>,
 }
 
-/// Runtime owner coordinating dynamic user CRUD, session kicking, `L14-02` auth-mode safety,
-/// and `L14-01` redacted signal-reload diffs across all supported inbounds and `WireGuard` endpoints.
+/// Runtime owner coordinating dynamic user CRUD, session kicking, auth-mode safety,
+/// and redacted signal-reload diffs across all supported inbounds and `WireGuard` endpoints.
 pub struct InboundAccountManager {
     pub(super) order: Vec<Box<str>>,
     pub(super) inbounds: BTreeMap<Box<str>, ManagedInbound>,

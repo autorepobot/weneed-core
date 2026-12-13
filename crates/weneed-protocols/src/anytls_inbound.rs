@@ -8,7 +8,7 @@
 //! Unix domain listeners, with 8-byte prefix fast-path mismatch fallback,
 //! constant-time 32-byte digest verification, lossless HTTP/1.x path sniffing,
 //! optional `HAProxy` PROXY v1/v2 headers, `pushPaddingScheme`, `sing-UoTv1/v2`,
-//! stream-limit `Fin` isolation (`L16-06`), and immediate kick/expiry teardown.
+//! stream-limit `Fin` isolation, and immediate kick/expiry teardown.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -2088,7 +2088,7 @@ mod anytls_inbound_edge_tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
-    fn a15_mux_carrier_does_not_self_lock_max_user_connections_1_and_caps_substreams() {
+    fn anytls_mux_carrier_allows_one_user_connection_and_caps_substreams() {
         let policy_json = r#"{
             "general": {
                 "schema": {"major": 1, "minor": 0},

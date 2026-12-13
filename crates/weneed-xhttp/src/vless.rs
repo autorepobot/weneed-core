@@ -365,7 +365,7 @@ impl<S> fmt::Debug for VlessTransport<S> {
 
 const MAX_VLESS_LIVE_ACCOUNTS: usize = 1024;
 
-/// Redacted view of one live VLESS inbound account (`L04-03`: never exposes raw UUID).
+/// Redacted view of one live VLESS inbound account (never exposes raw UUID).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VlessUserView {
     pub account_id: Box<str>,
@@ -458,7 +458,7 @@ type ReverseRevocationCallback = Arc<dyn Fn([u8; 16]) + Send + Sync>;
 pub type VlessDigestEntry = (Box<str>, [u8; 32], VlessFlow, NativeAccountControl);
 
 /// Account registry for plain, TLS, and Vision VLESS inbound sessions,
-/// supporting zero-restart API account mutations (`L14-01`, `L04-03`).
+/// supporting zero-restart API account mutations.
 #[derive(Clone)]
 pub struct VlessInboundRuntime {
     accounts: Arc<AccountRegistry>,
@@ -615,7 +615,7 @@ impl VlessInboundRuntime {
         Some((entry.to_view(), entry.canonical_uuid.clone()))
     }
 
-    /// Dynamically adds one VLESS user, enforcing all startup UUID/14-byte/name/flow rules (`L14-01`).
+    /// Dynamically adds one VLESS user, enforcing all startup UUID/14-byte/name/flow rules.
     ///
     /// # Errors
     /// Returns a validation error if credential fields are invalid or collide.
@@ -1482,7 +1482,7 @@ impl VlessOutboundRuntime {
 
     /// Encodes one TCP request header in memory and retains the session for
     /// response validation. No transport is selected and no encryption
-    /// handshake runs; the raw async client drives both phases itself (A01).
+    /// handshake runs; the raw async client drives both phases itself.
     ///
     /// # Errors
     ///

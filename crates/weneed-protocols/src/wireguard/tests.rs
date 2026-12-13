@@ -1538,7 +1538,7 @@ fn wireguard_override_android_vpn_emits_runtime_warn_when_inactive() {
 }
 
 #[tokio::test]
-async fn a06_dual_stack_v6_socket_sends_ipv4_peer_and_v6only_never_selected() {
+async fn dual_stack_v6_socket_sends_ipv4_peer_and_v6only_never_selected() {
     use super::device::{WgSocketMeta, select_outbound_socket};
 
     // Unit check: `dualStack: false` (`IPV6_V6ONLY`) `[::]` socket is NEVER selected for IPv4
@@ -1584,7 +1584,7 @@ async fn a06_dual_stack_v6_socket_sends_ipv4_peer_and_v6only_never_selected() {
 
     // Real UDP E2E check: Device A binds ONLY a dual-stack AF_INET6 `[::]:0` socket and dials
     // Device B on real IPv4 `127.0.0.1:<port>`. Without IPv4-mapped IPv6 conversion on `send_to`,
-    // OS send fails and gets silently dropped; with A-06 fix, handshake + ICMPv4 ping succeed.
+    // the OS drops the send. With conversion the handshake and ICMPv4 ping succeed.
     let sock_a_raw = socket2::Socket::new(
         socket2::Domain::IPV6,
         socket2::Type::DGRAM,
@@ -1686,7 +1686,7 @@ async fn a06_dual_stack_v6_socket_sends_ipv4_peer_and_v6only_never_selected() {
 }
 
 #[tokio::test]
-async fn b32_handshake_timeout_signals_endpoint_refresh_when_interval_zero() {
+async fn handshake_timeout_signals_endpoint_refresh_when_interval_zero() {
     let sk_a = WgSecretKey::generate().expect("sk_a");
     let sk_b = WgSecretKey::generate().expect("sk_b");
     let pk_b = sk_b.public_key().expect("pk_b");
@@ -2742,7 +2742,7 @@ mod wg_inbound_audit_tests {
     }
 
     #[tokio::test]
-    async fn a07_wireguard_inbound_udp_preserves_address_dependent_and_initial_payload() {
+    async fn wireguard_inbound_udp_preserves_address_dependent_and_initial_payload() {
         // 1. Full-Cone path with `mapping: "addressDependent"`, `filtering: "addressDependent"`.
         let srv_sk = WgSecretKey::generate().unwrap();
         let srv_pk = srv_sk.public_key().unwrap();
@@ -2929,7 +2929,7 @@ mod wg_inbound_audit_tests {
     }
 
     #[test]
-    fn b31_wireguard_policy_timeouts_and_5_level_udp_timeout_chain() {
+    fn wireguard_policy_timeouts_and_5_level_udp_timeout_chain() {
         let srv_sk = WgSecretKey::generate().unwrap();
         let cli_sk = WgSecretKey::generate().unwrap();
         let cli_pk = cli_sk.public_key().unwrap();
@@ -3050,7 +3050,7 @@ mod wg_inbound_audit_tests {
     }
 
     #[tokio::test]
-    async fn b34_wireguard_inbound_icmp_blocked_never_forwards_to_udp_dispatcher() {
+    async fn wireguard_inbound_icmp_blocked_never_forwards_to_udp_dispatcher() {
         let srv_sk = WgSecretKey::generate().unwrap();
         let srv_pk = srv_sk.public_key().unwrap();
         let cli_sk = WgSecretKey::generate().unwrap();
@@ -3126,7 +3126,7 @@ mod wg_inbound_audit_tests {
             .expect("warmup ping");
         assert_eq!(mock_udp.icmp_forward_calls.load(Ordering::Acquire), 0);
 
-        // Negative (B-34 core fix): Blocked MUST drop immediately and NEVER call forward_icmp_echo!
+        // Blocked routes must drop the packet without calling forward_icmp_echo.
         icmp_router.mode.store(0, Ordering::Release);
         let blocked_res = cli_dev
             .handle

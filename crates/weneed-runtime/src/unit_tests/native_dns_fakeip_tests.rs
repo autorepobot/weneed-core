@@ -1425,7 +1425,7 @@ fn dns_doq_and_doh3_four_tuple_self_loop_aborts_at_hop_one_with_servfail() {
     clippy::too_many_lines,
     reason = "end-to-end G-06 test verifies route.resolve, direct outbound DNS ingress source context propagation, and FakeIP externalClientQuery decoupling"
 )]
-fn g06_route_resolve_and_direct_outbound_propagate_dns_source_context_and_decouple_fakeip() {
+fn route_resolve_and_direct_outbound_propagate_dns_source_context_and_decouple_fakeip() {
     use crate::routing_resolution::{IngressRequest, NativeRoutePlanner};
     use crate::server_resolution::ServerResolutionBackend;
     use crate::tcp_dispatcher::TcpDispatcher;

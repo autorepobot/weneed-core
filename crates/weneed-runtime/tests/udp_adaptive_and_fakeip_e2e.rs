@@ -4,7 +4,7 @@
 
 
 //! Deterministic offline loopback golden test matrix for adaptive UDP NAT and `FakeIP`:
-//! - `DirectFullCone` Adaptive conflict isolation & `FakeIP` reverse restoration (`T01`–`T15`)
+//! - `DirectFullCone` Adaptive conflict isolation & `FakeIP` reverse restoration
 //! - `FakeIP` unallocated & expired/evicted leak prevention (Direct & Proxy, Packet 1 & Packet 2)
 //! - Trojan / Shadowsocks legacy overseas `Domain -> IP` zero-cost compat + strict `Host::Ip` negatives
 //! - Client UDP NAT runtime wiring:
@@ -807,7 +807,7 @@ fn ss_derive_subkey(master_key: &[u8], salt: &[u8]) -> [u8; 16] {
 }
 
 // ===========================================================================
-// TEST 1: DirectFullCone Adaptive Matrix (T01, T02, T03, T04, T05/T06, T08, T12, T14, T15)
+// DirectFullCone adaptive mapping, filtering, and collision isolation
 // ===========================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -815,7 +815,7 @@ fn ss_derive_subkey(master_key: &[u8], salt: &[u8]) -> [u8; 16] {
     clippy::too_many_lines,
     reason = "sequential golden DirectFullCone adaptive UDP matrix covering T01 through T15"
 )]
-async fn test_01_direct_full_cone_adaptive_matrix_t01_t02_t03_t04_t05_t06_t08_t12_t14_t15() {
+async fn direct_full_cone_shares_ports_isolates_collisions_and_restores_fake_ip_replies() {
     // Bind real loopback UDP servers on 127.0.0.1 and 127.0.0.2!
     let srv1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let SocketAddr::V4(srv1_addr) = srv1.local_addr().unwrap() else {
@@ -874,7 +874,7 @@ async fn test_01_direct_full_cone_adaptive_matrix_t01_t02_t03_t04_t05_t06_t08_t1
     let dns_client = SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 53000);
     let mut buf = [0u8; 256];
 
-    // --- T01: Pure IP STUN/P2P shares ONE mapped NAT port across srv1 & srv2 ---
+    // --- Pure IP STUN/P2P shares ONE mapped NAT port across srv1 & srv2 ---
     let c_t01 = SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 40001);
     tun.send_udp(c_t01, srv1_addr, b"t01-a").await;
     let (n, ep1) = tokio::time::timeout(BOUND, srv1.recv_from(&mut buf))
@@ -909,7 +909,7 @@ async fn test_01_direct_full_cone_adaptive_matrix_t01_t02_t03_t04_t05_t06_t08_t1
     assert_eq!(r_src, srv2_addr);
     assert_eq!(r_data, b"t01-b-rep");
 
-    // --- T12: Unsolicited third-party DATA_UNMAPPED reply under EIF preserves real IP ---
+    // --- Unsolicited third-party DATA_UNMAPPED reply under EIF preserves real IP ---
     stranger.send_to(b"t12-unsolicited", ep1).await.unwrap();
     let (r_src, _, r_data) = tun
         .recv_udp_matching(BOUND, |(_, d, _)| *d == c_t01)
@@ -921,7 +921,7 @@ async fn test_01_direct_full_cone_adaptive_matrix_t01_t02_t03_t04_t05_t06_t08_t1
     );
     assert_eq!(r_data, b"t12-unsolicited");
 
-    // --- T02: Single FakeIP domain restores FakeIP on reply ---
+    // --- Single FakeIP domain restores FakeIP on reply ---
     let fake_single = tun.query_fake_ip(dns_client, "single.cdn.test").await;
     let c_t02 = SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 40002);
     let fake_single_dst = SocketAddrV4::new(fake_single, srv1_addr.port());
@@ -942,7 +942,7 @@ async fn test_01_direct_full_cone_adaptive_matrix_t01_t02_t03_t04_t05_t06_t08_t1
     );
     assert_eq!(r_data, b"t02-direct-rep");
 
-    // --- T03: Two FakeIP domains resolving to DIFFERENT real IPs (127.0.0.1 vs 127.0.0.2) share primary EIM port ---
+    // --- Two FakeIP domains resolving to DIFFERENT real IPs (127.0.0.1 vs 127.0.0.2) share primary EIM port ---
     let fake_stun1 = tun.query_fake_ip(dns_client, "stun1.test").await;
     let fake_stun2 = tun.query_fake_ip(dns_client, "stun2.test").await;
     assert_ne!(fake_stun1, fake_stun2);
@@ -977,7 +977,7 @@ async fn test_01_direct_full_cone_adaptive_matrix_t01_t02_t03_t04_t05_t06_t08_t1
     assert_eq!((rs1, rd1.as_slice()), (d_stun1, &b"t03-1-rep"[..]));
     assert_eq!((rs2, rd2.as_slice()), (d_stun2, &b"t03-2-rep"[..]));
 
-    // --- T04: Same CDN IP (127.0.0.1) but DIFFERENT ports (srv1 vs srv2) share primary EIM port ---
+    // --- Same CDN IP (127.0.0.1) but DIFFERENT ports (srv1 vs srv2) share primary EIM port ---
     let fake_first_svc = tun.query_fake_ip(dns_client, "svc-a.cdn.test").await;
     let fake_second_svc = tun.query_fake_ip(dns_client, "svc-b.cdn.test").await;
     let c_t04 = SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 40004);
@@ -1011,7 +1011,7 @@ async fn test_01_direct_full_cone_adaptive_matrix_t01_t02_t03_t04_t05_t06_t08_t1
     assert_eq!(ra, dst_first_svc);
     assert_eq!(rb, dst_second_svc);
 
-    // --- T05 / T06: Same source, dual FakeIP domains colliding on IDENTICAL real IP:port,
+    // --- Same source, dual FakeIP domains colliding on IDENTICAL real IP:port,
     //     reversed out-of-order replies + sticky flow lock check ---
     let fake_alpha = tun.query_fake_ip(dns_client, "alpha.cdn.test").await;
     let fake_beta = tun.query_fake_ip(dns_client, "beta.cdn.test").await;
@@ -1061,7 +1061,7 @@ async fn test_01_direct_full_cone_adaptive_matrix_t01_t02_t03_t04_t05_t06_t08_t1
         .unwrap();
     assert_eq!(ep_beta2, ep_beta, "T05: active flow must stay locked to its isolated socket");
 
-    // --- T08: Same source, FakeIP + bare real IP colliding on identical endpoint (BOTH orders!) ---
+    // --- Same source, FakeIP + bare real IP colliding on identical endpoint (BOTH orders!) ---
     // Order 1: FakeIP first, bare IP second
     let client_fake_then_ip = SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 40008);
     tun.send_udp(client_fake_then_ip, d_alpha, b"t08a-fake").await;
@@ -1138,7 +1138,7 @@ async fn test_01_direct_full_cone_adaptive_matrix_t01_t02_t03_t04_t05_t06_t08_t1
     assert_eq!(rf2, d_alpha);
     assert_eq!(rr2, srv1_addr);
 
-    // --- T14: Cross-client SAME source port isolation ---
+    // --- Cross-client SAME source port isolation ---
     let c1_t14 = SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 40014);
     let c2_t14 = SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 3), 40014);
     tun.send_udp(c1_t14, d_alpha, b"t14-c1").await;
@@ -1175,7 +1175,7 @@ async fn test_01_direct_full_cone_adaptive_matrix_t01_t02_t03_t04_t05_t06_t08_t1
     assert_eq!((s1, d1), (d_alpha, c1_t14));
     assert_eq!((s2, d2), (d_alpha, c2_t14));
 
-    // --- T15: Burst 8 colliding FakeIP flows through full TUN stack ---
+    // --- Burst 8 colliding FakeIP flows through full TUN stack ---
     let c_t15 = SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 40015);
     let mut burst_dsts = Vec::with_capacity(8);
     for i in 0..8 {
@@ -1220,7 +1220,7 @@ async fn test_01_direct_full_cone_adaptive_matrix_t01_t02_t03_t04_t05_t06_t08_t1
 }
 
 // ===========================================================================
-// TEST 2: FakeIP Unallocated & Expired/Evicted Leak Prevention (Direct + Proxy)
+// Prevent unallocated, expired, and evicted FakeIP addresses from leaking through direct or proxy flows
 // ===========================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1228,7 +1228,7 @@ async fn test_01_direct_full_cone_adaptive_matrix_t01_t02_t03_t04_t05_t06_t08_t1
     clippy::too_many_lines,
     reason = "sequential E2E test verifying unallocated and expired FakeIP leak prevention across direct and proxy flows"
 )]
-async fn test_02_fake_ip_unallocated_and_expired_leak_prevention_direct_and_proxy() {
+async fn direct_and_proxy_flows_never_forward_unallocated_or_expired_fake_ips() {
     let srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let SocketAddr::V4(srv_addr) = srv.local_addr().unwrap() else {
         unreachable!();
@@ -1393,7 +1393,7 @@ async fn test_02_fake_ip_unallocated_and_expired_leak_prevention_direct_and_prox
 }
 
 // ===========================================================================
-// TEST 3: Trojan & Shadowsocks Legacy Overseas Domain->IP Compat + Strict IP Negatives
+// Legacy Trojan and Shadowsocks domain-to-IP replies and rejection of spoofed IPs
 // ===========================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1401,7 +1401,7 @@ async fn test_02_fake_ip_unallocated_and_expired_leak_prevention_direct_and_prox
     clippy::too_many_lines,
     reason = "sequential E2E test verifying legacy Trojan and Shadowsocks Domain->IP compat and strict Host::Ip spoof rejection"
 )]
-async fn test_03_trojan_and_shadowsocks_legacy_overseas_domain_to_ip_and_strict_ip_negatives() {
+async fn legacy_trojan_and_shadowsocks_accept_domain_to_ip_replies_and_reject_spoofed_ips() {
     let trojan_legacy = MockTrojanServer::start(
         "trojan-pw",
         MockTrojanMode::LegacyResolveToFixedIp(Ipv4Addr::new(203, 0, 113, 77)),
@@ -1478,7 +1478,7 @@ async fn test_03_trojan_and_shadowsocks_legacy_overseas_domain_to_ip_and_strict_
     let mut tun = TunHarness::start(&cfg).await;
     let dns_client = SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 53020);
 
-    // 1. Trojan legacy overseas Domain -> IP (T02 ProxyFullCone multi-dst closure too!)
+    // 1. Trojan legacy overseas Domain -> IP (ProxyFullCone multi-dst closure too!)
     let f_t1 = tun.query_fake_ip(dns_client, "one.trojan.overseas").await;
     let f_t2 = tun.query_fake_ip(dns_client, "two.trojan.overseas").await;
     let c_tr = SocketAddrV4::new(Ipv4Addr::new(10, 250, 0, 2), 40201);
@@ -1555,11 +1555,11 @@ async fn test_03_trojan_and_shadowsocks_legacy_overseas_domain_to_ip_and_strict_
 }
 
 // ===========================================================================
-// TEST 4: Full-Cone TUN anti-swallowing when packet 2 hits route udpNat APDM/APDF
+// Respect APDM/APDF route overrides on the second packet of a full-cone TUN flow
 // ===========================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_04_c227_route_udp_nat_override_anti_swallowing_on_full_cone_tun() {
+async fn full_cone_tun_respects_udp_nat_route_overrides_for_existing_mappings() {
     let srv_eim1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let SocketAddr::V4(eim1_addr) = srv_eim1.local_addr().unwrap() else {
         unreachable!();
@@ -1670,7 +1670,7 @@ async fn test_04_c227_route_udp_nat_override_anti_swallowing_on_full_cone_tun() 
 }
 
 // ===========================================================================
-// TEST 5: Proxy `udpAssociationMode` ("perDomain", "auto" sibling in selector, "perTarget")
+// Proxy `udpAssociationMode` ("perDomain", "auto" sibling in selector, "perTarget")
 // ===========================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1678,7 +1678,7 @@ async fn test_04_c227_route_udp_nat_override_anti_swallowing_on_full_cone_tun() 
     clippy::too_many_lines,
     reason = "sequential E2E test verifying perDomain, live selector switch to auto sibling, and perTarget UDP isolation"
 )]
-async fn test_05_c227_proxy_udp_association_mode_per_domain_auto_selector_and_per_target() {
+async fn proxy_udp_associations_follow_per_domain_auto_selector_and_per_target_modes() {
     // 1. Legacy non-domain-echoing Trojan server: resolves BOTH alpha & beta to the SAME overseas IP!
     let legacy_srv = MockTrojanServer::start(
         "legacy-pw",

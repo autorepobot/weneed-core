@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! TLS fingerprint and ECH hardening regressions for `vendor/rustls`:
-//! - `P0-01`: Chrome 133 `ALPS (0x44cd, "h2")` strict `alpn_protos ∩ application_settings` gating
-//! - `P1-01`: Firefox 148 deterministic HRR `cookie (44)` placement immediately after `signature_algorithms (13)`
-//! - `P1-02`: Chrome 133 HRR `cookie (44)` insertion domain excluding leading GREASE and reaching pre-tail GREASE
-//! - `P1-04`: Firefox 148 `record_size_limit (28)` real TLS 1.3 negotiation + fragmenter record slicing + invalid/unsolicited rejection
+//! - Chrome 133 `ALPS (0x44cd, "h2")` strict `alpn_protos ∩ application_settings` gating
+//! - Firefox 148 deterministic HRR `cookie (44)` placement immediately after `signature_algorithms (13)`
+//! - Chrome 133 HRR `cookie (44)` insertion domain excluding leading GREASE and reaching pre-tail GREASE
+//! - Firefox 148 `record_size_limit (28)` real TLS 1.3 negotiation + fragmenter record slicing + invalid/unsolicited rejection
 //! - Route B + same-value ALPN compression + `rustls`/`chrome`/`firefox`/`golang`/`randomized` real ECH decryption matrix,
 //!   Safari + real ECH fail-closed, real ECH + HRR with cookie, and real ECH + `retry_configs` authentication/reconnect.
 #![forbid(unsafe_code)]
@@ -345,7 +345,7 @@ fn exchange_and_verify(client: &mut ClientConnection, server: &mut ServerConnect
 }
 
 #[test]
-fn p0_01_chrome133_alps_intersection_across_four_alpn_contexts() {
+fn chrome133_alps_intersection_across_four_alpn_contexts() {
     let cases: [(&str, Vec<Vec<u8>>, bool); 4] = [
         ("dual", vec![b"h2".to_vec(), b"http/1.1".to_vec()], true),
         ("h2-only", vec![b"h2".to_vec()], true),
@@ -450,7 +450,7 @@ fn capture_hrr_ch2(
 }
 
 #[test]
-fn p1_01_firefox148_hrr_cookie_is_deterministically_after_signature_algorithms() {
+fn firefox148_hrr_cookie_is_deterministically_after_signature_algorithms() {
     let expected_ip: Vec<u16> = vec![
         23, 65281, 10, 11, 16, 5, 34, 18, 51, 43, 13, 44, 28, 27, 65037,
     ];
@@ -480,7 +480,7 @@ fn p1_01_firefox148_hrr_cookie_is_deterministically_after_signature_algorithms()
 }
 
 #[test]
-fn p1_02_chrome133_hrr_cookie_excludes_leading_grease_and_reaches_pre_tail_grease() {
+fn chrome133_hrr_cookie_excludes_leading_grease_and_reaches_pre_tail_grease() {
     let cookie = b"chrome133-hrr-cookie";
     let mut seen_ip_indices = HashSet::new();
     let mut seen_dns_indices = HashSet::new();
@@ -533,7 +533,7 @@ fn p1_02_chrome133_hrr_cookie_excludes_leading_grease_and_reaches_pre_tail_greas
     clippy::too_many_lines,
     reason = "end-to-end record_size_limit test covers positive fragmentation and negative protocol rejections"
 )]
-fn p1_04_firefox148_record_size_limit_end_to_end_fragments_records_and_rejects_invalid() {
+fn firefox148_record_size_limit_end_to_end_fragments_records_and_rejects_invalid() {
     let ca = issue_ca("RSL Test CA");
     let (leaf_ck, _) = issue_leaf(&ca, &["rsl.example"]);
     let mut roots = RootCertStore::empty();

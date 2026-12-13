@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Cross-platform host on-link prefixes and non-default/static route table queries
-//! supporting D-5a fine-grained outbound selection (`autoDetectInterface` / `networkSelection`).
+//! supporting fine-grained outbound selection (`autoDetectInterface` / `networkSelection`).
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV6};
@@ -595,7 +595,7 @@ pub fn select_host_route_for_ip(
             // Link-local targets must go through `resolve_ipv6_link_local_zone`.
             return RouteSelectionOutcome::NoMatch;
         }
-        // Exemption Spec L1190: target equals an active non-TUN non-excluded host interface IP.
+        // Local address exemption: target matches a non-excluded, active non-TUN interface IP.
         if snapshot.interfaces.iter().any(|iface| {
             iface.is_up
                 && !iface.is_tunnel

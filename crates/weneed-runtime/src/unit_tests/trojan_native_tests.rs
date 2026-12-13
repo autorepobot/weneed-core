@@ -2149,7 +2149,7 @@ fn trojan_native_group7_routing_stats_api_reload_and_redaction() {
         &dir.0,
     );
 
-    // 7a. Routing + inboundUser + L04-03 redaction across API & stats.
+    // 7a. Routing + inboundUser + credential redaction across API & stats.
     let mut c_al = socks5_connect_target(s_alice, "127.0.0.1", echo_anon.port).unwrap();
     c_al.write_all(b"hi").unwrap();
     let mut b_al = [0u8; 8];
@@ -2263,7 +2263,7 @@ fn trojan_native_group7_routing_stats_api_reload_and_redaction() {
     );
     assert_eq!(st_del, 200);
 
-    // 7c. Hot reload preserves operation & swaps server generation cleanly; logs stay L04-03 redacted.
+    // 7c. Hot reload swaps the server generation without interruption and keeps credentials redacted in logs.
     drop(c_al);
     drop(anon_conn);
     let expected_gen = host.current_config_gen();

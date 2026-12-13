@@ -234,7 +234,7 @@ fn transport_role_scoping_and_grpc_user_agent() {
         assert_eq!(plan.outbounds()[0].stream().unwrap().grpc().unwrap().user_agent(), ua);
     }
 
-    // W1: Core native default gRPC UA is grpc-go/1.68.0
+    // The default native gRPC user agent is grpc-go/1.68.0.
     let default_ua_doc = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
         "inbound": [{
@@ -260,8 +260,8 @@ fn transport_role_scoping_and_grpc_user_agent() {
     clippy::too_many_lines,
     reason = "end-to-end protocol alignment regression test suite"
 )]
-fn and_w6_alignment() {
-    // #6 xudpMux binary pool {enabled, maxConnections, maxSessionsPerConnection}
+fn native_config_validates_mux_listener_and_capacity_limits_and_defaults_user_agent() {
+    // xudpMux binary pool {enabled, maxConnections, maxSessionsPerConnection}
     for bad_field in [json!({"enabled": true, "scaleUpStreams": 2}), json!({"enabled": true, "maxStreamsPerConnection": 8})] {
         let doc = json!({
             "general": {"schema": {"major": 1, "minor": 0}},
@@ -312,10 +312,10 @@ fn and_w6_alignment() {
         (v1.xudp_mux().unwrap().max_connections, v1.xudp_mux().unwrap().max_sessions_per_connection),
         (3, 32)
     );
-    // W6 default general.userAgent == "curl/8.12.1"
+    // The default general.userAgent is "curl/8.12.1".
     assert_eq!(plan_xm.user_agent(), "curl/8.12.1");
 
-    // #7 socks/mixed bind.port rejects array & overlapping ranges
+    // socks/mixed bind.port rejects array & overlapping ranges
     for bad_port in [json!([19000, "19002-19004"]), json!("19000-19002,19002"), json!("")] {
         for proto in ["socks", "mixed"] {
             let doc = json!({
@@ -332,7 +332,7 @@ fn and_w6_alignment() {
         }
     }
 
-    // #8 listen.unixPath strictly mutually exclusive with networks
+    // listen.unixPath strictly mutually exclusive with networks
     let unix_with_net = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
         "inbound": [{
@@ -345,7 +345,7 @@ fn and_w6_alignment() {
     });
     assert!(parse_native_config_json_for_platform(&unix_with_net.to_string(), None, TunHostPlatform::Linux).is_err());
 
-    // #9 dead bootstrap / tcpKeepAliveSecs rejected; "endpoints" module root allowed without unknown-root warning
+    // dead bootstrap / tcpKeepAliveSecs rejected; "endpoints" module root allowed without unknown-root warning
     let doc_modules = json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
@@ -381,7 +381,7 @@ fn and_w6_alignment() {
     });
     assert!(parse_native_config_json(&doc_bootstrap.to_string()).is_err());
 
-    // #10 capacity bounds raised cleanly (>64 outbounds, >32 DNS resolvers, maxEarlyDataBytes=65535 on outbound httpupgrade)
+    // capacity bounds raised cleanly (>64 outbounds, >32 DNS resolvers, maxEarlyDataBytes=65535 on outbound httpupgrade)
     let mut outbounds_many: Vec<_> = (0..70)
         .map(|i| json!({"tag": format!("d-{i}"), "protocol": "direct"}))
         .collect();

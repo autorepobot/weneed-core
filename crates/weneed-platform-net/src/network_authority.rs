@@ -727,7 +727,7 @@ impl Default for NetworkAuthority {
 }
 
 impl NetworkAuthority {
-    /// Creates an instance authority from the WP-01 normalized source contract.
+    /// Creates an instance authority from a normalized network source.
     ///
     /// # Errors
     ///
@@ -847,7 +847,7 @@ impl NetworkAuthority {
         assert!(previous.is_none(), "one weak upgrade probe may be armed");
         (upgraded_rx, release_tx)
     }
-    /// Pulls the latest normalized WP-01 observation. Sequence and epoch checks
+    /// Pulls the latest normalized network observation. Sequence and epoch checks
     /// make a late source callback unable to overwrite a newer committed view.
     ///
     /// # Errors
@@ -1408,7 +1408,7 @@ impl NetworkAuthority {
 
     /// Subscribes to monotonic OS network topology change notifications (interface up/down,
     /// local IP change, default route switch, or resolver view update) for event-driven
-    /// health-check recovery (`Spec L1639`).
+    /// health-check recovery.
     #[must_use]
     pub fn subscribe_network_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.inner.network_change.subscribe()

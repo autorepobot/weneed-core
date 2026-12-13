@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! `vlessReverse` (Xray `Mux.Cool` + `xray.app.reverse.Control`) wire codecs,
-//! 4-state worker pool lifecycle ledger, layered `L04-09` drain deadlines,
+//! 4-state worker pool lifecycle ledger, layered drain deadlines,
 //! Vision `RawBypassCapability::Unavailable` stream framing, Portal/Bridge
-//! async runtime, and `CoreReloadHost` unchanged-pool handoff (`merged-181`).
+//! async runtime, and `CoreReloadHost` unchanged-pool handoff.
 
 mod ledger;
 mod wire;
@@ -163,7 +163,7 @@ mod tests {
         let t4 = ledger.begin_drain(w4);
         assert_eq!(t4.evicted_oldest, vec![w2]);
 
-        // 4. L04-09 layered drain deadlines.
+        // 4. Layered drain deadlines.
         assert_eq!(
             effective_drain_timeout(30, DrainTrigger::Runtime),
             Duration::from_secs(30)

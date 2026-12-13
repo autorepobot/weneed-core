@@ -386,7 +386,7 @@ fn grpc_plaintext_and_multi_connection_pool_e2e() {
     let server_port = free_v4_port();
     let client_port = free_v4_port();
 
-    // L03-10 pure TunMulti structured serviceName over plaintext h2c gRPC.
+    // Pure TunMulti structured serviceName over plaintext h2c gRPC.
     let server_cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
         "inbound": [{
@@ -442,7 +442,7 @@ fn grpc_plaintext_and_multi_connection_pool_e2e() {
     let client_addr = client.listener_addrs()[0];
     let srv_addr = server.listener_addrs()[0];
 
-    // Check L03-10 pure TunMulti server rejects legacy /custom/Tun with grpc-status=12.
+    // Check that a pure TunMulti server rejects legacy /custom/Tun with grpc-status=12.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -275,7 +275,7 @@ pub(super) fn udp_listener_collides_any_bucket(
 }
 
 #[cfg(test)]
-mod b11_udp_collision_tests {
+mod udp_listener_collision_tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
@@ -288,7 +288,7 @@ mod b11_udp_collision_tests {
     }
 
     #[test]
-    fn b11_cross_bucket_udp_collisions_detected_and_different_netns_allowed() {
+    fn cross_bucket_udp_collisions_detected_and_different_netns_allowed() {
         let addr_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433));
         let addr_v6_any = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 4433, 0, 0));
         let addr_other_port = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4434));

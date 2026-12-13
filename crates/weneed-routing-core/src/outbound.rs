@@ -92,7 +92,7 @@ pub trait Dialer: Send + Sync {
     fn dial(&self, target: &Destination) -> Result<Self::Connection, DialError>;
 }
 
-/// Configured outbound behavior in the R3 slice.
+/// Configured outbound behavior for route dispatch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutboundHandler {
     /// Connect to the target, optionally resolving its domain.

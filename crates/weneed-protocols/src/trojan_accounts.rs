@@ -20,7 +20,7 @@ use crate::trojan_protocol::{PASSWORD_HASH_HEX_LEN, PasswordHash};
 
 const MAX_TROJAN_LIVE_ACCOUNTS: usize = 1024;
 
-/// Redacted view of one live Trojan inbound account (`L04-03`: never exposes password or 56B wire hash).
+/// Redacted view of one live Trojan inbound account. Omits the password and 56-byte wire hash.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrojanUserView {
     pub account_id: Box<str>,
@@ -320,7 +320,7 @@ impl TrojanInboundRuntime {
         ))
     }
 
-    /// Adds one Trojan user dynamically at runtime (`L14-01`).
+    /// Adds one Trojan user dynamically at runtime.
     ///
     /// # Errors
     /// Returns a validation error if duplicate, malformed, or capacity-exceeded.
@@ -528,7 +528,7 @@ impl TrojanInboundRuntime {
         kicked
     }
 
-    /// Returns a redacted snapshot keyed by `accountId` for reload-diff reporting (`L14-01`, `L04-03`).
+    /// Returns a redacted snapshot keyed by `accountId` for reload-diff reporting.
     #[must_use]
     pub fn snapshot_digest_map(
         &self,

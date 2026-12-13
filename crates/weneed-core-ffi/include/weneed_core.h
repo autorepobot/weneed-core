@@ -258,7 +258,7 @@ extern weneed_take_packets_fn weneed_core_take_packets;
 extern weneed_wait_packet_writable_fn weneed_core_wait_packet_writable;
 extern weneed_take_packet_trace_fn weneed_core_take_packet_trace;
 
-/* Host-pushed network attributes overlay (D-3b).
+/* Host-pushed network attributes overlay.
  * Non-unset fields immediately overlay native OS network probes for route.rules
  * and dns.rules without waiting for the native probe cache TTL. Unset fields
  * fall back to native OS probing (or UNKNOWN when unavailable). */

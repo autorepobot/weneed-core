@@ -53,7 +53,7 @@ const HDR_DESTINATION: u8 = 6;
 const HDR_SENDER: u8 = 7;
 const HDR_SIGNATURE: u8 = 8;
 
-// `systemd/src/resolve/resolved-def.h` D-Bus `org.freedesktop.resolve1` flag bits (D-5c).
+// `systemd/src/resolve/resolved-def.h` D-Bus `org.freedesktop.resolve1` flag bits.
 pub(super) const SD_RESOLVED_DNS: u64 = 1 << 0;
 pub(super) const SD_RESOLVED_LLMNR_IPV4: u64 = 1 << 1;
 pub(super) const SD_RESOLVED_LLMNR_IPV6: u64 = 1 << 2;

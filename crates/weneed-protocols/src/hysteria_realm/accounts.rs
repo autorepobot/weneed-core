@@ -27,7 +27,7 @@ const MAX_HYSTERIA_REALM_LIVE_ACCOUNTS: usize = 1024;
 type SessionRevokerHook = Arc<dyn Fn(&str) -> usize + Send + Sync>;
 type ActiveRealmCounterHook = Arc<dyn Fn(&str) -> usize + Send + Sync>;
 
-/// Redacted view of one live `hysteriaRealm` coordinator user (`L04-03`: never exposes token).
+/// Redacted view of one live `hysteriaRealm` coordinator user. Never exposes the token.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HysteriaRealmUserView {
     pub account_id: Box<str>,
@@ -380,7 +380,7 @@ impl HysteriaRealmInboundRuntime {
         })
     }
 
-    /// Lists configured live users without exposing raw tokens (`L04-03`).
+    /// Lists configured live users without exposing raw tokens.
     #[must_use]
     pub fn list_users(&self) -> Vec<HysteriaRealmUserView> {
         self.inner
@@ -405,7 +405,7 @@ impl HysteriaRealmInboundRuntime {
         state.entries.get(idx).map(HysteriaRealmLiveUserEntry::to_view)
     }
 
-    /// Returns `(view, token)` for privileged admin credential inspection (`L04-03`).
+    /// Returns `(view, token)` for privileged admin credential inspection.
     #[must_use]
     pub fn get_user_credential(&self, id: &str) -> Option<(HysteriaRealmUserView, Zeroizing<Box<str>>)> {
         let state = self

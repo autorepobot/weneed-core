@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! `TcpStream` wrapper applying fail-closed pre-ClientHello `tlsSpoof` injection and
-//! `tcpFragment` (`tlsSni`, `tlsHello`, `tcpSegment`) splitting (`Spec L1215`, `L1217`).
+//! `tcpFragment` (`tlsSni`, `tlsHello`, `tcpSegment`) splitting.
 
 use std::collections::VecDeque;
 use std::future::Future;

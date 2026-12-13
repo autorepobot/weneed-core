@@ -542,7 +542,7 @@ impl VlessServerCoreService {
     }
 
     /// Starts one async-engine service and retains its bounded observer for
-    /// the Core-shared numeric snapshot (design §6.2).
+    /// the Core-shared numeric snapshot.
     fn spawn_async<F>(
         engine: VlessServerEngineKind,
         local_addr: SocketAddr,

@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 /// Checked only after the carrier's original authentication contract.
-/// Per Spec L1589, REALITY skips post-auth `negotiated_alpn` enforcement (REALITY
+/// REALITY skips post-auth `negotiated_alpn` enforcement (REALITY
 /// mirrors the target site's ALPN); ordinary TLS strictly requires `h2`.
 #[cfg(feature = "transport-grpc")]
 #[must_use]

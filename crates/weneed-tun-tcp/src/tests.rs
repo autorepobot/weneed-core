@@ -1690,7 +1690,7 @@ fn gvisor_tcp_accept_captures_syn_dscp() {
 }
 
 #[test]
-fn g17_icmp_echo_request_extracts_ipv4_and_ipv6_dscp() {
+fn icmp_echo_request_extracts_ipv4_and_ipv6_dscp() {
     use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::wire::{Icmpv4Repr, Icmpv6Repr, Ipv4Repr, Ipv6Repr};
 

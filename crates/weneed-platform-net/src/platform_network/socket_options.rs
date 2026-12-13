@@ -371,7 +371,7 @@ impl PlatformNetwork {
                 ipv6_only: None,
             };
             // Non-Root Android cannot invoke SO_BINDTODEVICE for autoDetectInterface;
-            // degrade and rely on protectPath / system routing (`Spec L1190`).
+            // degrade and rely on protectPath / system routing.
             match weneed_network_source::linux::apply_socket_options_fd(
                 socket.as_raw_fd(),
                 &opts,

@@ -500,7 +500,7 @@ impl ResolvedServerTarget {
 }
 
 /// Shared resolver supporting `outbound[].server.discovery` (`srv`/`txt`/`ip4p`),
-/// `dial.domainResolver`, `dial.ipStrategy` (`L11-03`), and `dial.detour` domain passthrough.
+/// `dial.domainResolver`, `dial.ipStrategy`, and `dial.detour` domain passthrough.
 #[derive(Clone)]
 pub struct ServerEndpointResolver {
     base_address: AddressPlan,

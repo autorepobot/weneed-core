@@ -85,7 +85,7 @@ async fn drain_and_assert_zero(
     Ok(())
 }
 
-/// F1: ALPN mismatch — server offers only `h2` while client requires `h3`; both sides
+/// ALPN mismatch — server offers only `h2` while client requires `h3`; both sides
 /// must observe a typed connection error during handshake and leave zero residue.
 #[tokio::test(flavor = "current_thread")]
 async fn alpn_mismatch_typed_rejection_lifecycle_zero() {
@@ -135,7 +135,7 @@ async fn run_alpn_mismatch() -> Result<(), H3Error> {
     Ok(())
 }
 
-/// F2: Malformed input — client bypasses the H3 layer, opens a fake control uni stream,
+/// Malformed input — client bypasses the H3 layer, opens a fake control uni stream,
 /// and sends a non-SETTINGS first frame; server must reject with a typed connection error and zero residue.
 #[tokio::test(flavor = "current_thread")]
 async fn malformed_control_stream_typed_rejection_lifecycle_zero() {
@@ -204,7 +204,7 @@ async fn run_malformed_control_stream() -> Result<(), H3Error> {
     Ok(())
 }
 
-/// F3: Idle/timeout — client sends no request after QUIC+H3 setup; server must surface
+/// Idle/timeout — client sends no request after QUIC+H3 setup; server must surface
 /// a typed timeout at the request-admission step budget and leave zero residue.
 #[tokio::test(flavor = "current_thread")]
 async fn idle_connection_step_timeout_lifecycle_zero() {
@@ -255,7 +255,7 @@ async fn run_idle_timeout() -> Result<(), H3Error> {
     Ok(())
 }
 
-/// F4: Close semantics / physical parent loss — client abruptly closes the underlying QUIC
+/// Close semantics / physical parent loss — client abruptly closes the underlying QUIC
 /// connection without H3 GOAWAY mid-session; server must observe a typed connection terminal
 /// during request admission and leave zero residue.
 #[tokio::test(flavor = "current_thread")]

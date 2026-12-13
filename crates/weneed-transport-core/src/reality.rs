@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Narrow aliases for the audited Reality Stage D runtime.
+//! Narrow aliases for the audited Reality server runtime.
 //!
-//! R4 deliberately does not wrap or duplicate the handshake. These aliases
+//! These aliases reuse the underlying handshake implementation and
 //! make the physical-connection ownership boundary explicit to later adapters.
 
 use std::error::Error;

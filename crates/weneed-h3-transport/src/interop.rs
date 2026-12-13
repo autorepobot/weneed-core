@@ -3,7 +3,7 @@
 
 //! Loopback interop contract (request/response shape shared with the quic-go peer).
 //!
-//! Constants and builder/verifier functions here define the Batch D bidirectional
+//! Constants and builder/verifier functions here define the bidirectional
 //! quic-go interop contract matching the frozen Go peer `main.go`: POST `/interop`,
 //! authority `localhost:port`, `content-type: application/octet-stream`,
 //! `x-interop-version: 1`, 26-byte request body, 27-byte response body, status 200.

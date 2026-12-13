@@ -1256,7 +1256,7 @@ fn finish_terminal_step_outcome(
         RouteStepOutcome::HijackDns { audit_tags } => {
             if effective_route_network == RouteNetwork::Icmp {
                 // Preserve audit_tags so extract_step_outbound emits the rejected access log
-                // and audit event instead of short-circuiting before logging (B-35).
+                // and audit event instead of short-circuiting before logging.
                 return Ok((
                     NativeStepOutcome::Rejected {
                         method: RejectMethod::Default,
@@ -1270,7 +1270,7 @@ fn finish_terminal_step_outcome(
         RouteStepOutcome::Rejected { method, audit_tags } => {
             let effective_method =
                 if method == RejectMethod::Reply && effective_route_network != RouteNetwork::Icmp {
-                    // Non-ICMP reject(reply) degrades to standard reject AFTER audit logging (B-35).
+                    // Non-ICMP reject(reply) degrades to standard reject AFTER audit logging.
                     RejectMethod::Default
                 } else {
                     method

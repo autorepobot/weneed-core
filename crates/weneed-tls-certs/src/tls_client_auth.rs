@@ -26,7 +26,7 @@ const MAX_PEER_CHAIN: usize = 16;
 
 static NEXT_CLIENT_AUTH_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Conservative mTLS principal identity (`L04-10`): leaf certificate DER SHA-256 + trust scope ID.
+/// Conservative mTLS principal identity: leaf certificate DER SHA-256 + trust scope ID.
 ///
 /// Only populated when `clientAuth.enabled: true && clientAuth.verify: true` and the peer
 /// presented a verified client certificate (`verify: false` and `required: false` without cert

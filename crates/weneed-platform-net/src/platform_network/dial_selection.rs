@@ -195,7 +195,7 @@ fn order_ranked_selection_candidates(
 
 /// Pure, deterministic `networkSelection` candidate resolver operating on a [`HostRoutingSnapshot`].
 ///
-/// Honors Spec L1190 local-IP exemptions, ranks candidates by on-link subnet / static LPM / default
+/// Honors local-IP exemptions, ranks candidates by on-link subnet / static LPM / default
 /// route metric, promotes specific LPM matches within the permitted candidate set, and fails closed
 /// with [`NetworkSelectionCandidates::NoMatchingInterface`] when no eligible interface matches.
 #[must_use]
@@ -1304,7 +1304,7 @@ mod fallback_window_tests {
     }
 }
 
-/// Samples a pseudo-random host address inside `prefix` using `aws-lc-rs` CSPRNG (`Spec L1193`).
+/// Samples a pseudo-random host address inside `prefix` using `aws-lc-rs` CSPRNG.
 ///
 /// # Errors
 /// Returns [`PlatformNetworkError::Create`] if the platform CSPRNG fails to generate random bytes.

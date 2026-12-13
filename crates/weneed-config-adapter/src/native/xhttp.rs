@@ -106,7 +106,7 @@ pub struct NativeXmuxPlan {
     pub keep_alive_secs: u32,
 }
 
-/// Native XHTTP inbound pending-session and buffering budgets (`Spec L627`).
+/// Native XHTTP inbound pending-session and buffering budgets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeXhttpInboundLimits {
     pub max_pending_sessions: NonZeroU32,
@@ -867,7 +867,7 @@ pub(super) fn single_socket_capacity_error() -> ConfigError {
 }
 
 /// Validates `general.limits.maxOutboundConnections == 1` feasibility for a main XHTTP outbound
-/// after `dial.detour` is finalized (`A-40`, Spec L1550).
+/// after `dial.detour` is finalized.
 pub(super) fn enforce_single_socket_feasibility(
     xhttp: &mut crate::XhttpPlan,
     has_independent_download: bool,

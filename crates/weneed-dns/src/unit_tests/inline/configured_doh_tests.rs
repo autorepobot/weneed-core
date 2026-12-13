@@ -866,7 +866,7 @@ async fn fallback_doh_from_roots_uses_ntp_time_provider() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn g09_doh_pool_evicts_same_key_on_tls_auth_gen_reload_and_cert_expiry() {
+async fn doh_pool_evicts_same_key_on_tls_auth_gen_reload_and_cert_expiry() {
     let tmp_dir = std::env::temp_dir().join(format!(
         "weneed-g09-doh-evict-{}",
         std::process::id()

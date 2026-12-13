@@ -123,7 +123,7 @@ fn build_group_udp_dispatcher_with_blackhole(
     clippy::too_many_lines,
     reason = "verifies A-02 interruptExisting cancellation across per-destination, full-cone adaptive, full-cone connected, server UDP, and negative interruptExisting=false contrast"
 )]
-async fn a02_outbound_group_interrupt_existing_cancels_active_udp_sessions() {
+async fn outbound_group_interrupt_existing_cancels_active_udp_sessions() {
     let echo_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let echo_addr = echo_sock.local_addr().unwrap();
     let echo_task = tokio::spawn(async move {
@@ -365,7 +365,7 @@ async fn a02_outbound_group_interrupt_existing_cancels_active_udp_sessions() {
 }
 
 #[tokio::test]
-async fn a02_blackhole_full_cone_group_cancel_spawns_no_task() {
+async fn blackhole_full_cone_group_cancel_spawns_no_task() {
     use super::super::connections::wrap_full_cone_open_with_group_cancel;
     use crate::outbound_group::GroupCancellation;
 
@@ -477,7 +477,7 @@ async fn a02_blackhole_full_cone_group_cancel_spawns_no_task() {
 }
 
 #[tokio::test]
-async fn a02_wrapped_full_cone_linked_cancel_cancels_on_drop_and_close() {
+async fn wrapped_full_cone_linked_cancel_cancels_on_drop_and_close() {
     use super::super::connections::{
         link_group_cancellation, wrap_full_cone_open_with_cancel,
     };
@@ -531,7 +531,7 @@ async fn a02_wrapped_full_cone_linked_cancel_cancels_on_drop_and_close() {
 }
 
 #[tokio::test]
-async fn a34_direct_icmp_dial_params_honors_fib_mark_cidr_and_bind_source_mode() {
+async fn direct_icmp_dial_params_honors_fib_mark_cidr_and_bind_source_mode() {
     let dst_v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
     let cidr_v4 = IpPrefix::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)), 24).unwrap();
 
