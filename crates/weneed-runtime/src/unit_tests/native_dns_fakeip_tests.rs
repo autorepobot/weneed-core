@@ -549,14 +549,12 @@ fn dhcp_loop_filter_and_tc_fallback_plus_mdns_cache_flush() {
     assert_eq!(filtered, vec!["192.0.2.10:53".parse::<SocketAddr>().unwrap()]);
 
     // 2. Spawn mock UDP+TCP DNS peer returning TC=1 on UDP and real A + AD=1 on TCP
-    let (udp_sock, tcp_listener, mock_addr) = (0..256)
-        .find_map(|_| {
-            let udp = UdpSocket::bind("127.0.0.1:0").ok()?;
-            let addr = udp.local_addr().ok()?;
-            let tcp = std::net::TcpListener::bind(addr).ok()?;
-            Some((udp, tcp, addr))
-        })
-        .expect("bind matching UDP + TCP loopback port for mock DNS");
+    // A free ephemeral UDP port can still be occupied by TCP. Reserve
+    // both transports together and keep both handles until the peers start.
+    let (tcp_listener, udp_sock) = crate::test_ports::reserve_v4_tcp_udp()
+        .expect("reserve loopback TCP and UDP for DNS fallback");
+    let mock_addr = tcp_listener.local_addr().unwrap();
+    assert_eq!(udp_sock.local_addr().unwrap(), mock_addr);
     let udp_hits = Arc::new(AtomicUsize::new(0));
     let tcp = tcp_dns_peer(tcp_listener);
     let hits = Arc::clone(&udp_hits);
