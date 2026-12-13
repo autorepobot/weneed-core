@@ -12,12 +12,16 @@ use weneed_config_adapter::NativeTunUdpNatPolicy;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_tun_tcp::{TunUdpPort, TunUdpSender, UdpDatagram};
 
-use super::legacy_session::{LegacySessionArgs, session};
 use super::{
-    Entry, Key, Payload, RECORD_LIMIT, Reply, SessionGuard, SharedState, SocketGuard,
-    TunUdpConfig, TunUdpDispatcher, TunUdpEnd, TunUdpError, TunUdpFullConePacket,
-    TunUdpNatRuntimeConfig, TunUdpRecord, joined, update,
+    Payload, RECORD_LIMIT, SessionGuard, SharedState, SocketGuard, TunUdpConfig, TunUdpDispatcher,
+    TunUdpEnd, TunUdpError, TunUdpFullConePacket, TunUdpNatRuntimeConfig, TunUdpRecord, update,
 };
+use weneed_protocols::udp_hooks::{
+    TunUdpFullConeOpen, TunUdpFullConeReader, TunUdpFullConeWriter, TunUdpOpen, TunUdpReader,
+    TunUdpWriter,
+};
+
+const ROUTE_BUCKET_CACHE_LIMIT: usize = 4096;
 
 type RouteBucketCache = HashMap<
     (SocketAddr, SocketAddr, Option<Box<str>>, Option<u8>),
@@ -58,16 +62,54 @@ impl NatMapKey {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct NatSessionKey {
-    outbound_index: Option<usize>,
-    filtering: NativeTunUdpNatPolicy,
-    nat: NatMapKey,
+enum NatSessionKey {
+    // No udpNat policy: a connected socket belongs to exactly one endpoint pair.
+    Connected(SocketAddr, SocketAddr),
+    Mapped {
+        outbound_index: Option<usize>,
+        filtering: NativeTunUdpNatPolicy,
+        nat: NatMapKey,
+    },
 }
 
 impl NatSessionKey {
     fn source(self) -> SocketAddr {
-        self.nat.source()
+        match self {
+            Self::Connected(source, _) => source,
+            Self::Mapped { nat, .. } => nat.source(),
+        }
     }
+
+    fn policy(self) -> Option<TunUdpNatRuntimeConfig> {
+        let Self::Mapped { nat, filtering, .. } = self else {
+            return None;
+        };
+        let mapping = match nat {
+            NatMapKey::EndpointIndependent(_) => NativeTunUdpNatPolicy::EndpointIndependent,
+            NatMapKey::AddressDependent(..) => NativeTunUdpNatPolicy::AddressDependent,
+            NatMapKey::AddressAndPortDependent(..) => {
+                NativeTunUdpNatPolicy::AddressAndPortDependent
+            }
+        };
+        Some(TunUdpNatRuntimeConfig { mapping, filtering })
+    }
+}
+
+// Keep transport-specific I/O at the boundary. Both shapes share admission,
+// cancellation, packet accounting, DNS, activity tracking and generation fencing.
+enum Association {
+    Connected(TunUdpOpen),
+    Mapped(TunUdpFullConeOpen),
+}
+
+enum Reader {
+    Connected(TunUdpReader),
+    Mapped(TunUdpFullConeReader),
+}
+
+enum Writer {
+    Connected(TunUdpWriter),
+    Mapped(TunUdpFullConeWriter),
 }
 
 struct NatDatagram {
@@ -90,7 +132,7 @@ struct NatReply {
     delivered: tokio::sync::oneshot::Sender<()>,
 }
 
-pub(super) async fn sleep_idle_or_pending(deadline: Option<tokio::time::Instant>) {
+async fn sleep_idle_or_pending(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending::<()>().await,
@@ -140,8 +182,6 @@ struct NatSessionArgs {
     initial_target: SocketAddr,
     initial_payload: Vec<u8>,
     initial_dscp: Option<u8>,
-    mapping: NativeTunUdpNatPolicy,
-    filtering: NativeTunUdpNatPolicy,
     incoming: mpsc::Receiver<NatDatagram>,
     replies: mpsc::Sender<NatReply>,
     dispatcher: Arc<dyn TunUdpDispatcher>,
@@ -159,7 +199,7 @@ struct NatSessionArgs {
 
 #[allow(
     clippy::too_many_lines,
-    reason = "Full-Cone / EIM / ADM UDP NAT supervisor owns session lifetime and filtering"
+    reason = "The session owns both pinned I/O futures until shutdown and final accounting"
 )]
 async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
     let NatSessionArgs {
@@ -168,8 +208,6 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
         initial_target,
         initial_payload,
         initial_dscp,
-        mapping,
-        filtering,
         mut incoming,
         replies,
         dispatcher,
@@ -227,37 +265,55 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
         ),
         initial_target.port(),
     );
-    let inbound_tag_owned: Option<Box<str>> = inbound.as_deref().map(|id| Box::from(id.tag()));
-    let rate_limiter = dispatcher.new_unauth_inbound_udp_rate_limiter(inbound_tag_owned.as_deref());
+    let inbound_tag = inbound.as_ref().map(|id| id.tag());
+    let policy = nat_key.policy();
+    let open = async {
+        let scope = identity.as_ref().map(|identity| identity.scope);
+        if let Some(policy) = policy {
+            dispatcher
+                .open_full_cone_for_inbound_with_nat_policy_payload_and_dscp(
+                    dispatcher.clone(),
+                    logical,
+                    Some(initial_target),
+                    policy.mapping,
+                    policy.filtering,
+                    deadline,
+                    &stop,
+                    scope,
+                    Some(client_source),
+                    inbound.clone(),
+                    None,
+                    dns.clone(),
+                    Some(&initial_payload),
+                    initial_dscp,
+                )
+                .await
+                .map(Association::Mapped)
+        } else {
+            dispatcher
+                .open_destination_for_inbound_with_payload_and_dscp(
+                    initial_target,
+                    logical,
+                    deadline,
+                    &stop,
+                    scope,
+                    Some(client_source),
+                    inbound.clone(),
+                    Some(&initial_payload),
+                    initial_dscp,
+                )
+                .await
+                .map(Association::Connected)
+        }
+    };
     let opened = tokio::select! {
         biased;
         () = stop.cancelled() => return (nat_key, record),
-        result = tokio::time::timeout(
-            establishment_timeout,
-            dispatcher.open_full_cone_for_inbound_with_nat_policy_payload_and_dscp(
-                Arc::clone(&dispatcher),
-                logical,
-                Some(initial_target),
-                mapping,
-                filtering,
-                deadline,
-                &stop,
-                identity.as_ref().map(|id_ref| id_ref.scope),
-                Some(client_source),
-                inbound,
-                None,
-                dns.clone(),
-                Some(&initial_payload),
-                initial_dscp,
-            ),
-        ) => result,
+        result = tokio::time::timeout(establishment_timeout, open) => result,
     };
-    let open = match (opened, dns.as_ref()) {
+    let mut open = match (opened, dns.as_ref()) {
         (Ok(Ok(open)), _) => open,
-        (
-            Ok(Err(TunUdpError::Dispatch(crate::TcpDispatchError::DnsIntercept))),
-            Some(dns),
-        ) => {
+        (Ok(Err(TunUdpError::Dispatch(crate::TcpDispatchError::DnsIntercept))), Some(dns)) => {
             loop {
                 let next = tokio::select! {
                     biased;
@@ -296,18 +352,19 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
             }
             return (nat_key, record);
         }
-        (Ok(Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteRejected))), _) => {
-            let _ = outgoing.try_send_port_unreachable(
-                client_source,
-                initial_target,
-                &initial_payload,
-            );
+        (Ok(Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteRejected))), _)
+            if policy.is_some() =>
+        {
+            let _ =
+                outgoing.try_send_port_unreachable(client_source, initial_target, &initial_payload);
             update(&state, |s| s.snapshot.blocked_datagrams += 1);
             record.blocked = true;
             record.end = TunUdpEnd::Failed("RouteRejected".into());
             return (nat_key, record);
         }
-        (Ok(Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteDropped))), _) => {
+        (Ok(Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteDropped))), _)
+            if policy.is_some() =>
+        {
             update(&state, |s| s.snapshot.blocked_datagrams += 1);
             record.blocked = true;
             record.end = TunUdpEnd::Failed("RouteDropped".into());
@@ -323,21 +380,34 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
             return (nat_key, record);
         }
     };
-    record.outbound_index = Some(open.outbound_index);
-    let idle_timeout = if let Some(secs) = open.udp_timeout_secs_override {
+    let (outbound_index, timeout_override, _stream_permit, blackhole) = match &mut open {
+        Association::Connected(open) => (
+            open.outbound_index,
+            open.udp_timeout_secs_override,
+            open.stream.take(),
+            open.connection.is_none(),
+        ),
+        Association::Mapped(open) => (
+            open.outbound_index,
+            open.udp_timeout_secs_override,
+            open._stream.take(),
+            open.reader.is_blackhole(),
+        ),
+    };
+    record.outbound_index = Some(outbound_index);
+    let idle_timeout = if let Some(secs) = timeout_override {
         Duration::from_secs(secs)
-    } else if dispatcher.inbound_has_explicit_udp_timeout(inbound_tag_owned.as_deref()) {
+    } else if policy.is_none() || dispatcher.inbound_has_explicit_udp_timeout(inbound_tag) {
         idle_timeout
     } else {
-        let base = (!idle_timeout.is_zero()).then_some(idle_timeout);
         dispatcher
-            .tighten_udp_idle_with_outbound(base, open.outbound_index)
+            .tighten_udp_idle_with_outbound(
+                (!idle_timeout.is_zero()).then_some(idle_timeout),
+                outbound_index,
+            )
             .unwrap_or(Duration::ZERO)
     };
-    let _stream_permit = open._stream;
-    let lease = open.lease;
-    record.network_lease_id = lease.as_ref().map(crate::PathLease::id);
-    if open.reader.is_blackhole() {
+    if blackhole {
         record.blocked = true;
         loop {
             tokio::select! {
@@ -364,7 +434,31 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
 
     update(&state, |s| s.snapshot.active_sockets += 1);
     let _socket_guard = SocketGuard(state.clone());
-    let (mut reader, mut writer) = (open.reader, open.writer);
+    #[cfg(feature = "transport-mkcp")]
+    let peer_close = match &open {
+        Association::Connected(open) => open
+            .connection
+            .as_ref()
+            .and_then(weneed_protocols::udp_hooks::TunUdpConnection::mkcp_peer_close),
+        Association::Mapped(_) => None,
+    };
+    let (mut reader, mut writer, lease) = match open {
+        Association::Connected(open) => {
+            let Some(connection) = open.connection else {
+                return (nat_key, record);
+            };
+            let lease = connection.lease();
+            let (reader, writer) = connection.split();
+            (Reader::Connected(reader), Writer::Connected(writer), lease)
+        }
+        Association::Mapped(open) => (
+            Reader::Mapped(open.reader),
+            Writer::Mapped(open.writer),
+            open.lease,
+        ),
+    };
+    record.network_lease_id = lease.as_ref().map(crate::PathLease::id);
+    let rate_limiter = dispatcher.new_unauth_inbound_udp_rate_limiter(inbound_tag);
     let last_active = Arc::new(Mutex::new((
         tokio::time::Instant::now(),
         0u64,
@@ -372,12 +466,18 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
         0u64,
         0u64,
     )));
-    {
+    let finish_upload = {
         let recv_stats = Arc::clone(&last_active);
         let recv_limiter = rate_limiter.clone();
         let receive = async {
             loop {
-                let pkt: TunUdpFullConePacket = reader.recv_from().await?;
+                let pkt = match &mut reader {
+                    Reader::Connected(reader) => TunUdpFullConePacket {
+                        source: initial_target,
+                        payload: reader.recv().await?,
+                    },
+                    Reader::Mapped(reader) => reader.recv_from().await?,
+                };
                 if pkt.payload.len() > max_payload {
                     update(&state, |s| s.snapshot.oversized_responses += 1);
                     continue;
@@ -424,25 +524,57 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
         tokio::pin!(receive);
         let send_stats = Arc::clone(&last_active);
         let send_limiter = rate_limiter;
-        let mut dest_tracker = crate::connection_budget::UdpDestinationTracker::new(resource_budgets);
-        dest_tracker.allow_or_insert(crate::connection_budget::UdpDestKey::from_ip(
-            initial_target.ip(),
-            initial_target.port(),
-        ));
+        let mut dest_tracker = policy.map(|_| {
+            let mut tracker =
+                crate::connection_budget::UdpDestinationTracker::new(resource_budgets);
+            tracker.allow_or_insert(crate::connection_budget::UdpDestKey::from_ip(
+                initial_target.ip(),
+                initial_target.port(),
+            ));
+            tracker
+        });
         let send_loop = async {
-            while let Some(dgram) = incoming.recv().await {
+            loop {
+                #[cfg(feature = "transport-mkcp")]
+                let input = if let Some(close) = &peer_close {
+                    tokio::select! {
+                        biased;
+                        () = close.cancelled() => return Err(TunUdpError::MkcpUploadClosed),
+                        input = incoming.recv() => input,
+                    }
+                } else {
+                    incoming.recv().await
+                };
+                #[cfg(not(feature = "transport-mkcp"))]
+                let input = incoming.recv().await;
+                let Some(dgram) = input else { break };
                 if let Some(limiter) = send_limiter.as_ref()
-                    && limiter.try_consume_udp_upload(dgram.payload.bytes.len()).is_err()
+                    && limiter
+                        .try_consume_udp_upload(dgram.payload.bytes.len())
+                        .is_err()
                 {
                     continue;
                 }
-                if !dest_tracker.allow_or_insert(crate::connection_budget::UdpDestKey::from_ip(
-                    dgram.destination.ip(),
-                    dgram.destination.port(),
-                )) {
+                if let Some(tracker) = dest_tracker.as_mut()
+                    && !tracker.allow_or_insert(crate::connection_budget::UdpDestKey::from_ip(
+                        dgram.destination.ip(),
+                        dgram.destination.port(),
+                    ))
+                {
                     continue;
                 }
-                match writer.send_to(&dgram.payload.bytes, dgram.destination).await {
+                let result = match &mut writer {
+                    Writer::Connected(writer) => {
+                        writer.send(&dgram.payload.bytes).await?;
+                        Ok(())
+                    }
+                    Writer::Mapped(writer) => {
+                        writer
+                            .send_to(&dgram.payload.bytes, dgram.destination)
+                            .await
+                    }
+                };
+                match result {
                     Ok(()) => {
                         {
                             let mut a = send_stats
@@ -477,6 +609,9 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
             Ok::<(), TunUdpError>(())
         };
         tokio::pin!(send_loop);
+        let mut finish_upload = false;
+        #[allow(unused_mut, reason = "Only mKCP can retire the uplink independently")]
+        let mut send_open = true;
 
         loop {
             let next_idle = (!idle_timeout.is_zero()).then(|| {
@@ -497,9 +632,15 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                     };
                     break;
                 }
-                result = &mut send_loop => {
-                    if let Err(err) = result {
-                        record.end = TunUdpEnd::Failed(format!("{err:?}"));
+                result = &mut send_loop, if send_open => {
+                    match result {
+                        Ok(()) => finish_upload = true,
+                        #[cfg(feature = "transport-mkcp")]
+                        Err(TunUdpError::MkcpUploadClosed) if policy.is_none() => {
+                            send_open = false;
+                            continue;
+                        }
+                        Err(error) => record.end = TunUdpEnd::Failed(format!("{error:?}")),
                     }
                     break;
                 }
@@ -515,8 +656,32 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                 }
             }
         }
+        finish_upload
+    };
+    match &mut writer {
+        Writer::Connected(writer) => {
+            if finish_upload {
+                tokio::select! { biased;
+                    () = stop.cancelled() => {}
+                    result = writer.finish() => if let Err(error) = result {
+                        record.end = TunUdpEnd::Failed(format!("{error:?}"));
+                    }
+                }
+            }
+            if !stop.is_cancelled() && !matches!(record.end, TunUdpEnd::Failed(_)) {
+                match tokio::time::timeout(Duration::from_secs(5), writer.close()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        record.end = TunUdpEnd::Failed(format!("UDP close: {error:?}"));
+                    }
+                    Err(_) => record.end = TunUdpEnd::Failed("UDP close timeout".into()),
+                }
+            }
+        }
+        Writer::Mapped(writer) => {
+            let _ = writer.close().await;
+        }
     }
-    let _ = writer.close().await;
     let a = last_active
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -563,60 +728,56 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
         nat,
         resource_budgets,
     } = args;
-    update(&state, |s| {
-        s.inbound_tag = inbound.as_deref().map(|id| Box::from(id.tag()));
-    });
-    if let Some(nat_cfg) = nat {
-        const ROUTE_BUCKET_CACHE_LIMIT: usize = 4096;
-        let TunUdpPort {
-            mut incoming,
-            outgoing,
-        } = port;
-        let (reply_sender, mut replies) = mpsc::channel::<NatReply>(config.response_queue_capacity);
-        let mut sessions: BTreeMap<NatSessionKey, NatEntry> = BTreeMap::new();
-        let mut tasks: JoinSet<(NatSessionKey, TunUdpRecord)> = JoinSet::new();
-        let mut dns_tasks = JoinSet::new();
-        let mut route_bucket_cache: RouteBucketCache = HashMap::new();
-        let mut cached_group_epoch = dispatcher.group_selection_epoch();
-        let mut next_id = 0u64;
-        loop {
-            if stop.is_cancelled() {
-                break;
-            }
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => break,
-                result = tasks.join_next(), if !tasks.is_empty() => if let Some(result) = result { joined_nat(result, &mut sessions, &state); },
-                result = dns_tasks.join_next(), if !dns_tasks.is_empty() => {
-                    if result.is_some_and(|result| result.is_err()) { update(&state, |s| { s.snapshot.task_panics += 1; }); }
-                },
-                reply = replies.recv() => if let Some(reply) = reply {
-                    if sessions.get(&reply.key).is_none_or(|entry| entry.id != reply.id || entry.sender.is_closed()) {
-                        update(&state, |s| s.snapshot.stale_replies += 1);
-                        continue;
-                    }
-                    let sent = if let Some(lease) = &reply.lease {
-                        authority.with_path_lease_admission(lease, || outgoing.try_send(UdpDatagram { source: reply.reply_source, destination: reply.client_dest, payload: reply.payload.bytes.clone() }))
-                    } else {
-                        Ok(outgoing.try_send(UdpDatagram { source: reply.reply_source, destination: reply.client_dest, payload: reply.payload.bytes.clone() }))
-                    };
-                    if sent.is_err() {
-                        update(&state, |s| s.snapshot.stale_replies += 1);
-                    } else if sent.is_ok_and(|result| result.is_err()) {
-                        update(&state, |s| s.snapshot.response_drops += 1);
-                    }
-                    let _ = reply.delivered.send(());
-                },
-                datagram = incoming.recv() => {
-                    let Some(datagram) = datagram else { break; };
-                    if let Some(dns) = dns.as_ref().filter(|dns| dns.intercepts(datagram.destination)) {
-                        if dns_tasks.len() >= dns.max_requests() { dns.capacity_drop(); continue; }
-                        let dns = dns.clone(); let stop = stop.clone(); let outgoing = outgoing.clone();
-                        dns_tasks.spawn(async move {
-                            dns.answer_udp(datagram.source, datagram.destination, &datagram.payload, &outgoing, &stop).await;
-                        });
-                        continue;
-                    }
+    let TunUdpPort {
+        mut incoming,
+        outgoing,
+    } = port;
+    let (reply_sender, mut replies) = mpsc::channel::<NatReply>(config.response_queue_capacity);
+    let mut sessions: BTreeMap<NatSessionKey, NatEntry> = BTreeMap::new();
+    let mut tasks: JoinSet<(NatSessionKey, TunUdpRecord)> = JoinSet::new();
+    let mut dns_tasks = JoinSet::new();
+    let mut route_bucket_cache: RouteBucketCache = HashMap::new();
+    let mut cached_group_epoch = nat.map_or(0, |_| dispatcher.group_selection_epoch());
+    let mut next_id = 0u64;
+    loop {
+        if stop.is_cancelled() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            result = tasks.join_next(), if !tasks.is_empty() => if let Some(result) = result { joined_nat(result, &mut sessions, &state); },
+            result = dns_tasks.join_next(), if !dns_tasks.is_empty() => {
+                if result.is_some_and(|result| result.is_err()) { update(&state, |s| { s.snapshot.task_panics += 1; }); }
+            },
+            reply = replies.recv() => if let Some(reply) = reply {
+                if sessions.get(&reply.key).is_none_or(|entry| entry.id != reply.id || entry.sender.is_closed()) {
+                    update(&state, |s| s.snapshot.stale_replies += 1);
+                    continue;
+                }
+                let sent = if let Some(lease) = &reply.lease {
+                    authority.with_path_lease_admission(lease, || outgoing.try_send(UdpDatagram { source: reply.reply_source, destination: reply.client_dest, payload: reply.payload.bytes.clone() }))
+                } else {
+                    Ok(outgoing.try_send(UdpDatagram { source: reply.reply_source, destination: reply.client_dest, payload: reply.payload.bytes.clone() }))
+                };
+                if sent.is_err() {
+                    update(&state, |s| s.snapshot.stale_replies += 1);
+                } else if sent.is_ok_and(|result| result.is_err()) {
+                    update(&state, |s| s.snapshot.response_drops += 1);
+                }
+                let _ = reply.delivered.send(());
+            },
+            datagram = incoming.recv() => {
+                let Some(datagram) = datagram else { break; };
+                if let Some(dns) = dns.as_ref().filter(|dns| dns.intercepts(datagram.destination)) {
+                    if dns_tasks.len() >= dns.max_requests() { dns.capacity_drop(); continue; }
+                    let dns = dns.clone(); let stop = stop.clone(); let outgoing = outgoing.clone();
+                    dns_tasks.spawn(async move {
+                        dns.answer_udp(datagram.source, datagram.destination, &datagram.payload, &outgoing, &stop).await;
+                    });
+                    continue;
+                }
+                let nat_key = if let Some(nat_cfg) = nat {
                     let identity = dns
                         .as_ref()
                         .and_then(|dns| dns.identity(datagram.source.ip(), datagram.destination.ip()));
@@ -734,7 +895,7 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
                         Some(b) => (Some(b.outbound_index), b.mapping, b.filtering),
                         None => (None, nat_cfg.mapping, nat_cfg.filtering),
                     };
-                    let nat_key = NatSessionKey {
+                    NatSessionKey::Mapped {
                         outbound_index,
                         filtering: effective_filtering,
                         nat: NatMapKey::from_policies(
@@ -742,164 +903,15 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
                             datagram.source,
                             datagram.destination,
                         ),
-                    };
-                    if sessions.get(&nat_key).is_some_and(|entry| entry.sender.is_closed()) {
-                        sessions.remove(&nat_key);
                     }
-                    if let MapEntry::Vacant(entry) = sessions.entry(nat_key) {
-                        if config.max_sessions != 0 && tasks.len() >= config.max_sessions {
-                            update(&state, |s| s.snapshot.capacity_drops += 1);
-                            continue;
-                        }
-                        let udp_permit = if let Some(budgets) = resource_budgets.as_ref() {
-                            let Some(p) = budgets.reserve_udp_session() else {
-                                update(&state, |s| s.snapshot.capacity_drops += 1);
-                                continue;
-                            };
-                            Some(p)
-                        } else {
-                            None
-                        };
-                        let Some(id) = next_id.checked_add(1) else {
-                            update(&state, |s| s.snapshot.capacity_drops += 1);
-                            continue;
-                        };
-                        next_id = id;
-                        let (sender, receiver) = mpsc::channel(config.session_queue_capacity);
-                        entry.insert(NatEntry { id, sender });
-                        update(&state, |s| {
-                            s.snapshot.active_sessions += 1;
-                            s.snapshot.tasks_started += 1;
-                            s.snapshot.peak_sessions = s.snapshot.peak_sessions.max(s.snapshot.active_sessions);
-                        });
-                        let guard = SessionGuard {
-                            state: state.clone(),
-                            _permit: udp_permit,
-                        };
-                        let header_overhead = if datagram.source.is_ipv6() { 48 } else { 28 };
-                        tasks.spawn(nat_session(NatSessionArgs {
-                            id,
-                            nat_key,
-                            initial_target: datagram.destination,
-                            initial_payload: datagram.payload.clone(),
-                            initial_dscp: datagram.dscp,
-                            mapping: effective_mapping,
-                            filtering: effective_filtering,
-                            incoming: receiver,
-                            replies: reply_sender.clone(),
-                            dispatcher: dispatcher.clone(),
-                            idle_timeout: config.idle_timeout,
-                            establishment_timeout,
-                            max_payload: mtu.saturating_sub(header_overhead),
-                            stop: stop.clone(),
-                            state: state.clone(),
-                            guard,
-                            outgoing: outgoing.clone(),
-                            dns: dns.clone(),
-                            inbound: inbound.clone(),
-                            resource_budgets: resource_budgets.clone(),
-                        }));
-                    }
-                    let payload = Payload::new(datagram.payload, &state);
-                    if sessions.get(&nat_key).is_none_or(|entry| {
-                        entry
-                            .sender
-                            .try_send(NatDatagram {
-                                destination: datagram.destination,
-                                payload,
-                            })
-                            .is_err()
-                    }) {
-                        update(&state, |s| s.snapshot.capacity_drops += 1);
-                    } else {
-                        update(&state, |s| s.snapshot.admitted_datagrams += 1);
-                    }
-                }
-            }
-        }
-        incoming.close();
-        drop(incoming);
-        stop.cancel();
-        sessions.clear();
-        drop(reply_sender);
-        replies.close();
-        drop(replies);
-        let drain = async {
-            while let Some(result) = dns_tasks.join_next().await {
-                if result.is_err() {
-                    update(&state, |s| s.snapshot.task_panics += 1);
-                }
-            }
-            while let Some(result) = tasks.join_next().await {
-                joined_nat(result, &mut sessions, &state);
-            }
-        };
-        if tokio::time::timeout(shutdown_timeout, drain).await.is_err() {
-            update(&state, |s| s.drain_timed_out = true);
-            tasks.abort_all();
-            dns_tasks.abort_all();
-            while let Some(result) = dns_tasks.join_next().await {
-                if result.is_err_and(|error| error.is_panic()) {
-                    update(&state, |s| s.snapshot.task_panics += 1);
-                }
-            }
-            while let Some(result) = tasks.join_next().await {
-                joined_nat(result, &mut sessions, &state);
-            }
-        }
-        return;
-    }
-    let TunUdpPort {
-        mut incoming,
-        outgoing,
-    } = port;
-    let (reply_sender, mut replies) = mpsc::channel::<Reply>(config.response_queue_capacity);
-    let mut sessions: BTreeMap<Key, Entry> = BTreeMap::new();
-    let mut tasks = JoinSet::new();
-    let mut dns_tasks = JoinSet::new();
-    let mut next_id = 0u64;
-    loop {
-        if stop.is_cancelled() {
-            break;
-        }
-        tokio::select! {
-            () = stop.cancelled() => break,
-            result = tasks.join_next(), if !tasks.is_empty() => if let Some(result) = result { joined(result, &mut sessions, &state); },
-            result = dns_tasks.join_next(), if !dns_tasks.is_empty() => {
-                if result.is_some_and(|result| result.is_err()) { update(&state, |s| { s.snapshot.task_panics += 1; }); }
-            },
-            reply = replies.recv() => if let Some(reply) = reply {
-                if sessions.get(&reply.key).is_none_or(|entry| entry.id != reply.id || entry.sender.is_closed()) {
-                    update(&state, |s| s.snapshot.stale_replies += 1);
-                    continue;
-                }
-                let sent = if let Some(lease) = &reply.lease {
-                    authority.with_path_lease_admission(lease, || outgoing.try_send(UdpDatagram { source: reply.key.1, destination: reply.key.0, payload: reply.payload.bytes.clone() }))
                 } else {
-                    Ok(outgoing.try_send(UdpDatagram { source: reply.key.1, destination: reply.key.0, payload: reply.payload.bytes.clone() }))
+                    NatSessionKey::Connected(datagram.source, datagram.destination)
                 };
-                if sent.is_err() {
-                    update(&state, |s| s.snapshot.stale_replies += 1);
-                } else if sent.is_ok_and(|result| result.is_err()) {
-                    update(&state, |s| s.snapshot.response_drops += 1);
+                // A closed owner may still have a pending join notification.
+                if sessions.get(&nat_key).is_some_and(|entry| entry.sender.is_closed()) {
+                    sessions.remove(&nat_key);
                 }
-                let _ = reply.delivered.send(());
-            },
-            datagram = incoming.recv() => {
-                let Some(datagram) = datagram else { break; };
-                if let Some(dns) = dns.as_ref().filter(|dns| dns.intercepts(datagram.destination)) {
-                    if dns_tasks.len() >= dns.max_requests() { dns.capacity_drop(); continue; }
-                    let dns = dns.clone(); let stop = stop.clone(); let outgoing = outgoing.clone();
-                    dns_tasks.spawn(async move {
-                        dns.answer_udp(datagram.source, datagram.destination, &datagram.payload, &outgoing, &stop).await;
-                    });
-                    continue;
-                }
-                let key = (datagram.source, datagram.destination);
-                // A completed owner cannot accept new work even before its join
-                // notification is polled. A fresh owner receives a new generation.
-                if sessions.get(&key).is_some_and(|entry| entry.sender.is_closed()) { sessions.remove(&key); }
-                if let MapEntry::Vacant(entry) = sessions.entry(key) {
+                if let MapEntry::Vacant(entry) = sessions.entry(nat_key) {
                     if config.max_sessions != 0 && tasks.len() >= config.max_sessions {
                         update(&state, |s| s.snapshot.capacity_drops += 1);
                         continue;
@@ -919,7 +931,7 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
                     };
                     next_id = id;
                     let (sender, receiver) = mpsc::channel(config.session_queue_capacity);
-                    entry.insert(Entry { id, sender });
+                    entry.insert(NatEntry { id, sender });
                     update(&state, |s| {
                         s.snapshot.active_sessions += 1;
                         s.snapshot.tasks_started += 1;
@@ -929,11 +941,11 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
                         state: state.clone(),
                         _permit: udp_permit,
                     };
-                    let dns = dns.as_ref().map(|dns| (dns.clone(), outgoing.clone()));
-                    let header_overhead = if key.0.is_ipv6() { 48 } else { 28 };
-                    tasks.spawn(session(LegacySessionArgs {
+                    let header_overhead = if datagram.source.is_ipv6() { 48 } else { 28 };
+                    tasks.spawn(nat_session(NatSessionArgs {
                         id,
-                        key,
+                        nat_key,
+                        initial_target: datagram.destination,
                         initial_payload: datagram.payload.clone(),
                         initial_dscp: datagram.dscp,
                         incoming: receiver,
@@ -945,15 +957,22 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
                         stop: stop.clone(),
                         state: state.clone(),
                         guard,
-                        dns,
+                        outgoing: outgoing.clone(),
+                        dns: dns.clone(),
                         inbound: inbound.clone(),
+                        resource_budgets: resource_budgets.clone(),
                     }));
                 }
                 let payload = Payload::new(datagram.payload, &state);
-                if sessions
-                    .get(&key)
-                    .is_none_or(|entry| entry.sender.try_send(payload).is_err())
-                {
+                if sessions.get(&nat_key).is_none_or(|entry| {
+                    entry
+                        .sender
+                        .try_send(NatDatagram {
+                            destination: datagram.destination,
+                            payload,
+                        })
+                        .is_err()
+                }) {
                     update(&state, |s| s.snapshot.capacity_drops += 1);
                 } else {
                     update(&state, |s| s.snapshot.admitted_datagrams += 1);
@@ -967,7 +986,6 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
     sessions.clear();
     drop(reply_sender);
     replies.close();
-    // Do not wait for a full response channel while joining its producers.
     drop(replies);
     let drain = async {
         while let Some(result) = dns_tasks.join_next().await {
@@ -976,7 +994,7 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
             }
         }
         while let Some(result) = tasks.join_next().await {
-            joined(result, &mut sessions, &state);
+            joined_nat(result, &mut sessions, &state);
         }
     };
     if tokio::time::timeout(shutdown_timeout, drain).await.is_err() {
@@ -989,7 +1007,11 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
             }
         }
         while let Some(result) = tasks.join_next().await {
-            joined(result, &mut sessions, &state);
+            joined_nat(result, &mut sessions, &state);
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/tun_udp_lifecycle_tests.rs"]
+mod tests;

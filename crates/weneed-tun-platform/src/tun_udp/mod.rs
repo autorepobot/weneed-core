@@ -3,23 +3,13 @@
 
 //! Per-Core bounded UDP session owner. Packet and outbound owners never borrow
 //! each other's buffers. A monotonic generation fences every asynchronous reply.
-#[cfg(test)]
-#[path = "../unit_tests/tun_udp_lifecycle_tests.rs"]
-mod tests;
-use std::collections::{BTreeMap, VecDeque};
+use crate::tun_udp_outbound::{TunUdpDispatcher, TunUdpError, TunUdpFullConePacket};
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-#[cfg(test)]
-use std::time::Instant;
-
-use tokio::sync::mpsc;
 use weneed_config_adapter::NativeTunUdpNatPolicy;
-#[cfg(test)]
-use weneed_reality_server_flight::CancellationToken;
-
-use crate::tun_udp_outbound::{TunUdpDispatcher, TunUdpError, TunUdpFullConePacket};
 
 const RECORD_LIMIT: usize = 4096;
 pub const MAX_TUN_UDP_SESSIONS: usize = 1024;
@@ -155,7 +145,6 @@ pub struct UdpState {
     pub(crate) snapshot: TunUdpSnapshot,
     records: VecDeque<TunUdpRecord>,
     drain_timed_out: bool,
-    pub(super) inbound_tag: Option<Box<str>>,
 }
 pub type SharedState = Arc<Mutex<UdpState>>;
 fn update<T>(state: &SharedState, f: impl FnOnce(&mut UdpState) -> T) -> T {
@@ -166,11 +155,7 @@ fn update<T>(state: &SharedState, f: impl FnOnce(&mut UdpState) -> T) -> T {
 pub fn snapshot(state: &SharedState) -> TunUdpSnapshot {
     update(state, |s| s.snapshot)
 }
-pub fn report(
-    state: &SharedState,
-    owner_panicked: bool,
-    drain_timed_out: bool,
-) -> TunUdpReport {
+pub fn report(state: &SharedState, owner_panicked: bool, drain_timed_out: bool) -> TunUdpReport {
     update(state, |s| TunUdpReport {
         snapshot: s.snapshot,
         records: s.records.drain(..).collect(),
@@ -212,18 +197,6 @@ impl Drop for Payload {
     }
 }
 
-type Key = (SocketAddr, SocketAddr);
-struct Entry {
-    id: u64,
-    sender: mpsc::Sender<Payload>,
-}
-struct Reply {
-    key: Key,
-    id: u64,
-    payload: Payload,
-    lease: Option<crate::PathLease>,
-    delivered: tokio::sync::oneshot::Sender<()>,
-}
 struct SessionGuard {
     state: SharedState,
     _permit: Option<crate::connection_budget::ConnectionPermit>,
@@ -243,51 +216,10 @@ impl Drop for SocketGuard {
     }
 }
 
-fn joined(
-    result: Result<TunUdpRecord, tokio::task::JoinError>,
-    sessions: &mut BTreeMap<Key, Entry>,
-    state: &SharedState,
-) {
-    update(state, |s| {
-        s.snapshot.tasks_joined += 1;
-        match result {
-            Ok(record) => {
-                let key = (record.source, record.destination);
-                if sessions
-                    .get(&key)
-                    .is_some_and(|entry| entry.id == record.id)
-                {
-                    sessions.remove(&key);
-                }
-                match record.end {
-                    TunUdpEnd::Idle => s.snapshot.idle_expirations += 1,
-                    TunUdpEnd::Failed(_) => s.snapshot.failed_sessions += 1,
-                    TunUdpEnd::Cancelled => {}
-                    #[cfg(feature = "transport-mkcp")]
-                    TunUdpEnd::StreamClosed => {}
-                }
-                if s.records.len() == RECORD_LIMIT {
-                    s.snapshot.records_dropped += 1;
-                } else {
-                    s.records.push_back(record);
-                }
-            }
-            Err(error) => {
-                s.snapshot.task_panics += usize::from(error.is_panic());
-                s.snapshot.failed_sessions += 1;
-                sessions.retain(|_, entry| !entry.sender.is_closed());
-            }
-        }
-    });
-}
-
-mod legacy_session;
 mod nat_engine;
-pub use nat_engine::{TunUdpSupervisorArgs, run_with_dns_inbound_and_nat};
-#[cfg(test)]
-use legacy_session::{LegacySessionArgs, session};
 #[cfg(test)]
 use nat_engine::NatMapKey;
+pub use nat_engine::{TunUdpSupervisorArgs, run_with_dns_inbound_and_nat};
 
 #[cfg(test)]
 mod nat_tests {

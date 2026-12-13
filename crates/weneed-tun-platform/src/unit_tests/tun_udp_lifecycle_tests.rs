@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Faults are injected at the same owned dispatcher boundary used in production.
+use super::super::{UdpState, report, snapshot};
 use super::*;
 use crate::native_socks_transport::NativeFuture;
 use crate::tun_udp_outbound::{TunUdpError, TunUdpOpen};
@@ -9,6 +10,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::task::JoinSet;
 use weneed_tun_tcp::test_support::encode_udp_packet;
 use weneed_tun_tcp::{MemoryPacketIo, PacketIo, TunTcpConfig, TunUdpPacketConfig, UdpDatagram};
+
+fn outgoing_queue() -> (weneed_tun_tcp::TunTcpHandle, TunUdpSender) {
+    let (io, _peer) = MemoryPacketIo::pair(1500, 8).unwrap();
+    let (stack, _tcp, port) =
+        weneed_tun_tcp::spawn_with_udp(io, TunTcpConfig::default(), TunUdpPacketConfig::default())
+            .unwrap();
+    (stack, port.outgoing)
+}
 
 struct OpeningGuard(Arc<AtomicUsize>);
 impl Drop for OpeningGuard {
@@ -150,9 +159,9 @@ impl TunUdpDispatcher for Direct {
             Ok(TunUdpOpen {
                 outbound_index: 0,
                 stream: None,
-                connection: Some(crate::tun_udp_adaptive::direct_leased_udp_connection(Arc::new(
-                    socket,
-                ))),
+                connection: Some(crate::tun_udp_adaptive::direct_leased_udp_connection(
+                    Arc::new(socket),
+                )),
                 udp_timeout_secs_override: None,
             })
         })
@@ -185,19 +194,26 @@ async fn udp_global_response_queue_pressure_drops_without_blocking_stop() {
         let (replies, receiver) = mpsc::channel(1);
         let mut tasks = JoinSet::new();
         let mut inputs = Vec::new();
+        let (stack, outgoing) = outgoing_queue();
         for id in 1..=2 {
             let source: std::net::SocketAddr = format!("198.18.6.{id}:26002").parse().unwrap();
             let (sender, incoming) = mpsc::channel(1);
             sender
-                .try_send(Payload::new(vec![u8::try_from(id).unwrap()], &state))
+                .try_send(NatDatagram {
+                    destination: destination.into(),
+                    payload: Payload::new(vec![u8::try_from(id).unwrap()], &state),
+                })
                 .unwrap_or_else(|_| panic!("fixture queue"));
             update(&state, |s| {
                 s.snapshot.active_sessions += 1;
                 s.snapshot.tasks_started += 1;
             });
-            tasks.spawn(session(LegacySessionArgs {
+            tasks.spawn(nat_session(NatSessionArgs {
                 id,
-                key: (source, destination.into()),
+                nat_key: NatSessionKey::Connected(source, destination.into()),
+                initial_target: destination.into(),
+                outgoing: outgoing.clone(),
+                resource_budgets: None,
                 initial_payload: vec![u8::try_from(id).unwrap()],
                 initial_dscp: None,
                 incoming,
@@ -229,9 +245,10 @@ async fn udp_global_response_queue_pressure_drops_without_blocking_stop() {
         drop(replies);
         let mut sessions = BTreeMap::new();
         while let Some(result) = tasks.join_next().await {
-            joined(result, &mut sessions, &state);
+            joined_nat(result, &mut sessions, &state);
         }
         echo.await.unwrap();
+        stack.stop().await.unwrap();
         let report = report(&state, false, false);
         assert!(report.clean(), "{report:#?}");
         assert_eq!(authority.snapshot().active_leases, 0);
@@ -243,9 +260,9 @@ async fn udp_global_response_queue_pressure_drops_without_blocking_stop() {
 #[tokio::test]
 #[allow(
     clippy::too_many_lines,
-    reason = "G-17 test verifies route udpTimeoutSecs positive override, zero unlimited, and None fallback on legacy TUN UDP session"
+    reason = "Exercise positive, unlimited and inherited idle timeouts on a connected socket"
 )]
-async fn legacy_tun_udp_session_applies_route_udp_timeout_override_and_zero_unlimited() {
+async fn connected_udp_session_applies_route_udp_timeout_override_and_zero_unlimited() {
     struct OverrideDispatcher(Option<u64>);
 
     impl TunUdpDispatcher for OverrideDispatcher {
@@ -278,7 +295,8 @@ async fn legacy_tun_udp_session_applies_route_udp_timeout_override_and_zero_unli
     let src: std::net::SocketAddr = "198.18.6.10:40001".parse().unwrap();
     let dst: std::net::SocketAddr = "203.0.113.10:53".parse().unwrap();
 
-    // 1. Positive: route override Some(1) shortens a 30s base idle_timeout to ~1s.
+    let (stack, outgoing) = outgoing_queue();
+    // Positive: route override Some(1) shortens a 30s base idle_timeout to ~1s.
     let state1 = Arc::new(Mutex::new(UdpState::default()));
     update(&state1, |s| {
         s.snapshot.active_sessions += 1;
@@ -288,9 +306,12 @@ async fn legacy_tun_udp_session_applies_route_udp_timeout_override_and_zero_unli
     let (_in_tx1, in_rx1) = mpsc::channel(4);
     let stop1 = CancellationToken::new();
     let started1 = Instant::now();
-    let rec1 = session(LegacySessionArgs {
+    let (_, rec1) = nat_session(NatSessionArgs {
         id: 1,
-        key: (src, dst),
+        nat_key: NatSessionKey::Connected(src, dst),
+        initial_target: dst,
+        outgoing: outgoing.clone(),
+        resource_budgets: None,
         initial_payload: b"hi".to_vec(),
         initial_dscp: None,
         incoming: in_rx1,
@@ -332,9 +353,12 @@ async fn legacy_tun_udp_session_applies_route_udp_timeout_override_and_zero_unli
         stop2_trigger.cancel();
     });
     let started2 = Instant::now();
-    let rec2 = session(LegacySessionArgs {
+    let (_, rec2) = nat_session(NatSessionArgs {
         id: 2,
-        key: (src, dst),
+        nat_key: NatSessionKey::Connected(src, dst),
+        initial_target: dst,
+        outgoing: outgoing.clone(),
+        resource_budgets: None,
         initial_payload: b"hi".to_vec(),
         initial_dscp: None,
         incoming: in_rx2,
@@ -370,9 +394,12 @@ async fn legacy_tun_udp_session_applies_route_udp_timeout_override_and_zero_unli
     let (_in_tx3, in_rx3) = mpsc::channel(4);
     let stop3 = CancellationToken::new();
     let started3 = Instant::now();
-    let rec3 = session(LegacySessionArgs {
+    let (_, rec3) = nat_session(NatSessionArgs {
         id: 3,
-        key: (src, dst),
+        nat_key: NatSessionKey::Connected(src, dst),
+        initial_target: dst,
+        outgoing: outgoing.clone(),
+        resource_budgets: None,
         initial_payload: b"hi".to_vec(),
         initial_dscp: None,
         incoming: in_rx3,
@@ -393,4 +420,97 @@ async fn legacy_tun_udp_session_applies_route_udp_timeout_override_and_zero_unli
     .await;
     assert_eq!(rec3.end, TunUdpEnd::Idle);
     assert!(started3.elapsed() < Duration::from_secs(2));
+    stack.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn connected_udp_preserves_both_endpoints_across_interleaved_replies() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (io, mut peer) = MemoryPacketIo::pair(1500, 16).unwrap();
+        let (stack, tcp, port) = weneed_tun_tcp::spawn_with_udp(
+            io,
+            TunTcpConfig::default(),
+            TunUdpPacketConfig::default(),
+        )
+        .unwrap();
+        let state = Arc::new(Mutex::new(UdpState::default()));
+        let stop = CancellationToken::new();
+        let network = crate::PlatformNetwork::new(
+            Arc::new(crate::AllowAllSocketPolicy),
+            crate::PlatformNetworkCoverage::all(),
+        );
+        let authority = network.network_authority().clone();
+        let task = tokio::spawn(run_with_dns_inbound_and_nat(TunUdpSupervisorArgs {
+            port,
+            dispatcher: Arc::new(Direct(network)),
+            authority: authority.clone(),
+            config: TunUdpConfig {
+                max_sessions: 3,
+                ..Default::default()
+            },
+            mtu: 1500,
+            establishment_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(2),
+            stop: stop.clone(),
+            state: state.clone(),
+            dns: None,
+            inbound: None,
+            nat: None,
+            resource_budgets: None,
+        }));
+        let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let a: SocketAddr = "198.18.6.1:40000".parse().unwrap();
+        let b: SocketAddr = "198.18.6.2:40000".parse().unwrap();
+        let mut expected = BTreeMap::new();
+        for (source, socket, tag) in [
+            (a, &first, 1),
+            (a, &second, 2),
+            (b, &first, 3),
+            (a, &first, 4),
+        ] {
+            let destination = socket.local_addr().unwrap();
+            expected.insert(tag, (destination, source));
+            let packet = UdpDatagram {
+                source,
+                destination,
+                payload: vec![tag],
+            };
+            peer.try_send(&encode_udp_packet(&packet, 1500).unwrap())
+                .unwrap();
+        }
+        let mut addresses = BTreeMap::new();
+        for socket in [&second, &first, &first, &first] {
+            let mut buf = [0; 2];
+            let (len, remote) = socket.recv_from(&mut buf).await.unwrap();
+            assert_eq!(len, 1);
+            addresses.insert(buf[0], remote);
+            socket.send_to(&buf[..len], remote).await.unwrap();
+        }
+        assert_eq!(addresses[&1], addresses[&4]);
+        assert_ne!(addresses[&1], addresses[&3]);
+        while !expected.is_empty() {
+            if let Some(bytes) = peer.try_recv().unwrap() {
+                let packet = weneed_tun_tcp::test_support::decode_udp_packet(&bytes, 1500).unwrap();
+                assert_eq!(
+                    expected.remove(&packet.payload[0]),
+                    Some((packet.source, packet.destination))
+                );
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+        stop.cancel();
+        task.await.unwrap();
+        drop(tcp);
+        stack.stop().await.unwrap();
+        let report = report(&state, false, false);
+        assert!(report.clean(), "{report:?}");
+        assert_eq!(report.snapshot.tasks_started, 3);
+        assert_eq!(report.snapshot.capacity_drops, 0);
+        assert_eq!(report.snapshot.received_datagrams, 4);
+        assert_eq!(authority.snapshot().active_leases, 0);
+    })
+    .await
+    .unwrap();
 }
