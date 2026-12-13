@@ -776,27 +776,35 @@ mod static_default {
     static PROCESS_DEFAULT_PROVIDER: OnceBox<Arc<CryptoProvider>> = OnceBox::new();
 }
 
-/// Returns whether CPU hardware acceleration for AES-GCM (`AES-NI`/`PCLMULQDQ`
-/// on x86/x86_64, `AES`/`PMULL` on aarch64, or powerpc64) is present.
+/// Returns whether fast, constant-time hardware acceleration for AES-GCM is
+/// enabled by the active crypto backend (using `aws_lc_rs::has_aes_hardware`
+/// when `aws_lc_rs` is enabled, or CPU feature detection otherwise).
 pub fn detect_cpu_aes_gcm_hardware() -> bool {
-    #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(feature = "aws_lc_rs")]
     {
-        return std::is_x86_feature_detected!("aes")
-            && std::is_x86_feature_detected!("pclmulqdq")
-            && std::is_x86_feature_detected!("sse4.1")
-            && std::is_x86_feature_detected!("ssse3");
+        ::aws_lc_rs::has_aes_hardware()
     }
-    #[cfg(all(feature = "std", target_arch = "aarch64"))]
+    #[cfg(not(feature = "aws_lc_rs"))]
     {
-        return std::arch::is_aarch64_feature_detected!("aes")
-            && std::arch::is_aarch64_feature_detected!("pmull");
-    }
-    #[cfg(not(all(
-        feature = "std",
-        any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-    )))]
-    {
-        cfg!(target_arch = "powerpc64")
+        #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            return std::is_x86_feature_detected!("aes")
+                && std::is_x86_feature_detected!("pclmulqdq")
+                && std::is_x86_feature_detected!("sse4.1")
+                && std::is_x86_feature_detected!("ssse3");
+        }
+        #[cfg(all(feature = "std", target_arch = "aarch64"))]
+        {
+            return std::arch::is_aarch64_feature_detected!("aes")
+                && std::arch::is_aarch64_feature_detected!("pmull");
+        }
+        #[cfg(not(all(
+            feature = "std",
+            any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            cfg!(target_arch = "powerpc64")
+        }
     }
 }
 

@@ -43,12 +43,17 @@ pub enum Security {
 }
 
 impl Security {
-    /// Resolves `auto` with the same AES-GCM hardware preference as the fixed
-    /// Xray client on the supported desktop architectures. Never downgrades to `Zero`.
+    /// Resolves `auto` using the active AWS-LC backend's AES-GCM hardware
+    /// acceleration capability. Never downgrades to `Zero`.
     #[must_use]
     pub fn resolve(self) -> Self {
+        self.resolve_with_aes_hardware(aws_lc_rs::has_aes_hardware())
+    }
+
+    #[must_use]
+    const fn resolve_with_aes_hardware(self, has_aes_hardware: bool) -> Self {
         match self {
-            Self::Auto if has_aes_gcm_hardware() => Self::Aes128Gcm,
+            Self::Auto if has_aes_hardware => Self::Aes128Gcm,
             Self::Auto => Self::ChaCha20Poly1305,
             explicit => explicit,
         }
@@ -72,25 +77,6 @@ impl Security {
             Self::Auto => Err(VmessError::InvalidHeader),
         }
     }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-fn has_aes_gcm_hardware() -> bool {
-    std::arch::is_x86_feature_detected!("aes")
-        && std::arch::is_x86_feature_detected!("pclmulqdq")
-        && std::arch::is_x86_feature_detected!("sse4.1")
-        && std::arch::is_x86_feature_detected!("ssse3")
-}
-
-#[cfg(target_arch = "aarch64")]
-fn has_aes_gcm_hardware() -> bool {
-    std::arch::is_aarch64_feature_detected!("aes")
-        && std::arch::is_aarch64_feature_detected!("pmull")
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-const fn has_aes_gcm_hardware() -> bool {
-    false
 }
 
 #[must_use]
@@ -558,5 +544,28 @@ mod tests {
     fn shake_mask_matches_standard_shake128_prefix() {
         let mut mask = ShakeMask::new(&[0u8; 16]);
         assert_ne!(mask.next_u16(), mask.next_u16());
+    }
+
+    #[test]
+    fn auto_security_matches_aws_lc_aes_hardware_capability() {
+        assert_eq!(Security::Auto.resolve_with_aes_hardware(true), Security::Aes128Gcm);
+        assert_eq!(
+            Security::Auto.resolve_with_aes_hardware(false),
+            Security::ChaCha20Poly1305
+        );
+        assert_eq!(
+            Security::Auto.resolve(),
+            Security::Auto.resolve_with_aes_hardware(aws_lc_rs::has_aes_hardware())
+        );
+        for explicit in [
+            Security::Aes128Gcm,
+            Security::ChaCha20Poly1305,
+            Security::None,
+            Security::Zero,
+        ] {
+            assert_eq!(explicit.resolve_with_aes_hardware(true), explicit);
+            assert_eq!(explicit.resolve_with_aes_hardware(false), explicit);
+            assert_eq!(explicit.resolve(), explicit);
+        }
     }
 }

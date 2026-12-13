@@ -380,3 +380,49 @@ fn invalid_versions_provider_alpn_and_record_settings_fail_before_first_flight()
     .with_client_hello_profile(ClientHelloProfile::Golang1_26_8);
     assert!(connection(c).is_err());
 }
+
+#[test]
+fn go_cipher_order_tracks_aws_lc_aes_hardware_and_preserves_overrides() {
+    fn offered_suites(cfg: ClientConfig) -> Vec<u16> {
+        let mut client = connection(cfg).expect("Go 1.26.8 client connection");
+        let wire = take_wire(&mut client);
+        let ch = hello(&wire);
+        let at = 39 + usize::from(ch[38]);
+        ch[at + 2..at + 2 + u16_at(ch, at)]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
+            .collect()
+    }
+
+    assert_eq!(
+        rustls::crypto::detect_cpu_aes_gcm_hardware(),
+        aws_lc_rs::has_aes_hardware()
+    );
+
+    let native = offered_suites(config());
+    let forced_chacha_cfg = rustls::crypto::with_aes_hardware_override(Some(false), config);
+    let mut forced_aes_cfg = forced_chacha_cfg.clone();
+    forced_aes_cfg.aes_hardware_override = Some(true);
+
+    let chacha_suites = offered_suites(forced_chacha_cfg);
+    let aes_suites = rustls::crypto::with_aes_hardware_override(Some(false), || {
+        offered_suites(forced_aes_cfg)
+    });
+
+    assert_eq!(&aes_suites[aes_suites.len() - 3..], &[0x1301, 0x1302, 0x1303]);
+    assert_eq!(
+        &chacha_suites[chacha_suites.len() - 3..],
+        &[0x1303, 0x1301, 0x1302]
+    );
+    assert_eq!(
+        native,
+        if aws_lc_rs::has_aes_hardware() {
+            aes_suites
+        } else {
+            chacha_suites
+        }
+    );
+}

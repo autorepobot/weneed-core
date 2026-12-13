@@ -293,8 +293,9 @@ pub(crate) use debug::derive_debug_via_id;
 use std::ffi::CStr;
 
 use crate::aws_lc::{
-    BORINGSSL_self_test, CRYPTO_library_init, ERR_error_string, ERR_get_error, FIPS_mode,
-    OpenSSL_version, ERR_GET_FUNC, ERR_GET_LIB, ERR_GET_REASON, OPENSSL_VERSION,
+    BORINGSSL_self_test, CRYPTO_library_init, ERR_error_string, ERR_get_error,
+    EVP_has_aes_hardware, FIPS_mode, OpenSSL_version, ERR_GET_FUNC, ERR_GET_LIB, ERR_GET_REASON,
+    OPENSSL_VERSION,
 };
 use std::sync::Once;
 
@@ -327,6 +328,17 @@ pub fn try_fips_mode() -> Result<(), &'static str> {
         1 => Ok(()),
         _ => Err("FIPS mode not enabled!"),
     }
+}
+
+/// Reports whether the active AWS-LC backend enables fast, constant-time
+/// hardware acceleration for AES-GCM on the current host.
+#[must_use]
+pub fn has_aes_hardware() -> bool {
+    init();
+    // SAFETY: `init()` ensures `CRYPTO_library_init()` has completed CPU
+    // capability setup, and `EVP_has_aes_hardware()` is a read-only query
+    // taking no pointers or mutable state.
+    unsafe { EVP_has_aes_hardware() != 0 }
 }
 
 /// The version number of the linked AWS-LC library (e.g. `"5.1.0"`).

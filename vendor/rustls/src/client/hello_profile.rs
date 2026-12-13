@@ -2412,22 +2412,6 @@ fn validate_go_profile(
             "Go 1.26.8 profile requires a non-FIPS provider",
         ));
     }
-    if !cfg!(feature = "std")
-        || !cfg!(any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "powerpc64",
-            target_arch = "riscv64",
-            target_arch = "arm",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        ))
-    {
-        return Err(profile_error(
-            "Go 1.26.8 hardware selection is unavailable on this target",
-        ));
-    }
     let real_ech = matches!(config.ech_mode, Some(EchMode::Enable(_)));
     if !config.supports_version(ProtocolVersion::TLSv1_3, Protocol::Tcp)
         || (!real_ech && !config.supports_version(ProtocolVersion::TLSv1_2, Protocol::Tcp))
