@@ -50,6 +50,19 @@ impl PlatformSocketPolicy for Gate {
     }
 }
 
+// Release the blocking peer even if a reader assertion or transport deadline fails.
+struct ReleasePeer(weneed_xhttp::xhttp_h2_legacy::LegacySessionControl);
+impl Drop for ReleasePeer {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct ExpectedUpload {
+    bytes: usize,
+    consumed: tokio::sync::oneshot::Sender<()>,
+}
+
 struct CountingWire {
     wire: Wire,
     received: Arc<AtomicUsize>,
@@ -73,6 +86,7 @@ impl Write for CountingWire {
 fn observe(
     mut io: impl Read + Write,
     count: &AtomicUsize,
+    expected: Option<ExpectedUpload>,
 ) -> (Vec<u8>, Option<io::ErrorKind>, usize) {
     weneed_vless_wire::decode_request(&mut io).unwrap();
     let mut first = [0; 3];
@@ -82,11 +96,29 @@ fn observe(
     io.write_all(&[0, 0, b'O', b'K']).unwrap();
     io.flush().unwrap();
     let mut app = Vec::new();
+    if let Some(expected) = expected {
+        app.resize(expected.bytes, 0);
+        io.read_exact(&mut app)
+            .expect("complete packet-up application payload");
+        expected.consumed.send(()).expect("live upload observer");
+    }
+    // Also read through the terminal condition to reject trailing bytes.
     let terminal = io.read_to_end(&mut app).err().map(|e| e.kind());
     (app, terminal, count.load(Ordering::Acquire) - before)
 }
 
-async fn run(encrypted: bool, outcome: Outcome) {
+struct PacketFixture {
+    crypto: Option<ServerEncryptionRuntime>,
+    maximum: usize,
+    peer: Arc<weneed_xhttp::XhttpH1PacketServerEndpoint>,
+    endpoint: RawEndpoint,
+    gate: Arc<Gate>,
+    tasks: Arc<XhttpTcpTasks>,
+    counters: Arc<RawCounters>,
+    limit: usize,
+}
+
+fn packet_fixture(encrypted: bool, outcome: Outcome) -> PacketFixture {
     let (crypto, settings) = if encrypted {
         let (crypto, cfg) = encryption();
         (Some(crypto), cfg)
@@ -139,61 +171,32 @@ async fn run(encrypted: bool, outcome: Outcome) {
     .unwrap();
     endpoint.set_xhttp_tcp_registry(&tasks);
 
-    let listener = Arc::clone(&peer);
-    let (control_tx, control_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::task::spawn_blocking(move || {
-        let until = Instant::now() + WAIT;
-        let app = loop {
-            if let Some(app) = listener.take_ready_vless_application().unwrap() {
-                break app.into_inner();
-            }
-            assert!(Instant::now() < until);
-            thread::sleep(Duration::from_millis(1));
-        };
-        let (upload, download, control) = app.into_duplex().into_parts();
-        assert!(control_tx.send(control).is_ok());
-        let count = Arc::<AtomicUsize>::default();
-        let wire = CountingWire {
-            wire: Wire {
-                upload,
-                download: Some(download),
-            },
-            received: Arc::clone(&count),
-        };
-        if let Some(crypto) = crypto {
-            observe(crypto.handshake(wire).unwrap(), &count)
-        } else {
-            observe(wire, &count)
-        }
-    });
-    let facts = Arc::new(RawSessionFacts::new());
-    let destination = Destination::new(Network::Tcp, Host::Ip(Ipv4Addr::LOCALHOST.into()), 443);
-    let setup = if outcome == Outcome::OneCipherByte {
-        Duration::from_secs(40)
+    let limit = if encrypted {
+        weneed_vless_encryption::MAX_RECORD_PLAINTEXT_LEN
     } else {
-        WAIT
+        3
     };
-    let ready = endpoint
-        .begin(
-            &destination,
-            Instant::now() + setup,
-            &facts.cancellation,
-            Arc::clone(&facts),
-        )
-        .await
-        .unwrap();
-    let RawUploadReady::Vless(mut ready) = ready else {
-        panic!("expected native XHTTP VLESS writer")
-    };
-    let server_control = control_rx.await.unwrap();
-    // Release the blocking peer even if a reader assertion or transport deadline fails.
-    struct ReleasePeer(weneed_xhttp::xhttp_h2_legacy::LegacySessionControl);
-    impl Drop for ReleasePeer {
-        fn drop(&mut self) {
-            self.0.cancel();
-        }
+    PacketFixture {
+        crypto,
+        maximum,
+        peer,
+        endpoint,
+        gate,
+        tasks,
+        counters,
+        limit,
     }
-    let peer_guard = ReleasePeer(server_control);
+}
+
+async fn check_upload(
+    ready: &mut weneed_protocols::socks_raw_async_session::VlessRawUploadReady,
+    gate: &Gate,
+    facts: &RawSessionFacts,
+    encrypted: bool,
+    outcome: Outcome,
+    limit: usize,
+    receipt: tokio::sync::oneshot::Receiver<()>,
+) -> Vec<u8> {
     assert_eq!(ready.writer.write(b"one").await.unwrap(), 3);
     let mut check = [0; 2];
     let mut got = 0;
@@ -205,11 +208,6 @@ async fn run(encrypted: bool, outcome: Outcome) {
     assert_eq!(&check, b"OK");
     assert_eq!(facts.snapshot().payload_write_accepted_bytes, 3);
 
-    let limit = if encrypted {
-        weneed_vless_encryption::MAX_RECORD_PLAINTEXT_LEN
-    } else {
-        3
-    };
     let offered = vec![0x6d; limit + if encrypted { 17 } else { 3 }];
     match outcome {
         Outcome::Success => {}
@@ -248,6 +246,85 @@ async fn run(encrypted: bool, outcome: Outcome) {
         );
     }
     assert!(ready.writer.write(b"late").await.is_err());
+    if outcome == Outcome::Success {
+        // HTTP POST completion can precede the application read. Dropping the
+        // download side closes the packet inbox, including any unread bytes.
+        tokio::time::timeout(WAIT, receipt)
+            .await
+            .unwrap_or_else(|_| panic!("peer did not consume {limit} bytes, encrypted={encrypted}"))
+            .expect("packet-up reader exited before confirming the upload");
+    }
+    offered
+}
+
+async fn run(encrypted: bool, outcome: Outcome) {
+    let PacketFixture {
+        crypto,
+        maximum,
+        peer,
+        endpoint,
+        gate,
+        tasks,
+        counters,
+        limit,
+    } = packet_fixture(encrypted, outcome);
+    let (consumed, receipt) = tokio::sync::oneshot::channel();
+    let expected = (outcome == Outcome::Success).then_some(ExpectedUpload {
+        bytes: limit,
+        consumed,
+    });
+    let listener = Arc::clone(&peer);
+    let (control_tx, control_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::task::spawn_blocking(move || {
+        let until = Instant::now() + WAIT;
+        let app = loop {
+            if let Some(app) = listener.take_ready_vless_application().unwrap() {
+                break app.into_inner();
+            }
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(1));
+        };
+        let (upload, download, control) = app.into_duplex().into_parts();
+        assert!(control_tx.send(control).is_ok());
+        let count = Arc::<AtomicUsize>::default();
+        let wire = CountingWire {
+            wire: Wire {
+                upload,
+                download: Some(download),
+            },
+            received: Arc::clone(&count),
+        };
+        if let Some(crypto) = crypto {
+            observe(crypto.handshake(wire).unwrap(), &count, expected)
+        } else {
+            observe(wire, &count, expected)
+        }
+    });
+    let facts = Arc::new(RawSessionFacts::new());
+    let destination = Destination::new(Network::Tcp, Host::Ip(Ipv4Addr::LOCALHOST.into()), 443);
+    let setup = if outcome == Outcome::OneCipherByte {
+        Duration::from_secs(40)
+    } else {
+        WAIT
+    };
+    let ready = endpoint
+        .begin(
+            &destination,
+            Instant::now() + setup,
+            &facts.cancellation,
+            Arc::clone(&facts),
+        )
+        .await
+        .unwrap();
+    let RawUploadReady::Vless(mut ready) = ready else {
+        panic!("expected native XHTTP VLESS writer")
+    };
+    let server_control = control_rx.await.unwrap();
+    let peer_guard = ReleasePeer(server_control);
+    let offered = check_upload(
+        &mut ready, &gate, &facts, encrypted, outcome, limit, receipt,
+    )
+    .await;
     drop(ready);
     drop(endpoint);
     assert!(tasks.shutdown(WAIT).await);
