@@ -193,6 +193,7 @@ pub fn spawn_weneed_dual_with_multi_addrs_on<I: PacketIo + 'static>(
         protocols,
         rx_wake: Arc::clone(&rx_wake),
         direct_tx: VecDeque::new(),
+        pending_transmit: 0,
         terminal_read_err: None,
         shared: Arc::clone(&shared),
     };
@@ -263,7 +264,6 @@ struct WeneedSharedState {
     udp_dscp_cap: usize,
     icmp_dscp: Mutex<VecDeque<IcmpDscpEntry>>,
     silent_dropped: Mutex<VecDeque<(FlowKey, Instant)>>,
-    direct_tx_discarded: Mutex<usize>,
 }
 
 impl WeneedSharedState {
@@ -284,7 +284,6 @@ impl WeneedSharedState {
             udp_dscp_cap: udp_queue_capacity.clamp(64, 4096),
             icmp_dscp: Mutex::new(VecDeque::new()),
             silent_dropped: Mutex::new(VecDeque::new()),
-            direct_tx_discarded: Mutex::new(0),
         }
     }
 
@@ -609,6 +608,9 @@ struct TunPacketIoDevice<I: PacketIo> {
     protocols: TunIpProtocols,
     rx_wake: Arc<Notify>,
     direct_tx: VecDeque<Vec<u8>>,
+    // The sharded worker owns the unsent suffix until a retry or device drop.
+    // Mirror its length only. The packet buffers stay with the worker.
+    pending_transmit: usize,
     terminal_read_err: Option<io::ErrorKind>,
     shared: Arc<WeneedSharedState>,
 }
@@ -631,7 +633,7 @@ impl<I: PacketIo> TunPacketIoDevice<I> {
                     if is_udp {
                         snap.udp_sent += 1;
                     }
-                    snap.queued_packets = self.direct_tx.len();
+                    snap.queued_packets = self.direct_tx.len() + self.pending_transmit;
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     return Err(err);
@@ -674,8 +676,8 @@ impl<I: PacketIo> TunPacketIoDevice<I> {
             self.direct_tx.push_back(packet);
             let len = self.direct_tx.len();
             let mut snap = self.shared.lock_snapshot();
-            snap.queued_packets = len;
-            snap.packet_queue_peak = snap.packet_queue_peak.max(len);
+            snap.queued_packets = len + self.pending_transmit;
+            snap.packet_queue_peak = snap.packet_queue_peak.max(snap.queued_packets);
         } else {
             let mut snap = self.shared.lock_snapshot();
             if is_udp_wire_packet(&packet) {
@@ -835,7 +837,7 @@ impl<I: PacketIo> TunPacketIoDevice<I> {
 
 impl<I: PacketIo> Drop for TunPacketIoDevice<I> {
     fn drop(&mut self) {
-        let discarded = self.direct_tx.len();
+        let discarded = self.direct_tx.len() + self.pending_transmit;
         if discarded > 0 {
             let mut snap = self.shared.lock_snapshot();
             for packet in self.direct_tx.drain(..) {
@@ -847,11 +849,17 @@ impl<I: PacketIo> Drop for TunPacketIoDevice<I> {
                     &mut snap,
                 );
             }
-            *self
-                .shared
-                .direct_tx_discarded
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = discarded;
+            for _ in 0..self.pending_transmit {
+                self.shared.drops.record(
+                    DropIngress::Shutdown,
+                    DropReason::Stopped,
+                    None,
+                    DropAggregate::None,
+                    &mut snap,
+                );
+            }
+            snap.packets_discarded_on_stop = snap.packets_discarded_on_stop.saturating_add(discarded);
+            snap.queued_packets = 0;
         }
         self.io.close();
     }
@@ -938,6 +946,39 @@ impl<I: PacketIo + 'static> PacketDevice for TunPacketIoDevice<I> {
     }
 
     fn send_batch(&mut self, batch: &mut PacketBatch) -> io::Result<usize> {
+        let result = self.send_contiguous(batch);
+        self.observe_transmit(batch.len(), &result);
+        result
+    }
+
+    fn supports_send_parts(&self) -> bool {
+        self.io.supports_send_parts()
+    }
+
+    fn send_parts_batch(&mut self, batch: &mut PacketPartsBatch) -> io::Result<usize> {
+        let result = self.send_scattered(batch);
+        self.observe_transmit(batch.len(), &result);
+        result
+    }
+}
+
+impl<I: PacketIo> TunPacketIoDevice<I> {
+    fn observe_transmit(&mut self, remaining: usize, result: &io::Result<usize>) {
+        // A short successful send also leaves work in the worker batch.
+        // Replace the outstanding count on retry so repeated stalls never add up.
+        let pending = match result {
+            Err(error) if !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => 0,
+            _ => remaining,
+        };
+        if self.pending_transmit != pending {
+            self.pending_transmit = pending;
+            let mut snap = self.shared.lock_snapshot();
+            snap.queued_packets = self.direct_tx.len() + pending;
+            snap.packet_queue_peak = snap.packet_queue_peak.max(snap.queued_packets);
+        }
+    }
+
+    fn send_contiguous(&mut self, batch: &mut PacketBatch) -> io::Result<usize> {
         self.flush_direct_tx()?;
 
         let mut sent = 0usize;
@@ -978,11 +1019,7 @@ impl<I: PacketIo + 'static> PacketDevice for TunPacketIoDevice<I> {
         Ok(sent)
     }
 
-    fn supports_send_parts(&self) -> bool {
-        self.io.supports_send_parts()
-    }
-
-    fn send_parts_batch(&mut self, batch: &mut PacketPartsBatch) -> io::Result<usize> {
+    fn send_scattered(&mut self, batch: &mut PacketPartsBatch) -> io::Result<usize> {
         self.flush_direct_tx()?;
 
         let mut sent = 0usize;
@@ -1379,14 +1416,8 @@ async fn run_weneed_supervisor(mut args: SupervisorArgs) -> TunTcpReport {
 
     // 6. Publish final snapshot and report.
     let (used, peak) = args.stack.budget_snapshot().unwrap_or((0, 0));
-    let discarded = *args
-        .shared
-        .direct_tx_discarded
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let final_snapshot = {
         let mut snap = args.shared.lock_snapshot();
-        snap.packets_discarded_on_stop = discarded;
         snap.active_flows = 0;
         snap.queued_packets = 0;
         snap.memory_used_bytes = used;
@@ -1554,6 +1585,94 @@ mod tests {
         Icmpv4Message, Icmpv4Packet, Icmpv6Message, Icmpv6Packet, Ipv4Packet, Ipv6Address,
         Ipv6Packet,
     };
+
+    fn retry_device() -> (
+        TunPacketIoDevice<MemoryPacketIo>,
+        MemoryPacketIo,
+        Arc<Mutex<TunTcpSnapshot>>,
+    ) {
+        let (io, peer) = MemoryPacketIo::pair(1500, 1).unwrap();
+        let snapshot = Arc::new(Mutex::new(TunTcpSnapshot::default()));
+        let shared = Arc::new(WeneedSharedState::new(
+            Arc::clone(&snapshot),
+            DropDiagnosticsHandle::new(fast_config().drop_diagnostics),
+            1,
+            1,
+        ));
+        let device = TunPacketIoDevice {
+            io: OwnedPacketIo::new(io),
+            mtu: 1500,
+            mtu_u16: 1500,
+            packet_queue_capacity: 1,
+            tun_ipv4s: Vec::new(),
+            tun_ipv6s: Vec::new(),
+            loopback_ipv4: Vec::new(),
+            loopback_ipv6: Vec::new(),
+            protocols: TunIpProtocols::default(),
+            rx_wake: Arc::new(Notify::new()),
+            direct_tx: VecDeque::new(),
+            pending_transmit: 0,
+            terminal_read_err: None,
+            shared,
+        };
+        (device, peer, snapshot)
+    }
+
+    #[test]
+    fn stop_counts_only_the_suffix_still_waiting_for_device_space() {
+        use weneed_netstack_tokio::PacketParts;
+        for resume in [false, true] {
+            let (mut device, mut peer, snapshot) = retry_device();
+            let mut batch = PacketBatch::with_capacity(3);
+            for byte in 1..=3 {
+                assert!(batch.push(Packet::new(Bytes::from(vec![byte; 32]))));
+            }
+            assert_eq!(device.send_batch(&mut batch).unwrap(), 1);
+            assert_eq!(batch.len(), 2);
+            assert_eq!(snapshot.lock().unwrap().queued_packets, 2);
+            for _ in 0..2 {
+                assert_eq!(
+                    device.send_batch(&mut batch).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+            if resume {
+                for byte in [1, 2] {
+                    assert_eq!(peer.try_recv().unwrap().unwrap(), vec![byte; 32]);
+                    assert_eq!(device.send_batch(&mut batch).unwrap(), 1);
+                }
+                assert_eq!(peer.try_recv().unwrap().unwrap(), vec![3; 32]);
+            }
+            drop(device);
+            assert_eq!(snapshot.lock().unwrap().queued_packets, 0);
+            assert_eq!(
+                snapshot.lock().unwrap().packets_discarded_on_stop,
+                if resume { 0 } else { 2 }
+            );
+
+            let (mut device, mut peer, snapshot) = retry_device();
+            let mut parts = PacketPartsBatch::with_capacity(2);
+            for byte in 1..=2 {
+                assert!(parts.push(PacketParts::new(Bytes::from(vec![byte; 64]))));
+            }
+            assert_eq!(device.send_parts_batch(&mut parts).unwrap(), 1);
+            assert_eq!(
+                device.send_parts_batch(&mut parts).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            if resume {
+                assert_eq!(peer.try_recv().unwrap().unwrap(), vec![1; 64]);
+                assert_eq!(device.send_parts_batch(&mut parts).unwrap(), 1);
+                assert_eq!(peer.try_recv().unwrap().unwrap(), vec![2; 64]);
+            }
+            drop(device);
+            assert_eq!(snapshot.lock().unwrap().queued_packets, 0);
+            assert_eq!(
+                snapshot.lock().unwrap().packets_discarded_on_stop,
+                usize::from(!resume)
+            );
+        }
+    }
 
     fn fast_config() -> TunTcpConfig {
         TunTcpConfig {

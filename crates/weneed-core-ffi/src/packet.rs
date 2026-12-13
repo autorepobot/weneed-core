@@ -384,6 +384,11 @@ impl PacketIo for ChannelPacketIo {
         if q.status.phase != Phase::Ready {
             return Ok(None);
         }
+        // Once a send has actually stalled, leave input with the host FIFO
+        // until it drains output. A full queue alone still permits ingress.
+        if q.egress_stalled && q.status.egress_depth == q.status.capacity {
+            return Ok(None);
+        }
         let was_full = !q.writable();
         let packet = q.ingress.pop_front();
         if let Some(bytes) = packet.as_ref() {
@@ -480,6 +485,32 @@ mod tests {
             ipv6_packet(mtu_u16 - 39, mtu_u32 + 1).validate_ip(),
             Err(INVALID_ARGUMENT)
         );
+    }
+
+    #[test]
+    fn stalled_egress_holds_ingress_until_the_host_makes_room() {
+        let channel = Arc::new(PacketChannel::new(1, 1, 16).unwrap());
+        assert!(channel.mark_ready());
+        let mut io = ChannelPacketIo(Arc::clone(&channel));
+        let packet = ipv4_packet(20);
+        io.try_send(&packet.bytes[..20]).unwrap();
+        // Filling the last egress slot by itself is not a stall.
+        assert_eq!(channel.submit(&[ipv4_packet(21)]), Ok(1));
+        assert_eq!(io.try_recv().unwrap().unwrap().len(), 21);
+        assert_eq!(
+            io.try_send(&packet.bytes[..20]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(channel.submit(&[ipv4_packet(22)]), Ok(1));
+        assert_eq!(io.try_recv().unwrap(), None);
+        assert_eq!(channel.wait_writable(Duration::ZERO), Err(PENDING));
+        let mut out = [MaybeUninit::uninit()];
+        assert_eq!(channel.take(&mut out), Ok(1));
+        assert_eq!(io.try_recv().unwrap().unwrap().len(), 22);
+        assert_eq!(channel.wait_writable(Duration::ZERO), Ok(()));
+        io.try_send(&packet.bytes[..20]).unwrap();
+        assert_eq!(channel.take(&mut out), Ok(1));
+        assert_eq!(io.try_recv().unwrap(), None);
     }
 
     #[test]
