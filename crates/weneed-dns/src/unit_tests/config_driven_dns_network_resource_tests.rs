@@ -101,6 +101,14 @@ fn pause_and_fill_owner(
     parts: &ConfiguredNetworkParts,
     scope: crate::ResolverScope,
 ) -> PausedFullQueue {
+    // The owner can reach the publication hook before the sender increments
+    // commands_admitted. Count the blocker from a stable pre-submit baseline.
+    let admitted_before_blocker = parts
+        .resolver
+        .shared
+        .counters
+        .commands_admitted
+        .load(Ordering::Acquire);
     let (reached, release) = pause_next_publication(parts);
     let blocker = thread::spawn({
         let resolver = parts.resolver.clone();
@@ -116,12 +124,6 @@ fn pause_and_fill_owner(
     });
     reached.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    let admitted_before_fill = parts
-        .resolver
-        .shared
-        .counters
-        .commands_admitted
-        .load(Ordering::Acquire);
     let mut fillers = Vec::with_capacity(COMMAND_QUEUE_CAPACITY);
     for index in 0..COMMAND_QUEUE_CAPACITY {
         fillers.push(thread::spawn({
@@ -137,7 +139,7 @@ fn pause_and_fill_owner(
             }
         }));
     }
-    let admitted = admitted_before_fill + COMMAND_QUEUE_CAPACITY;
+    let admitted = admitted_before_blocker + 1 + COMMAND_QUEUE_CAPACITY;
     let fill_deadline = Instant::now() + Duration::from_secs(5);
     while parts
         .resolver
@@ -157,14 +159,17 @@ fn pause_and_fill_owner(
         .commands_admitted
         .load(Ordering::Acquire);
     *lock_recover(&parts.resolver.shared.publication_test_hook) = None;
-    if actual != admitted {
+    let available = parts.resolver.shared.commands.capacity();
+    if actual != admitted || available != 0 {
         release.send(()).unwrap();
         let _ = blocker.join();
         for filler in fillers {
             let _ = filler.join();
         }
         let _ = parts.owner.finish();
-        panic!("owner queue did not reach capacity: expected {admitted}, got {actual}");
+        panic!(
+            "owner queue did not reach capacity: expected {admitted}, got {actual}, free slots {available}"
+        );
     }
     PausedFullQueue {
         blocker,
