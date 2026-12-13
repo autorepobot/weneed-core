@@ -397,8 +397,13 @@ fn assert_transition_boundaries(
         peer_closes,
         "old scoped DoH peer did not close",
     );
+    wait_for_atomic_value(
+        &fixture.active_connections,
+        1,
+        "old scoped DoH connection did not finish retiring",
+    );
     assert_eq!(fixture.accepts.load(Ordering::Acquire), accepts);
-    assert_eq!(fixture.active_connections.load(Ordering::Acquire), 1);
+    assert_eq!(fixture.peer_closes.load(Ordering::Acquire), peer_closes);
 }
 
 #[test]
