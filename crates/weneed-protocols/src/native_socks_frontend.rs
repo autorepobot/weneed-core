@@ -13,6 +13,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use weneed_config_adapter::CoreConfigPlan;
 use weneed_reality_server_flight::CancellationToken;
 
+mod admission;
+#[cfg(test)]
+mod admission_tests;
+
+use admission::{InboundSocket, ListenerAdmission};
 use crate::CoreHostPolicy;
 use crate::native_frontend_owner::NativeFrontendTaskOwner;
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -98,6 +103,23 @@ impl<O: NativeFrontendAccounting> ReservedPermit<O> {
     fn admit(self) -> OwnedSemaphorePermit {
         self.permit
     }
+}
+
+async fn reserve_capacity<O: NativeFrontendAccounting>(
+    active: &Arc<Semaphore>,
+    handshakes: &Arc<Semaphore>,
+    observer: &Arc<O>,
+) -> io::Result<(ReservedPermit<O>, ReservedPermit<O>)> {
+    let active = Arc::clone(active)
+        .acquire_owned()
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
+    let active = ReservedPermit::new(active, observer, false);
+    let handshake = Arc::clone(handshakes)
+        .acquire_owned()
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
+    Ok((active, ReservedPermit::new(handshake, observer, true)))
 }
 
 struct SessionLease<O: NativeFrontendAccounting> {
@@ -283,6 +305,7 @@ where
             () = parent.cancelled() => return Ok(()),
             () = stop.cancelled() => return Ok(()),
             () = accept_stop.cancel.cancelled(), if listener.is_some() => {
+                admission.discard_pending();
                 drop(listener.take());
                 if let Some(cb) = on_accept_stop.take() {
                     cb();
@@ -301,15 +324,8 @@ where
                         None => std::future::pending().await,
                     }
                 },
-                async {
-                let active = Arc::clone(&active).acquire_owned().await
-                    .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
-                let active = ReservedPermit::new(active, observer, false);
-                let handshake = Arc::clone(&handshakes).acquire_owned().await
-                    .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
-                let handshake = ReservedPermit::new(handshake, observer, true);
-                Ok((active, handshake))
-            }), if listener.is_some() && frontend.len() < policy.listener().max_active_sessions() => {
+                reserve_capacity(&active, &handshakes, observer),
+            ), if listener.is_some() && frontend.len() < policy.listener().max_active_sessions() => {
                 let Some((AcceptedTcp { socket, peer: peer_addr, accepted_at: admitted_at, outer_permit: _ }, (active, handshake))) =
                     accepted.inspect_err(|_| observer.accept_failed())?
                 else {
@@ -447,7 +463,7 @@ pub struct BoundRawInbound {
     reason = "Multi-listener round-robin accept loop owns all explicit Core admission, budget, and stop handles"
 )]
 pub async fn accept_native_inbound_listeners<D, O>(
-    mut listeners: Vec<BoundRawInbound>,
+    listeners: Vec<BoundRawInbound>,
     config: Arc<CoreConfigPlan>,
     policy: CoreHostPolicy,
     dispatcher: Arc<D>,
@@ -469,7 +485,6 @@ where
     let active = Arc::new(Semaphore::new(policy.listener().max_active_sessions()));
     let handshakes = Arc::new(Semaphore::new(policy.listener().max_pending_handshakes()));
     let streams = services.resource_budgets.streams.clone();
-    let mut rr_cursor = 0usize;
     if listeners.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -496,6 +511,7 @@ where
             (index, vless.state.listener(), Box::pin(vless.state.stop.cancelled()))
         })
     }).collect::<Vec<_>>();
+    let mut admission = ListenerAdmission::new(listeners, &config);
     let mut tcp_stopped = false;
     loop {
         tokio::select! {
@@ -504,7 +520,7 @@ where
             () = stop.cancelled() => return Ok(()),
             () = accept_stop.cancel.cancelled(), if !tcp_stopped => {
                 tcp_stopped = true;
-                listeners.clear();
+                admission.stop();
                 stops.clear();
                 if let Some(cb) = on_accept_stop.take() {
                     cb();
@@ -516,84 +532,28 @@ where
                     .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
             }), if !stops.is_empty() => {
                 let (index, _lease, _wait) = stops.swap_remove(pos);
-                listeners.retain(|entry| entry.spec.index != index);
-                rr_cursor = 0;
+                admission.stop_inbound(index);
             }
             result = frontend.join_next(), if !frontend.is_empty() => {
                 if let Some(result) = result {
                     joined(result, observer.as_ref());
                 }
             }
-            accepted = async {
-                let (slot_idx, socket, peer_addr, admitted_at) = std::future::poll_fn(|cx| {
-                    let count = listeners.len();
-                    for offset in 0..count {
-                        let idx = (rr_cursor + offset) % count;
-                        let Some(slot) = listeners.get(idx) else {
-                            continue;
-                        };
-                        let control = slot
-                            .spec
-                            .access_control
-                            .as_deref()
-                            .or_else(|| {
-                                config
-                                    .inbounds()
-                                    .get(slot.spec.index)
-                                    .and_then(|inbound| inbound.access_control().map(Arc::as_ref))
-                            });
-                        loop {
-                            match slot.listener.poll_accept(cx) {
-                                std::task::Poll::Ready(Ok((socket, peer))) => {
-                                    if control.is_some_and(|acl| !acl.allows(peer.ip())) {
-                                        drop(socket);
-                                        continue;
-                                    }
-                                    rr_cursor = (idx + 1) % count;
-                                    return std::task::Poll::Ready(Ok::<_, io::Error>((
-                                        idx,
-                                        socket,
-                                        peer,
-                                        Instant::now(),
-                                    )));
-                                }
-                                std::task::Poll::Ready(Err(err)) => {
-                                    return std::task::Poll::Ready(Err(err));
-                                }
-                                std::task::Poll::Pending => break,
-                            }
-                        }
-                    }
-                    std::task::Poll::Pending
-                })
-                .await?;
-                let active_permit = Arc::clone(&active)
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
-                let active_reserved = ReservedPermit::new(active_permit, observer, false);
-                let handshake_permit = Arc::clone(&handshakes)
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
-                let handshake_reserved = ReservedPermit::new(handshake_permit, observer, true);
-                Ok::<_, io::Error>((slot_idx, socket, peer_addr, admitted_at, active_reserved, handshake_reserved))
-            }, if !tcp_stopped && !listeners.is_empty() && frontend.len() < policy.listener().max_active_sessions() => {
-                let (slot_idx, socket, peer_addr, admitted_at, active_reserved, handshake_reserved) =
-                    accepted.inspect_err(|_| observer.accept_failed())?;
-                let Some(slot) = listeners.get(slot_idx) else {
-                    drop(socket);
+            accepted = admission.next(
+                reserve_capacity(&active, &handshakes, observer),
+            ), if !tcp_stopped && !admission.is_empty() && frontend.len() < policy.listener().max_active_sessions() => {
+                let Some((inbound_socket, (active_reserved, handshake_reserved))) =
+                    accepted.inspect_err(|_| observer.accept_failed())?
+                else {
                     continue;
                 };
-                crate::listener_socket::apply_accepted_tcp_options(
-                    &socket,
-                    &slot.spec.socket_options,
-                );
-                let inbound_index = slot.spec.index;
-                let accept_proxy_protocol = slot.spec.socket_options.accept_proxy_protocol;
-                let physical_socket_options = slot.spec.socket_options.clone();
-                #[cfg(target_os = "linux")]
-                let physical_netns = slot.netns.clone();
+                let InboundSocket {
+                    socket, peer_addr, admitted_at, inbound_index, physical_socket_options,
+                    #[cfg(target_os = "linux")]
+                    physical_netns,
+                } = inbound_socket;
+                crate::listener_socket::apply_accepted_tcp_options(&socket, &physical_socket_options);
+                let accept_proxy_protocol = physical_socket_options.accept_proxy_protocol;
                 let Some(inbound_budget) = services.inbound_budgets.get(inbound_index) else {
                     drop(socket);
                     continue;

@@ -813,6 +813,7 @@ where
             biased;
             () = cancellation.cancelled() => break,
             () = observer.accept_stop().cancel.cancelled(), if listeners.is_some() => {
+                admission.discard_pending();
                 drop(listeners.take());
                 observer.listener_alive(false);
                 observer.accept_stop().mark_stopped();

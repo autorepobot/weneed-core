@@ -220,29 +220,34 @@ impl<'a> TcpAdmission<'a> {
         reserve: impl Future<Output = io::Result<P>>,
         vet_before_reserving: bool,
     ) -> io::Result<Option<(AcceptedTcp, P)>> {
-        let accept = if vet_before_reserving {
-            if self.vetted.is_none() {
-                let Some(accepted) = accept.await? else {
-                    return Ok(None);
-                };
-                self.vetted = Some(accepted);
-            }
-            None
-        } else {
-            Some(accept)
-        };
-        let permits = reserve.await?;
-        let accepted = if let Some(accept) = accept {
-            let Some(accepted) = accept.await? else {
-                return Ok(None);
-            };
-            accepted
-        } else {
-            let Some(accepted) = self.vetted.take() else {
-                return Ok(None);
-            };
-            accepted
-        };
-        Ok(Some((accepted, permits)))
+        reserve_and_accept(&mut self.vetted, accept, reserve, vet_before_reserving).await
     }
+
+    /// Release a prechecked connection before acknowledging a listener stop.
+    pub(crate) fn discard_pending(&mut self) {
+        self.vetted = None;
+    }
+}
+
+/// Keep at most one vetted peer in the caller across cancellation of a select
+/// branch. Unfiltered listeners leave peers in the kernel backlog until both
+/// permits are ready. Never await again after taking a peer from its owner.
+pub(crate) async fn reserve_and_accept<T, P>(
+    pending: &mut Option<T>,
+    accept: impl Future<Output = io::Result<Option<T>>>,
+    reserve: impl Future<Output = io::Result<P>>,
+    vet_first: bool,
+) -> io::Result<Option<(T, P)>> {
+    if pending.is_none() && !vet_first {
+        let permits = reserve.await?;
+        return Ok(accept.await?.map(|peer| (peer, permits)));
+    }
+    if pending.is_none() {
+        let Some(peer) = accept.await? else {
+            return Ok(None);
+        };
+        *pending = Some(peer);
+    }
+    let permits = reserve.await?;
+    Ok(pending.take().map(|peer| (peer, permits)))
 }
