@@ -651,7 +651,7 @@ fn validate_core(
     records: &[CoreNativeRawSocksSessionRecord],
 ) -> Result<(), String> {
     if report.socks_execution_mode() != CoreSocksExecutionMode::NativeVlessRawExperimental {
-        return Err(format!("Sync did not select native raw VMess: {report:?}"));
+        return Err(format!("VMess terminal report did not use the native frontend: {report:?}"));
     }
     if !report.is_clean() {
         return Err(format!("Core report is not clean: {report:?}"));
@@ -732,7 +732,7 @@ fn run_case(root: &Path, peer: PeerKind, security: &str, target_kind: TargetKind
             .map_err(display_error)?;
             let selected = prepared.status().socks_execution_mode();
             if selected != CoreSocksExecutionMode::NativeVlessRawExperimental {
-                return Err(format!("default Sync selected {selected:?}"));
+                return Err(format!("unexpected default VMess frontend: {selected:?}"));
             }
             drop(socks_reservation);
             let core = prepared.start().map_err(display_error)?;

@@ -97,7 +97,7 @@ fn validate_entry(
     if carrier == "xhttp-h2"
         && (security != "reality" || encryption == "none" || execution != "sync")
     {
-        return Err("xhttp-h2 Direct fixture requires Reality, Encryption and explicit sync execution (Core client / server API)".into());
+        return Err("xhttp-h2 Direct fixture requires Reality, Encryption and the sync fixture label (native Core client / standalone server API)".into());
     }
     if carrier == "raw" && execution == "sync" && (role != "rust-client" || security != "reality") {
         return Err("raw sync selection is the authenticated Reality client API only".into());

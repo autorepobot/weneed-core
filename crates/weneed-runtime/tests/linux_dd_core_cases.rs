@@ -753,7 +753,7 @@ fn linux_dd_default_and_explicit_native_freedom_exact_and_shutdown() {
     bounded_case(
         "linux_dd_default_and_explicit_native_freedom_exact_and_shutdown",
         || {
-            let directory = case_directory("sync")?;
+            let directory = case_directory("native-freedom")?;
             let mut outcomes = Vec::new();
             for explicit in [false, true] {
                 let address = free_address()?;

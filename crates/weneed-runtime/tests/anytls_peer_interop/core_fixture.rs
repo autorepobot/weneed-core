@@ -34,8 +34,7 @@ impl CoreOwner {
             Arc::new(AllowAllSocketPolicy),
             PlatformNetworkCoverage::all(),
         );
-        // Deliberately leave the builder at its default Sync policy. AnyTLS
-        // capability selection must choose the shared RAW executor itself.
+        // Exercise the default builder and verify the shared frontend at shutdown.
         let prepared =
             ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, core_policy()?)
                 .prepare()

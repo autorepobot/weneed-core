@@ -210,7 +210,7 @@ fn socks_exchange_order(
 
 #[allow(
     clippy::too_many_lines,
-    reason = "The same listener, peer, and configuration cover both explicit and automatic selection"
+    reason = "The same listener, peer, and configuration cover the default builder and the explicit native alias"
 )]
 fn run_pair(peer_kind: PeerKind, order: Order, repeat: usize) -> Result<(), String> {
     fs::create_dir_all(interop_root().join("core-socks-go")).map_err(display_error)?;

@@ -620,7 +620,7 @@ fn direct_reference(
     socket.set_read_timeout(Some(IO)).map_err(err)?;
     socket.set_write_timeout(Some(IO)).map_err(err)?;
     // A fixture-only control handle, held and dropped in this bounded scope.
-    // This reference does not create a Sync raw Core or a performance baseline.
+    // The standalone protocol reference runs outside Core.
     let shutdown = socket.try_clone().map_err(err)?;
     let address = if target_kind == "domain" {
         weneed_vless_wire::Address::Domain("target.raw.test".to_owned())

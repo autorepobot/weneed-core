@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
-
 #![cfg(feature = "experimental-vless-raw-async")]
 
 //! Plain and advanced standalone SOCKS listeners share the native runtime.
@@ -16,9 +15,9 @@ use serde_json::json;
 use weneed_config_adapter::parse_native_config_json;
 use weneed_routing_core::FirstAddress;
 use weneed_runtime::{
-    AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreSocksExecutionMode,
-    PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy, SocksListenerPolicy,
-    SocksSessionPolicy,
+    AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
+    CoreSocksExecutionMode, PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy,
+    SocksListenerPolicy, SocksSessionPolicy,
 };
 
 fn test_policy() -> CoreHostPolicy {
@@ -38,6 +37,22 @@ fn test_platform() -> PlatformNetwork {
         Arc::new(AllowAllSocketPolicy),
         PlatformNetworkCoverage::all(),
     )
+}
+
+fn assert_native_shutdown(core: CoreInstance, sessions: usize) {
+    let report = core.shutdown().unwrap();
+    assert_eq!(report.cleanup_failures(), []);
+    assert!(!report.shutdown_bound_exceeded());
+    let raw = report.native_raw_socks().expect("native frontend report");
+    assert!(raw.resource_cleanup_clean);
+    let snapshot = &raw.snapshot;
+    assert_eq!(snapshot.tasks_started, sessions);
+    assert_eq!(snapshot.tasks_finished, sessions);
+    assert_eq!(snapshot.tasks_joined, sessions);
+    assert_eq!(snapshot.tasks_aborted, 0);
+    assert_eq!(snapshot.active, 0);
+    assert_eq!(snapshot.raw_io, 0);
+    assert_eq!(snapshot.worker_threads, 0);
 }
 
 fn free_tcp_port() -> u16 {
@@ -92,7 +107,7 @@ fn socks5_connect_and_echo(mut stream: TcpStream, target: SocketAddr, payload: &
 }
 
 #[test]
-fn standalone_native_socks_bind_promotes_to_async_and_relays_passive_peer() {
+fn standalone_native_socks_bind_relays_passive_peer() {
     let socks_port = free_tcp_port();
     let cfg_json = json!({
         "inbound": [{
@@ -113,18 +128,14 @@ fn standalone_native_socks_bind_promotes_to_async_and_relays_passive_peer() {
         "route": {"final": "direct"}
     });
     let plan = parse_native_config_json(&cfg_json.to_string()).unwrap();
-    let prepared = ConfiguredCoreInstanceBuilder::new(
-        plan,
-        FirstAddress,
-        test_platform(),
-        test_policy(),
-    )
-    .prepare()
-    .unwrap();
+    let prepared =
+        ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, test_platform(), test_policy())
+            .prepare()
+            .unwrap();
     assert_eq!(
         prepared.status().socks_execution_mode(),
         CoreSocksExecutionMode::NativeVlessRawExperimental,
-        "standalone native socks with bind.enabled must promote to native async mode"
+        "BIND listeners use the native SOCKS frontend"
     );
 
     let core = prepared.start().unwrap();
@@ -187,7 +198,7 @@ fn standalone_native_socks_bind_promotes_to_async_and_relays_passive_peer() {
 
     peer_handle.join().unwrap();
     drop(client);
-    core.control().shutdown_and_wait().unwrap();
+    assert_native_shutdown(core, 1);
 }
 
 #[test]
@@ -209,18 +220,14 @@ fn standalone_native_socks_accept_proxy_protocol_enforced_positive_and_negative(
         "route": {"final": "direct"}
     });
     let plan = parse_native_config_json(&cfg_json.to_string()).unwrap();
-    let prepared = ConfiguredCoreInstanceBuilder::new(
-        plan,
-        FirstAddress,
-        test_platform(),
-        test_policy(),
-    )
-    .prepare()
-    .unwrap();
+    let prepared =
+        ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, test_platform(), test_policy())
+            .prepare()
+            .unwrap();
     assert_eq!(
         prepared.status().socks_execution_mode(),
         CoreSocksExecutionMode::NativeVlessRawExperimental,
-        "standalone native socks with acceptProxyProtocol must promote to native async mode"
+        "PROXY protocol listeners use the native SOCKS frontend"
     );
 
     let core = prepared.start().unwrap();
@@ -238,19 +245,31 @@ fn standalone_native_socks_accept_proxy_protocol_enforced_positive_and_negative(
     bad_client
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    bad_client.write_all(&[0x05, 0x01, 0x00]).unwrap();
-    let mut buf = [0_u8; 2];
-    let bad_res = bad_client.read_exact(&mut buf);
-    assert!(
-        bad_res.is_err(),
-        "raw SOCKS5 without PROXY protocol header must fail closed, got {buf:?}"
+    // A greeting alone can leave the header parser waiting for more bytes.
+    // Supply a complete pipelined CONNECT so a read timeout cannot pass as rejection.
+    let unused_target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let [hi, lo] = unused_target.local_addr().unwrap().port().to_be_bytes();
+    bad_client
+        .write_all(&[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, hi, lo])
+        .unwrap();
+    let error = bad_client.read_exact(&mut [0_u8; 2]).unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+    ));
+    drop(bad_client);
+    assert_native_shutdown(core, 2);
+    unused_target.set_nonblocking(true).unwrap();
+    assert_eq!(
+        unused_target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
     );
-
-    core.control().shutdown_and_wait().unwrap();
 }
 
 #[test]
-fn standalone_native_socks_multi_port_promotes_and_serves_all_ports() {
+fn standalone_native_socks_serves_and_drains_all_ports() {
     let p1 = free_tcp_port();
     let mut p2 = free_tcp_port();
     while p2 == p1 {
@@ -267,18 +286,14 @@ fn standalone_native_socks_multi_port_promotes_and_serves_all_ports() {
         "route": {"final": "direct"}
     });
     let plan = parse_native_config_json(&cfg_json.to_string()).unwrap();
-    let prepared = ConfiguredCoreInstanceBuilder::new(
-        plan,
-        FirstAddress,
-        test_platform(),
-        test_policy(),
-    )
-    .prepare()
-    .unwrap();
+    let prepared =
+        ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, test_platform(), test_policy())
+            .prepare()
+            .unwrap();
     assert_eq!(
         prepared.status().socks_execution_mode(),
         CoreSocksExecutionMode::NativeVlessRawExperimental,
-        "standalone native socks with multi-port must promote to native async mode"
+        "multi-port listeners use the native SOCKS frontend"
     );
 
     let core = prepared.start().unwrap();
@@ -289,7 +304,7 @@ fn standalone_native_socks_multi_port_promotes_and_serves_all_ports() {
         socks5_connect_and_echo(client, echo_addr, msg.as_bytes());
         echo_handle.join().unwrap();
     }
-    core.control().shutdown_and_wait().unwrap();
+    assert_native_shutdown(core, 2);
 }
 
 #[test]
@@ -393,4 +408,11 @@ fn standalone_socks_plain_wildcard_socket_options_and_host_selection_share_nativ
         prep_plain.status().socks_execution_mode(),
         CoreSocksExecutionMode::NativeVlessRawExperimental
     );
+    let core = prep_plain.start().unwrap();
+    let (echo_addr, echo_handle) = start_echo_server();
+    let client = TcpStream::connect((Ipv4Addr::LOCALHOST, p_plain)).unwrap();
+    socks5_connect_and_echo(client, echo_addr, b"plain-default");
+    echo_handle.join().unwrap();
+    assert_native_shutdown(core, 1);
+    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, p_plain)).unwrap());
 }

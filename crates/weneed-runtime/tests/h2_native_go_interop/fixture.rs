@@ -390,6 +390,8 @@ impl Execution {
             Self::Native => "native-raw",
         }
     }
+    // Existing evidence scripts use "sync" for the default builder's
+    // directory, environment variable and JSON field. Both runs use Tokio.
     fn prefix(self) -> &'static str {
         match self {
             Self::Default => "sync",

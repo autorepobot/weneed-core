@@ -159,7 +159,7 @@ fn run_peer(
     let peer_address = official.address;
 
     let (socks_reservation, _) = reserve_ipv4()?;
-    let good_core = report.case(peer_index, "core_start_default_sync_auto_raw", || {
+    let good_core = report.case(peer_index, "core_start_default_native", || {
         CoreOwner::start(socks_reservation, peer_address.port(), PASSWORD, &assets.ca)
     })?;
     let socks_address = good_core.address;
