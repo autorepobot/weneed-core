@@ -19,6 +19,7 @@ enum {
     WENEED_PENDING = 1,
     WENEED_ALREADY_STOPPING = 2,
     WENEED_BACKPRESSURE = 3,
+    WENEED_SESSION_RECORDS_DISABLED = 4,
     WENEED_INVALID_ARGUMENT = -1,
     WENEED_UNKNOWN_HANDLE = -2,
     WENEED_BAD_STATE = -3,
@@ -110,6 +111,16 @@ typedef int32_t (__cdecl weneed_create_fn)(uint16_t socks_port, weneed_socket_po
  * and handle lifetime follow weneed_core_create. */
 typedef int32_t (__cdecl weneed_create_json_fn)(const uint8_t *json, size_t length,
     weneed_socket_policy callback, void *context, weneed_handle *out);
+/* Both create functions above disable per-session records. To retain the
+ * oldest unread records, select a socket constructor below and set capacity
+ * in [0, WENEED_MAX_SESSION_RECORDS]. The callback and pointer contracts are
+ * unchanged. At capacity the newest record is dropped and records_dropped in
+ * the stop receipt increases. Disabled recording never counts as overflow. */
+enum { WENEED_MAX_SESSION_RECORDS = 4096 };
+typedef int32_t (__cdecl weneed_create_with_session_capacity_fn)(uint16_t socks_port,
+    uint32_t session_capacity, weneed_socket_policy callback, void *context, weneed_handle *out);
+typedef int32_t (__cdecl weneed_create_json_with_session_capacity_fn)(const uint8_t *json,
+    size_t length, uint32_t session_capacity, weneed_socket_policy callback, void *context, weneed_handle *out);
 typedef int32_t (__cdecl weneed_start_fn)(weneed_handle); /* accepted; poll status for readiness */
 typedef int32_t (__cdecl weneed_get_status_fn)(weneed_handle, weneed_status *);
 
@@ -126,7 +137,9 @@ typedef int32_t (__cdecl weneed_request_stop_fn)(weneed_handle);
 /* Zero timeout polls. PENDING preserves all ownership. OK returns the cached
  * result after join, including a FAILED result if Core reports an error. */
 typedef int32_t (__cdecl weneed_wait_stopped_fn)(weneed_handle, uint32_t timeout_ms, weneed_stop_receipt *);
-/* Best-effort bounded Core metadata queue. PENDING means currently empty. */
+/* Pop one record in completion order before release, including after stop.
+ * SESSION_RECORDS_DISABLED means recording is off or the instance is DNS-only.
+ * PENDING means enabled but currently empty. Neither writes to the output. */
 typedef int32_t (__cdecl weneed_take_session_fn)(weneed_handle, weneed_session *);
 /* Release an unstarted handle or one joined by wait_stopped. BUSY means the
  * handle/context remain live. After OK, free the context using host ownership. */
@@ -134,6 +147,8 @@ typedef int32_t (__cdecl weneed_release_fn)(weneed_handle);
 
 extern weneed_create_fn weneed_core_create;
 extern weneed_create_json_fn weneed_core_create_json;
+extern weneed_create_with_session_capacity_fn weneed_core_create_with_session_capacity;
+extern weneed_create_json_with_session_capacity_fn weneed_core_create_json_with_session_capacity;
 extern weneed_start_fn weneed_core_start;
 extern weneed_get_status_fn weneed_core_get_status;
 extern weneed_submit_observation_fn weneed_core_submit_observation;

@@ -8,7 +8,6 @@ use crate::{
     STALE_GENERATION, STALE_SEQUENCE, STALE_SOURCE, STARTING, STOPPED, STOPPING, Session,
     SocketPolicy, Status, StopReceipt, lock,
 };
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -188,12 +187,15 @@ enum StartupPlan {
 }
 
 enum Preparation {
-    Socks,
+    Sockets { session_capacity: u32 },
     Packets(Arc<PacketChannel>),
 }
 
 enum Frontend {
-    Socks(CoreControl),
+    Sockets {
+        control: CoreControl,
+        recording: bool,
+    },
     Packets {
         channel: Arc<PacketChannel>,
         platform: PlatformNetwork,
@@ -207,7 +209,6 @@ pub(super) struct Instance {
     authority: NetworkAuthority,
     state: Mutex<State>,
     changed: Condvar,
-    records: Mutex<VecDeque<Session>>,
 }
 
 fn compatibility_plan(port: Option<u16>) -> AbiResult<CoreConfigPlan> {
@@ -258,11 +259,16 @@ fn compatibility_plan(port: Option<u16>) -> AbiResult<CoreConfigPlan> {
 }
 
 impl Instance {
-    pub(super) fn prepare_socks(generation: u64, port: u16, policy: HostPolicy) -> AbiResult<Self> {
+    pub(super) fn prepare_socks(
+        generation: u64,
+        port: u16,
+        session_capacity: u32,
+        policy: HostPolicy,
+    ) -> AbiResult<Self> {
         Self::prepare(
             generation,
             policy,
-            Preparation::Socks,
+            Preparation::Sockets { session_capacity },
             compatibility_plan(Some(port))?,
         )
     }
@@ -270,6 +276,7 @@ impl Instance {
     pub(super) fn prepare_native_sockets(
         generation: u64,
         config: CoreConfigPlan,
+        session_capacity: u32,
         policy: HostPolicy,
     ) -> AbiResult<Self> {
         let single_socks = matches!(config.inbounds(), [inbound] if inbound.socks().is_some());
@@ -277,7 +284,7 @@ impl Instance {
         if config.tun().is_some() || !(single_socks || dns_only) {
             return Err(INVALID_ARGUMENT);
         }
-        Self::prepare(generation, policy, Preparation::Socks, config)
+        Self::prepare(generation, policy, Preparation::Sockets { session_capacity }, config)
     }
 
     pub(super) fn prepare_packets(
@@ -398,7 +405,10 @@ impl Instance {
                     authority,
                 )
             }
-            Preparation::Socks => {
+            Preparation::Sockets { session_capacity } => {
+                let core_policy = core_policy
+                    .with_session_record_capacity(session_capacity as usize)
+                    .map_err(|_| INVALID_ARGUMENT)?;
                 let socks = !config.inbounds().is_empty();
                 let plan = if let Some(client) = native_client {
                     ConfiguredCoreInstanceBuilder::new(config, FirstAddress, platform, core_policy)
@@ -422,7 +432,10 @@ impl Instance {
                         plan: Box::new(plan),
                         socks,
                     },
-                    Frontend::Socks(control),
+                    Frontend::Sockets {
+                        control,
+                        recording: socks && session_capacity != 0,
+                    },
                     authority,
                 )
             }
@@ -437,7 +450,6 @@ impl Instance {
                 ..State::default()
             }),
             changed: Condvar::new(),
-            records: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -447,7 +459,7 @@ impl Instance {
         }
         match &self.frontend {
             Frontend::Packets { channel, .. } => Ok(channel),
-            Frontend::Socks(_) => Err(BAD_STATE),
+            Frontend::Sockets { .. } => Err(BAD_STATE),
         }
     }
 
@@ -484,7 +496,7 @@ impl Instance {
             phase,
             socks_port,
             active_sessions: match &self.frontend {
-                Frontend::Socks(control) => control
+                Frontend::Sockets { control, .. } => control
                     .native_raw_socks_snapshot()
                     .map_or(0, |s| saturating_u32(s.active)),
                 Frontend::Packets { .. } => 0,
@@ -536,7 +548,7 @@ impl Instance {
         // Core's sticky request closes admission and wakes cancellation. This
         // path never waits for the worker, a callback, or Core's terminal report.
         match &self.frontend {
-            Frontend::Socks(control) => {
+            Frontend::Sockets { control, .. } => {
                 control.request_shutdown();
             }
             Frontend::Packets { channel, .. } => {
@@ -591,48 +603,39 @@ impl Instance {
     }
 
     pub(super) fn take_session(&self) -> AbiResult<Session> {
-        let Frontend::Socks(control) = &self.frontend else {
+        let Frontend::Sockets { control, recording } = &self.frontend else {
             return Err(BAD_STATE);
         };
-        let mut records = lock(&self.records);
-        if records.is_empty() {
-            records.extend(
-                control
-                    .drain_native_raw_socks_sessions()
-                    .into_iter()
-                    .map(|record| {
-                        let report = record.report;
-                        Session {
-                            generation: self.generation,
-                            session_id: record.id as u64,
-                            uploaded: report.counters.uplink.committed_bytes,
-                            downloaded: report.counters.downlink.committed_bytes,
-                            client_port: u32::from(record.peer_addr.port()),
-                            socks_reply: report.connect_reply.map_or(-1, |code| code as i32),
-                            termination: match report.result {
-                                Ok(AsyncRawSocksSessionTermination::DirectionsClosed) => 1,
-                                Ok(AsyncRawSocksSessionTermination::Cancelled) => 2,
-                                Ok(AsyncRawSocksSessionTermination::Blocked) => 3,
-                                Ok(AsyncRawSocksSessionTermination::AddressRejected) => 4,
-                                Err(RawSessionFailure::Frontend(
-                                    AsyncSocksSessionError::Session(SocksSessionError::Dispatch(
-                                        TcpDispatchError::Platform(
-                                            PlatformNetworkError::NetworkAdmission(error),
-                                        ),
-                                    )),
-                                )) => match error {
-                                    NetworkAdmissionError::StaleCandidate => 6,
-                                    NetworkAdmissionError::Stopped => 7,
-                                    _ => 5,
-                                },
-                                Err(_) => 5,
-                            },
-                            close_error: u32::from(report.close_error.is_some()),
-                        }
-                    }),
-            );
+        if !recording {
+            return Err(crate::SESSION_RECORDS_DISABLED);
         }
-        records.pop_front().ok_or(PENDING)
+        let record = control.take_native_raw_socks_session().ok_or(PENDING)?;
+        let report = record.report;
+        Ok(Session {
+            generation: self.generation,
+            session_id: record.id as u64,
+            uploaded: report.counters.uplink.committed_bytes,
+            downloaded: report.counters.downlink.committed_bytes,
+            client_port: u32::from(record.peer_addr.port()),
+            socks_reply: report.connect_reply.map_or(-1, |code| code as i32),
+            termination: match report.result {
+                Ok(AsyncRawSocksSessionTermination::DirectionsClosed) => 1,
+                Ok(AsyncRawSocksSessionTermination::Cancelled) => 2,
+                Ok(AsyncRawSocksSessionTermination::Blocked) => 3,
+                Ok(AsyncRawSocksSessionTermination::AddressRejected) => 4,
+                Err(RawSessionFailure::Frontend(AsyncSocksSessionError::Session(
+                    SocksSessionError::Dispatch(TcpDispatchError::Platform(
+                        PlatformNetworkError::NetworkAdmission(error),
+                    )),
+                ))) => match error {
+                    NetworkAdmissionError::StaleCandidate => 6,
+                    NetworkAdmissionError::Stopped => 7,
+                    _ => 5,
+                },
+                Err(_) => 5,
+            },
+            close_error: u32::from(report.close_error.is_some()),
+        })
     }
 
     fn run(&self) {
@@ -697,7 +700,7 @@ impl Instance {
     fn run_core(&self) -> AbiResult<StopReceipt> {
         let plan = lock(&self.state).plan.take().ok_or(INTERNAL)?;
         match (plan, &self.frontend) {
-            (StartupPlan::Sockets { plan, socks }, Frontend::Socks(control)) => {
+            (StartupPlan::Sockets { plan, socks }, Frontend::Sockets { control, .. }) => {
                 self.run_sockets(*plan, control, socks)
             }
             (StartupPlan::Packets(plan), Frontend::Packets { channel, platform }) => {

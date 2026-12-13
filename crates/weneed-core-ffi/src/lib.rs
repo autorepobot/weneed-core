@@ -38,6 +38,7 @@ const OK: Code = 0;
 const PENDING: Code = 1;
 const ALREADY_STOPPING: Code = 2;
 const BACKPRESSURE: Code = 3;
+const SESSION_RECORDS_DISABLED: Code = 4;
 const INVALID_ARGUMENT: Code = -1;
 const UNKNOWN_HANDLE: Code = -2;
 const BAD_STATE: Code = -3;
@@ -229,7 +230,7 @@ fn create_instance(
     Ok(generation)
 }
 
-/// Creates a prepared Core and writes its handle on success.
+/// Creates a prepared Core with detailed session recording disabled.
 ///
 /// # Safety
 /// A non-null `out` must point to properly aligned storage writable for one
@@ -246,6 +247,24 @@ pub unsafe extern "C" fn weneed_core_create(
     context: *mut c_void,
     out: *mut u64,
 ) -> Code {
+    // SAFETY: The pointer and callback contracts are identical.
+    unsafe { weneed_core_create_with_session_capacity(socks_port, 0, callback, context, out) }
+}
+
+/// Prepares a SOCKS frontend with a bounded session FIFO. Zero disables
+/// recording. Values above 4096 return `INVALID_ARGUMENT`.
+///
+/// # Safety
+/// The callback, context and output requirements are those of
+/// [`weneed_core_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn weneed_core_create_with_session_capacity(
+    socks_port: u16,
+    session_capacity: u32,
+    callback: Option<SocketPolicy>,
+    context: *mut c_void,
+    out: *mut u64,
+) -> Code {
     // SAFETY: Caller's `weneed_core_create` contract guarantees `out`, when non-null,
     // points to aligned, exclusively writable storage for one `u64`.
     unsafe {
@@ -254,7 +273,7 @@ pub unsafe extern "C" fn weneed_core_create(
                 return Err(INVALID_ARGUMENT);
             }
             create_instance(callback, context, |generation, policy| {
-                Instance::prepare_socks(generation, socks_port, policy)
+                Instance::prepare_socks(generation, socks_port, session_capacity, policy)
             })
         })
     }
@@ -301,7 +320,7 @@ unsafe fn native_document(
 }
 
 /// Prepares native socket inbounds from a UTF-8 document. The document may
-/// supply one SOCKS inbound, DNS listeners, or both.
+/// supply one SOCKS inbound, DNS listeners, or both. Recording is disabled.
 ///
 /// # Safety
 /// The caller provides `length` readable bytes at `json`, stable through
@@ -311,6 +330,25 @@ unsafe fn native_document(
 pub unsafe extern "C" fn weneed_core_create_json(
     json: *const u8,
     length: usize,
+    callback: Option<SocketPolicy>,
+    context: *mut c_void,
+    out: *mut u64,
+) -> Code {
+    // SAFETY: The document, output and callback contracts are identical.
+    unsafe { weneed_core_create_json_with_session_capacity(json, length, 0, callback, context, out) }
+}
+
+/// Prepares a native socket frontend with a bounded session FIFO.
+/// A DNS-only instance never produces SOCKS session records.
+///
+/// # Safety
+/// All document, output and callback requirements are those of
+/// [`weneed_core_create_json`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn weneed_core_create_json_with_session_capacity(
+    json: *const u8,
+    length: usize,
+    session_capacity: u32,
     callback: Option<SocketPolicy>,
     context: *mut c_void,
     out: *mut u64,
@@ -326,7 +364,7 @@ pub unsafe extern "C" fn weneed_core_create_json(
             }
             let config = native_document(json, length)?;
             create_instance(callback, context, |generation, policy| {
-                Instance::prepare_native_sockets(generation, config, policy)
+                Instance::prepare_native_sockets(generation, config, session_capacity, policy)
             })
         })
     }
@@ -595,7 +633,9 @@ pub unsafe extern "C" fn weneed_core_wait_stopped(
     }
 }
 
-/// Takes a session record and writes it on success.
+/// Pops the oldest completed session directly from the Core FIFO. Returns
+/// `SESSION_RECORDS_DISABLED` when off, `PENDING` when empty, or `BAD_STATE` on a
+/// packet frontend. Only a successful pop writes to the output.
 ///
 /// # Safety
 /// A non-null `out` must point to properly aligned storage writable for one
@@ -748,6 +788,40 @@ mod ffi_boundary_tests {
         _sock: usize,
     ) -> i32 {
         0
+    }
+
+    #[test]
+    fn session_reads_distinguish_disabled_empty_and_invalid_capacity() {
+        let mut handle = u64::MAX;
+        let mut output = std::mem::MaybeUninit::<Session>::uninit();
+        // SAFETY: All outputs are aligned and exclusive. The callback is
+        // static and none of these prepared instances starts a listener.
+        unsafe {
+            assert_eq!(
+                weneed_core_create_with_session_capacity(
+                    1080, 4097, Some(allow_all), std::ptr::null_mut(), &raw mut handle,
+                ),
+                INVALID_ARGUMENT
+            );
+            assert_eq!(handle, u64::MAX);
+            assert_eq!(
+                weneed_core_create(1080, Some(allow_all), std::ptr::null_mut(), &raw mut handle),
+                OK
+            );
+            assert_eq!(
+                weneed_core_take_session(handle, output.as_mut_ptr()),
+                SESSION_RECORDS_DISABLED
+            );
+            assert_eq!(weneed_core_release(handle), OK);
+            assert_eq!(
+                weneed_core_create_with_session_capacity(
+                    1080, 3, Some(allow_all), std::ptr::null_mut(), &raw mut handle,
+                ),
+                OK
+            );
+            assert_eq!(weneed_core_take_session(handle, output.as_mut_ptr()), PENDING);
+            assert_eq!(weneed_core_release(handle), OK);
+        }
     }
 
     #[test]
