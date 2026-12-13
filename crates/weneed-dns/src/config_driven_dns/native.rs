@@ -1572,7 +1572,6 @@ impl NativeExecutor {
                 effective_client_subnet: effective_subnet,
                 policy,
             },
-            &self.counters,
             move |deadline, cancellation| async move {
                 let mut req_owned = req_owned;
                 req_owned.deadline = deadline;
@@ -1642,7 +1641,6 @@ impl NativeExecutor {
                 effective_client_subnet: None,
                 policy,
             },
-            &self.counters,
             move |deadline, cancellation| async move {
                 let mut req_owned = req_owned;
                 req_owned.deadline = deadline;
@@ -1709,7 +1707,6 @@ impl NativeExecutor {
                 effective_client_subnet: effective_subnet,
                 policy,
             },
-            &self.counters,
             move |deadline, cancellation| async move {
                 let mut req_owned = req_owned;
                 req_owned.deadline = deadline;
@@ -1798,7 +1795,6 @@ impl NativeExecutor {
                 effective_client_subnet: None,
                 policy,
             },
-            &self.counters,
             move |deadline, cancellation| async move {
                 let mut req_owned = req_owned;
                 req_owned.deadline = deadline;

@@ -823,7 +823,6 @@ pub(super) async fn execute_dynamic_with_cache<F, Fut>(
     identity: DynamicResolverIdentity<'_>,
     request: &native::NativeRequest,
     params: DynamicQueryParams,
-    counters: &Arc<SharedCounters>,
     query_fn: F,
 ) -> LookupOutcome
 where
@@ -868,7 +867,8 @@ where
         && !request.force_refresh
         && let Some((cached_key, entry)) = view.answer_cache.entry(&key, now, allow_optimistic)
     {
-        saturating_increment(&counters.cache_hits);
+        // The owner counts the cache action only after successful delivery.
+        // A cancelled or discarded lookup must leave the hit counter untouched.
         let mut outcome = record_cache_hit(cached_key.clone(), entry);
         let needs_optimistic_refresh = allow_optimistic
             && matches!(

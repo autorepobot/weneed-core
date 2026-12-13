@@ -762,6 +762,147 @@ fn hosts_qtype_cname_synthesizes_cname_nodata_and_upstream_hop() {
     parts.owner.finish().unwrap();
 }
 
+fn neighbor_plan(optimistic: bool) -> PreparedDnsPlan {
+    let mut cfg = json!({
+        "general": {"schema": {"major": 1, "minor": 0}},
+        "inbound": dummy_inbound_json(),
+        "outbound": [{"tag": "direct", "protocol": "direct"}],
+        "dns": {
+            "resolvers": [
+                {"tag": "sys", "type": "system", "settings": {"neighborDomain": "home.lan", "nativeCacheSecs": 15}}
+            ],
+            "final": "sys"
+        },
+        "route": {"final": "direct"}
+    });
+    if optimistic {
+        cfg["dns"]["cache"] = json!({
+            "enabled": true,
+            "optimistic": {"enabled": true, "staleTtlSecs": 60},
+        });
+    }
+    let plan = parse_native_config_json(&cfg.to_string()).unwrap();
+    plan.dns()
+        .unwrap()
+        .native()
+        .unwrap()
+        .shared_route_env()
+        .neighbor_resolver()
+        .inject_static_entry(
+            "192.168.50.25".parse().unwrap(),
+            Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            Some("nas".to_owned()),
+        );
+
+    prepare_dns_plan_with_remote_and_quic(plan.dns(), plan.quic()).unwrap()
+}
+
+#[tokio::test]
+async fn dynamic_cache_counts_each_published_action_once() {
+    let counters = Arc::new(SharedCounters::default());
+    let mut owner = OwnerState::new(neighbor_plan(true), Arc::clone(&counters));
+    let (_tx, cancellation) = watch::channel(false);
+    let lookup = |owner: &OwnerState| {
+        owner.lookup_native(
+            owner.plan.native.as_deref().unwrap(),
+            native::NativeLookupCall {
+                domain: "nas.home.lan",
+                query: ResolveQuery::IPV4,
+                route: LookupRoute::default(),
+                deadline: Instant::now() + Duration::from_secs(5),
+                resolver_scope: None,
+                cancellation: cancellation.clone(),
+            },
+        )
+    };
+    let cold = lookup(&owner).await;
+    let addresses = cold.result.unwrap();
+    assert_eq!(addresses, ["192.168.50.25".parse::<IpAddr>().unwrap()]);
+    owner.apply_cache_actions(cold.cache_actions, &counters);
+    assert_eq!(owner.cache.entries.len(), 1);
+    assert_eq!(counters.snapshot().cache_hits(), 0);
+
+    let warm = lookup(&owner).await;
+    assert_eq!(warm.result.unwrap(), addresses);
+    assert!(matches!(
+        warm.cache_actions.as_slice(),
+        [CacheAction::Hit(_)]
+    ));
+    assert_eq!(counters.snapshot().cache_hits(), 0);
+    owner.apply_cache_actions(warm.cache_actions, &counters);
+    assert_eq!(counters.snapshot().cache_hits(), 1);
+
+    // Seed a cached NXDOMAIN without issuing another upstream request.
+    let entry = Arc::make_mut(&mut owner.cache)
+        .entries
+        .values_mut()
+        .next()
+        .unwrap();
+    entry.result = Err(LookupFailure::ResponseCode(3));
+    let negative = lookup(&owner).await;
+    assert_eq!(negative.result, Err(LookupFailure::ResponseCode(3)));
+    assert!(matches!(
+        negative.cache_actions.as_slice(),
+        [CacheAction::HitNegative(_)]
+    ));
+    assert_eq!(counters.snapshot().cache_hits(), 1);
+    owner.apply_cache_actions(negative.cache_actions, &counters);
+    assert_eq!(counters.snapshot().cache_hits(), 2);
+
+    // Expire only the cached answer. The stale reply schedules one refresh.
+    let entry = Arc::make_mut(&mut owner.cache)
+        .entries
+        .values_mut()
+        .next()
+        .unwrap();
+    entry.result = Ok(addresses.clone().into_boxed_slice());
+    entry.expires = Instant::now();
+    let stale = lookup(&owner).await;
+    assert_eq!(stale.result.unwrap(), addresses);
+    assert!(matches!(
+        stale.cache_actions.as_slice(),
+        [CacheAction::Refresh(_)]
+    ));
+    assert_eq!(counters.snapshot().cache_hits(), 2);
+    owner.apply_cache_actions(stale.cache_actions, &counters);
+    assert_eq!(counters.snapshot().cache_hits(), 3);
+    assert_eq!(owner.pending_refreshes.len(), 1);
+    assert_eq!(counters.snapshot().udp_queries(), 0);
+}
+
+#[test]
+fn dynamic_cache_cancelled_before_publication_does_not_count_a_hit() {
+    let parts = spawn_configured_network(&neighbor_plan(true)).unwrap();
+    let domain = "nas.home.lan";
+    assert_eq!(
+        parts
+            .resolver
+            .lookup(&DomainName::new(domain).unwrap(), ResolveQuery::IPV4)
+            .unwrap(),
+        ["192.168.50.25".parse::<IpAddr>().unwrap()]
+    );
+    let (notify, reached) = std_mpsc::sync_channel(1);
+    let (release, resume) = std_mpsc::sync_channel(1);
+    *lock_recover(&parts.resolver.shared.publication_test_hook) =
+        Some(Arc::new(PublicationTestHook {
+            reached: notify,
+            release: Mutex::new(resume),
+        }));
+    let resolver = parts.resolver.clone();
+    let lookup = thread::spawn(move || {
+        resolver.lookup(&DomainName::new(domain).unwrap(), ResolveQuery::IPV4)
+    });
+    reached.recv_timeout(Duration::from_secs(3)).unwrap();
+    parts.owner.cancel();
+    release.send(()).unwrap();
+    assert!(lookup.join().unwrap().is_err());
+    let report = parts.owner.finish().unwrap();
+    assert_eq!(report.cache_inserts(), 1);
+    assert_eq!(report.cache_hits(), 0);
+    assert_eq!(report.lookups_succeeded(), 1);
+    assert_eq!(report.udp_queries(), 0);
+}
+
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -782,29 +923,7 @@ fn mdns_arpa_domain_and_neighbor_domain_plus_in_flight_loop() {
     });
     let system_override = SystemOverrideGuard::install(upstream.addr);
 
-    let cfg = json!({
-        "general": {"schema": {"major": 1, "minor": 0}},
-        "inbound": dummy_inbound_json(),
-        "outbound": [{"tag": "direct", "protocol": "direct"}],
-        "dns": {
-            "resolvers": [
-                {"tag": "sys", "type": "system", "settings": {"neighborDomain": "home.lan", "nativeCacheSecs": 15}}
-            ],
-            "final": "sys"
-        },
-        "route": {"final": "direct"}
-    });
-    let plan = parse_native_config_json(&cfg.to_string()).unwrap();
-    plan.dns().unwrap().native().unwrap()
-        .shared_route_env()
-        .neighbor_resolver()
-        .inject_static_entry(
-            "192.168.50.25".parse().unwrap(),
-            Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
-            Some("nas".to_owned()),
-        );
-
-    let prepared = prepare_dns_plan_with_remote_and_quic(plan.dns(), plan.quic()).unwrap();
+    let prepared = neighbor_plan(false);
     let (auth, platform) = permissive_authority_and_platform();
     let parts = spawn_configured_network_with_platform(&prepared, platform).unwrap();
     let cancel = CancellationToken::new();
@@ -828,8 +947,7 @@ fn mdns_arpa_domain_and_neighbor_domain_plus_in_flight_loop() {
     let counts = upstream.finish();
     assert_eq!(counts, (1, 1), "unexpected upstream traffic: {report:?}");
     assert_eq!(report.udp_queries(), cold.udp_queries(), "{report:?}");
-    // The dynamic lookup and owner publication both account for a cache hit.
-    assert!(report.cache_hits() > cold.cache_hits(), "{report:?}");
+    assert_eq!(report.cache_hits(), cold.cache_hits() + 1, "{report:?}");
 
     // 3. 1-hop in-flight 4-tuple self-loop detection & SERVFAIL wire synthesis.
     let reg = Arc::new(loop_guard::LocalDnsIngressRegistry::empty());
