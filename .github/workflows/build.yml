@@ -255,7 +255,7 @@ jobs:
           - {runner: ubuntu-26.04, arch: x86, target: i686-unknown-linux-musl, alpine: i586-alpine-linux-musl, machine: '80386'}
           - {runner: ubuntu-26.04-arm, arch: armv7, target: armv7-unknown-linux-musleabihf, alpine: armv7-alpine-linux-musleabihf, machine: ARM}
           - {runner: ubuntu-26.04, arch: ppc64le, target: powerpc64le-unknown-linux-musl, alpine: powerpc64le-alpine-linux-musl, machine: PowerPC64}
-          - {runner: [self-hosted, milkv-pioneer], arch: riscv64, target: riscv64gc-unknown-linux-musl, alpine: riscv64-alpine-linux-musl, machine: RISC-V}
+          - {runner: ubuntu-26.04, arch: riscv64, target: riscv64gc-unknown-linux-musl, alpine: riscv64-alpine-linux-musl, machine: RISC-V}
           - {runner: ubuntu-26.04, arch: loongarch64, target: loongarch64-unknown-linux-musl, alpine: loongarch64-alpine-linux-musl, machine: LoongArch}
           - {runner: ubuntu-26.04, arch: s390x, target: s390x-unknown-linux-musl, alpine: s390x-alpine-linux-musl, machine: 'S/390'}
     env:
@@ -270,26 +270,11 @@ jobs:
       - name: Build in Alpine 3.25 (native or cross)
         shell: bash
         run: |
-          docker_env=(
-            -e RUST_VERSION -e TARGET -e ARCH -e ALPINE_TARGET -e MACHINE
-            -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL
-            -e CARGO_PROFILE_TEST_DEBUG -e CARGO_TERM_COLOR
-          )
-          run_alpine() {
-            if [[ "$ARCH" == riscv64 ]]; then
-              # Cloud-V's Docker daemon may not share the runner workspace.
-              cid=$(docker run -d -w /src "${docker_env[@]}" alpine:3.25 sleep infinity)
-              trap 'docker rm -f "$cid" >/dev/null' EXIT
-              docker cp "$PWD/." "$cid:/src/"
-              docker exec -i "$cid" sh -se
-              docker cp "$cid:/src/Weneed-Core-$TARGET.tar.gz" "$PWD/"
-            else
-              docker run --rm -i -v "$PWD:/src" -w /src \
-                "${docker_env[@]}" alpine:3.25 sh -se
-            fi
-          }
-          run_alpine <<'BUILD'
-          test -f Cargo.toml
+          docker run --rm -i -v "$PWD:/src" -w /src \
+            -e RUST_VERSION -e TARGET -e ARCH -e ALPINE_TARGET -e MACHINE \
+            -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
+            -e CARGO_PROFILE_TEST_DEBUG -e CARGO_TERM_COLOR \
+            alpine:3.25 sh -se <<'BUILD'
           apk add --no-cache "rust~$RUST_VERSION" "cargo~$RUST_VERSION" \
             build-base cmake ninja clang clang-dev llvm pkgconf perl python3 binutils linux-headers tar
           test "$(rustc --version | awk '{print $2}')" = "$RUST_VERSION"
