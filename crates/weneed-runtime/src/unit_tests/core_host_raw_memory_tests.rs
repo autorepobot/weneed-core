@@ -121,6 +121,45 @@ fn record(id: usize) -> CoreNativeRawSocksSessionRecord {
 }
 
 #[test]
+fn writer_capture_preserves_submission_without_copying_disabled_session_details() {
+    for limit in [0, 1] {
+        let observer = observer_for_capacity(limit, 0);
+        let id = observer.session_admitted();
+        let facts = observer.registry.get(id).unwrap();
+        let admitted = Instant::now();
+        let delay = Duration::from_millis(7);
+        let submitted = admitted + delay;
+        facts.update(|io| {
+            io.first_payload_write_at = Some(submitted);
+            io.negotiated_alpn_escaped = Some("h2".to_owned());
+            io.matched_asn = Some("AS64512".to_owned());
+        });
+        let mut value = record(id);
+        let report = &mut value.report;
+        assert_eq!(
+            report.capture_writer_facts(&facts, admitted),
+            Some(submitted)
+        );
+        assert_eq!(report.timings.first_upload_submitted, Some(delay));
+        if limit == 0 {
+            assert!(report.io.negotiated_alpn_escaped.is_none());
+            assert!(report.io.matched_asn.is_none());
+        } else {
+            assert_eq!(report.io, facts.snapshot());
+        }
+        assert_eq!(
+            facts.inspect_io(|io| io.matched_asn.clone()).as_deref(),
+            Some("AS64512")
+        );
+        observer.record(value);
+        observer.handshake_released();
+        observer.session_finished_id(id);
+        assert_eq!(observer.snapshot().reports_completed, 1);
+        assert_eq!(observer.drain_sessions().len(), limit);
+    }
+}
+
+#[test]
 fn disabled_and_overflowing_queues_keep_identical_terminal_facts() {
     use crate::{
         GrpcRequestEnd, GrpcResponseCompletion, VlessRawEncryptionHandshake, VlessRawFailure,

@@ -31,7 +31,9 @@ use crate::socks_async_session::{
     AsyncSocksSessionObserver, AsyncSocksSessionTimings,
 };
 use crate::vless_raw_io::{RawReader, RawWriter, VlessRawUploadEnd};
-use crate::vless_raw_state::{VlessRawFailure, VlessRawFailureKind, VlessRawIoSnapshot};
+use crate::vless_raw_state::{
+    RawSessionFacts, VlessRawFailure, VlessRawFailureKind, VlessRawIoSnapshot,
+};
 use crate::{SocksRelayDirection, SocksSessionError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,6 +76,25 @@ impl AsyncRawSocksSessionReport {
                 self.protocol_session_id_omitted = true;
             }
         }
+    }
+
+    /// Observe first submission even when the host does not retain individual
+    /// session reports. Avoid cloning route and transport strings in that case.
+    pub fn capture_writer_facts(
+        &mut self,
+        facts: &RawSessionFacts,
+        admitted_at: Instant,
+    ) -> Option<Instant> {
+        let submitted = if facts.report_details {
+            self.io = facts.snapshot();
+            self.io.first_payload_write_at
+        } else {
+            facts.inspect_io(|io| io.first_payload_write_at)
+        };
+        if let Some(at) = submitted {
+            self.timings.first_upload_submitted = Some(at.saturating_duration_since(admitted_at));
+        }
+        submitted
     }
 
     /// Retain the business outcome even when the caller does not need an I/O snapshot.
@@ -198,11 +219,7 @@ impl NativeFrontendReport for AsyncRawSocksSessionReport {
 }
 impl CaptureNativeWrite<RawWriter> for AsyncRawSocksSessionReport {
     fn capture_write(&mut self, writer: &RawWriter, admitted_at: Instant) -> Option<Instant> {
-        self.io = writer.facts().snapshot();
-        if let Some(at) = self.io.first_payload_write_at {
-            self.timings.first_upload_submitted = Some(at.saturating_duration_since(admitted_at));
-        }
-        self.io.first_payload_write_at
+        self.capture_writer_facts(writer.facts(), admitted_at)
     }
 }
 impl StreamingRelayReport<RawWriter> for AsyncRawSocksSessionReport {
@@ -447,7 +464,9 @@ impl RawUploadReady {
         };
         match self {
             Self::Vless(ready) => {
-                report.record_xhttp_id(ready.writer.session_id());
+                if ready.writer.facts().report_details {
+                    report.record_xhttp_id(ready.writer.session_id());
+                }
                 let serve = serve_stream_ready_with_policy_dyn(
                     client,
                     ready.reader,

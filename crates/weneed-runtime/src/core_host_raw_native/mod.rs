@@ -400,7 +400,8 @@ impl NativeFrontendAccounting for CoreNativeRawSocksObserver {
             s.sockets += 1;
             s.tasks_started += 1;
         });
-        self.registry.insert(id);
+        self.registry
+            .insert_with_report_details(id, self.record_capacity != 0);
         id
     }
     fn handshake_released(&self) {

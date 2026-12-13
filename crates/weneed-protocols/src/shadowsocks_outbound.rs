@@ -486,11 +486,7 @@ impl CaptureNativeWrite<ShadowsocksClientStreamWriter> for AsyncRawSocksSessionR
         writer: &ShadowsocksClientStreamWriter,
         admitted_at: Instant,
     ) -> Option<Instant> {
-        self.io = writer.facts.snapshot();
-        if let Some(at) = self.io.first_payload_write_at {
-            self.timings.first_upload_submitted = Some(at.saturating_duration_since(admitted_at));
-        }
-        self.io.first_payload_write_at
+        self.capture_writer_facts(&writer.facts, admitted_at)
     }
 }
 

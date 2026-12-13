@@ -865,12 +865,7 @@ impl CaptureNativeWrite<ProxyStreamWriter> for AsyncRawSocksSessionReport {
         match writer {
             ProxyStreamWriter::Raw(inner) => self.capture_write(inner.as_ref(), admitted_at),
             ProxyStreamWriter::H2(h2_writer) => {
-                self.io = h2_writer.facts.snapshot();
-                if let Some(at) = self.io.first_payload_write_at {
-                    self.timings.first_upload_submitted =
-                        Some(at.saturating_duration_since(admitted_at));
-                }
-                self.io.first_payload_write_at
+                self.capture_writer_facts(&h2_writer.facts, admitted_at)
             }
         }
     }

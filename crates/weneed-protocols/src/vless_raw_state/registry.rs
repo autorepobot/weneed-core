@@ -20,6 +20,9 @@ pub trait RawNetworkCancellationProbe: Send + Sync {
 
 pub struct RawSessionFacts {
     pub cancellation: CancellationToken,
+    // Live session facts are always available to accounting and lifecycle
+    // observers. This flag only governs copies for a detailed report.
+    pub(crate) report_details: bool,
     #[cfg(feature = "tun-tcp")]
     network_cancellation: Mutex<Option<Arc<dyn RawNetworkCancellationProbe>>>,
     #[cfg(feature = "tun-tcp")]
@@ -37,6 +40,7 @@ impl RawSessionFacts {
     pub fn new() -> Self {
         Self {
             cancellation: CancellationToken::new(),
+            report_details: true,
             #[cfg(feature = "tun-tcp")]
             network_cancellation: Mutex::new(None),
             #[cfg(feature = "tun-tcp")]
@@ -155,11 +159,23 @@ impl RawRegistry {
     /// # Panics
     /// Panics if `id` is already present in this registry.
     pub fn insert(&self, id: usize) {
+        self.insert_with_report_details(id, true);
+    }
+
+    /// Register a session and specify whether its writer should copy owned
+    /// diagnostic fields into the terminal report.
+    ///
+    /// # Panics
+    /// Panics if this session ID is already registered.
+    pub fn insert_with_report_details(&self, id: usize, report_details: bool) {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let facts = RawSessionFacts::new();
+        let facts = RawSessionFacts {
+            report_details,
+            ..RawSessionFacts::new()
+        };
         #[cfg(feature = "experimental-vision-observation")]
         let facts = {
             self.session_registered.store(true, Ordering::Release);

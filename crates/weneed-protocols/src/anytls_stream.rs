@@ -351,11 +351,7 @@ impl CaptureNativeWrite<AnyTlsStreamWriter> for AsyncRawSocksSessionReport {
         writer: &AnyTlsStreamWriter,
         admitted_at: Instant,
     ) -> Option<Instant> {
-        self.io = writer.control.facts.snapshot();
-        if let Some(at) = self.io.first_payload_write_at {
-            self.timings.first_upload_submitted = Some(at.saturating_duration_since(admitted_at));
-        }
-        self.io.first_payload_write_at
+        self.capture_writer_facts(&writer.control.facts, admitted_at)
     }
 }
 
