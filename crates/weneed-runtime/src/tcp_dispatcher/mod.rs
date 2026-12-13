@@ -523,22 +523,6 @@ where
         self
     }
 
-    pub(crate) fn policy_enforcer(&self) -> Option<&Arc<crate::PolicyEnforcer>> {
-        self.policy_enforcer.as_ref()
-    }
-
-    pub(crate) fn inbound_policy_meta(&self, inbound_tag: Option<&str>) -> (Option<&str>, Option<u64>) {
-        inbound_tag
-            .and_then(|tag| self.inbound_policy_meta.get(tag))
-            .map_or((None, None), |(p, hs)| (p.as_deref(), *hs))
-    }
-
-    pub(crate) fn outbound_policy_name(&self, outbound_index: Option<usize>) -> Option<&str> {
-        outbound_index
-            .and_then(|idx| self.outbound_policy_meta.get(idx))
-            .and_then(|(p, _, _)| p.as_deref())
-    }
-
     fn outbound_connect_deadline(&self, outbound_index: usize, deadline: Instant) -> Instant {
         let Some(enforcer) = &self.policy_enforcer else {
             return deadline;
@@ -560,15 +544,6 @@ where
         groups: Option<Arc<crate::OutboundGroupRegistry>>,
     ) -> Self {
         self.groups = groups;
-        self
-    }
-
-    pub(crate) fn resolver_clone(&self) -> SharedResolver<R> {
-        self.resolver.clone()
-    }
-
-    pub(crate) fn with_stream_budget(mut self, streams: StreamBudget) -> Self {
-        self.streams = streams;
         self
     }
 

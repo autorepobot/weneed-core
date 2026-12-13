@@ -18,8 +18,8 @@ use super::plan_prepare::{
     NativeNoDnsResolver, select_ws_execution, validate_core_topology,
 };
 use super::plan_raw_and_dispatch::{
-    ConfiguredCoreNetworkStarter, CorePlanInputs, DeferredConfiguredResolver,
-    NoopCoreNetworkStarter, prepare_configured_vless_server_core_plan, prepare_core_plan,
+    ConfiguredCoreNetworkStarter, InboundlessCorePlanInputs, DeferredConfiguredResolver,
+    NoopCoreNetworkStarter, prepare_configured_vless_server_core_plan, prepare_inboundless_core_plan,
     prepare_native_raw_core_plan, prepare_native_vless_server_core_plan,
 };
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -47,7 +47,7 @@ use super::tun_plans::prepare_linux_tun_plan;
 use super::tun_plans::prepare_windows_tun_plan;
 use super::{
     CoreLifecycleState, CorePrepareError, CoreSocksExecutionMode, PreparedCorePlan,
-    pending_network_authority, prepare_socks_socket_budget,
+    pending_network_authority, prepare_outbound_socket_budget,
 };
 
 fn bind_cert_manager_network(
@@ -64,16 +64,21 @@ fn bind_cert_manager_network(
         })
 }
 
-fn prepare_configured_sync_plan<S>(
+fn needs_proxy_runtime(config: &CoreConfigPlan) -> bool {
+    !config.inbounds().is_empty() || !config.endpoints().is_empty()
+        || config.outbounds().iter().any(|outbound| !matches!(outbound.protocol(),
+            weneed_config_adapter::OutboundProtocolPlan::Freedom(_)
+                | weneed_config_adapter::OutboundProtocolPlan::Blackhole
+                | weneed_config_adapter::OutboundProtocolPlan::Group(_)))
+}
+
+fn prepare_configured_inboundless_plan(
     config: CoreConfigPlan,
-    selector: S,
     platform: PlatformNetwork,
     policy: CoreHostPolicy,
     vless_client: Option<CoreVlessClientConfig>,
     cert_manager: &mut crate::cert_manager::PreparedCertificateManager,
 ) -> Result<PreparedCorePlan, CorePrepareError>
-where
-    S: AddressSelector + Send + Sync + 'static,
 {
     validate_core_topology(&config, policy)?;
     let mut prepared_dns = prepare_dns_plan_with_remote_and_quic_limits(
@@ -111,14 +116,11 @@ where
         &platform,
         policy,
     )?;
-    prepare_core_plan(CorePlanInputs {
+    prepare_inboundless_core_plan(InboundlessCorePlanInputs {
         config,
-        resolver,
-        selector,
         platform,
         policy,
         vless_client,
-        resolver_cancellation_bound,
         network_starter: Box::new(starter),
         dns_slot: Some(resolver_slot),
     })
@@ -163,7 +165,7 @@ impl<R, S> CoreInstanceBuilder<R, S> {
             platform,
             policy,
             vless_client: None,
-            socks_execution_mode: CoreSocksExecutionMode::Sync,
+            socks_execution_mode: CoreSocksExecutionMode::NativeVlessRawExperimental,
             network_notifications: None,
             #[cfg(all(windows, feature = "tun-tcp"))]
             windows_tun: None,
@@ -497,9 +499,9 @@ where
             return Err(CorePrepareError::ConfiguredDnsOwnerRequired);
         }
         let socks_execution_mode = select_ws_execution(&config, socks_execution_mode, policy)?;
-        let platform = prepare_socks_socket_budget(&config, platform, socks_execution_mode)?;
+        let platform = prepare_outbound_socket_budget(&config, platform);
         bind_cert_manager_network(cert_manager, &config, &platform, vless_client.as_ref(), None)?;
-        if socks_execution_mode == CoreSocksExecutionMode::NativeVlessRawExperimental {
+        if socks_execution_mode == CoreSocksExecutionMode::NativeVlessRawExperimental && needs_proxy_runtime(&config) {
             return prepare_native_raw_core_plan(
                 config,
                 resolver,
@@ -527,14 +529,11 @@ where
         if prepared_dns.is_explicit_effective() {
             return Err(CorePrepareError::ConfiguredDnsOwnerRequired);
         }
-        prepare_core_plan(CorePlanInputs {
+        prepare_inboundless_core_plan(InboundlessCorePlanInputs {
             config,
-            resolver,
-            selector,
             platform,
             policy,
             vless_client,
-            resolver_cancellation_bound: policy.resolver_cancellation_bound(),
             network_starter: Box::new(NoopCoreNetworkStarter),
             dns_slot: None,
         })
@@ -638,7 +637,7 @@ impl<S> ConfiguredCoreInstanceBuilder<S> {
             platform,
             policy,
             vless_client: None,
-            socks_execution_mode: CoreSocksExecutionMode::Sync,
+            socks_execution_mode: CoreSocksExecutionMode::NativeVlessRawExperimental,
             network_notifications: None,
             #[cfg(all(windows, feature = "tun-tcp"))]
             windows_tun: None,
@@ -834,8 +833,8 @@ where
         } = self;
         let policy = policy.with_config_limits(&config);
         let socks_execution_mode = select_ws_execution(&config, socks_execution_mode, policy)?;
-        let platform = prepare_socks_socket_budget(&config, platform, socks_execution_mode)?;
-        if socks_execution_mode == CoreSocksExecutionMode::NativeVlessRawExperimental {
+        let platform = prepare_outbound_socket_budget(&config, platform);
+        if socks_execution_mode == CoreSocksExecutionMode::NativeVlessRawExperimental && needs_proxy_runtime(&config) {
             #[cfg(feature = "experimental-vless-raw-async")]
             return prepare_configured_raw_core_plan(
                 config,
@@ -873,7 +872,7 @@ where
                 Some(cert_manager),
             );
         }
-        prepare_configured_sync_plan(config, selector, platform, policy, vless_client, cert_manager)
+        prepare_configured_inboundless_plan(config, platform, policy, vless_client, cert_manager)
     }
 
     #[cfg(all(

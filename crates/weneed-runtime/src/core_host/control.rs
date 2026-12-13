@@ -4,7 +4,7 @@
 #[cfg(feature = "experimental-vless-raw-async")]
 use super::{CoreLifecycleState, CoreNativeRawSocksSnapshot, RawServerAsyncSnapshot};
 use super::{
-    Arc, CoreRunReport, CoreShared, CoreSocksExecutionMode, CoreStatus, CoreWaitError, SocketAddr,
+    Arc, CoreRunReport, CoreShared, CoreStatus, CoreWaitError, SocketAddr,
     fmt, lock_recover,
 };
 
@@ -130,34 +130,6 @@ impl CoreControl {
             .as_ref()
             .map(crate::NetworkMonitorObserver::status)
     }
-
-
-    /// Numeric observation of the original Sync listener. Weak numeric storage
-    /// retains no listener, dispatcher, endpoint, socket, thread, or runtime.
-    /// None means no matching Sync listener is available, never zero activity.
-    #[must_use]
-    pub fn sync_socks_listener_snapshot(
-        &self,
-        inbound_index: usize,
-    ) -> Option<crate::SocksListenerReport> {
-        if self.shared.socks_execution_mode != CoreSocksExecutionMode::Sync {
-            return None;
-        }
-        let state = lock_recover(&self.shared.state);
-        if let Some(report) = &state.report {
-            return report
-                .listeners()
-                .iter()
-                .find(|entry| entry.inbound_index() == inbound_index)
-                .map(|entry| entry.report().report());
-        }
-        state
-            .sync_listener_observers
-            .iter()
-            .find(|(index, _)| *index == inbound_index)
-            .and_then(|(_, observer)| observer.snapshot())
-    }
-
 
     /// Set the sticky cancellation bit without waiting for owner cleanup.
     pub fn request_shutdown(&self) {

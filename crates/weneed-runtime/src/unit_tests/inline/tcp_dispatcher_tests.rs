@@ -405,9 +405,9 @@ fn single_stack_ip_strategy_rejects_mismatched_dns_family_pool() {
     }
 }
 
+#[cfg(feature = "experimental-vless-raw-async")]
 #[test]
-fn tcp_dispatcher_bind_wait_timeout_honors_global_inbound_and_user_profiles() {
-    use crate::socks_session::SocksSessionDispatcher as _;
+fn native_bind_wait_timeout_honors_global_inbound_and_user_profiles() {
 
     let plan = weneed_config_adapter::parse_native_config_json(
         r#"{
@@ -442,20 +442,15 @@ fn tcp_dispatcher_bind_wait_timeout_honors_global_inbound_and_user_profiles() {
     )
     .unwrap();
     let net_platform = platform(PlatformNetworkCoverage::all());
-    let enforcer = Arc::new(crate::PolicyEnforcer::new(
-        plan.connection_policy().clone(),
-        Arc::new(crate::ntp_sync::NtpClock::new(false)),
-    ));
-    let dispatcher = TcpDispatcher::from_plans(
-        plan.outbounds(),
-        plan.routing(),
-        NeverResolver,
-        FirstAddress,
-        net_platform,
-        Duration::from_millis(10),
-    )
-    .unwrap()
-    .with_policy_enforcer(&plan, enforcer);
+    let poll = Duration::from_millis(10);
+    let deadline = Duration::from_secs(2);
+    let handshake = crate::SocksHandshakePolicy::new(deadline, poll).unwrap();
+    let session = crate::SocksSessionPolicy::new(handshake, deadline, poll).unwrap();
+    let listener = crate::SocksListenerPolicy::new(4, 4, poll, deadline, session).unwrap();
+    let policy = crate::CoreHostPolicy::new(2, listener, poll, poll, deadline).unwrap();
+    let dispatcher = crate::tcp_outbound::raw::prepare(
+        &plan, NeverResolver, FirstAddress, net_platform, policy, None, None,
+    ).unwrap().dispatcher;
 
     assert_eq!(
         dispatcher.bind_wait_timeout(Some("in_default"), None),

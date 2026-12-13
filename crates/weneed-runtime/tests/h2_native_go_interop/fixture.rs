@@ -230,7 +230,7 @@ pub(crate) fn registered_peer(peer: Peer) -> Result<(PathBuf, String), String> {
     Ok((binary, actual_hash))
 }
 
-fn start_sync_core(
+fn start_default_core(
     mode: &str,
     server_address: SocketAddr,
 ) -> Result<(CoreInstance, SocketAddr), String> {
@@ -298,7 +298,7 @@ fn validate_native_core_report(
     };
     if report.socks_execution_mode() != runtime_api::CoreSocksExecutionMode::NativeVlessRawExperimental
         || !report.is_clean() || !native.clean || !native.resource_cleanup_clean
-        || !report.listeners().is_empty() || report.dispatcher().established() != 1
+        || report.dispatcher().established() != 1
         || snapshot != native.snapshot || snapshot.accepted != 1 || snapshot.reports_completed != 1
         || snapshot.tasks_started != 1 || snapshot.tasks_finished != 1 || snapshot.tasks_joined != 1
         || snapshot.records_dropped != 0 || snapshot.blocked != 0 || snapshot.address_rejected != 0
@@ -372,13 +372,13 @@ pub(super) fn run(peer: Peer, mode: &str) -> Result<(), String> {
     if !matches!(mode, "stream-one" | "stream-up") {
         return Err("fixture only covers streaming gaps".to_owned());
     }
-    run_selected(peer, mode, Execution::Sync)
+    run_selected(peer, mode, Execution::Default)
 }
 
 #[cfg(feature = "transport-xhttp")]
 #[derive(Clone, Copy)]
 enum Execution {
-    Sync,
+    Default,
     Native,
 }
 
@@ -386,19 +386,19 @@ enum Execution {
 impl Execution {
     fn label(self) -> &'static str {
         match self {
-            Self::Sync => "default-tokio",
+            Self::Default => "default-tokio",
             Self::Native => "native-raw",
         }
     }
     fn prefix(self) -> &'static str {
         match self {
-            Self::Sync => "sync",
+            Self::Default => "sync",
             Self::Native => "native",
         }
     }
     fn output_root(self) -> &'static str {
         match self {
-            Self::Sync => "WENEED_H2_GO_SYNC_DIR",
+            Self::Default => "WENEED_H2_GO_SYNC_DIR",
             Self::Native => "WENEED_H2_GO_NATIVE_DIR",
         }
     }
@@ -476,7 +476,7 @@ fn selected_core_fields(
     dir: &Path,
 ) -> Result<String, String> {
     match execution {
-        Execution::Sync => {
+        Execution::Default => {
             validate_core_report(core_report)?;
             Ok(String::new())
         }
@@ -557,13 +557,13 @@ fn run_selected(peer: Peer, mode: &str, execution: Execution) -> Result<(), Stri
     )?;
     wait_for_server_ready(server_address, &mut server)?;
     let (core, socks_address) = match execution {
-        Execution::Sync => start_sync_core(mode, server_address)?,
+        Execution::Default => start_default_core(mode, server_address)?,
         Execution::Native => start_native_core(mode, server_address)?,
     };
     let native_control = matches!(execution, Execution::Native).then(|| core.control());
     event(&events, started, &format!("{prefix}_core_started"))?;
     let exchange_result = match execution {
-        Execution::Sync => exchange(socks_address, target_address, &events, started),
+        Execution::Default => exchange(socks_address, target_address, &events, started),
         Execution::Native => exchange_mode(
             socks_address,
             target_address,

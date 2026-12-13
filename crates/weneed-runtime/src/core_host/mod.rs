@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use weneed_config_adapter::{CoreConfigPlan, OutboundProtocolPlan};
+use weneed_config_adapter::CoreConfigPlan;
 use weneed_reality_server_flight::CancellationToken;
 #[cfg(all(feature = "tun-tcp", any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")))]
 use weneed_routing_core::{AddressSelector, Resolver};
@@ -35,11 +35,9 @@ use crate::core_host_raw_server::{CoreVlessServerPrepareError, VlessServerCoreSe
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::raw_server_async_observe::RawServerAsyncSnapshot;
 use crate::{
-    BoundSocksListener, ConfigDrivenDnsCapabilityError, ConfiguredNetworkOwnerFailure,
+    ConfigDrivenDnsCapabilityError, ConfiguredNetworkOwnerFailure,
     ConfiguredNetworkReport, ConfiguredNetworkSpawnError, PlatformNetwork, PlatformNetworkError,
-    PlatformNetworkReport, SocksListenerBindError, SocksListenerBuildError, SocksListenerPolicy,
-    SocksListenerRunReport, SocksListenerService, SocksListenerStartError,
-    SocksListenerTermination, SocksSessionDispatcher, TcpDispatchError, TcpDispatcherBuildError,
+    PlatformNetworkReport, TcpDispatchError,
     TcpDispatcherReport,
 };
 
@@ -48,16 +46,13 @@ pub use weneed_protocols::policy_types::{
 };
 const MAX_CORE_CLEANUP_FAILURES: usize = MAX_CORE_INBOUNDS * 3 + 1;
 
-/// Explicit SOCKS client execution policy for one Core generation.
-/// Enabling a Cargo feature does not change the default policy.
+/// Execution policy for one Core generation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CoreSocksExecutionMode {
-    /// Use the established synchronous `CoreHost` listener and relay owners.
+    /// Run proxy inbounds on the shared Tokio runtime.
     #[default]
-    Sync,
-    /// Explicit raw/TCP byte streams on a fixed shared runtime; no Sync fallback.
     NativeVlessRawExperimental,
-    /// Explicit config-driven VLESS raw/TCP server inbound; no Sync fallback.
+    /// Explicit config-driven VLESS server inbound.
     NativeVlessRawServerExperimental,
 }
 
@@ -83,7 +78,6 @@ pub enum CoreLifecycleState {
 /// Side-effect-free Core preparation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CorePrepareError {
-    OutboundSocketBudget { path: &'static str, reason: &'static str },
     NativeRawSocksFeatureUnavailable,
     /// Trojan only executes on the shared native raw client owner.
     TrojanExecutionModeConflict,
@@ -168,15 +162,6 @@ pub enum CorePrepareError {
     ConfiguredDnsCancellationExceedsListener,
     /// One required configured-DNS socket purpose is not covered.
     ConfiguredDnsPlatformCoverage(PlatformNetworkError),
-    /// One inbound cannot become a strict SOCKS listener.
-    Listener(SocksListenerBuildError),
-    /// Two listeners would bind the same exact socket address.
-    DuplicateListenerAddress {
-        first_index: usize,
-        duplicate_index: usize,
-    },
-    /// Outbound tags, route references, features, or coverage are invalid.
-    Dispatcher(TcpDispatcherBuildError),
     /// Remote or local auto-reload rule-set preparation failed.
     RuleSets(crate::RuleSetStartupError),
 }
@@ -205,7 +190,6 @@ impl fmt::Display for CorePrepareError {
     )]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::OutboundSocketBudget { path, reason } => write!(formatter, "{path} {reason}"),
             Self::NativeRawSocksFeatureUnavailable => {
                 formatter.write_str("native raw SOCKS requires experimental-vless-raw-async")
             }
@@ -348,15 +332,6 @@ impl fmt::Display for CorePrepareError {
                 formatter.write_str("configured DNS cancellation exceeds listener shutdown")
             }
             Self::ConfiguredDnsPlatformCoverage(error) => error.fmt(formatter),
-            Self::Listener(error) => error.fmt(formatter),
-            Self::DuplicateListenerAddress {
-                first_index,
-                duplicate_index,
-            } => write!(
-                formatter,
-                "inbounds {first_index} and {duplicate_index} have duplicate listener addresses"
-            ),
-            Self::Dispatcher(error) => error.fmt(formatter),
             Self::RuleSets(error) => write!(formatter, "Core rule-set preparation failed: {error}"),
         }
     }
@@ -365,7 +340,6 @@ impl fmt::Display for CorePrepareError {
 impl Error for CorePrepareError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::OutboundSocketBudget { .. } => None,
             #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeRawSocks(error) => Some(error),
             #[cfg(feature = "experimental-vless-raw-async")]
@@ -375,8 +349,6 @@ impl Error for CorePrepareError {
             Self::TlsTrust(error) => Some(error),
             Self::ApiTls(error) => Some(error),
             Self::ConfiguredDnsPlatformCoverage(error) => Some(error),
-            Self::Listener(error) => Some(error),
-            Self::Dispatcher(error) => Some(error),
             Self::RuleSets(error) => Some(error),
             #[cfg(all(windows, feature = "tun-tcp"))]
             Self::WindowsTun(_) => None,
@@ -429,8 +401,7 @@ impl Error for CorePrepareError {
             | Self::DuplicateInboundTag { .. }
             | Self::ConfiguredDnsOwnerRequired
             | Self::ConfiguredDnsNotEffective
-            | Self::ConfiguredDnsCancellationExceedsListener
-            | Self::DuplicateListenerAddress { .. } => None,
+            | Self::ConfiguredDnsCancellationExceedsListener => None,
         }
     }
 }
@@ -449,34 +420,6 @@ pub(crate) fn prepare_outbound_socket_budget(
     }
     let budgets = crate::connection_budget::current_or_new_resource_budgets(config);
     platform.with_outbound_socket_budget(Arc::clone(&budgets.outbound_sockets))
-}
-
-fn outbound_socket_budget_error(reason: &'static str) -> CorePrepareError {
-    CorePrepareError::OutboundSocketBudget { path: "$.general.limits.maxOutboundConnections", reason }
-}
-
-fn prepare_socks_socket_budget(
-    config: &CoreConfigPlan, platform: PlatformNetwork, execution: CoreSocksExecutionMode,
-) -> Result<PlatformNetwork, CorePrepareError> {
-    if config.max_outbound_connections() != 0
-        && !matches!(
-            execution,
-            CoreSocksExecutionMode::NativeVlessRawExperimental
-                | CoreSocksExecutionMode::NativeVlessRawServerExperimental
-        )
-        && !(execution == CoreSocksExecutionMode::Sync && config.outbounds().iter().all(|outbound| {
-            matches!(
-                outbound.protocol(),
-                OutboundProtocolPlan::Freedom(_)
-                    | OutboundProtocolPlan::Blackhole
-                    | OutboundProtocolPlan::Group(_)
-                    | OutboundProtocolPlan::VlessReverse(_)
-            )
-        }))
-    {
-        return Err(outbound_socket_budget_error("requires a frontend that tracks physical sockets"));
-    }
-    Ok(prepare_outbound_socket_budget(config, platform))
 }
 
 fn pending_network_authority() -> crate::NetworkAuthority {
@@ -513,19 +456,19 @@ pub use instance_and_owned::CoreInstance;
 pub(crate) use instance_and_owned::CoreOwned;
 pub use prepared_plan::PreparedCorePlan;
 pub use reports::{
-    CoreCleanupFailure, CoreListenerRunReport, CoreRunReport, CoreRuntimeFailure, CoreStartError,
+    CoreCleanupFailure, CoreRunReport, CoreRuntimeFailure, CoreStartError,
     CoreStartFailure, CoreStatus, CoreVlessEndpointStartFailure, CoreWaitError, DrainOutcome,
 };
 #[cfg(test)]
 use plan_prepare::select_ws_execution;
 #[cfg(all(test, feature = "experimental-vless-raw-async"))]
 use plan_raw_and_dispatch::EmptyCoreDispatcherReportSource;
-use plan_raw_and_dispatch::{DispatcherReportSource, PreparedCoreListener};
+use plan_raw_and_dispatch::DispatcherReportSource;
 use shared::{CoreShared, lock_recover, wait_recover};
 #[cfg(test)]
 use supervisor::fail_start;
 use supervisor::{
-    CoreStartGate, CoreSupervisorSpawner, CoreSupervisorTask, classify_listener_cleanup,
+    CoreStartGate, CoreSupervisorSpawner, CoreSupervisorTask,
     push_cleanup_failure,
     run_supervisor_contained,
 };

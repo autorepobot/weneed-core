@@ -26,7 +26,7 @@ use crate::vless_raw_state::{RawCounters, RawRegistry};
 use crate::vmess_raw_native::VmessRawPrepareError;
 use crate::ws_resolution::WsPhysicalResolution;
 use crate::{
-    CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork, SocksListenerBuildError,
+    CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork,
     TcpDispatcherBuildError,
 };
 
@@ -67,7 +67,6 @@ pub enum CoreNativeRawSocksPrepareError {
         count: usize,
         limit: usize,
     },
-    Listener(SocksListenerBuildError),
     Dispatcher(TcpDispatcherBuildError),
     Endpoint(VlessRawPrepareError),
     VmessEndpoint(VmessRawPrepareError),

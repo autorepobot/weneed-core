@@ -243,7 +243,7 @@ fn start_core(cfg_json: &str, dir: &Path, establishment_secs: u64) -> CoreInstan
         PlatformNetworkCoverage::all(),
     );
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy(establishment_secs))
-        .with_socks_execution_mode(CoreSocksExecutionMode::Sync)
+        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap()
         .start()

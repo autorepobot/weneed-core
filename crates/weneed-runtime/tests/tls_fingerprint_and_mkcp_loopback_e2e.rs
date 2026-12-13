@@ -198,7 +198,7 @@ fn start_core(cfg_json: &str, dir: &Path) -> CoreInstance {
     let policy = test_policy();
     let client_cfg = CoreVlessClientConfig::standard(None).unwrap();
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, policy)
-        .with_socks_execution_mode(CoreSocksExecutionMode::Sync)
+        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .with_vless_client(client_cfg)
         .prepare()
         .unwrap()

@@ -220,7 +220,7 @@ fn notification_host_registration_initial_query_and_later_bind_failures_rollback
         if failure == 2 {
             assert!(matches!(
                 error.failure(),
-                CoreStartFailure::ListenerBind { .. }
+                CoreStartFailure::NativeRawSocks { .. }
             ));
         } else {
             assert!(matches!(

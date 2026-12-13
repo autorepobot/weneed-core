@@ -266,7 +266,7 @@ fn start_native_core_with_budget(cfg: &Value, dir: &Path, establishment_secs: u6
         PlatformNetworkCoverage::all(),
     );
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy(establishment_secs))
-        .with_socks_execution_mode(CoreSocksExecutionMode::Sync)
+        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap()
         .start()

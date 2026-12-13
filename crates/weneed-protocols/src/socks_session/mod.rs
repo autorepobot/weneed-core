@@ -1,51 +1,104 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(all(test, windows))]
-use std::io;
-#[cfg(all(test, windows))]
-use std::net::TcpStream;
-#[cfg(all(test, windows))]
-use std::sync::OnceLock;
-#[cfg(all(test, windows))]
-use std::sync::atomic::AtomicBool;
-#[cfg(all(test, windows))]
-use std::time::{Duration, Instant};
+use std::error::Error;
+use std::fmt;
+use std::time::Duration;
 
-#[cfg(all(test, windows))]
-use weneed_reality_server_flight::CancellationToken;
-#[cfg(all(test, windows))]
-use weneed_socks_wire::SocksReplyCode;
+use crate::SocksHandshakePolicy;
+pub use weneed_xhttp::socks_types::{SocksRelayDirection, SocksRelayOperation, SocksSessionError};
 
-#[cfg(all(test, windows))]
-use crate::socks_handshake::SocksReplyVersion;
+/// Validated fixed handshake/establishment budgets and relay cancellation poll.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SocksSessionPolicy {
+    handshake: SocksHandshakePolicy,
+    establishment_timeout: Duration,
+    relay_poll_interval: Duration,
+}
 
+impl SocksSessionPolicy {
+    /// Build one non-refreshing connection policy.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an establishment budget shorter than the handshake budget or
+    /// a zero relay cancellation interval.
+    pub fn new(
+        handshake: SocksHandshakePolicy,
+        establishment_timeout: Duration,
+        relay_poll_interval: Duration,
+    ) -> Result<Self, SocksSessionPolicyError> {
+        if establishment_timeout < handshake.timeout() {
+            return Err(SocksSessionPolicyError::EstablishmentShorterThanHandshake);
+        }
+        if relay_poll_interval.is_zero() {
+            return Err(SocksSessionPolicyError::ZeroRelayPollInterval);
+        }
+        Ok(Self {
+            handshake,
+            establishment_timeout,
+            relay_poll_interval,
+        })
+    }
 
-#[path = "../socks_relay_io.rs"]
-mod relay_io;
+    /// Return the independently validated SOCKS handshake policy.
+    #[must_use]
+    pub const fn handshake(self) -> SocksHandshakePolicy {
+        self.handshake
+    }
 
-pub use weneed_xhttp::socks_types::{
-    SocksRelayDirection, SocksRelayOperation, SocksReplyPrimaryFailure, SocksSessionError,
-    SocksSessionTermination,
-};
+    /// Return the total admission-to-outbound/reply budget.
+    #[must_use]
+    pub const fn establishment_timeout(self) -> Duration {
+        self.establishment_timeout
+    }
 
-mod relay;
-mod reply_abort;
-mod session;
+    /// Return the relay poll interval. Windows client I/O requests software
+    /// waits of this length; scheduling can delay their return.
+    #[must_use]
+    pub const fn relay_poll_interval(self) -> Duration {
+        self.relay_poll_interval
+    }
+}
 
-#[cfg(all(test, windows))]
-use reply_abort::{FlowControl, write_windows_connect_reply};
+/// Invalid SOCKS session policy categories.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SocksSessionPolicyError {
+    /// The outer establishment budget could expire during a legal handshake.
+    EstablishmentShorterThanHandshake,
+    /// An established relay could not observe cancellation.
+    ZeroRelayPollInterval,
+}
 
-pub use session::{SocksRelayIoStage, SocksRelayIoFact, SocksSessionPolicy, SocksSessionPolicyError, SocksSessionDispatcher, serve_socks_session, SocksSessionObservedResult, serve_socks_session_observed, serve_socks_session_observed_with_timings};
-pub use reply_abort::{write_initial_payload_bytes, InitialPayloadControl, RelayAbort};
-#[cfg(any(test, feature = "test-support"))]
-pub use relay::relay_terminal_diagnostic;
-pub use relay::{RelayDirectionOutcome, SocksRelayDirectionProgress, SocksRelayProgress, run_scoped_relay_pair, classify_relay_half_close_error, relay_read_error_outcome, classify_relay_outcomes};
+impl fmt::Display for SocksSessionPolicyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::EstablishmentShorterThanHandshake => {
+                "SOCKS establishment timeout is shorter than its handshake timeout"
+            }
+            Self::ZeroRelayPollInterval => "SOCKS relay poll interval must be nonzero",
+        })
+    }
+}
 
-#[cfg(all(test, windows))]
-#[path = "../unit_tests/socks_windows_frontend_reply_controls.rs"]
-mod windows_frontend_reply_controls;
+impl Error for SocksSessionPolicyError {}
 
-#[cfg(all(test, windows))]
-#[path = "../unit_tests/socks_relay_source_controls.rs"]
-mod relay_source_controls;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const TEST_POLL: Duration = Duration::from_millis(10);
+    const TEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn session_policy_rejects_refreshable_or_unobservable_lifetimes() {
+        let handshake = SocksHandshakePolicy::new(Duration::from_secs(2), TEST_POLL).unwrap();
+        assert_eq!(
+            SocksSessionPolicy::new(handshake, Duration::from_secs(1), TEST_POLL).unwrap_err(),
+            SocksSessionPolicyError::EstablishmentShorterThanHandshake
+        );
+        assert_eq!(
+            SocksSessionPolicy::new(handshake, TEST_TIMEOUT, Duration::ZERO).unwrap_err(),
+            SocksSessionPolicyError::ZeroRelayPollInterval
+        );
+    }
+}

@@ -4,10 +4,7 @@
 
 #![cfg(feature = "experimental-vless-raw-async")]
 
-//! Standalone SOCKS inbound regression tests:
-//! Standalone native `socks` inbounds that use `BIND`, `acceptProxyProtocol`, multi-port,
-//! wildcard listen, `hostSelection`, or non-default `socketOptions` must promote to
-//! `NativeVlessRawExperimental` instead of silently degrading into legacy `Sync` mode.
+//! Plain and advanced standalone SOCKS listeners share the native runtime.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -296,7 +293,7 @@ fn standalone_native_socks_multi_port_promotes_and_serves_all_ports() {
 }
 
 #[test]
-fn standalone_native_socks_wildcard_socket_options_and_host_selection_promote_while_plain_sync_preserved() {
+fn standalone_socks_plain_wildcard_socket_options_and_host_selection_share_native_runtime() {
     // 1. Wildcard listen address ("0.0.0.0")
     let p_any = free_tcp_port();
     let cfg_any = json!({
@@ -372,7 +369,7 @@ fn standalone_native_socks_wildcard_socket_options_and_host_selection_promote_wh
         CoreSocksExecutionMode::NativeVlessRawExperimental
     );
 
-    // 4. Negative/baseline: plain single-port loopback SOCKS without async-only features stays Sync
+    // Plain single-port loopback SOCKS uses the same owner.
     let p_plain = free_tcp_port();
     let cfg_plain = json!({
         "inbound": [{
@@ -394,6 +391,6 @@ fn standalone_native_socks_wildcard_socket_options_and_host_selection_promote_wh
     .unwrap();
     assert_eq!(
         prep_plain.status().socks_execution_mode(),
-        CoreSocksExecutionMode::Sync
+        CoreSocksExecutionMode::NativeVlessRawExperimental
     );
 }

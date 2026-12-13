@@ -151,7 +151,7 @@ fn start_core(cfg_json: &str, dir: &Path) -> CoreInstance {
         PlatformNetworkCoverage::all(),
     );
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::Sync)
+        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .unwrap()
         .start()

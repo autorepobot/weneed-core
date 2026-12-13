@@ -6,8 +6,7 @@ use super::CoreNativeRawSocksReport;
 use super::{
     Arc, ConfiguredNetworkOwnerFailure, ConfiguredNetworkReport, ConfiguredNetworkSpawnError,
     CoreLifecycleState, CoreSocksExecutionMode, Duration, Error, PlatformNetworkReport,
-    SocksListenerBindError, SocksListenerRunReport, SocksListenerStartError,
-    SocksListenerTermination, TcpDispatchError, TcpDispatcherReport,
+    TcpDispatchError, TcpDispatcherReport,
     fmt, io,
 };
 
@@ -92,16 +91,6 @@ pub enum CoreStartFailure {
     DnsListener { kind: io::ErrorKind },
     /// The one-shot configured resolver slot was already populated.
     ConfiguredResolverInstall,
-    /// Binding one exact prepared listener failed.
-    ListenerBind {
-        inbound_index: usize,
-        source: SocksListenerBindError,
-    },
-    /// Starting one already-bound listener supervisor failed.
-    ListenerStart {
-        inbound_index: usize,
-        source: SocksListenerStartError,
-    },
     /// Constructing one outbound endpoint owner failed before listener bind.
     VlessEndpoint {
         outbound_index: usize,
@@ -200,12 +189,6 @@ impl fmt::Display for CoreStartFailure {
             Self::ConfiguredResolverInstall => {
                 formatter.write_str("Core configured resolver installation failed")
             }
-            Self::ListenerBind { inbound_index, .. } => {
-                write!(formatter, "Core listener {inbound_index} bind failed")
-            }
-            Self::ListenerStart { inbound_index, .. } => {
-                write!(formatter, "Core listener {inbound_index} start failed")
-            }
             Self::VlessEndpoint {
                 outbound_index,
                 failure,
@@ -265,8 +248,6 @@ impl Error for CoreStartFailure {
             Self::ResourceReload { source } => Some(source),
             Self::StateStore { source } => Some(source),
             Self::Api { source } => Some(source),
-            Self::ListenerBind { source, .. } => Some(source),
-            Self::ListenerStart { source, .. } => Some(source),
             #[cfg(feature = "experimental-vless-raw-async")]
             Self::NativeVlessServer { .. } => None,
             #[cfg(all(windows, feature = "tun-tcp"))]
@@ -317,10 +298,6 @@ pub enum CoreRuntimeFailure {
     /// The FreeBSD TUN owner exited before authoritative Core shutdown.
     #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
     FreeBsdTunExited,
-    /// One listener accept owner exited before Core shutdown was requested.
-    ListenerExited {
-        inbound_index: usize,
-    },
     /// The DNS socket owner exited before Core shutdown was requested.
     DnsListenerExited,
     /// The Core supervisor itself panicked; its ownership guard still cleaned.
@@ -373,24 +350,6 @@ pub enum CoreCleanupFailure {
     /// FreeBSD TUN shutdown panicked while unwinding network recovery.
     #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
     FreeBsdTunShutdownPanicked,
-    /// A listener terminated for a reason other than Core cancellation.
-    ListenerTermination {
-        inbound_index: usize,
-        termination: SocksListenerTermination,
-    },
-    /// A listener reported that its local shutdown bound was exceeded.
-    ListenerShutdownBoundExceeded {
-        inbound_index: usize,
-    },
-    /// One or more connection workers panicked but were still joined.
-    ListenerWorkerPanics {
-        inbound_index: usize,
-        count: usize,
-    },
-    /// Consuming one listener owner panicked; Drop still cancelled and joined it.
-    ListenerShutdownPanicked {
-        inbound_index: usize,
-    },
     /// The configured-network owner did not join normally.
     DnsQuicDrain,
     ConfiguredNetworkOwner {
@@ -398,27 +357,6 @@ pub enum CoreCleanupFailure {
     },
     /// An unexpected Core-supervisor panic crossed its cleanup guard.
     SupervisorPanicked,
-}
-
-/// One indexed listener's joined terminal accounting.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CoreListenerRunReport {
-    pub(super) inbound_index: usize,
-    pub(super) report: SocksListenerRunReport,
-}
-
-impl CoreListenerRunReport {
-    /// Return the original configuration index.
-    #[must_use]
-    pub const fn inbound_index(self) -> usize {
-        self.inbound_index
-    }
-
-    /// Return the complete redacted listener report.
-    #[must_use]
-    pub const fn report(self) -> SocksListenerRunReport {
-        self.report
-    }
 }
 
 /// Immutable cached terminal report returned to every Core waiter.
@@ -430,7 +368,6 @@ pub struct CoreRunReport {
     pub(super) runtime_failure: Option<CoreRuntimeFailure>,
     pub(super) cleanup_failures: Box<[CoreCleanupFailure]>,
     pub(super) cleanup_failures_truncated: bool,
-    pub(super) listeners: Box<[CoreListenerRunReport]>,
     #[cfg(feature = "experimental-vless-raw-async")]
     pub(super) native_raw_socks: Option<CoreNativeRawSocksReport>,
     #[cfg(feature = "experimental-vless-raw-async")]
@@ -477,12 +414,6 @@ impl CoreRunReport {
     #[must_use]
     pub const fn cleanup_failures_truncated(&self) -> bool {
         self.cleanup_failures_truncated
-    }
-
-    /// Return joined listener reports in configuration order.
-    #[must_use]
-    pub fn listeners(&self) -> &[CoreListenerRunReport] {
-        &self.listeners
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]

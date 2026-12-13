@@ -424,28 +424,16 @@ fn finish(args: Args, socks_address: SocketAddr, core: CoreInstance, target: &mu
     let shutdown_elapsed = shutdown_started.elapsed();
     let (core_clean, core_shutdown_us, core_bound_exceeded, listener_line) = match report {
         Ok(report) => {
-            let listener_line = report.listeners().first().map_or_else(
+            let listener_line = report.native_raw_socks().map_or_else(
                 || "listener=missing".to_owned(),
-                |listener| {
-                    let run = listener.report();
-                    let counters = run.report();
+                |run| {
+                    let counters = &run.snapshot;
                     format!(
-                        "termination={:?}|accepted={}|started={}|completed={}|blocked={}|cancelled={}|failed={}|panicked={}|backpressure={}|accept_closed_races={}|peak_pending={}|peak_active={}|remaining_pending={}|remaining_active={}|listener_bound_exceeded={}",
-                        run.termination(),
-                        counters.accepted(),
-                        counters.handshakes_started(),
-                        counters.completed(),
-                        counters.blocked(),
-                        counters.cancelled(),
-                        counters.failed(),
-                        counters.panicked(),
-                        counters.backpressure_events(),
-                        counters.accept_closed_races(),
-                        counters.peak_pending(),
-                        counters.peak_active(),
-                        counters.pending(),
-                        counters.active(),
-                        run.shutdown_bound_exceeded(),
+                        "accepted={}|started={}|completed={}|blocked={}|cancelled={}|failed={}|panicked={}|peak_handshakes={}|peak_active={}|remaining_handshakes={}|remaining_active={}|listener_bound_exceeded={}",
+                        counters.accepted, counters.tasks_started, counters.reports_completed,
+                        counters.blocked, counters.cancelled, counters.session_errors, counters.task_panics,
+                        counters.handshake_peak, counters.active_peak, counters.handshakes, counters.active,
+                        run.shutdown_bound_exceeded,
                     )
                 },
             );

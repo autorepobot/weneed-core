@@ -18,14 +18,13 @@ use crate::core_host_raw_native::PreparedNativeRawCore;
 use crate::core_host_raw_server::PreparedVlessServerCore;
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::TcpDispatchError;
-use crate::{ConfiguredDnsResolver, CoreHostPolicy, PlatformNetwork, SocksSessionDispatcher};
+use crate::{ConfiguredDnsResolver, CoreHostPolicy, PlatformNetwork};
 
-use super::instance_and_owned::{bind_and_start_listeners, spawn_core_supervisor};
+use super::instance_and_owned::spawn_core_supervisor;
 #[cfg(feature = "experimental-vless-raw-async")]
 use super::plan_raw_and_dispatch::NativeRawCoreDispatcherReportSource;
 use super::plan_raw_and_dispatch::{
-    CoreNetworkStarter, DispatcherReportSource, EmptyCoreDispatcherReportSource,
-    NoopCoreNetworkStarter, PreparedCoreListener,
+    CoreNetworkStarter, EmptyCoreDispatcherReportSource, NoopCoreNetworkStarter,
 };
 use super::shared::{CoreShared, StartupTimeoutWatchdog, lock_recover};
 #[cfg(all(test, feature = "experimental-vless-raw-async"))]
@@ -35,19 +34,12 @@ use super::supervisor::{CoreSupervisorSpawner, SystemCoreSupervisorSpawner, fail
 use super::CoreVlessEndpointStartFailure;
 use super::{CoreControl, CoreInstance, CoreOwned, CoreStartError, CoreStartFailure, CoreStatus};
 
-pub(super) struct PreparedSyncListeners {
-    pub(super) listeners: Vec<PreparedCoreListener>,
-    pub(super) dispatcher: Arc<dyn SocksSessionDispatcher>,
-}
-
 /// Pure validated Core plan with one remaining start attempt.
 pub struct PreparedCorePlan {
     pub(super) quic_diagnostics: Vec<(weneed_config_adapter::NativeLogLevel, String)>,
     pub(super) network_notifications: Option<Arc<dyn crate::NetworkChangeSource>>,
-    pub(super) listeners: Option<PreparedSyncListeners>,
     pub(super) local_addrs: Box<[SocketAddr]>,
     pub(super) api_addrs: Box<[SocketAddr]>,
-    pub(super) report_source: Option<Arc<dyn DispatcherReportSource>>,
     pub(super) network_starter: Option<Box<dyn CoreNetworkStarter>>,
     pub(super) rule_sets: Option<crate::rule_set_manager::PreparedRuleSets>,
     pub(super) cert_manager: Option<crate::cert_manager::PreparedCertificateManager>,
@@ -126,10 +118,8 @@ impl PreparedCorePlan {
     ) -> Self {
         Self {
             network_notifications: None,
-            listeners: None,
             local_addrs: Box::new([]),
             api_addrs: Box::new([]),
-            report_source: None,
             network_starter: None,
             rule_sets: None,
             cert_manager: None,
@@ -519,10 +509,10 @@ impl PreparedCorePlan {
         if let Some(freebsd_tun) = self.freebsd_tun.take() {
             return self.start_freebsd_tun_with(*freebsd_tun, spawner, watchdog);
         }
-        self.start_sync_with(spawner, watchdog)
+        self.start_inboundless_with(spawner, watchdog)
     }
 
-    pub(super) fn start_sync_with<SP>(
+    pub(super) fn start_inboundless_with<SP>(
         &mut self,
         spawner: &SP,
         watchdog: &mut StartupTimeoutWatchdog,
@@ -530,11 +520,7 @@ impl PreparedCorePlan {
     where
         SP: CoreSupervisorSpawner,
     {
-        let sync_listeners = self.listeners.take();
-        let report_source = self
-            .report_source
-            .take()
-            .unwrap_or_else(|| Arc::new(EmptyCoreDispatcherReportSource));
+        let report_source = Arc::new(EmptyCoreDispatcherReportSource);
         let network_starter = self
             .network_starter
             .take()
@@ -563,18 +549,6 @@ impl PreparedCorePlan {
             return Err(fail_start(&self.shared, &mut owned, failure));
         }
         if let Err(failure) = self.start_ntp_sync(&mut owned) {
-            return Err(fail_start(&self.shared, &mut owned, failure));
-        }
-        if let Some(sync_listeners) = sync_listeners
-            && !sync_listeners.listeners.is_empty()
-            && let Err(failure) = bind_and_start_listeners(
-                &self.shared,
-                sync_listeners.listeners,
-                &sync_listeners.dispatcher,
-                self.policy.listener(),
-                &mut owned,
-            )
-        {
             return Err(fail_start(&self.shared, &mut owned, failure));
         }
         self.add_dns_listener_addresses(&owned);

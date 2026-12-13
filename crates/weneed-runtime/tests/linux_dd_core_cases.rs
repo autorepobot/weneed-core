@@ -749,9 +749,9 @@ fn clean_report(report: &CoreRunReport) {
 }
 
 #[test]
-fn linux_dd_default_and_explicit_sync_freedom_exact_and_shutdown() {
+fn linux_dd_default_and_explicit_native_freedom_exact_and_shutdown() {
     bounded_case(
-        "linux_dd_default_and_explicit_sync_freedom_exact_and_shutdown",
+        "linux_dd_default_and_explicit_native_freedom_exact_and_shutdown",
         || {
             let directory = case_directory("sync")?;
             let mut outcomes = Vec::new();
@@ -774,32 +774,30 @@ fn linux_dd_default_and_explicit_sync_freedom_exact_and_shutdown() {
                     fixture::policy(),
                 );
                 let builder = if explicit {
-                    builder.with_socks_execution_mode(CoreSocksExecutionMode::Sync)
+                    builder.with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
                 } else {
                     builder
                 };
                 let prepared = builder.prepare().map_err(err)?;
                 assert_eq!(
                     prepared.status().socks_execution_mode(),
-                    CoreSocksExecutionMode::Sync
+                    CoreSocksExecutionMode::NativeVlessRawExperimental
                 );
                 assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
                 let core = prepared.start().map_err(err)?;
                 assert_eq!(
                     core.status().socks_execution_mode(),
-                    CoreSocksExecutionMode::Sync
+                    CoreSocksExecutionMode::NativeVlessRawExperimental
                 );
                 assert_eq!(core.status().state(), CoreLifecycleState::Running);
                 let exchange = directional_exchange(address, false)?;
                 let report = core.shutdown().map_err(err)?;
                 clean_report(&report);
-                assert_eq!(report.socks_execution_mode(), CoreSocksExecutionMode::Sync);
+                assert_eq!(report.socks_execution_mode(), CoreSocksExecutionMode::NativeVlessRawExperimental);
                 assert_eq!(report.dispatcher().established(), 1);
                 assert_eq!(report.dispatcher().failed(), 0);
-                for listener in report.listeners() {
-                    let counters = listener.report().report();
-                    assert_eq!((counters.active(), counters.pending()), (0, 0));
-                }
+                let counters = &report.native_raw_socks().unwrap().snapshot;
+                assert_eq!((counters.active, counters.handshakes), (0, 0));
                 drop(TcpListener::bind(address).map_err(err)?);
                 outcomes.push(json!({"explicit":explicit,"exchange":exchange,"listener_rebound":true,"report":format!("{report:?}")}));
             }

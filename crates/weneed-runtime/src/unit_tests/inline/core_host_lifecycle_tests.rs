@@ -350,7 +350,7 @@ fn vmess_sync_default_selects_native_raw_and_rejects_other_explicit_modes() {
     let listener = "127.0.0.1:1080".parse().unwrap();
     let config = vmess_config(&[listener], &["local"]);
     assert_eq!(
-        select_ws_execution(&config, CoreSocksExecutionMode::Sync, core_policy()).unwrap(),
+        select_ws_execution(&config, CoreSocksExecutionMode::NativeVlessRawExperimental, core_policy()).unwrap(),
         CoreSocksExecutionMode::NativeVlessRawExperimental
     );
     assert_eq!(
@@ -415,7 +415,7 @@ fn prepare_xhttp<R: Resolver + Send + Sync + 'static>(
 }
 
 #[test]
-fn feature_compilation_keeps_the_default_core_mode_synchronous() {
+fn default_core_prepares_native_without_socket_effects() {
     let listener = "127.0.0.1:1080".parse().unwrap();
     let policy = Arc::new(RecordingPolicy::default());
     let platform = PlatformNetwork::new(Arc::clone(&policy), PlatformNetworkCoverage::all());
@@ -430,7 +430,7 @@ fn feature_compilation_keeps_the_default_core_mode_synchronous() {
     .unwrap();
     assert_eq!(
         prepared.status().socks_execution_mode(),
-        CoreSocksExecutionMode::Sync
+        CoreSocksExecutionMode::NativeVlessRawExperimental
     );
     assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
     assert!(
@@ -511,7 +511,7 @@ fn xhttp_without_native_runtime_rejects_both_builders_before_network_effects() {
         FirstAddress, platform.clone(), core_policy(),
     ).prepare().unwrap();
     for plan in [injected, configured] {
-        assert_eq!(plan.status().socks_execution_mode(), CoreSocksExecutionMode::Sync);
+        assert_eq!(plan.status().socks_execution_mode(), CoreSocksExecutionMode::NativeVlessRawExperimental);
         assert_eq!(plan.status().state(), CoreLifecycleState::Prepared);
     }
     assert!(policy.descriptors().is_empty());
@@ -794,7 +794,7 @@ fn normal_finish_and_start_failure_stop_authority_with_external_clones() {
     .unwrap_err();
     assert!(matches!(
         error.failure(),
-        CoreStartFailure::ListenerBind { .. }
+        CoreStartFailure::NativeRawSocks { .. }
     ));
     assert!(failed_authority.snapshot().stopped);
     assert_eq!(
@@ -1075,13 +1075,13 @@ fn preparation_closes_tags_addresses_dns_and_outbounds_without_side_effects() {
 
     assert!(matches!(
         prepare(direct_config(&[first], &["one"]), platform.clone()),
-        Err(CorePrepareError::Dispatcher(
-            super::TcpDispatcherBuildError::PlatformCoverage(
+        Err(CorePrepareError::NativeRawSocks(super::CoreNativeRawSocksPrepareError::Dispatcher(
+            crate::TcpDispatcherBuildError::PlatformCoverage(
                 crate::PlatformNetworkError::UnsupportedPurpose {
                     purpose: PlatformNetworkPurpose::FreedomTcp,
                 }
             )
-        ))
+        )))
     ));
 
     assert!(
@@ -1317,11 +1317,11 @@ fn core_shutdown_cancels_active_configured_dns_before_joining_sessions() {
         "{shutdown_elapsed:?}"
     );
     assert!(!report.shutdown_bound_exceeded(), "{report:?}");
-    let listener = report.listeners()[0].report().report();
-    assert_eq!(listener.cancelled(), 1, "{report:?}");
-    assert_eq!(listener.failed(), 0, "{report:?}");
-    assert_eq!(listener.pending(), 0);
-    assert_eq!(listener.active(), 0);
+    let listener = &report.native_raw_socks().unwrap().snapshot;
+    assert_eq!(listener.cancelled, 1, "{report:?}");
+    assert_eq!(listener.session_errors, 0, "{report:?}");
+    assert_eq!(listener.handshakes, 0);
+    assert_eq!(listener.active, 0);
     let network = report.configured_network().unwrap();
     assert_eq!(network.commands_admitted(), 1);
     assert_eq!(network.cancelled(), 1);
@@ -1501,10 +1501,7 @@ fn configured_dns_owner_rolls_back_after_listener_bind_failure() {
 
     assert!(matches!(
         error.failure(),
-        CoreStartFailure::ListenerBind {
-            inbound_index: 0,
-            source: super::SocksListenerBindError::Bind { .. },
-        }
+        CoreStartFailure::NativeRawSocks { kind: std::io::ErrorKind::AddrInUse }
     ));
     let report = control.wait().unwrap();
     assert!(Arc::ptr_eq(error.report(), &report));
@@ -1512,7 +1509,7 @@ fn configured_dns_owner_rolls_back_after_listener_bind_failure() {
         report.terminal_state(),
         CoreLifecycleState::StartFailedRolledBack
     );
-    assert!(report.listeners().is_empty(), "{report:?}");
+    assert!(!report.native_raw_socks().unwrap().snapshot.listener_alive);
     let network = report.configured_network().unwrap();
     assert_eq!(network.commands_admitted(), 0);
     assert_eq!(network.commands_rejected(), 0);
@@ -1603,7 +1600,7 @@ fn vless_endpoint_rolls_back_when_listener_bind_fails() {
         report.terminal_state(),
         CoreLifecycleState::StartFailedRolledBack
     );
-    assert!(report.listeners().is_empty(), "{report:?}");
+    assert!(!report.native_raw_socks().is_some_and(|r| r.snapshot.listener_alive));
     let raw = report.native_raw_socks().expect("native rollback report");
     assert_eq!(raw.snapshot.accepted, 0);
     assert_eq!(raw.snapshot.active, 0);
@@ -1644,10 +1641,7 @@ fn bind_conflict_rolls_back_every_socket_and_caches_the_start_report() {
     let error = prepared.start().unwrap_err();
     assert!(matches!(
         error.failure(),
-        CoreStartFailure::ListenerBind {
-            inbound_index: 1,
-            source: super::SocksListenerBindError::Bind { .. },
-        }
+        CoreStartFailure::NativeRawSocks { kind: std::io::ErrorKind::AddrInUse }
     ));
     let waited = control.wait().unwrap();
     assert!(Arc::ptr_eq(error.report(), &waited));
@@ -1655,7 +1649,7 @@ fn bind_conflict_rolls_back_every_socket_and_caches_the_start_report() {
         waited.terminal_state(),
         CoreLifecycleState::StartFailedRolledBack
     );
-    assert!(waited.listeners().is_empty(), "{waited:?}");
+    assert!(!waited.native_raw_socks().unwrap().snapshot.listener_alive);
     assert_eq!(waited.platform().sockets_created(), 0);
     assert_eq!(waited.cleanup_failures(), []);
     assert_eq!(
@@ -1687,14 +1681,10 @@ fn supervisor_spawn_failure_joins_started_listener_before_returning() {
     );
     let report = control.wait().unwrap();
     assert!(Arc::ptr_eq(error.report(), &report));
-    assert_eq!(report.listeners().len(), 1);
-    let listener = report.listeners()[0].report();
-    assert_eq!(
-        listener.termination(),
-        super::SocksListenerTermination::ShutdownRequested
-    );
-    assert_eq!(listener.report().pending(), 0);
-    assert_eq!(listener.report().active(), 0);
+    let listener = &report.native_raw_socks().unwrap().snapshot;
+    assert!(!listener.listener_alive);
+    assert_eq!(listener.handshakes, 0);
+    assert_eq!(listener.active, 0);
     assert!(report.cleanup_failures().is_empty(), "{report:?}");
     let rebound = TcpListener::bind(address).unwrap();
     drop(rebound);
@@ -1716,7 +1706,7 @@ fn shutdown_before_start_is_sticky_and_creates_no_listener() {
     assert_eq!(error.failure(), CoreStartFailure::Cancelled);
     let report = control.wait().unwrap();
     assert!(Arc::ptr_eq(error.report(), &report));
-    assert!(report.listeners().is_empty(), "{report:?}");
+    assert!(report.native_raw_socks().is_none());
     let rebound = TcpListener::bind(address).unwrap();
     drop(rebound);
 }
@@ -1746,7 +1736,7 @@ fn shutdown_racing_starting_publishes_then_stops_the_complete_instance() {
     assert!(Arc::ptr_eq(&report, &control_report));
     assert_eq!(report.terminal_state(), CoreLifecycleState::Stopped);
     assert_eq!(report.start_failure(), None);
-    assert_eq!(report.listeners().len(), 1);
+    assert!(!report.native_raw_socks().unwrap().snapshot.listener_alive);
     assert!(report.is_clean());
     drop(TcpListener::bind(address).unwrap());
 }
@@ -1787,8 +1777,7 @@ fn running_owner_drop_requests_shutdown_joins_and_wakes_controls() {
     let second = control.wait().unwrap();
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(first.terminal_state(), CoreLifecycleState::Stopped);
-    assert_eq!(first.listeners().len(), 1);
-    assert_eq!(first.listeners()[0].report().report().active(), 0);
+    assert_eq!(first.native_raw_socks().unwrap().snapshot.active, 0);
     assert!(first.is_clean());
     drop(TcpListener::bind(address).unwrap());
 }
@@ -1835,15 +1824,13 @@ fn two_listeners_publish_together_and_concurrent_waiters_share_one_report() {
         assert!(Arc::ptr_eq(report, &owner_report));
     }
     assert_eq!(owner_report.terminal_state(), CoreLifecycleState::Stopped);
-    assert_eq!(owner_report.listeners().len(), 2);
+    assert_eq!(owner_report.native_raw_socks().unwrap().snapshot.accepted, 2);
     assert_eq!(owner_report.dispatcher().blocked(), 2);
     assert!(owner_report.is_clean());
-    for listener in owner_report.listeners() {
-        let counters = listener.report().report();
-        assert_eq!(counters.blocked(), 1);
-        assert_eq!(counters.pending(), 0);
-        assert_eq!(counters.active(), 0);
-    }
+    let counters = &owner_report.native_raw_socks().unwrap().snapshot;
+    assert_eq!(counters.blocked, 2);
+    assert_eq!(counters.handshakes, 0);
+    assert_eq!(counters.active, 0);
     drop(TcpListener::bind(first).unwrap());
     drop(TcpListener::bind(second).unwrap());
 }

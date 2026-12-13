@@ -222,24 +222,26 @@ fn run_pair(peer_kind: PeerKind, order: Order, repeat: usize) -> Result<(), Stri
     let config = core_config(socks, server);
     let config_hash = redacted_config_sha256(&config);
     drop(reservation);
-    for mode in [
-        CoreSocksExecutionMode::NativeVlessRawExperimental,
-        CoreSocksExecutionMode::Sync,
-    ] {
+    for mode in [Some(CoreSocksExecutionMode::NativeVlessRawExperimental), None] {
         let target = target_for_order(order)?;
         let platform = PlatformNetwork::new(
             Arc::new(AllowAllSocketPolicy),
             PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::VlessRawTcp),
         );
-        let core = CoreInstanceBuilder::new(
+        let builder = CoreInstanceBuilder::new(
             weneed_config_adapter::parse_native_config_json(&config).map_err(display_error)?,
             NeverResolver,
             FirstAddress,
             platform,
             native_core_policy(),
         )
-        .with_vless_client(client_security())
-        .with_socks_execution_mode(mode)
+        .with_vless_client(client_security());
+        let builder = if let Some(mode) = mode {
+            builder.with_socks_execution_mode(mode)
+        } else {
+            builder
+        };
+        let core = builder
         .prepare()
         .map_err(display_error)?
         .start()

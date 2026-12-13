@@ -22,7 +22,7 @@ use weneed_runtime::tun_core::{PreparedTunCore, TunCoreReport, TunTcpConfig};
 use weneed_runtime::{
     AsyncRawSocksSessionTermination, AsyncSocksSessionError, ConfiguredCoreInstanceBuilder,
     CoreControl, CoreHostPolicy, CoreInstanceBuilder, CoreLifecycleState, CoreRunReport,
-    CoreSocksExecutionMode, CoreVlessClientConfig, NetworkAdmissionError, NetworkAuthority,
+    CoreVlessClientConfig, NetworkAdmissionError, NetworkAuthority,
     NetworkPath, NetworkSourceSnapshot, PathId, PlatformNetwork, PlatformNetworkCoverage,
     PlatformNetworkError, PlatformNetworkPurpose, PlatformNetworkReport, PlatformPolicyError,
     PlatformSocketDescriptor, PlatformSocketPolicy, PlatformSocketRef, PreparedCorePlan,
@@ -400,14 +400,8 @@ impl Instance {
             }
             Preparation::Socks => {
                 let socks = !config.inbounds().is_empty();
-                let mode = if socks {
-                    CoreSocksExecutionMode::NativeVlessRawExperimental
-                } else {
-                    CoreSocksExecutionMode::Sync
-                };
                 let plan = if let Some(client) = native_client {
                     ConfiguredCoreInstanceBuilder::new(config, FirstAddress, platform, core_policy)
-                        .with_socks_execution_mode(mode)
                         .with_vless_client(client)
                         .prepare()
                 } else {
@@ -418,7 +412,6 @@ impl Instance {
                         platform,
                         core_policy,
                     )
-                    .with_socks_execution_mode(mode)
                     .prepare()
                 }
                 .map_err(|_| CORE_FAILED)?;

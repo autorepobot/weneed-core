@@ -39,7 +39,7 @@ fn maintainer_trojan_config_selects_its_supported_executor() {
     let policy =
         CoreHostPolicy::new(1, listener, poll, poll, std::time::Duration::from_secs(15))
             .unwrap();
-    let selected = select_ws_execution(&config, CoreSocksExecutionMode::Sync, policy).unwrap();
+    let selected = select_ws_execution(&config, CoreSocksExecutionMode::NativeVlessRawExperimental, policy).unwrap();
     println!("MAINTAINER Trojan default configuration selects {selected:?}");
     let prepared = CoreInstanceBuilder::new(
         config,

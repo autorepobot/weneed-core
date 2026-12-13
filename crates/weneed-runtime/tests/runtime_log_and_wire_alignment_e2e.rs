@@ -58,7 +58,7 @@ fn free_v4_port() -> u16 {
     weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
-fn start_sync_core(cfg_json: &str, dir: &Path) -> weneed_runtime::CoreInstance {
+fn start_default_core(cfg_json: &str, dir: &Path) -> weneed_runtime::CoreInstance {
     let plan = load_core_config_json_at(cfg_json, dir).unwrap();
     let platform = PlatformNetwork::new(
         Arc::new(AllowAllSocketPolicy),
@@ -115,7 +115,7 @@ fn anytls_defaults_to_empty_client_and_http_407_uses_proxy_realm() {
         "route": {"final": "direct"}
     })
     .to_string();
-    let core = start_sync_core(&cfg, &dir.0);
+    let core = start_default_core(&cfg, &dir.0);
 
     for (label, port) in [("http", p_http), ("mixed", p_mixed)] {
         let deadline = Instant::now() + Duration::from_secs(5);

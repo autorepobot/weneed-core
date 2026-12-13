@@ -11,8 +11,7 @@ use crate::{ConfiguredDnsResolver, CoreHostPolicy, CoreVlessClientConfig, Platfo
 use super::plan_raw_and_dispatch::validate_inbound_tags;
 use super::{CorePrepareError, CoreSocksExecutionMode};
 
-/// WS/gRPC and native proxy protocols select their shared implemented executor.
-/// Existing VLESS RAW/XHTTP defaults retain their previous meaning.
+/// Validate protocol feature gates and resource bounds before allocating owners.
 #[allow(
     clippy::too_many_lines,
     reason = "protocol and inbound mode conflicts are checked together before any preparation effects"
@@ -25,27 +24,6 @@ pub(super) fn select_ws_execution(
     if config.tun().is_some() {
         return Err(CorePrepareError::ExternalTunPacketChannelRequired);
     }
-    let has_sni_router = config.is_native()
-        && config
-            .inbounds()
-            .iter()
-            .any(|inbound| inbound.sni_router().is_some());
-    let has_vless_reverse = config.is_native()
-        && (config.inbounds().iter().any(|inbound| {
-            matches!(
-                inbound.protocol(),
-                weneed_config_adapter::InboundProtocolPlan::VlessReverse(_)
-            )
-        }) || config.outbounds().iter().any(|outbound| {
-            matches!(outbound.protocol(), OutboundProtocolPlan::VlessReverse(_))
-        }));
-    let has_cohosted_non_vless = config.is_native()
-        && config.inbounds().iter().any(|inbound| {
-            !matches!(
-                inbound.protocol(),
-                weneed_config_adapter::InboundProtocolPlan::Vless(_)
-            )
-        });
     let inbound_anytls = config.inbounds().iter().any(|inbound| {
         matches!(
             inbound.protocol(),
@@ -83,16 +61,6 @@ pub(super) fn select_ws_execution(
             weneed_config_adapter::OutboundProtocolPlan::Tuic(_)
         )
     });
-    let has_vless_reality_inbound = config.is_native()
-        && config.inbounds().iter().any(|inbound| {
-            inbound.vless().is_some()
-                && inbound.stream().is_some_and(|stream| {
-                    matches!(
-                        stream.security(),
-                        weneed_config_adapter::StreamSecurityPlan::Reality(_)
-                    )
-                })
-        });
     let has_trojan_inbound = config.inbounds().iter().any(|inbound| inbound.trojan().is_some());
     let has_trojan_outbound = config.outbounds().iter().any(|outbound| {
         matches!(
@@ -110,45 +78,6 @@ pub(super) fn select_ws_execution(
             weneed_config_adapter::OutboundProtocolPlan::Shadowsocks(_)
         )
     });
-    let is_vless_d2_featured = |inbound: &weneed_config_adapter::InboundHandlerPlan| {
-        inbound.vless().is_some()
-            && inbound
-                .stream()
-                .is_none_or(|s| s.network() == weneed_config_adapter::StreamNetwork::Tcp)
-            && (inbound.stream().is_some_and(|s| {
-                s.tcp_header().is_some()
-                    || matches!(
-                        s.security(),
-                        weneed_config_adapter::StreamSecurityPlan::Reality(
-                            weneed_config_adapter::RealityPlan::Server(real)
-                        ) if real.target().is_unix()
-                            || real.detour_index().is_some()
-                            || real.domain_resolver().is_some()
-                            || real.proxy_protocol() > 0
-                    )
-            }) || !inbound.unix_listeners().is_empty()
-                || !inbound.host_selections().is_empty()
-                || inbound.detour().is_some()
-                || *inbound.socket_options()
-                    != weneed_config_adapter::InboundSocketOptions::default()
-                || !inbound.additional_tcp_listeners().is_empty())
-    };
-    let has_vless_d2_features = config.is_native()
-        && config.inbounds().iter().any(is_vless_d2_featured);
-    let native_vless_server = config.is_native()
-        && !has_sni_router
-        && !has_vless_reverse
-        && !has_cohosted_non_vless
-        && !has_vless_d2_features
-        && (!outbound_anytls || has_vless_reality_inbound)
-        && (!has_trojan_outbound || has_vless_reality_inbound)
-        && (!has_shadowsocks_outbound || has_vless_reality_inbound)
-        && config.inbounds().iter().any(|inbound| {
-            inbound
-                .vless()
-                .is_some_and(|v| !v.multiplex().is_some_and(|m| m.enabled))
-                && inbound.has_listener()
-        });
     let has_proxy_outbound = config.is_native()
         && ((!config.inbounds().is_empty() && config.outbounds().is_empty())
             || config.outbounds().iter().any(|outbound| match outbound.protocol() {
@@ -159,22 +88,15 @@ pub(super) fn select_ws_execution(
                 _ => false,
             }));
     if has_proxy_outbound
-        && selected != CoreSocksExecutionMode::Sync
         && selected != CoreSocksExecutionMode::NativeVlessRawExperimental
     {
         return Err(CorePrepareError::NativeVlessExecutionModeConflict);
     }
-    let native_vless_client = config.is_native()
-        && config
-            .outbounds()
-            .iter()
-            .any(|outbound| matches!(outbound.protocol(), OutboundProtocolPlan::Vless(_)));
     if inbound_anytls || outbound_anytls {
         if !cfg!(feature = "transport-anytls") {
             return Err(CorePrepareError::AnyTlsFeatureUnavailable);
         }
-        if selected != CoreSocksExecutionMode::Sync
-            && selected != CoreSocksExecutionMode::NativeVlessRawExperimental
+        if selected != CoreSocksExecutionMode::NativeVlessRawExperimental
         {
             return Err(CorePrepareError::AnyTlsExecutionModeConflict);
         }
@@ -183,8 +105,7 @@ pub(super) fn select_ws_execution(
         if !cfg!(feature = "transport-hysteria2") {
             return Err(CorePrepareError::Hysteria2FeatureUnavailable);
         }
-        if selected != CoreSocksExecutionMode::Sync
-            && selected != CoreSocksExecutionMode::NativeVlessRawExperimental
+        if selected != CoreSocksExecutionMode::NativeVlessRawExperimental
         {
             return Err(CorePrepareError::Hysteria2ExecutionModeConflict);
         }
@@ -193,22 +114,19 @@ pub(super) fn select_ws_execution(
         if !cfg!(feature = "transport-tuic") {
             return Err(CorePrepareError::TuicFeatureUnavailable);
         }
-        if selected != CoreSocksExecutionMode::Sync
-            && selected != CoreSocksExecutionMode::NativeVlessRawExperimental
+        if selected != CoreSocksExecutionMode::NativeVlessRawExperimental
         {
             return Err(CorePrepareError::TuicExecutionModeConflict);
         }
     }
     let has_trojan = has_trojan_inbound || has_trojan_outbound;
     if has_trojan
-        && selected != CoreSocksExecutionMode::Sync
         && selected != CoreSocksExecutionMode::NativeVlessRawExperimental
     {
         return Err(CorePrepareError::TrojanExecutionModeConflict);
     }
     let has_shadowsocks = has_shadowsocks_inbound || has_shadowsocks_outbound;
     if has_shadowsocks
-        && selected != CoreSocksExecutionMode::Sync
         && selected != CoreSocksExecutionMode::NativeVlessRawExperimental
     {
         return Err(CorePrepareError::ShadowsocksExecutionModeConflict);
@@ -219,24 +137,14 @@ pub(super) fn select_ws_execution(
             .iter()
             .any(|outbound| matches!(outbound.protocol(), OutboundProtocolPlan::Vmess(_)));
     if has_vmess
-        && selected != CoreSocksExecutionMode::Sync
         && selected != CoreSocksExecutionMode::NativeVlessRawExperimental
     {
         return Err(CorePrepareError::VmessExecutionModeConflict);
     }
-    let is_vless_server_inbound = |inbound: &weneed_config_adapter::InboundHandlerPlan| {
-        !config.is_native() || inbound.vless().is_some()
-    };
     let inbound_grpc = config.inbounds().iter().any(|inbound| {
         inbound
             .stream()
             .is_some_and(|stream| stream.network() == weneed_config_adapter::StreamNetwork::Grpc)
-    });
-    let vless_inbound_grpc = config.inbounds().iter().any(|inbound| {
-        is_vless_server_inbound(inbound)
-            && inbound
-                .stream()
-                .is_some_and(|stream| stream.network() == weneed_config_adapter::StreamNetwork::Grpc)
     });
     let outbound_grpc = config.outbounds().iter().any(|outbound| {
         outbound
@@ -273,12 +181,6 @@ pub(super) fn select_ws_execution(
             .stream()
             .is_some_and(|stream| stream.network() == weneed_config_adapter::StreamNetwork::Ws)
     });
-    let vless_inbound_ws = config.inbounds().iter().any(|inbound| {
-        is_vless_server_inbound(inbound)
-            && inbound
-                .stream()
-                .is_some_and(|stream| stream.network() == weneed_config_adapter::StreamNetwork::Ws)
-    });
     let outbound_ws = config.outbounds().iter().any(|outbound| {
         outbound
             .stream()
@@ -293,10 +195,6 @@ pub(super) fn select_ws_execution(
         .inbounds()
         .iter()
         .any(|inbound| http_upgrade(inbound.stream()));
-    let vless_inbound_http_upgrade = config
-        .inbounds()
-        .iter()
-        .any(|inbound| is_vless_server_inbound(inbound) && http_upgrade(inbound.stream()));
     let outbound_http_upgrade = config
         .outbounds()
         .iter()
@@ -308,12 +206,6 @@ pub(super) fn select_ws_execution(
         inbound
             .stream()
             .is_some_and(|stream| stream.network().is_legacy_http())
-    });
-    let vless_inbound_http = config.inbounds().iter().any(|inbound| {
-        is_vless_server_inbound(inbound)
-            && inbound
-                .stream()
-                .is_some_and(|stream| stream.network().is_legacy_http())
     });
     let outbound_http = config.outbounds().iter().any(|outbound| {
         outbound
@@ -328,13 +220,6 @@ pub(super) fn select_ws_execution(
             .stream()
             .and_then(weneed_config_adapter::StreamPlan::mkcp)
             .is_some()
-    });
-    let vless_inbound_mkcp = config.inbounds().iter().any(|inbound| {
-        is_vless_server_inbound(inbound)
-            && inbound
-                .stream()
-                .and_then(weneed_config_adapter::StreamPlan::mkcp)
-                .is_some()
     });
     let outbound_mkcp = config.outbounds().iter().any(|outbound| {
         outbound
@@ -351,27 +236,11 @@ pub(super) fn select_ws_execution(
             .stream()
             .is_some_and(|stream| stream.xhttp().is_some())
     });
-    let vless_xhttp_inbound = config.inbounds().iter().any(|inbound| {
-        is_vless_server_inbound(inbound)
-            && inbound
-                .stream()
-                .is_some_and(|stream| stream.xhttp().is_some())
-    });
     if has_xhttp_inbound && !cfg!(feature = "transport-xhttp") {
         return Err(CorePrepareError::XhttpInboundFeatureUnavailable);
     }
-    #[cfg(feature = "transport-xhttp-h3")]
-    let outbound_xhttp_h3 = config.outbounds().iter().any(|outbound| {
-        outbound.stream().is_some_and(crate::xhttp_h3_outbound::is_h3)
-    });
-    #[cfg(not(feature = "transport-xhttp-h3"))]
-    let outbound_xhttp_h3 = false;
     let inbound_quic_transport = config.inbounds().iter().any(|inbound| {
         inbound.stream().and_then(weneed_config_adapter::StreamPlan::quic).is_some()
-    });
-    let vless_inbound_quic = config.inbounds().iter().any(|inbound| {
-        is_vless_server_inbound(inbound)
-            && inbound.stream().and_then(weneed_config_adapter::StreamPlan::quic).is_some()
     });
     let outbound_quic_transport = config.outbounds().iter().any(|outbound| {
         outbound.stream().and_then(weneed_config_adapter::StreamPlan::quic).is_some()
@@ -383,138 +252,13 @@ pub(super) fn select_ws_execution(
     if (inbound_ws || outbound_ws) && !cfg!(feature = "transport-ws") {
         return Err(CorePrepareError::WebSocketFeatureUnavailable);
     }
-    let vless_server = native_vless_server
-        || (config.is_native() && config.inbounds().iter().any(|ib| ib.vless().is_some()))
-        || vless_inbound_ws
-        || vless_inbound_grpc
-        || vless_inbound_http_upgrade
-        || vless_inbound_http
-        || vless_inbound_mkcp
-        || vless_xhttp_inbound
-        || vless_inbound_quic;
-    let legacy_vless_server = vless_server
-        && (!config.is_native()
-            || selected == CoreSocksExecutionMode::NativeVlessRawServerExperimental);
-    let native_proxy_features = config.is_native()
-        && (has_vless_reverse
-            || !config.endpoints().is_empty()
-            || config.inbounds().iter().any(|inbound| {
-                inbound.http().is_some()
-                    || inbound.vmess().is_some()
-                    || inbound.mixed().is_some()
-                    || inbound.direct().is_some()
-                    || inbound.redirect().is_some()
-                    || inbound.tproxy().is_some()
-                    || inbound.sni_router().is_some()
-                    || is_vless_d2_featured(inbound)
-                    || !inbound.has_listener()
-                    || !inbound.additional_tcp_listeners().is_empty()
-                    || !inbound.additional_udp_listeners().is_empty()
-                    || inbound.vless().is_some_and(|v| {
-                        v.multiplex().is_some_and(|m| m.enabled)
-                    })
-                    || (inbound.socks().is_some()
-                        && (inbound.stream().is_some()
-                            || !inbound.unix_listeners().is_empty()
-                            || !inbound.host_selections().is_empty()
-                            || inbound.detour().is_some()
-                            || *inbound.socket_options()
-                                != weneed_config_adapter::InboundSocketOptions::default()
-                            || matches!(
-                                inbound.listen(),
-                                weneed_config_adapter::InboundListenPlan::Any
-                            )
-                            || matches!(
-                                inbound.listen(),
-                                weneed_config_adapter::InboundListenPlan::Ip(ip)
-                                    if ip.is_unspecified()
-                            )
-                            || inbound.ports().len() != 1
-                            || inbound.ports().first().is_some_and(|p| {
-                                (selected == CoreSocksExecutionMode::Sync && p.from() == 0)
-                                    || p.from() != p.to()
-                            })
-                            || inbound.socks().is_some_and(|s| {
-                                s.connect_reply() == weneed_config_adapter::ConnectReplyMode::OnRoute
-                                    || s.bind().enabled
-                                    || (selected == CoreSocksExecutionMode::Sync && s.udp_relay())
-                            })))
-            }));
-    if !vless_server
-        && !native_vless_client
-        && !outbound_ws
-        && !outbound_grpc
-        && !outbound_http_upgrade
-        && !outbound_http
-        && !outbound_mkcp
-        && !outbound_quic_transport
-        && !outbound_xhttp_h3
+    if selected == CoreSocksExecutionMode::NativeVlessRawServerExperimental
+        && config.outbounds().iter().any(|outbound| matches!(outbound.protocol(), OutboundProtocolPlan::Vless(_)))
+        && config.inbounds().iter().all(|inbound| inbound.vless().is_none())
     {
-        return Ok(if inbound_anytls
-            || outbound_anytls
-            || inbound_hysteria2
-            || outbound_hysteria2
-            || inbound_tuic
-            || outbound_tuic
-            || has_trojan
-            || has_shadowsocks
-            || has_vmess
-            || native_proxy_features
-            || has_proxy_outbound
-        {
-            CoreSocksExecutionMode::NativeVlessRawExperimental
-        } else {
-            selected
-        });
+        return Err(CorePrepareError::NativeVlessExecutionModeConflict);
     }
-    if has_vmess && legacy_vless_server {
-        return Err(CorePrepareError::VmessExecutionModeConflict);
-    }
-    if has_trojan && legacy_vless_server {
-        return Err(CorePrepareError::TrojanExecutionModeConflict);
-    }
-    if has_shadowsocks && legacy_vless_server {
-        return Err(CorePrepareError::ShadowsocksExecutionModeConflict);
-    }
-    if (inbound_anytls || outbound_anytls) && legacy_vless_server {
-        return Err(CorePrepareError::AnyTlsExecutionModeConflict);
-    }
-    if (inbound_hysteria2 || outbound_hysteria2) && legacy_vless_server {
-        return Err(CorePrepareError::Hysteria2ExecutionModeConflict);
-    }
-    if (inbound_tuic || outbound_tuic) && legacy_vless_server {
-        return Err(CorePrepareError::TuicExecutionModeConflict);
-    }
-    let required = if legacy_vless_server {
-        CoreSocksExecutionMode::NativeVlessRawServerExperimental
-    } else {
-        CoreSocksExecutionMode::NativeVlessRawExperimental
-    };
-    if has_vmess && required != CoreSocksExecutionMode::NativeVlessRawExperimental {
-        return Err(CorePrepareError::VmessExecutionModeConflict);
-    }
-    if selected != CoreSocksExecutionMode::Sync && selected != required {
-        return Err(if native_vless_server || native_vless_client {
-            CorePrepareError::NativeVlessExecutionModeConflict
-        } else if has_xhttp_inbound {
-            CorePrepareError::XhttpInboundExecutionModeConflict
-        } else if outbound_xhttp_h3 {
-            CorePrepareError::XhttpH3OutboundExecutionModeConflict
-        } else if inbound_grpc || outbound_grpc {
-            CorePrepareError::GrpcExecutionModeConflict
-        } else if inbound_http_upgrade || outbound_http_upgrade {
-            CorePrepareError::HttpUpgradeExecutionModeConflict
-        } else if inbound_http || outbound_http {
-            CorePrepareError::LegacyHttpExecutionModeConflict
-        } else if has_mkcp {
-            CorePrepareError::MkcpExecutionModeConflict
-        } else if has_quic {
-            CorePrepareError::QuicExecutionModeConflict
-        } else {
-            CorePrepareError::WebSocketExecutionModeConflict
-        });
-    }
-    Ok(required)
+    Ok(selected)
 }
 
 pub(super) fn validate_core_topology(

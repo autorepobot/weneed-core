@@ -1494,11 +1494,7 @@ fn run_case(directory: &Path) -> Result<Value, String> {
                 .with(PlatformNetworkPurpose::FreedomTcp);
             let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), coverage);
             let core_execution = if role == "rust-client" {
-                if execution == "sync" {
-                    CoreSocksExecutionMode::Sync
-                } else {
-                    CoreSocksExecutionMode::NativeVlessRawExperimental
-                }
+                CoreSocksExecutionMode::NativeVlessRawExperimental
             } else {
                 CoreSocksExecutionMode::NativeVlessRawServerExperimental
             };

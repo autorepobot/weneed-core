@@ -435,11 +435,11 @@ pub mod sni_router;
 pub mod socks_async_auth;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod socks_async_session;
-pub mod socks_frontend_io;
 pub mod socks_handshake;
 pub mod socks_listener;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod socks_raw_async_session;
+#[cfg(feature = "experimental-vless-raw-async")]
 mod socks_relay_error_observation;
 pub mod socks_session;
 
@@ -597,31 +597,20 @@ pub use socks_async_session::{
 };
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use socks_async_session::AsyncSocksSessionTimings;
-pub use socks_frontend_io::{
-    SocksFrontendRestoreFailure, SocksFrontendSocketFailure, SocksFrontendSocketOperation,
-};
 pub use socks_handshake::{
     PendingSocksConnect, SocksConnectHost, SocksHandshake, SocksHandshakeError,
     SocksHandshakeIoError, SocksHandshakePolicy, SocksHandshakePolicyError,
-    SocksHandshakePrimaryFailure, SocksHandshakeRejection, SocksHandshakeResponse,
-    SocksHandshakeResponsePhase, SocksHandshakeStep, SocksHandshakeTimeoutOperation,
-    perform_socks_handshake,
+    SocksHandshakeRejection, SocksHandshakeResponse, SocksHandshakeResponsePhase, SocksHandshakeStep,
 };
-pub use socks_listener::{
-    BoundSocksListener, PreparedSocksListener, SocksListenerBindError, SocksListenerBuildError,
-    SocksListenerFailureCategory, SocksListenerPolicy, SocksListenerPolicyError,
-    SocksListenerReport, SocksListenerRunReport, SocksListenerService, SocksListenerStartError,
-    SocksListenerTermination, prepare_socks_listener,
-};
+pub use socks_listener::{SocksListenerPolicy, SocksListenerPolicyError};
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use socks_raw_async_session::{
     AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawAcknowledgement,
     RawSessionFailure,
 };
 pub use socks_session::{
-    SocksRelayDirection, SocksRelayIoFact, SocksRelayIoStage, SocksRelayOperation,
-    SocksReplyPrimaryFailure, SocksSessionDispatcher, SocksSessionError, SocksSessionPolicy,
-    SocksSessionPolicyError, SocksSessionTermination, serve_socks_session,
+    SocksRelayDirection, SocksRelayOperation, SocksSessionError, SocksSessionPolicy,
+    SocksSessionPolicyError,
 };
 pub use stats_hooks::{
     ActiveConnectionCounters, ActiveConnectionGuard, ActiveConnectionSnapshot,
@@ -793,10 +782,6 @@ pub use xhttp_vless_application::{
 #[cfg(any(test, feature = "test-support"))]
 #[path = "unit_tests/network_notification_test_source.rs"]
 pub mod network_notification_test_source;
-
-#[cfg(all(test, windows))]
-#[path = "unit_tests/socks_windows_frontend_test_support.rs"]
-mod socks_windows_frontend_test_support;
 
 // =========================================================================
 // Extracted Standalone Protocol Unit Tests

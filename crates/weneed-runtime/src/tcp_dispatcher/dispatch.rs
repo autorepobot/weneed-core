@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{AddressSelector, Destination, Host, IngressContext, Resolver};
@@ -424,95 +424,4 @@ fn open_active_dispatch_stats(
         g.note_stage("handshake", handshake_detail);
     }
     (guard, kick)
-}
-
-impl<R, S> crate::socks_session::SocksSessionDispatcher for TcpDispatcher<R, S>
-where
-    R: Resolver + Send + Sync,
-    S: AddressSelector + Send + Sync,
-{
-    fn cancellation_bound(&self) -> Option<Duration> {
-        self.cancellation_bound()
-    }
-
-    fn dispatch_socks(
-        &self,
-        pending: PendingSocksConnect,
-        deadline: Instant,
-        cancellation: &CancellationToken,
-    ) -> Result<TcpDispatchOutcome, TcpDispatchError> {
-        self.dispatch(pending, deadline, cancellation)
-    }
-
-    fn dispatch_socks_from(
-        &self,
-        pending: PendingSocksConnect,
-        deadline: Instant,
-        cancellation: &CancellationToken,
-        source: Option<SocketAddr>,
-    ) -> Result<TcpDispatchOutcome, TcpDispatchError> {
-        self.dispatch_from(pending, deadline, cancellation, source)
-    }
-
-    fn ntp_clock(&self) -> Option<Arc<crate::ntp_sync::NtpClock>> {
-        self.policy_enforcer()
-            .map(|enforcer| Arc::clone(enforcer.clock()))
-    }
-
-    fn inbound_handshake_timeout(&self, inbound_tag: Option<&str>) -> Option<Duration> {
-        let enforcer = self.policy_enforcer()?;
-        let (inbound_policy, security_secs) = self.inbound_policy_meta(inbound_tag);
-        Some(
-            enforcer
-                .plan()
-                .inbound_handshake_timeout(inbound_policy, security_secs),
-        )
-    }
-
-    fn admit_socks_policy(
-        &self,
-        inbound_tag: Option<&str>,
-        account: Option<(&str, &weneed_config_adapter::NativeAccountControl)>,
-        client_ip: Option<IpAddr>,
-    ) -> Result<Option<crate::AdmittedPolicySession>, crate::PolicyRejectReason> {
-        let Some(enforcer) = self.policy_enforcer() else {
-            return Ok(None);
-        };
-        let (inbound_policy, _) = self.inbound_policy_meta(inbound_tag);
-        let admitted = enforcer.admit_session(
-            inbound_tag.unwrap_or(""),
-            inbound_policy,
-            account,
-            client_ip,
-        )?;
-        if !crate::connection_policy::check_ip_limit_client_ip(client_ip, Some(&admitted)) {
-            return Err(crate::PolicyRejectReason::IpLimitExceeded);
-        }
-        Ok(Some(admitted))
-    }
-
-    fn effective_stream_timeouts(
-        &self,
-        inbound_tag: Option<&str>,
-        user_policy: Option<&str>,
-        selected_outbound: Option<usize>,
-    ) -> Option<crate::connection_policy::EffectiveStreamTimeouts> {
-        let enforcer = self.policy_enforcer()?;
-        let (inbound_policy, _) = self.inbound_policy_meta(inbound_tag);
-        let outbound_policy = self.outbound_policy_name(selected_outbound);
-        let merged = enforcer.merge_session_policy(inbound_policy, user_policy, outbound_policy);
-        Some(crate::connection_policy::EffectiveStreamTimeouts::from_merged(merged))
-    }
-
-    fn bind_wait_timeout(&self, inbound_tag: Option<&str>, user_policy: Option<&str>) -> Duration {
-        let Some(enforcer) = self.policy_enforcer() else {
-            return Duration::from_secs(60);
-        };
-        let (inbound_policy, _) = self.inbound_policy_meta(inbound_tag);
-        let secs = enforcer
-            .plan()
-            .inbound_values(inbound_policy, user_policy)
-            .bind_wait_timeout_secs;
-        Duration::from_secs(secs)
-    }
 }

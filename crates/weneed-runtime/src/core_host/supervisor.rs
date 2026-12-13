@@ -6,46 +6,10 @@ use super::NativeRawCoreService;
 use super::{
     Arc, AssertUnwindSafe, Condvar, CoreCleanupFailure, CoreLifecycleState, CoreOwned,
     CoreRunReport, CoreRuntimeFailure, CoreShared, CoreStartError, CoreStartFailure, JoinHandle,
-    MAX_CORE_CLEANUP_FAILURES, Mutex, SocksListenerRunReport, SocksListenerTermination,
+    MAX_CORE_CLEANUP_FAILURES, Mutex,
     catch_unwind, io,
     lock_recover, thread, wait_recover,
 };
-
-pub(super) fn classify_listener_cleanup(
-    inbound_index: usize,
-    report: &SocksListenerRunReport,
-    failures: &mut Vec<CoreCleanupFailure>,
-    truncated: &mut bool,
-) {
-    if report.termination() != SocksListenerTermination::ShutdownRequested {
-        push_cleanup_failure(
-            failures,
-            truncated,
-            CoreCleanupFailure::ListenerTermination {
-                inbound_index,
-                termination: report.termination(),
-            },
-        );
-    }
-    if report.shutdown_bound_exceeded() {
-        push_cleanup_failure(
-            failures,
-            truncated,
-            CoreCleanupFailure::ListenerShutdownBoundExceeded { inbound_index },
-        );
-    }
-    let worker_panics = report.report().panicked();
-    if worker_panics != 0 {
-        push_cleanup_failure(
-            failures,
-            truncated,
-            CoreCleanupFailure::ListenerWorkerPanics {
-                inbound_index,
-                count: worker_panics,
-            },
-        );
-    }
-}
 
 pub(super) fn push_cleanup_failure(
     failures: &mut Vec<CoreCleanupFailure>,
@@ -134,7 +98,6 @@ pub(super) fn run_supervisor_contained(shared: &CoreShared, mut owned: CoreOwned
                 runtime_failure: Some(CoreRuntimeFailure::SupervisorPanicked),
                 cleanup_failures: cleanup_failures.into_boxed_slice(),
                 cleanup_failures_truncated: false,
-                listeners: Box::new([]),
                 #[cfg(feature = "experimental-vless-raw-async")]
                 native_raw_socks: owned.native_raw_report.clone(),
                 #[cfg(feature = "experimental-vless-raw-async")]
@@ -209,9 +172,6 @@ pub(super) fn run_supervisor(shared: &CoreShared, owned: &mut CoreOwned) -> Core
     let runtime_failure = loop {
         if shared.cancellation.is_cancelled() {
             break None;
-        }
-        if let Some(inbound_index) = owned.first_finished_listener() {
-            break Some(CoreRuntimeFailure::ListenerExited { inbound_index });
         }
         if owned.dns_ingress.as_ref().is_some_and(crate::dns_inbound::DnsIngressOwner::is_finished) {
             break Some(CoreRuntimeFailure::DnsListenerExited);

@@ -125,14 +125,14 @@ fn h1_only_reality_accepts_h1_and_closes_h2_on_every_listener() {
     let dest =
         CamouflageTlsServer::start(&pki, vec![b"h2".to_vec(), b"http/1.1".to_vec()], 0, vec![]);
     for (protocol, mode) in [
-        ("vless", CoreSocksExecutionMode::Sync),
-        ("vmess", CoreSocksExecutionMode::Sync),
+        ("vless", CoreSocksExecutionMode::NativeVlessRawExperimental),
+        ("vmess", CoreSocksExecutionMode::NativeVlessRawExperimental),
         (
             "vless",
             CoreSocksExecutionMode::NativeVlessRawServerExperimental,
         ),
-        ("trojan", CoreSocksExecutionMode::Sync),
-        ("shadowsocks", CoreSocksExecutionMode::Sync),
+        ("trojan", CoreSocksExecutionMode::NativeVlessRawExperimental),
+        ("shadowsocks", CoreSocksExecutionMode::NativeVlessRawExperimental),
     ] {
         let port = free_v4_port();
         let (server, client) = endpoints(protocol, port, dest.port);

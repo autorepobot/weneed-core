@@ -4,7 +4,7 @@
 use super::{
     ConfiguredCoreInstanceBuilder, CoreCleanupFailure, CoreControl, CoreHostPolicy,
     CoreHostPolicyError, CoreInstance, CoreInstanceBuilder, CoreLifecycleState,
-    CoreListenerRunReport, CorePrepareError, CoreRunReport, CoreStartError, CoreStartFailure,
+    CorePrepareError, CoreRunReport, CoreStartError, CoreStartFailure,
     CoreStatus, CoreWaitError, PreparedCorePlan,
 };
 
@@ -20,7 +20,6 @@ fn core_host_public_ownership_surface_exists() {
     let _ = std::mem::size_of::<CoreInstanceBuilder<(), ()>>();
     let _ = std::mem::size_of::<ConfiguredCoreInstanceBuilder<()>>();
     let _ = std::mem::size_of::<CoreLifecycleState>();
-    let _ = std::mem::size_of::<CoreListenerRunReport>();
     let _ = std::mem::size_of::<CorePrepareError>();
     let _ = std::mem::size_of::<CoreStartError>();
     let _ = std::mem::size_of::<CoreStartFailure>();

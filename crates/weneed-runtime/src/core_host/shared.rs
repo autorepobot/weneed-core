@@ -86,7 +86,6 @@ impl Drop for StartupTimeoutWatchdog {
 
 pub(super) struct CoreSharedState {
     pub(super) network_monitor: Option<crate::NetworkMonitorObserver>,
-    pub(super) sync_listener_observers: Vec<(usize, crate::socks_listener::SocksListenerNumericObserver)>,
     pub(super) lifecycle: CoreLifecycleState,
     pub(super) shutdown_requested: bool,
     pub(super) shutdown_started_at: Option<Instant>,
@@ -169,7 +168,6 @@ impl CoreShared {
             accept_stop_hooks: Mutex::new(Vec::new()),
             state: Mutex::new(CoreSharedState {
                 network_monitor: None,
-                sync_listener_observers: Vec::new(),
                 lifecycle: CoreLifecycleState::Prepared,
                 shutdown_requested: false,
                 shutdown_started_at: None,
@@ -446,14 +444,10 @@ impl CoreShared {
         if self.stats.active_connection_count() > 0 {
             return true;
         }
+    #[cfg(feature = "experimental-vless-raw-async")]
         let state = lock_recover(&self.state);
-        let active = state.sync_listener_observers.iter().any(|(_, obs)| {
-            obs.snapshot()
-                .is_some_and(|r| r.active() > 0 || r.pending() > 0)
-        });
         #[cfg(feature = "experimental-vless-raw-async")]
-        let active = active
-            || state.native_raw_observer.as_ref().is_some_and(|obs| {
+        let active = state.native_raw_observer.as_ref().is_some_and(|obs| {
                 let snap = obs.snapshot();
                 snap.active > 0 || snap.registry_entries > 0 || snap.raw_io > 0
             })
@@ -461,6 +455,8 @@ impl CoreShared {
                 .native_vless_server_observer
                 .iter()
                 .any(|(_, obs)| obs.snapshot().active > 0);
+        #[cfg(not(feature = "experimental-vless-raw-async"))]
+        let active = false;
         active
     }
 

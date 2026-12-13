@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Unified Sync/PreparedNativeRawCore hub, /dev/pf redirect config,
+//! Unified native runtime, /dev/pf redirect config,
 //! mixed Vision/non-Vision TLS 1.2..=1.3, ML-KEM-768, routeId, packetAddr, Vision XUDP/xudpMux,
 //! and VLESS pure-TCP fallbacks end-to-end tests.
 
@@ -138,10 +138,9 @@ fn test_policy() -> CoreHostPolicy {
         })
 }
 
-/// Boots a Core instance using **default `CoreSocksExecutionMode::Sync`** (verifying unified
-/// routing onto `PreparedNativeRawCore` without `NativeVlessRawExperimental`).
-fn start_sync_core(cfg_json: &str, dir: &Path) -> CoreInstance {
-    assert_eq!(CoreSocksExecutionMode::default(), CoreSocksExecutionMode::Sync);
+/// Exercise the default builder without an explicit execution override.
+fn start_default_core(cfg_json: &str, dir: &Path) -> CoreInstance {
+    assert_eq!(CoreSocksExecutionMode::default(), CoreSocksExecutionMode::NativeVlessRawExperimental);
     let plan = load_core_config_json_at(cfg_json, dir).unwrap();
     let platform = PlatformNetwork::new(
         Arc::new(AllowAllSocketPolicy),
@@ -758,7 +757,7 @@ fn cohosted_multiprotocol_runtime_and_sni_router_fragmented_client_hello() {
         "route": {"final": "direct"}
     })
     .to_string();
-    let srv = start_sync_core(&srv_cfg, &dir.0);
+    let srv = start_default_core(&srv_cfg, &dir.0);
 
     let l_ws = free_v4_port();
     let l_grpc = free_v4_port();
@@ -811,7 +810,7 @@ fn cohosted_multiprotocol_runtime_and_sni_router_fragmented_client_hello() {
         }
     })
     .to_string();
-    let cli = start_sync_core(&cli_cfg, &dir.0);
+    let cli = start_default_core(&cli_cfg, &dir.0);
 
     for (label, socks_p) in [
         ("vless-ws", l_ws),
@@ -935,7 +934,7 @@ fn mixed_vless_vision_and_plain_on_tls12_to_tls13() {
         "route": {"final": "direct"}
     })
     .to_string();
-    let srv = start_sync_core(&srv_cfg, &dir.0);
+    let srv = start_default_core(&srv_cfg, &dir.0);
 
     let s_plain = free_v4_port();
     let s_vis = free_v4_port();
@@ -968,7 +967,7 @@ fn mixed_vless_vision_and_plain_on_tls12_to_tls13() {
         }
     })
     .to_string();
-    let cli = start_sync_core(&cli_cfg, &dir.0);
+    let cli = start_default_core(&cli_cfg, &dir.0);
 
     // 1. Plain account succeeds over TLS 1.2
     assert_eq!(socks5_tcp_echo_retry(s_plain, echo.port, b"tls12-plain-ok"), b"tls12-plain-ok");
@@ -1057,7 +1056,7 @@ fn vless_mlkem768_decryption_encryption_tcp_vision_and_udp() {
         "route": {"final": "direct"}
     })
     .to_string();
-    let srv = start_sync_core(&srv_cfg, &dir.0);
+    let srv = start_default_core(&srv_cfg, &dir.0);
 
     let s_plain = free_v4_port();
     let s_vis = free_v4_port();
@@ -1099,7 +1098,7 @@ fn vless_mlkem768_decryption_encryption_tcp_vision_and_udp() {
         }
     })
     .to_string();
-    let cli = start_sync_core(&cli_cfg, &dir.0);
+    let cli = start_default_core(&cli_cfg, &dir.0);
 
     assert_eq!(socks5_tcp_echo_retry(s_plain, echo_tcp.port, b"mlkem-plain-tcp"), b"mlkem-plain-tcp");
     assert_eq!(socks5_tcp_echo_retry(s_vis, echo_tcp.port, b"mlkem-vision-tcp"), b"mlkem-vision-tcp");
@@ -1146,7 +1145,7 @@ fn vless_route_id_from_uuid_and_outbound_route_id() {
         }
     })
     .to_string();
-    let srv = start_sync_core(&srv_cfg, &dir.0);
+    let srv = start_default_core(&srv_cfg, &dir.0);
 
     let s_101 = free_v4_port();
     let s_202 = free_v4_port();
@@ -1174,7 +1173,7 @@ fn vless_route_id_from_uuid_and_outbound_route_id() {
         }
     })
     .to_string();
-    let cli = start_sync_core(&cli_cfg, &dir.0);
+    let cli = start_default_core(&cli_cfg, &dir.0);
 
     assert_eq!(socks5_tcp_echo_len_retry(s_101, 9999, b"ping", 9), b"R101:ping");
     assert_eq!(socks5_tcp_echo_len_retry(s_202, 9999, b"ping", 9), b"R202:ping");
@@ -1216,7 +1215,7 @@ fn vless_udp_packet_addr_and_vision_xudp_mux() {
         "route": {"final": "direct"}
     })
     .to_string();
-    let srv = start_sync_core(&srv_cfg, &dir.0);
+    let srv = start_default_core(&srv_cfg, &dir.0);
 
     let l_paddr = free_v4_port();
     let l_xudp_solo = free_v4_port();
@@ -1266,7 +1265,7 @@ fn vless_udp_packet_addr_and_vision_xudp_mux() {
         }
     })
     .to_string();
-    let cli = start_sync_core(&cli_cfg, &dir.0);
+    let cli = start_default_core(&cli_cfg, &dir.0);
 
     for (label, local_port) in [
         ("packetAddr", l_paddr),
@@ -1325,7 +1324,7 @@ fn vless_pure_tcp_fallbacks_path_and_default() {
         "route": {"final": "direct"}
     })
     .to_string();
-    let srv = start_sync_core(&srv_cfg, &dir.0);
+    let srv = start_default_core(&srv_cfg, &dir.0);
 
     let s_cli = free_v4_port();
     let cli_cfg = json!({
@@ -1344,7 +1343,7 @@ fn vless_pure_tcp_fallbacks_path_and_default() {
         "route": {"final": "vless-out"}
     })
     .to_string();
-    let cli = start_sync_core(&cli_cfg, &dir.0);
+    let cli = start_default_core(&cli_cfg, &dir.0);
 
     let raw_http_over_tls = |path: &str| -> String {
         let tls_cfg = tls_client_cfg(pki.ca_der.clone(), &[&rustls::version::TLS13], &[b"http/1.1"]);

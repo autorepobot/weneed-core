@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use std::fmt;
-use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use weneed_config_adapter::CoreConfigPlan;
 use weneed_routing_core::{AddressSelector, DomainName, ResolveError, ResolveQuery, Resolver};
@@ -24,8 +22,7 @@ use crate::core_host_raw_server::CoreVlessServerPrepareError;
 use crate::dial_detour::PlatformNetworkDetourExt as _;
 use crate::{
     ConfiguredDnsResolver, CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork, PreparedDnsPlan,
-    PreparedSocksListener, SocksSessionDispatcher, TcpDispatcher, TcpDispatcherReport,
-    prepare_socks_listener,
+    TcpDispatcherReport,
 };
 
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -34,7 +31,6 @@ use super::plan_prepare::{
     CoreApiInboundRuntimes, CoreApiPlaneInputs, CoreApiPlaneParts, attach_api_ui_network,
     log_runtime_for_config, prepare_core_api_plane,
 };
-use super::prepared_plan::PreparedSyncListeners;
 use super::shared::CoreShared;
 use super::{
     CoreInstanceBuilder, CoreLifecycleState, CoreOwned, CorePrepareError, CoreSocksExecutionMode,
@@ -50,11 +46,10 @@ fn prepare_ntp_clock(config: &CoreConfigPlan) -> Arc<crate::ntp_sync::NtpClock> 
     ntp_clock
 }
 
-fn prepare_sync_health_check(
+fn prepare_inboundless_health_check(
     config: &CoreConfigPlan,
     outbound_groups: &Arc<crate::OutboundGroupRegistry>,
     platform: &PlatformNetwork,
-    resolver: Option<Arc<dyn weneed_routing_core::Resolver + Send + Sync>>,
 ) -> Option<crate::outbound_group::PreparedHealthCheck> {
     outbound_groups.needs_health_check().then(|| {
         #[cfg(feature = "experimental-vless-raw-async")]
@@ -69,7 +64,7 @@ fn prepare_sync_health_check(
                 raw_endpoints: &empty_raw,
                 #[cfg(feature = "experimental-vless-raw-async")]
                 resolution_backend: None,
-                fallback_resolver: resolver,
+                fallback_resolver: None,
                 dns_slot: None,
             },
         )
@@ -576,14 +571,16 @@ where
         dns_slot.clone(),
     )
     .map_err(CorePrepareError::RuleSets)?;
-    // Preserve original DNS validation before rejecting otherwise-valid local
-    // resolver configuration for this domain-forwarding-only Native mode.
-    let _dns = prepare_dns_plan_with_remote_and_quic_limits(
+    // An injected resolver must not silently replace explicitly configured DNS.
+    let dns = prepare_dns_plan_with_remote_and_quic_limits(
         config.dns(),
         config.quic(),
         config.quic_limits(),
     )
     .map_err(CorePrepareError::ConfiguredDns)?;
+    if backend.is_none() && dns.is_explicit_effective() {
+        return Err(CorePrepareError::ConfiguredDnsOwnerRequired);
+    }
     let state_plan = config.state().cloned();
     let system_proxy = config.system_proxy().cloned();
     let ntp_sync = crate::ntp_sync::PreparedNtpSync::from_config(
@@ -699,31 +696,17 @@ pub(super) fn prepare_configured_raw_core_plan<S: AddressSelector + Send + Sync 
     )
 }
 
-pub(super) struct CorePlanInputs<R, S> {
+pub(super) struct InboundlessCorePlanInputs {
     pub(super) config: CoreConfigPlan,
-    pub(super) resolver: R,
-    pub(super) selector: S,
     pub(super) platform: PlatformNetwork,
     pub(super) policy: CoreHostPolicy,
     pub(super) vless_client: Option<CoreVlessClientConfig>,
-    pub(super) resolver_cancellation_bound: Duration,
     pub(super) network_starter: Box<dyn CoreNetworkStarter>,
     pub(super) dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
 }
 
-struct InboundlessCorePlanInputs {
-    config: CoreConfigPlan,
-    platform: PlatformNetwork,
-    policy: CoreHostPolicy,
-    vless_client: Option<CoreVlessClientConfig>,
-    network_starter: Box<dyn CoreNetworkStarter>,
-    dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
-    resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
-    configured_limits: weneed_config_adapter::GeneralLimits,
-    rule_sets: Option<crate::rule_set_manager::PreparedRuleSets>,
-}
-
-fn prepare_inboundless_core_plan(
+// DNS and API listeners do not need a proxy accept loop or authentication workers.
+pub(super) fn prepare_inboundless_core_plan(
     inputs: InboundlessCorePlanInputs,
 ) -> Result<PreparedCorePlan, CorePrepareError> {
     let InboundlessCorePlanInputs {
@@ -733,10 +716,18 @@ fn prepare_inboundless_core_plan(
         vless_client,
         network_starter,
         dns_slot,
-        resource_budgets,
-        configured_limits,
-        mut rule_sets,
     } = inputs;
+    let resource_budgets = crate::connection_budget::current_or_new_resource_budgets(&config);
+    let _budget_scope =
+        crate::connection_budget::enter_resource_budget_scope(Arc::clone(&resource_budgets));
+    let configured_limits = config.limits();
+    let mut rule_sets = crate::rule_set_manager::PreparedRuleSets::from_config(
+        &config,
+        &platform,
+        vless_client.as_ref(),
+        dns_slot.clone(),
+    )
+    .map_err(CorePrepareError::RuleSets)?;
     let stats = Arc::new(crate::stats_runtime::StatsCollector::from_plan(config.stats()));
     let route_mode = Arc::new(crate::RouteModeController::from_config(&config));
     let log_runtime = log_runtime_for_config(&config);
@@ -760,7 +751,7 @@ fn prepare_inboundless_core_plan(
     .map(|p| p.with_log_runtime(Some(Arc::clone(&log_runtime))));
     let health_check = outbound_groups
         .as_ref()
-        .and_then(|og| prepare_sync_health_check(&config, og, &platform, None));
+        .and_then(|og| prepare_inboundless_health_check(&config, og, &platform));
     let api_parts = prepare_core_api_plane(CoreApiPlaneInputs {
         config: &config,
         event_bus: crate::api_runtime::current_or_new_event_bus(),
@@ -786,7 +777,7 @@ fn prepare_inboundless_core_plan(
     )?;
     let api_addrs = api_parts.server.listener_addrs().to_vec().into_boxed_slice();
     let shared = Arc::new(
-        CoreShared::new(CoreSocksExecutionMode::Sync)
+        CoreShared::new(CoreSocksExecutionMode::default())
             .with_stats(stats)
             .with_event_bus(api_parts.event_bus)
             .with_resource_budgets(resource_budgets, configured_limits),
@@ -798,7 +789,6 @@ fn prepare_inboundless_core_plan(
     shared.set_api_addrs(&api_addrs);
     let mut plan = PreparedCorePlan::new_empty(platform, policy, shared);
     plan.api_addrs = api_addrs;
-    plan.report_source = Some(Arc::new(EmptyCoreDispatcherReportSource));
     plan.network_starter = Some(network_starter);
     plan.rule_sets = rule_sets;
     plan.dns_slot = dns_slot;
@@ -812,294 +802,6 @@ fn prepare_inboundless_core_plan(
     plan.api_server = Some(api_parts.server);
     plan.system_proxy = config.system_proxy().cloned();
     Ok(plan)
-}
-
-struct SyncCoreAuxState {
-    stats: Arc<crate::stats_runtime::StatsCollector>,
-    route_mode: Arc<crate::RouteModeController>,
-    log_runtime: Arc<crate::LogRuntime>,
-    ntp_clock: Arc<crate::ntp_sync::NtpClock>,
-    policy_enforcer: Arc<crate::PolicyEnforcer>,
-    ntp_sync: Option<crate::ntp_sync::PreparedNtpSync>,
-    health_check: Option<crate::outbound_group::PreparedHealthCheck>,
-    api_parts: CoreApiPlaneParts,
-}
-
-fn prepare_sync_core_aux(
-    config: &CoreConfigPlan,
-    platform: &PlatformNetwork,
-    vless_client: Option<&CoreVlessClientConfig>,
-    outbound_groups: &Arc<crate::OutboundGroupRegistry>,
-    dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
-    rule_sets: &mut Option<crate::rule_set_manager::PreparedRuleSets>,
-    dispatcher_resolver: Arc<dyn weneed_routing_core::Resolver + Send + Sync>,
-) -> Result<SyncCoreAuxState, CorePrepareError> {
-    let stats = Arc::new(crate::stats_runtime::StatsCollector::from_plan(config.stats()));
-    let route_mode = Arc::new(crate::RouteModeController::from_config(config));
-    let log_runtime = log_runtime_for_config(config);
-    let ntp_clock = prepare_ntp_clock(config);
-    let policy_enforcer = Arc::new(crate::PolicyEnforcer::new(
-        config.connection_policy().clone(),
-        Arc::clone(&ntp_clock),
-    ));
-    let ntp_sync = crate::ntp_sync::PreparedNtpSync::from_config(
-        config,
-        Arc::clone(&ntp_clock),
-        Some(Arc::clone(outbound_groups)),
-        platform,
-        Some(Arc::clone(&dispatcher_resolver)),
-        dns_slot.clone(),
-    )
-    .map(|p| p.with_log_runtime(Some(Arc::clone(&log_runtime))));
-    let health_check =
-        prepare_sync_health_check(config, outbound_groups, platform, Some(dispatcher_resolver));
-    let api_parts = prepare_core_api_plane(CoreApiPlaneInputs {
-        config,
-        event_bus: crate::api_runtime::current_or_new_event_bus(),
-        stats: Arc::clone(&stats),
-        route_mode: Some(Arc::clone(&route_mode)),
-        outbound_groups: Some(Arc::clone(outbound_groups)),
-        ntp_clock: Some(Arc::clone(&ntp_clock)),
-        live_reload: crate::live_reload::current_registry(),
-        policy_enforcer: Some(Arc::clone(&policy_enforcer)),
-        log_runtime: Some(Arc::clone(&log_runtime)),
-        runtimes: CoreApiInboundRuntimes::default(),
-    })?;
-    if let Some(rs) = rule_sets.as_mut() {
-        rs.attach_event_bus(Arc::clone(&api_parts.event_bus));
-    }
-    attach_api_ui_network(
-        &api_parts.bridge,
-        config,
-        platform,
-        vless_client,
-        dns_slot,
-        Some(outbound_groups),
-    )?;
-    Ok(SyncCoreAuxState {
-        stats,
-        route_mode,
-        log_runtime,
-        ntp_clock,
-        policy_enforcer,
-        ntp_sync,
-        health_check,
-        api_parts,
-    })
-}
-
-struct SyncPlanAssembly {
-    config: Arc<CoreConfigPlan>,
-    platform: PlatformNetwork,
-    policy: CoreHostPolicy,
-    resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
-    configured_limits: weneed_config_adapter::GeneralLimits,
-    listeners: Vec<PreparedCoreListener>,
-    local_addrs: Vec<SocketAddr>,
-    session_dispatcher: Arc<dyn SocksSessionDispatcher>,
-    report_source: Arc<dyn DispatcherReportSource>,
-    network_starter: Box<dyn CoreNetworkStarter>,
-    rule_sets: Option<crate::rule_set_manager::PreparedRuleSets>,
-    dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
-    outbound_groups: Arc<crate::OutboundGroupRegistry>,
-    aux: SyncCoreAuxState,
-    base_shared: CoreShared,
-}
-
-fn assemble_sync_core_plan(a: SyncPlanAssembly) -> PreparedCorePlan {
-    let api_addrs = a.aux.api_parts.server.listener_addrs().to_vec().into_boxed_slice();
-    let shared = Arc::new(
-        a.base_shared
-            .with_stats(a.aux.stats)
-            .with_event_bus(a.aux.api_parts.event_bus)
-            .with_resource_budgets(a.resource_budgets, a.configured_limits),
-    );
-    shared.install_outbound_groups(Some(Arc::clone(&a.outbound_groups)));
-    shared.install_ntp_clock(Some(Arc::clone(&a.aux.ntp_clock)));
-    shared.install_route_mode(Some(Arc::clone(&a.aux.route_mode)));
-    shared.install_api_bridge(Some(a.aux.api_parts.bridge));
-    shared.set_api_addrs(&api_addrs);
-
-    let mut plan = PreparedCorePlan::new_empty(a.platform, a.policy, shared);
-    plan.listeners = Some(PreparedSyncListeners {
-        listeners: a.listeners,
-        dispatcher: a.session_dispatcher,
-    });
-    plan.local_addrs = a.local_addrs.into_boxed_slice();
-    plan.api_addrs = api_addrs;
-    plan.report_source = Some(a.report_source);
-    plan.network_starter = Some(a.network_starter);
-    plan.rule_sets = a.rule_sets;
-    plan.dns_slot = a.dns_slot;
-    plan.state_plan = a.config.state().cloned();
-    plan.outbound_groups = Some(a.outbound_groups);
-    plan.health_check = a.aux.health_check;
-    plan.ntp_clock = Some(a.aux.ntp_clock);
-    plan.ntp_sync = a.aux.ntp_sync;
-    plan.route_mode = Some(a.aux.route_mode);
-    plan.log_runtime = Some(a.aux.log_runtime);
-    plan.api_server = Some(a.aux.api_parts.server);
-    plan.system_proxy = a.config.system_proxy().cloned();
-    plan
-}
-
-struct SyncDispatcherInputs<'a, R, S> {
-    config: &'a Arc<CoreConfigPlan>,
-    resolver: R,
-    selector: S,
-    platform: &'a PlatformNetwork,
-    policy: CoreHostPolicy,
-    vless_client: Option<&'a CoreVlessClientConfig>,
-    resolver_cancellation_bound: Duration,
-    dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
-    resource_budgets: &'a Arc<crate::connection_budget::CoreResourceBudgets>,
-    outbound_groups: &'a Arc<crate::OutboundGroupRegistry>,
-    rule_sets: &'a mut Option<crate::rule_set_manager::PreparedRuleSets>,
-}
-
-fn build_sync_dispatcher_and_aux<R, S>(
-    inputs: SyncDispatcherInputs<'_, R, S>,
-) -> Result<(Arc<TcpDispatcher<R, S>>, SyncCoreAuxState), CorePrepareError>
-where
-    R: Resolver + Send + Sync + 'static,
-    S: AddressSelector + Send + Sync + 'static,
-{
-    let SyncDispatcherInputs {
-        config,
-        resolver,
-        selector,
-        platform,
-        policy,
-        vless_client,
-        resolver_cancellation_bound,
-        dns_slot,
-        resource_budgets,
-        outbound_groups,
-        rule_sets,
-    } = inputs;
-    let dispatcher = TcpDispatcher::from_plans(
-        config.outbounds(),
-        config.routing(),
-        resolver,
-        selector,
-        platform.clone(),
-        policy.connect_poll_interval(),
-    )
-    .map_err(CorePrepareError::Dispatcher)?;
-    let dispatcher_resolver: Arc<dyn weneed_routing_core::Resolver + Send + Sync> =
-        Arc::new(dispatcher.resolver_clone());
-    let aux = prepare_sync_core_aux(
-        config,
-        platform,
-        vless_client,
-        outbound_groups,
-        dns_slot.clone(),
-        rule_sets,
-        dispatcher_resolver,
-    )?;
-    let dispatcher = dispatcher
-        .with_fake_ip_backend(
-            dns_slot.map(crate::server_resolution::ServerResolutionBackend::Configured),
-        )
-        .with_groups(Some(Arc::clone(outbound_groups)))
-        .with_policy_enforcer(config, Arc::clone(&aux.policy_enforcer))
-        .with_log_runtime(Some(Arc::clone(&aux.log_runtime)))
-        .with_stream_budget(resource_budgets.streams.clone())
-        .with_stats(Arc::clone(&aux.stats))
-        .with_event_bus(Some(Arc::clone(&aux.api_parts.event_bus)))
-        .with_ntp_clock(Some(Arc::clone(&aux.ntp_clock)))
-        .with_cancellation_bound(resolver_cancellation_bound)
-        .map_err(CorePrepareError::Dispatcher)?;
-    debug_assert!(
-        dispatcher
-            .cancellation_bound()
-            .is_some_and(|bound| bound <= policy.listener().shutdown_timeout())
-    );
-    Ok((Arc::new(dispatcher), aux))
-}
-
-pub(super) fn prepare_core_plan<R, S>(
-    inputs: CorePlanInputs<R, S>,
-) -> Result<PreparedCorePlan, CorePrepareError>
-where
-    R: Resolver + Send + Sync + 'static,
-    S: AddressSelector + Send + Sync + 'static,
-{
-    let CorePlanInputs {
-        config,
-        resolver,
-        selector,
-        platform,
-        policy,
-        vless_client,
-        resolver_cancellation_bound,
-        network_starter,
-        dns_slot,
-    } = inputs;
-    let resource_budgets = crate::connection_budget::current_or_new_resource_budgets(&config);
-    let _budget_scope =
-        crate::connection_budget::enter_resource_budget_scope(Arc::clone(&resource_budgets));
-    let configured_limits = config.limits();
-    let mut rule_sets = crate::rule_set_manager::PreparedRuleSets::from_config(
-        &config,
-        &platform,
-        vless_client.as_ref(),
-        dns_slot.clone(),
-    )
-    .map_err(CorePrepareError::RuleSets)?;
-    if config.inbounds().is_empty() && (!config.dns_inbounds().is_empty() || config.api().enabled) {
-        return prepare_inboundless_core_plan(InboundlessCorePlanInputs {
-            config,
-            platform,
-            policy,
-            vless_client,
-            network_starter,
-            dns_slot,
-            resource_budgets,
-            configured_limits,
-            rule_sets,
-        });
-    }
-    let config = Arc::new(config);
-    let outbound_groups = Arc::new(crate::OutboundGroupRegistry::from_config(&config));
-    if let Some(rs) = rule_sets.as_ref() {
-        rs.set_outbound_groups(Arc::clone(&outbound_groups));
-    }
-    network_starter.set_outbound_groups(&outbound_groups);
-    let (listeners, local_addrs) = prepare_core_listeners(&config)?;
-    let (dispatcher, aux) = build_sync_dispatcher_and_aux(SyncDispatcherInputs {
-        config: &config,
-        resolver,
-        selector,
-        platform: &platform,
-        policy,
-        vless_client: vless_client.as_ref(),
-        resolver_cancellation_bound,
-        dns_slot: dns_slot.clone(),
-        resource_budgets: &resource_budgets,
-        outbound_groups: &outbound_groups,
-        rule_sets: &mut rule_sets,
-    })?;
-    let base_shared = CoreShared::new(CoreSocksExecutionMode::Sync);
-    let session_dispatcher: Arc<dyn SocksSessionDispatcher> = dispatcher.clone();
-    let report_source: Arc<dyn DispatcherReportSource> = dispatcher;
-    Ok(assemble_sync_core_plan(SyncPlanAssembly {
-        config,
-        platform,
-        policy,
-        resource_budgets,
-        configured_limits,
-        listeners,
-        local_addrs,
-        session_dispatcher,
-        report_source,
-        network_starter,
-        rule_sets,
-        dns_slot,
-        outbound_groups,
-        aux,
-        base_shared,
-    }))
 }
 
 impl<R, S> fmt::Debug for CoreInstanceBuilder<R, S> {
@@ -1132,33 +834,6 @@ pub(super) fn validate_inbound_tags(config: &CoreConfigPlan) -> Result<(), CoreP
         }
     }
     Ok(())
-}
-
-pub(super) fn prepare_core_listeners(
-    config: &Arc<CoreConfigPlan>,
-) -> Result<(Vec<PreparedCoreListener>, Vec<SocketAddr>), CorePrepareError> {
-    let mut listeners = Vec::with_capacity(config.inbounds().len());
-    let mut local_addrs = Vec::with_capacity(config.inbounds().len());
-    for inbound_index in 0..config.inbounds().len() {
-        let prepared = prepare_socks_listener(Arc::clone(config), inbound_index)
-            .map_err(CorePrepareError::Listener)?;
-        let local_addr = prepared.bind_addr();
-        if let Some(first_index) = local_addrs
-            .iter()
-            .position(|address| *address == local_addr)
-        {
-            return Err(CorePrepareError::DuplicateListenerAddress {
-                first_index,
-                duplicate_index: inbound_index,
-            });
-        }
-        local_addrs.push(local_addr);
-        listeners.push(PreparedCoreListener {
-            inbound_index,
-            prepared,
-        });
-    }
-    Ok((listeners, local_addrs))
 }
 
 #[derive(Clone)]
@@ -1351,11 +1026,6 @@ impl CoreNetworkStarter for ConfiguredCoreNetworkStarter {
     }
 }
 
-pub(super) struct PreparedCoreListener {
-    pub(super) inbound_index: usize,
-    pub(super) prepared: PreparedSocksListener,
-}
-
 pub(super) trait DispatcherReportSource: Send + Sync {
     fn report(&self) -> TcpDispatcherReport;
 }
@@ -1379,15 +1049,5 @@ pub(super) struct EmptyCoreDispatcherReportSource;
 impl DispatcherReportSource for EmptyCoreDispatcherReportSource {
     fn report(&self) -> TcpDispatcherReport {
         TcpDispatcherReport::default()
-    }
-}
-
-impl<R, S> DispatcherReportSource for TcpDispatcher<R, S>
-where
-    R: Resolver + Send + Sync,
-    S: AddressSelector + Send + Sync,
-{
-    fn report(&self) -> TcpDispatcherReport {
-        self.report()
     }
 }

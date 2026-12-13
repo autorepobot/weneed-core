@@ -133,7 +133,7 @@ fn reload_preserves_state_store_across_disjoint_and_same_ports_while_blocking_ex
             PlatformNetworkCoverage::all(),
         );
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::Sync)
+            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .map(|p| (p, lc))
     };
@@ -432,11 +432,11 @@ fn api_same_port_reload_boot_id_and_secret_rotation_revocation() {
         );
         let builder_res = if plan.dns().is_some() {
             ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-                .with_socks_execution_mode(CoreSocksExecutionMode::Sync)
+                .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
                 .prepare()
         } else {
             crate::CoreInstanceBuilder::new(plan, NoDns, FirstAddress, platform, test_policy())
-                .with_socks_execution_mode(CoreSocksExecutionMode::Sync)
+                .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
                 .prepare()
         };
         builder_res.map(|p| (p, lc))
@@ -549,9 +549,9 @@ fn api_same_port_reload_boot_id_and_secret_rotation_revocation() {
 #[test]
 #[allow(
     clippy::too_many_lines,
-    reason = "end-to-end sync SOCKS inbounds API user CRUD, auth-mode, and signal reload test"
+    reason = "End-to-end SOCKS account, authentication mode and signal reload coverage"
 )]
-fn sync_socks_inbounds_api_and() {
+fn socks_accounts_and_auth_mode_follow_api_changes_and_signal_reload() {
     let dir = temp_dir("178-sync");
     let api_port = free_loopback_port();
     let ro_port = free_loopback_port();
@@ -605,7 +605,7 @@ fn sync_socks_inbounds_api_and() {
             PlatformNetworkCoverage::all(),
         );
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::Sync)
+            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .map(|p| (p, lc))
     };
@@ -1317,7 +1317,7 @@ fn same_port_reload_preserves_inflight_socks_stream_during_reload_drain_secs() {
     let mut cfg_text = make_cfg("v1");
     cfg_text = cfg_text.replace(r#""final": "d", "defaultOutbound": "direct""#, r#""final": "direct""#);
 
-    let prepare_mode = |text: &str, mode: CoreSocksExecutionMode| {
+    let prepare_default = |text: &str| {
         let plan = load_core_config_json_at(text, &dir).unwrap();
         let lc = plan.lifecycle();
         let platform = PlatformNetwork::new(
@@ -1325,27 +1325,12 @@ fn same_port_reload_preserves_inflight_socks_stream_during_reload_drain_secs() {
             PlatformNetworkCoverage::all(),
         );
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-            .with_socks_execution_mode(mode)
             .prepare()
             .map(|p| (p, lc))
     };
 
-    let modes = {
-        #[cfg(feature = "experimental-vless-raw-async")]
-        {
-            vec![
-                CoreSocksExecutionMode::Sync,
-                CoreSocksExecutionMode::NativeVlessRawExperimental,
-            ]
-        }
-        #[cfg(not(feature = "experimental-vless-raw-async"))]
-        {
-            vec![CoreSocksExecutionMode::Sync]
-        }
-    };
-
-    for mode in modes {
-        let (prep1, lc1) = prepare_mode(&cfg_text, mode).unwrap();
+    {
+        let (prep1, lc1) = prepare_default(&cfg_text).unwrap();
         let inst1 = prep1.start().unwrap();
         let mut host = CoreReloadHost::new(inst1, lc1);
 
@@ -1405,7 +1390,7 @@ fn same_port_reload_preserves_inflight_socks_stream_during_reload_drain_secs() {
 
         // Perform same-port reload while gen1_stream stays open.
         let snap = host
-            .reload_with(CoreReloadOptions::default(), || prepare_mode(&cfg_text, mode))
+            .reload_with(CoreReloadOptions::default(), || prepare_default(&cfg_text))
             .unwrap();
         assert_eq!(snap.config_gen, 2);
 
@@ -1426,7 +1411,7 @@ fn same_port_reload_preserves_inflight_socks_stream_during_reload_drain_secs() {
         let report = wait_res.unwrap().unwrap();
         assert!(
             report.is_clean(),
-            "mode={mode:?} cleanup failures: {:?}",
+            "cleanup failures: {:?}",
             report.cleanup_failures()
         );
     }
@@ -1503,7 +1488,7 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
                         PlatformNetworkCoverage::all(),
                     );
                     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-                        .with_socks_execution_mode(CoreSocksExecutionMode::Sync)
+                        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
                         .prepare()
                         .map(|p| (p, lc))
                 },
@@ -1577,7 +1562,7 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
             PlatformNetworkCoverage::all(),
         );
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-            .with_socks_execution_mode(CoreSocksExecutionMode::Sync)
+            .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
             .prepare()
             .map(|p| (p, lc))
     };
@@ -1688,7 +1673,7 @@ fn prepare_fake_ip_core(
     let platform =
         PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), PlatformNetworkCoverage::all());
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
-        .with_socks_execution_mode(CoreSocksExecutionMode::Sync)
+        .with_socks_execution_mode(CoreSocksExecutionMode::NativeVlessRawExperimental)
         .prepare()
         .map(|p| (p, lc))
 }

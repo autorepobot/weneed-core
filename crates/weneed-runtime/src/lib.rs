@@ -474,22 +474,8 @@ pub(crate) use weneed_xhttp::reality_async;
 pub(crate) use weneed_xhttp::reality_client;
 pub(crate) use weneed_xhttp::reality_server;
 pub(crate) use weneed_xhttp::server_service;
-pub(crate) use weneed_protocols::socks_frontend_io;
 pub(crate) use weneed_protocols::socks_handshake;
-#[cfg_attr(test, path = "unit_tests")]
-pub(crate) mod socks_listener {
-    pub use weneed_protocols::socks_listener::*;
-    #[cfg(test)]
-    #[path = "inline/socks_listener_tests.rs"]
-    mod tests;
-}
-#[cfg_attr(test, path = "unit_tests")]
-pub(crate) mod socks_session {
-    pub use weneed_protocols::socks_session::*;
-    #[cfg(test)]
-    #[path = "inline/socks_session_tests.rs"]
-    mod tests;
-}
+pub(crate) use weneed_protocols::{socks_listener, socks_session};
 #[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) use weneed_protocols::server_network;
 #[cfg(all(
@@ -574,7 +560,7 @@ pub use rule_set_manager::{RuleSetManagerSnapshot, RuleSetStartupError};
 pub use core_host::{
     ConfiguredCoreInstanceBuilder, CoreCleanupFailure, CoreControl, CoreHostPolicy,
     CoreHostPolicyError, CoreInstance, CoreInstanceBuilder, CoreLifecycleState,
-    CoreListenerRunReport, CorePrepareError, CoreRunReport, CoreRuntimeFailure,
+    CorePrepareError, CoreRunReport, CoreRuntimeFailure,
     CoreSocksExecutionMode, CoreStartError, CoreStartFailure, CoreStatus, CoreVlessClientConfig,
     CoreVlessEndpointStartFailure,
     CoreWaitError, DrainOutcome, PreparedCorePlan,
@@ -639,26 +625,15 @@ pub use server_service::{
     RealityServerExecutionLimits, RealityServerExecutionPolicyError, RealityServerRunReport,
     RealityServerServeError,
 };
-pub use socks_frontend_io::{
-    SocksFrontendRestoreFailure, SocksFrontendSocketFailure, SocksFrontendSocketOperation,
-};
 pub use socks_handshake::{
     PendingSocksConnect, SocksConnectHost, SocksHandshake, SocksHandshakeError,
     SocksHandshakeIoError, SocksHandshakePolicy, SocksHandshakePolicyError,
-    SocksHandshakePrimaryFailure, SocksHandshakeRejection, SocksHandshakeResponse,
-    SocksHandshakeResponsePhase, SocksHandshakeStep, SocksHandshakeTimeoutOperation,
-    perform_socks_handshake,
+    SocksHandshakeRejection, SocksHandshakeResponse, SocksHandshakeResponsePhase, SocksHandshakeStep,
 };
-pub use socks_listener::{
-    BoundSocksListener, PreparedSocksListener, SocksListenerBindError, SocksListenerBuildError,
-    SocksListenerFailureCategory, SocksListenerPolicy, SocksListenerPolicyError,
-    SocksListenerReport, SocksListenerRunReport, SocksListenerService, SocksListenerStartError,
-    SocksListenerTermination, prepare_socks_listener,
-};
+pub use socks_listener::{SocksListenerPolicy, SocksListenerPolicyError};
 pub use socks_session::{
-    SocksRelayDirection, SocksRelayIoFact, SocksRelayIoStage, SocksRelayOperation,
-    SocksReplyPrimaryFailure, SocksSessionDispatcher, SocksSessionError, SocksSessionPolicy,
-    SocksSessionPolicyError, SocksSessionTermination, serve_socks_session,
+    SocksRelayDirection, SocksRelayOperation, SocksSessionError, SocksSessionPolicy,
+    SocksSessionPolicyError,
 };
 pub use tcp_dispatcher::{
     EstablishedTcpAbortHandle, EstablishedTcpReadHalf, EstablishedTcpSession,

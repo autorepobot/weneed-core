@@ -6,31 +6,10 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::io;
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use crate::SocksRelayDirection;
 
 const MAX_SOURCE_NODES: usize = 12;
 
-pub(crate) fn observe_sync(fact: &crate::SocksRelayIoFact, error: &io::Error) {
-    weneed_transport_core::diag_observe::note_lifecycle_event("sync:relay_first_io", || {
-        format!(
-            "thread={:?};stage={:?};direction={:?};operation={:?};kind={:?};raw={:?};socks_peer={:?};socks_local={:?};caller_cancelled={};relay_aborted={};chain={}",
-            std::thread::current().id(),
-            fact.stage,
-            fact.direction,
-            fact.operation,
-            fact.kind,
-            fact.raw_os_error,
-            fact.socks_peer,
-            fact.socks_local,
-            fact.caller_cancelled,
-            fact.relay_aborted,
-            source_labels(error),
-        )
-    });
-}
-
-#[cfg(feature = "experimental-vless-raw-async")]
 pub(crate) fn observe(direction: SocksRelayDirection, error: &io::Error) {
     weneed_transport_core::diag_observe::note_lifecycle_event(
         "native:relay_first_write_error",

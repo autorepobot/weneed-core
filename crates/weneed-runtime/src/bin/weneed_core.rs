@@ -231,8 +231,7 @@ fn socks_execution(
     value: Option<&str>,
 ) -> Result<CoreSocksExecutionMode, Box<dyn std::error::Error>> {
     match value {
-        Some("sync") => Ok(CoreSocksExecutionMode::Sync),
-        Some("native-raw") => Ok(CoreSocksExecutionMode::NativeVlessRawExperimental),
+        Some("sync" | "native-raw") => Ok(CoreSocksExecutionMode::NativeVlessRawExperimental),
         Some("native-raw-server") => Ok(CoreSocksExecutionMode::NativeVlessRawServerExperimental),
         _ => Err("--socks-execution requires sync, native-raw or native-raw-server".into()),
     }
@@ -1691,7 +1690,7 @@ mod cli_signal_reload_tests {
     #[test]
     fn socks_execution_accepts_current_modes_and_rejects_retired_xhttp_modes() {
         for (value, mode) in [
-            ("sync", CoreSocksExecutionMode::Sync),
+            ("sync", CoreSocksExecutionMode::NativeVlessRawExperimental),
             ("native-raw", CoreSocksExecutionMode::NativeVlessRawExperimental),
             ("native-raw-server", CoreSocksExecutionMode::NativeVlessRawServerExperimental),
         ] {

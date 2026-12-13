@@ -430,6 +430,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_socket_handshake_resumes_or_observes_caller_cancellation() {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for cancel in [false, true] {
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let plan = plan();
+            let cancellation = CancellationToken::new();
+            let admitted = Instant::now();
+            let mut report = AsyncRawSocksSessionReport::new_report();
+            let handshake = drive_handshake(
+                &mut socket,
+                plan.socks().unwrap(),
+                false,
+                None,
+                SocksReplyContext {
+                    deadline: admitted + Duration::from_secs(5),
+                    admitted_at: admitted,
+                    cancellation: &cancellation,
+                    observer: &(),
+                },
+                &mut report,
+            );
+            tokio::pin!(handshake);
+            tokio::select! {
+                biased;
+                result = &mut handshake => panic!("empty socket completed early: {result:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+            if cancel {
+                cancellation.cancel();
+                assert!(matches!(
+                    handshake.await,
+                    Err(AsyncSocksSessionError::Session(SocksSessionError::Handshake(
+                        SocksHandshakeIoError::Cancelled
+                    )))
+                ));
+            } else {
+                peer.write_all(&no_auth_request()).await.unwrap();
+                assert_eq!(handshake.await.unwrap().port(), 80);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn async_handshake_accepts_single_byte_fragmentation() {
         let plan = plan();
         let mut io = ScriptedIo::new(&no_auth_request(), 1);

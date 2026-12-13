@@ -11,7 +11,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [features]
-default = []
+default = ["experimental-vless-raw-async"]
 # Formal production feature set aligned with weneed-core-ffi (excludes experimental H1/H2 bench harnesses).
 production = [
     "tun-tcp",

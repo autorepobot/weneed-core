@@ -18,7 +18,7 @@ use crate::native_socks_frontend::PreparedRawInbound;
 use crate::tcp_outbound::raw::{
     self as raw_outbound, CoreNativeRawSocksPrepareError, RawDispatchBundle,
 };
-use crate::{CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork, prepare_socks_listener};
+use crate::{CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork};
 
 use super::CoreNativeRawSocksObserver;
 use super::inbound_setup::{NativeInboundCollect, prepare_native_inbound_entry};
@@ -313,63 +313,19 @@ fn compile_native_raw_targets(
     })
 }
 
-fn compile_legacy_raw_targets(
-    config: &Arc<CoreConfigPlan>,
-) -> Result<RawTargetsAccum, CoreNativeRawSocksPrepareError> {
-    if config.inbounds().len() != 1 {
-        return Err(CoreNativeRawSocksPrepareError::Unsupported("inbound count"));
-    }
-    let bind_addr = prepare_socks_listener(Arc::clone(config), 0)
-        .map_err(CoreNativeRawSocksPrepareError::Listener)?
-        .bind_addr();
-    if !bind_addr.is_ipv4() || !bind_addr.ip().is_loopback() {
-        return Err(CoreNativeRawSocksPrepareError::Unsupported(
-            "non-IPv4-loopback listener",
-        ));
-    }
-    Ok(RawTargetsAccum {
-        inbounds: vec![RawInboundTarget {
-            spec: PreparedRawInbound {
-                index: 0,
-                access_control: None,
-                socket_options: weneed_config_adapter::InboundSocketOptions::default(),
-            },
-            bind_addr,
-            options: weneed_config_adapter::InboundSocketOptions::default(),
-            #[cfg(target_os = "linux")]
-            netns: None,
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            is_transparent: false,
-        }],
-        pre_slots: vec![PreSlot::Proxy {
-            protocol: ProxyProtocolKind::Socks,
-            security: crate::sni_router::RawInboundSecurity::None,
-        }],
-        udp_raw: Vec::new(),
-        hy2_raw: Vec::new(),
-        tuic_raw: Vec::new(),
-        trojan_udp_raw: Vec::new(),
-        shadowsocks_udp_raw: Vec::new(),
-    })
-}
-
 pub(super) fn compile_raw_inbound_targets(
     config: &Arc<CoreConfigPlan>,
     policy: CoreHostPolicy,
     #[cfg(target_os = "linux")] netns_map: &mut raw_outbound::LinuxNetnsMap,
 ) -> Result<CompiledRawInboundTargets, CoreNativeRawSocksPrepareError> {
     let mut host_selection_groups = Vec::new();
-    let accum = if config.is_native() {
-        compile_native_raw_targets(
-            config,
-            policy,
-            &mut host_selection_groups,
-            #[cfg(target_os = "linux")]
-            netns_map,
-        )?
-    } else {
-        compile_legacy_raw_targets(config)?
-    };
+    let accum = compile_native_raw_targets(
+        config,
+        policy,
+        &mut host_selection_groups,
+        #[cfg(target_os = "linux")]
+        netns_map,
+    )?;
     let bind_addrs = collect_compiled_bind_addrs(&accum);
     let RawTargetsAccum {
         inbounds,

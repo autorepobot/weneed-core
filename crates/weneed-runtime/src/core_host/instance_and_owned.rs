@@ -4,14 +4,12 @@
 #[cfg(feature = "experimental-vless-raw-async")]
 use super::{CoreNativeRawSocksReport, NativeRawCoreService, VlessServerCoreService};
 use super::{
-    Arc, AssertUnwindSafe, BoundSocksListener, ConfiguredNetworkOwner,
+    Arc, AssertUnwindSafe, ConfiguredNetworkOwner,
     ConfiguredNetworkOwnerFailure, CoreCleanupFailure, CoreControl, CoreLifecycleState,
-    CoreListenerRunReport, CoreRunReport, CoreRuntimeFailure, CoreShared, CoreSocksExecutionMode,
+    CoreRunReport, CoreRuntimeFailure, CoreShared, CoreSocksExecutionMode,
     CoreStartFailure, CoreStartGate, CoreStatus, CoreSupervisorSpawner, CoreSupervisorTask,
     CoreWaitError, DispatcherReportSource, Duration, Instant, JoinHandle,
-    Mutex, PlatformNetwork, PreparedCoreListener, SocketAddr, SocksListenerPolicy,
-    SocksListenerService, SocksSessionDispatcher, TcpDispatcherReport, catch_unwind,
-    classify_listener_cleanup,
+    Mutex, PlatformNetwork, SocketAddr, TcpDispatcherReport, catch_unwind,
     fmt, lock_recover, push_cleanup_failure, run_supervisor_contained, thread,
 };
 
@@ -115,62 +113,6 @@ impl Drop for CoreInstance {
     }
 }
 
-pub(super) fn bind_and_start_listeners(
-    shared: &CoreShared,
-    listeners: Vec<PreparedCoreListener>,
-    dispatcher: &Arc<dyn SocksSessionDispatcher>,
-    policy: SocksListenerPolicy,
-    owned: &mut CoreOwned,
-) -> Result<(), CoreStartFailure> {
-    if shared.cancellation.is_cancelled() {
-        return Err(CoreStartFailure::Cancelled);
-    }
-    let mut bound = Vec::with_capacity(listeners.len());
-    for listener in listeners {
-        if shared.cancellation.is_cancelled() {
-            return Err(CoreStartFailure::Cancelled);
-        }
-        let inbound_index = listener.inbound_index;
-        let listener =
-            listener
-                .prepared
-                .bind()
-                .map_err(|source| CoreStartFailure::ListenerBind {
-                    inbound_index,
-                    source,
-                })?;
-        bound.push(BoundCoreListener {
-            inbound_index,
-            listener,
-        });
-    }
-    for listener in bound {
-        if shared.cancellation.is_cancelled() {
-            return Err(CoreStartFailure::Cancelled);
-        }
-        let inbound_index = listener.inbound_index;
-        let service = listener
-            .listener
-            .start(Arc::clone(dispatcher), policy)
-            .map_err(|source| CoreStartFailure::ListenerStart {
-                inbound_index,
-                source,
-            })?;
-        lock_recover(&shared.state)
-            .sync_listener_observers
-            .push((inbound_index, service.numeric_observer()));
-        shared.register_accept_stop_hook(service.stop_accepting_handle());
-        owned.listeners.push(CoreListenerService {
-            inbound_index,
-            service,
-        });
-    }
-    if shared.cancellation.is_cancelled() {
-        return Err(CoreStartFailure::Cancelled);
-    }
-    Ok(())
-}
-
 pub(super) struct SpawnedCoreSupervisor {
     pub(super) handle: JoinHandle<()>,
     pub(super) gate: Arc<CoreStartGate>,
@@ -252,21 +194,10 @@ where
     }
 }
 
-pub(super) struct BoundCoreListener {
-    pub(super) inbound_index: usize,
-    pub(super) listener: BoundSocksListener,
-}
-
-pub(super) struct CoreListenerService {
-    pub(super) inbound_index: usize,
-    pub(super) service: SocksListenerService,
-}
-
 pub(crate) struct CoreOwned {
     pub(super) network_monitor: Option<crate::NetworkMonitor>,
     pub(super) network_monitor_observer: Option<crate::NetworkMonitorObserver>,
     pub(super) socks_execution_mode: CoreSocksExecutionMode,
-    pub(super) listeners: Vec<CoreListenerService>,
     pub(super) configured_network: Option<ConfiguredNetworkOwner>,
     pub(super) state_store: Option<Arc<crate::config_driven_dns::state_store::StateStore>>,
     pub(super) rule_sets: Option<crate::rule_set_manager::RuleSetManager>,
@@ -329,7 +260,6 @@ impl CoreOwned {
             network_monitor: None,
             network_monitor_observer: None,
             socks_execution_mode,
-            listeners: Vec::new(),
             configured_network: None,
             state_store: None,
             rule_sets: None,
@@ -371,13 +301,6 @@ impl CoreOwned {
     pub(super) const fn with_shutdown_drain(mut self, shutdown_drain: Option<Duration>) -> Self {
         self.shutdown_drain = shutdown_drain;
         self
-    }
-
-    pub(super) fn first_finished_listener(&self) -> Option<usize> {
-        self.listeners
-            .iter()
-            .find(|listener| listener.service.is_finished())
-            .map(|listener| listener.inbound_index)
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]
@@ -540,9 +463,6 @@ impl CoreOwned {
         if let Some(tun) = &self.freebsd_tun {
             tun.request_stop();
         }
-        for listener in &self.listeners {
-            listener.service.request_shutdown();
-        }
         self.platform.network_authority().stop();
         if let Some(failure) = self.stop_network_notifications() {
             push_cleanup_failure(
@@ -560,30 +480,6 @@ impl CoreOwned {
         self.finish_native_raw(&mut cleanup_failures, &mut cleanup_failures_truncated);
         #[cfg(feature = "experimental-vless-raw-async")]
         self.finish_native_vless_server(&mut cleanup_failures, &mut cleanup_failures_truncated);
-        let mut listener_reports = Vec::with_capacity(self.listeners.len());
-        while let Some(listener) = self.listeners.pop() {
-            let inbound_index = listener.inbound_index;
-            match catch_unwind(AssertUnwindSafe(|| listener.service.shutdown())) {
-                Ok(report) => {
-                    classify_listener_cleanup(
-                        inbound_index,
-                        &report,
-                        &mut cleanup_failures,
-                        &mut cleanup_failures_truncated,
-                    );
-                    listener_reports.push(CoreListenerRunReport {
-                        inbound_index,
-                        report,
-                    });
-                }
-                Err(_panic_payload) => push_cleanup_failure(
-                    &mut cleanup_failures,
-                    &mut cleanup_failures_truncated,
-                    CoreCleanupFailure::ListenerShutdownPanicked { inbound_index },
-                ),
-            }
-        }
-        listener_reports.sort_unstable_by_key(|entry| entry.inbound_index);
         if let Some(mut sp) = self.system_proxy.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| sp.restore()));
         }
@@ -677,7 +573,6 @@ impl CoreOwned {
             runtime_failure,
             cleanup_failures: cleanup_failures.into_boxed_slice(),
             cleanup_failures_truncated,
-            listeners: listener_reports.into_boxed_slice(),
             #[cfg(feature = "experimental-vless-raw-async")]
             native_raw_socks: self.native_raw_report.clone(),
             #[cfg(feature = "experimental-vless-raw-async")]
@@ -828,9 +723,6 @@ impl CoreOwned {
         if let Some(tun) = &self.freebsd_tun {
             tun.request_stop();
         }
-        for listener in &self.listeners {
-            listener.service.request_shutdown();
-        }
         self.platform.network_authority().stop();
         let _notification_cleanup = self.stop_network_notifications();
         if let Some(network) = &self.configured_network {
@@ -919,9 +811,6 @@ impl CoreOwned {
                     self.native_vless_server_report = failure.report.map(|report| *report);
                 }
             }
-        }
-        while let Some(listener) = self.listeners.pop() {
-            let _ignored = catch_unwind(AssertUnwindSafe(|| listener.service.shutdown()));
         }
         if let Some(mut sp) = self.system_proxy.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| sp.restore()));

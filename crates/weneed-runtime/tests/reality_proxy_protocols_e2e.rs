@@ -154,7 +154,7 @@ fn test_policy() -> CoreHostPolicy {
 }
 
 fn start_core_default_client(cfg_json: &str, dir: &Path) -> CoreInstance {
-    start_core_with_mode(cfg_json, dir, CoreSocksExecutionMode::Sync)
+    start_core_with_mode(cfg_json, dir, CoreSocksExecutionMode::NativeVlessRawExperimental)
 }
 
 fn start_core_with_mode(cfg_json: &str, dir: &Path, mode: CoreSocksExecutionMode) -> CoreInstance {

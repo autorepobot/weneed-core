@@ -9,24 +9,25 @@ fn prepare_at(json: &str, native: bool) -> Result<runtime_api::PreparedCorePlan,
         Arc::new(AllowAllSocketPolicy),
         PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::RealityTcp),
     );
-    CoreInstanceBuilder::new(
+    let builder = CoreInstanceBuilder::new(
         parse_native_config_json(json).map_err(display_error)?,
         NeverResolver,
         FirstAddress,
         platform,
         core_policy(),
     )
-    .with_vless_client(client_security())
-    .with_socks_execution_mode(if native {
-        runtime_api::CoreSocksExecutionMode::NativeVlessRawExperimental
+    .with_vless_client(client_security());
+    let builder = if native {
+        builder.with_socks_execution_mode(runtime_api::CoreSocksExecutionMode::NativeVlessRawExperimental)
     } else {
-        runtime_api::CoreSocksExecutionMode::Sync
-    })
+        builder
+    };
+    builder
     .prepare()
     .map_err(display_error)
 }
 
-fn validate_sync_fallback(
+fn validate_default_selection(
     report: &CoreRunReport,
     mode: &str,
     _peer: Peer,
@@ -96,7 +97,7 @@ struct FallbackEvidence {
     case: String,
     dir: PathBuf,
     native_dir: PathBuf,
-    sync_dir: PathBuf,
+    default_dir: PathBuf,
     started: Instant,
     events: PathBuf,
 }
@@ -127,14 +128,14 @@ fn prepare_fallback_evidence(peer: Peer, mode: &str) -> Result<FallbackEvidence,
     let dir = root.join(&case);
     fs::create_dir(&dir).map_err(display_error)?;
     let native_dir = dir.join("native");
-    let sync_dir = dir.join("sync");
+    let default_dir = dir.join("sync");
     fs::create_dir(&native_dir).map_err(display_error)?;
-    fs::create_dir(&sync_dir).map_err(display_error)?;
+    fs::create_dir(&default_dir).map_err(display_error)?;
     let started = Instant::now();
     let events = dir.join("core-generator-events.tsv");
     fs::write(dir.join("peer-identity.txt"), format!("peer={label}\nsha256={actual_hash}\npath={}\nmode={mode}\nrepeat={repeat}\norder=explicit_tokio_then_default_tokio\n", binary.display())).map_err(display_error)?;
     Ok(FallbackEvidence {
-        repeat, binary, actual_hash, label, case, dir, native_dir, sync_dir, started, events,
+        repeat, binary, actual_hash, label, case, dir, native_dir, default_dir, started, events,
     })
 }
 
@@ -223,32 +224,32 @@ impl NativeFallbackValidation<'_> {
     }
 }
 
-struct SyncFallbackContext<'a> {
+struct DefaultSelectionContext<'a> {
     server: &'a mut ManagedXray,
     socks_address: SocketAddr,
     target_address: SocketAddr,
     events: &'a Path,
     started: Instant,
     json: &'a str,
-    sync_dir: &'a Path,
+    default_dir: &'a Path,
     server_pid: u32,
     mode: &'a str,
     peer: Peer,
 }
 
-fn run_sync_fallback(context: SyncFallbackContext<'_>) -> Result<String, String> {
-    let SyncFallbackContext {
-        server, socks_address, target_address, events, started, json, sync_dir, server_pid, mode, peer,
+fn run_default_selection(context: DefaultSelectionContext<'_>) -> Result<String, String> {
+    let DefaultSelectionContext {
+        server, socks_address, target_address, events, started, json, default_dir, server_pid, mode, peer,
     } = context;
     if server.try_status()?.is_some() {
-        return Err("same held Go server exited before Sync fallback".to_owned());
+        return Err("same held Go server exited before default selection".to_owned());
     }
     assert_rebind(socks_address, "Native SOCKS")?;
     assert_rebind(target_address, "Native target")?;
     event(
         events,
         started,
-        "native_all_owners_finished_before_sync_rebind",
+        "native_all_owners_finished_before_default_rebind",
     )?;
     let socks_hold = TcpListener::bind(socks_address).map_err(display_error)?;
     let target_listener = TcpListener::bind(target_address).map_err(display_error)?;
@@ -257,42 +258,42 @@ fn run_sync_fallback(context: SyncFallbackContext<'_>) -> Result<String, String>
         b"process-uplink",
         b"xhttp-ready",
         b"process-downlink",
-        sync_dir.join("target-events.tsv"),
+        default_dir.join("target-events.tsv"),
         started,
     )?;
     let plan = prepare_at(json, false)?;
     drop(socks_hold);
-    let sync = plan.start().map_err(display_error)?;
+    let default_core = plan.start().map_err(display_error)?;
     event(
         events,
         started,
-        "explicit_sync_same_config_same_port_started",
+        "default_same_config_same_port_started",
     )?;
     let exchange = exchange_peer(socks_address, target_address, events, started, mode);
     let settled = match &exchange {
-        Ok(_) => wait_native_completion(&sync.control(), Instant::now() + IO_TIMEOUT),
-        Err(_) => Err("no Sync completion qualification after failed exchange".to_owned()),
+        Ok(_) => wait_native_completion(&default_core.control(), Instant::now() + IO_TIMEOUT),
+        Err(_) => Err("no default completion qualification after failed exchange".to_owned()),
     };
-    let control = sync.control();
-    let report = sync.shutdown().map_err(display_error);
+    let control = default_core.control();
+    let report = default_core.shutdown().map_err(display_error);
     event(
         events,
         started,
-        "sync_original_core_shutdown_and_supervisor_join_returned",
+        "default_original_core_shutdown_and_supervisor_join_returned",
     )?;
     let target_result = target.join();
-    fs::write(sync_dir.join("outcome.txt"), format!("exchange={exchange:?}\ncompletion={settled:?}\ncore={report:?}\ntarget={target_result:?}\nshared_go_server_pid={server_pid}\nshared_go_server_join=pending\n")).map_err(display_error)?;
+    fs::write(default_dir.join("outcome.txt"), format!("exchange={exchange:?}\ncompletion={settled:?}\ncore={report:?}\ntarget={target_result:?}\nshared_go_server_pid={server_pid}\nshared_go_server_join=pending\n")).map_err(display_error)?;
     let actual_peer = exchange?;
     settled?;
     target_result?.map_err(display_error)?;
     let report = report?;
-    validate_sync_fallback(report.as_ref(), mode, peer)?;
-    validate_native_core_report(&report, &control, mode, sync_dir, Some(actual_peer))
+    validate_default_selection(report.as_ref(), mode, peer)?;
+    validate_native_core_report(&report, &control, mode, default_dir, Some(actual_peer))
 }
 
 pub(crate) fn run(peer: Peer, mode: &str) -> Result<(), String> {
     let FallbackEvidence {
-        repeat, binary, actual_hash, label, case, dir, native_dir, sync_dir, started, events,
+        repeat, binary, actual_hash, label, case, dir, native_dir, default_dir, started, events,
     } = prepare_fallback_evidence(peer, mode)?;
     let observation = ObservationTarget::spawn()?;
     let observation_address = observation.address;
@@ -334,31 +335,31 @@ pub(crate) fn run(peer: Peer, mode: &str) -> Result<(), String> {
         directory: &native_dir,
     }.validate();
     fs::write(native_dir.join("outcome.txt"), format!("exchange={native_exchange:?}\nsettled={native_settled:?}\ncore={native_report:?}\ntarget={native_target_result:?}\nvalidation={native_validation:?}\nshared_go_server_pid={server_pid}\nshared_go_server_join=pending\n")).map_err(display_error)?;
-    let sync_validation = if native_validation.is_ok() {
-        run_sync_fallback(
-            SyncFallbackContext {
+    let default_validation = if native_validation.is_ok() {
+        run_default_selection(
+            DefaultSelectionContext {
                 server: &mut server, socks_address, target_address, events: &events, started,
-                json: &json, sync_dir: &sync_dir, server_pid, mode, peer,
+                json: &json, default_dir: &default_dir, server_pid, mode, peer,
             },
         )
     } else {
-        Err("Sync not executed after Native qualification failure".to_owned())
+        Err("Default selection skipped after Native qualification failure".to_owned())
     };
     // The original one held Go server is stopped/reaped only after both Core
     // owners return. Preserve its controlled-kill status, never label it natural.
     let server_result = server.terminate();
     event(&events, started, "pair_owned_go_stop_and_reap_returned")?;
     let observation_result = observation.shutdown();
-    fs::write(dir.join("outcome.txt"), format!("native={native_validation:?}\nsync={sync_validation:?}\nserver={server_result:?}\nobservation={observation_result:?}\nsame_config_sha256={config_hash}\n")).map_err(display_error)?;
+    fs::write(dir.join("outcome.txt"), format!("native={native_validation:?}\nsync={default_validation:?}\nserver={server_result:?}\nobservation={observation_result:?}\nsame_config_sha256={config_hash}\n")).map_err(display_error)?;
     let native_fields = native_validation?;
-    let sync_fields = sync_validation?;
+    let default_fields = default_validation?;
     server_result?;
     validate_observation(observation_result?)?;
     assert_case_listeners_rebound(server_address, socks_address, target_address, observation_address)?;
     if registered_peer(peer)?.1 != actual_hash {
         return Err("fixed Go image changed during pair".to_owned());
     }
-    fs::write(dir.join("result.json"), format!(r#"{{"schema":2,"status":"pass","scope":"fixed-go-native-to-default-rebind","mode":"{mode}","peer":"{label}","repeat":{repeat},"peer_sha256":"{actual_hash}","same_core_config_sha256":"{config_hash}","same_socks_port":true,"same_target_port":true,"shared_go_server_pid":{server_pid},"go_process_reaped":true,"go_exit_is_controlled_stop":true,"core_sessions":2,"uplink_bytes_each":14,"downlink_bytes_each":27,"all_listeners_rebound":true,"native":{native_fields},"sync":{sync_fields},"recovery_fresh_fencing_qualified":false}}"#)).map_err(display_error)?;
+    fs::write(dir.join("result.json"), format!(r#"{{"schema":2,"status":"pass","scope":"fixed-go-native-to-default-rebind","mode":"{mode}","peer":"{label}","repeat":{repeat},"peer_sha256":"{actual_hash}","same_core_config_sha256":"{config_hash}","same_socks_port":true,"same_target_port":true,"shared_go_server_pid":{server_pid},"go_process_reaped":true,"go_exit_is_controlled_stop":true,"core_sessions":2,"uplink_bytes_each":14,"downlink_bytes_each":27,"all_listeners_rebound":true,"native":{native_fields},"sync":{default_fields},"recovery_fresh_fencing_qualified":false}}"#)).map_err(display_error)?;
     println!(
         "H2_GO_FALLBACK|case={case}|mode={mode}|peer={label}|repeat={repeat}|status=pass|evidence={}",
         dir.display()
