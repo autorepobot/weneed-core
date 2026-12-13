@@ -31,8 +31,11 @@ fn start_core_with_total(server: SocketAddr, key: [u8; 32], total: Duration) -> 
     .unwrap();
     let listener_policy =
         SocksListenerPolicy::new(2048, 2048, poll, Duration::from_secs(8), session).unwrap();
-    let policy =
-        CoreHostPolicy::new(1, listener_policy, poll, poll, Duration::from_secs(15)).unwrap();
+    let policy = CoreHostPolicy::new(1, listener_policy, poll, poll, Duration::from_secs(15))
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
+        .unwrap();
     let reality = RealityClientDeadlinePolicy::new(
         Duration::from_secs(30),
         Duration::from_secs(10),

@@ -191,7 +191,11 @@ pub(super) fn short_budget_client(
     let handshake = SocksHandshakePolicy::new(Duration::from_millis(500), poll).unwrap();
     let session = SocksSessionPolicy::new(handshake, ESTABLISH, poll).unwrap();
     let listener = SocksListenerPolicy::new(8, 16, poll, BOUND, session).unwrap();
-    let policy = CoreHostPolicy::new(1, listener, poll, poll, BOUND).unwrap();
+    let policy = CoreHostPolicy::new(1, listener, poll, poll, BOUND)
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
+        .unwrap();
     let reserve = crate::test_ports::reserve_v4_tcp().unwrap();
     let value = client_value(
         case,

@@ -112,7 +112,11 @@ fn core_config(socks: SocketAddr, server: SocketAddr) -> String {
 
 fn native_core_policy() -> CoreHostPolicy {
     let base = core_policy();
-    CoreHostPolicy::new(1, base.listener(), POLL, POLL, Duration::from_secs(25)).unwrap()
+    CoreHostPolicy::new(1, base.listener(), POLL, POLL, Duration::from_secs(25))
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
+        .unwrap()
 }
 
 fn target_for_order(order: Order) -> Result<H1TargetFixture, String> {

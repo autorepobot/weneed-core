@@ -21,6 +21,9 @@ pub(super) fn policy() -> CoreHostPolicy {
     let session = SocksSessionPolicy::new(handshake, Duration::from_secs(30), poll).unwrap();
     let listener = SocksListenerPolicy::new(16, 16, poll, BOUND, session).unwrap();
     CoreHostPolicy::new(1, listener, poll, poll, BOUND)
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
         .unwrap()
         .with_grpc(GrpcCorePolicy {
             max_connections: 1,

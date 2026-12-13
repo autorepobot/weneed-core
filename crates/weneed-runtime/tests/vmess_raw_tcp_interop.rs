@@ -605,7 +605,11 @@ fn core_policy() -> CoreHostPolicy {
     let handshake = SocksHandshakePolicy::new(Duration::from_secs(10), POLL).unwrap();
     let session = SocksSessionPolicy::new(handshake, Duration::from_secs(30), POLL).unwrap();
     let listener = SocksListenerPolicy::new(8, 16, POLL, Duration::from_secs(8), session).unwrap();
-    CoreHostPolicy::new(1, listener, POLL, POLL, Duration::from_secs(12)).unwrap()
+    CoreHostPolicy::new(1, listener, POLL, POLL, Duration::from_secs(12))
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
+        .unwrap()
 }
 
 struct NeverResolver;

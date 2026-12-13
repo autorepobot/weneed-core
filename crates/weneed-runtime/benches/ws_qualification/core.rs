@@ -35,7 +35,11 @@ fn policy() -> io::Result<CoreHostPolicy> {
     let listener =
         SocksListenerPolicy::new(CAPACITY, CAPACITY, poll, Duration::from_secs(10), session)
             .map_err(io::Error::other)?;
-    CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(15)).map_err(io::Error::other)
+    CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(15))
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
+        .map_err(io::Error::other)
 }
 
 fn platform() -> PlatformNetwork {

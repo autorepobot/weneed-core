@@ -42,8 +42,9 @@ impl CoreHostPolicy {
     /// Upper bound on retained diagnostic records per Core generation.
     pub const MAX_SESSION_RECORD_CAPACITY: usize = 4096;
 
-    /// Set the FIFO limit for completed native socket sessions. Zero disables
-    /// detailed records. Totals and task accounting are always collected.
+    /// Set the FIFO limit for completed native socket sessions. Detailed
+    /// records are disabled by default (zero). Totals and task accounting
+    /// are always collected.
     ///
     /// # Errors
     /// Returns an error if the requested limit exceeds the per-Core maximum.
@@ -140,8 +141,7 @@ impl CoreHostPolicy {
         Ok(Self {
             max_socks_inbounds: u16::try_from(max_socks_inbounds)
                 .map_err(|_| CoreHostPolicyError::TooManySocksInbounds)?,
-            session_record_capacity: u16::try_from(Self::MAX_SESSION_RECORD_CAPACITY)
-                .map_err(|_| CoreHostPolicyError::SessionRecordCapacityExceeded)?,
+            session_record_capacity: 0,
             listener,
             connect_poll_interval,
             resolver_cancellation_bound,

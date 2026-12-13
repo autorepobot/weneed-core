@@ -84,7 +84,11 @@ fn policy() -> CoreHostPolicy {
     let session = SocksSessionPolicy::new(handshake, Duration::from_secs(30), poll).unwrap();
     let listener =
         SocksListenerPolicy::new(2048, 2048, poll, Duration::from_secs(8), session).unwrap();
-    CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(15)).unwrap()
+    CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(15))
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
+        .unwrap()
 }
 fn config_value(socks: SocketAddr, server: SocketAddr) -> serde_json::Value {
     serde_json::json!({

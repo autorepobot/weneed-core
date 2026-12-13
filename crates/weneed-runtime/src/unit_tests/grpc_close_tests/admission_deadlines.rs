@@ -23,6 +23,9 @@ fn admission_core(peer: SocketAddr) -> CoreInstance {
     let session = SocksSessionPolicy::new(handshake, IO, poll).unwrap();
     let listener = SocksListenerPolicy::new(8, 8, poll, Duration::from_secs(15), session).unwrap();
     let policy = CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(15))
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
         .unwrap()
         .with_grpc(GrpcCorePolicy {
             rpc_timeout: None,

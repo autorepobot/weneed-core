@@ -678,11 +678,21 @@ fn memory_full_capacity_whole_call_diagnostic_preserves_records() {
 
 #[test]
 #[ignore = "bounded real Core/SOCKS start, blocked session and post-shutdown record retention"]
+fn memory_real_core_shutdown_retains_records_for_control_and_repeated_drain() -> io::Result<()> {
+    verify_shutdown_history(Some(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY))
+}
+
+#[test]
+fn native_socket_totals_survive_shutdown_with_and_without_detailed_history() -> io::Result<()> {
+    verify_shutdown_history(None)?;
+    verify_shutdown_history(Some(1))
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "One bounded Core owner spans pre-start, real SOCKS, shutdown and retained-control checks"
 )]
-fn memory_real_core_shutdown_retains_records_for_control_and_repeated_drain() -> io::Result<()> {
+fn verify_shutdown_history(capacity: Option<usize>) -> io::Result<()> {
     use crate::{
         AllowAllSocketPolicy, CoreInstanceBuilder, PlatformNetworkCoverage,
         PlatformNetworkPurpose, RealityClientDeadlinePolicy, SocksHandshakePolicy,
@@ -722,6 +732,10 @@ fn memory_real_core_shutdown_retains_records_for_control_and_repeated_drain() ->
     let session = SocksSessionPolicy::new(handshake, budget, poll).unwrap();
     let listener = SocksListenerPolicy::new(3, 3, poll, budget, session).unwrap();
     let policy = CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(20)).unwrap();
+    let policy = match capacity {
+        Some(limit) => policy.with_session_record_capacity(limit).unwrap(),
+        None => policy,
+    };
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let roots = webpki_roots::TLS_SERVER_ROOTS
         .iter()
@@ -748,7 +762,7 @@ fn memory_real_core_shutdown_retains_records_for_control_and_repeated_drain() ->
     let initial = control
         .native_raw_socks_memory_snapshot()
         .expect("running native observer");
-    assert_eq!(initial.queue_limit, 4096);
+    assert_eq!(initial.queue_limit, capacity.unwrap_or_default());
     assert_eq!(initial.queue_len, 0);
     assert_eq!(initial.queue_capacity, 0);
     let mut socket = TcpStream::connect(address)?;
@@ -774,14 +788,27 @@ fn memory_real_core_shutdown_retains_records_for_control_and_repeated_drain() ->
         (0, 0, 0)
     );
     assert_eq!(native.snapshot.reports_completed, 1);
+    assert_eq!(native.snapshot.blocked, 1);
+    assert_eq!(native.snapshot.records_dropped, 0);
     let retained = control
         .native_raw_socks_memory_snapshot()
         .expect("retained control observer");
+    control.request_shutdown();
+    control.wait().map_err(io::Error::other)?;
+    if capacity.is_none() {
+        assert_eq!(retained.queue_len, 0);
+        assert_eq!(retained.queue_capacity_bytes, 0);
+        assert_eq!(retained.queue_growth_events, 0);
+        assert_eq!(control.take_native_raw_socks_session(), None);
+        assert!(
+            control.drain_native_raw_socks_sessions().is_empty(),
+            "disabled recording must not retain a blocked session"
+        );
+        return Ok(());
+    }
     assert_eq!(retained.queue_len, 1);
     assert!(retained.queue_capacity >= retained.queue_len);
     assert!(retained.queue_capacity_bytes >= retained.record_bytes);
-    control.request_shutdown();
-    control.wait().map_err(io::Error::other)?;
     let drained = control.drain_native_raw_socks_sessions();
     assert_eq!(drained.len(), 1);
     assert_eq!(

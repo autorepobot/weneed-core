@@ -41,7 +41,11 @@ impl Fixture {
         .unwrap();
         let listener =
             SocksListenerPolicy::new(4, 8, POLL, Duration::from_secs(4), session).unwrap();
-        let policy = CoreHostPolicy::new(1, listener, POLL, POLL, Duration::from_secs(6)).unwrap();
+        let policy = CoreHostPolicy::new(1, listener, POLL, POLL, Duration::from_secs(6))
+            .and_then(|policy| {
+                policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+            })
+            .unwrap();
         let platform = PlatformNetwork::new(
             Arc::new(AllowAllSocketPolicy),
             PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::VlessRawTcp),

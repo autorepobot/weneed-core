@@ -311,6 +311,26 @@ fn policy_types_core_host_policy_validates_all_invariants() {
     assert_eq!(ok.shutdown_timeout(), Duration::from_secs(5));
 }
 
+#[test]
+fn socket_session_history_is_disabled_by_default_and_explicitly_bounded() {
+    let poll = Duration::from_millis(20);
+    let listener = sample_listener_policy(Duration::from_secs(2));
+    let ok = CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(5)).unwrap();
+    assert_eq!(ok.session_record_capacity(), 0);
+    let max = CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY;
+    for capacity in [0, 1, 31, max] {
+        let opted = ok.with_session_record_capacity(capacity).unwrap();
+        assert_eq!(opted.session_record_capacity(), capacity);
+        assert_eq!(opted.with_session_record_capacity(0).unwrap(), ok);
+    }
+    for capacity in [max + 1, usize::MAX] {
+        assert_eq!(
+            ok.with_session_record_capacity(capacity),
+            Err(CoreHostPolicyError::SessionRecordCapacityExceeded)
+        );
+    }
+}
+
 struct ScriptedErrorIo {
     read_kind: io::ErrorKind,
     write_kind: io::ErrorKind,

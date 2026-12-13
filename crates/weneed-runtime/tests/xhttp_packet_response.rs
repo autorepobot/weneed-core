@@ -203,7 +203,11 @@ fn host_policy() -> CoreHostPolicy {
     )
     .unwrap();
     let listener = SocksListenerPolicy::new(4, 4, poll, WAIT, policy).unwrap();
-    CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(10)).unwrap()
+    CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(10))
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
+        .unwrap()
 }
 
 fn prepare_core(config: &Value) -> weneed_runtime::PreparedCorePlan {

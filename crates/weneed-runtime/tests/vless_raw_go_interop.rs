@@ -216,6 +216,9 @@ fn policy() -> CoreHostPolicy {
         poll,
         Duration::from_secs(15),
     )
+    .and_then(|policy| {
+        policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+    })
     .unwrap()
 }
 fn security_inputs() -> CoreVlessClientConfig {

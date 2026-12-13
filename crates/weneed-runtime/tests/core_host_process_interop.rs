@@ -1959,7 +1959,11 @@ fn core_policy() -> CoreHostPolicy {
     let handshake = SocksHandshakePolicy::new(Duration::from_secs(3), POLL).unwrap();
     let session = SocksSessionPolicy::new(handshake, Duration::from_secs(12), POLL).unwrap();
     let listener = SocksListenerPolicy::new(16, 32, POLL, Duration::from_secs(5), session).unwrap();
-    CoreHostPolicy::new(1, listener, POLL, POLL, Duration::from_secs(7)).unwrap()
+    CoreHostPolicy::new(1, listener, POLL, POLL, Duration::from_secs(7))
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
+        .unwrap()
 }
 
 #[cfg(feature = "transport-xhttp")]

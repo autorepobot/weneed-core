@@ -39,6 +39,9 @@ fn policy() -> io::Result<CoreHostPolicy> {
             .map_err(io::Error::other)?;
     Ok(
         CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(15))
+            .and_then(|policy| {
+                policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+            })
             .map_err(io::Error::other)?
             .with_grpc(GrpcCorePolicy {
                 idle_retention: Duration::from_secs(3),

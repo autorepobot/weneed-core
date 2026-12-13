@@ -92,6 +92,9 @@ fn prepare(config: &Config) -> io::Result<PreparedCorePlan> {
         SocksListenerPolicy::new(CAPACITY, CAPACITY, poll, Duration::from_secs(8), session)
             .map_err(io::Error::other)?;
     let policy = CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(15))
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
         .map_err(io::Error::other)?;
     let purpose = if config.security == "plain" {
         PlatformNetworkPurpose::VlessRawTcp

@@ -175,7 +175,11 @@ pub(super) fn policy() -> CoreHostPolicy {
     let handshake = SocksHandshakePolicy::new(Duration::from_secs(10), poll).unwrap();
     let session = SocksSessionPolicy::new(handshake, Duration::from_secs(30), poll).unwrap();
     let listener = SocksListenerPolicy::new(8, 16, poll, BOUND, session).unwrap();
-    CoreHostPolicy::new(1, listener, poll, poll, BOUND).unwrap()
+    CoreHostPolicy::new(1, listener, poll, poll, BOUND)
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
+        .unwrap()
 }
 
 pub(super) fn platform() -> PlatformNetwork {

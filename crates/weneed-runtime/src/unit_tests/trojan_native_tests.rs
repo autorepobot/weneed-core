@@ -243,6 +243,9 @@ fn test_policy() -> CoreHostPolicy {
     .unwrap();
     let listener = SocksListenerPolicy::new(64, 64, poll, Duration::from_secs(8), session).unwrap();
     CoreHostPolicy::new(32, listener, poll, poll, Duration::from_secs(12))
+        .and_then(|policy| {
+            policy.with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        })
         .unwrap()
         .with_grpc(GrpcCorePolicy {
             response: GrpcResponsePolicy::Strict,
