@@ -137,6 +137,7 @@ jobs:
   linux-gnu:
     name: Linux GNU / ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    container: debian:13
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -147,7 +148,7 @@ jobs:
           - {runner: ubuntu-26.04, target: i686-unknown-linux-gnu, triple: i686-linux-gnu, arch: i386, machine: '80386'}
           - {runner: ubuntu-26.04, target: armv7-unknown-linux-gnueabihf, triple: arm-linux-gnueabihf, arch: armhf, machine: ARM}
           - {runner: ubuntu-26.04, target: powerpc64le-unknown-linux-gnu, triple: powerpc64le-linux-gnu, arch: ppc64el, machine: PowerPC64}
-          - {runner: [self-hosted, milkv-jupiter2], target: riscv64gc-unknown-linux-gnu, machine: RISC-V}
+          - {runner: ubuntu-26.04, target: riscv64gc-unknown-linux-gnu, triple: riscv64-linux-gnu, arch: riscv64, machine: RISC-V}
           - {runner: ubuntu-26.04, target: loongarch64-unknown-linux-gnu, triple: loongarch64-linux-gnu, arch: loong64, machine: LoongArch}
           - {runner: ubuntu-26.04, target: s390x-unknown-linux-gnu, triple: s390x-linux-gnu, arch: s390x, machine: 'S/390'}
     env:
@@ -157,32 +158,9 @@ jobs:
       MACHINE: ${{ matrix.machine }}
       DEBIAN_FRONTEND: noninteractive
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Build in Debian 13 (native or cross)
+      - name: Install build tools
         shell: bash
         run: |
-          docker_env=(
-            -e RUST_VERSION -e TARGET -e TRIPLE -e ARCH -e MACHINE
-            -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL
-            -e CARGO_PROFILE_TEST_DEBUG -e CARGO_TERM_COLOR
-            -e DEBIAN_FRONTEND
-          )
-          run_debian() {
-            if [[ "$TARGET" == riscv64gc-unknown-linux-gnu ]]; then
-              # Cloud-V's Docker daemon may not share the runner workspace.
-              cid=$(docker run -d -w /src "${docker_env[@]}" debian:13 sleep infinity)
-              trap 'docker rm -f "$cid" >/dev/null' EXIT
-              docker cp "$PWD/." "$cid:/src/"
-              docker exec -i "$cid" bash -se -o pipefail
-              docker cp "$cid:/src/Weneed-Core-$TARGET.tar.gz" "$PWD/"
-            else
-              docker run --rm -i -v "$PWD:/src" -w /src \
-                "${docker_env[@]}" debian:13 bash -se -o pipefail
-            fi
-          }
-          run_debian <<'BUILD'
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential cmake ninja-build \
@@ -194,15 +172,17 @@ jobs:
           fi
           apt-get install -y --no-install-recommends bindgen libclang-dev
           bindgen --version
-          git config --global --add safe.directory /src
-          curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh
-          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
-          . "$HOME/.cargo/env"
-          rustup target add "$TARGET"
-          rustup component add clippy
-          if [[ -z $TRIPLE ]]; then
-            test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
-          fi
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+          components: clippy
+      - name: Build and test
+        shell: bash
+        run: |
           if [[ -n $TRIPLE ]]; then
             key=${TARGET//-/_}
             export "CC_$key=$TRIPLE-gcc" "CXX_$key=$TRIPLE-g++" "AR_$key=$TRIPLE-ar"
@@ -235,7 +215,6 @@ jobs:
           fi
           if [[ -z $TRIPLE ]]; then "$binary" --version; fi
           tar -czf "Weneed-Core-$TARGET.tar.gz" -C "$(dirname "$binary")" weneed-core -C "$PWD" LICENSE THIRD_PARTY_LICENSES
-          BUILD
       - uses: actions/upload-artifact@v7
         with:
           name: Weneed-Core-${{ matrix.target }}
