@@ -1296,7 +1296,11 @@ impl RawBodyWriter {
     fn install_encryption_observation(&mut self, control: EncryptionDirectControl) {
         match self {
             Self::Encrypted(codec) => codec.install_direct_observation(control),
-            Self::VisionEncrypted(codec) => codec.inner_mut().install_direct_observation(control),
+            Self::VisionEncrypted(codec) => {
+                if let Ok(inner) = codec.try_inner_mut() {
+                    inner.install_direct_observation(control);
+                }
+            }
             Self::Plain | Self::Vision(_) | Self::Vmess(_) => {}
         }
     }
@@ -1317,7 +1321,11 @@ impl RawBodyWriter {
         match self {
             Self::Plain | Self::Vmess(_) => None,
             Self::Encrypted(codec) => Some(std::io::Write::write(codec, input)),
-            Self::VisionEncrypted(codec) => Some(std::io::Write::write(codec.inner_mut(), input)),
+            Self::VisionEncrypted(codec) => Some(
+                codec
+                    .try_inner_mut()
+                    .and_then(|inner| std::io::Write::write(inner, input)),
+            ),
             Self::Vision(_) => unreachable!("vision request header is plaintext"),
         }
     }
@@ -1329,12 +1337,14 @@ impl RawBodyWriter {
             Self::VisionEncrypted(codec) => Some(std::io::Write::flush(codec)),
         }
     }
-    fn facade(&mut self) -> Option<&mut BodyFacadeWrite> {
+    fn try_facade(&mut self) -> io::Result<Option<&mut BodyFacadeWrite>> {
         match self {
-            Self::Plain | Self::Vmess(_) => None,
-            Self::Vision(codec) => Some(codec.inner_mut()),
-            Self::Encrypted(codec) => Some(codec.get_mut()),
-            Self::VisionEncrypted(codec) => Some(codec.inner_mut().get_mut()),
+            Self::Plain | Self::Vmess(_) => Ok(None),
+            Self::Vision(codec) => codec.try_inner_mut().map(Some),
+            Self::Encrypted(codec) => Ok(Some(codec.get_mut())),
+            Self::VisionEncrypted(codec) => codec
+                .try_inner_mut()
+                .map(|inner| Some(inner.get_mut())),
         }
     }
     /// Contiguous front slice of committed codec output awaiting the socket.
@@ -1347,14 +1357,15 @@ impl RawBodyWriter {
             Self::Vmess(codec) => codec.front(),
         }
     }
-    fn consume(&mut self, count: usize) {
+    fn consume(&mut self, count: usize) -> io::Result<()> {
         match self {
             Self::Vmess(codec) => codec.consume(count),
-            Self::Vision(codec) => codec.inner_mut().consume(count),
+            Self::Vision(codec) => codec.try_inner_mut()?.consume(count),
             Self::Encrypted(codec) => codec.get_mut().consume(count),
-            Self::VisionEncrypted(codec) => codec.inner_mut().get_mut().consume(count),
+            Self::VisionEncrypted(codec) => codec.try_inner_mut()?.get_mut().consume(count),
             Self::Plain => {}
         }
+        Ok(())
     }
     fn finish(&mut self) -> io::Result<()> {
         match self {
@@ -2060,7 +2071,7 @@ impl RawWriter {
             if n == 0 {
                 return Err(io::Error::from(io::ErrorKind::WriteZero));
             }
-            self.body.consume(n);
+            self.body.consume(n)?;
         }
     }
 
@@ -2079,7 +2090,7 @@ impl RawWriter {
         // Signal its owner only after every encoded byte has been submitted.
         if self
             .body
-            .facade()
+            .try_facade()?
             .is_some_and(|facade| facade.direct_requested)
             && let Some(control) = &self.direct
         {
@@ -2168,7 +2179,10 @@ impl RawWriter {
                     }
                     let take = front.len();
                     owned.extend_from_slice(front);
-                    self.body.consume(take);
+                    self.body.consume(take).inspect_err(|e| {
+                        io_failure(&self.facts, VlessRawPhase::Write, e);
+                        guard.complete = true;
+                    })?;
                 }
                 (accepted, true)
             } else {

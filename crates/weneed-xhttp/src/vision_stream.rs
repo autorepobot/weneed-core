@@ -369,6 +369,7 @@ impl<W: VisionDirectIo, E> VisionClientWriteHalf<W, E> {
                 VisionWriteProgress::NextFrame(next) => frame = next,
                 VisionWriteProgress::BatchComplete(effect) => {
                     self.pending_direct_write = effect == EncoderEffect::SwitchToRawAfterWrite;
+                    self.try_finish_direct_write_after_commit();
                     return Ok(());
                 }
             }
@@ -390,8 +391,27 @@ impl<W: VisionDirectIo, E> VisionClientWriteHalf<W, E> {
         }
     }
 
-    pub fn inner_mut(&mut self) -> &mut W {
-        &mut self.inner
+    /// Returns whether a completed `VisionCommand::Direct` frame still awaits
+    /// flushing and `enter_direct_write()` on the inner writer.
+    #[must_use]
+    pub const fn has_pending_direct_write(&self) -> bool {
+        self.pending_direct_write
+    }
+
+    /// Returns a mutable reference to the inner writer only after committing
+    /// any accepted write-side Direct transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns any flush or `enter_direct_write` failure if a pending Direct
+    /// transition cannot yet be committed, preventing callers from operating on
+    /// the inner writer while it is still in old-layer TLS framing.
+    pub fn try_inner_mut(&mut self) -> io::Result<&mut W>
+    where
+        W: Write,
+    {
+        self.finish_direct_write()?;
+        Ok(&mut self.inner)
     }
 
     pub const fn inner(&self) -> &W {
@@ -408,6 +428,20 @@ impl<W: VisionDirectIo, E> VisionClientWriteHalf<W, E> {
             self.pending_direct_write = false;
         }
         Ok(())
+    }
+
+    fn try_finish_direct_write_after_commit(&mut self)
+    where
+        W: Write,
+    {
+        // Plaintext bytes for this batch are already committed to `self.inner`.
+        // Commit Direct eagerly so a last-write Direct frame (with zero
+        // subsequent writes) never leaves `self.inner` in old-layer framing;
+        // on transient/flush failure keep `pending_direct_write = true` so
+        // `flush`, `try_inner_mut`, `into_inner`, or the next write surfaces it.
+        if self.pending_direct_write && self.finish_direct_write().is_err() {
+            debug_assert!(self.pending_direct_write);
+        }
     }
 
     fn write_prepared_frame(&mut self, frame: &PreparedFrame) -> io::Result<VisionWriteProgress>
@@ -453,6 +487,7 @@ where
                 VisionWriteProgress::NextFrame(next) => frame = next,
                 VisionWriteProgress::BatchComplete(effect) => {
                     self.pending_direct_write = effect == EncoderEffect::SwitchToRawAfterWrite;
+                    self.try_finish_direct_write_after_commit();
                     return Ok(consumed);
                 }
             }
@@ -638,8 +673,27 @@ impl<S: VisionDirectIo, E> VisionStream<S, E> {
         &self.classification
     }
 
-    pub fn inner_mut(&mut self) -> &mut S {
-        &mut self.inner
+    /// Returns whether a completed `VisionCommand::Direct` frame still awaits
+    /// flushing and `enter_direct_write()` on the inner stream.
+    #[must_use]
+    pub const fn has_pending_direct_write(&self) -> bool {
+        self.pending_direct_write
+    }
+
+    /// Returns a mutable reference to the inner stream only after committing
+    /// any accepted write-side Direct transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns any flush or `enter_direct_write` failure if a pending Direct
+    /// transition cannot yet be committed, preventing callers from operating on
+    /// the inner stream while it is still in old-layer TLS framing.
+    pub fn try_inner_mut(&mut self) -> io::Result<&mut S>
+    where
+        S: Write,
+    {
+        self.finish_direct_write()?;
+        Ok(&mut self.inner)
     }
 
     pub const fn inner_ref(&self) -> &S {
@@ -656,6 +710,15 @@ impl<S: VisionDirectIo, E> VisionStream<S, E> {
             self.pending_direct_write = false;
         }
         Ok(())
+    }
+
+    fn try_finish_direct_write_after_commit(&mut self)
+    where
+        S: Write,
+    {
+        if self.pending_direct_write && self.finish_direct_write().is_err() {
+            debug_assert!(self.pending_direct_write);
+        }
     }
 
     fn finish_direct_read(&mut self) -> io::Result<()> {
@@ -829,6 +892,7 @@ where
                 VisionWriteProgress::NextFrame(next) => frame = next,
                 VisionWriteProgress::BatchComplete(effect) => {
                     self.pending_direct_write = effect == EncoderEffect::SwitchToRawAfterWrite;
+                    self.try_finish_direct_write_after_commit();
                     return Ok(consumed);
                 }
             }

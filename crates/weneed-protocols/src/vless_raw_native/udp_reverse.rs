@@ -586,14 +586,16 @@ impl RawEndpoint {
                                 Kind::MalformedVless,
                             ))
                         })?;
-                    let stream =
-                        EncryptedVlessStream::new(BodyFacadeDuplex::new_no_direct(), outcome.established)
-                            .map_err(|_| {
-                                facts.fail(VlessRawFailure::new(
-                                    Phase::EncryptionHandshake,
-                                    Kind::EncryptionHandshake,
-                                ))
-                            })?;
+                    let stream = EncryptedVlessStream::new_no_direct(
+                        BodyFacadeDuplex::new_no_direct(),
+                        outcome.established,
+                    )
+                    .map_err(|_| {
+                        facts.fail(VlessRawFailure::new(
+                            Phase::EncryptionHandshake,
+                            Kind::EncryptionHandshake,
+                        ))
+                    })?;
                     let (enc_read, enc_write, ()) = stream
                         .try_split_with(|d| {
                             Ok::<_, std::convert::Infallible>((d.read, d.write, ()))

@@ -426,6 +426,11 @@ impl Write for CancellationAwareAuthenticatedSession {
     }
 }
 
+/// Monotonic upper bound for draining `target -> client` after the fallback client
+/// sends TCP FIN (clean EOF), preventing silent/half-open-tolerant `dest` servers
+/// from pinning upstream sockets and listener permits indefinitely.
+pub const FALLBACK_POST_CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub struct FallbackSession {
     pub(crate) target_to_client: FallbackTargetFlight<TcpStream>,
     pub(crate) client_reader: TcpStream,
@@ -433,6 +438,7 @@ pub struct FallbackSession {
     pub(crate) target_writer: TcpStream,
     pub(crate) cancellation: CancellationToken,
     pub(crate) cancellation_poll: Duration,
+    pub(crate) post_client_eof_drain_timeout: Duration,
     pub(crate) target_reservation: Option<Box<dyn Send + Sync>>,
 }
 
@@ -510,8 +516,15 @@ impl FallbackSession {
             target_writer,
             cancellation,
             cancellation_poll,
+            post_client_eof_drain_timeout: FALLBACK_POST_CLIENT_EOF_DRAIN_TIMEOUT,
             target_reservation: None,
         })
+    }
+
+    #[must_use]
+    pub const fn with_post_client_eof_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.post_client_eof_drain_timeout = timeout;
+        self
     }
 
     #[must_use]
@@ -545,6 +558,7 @@ impl FallbackSession {
             mut target_writer,
             cancellation,
             cancellation_poll,
+            post_client_eof_drain_timeout,
         } = self;
 
         configure_relay_timeouts(
@@ -598,7 +612,33 @@ impl FallbackSession {
             }
 
             let first = receive_direction_result(&receiver)?;
-            let second = receive_direction_result(&receiver)?;
+            let second = if first == (RelayDirection::ClientToTarget, DirectionTermination::EndOfStream) {
+                match receiver.recv_timeout(post_client_eof_drain_timeout) {
+                    Ok((direction, result)) => result.map(|termination| (direction, termination))?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        stop_relay(
+                            &shared.stopped,
+                            &shared.client_control,
+                            &shared.target_control,
+                        );
+                        match receive_direction_result(&receiver) {
+                            Ok(second) => second,
+                            Err(err @ RuntimeError::RelayThreadPanicked(_)) => return Err(err),
+                            Err(_) => (
+                                RelayDirection::TargetToClient,
+                                DirectionTermination::StoppedByPeer,
+                            ),
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(RuntimeError::RelayThreadPanicked(
+                            "unknown fallback direction",
+                        ));
+                    }
+                }
+            } else {
+                receive_direction_result(&receiver)?
+            };
             Ok(combine_direction_results(first, second))
         })
     }
@@ -1284,5 +1324,89 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err_invalid.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn relay_client_clean_fin_against_silent_dest_stops_within_drain_timeout() {
+        let cancellation = CancellationToken::new();
+        let (session, client_peer, mut target_peer) =
+            fallback_session(cancellation, &[], Duration::from_millis(20));
+        let session = session.with_post_client_eof_drain_timeout(Duration::from_millis(120));
+        let started = Instant::now();
+        let relay = thread::spawn(move || session.relay());
+
+        // Client sends clean TCP FIN and drops; target stays silent and never closes write half.
+        client_peer
+            .shutdown(Shutdown::Write)
+            .expect("client clean FIN");
+        drop(client_peer);
+
+        // Target reads client FIN, keeps its own write half open, then waits for relay teardown.
+        target_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set target read timeout");
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            target_peer.read(&mut buf).expect("target observes client FIN"),
+            0
+        );
+
+        let termination = relay
+            .join()
+            .expect("relay thread joined")
+            .expect("drain timeout terminates cleanly");
+        assert_eq!(termination, FallbackRelayTermination::EndOfStream);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "silent dest must be released promptly after drain timeout, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn relay_client_clean_fin_against_responsive_dest_delivers_full_response() {
+        let cancellation = CancellationToken::new();
+        let (session, mut client_peer, mut target_peer) =
+            fallback_session(cancellation, &[], Duration::from_millis(20));
+        let session = session.with_post_client_eof_drain_timeout(Duration::from_secs(2));
+        let relay = thread::spawn(move || session.relay());
+
+        let target_worker = thread::spawn(move || {
+            target_peer
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set target read timeout");
+            let mut req = Vec::new();
+            target_peer.read_to_end(&mut req).expect("read client request and FIN");
+            assert_eq!(req, b"half-close-request");
+            thread::sleep(Duration::from_millis(80));
+            target_peer
+                .write_all(b"full-delayed-response")
+                .expect("write delayed response");
+            target_peer
+                .shutdown(Shutdown::Write)
+                .expect("target clean FIN");
+        });
+
+        client_peer
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set client read timeout");
+        client_peer
+            .write_all(b"half-close-request")
+            .expect("write client request");
+        client_peer
+            .shutdown(Shutdown::Write)
+            .expect("client clean FIN");
+        let mut resp = Vec::new();
+        client_peer
+            .read_to_end(&mut resp)
+            .expect("read full delayed response");
+        assert_eq!(resp, b"full-delayed-response");
+
+        target_worker.join().expect("target worker joined");
+        let termination = relay
+            .join()
+            .expect("relay thread joined")
+            .expect("responsive half-close relay succeeds");
+        assert_eq!(termination, FallbackRelayTermination::EndOfStream);
     }
 }

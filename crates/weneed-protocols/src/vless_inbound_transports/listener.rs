@@ -28,7 +28,7 @@ use crate::ntp_sync::NtpClock;
 use crate::prefixed_io::PrefixedIo;
 use crate::proxy_protocol::InboundEndpointContext;
 use crate::raw_server_async_session::select_establishment;
-use crate::raw_tls_config::{AcceptServerTlsOutcome, accept_server_tls_async};
+use crate::raw_tls_config::{AcceptServerTlsOutcome, accept_server_tls_async_with_vision};
 use crate::reality_server_async_cpu::RealityCpuOwner;
 use crate::reality_server_async_handshake::{
     RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix,
@@ -313,13 +313,15 @@ where
                 prefix: Bytes::from(wire_buf),
             };
             let tls_endpoint = tls.endpoint();
+            let has_vision_users = prepared.runtime.has_vision_users();
             let hs = match Box::pin(select_establishment(
-                accept_server_tls_async(
+                accept_server_tls_async_with_vision(
                     prefixed,
                     &tls_endpoint,
                     verified_ip,
                     Some(socket_local.ip()),
                     Some(socket_local),
+                    has_vision_users,
                 ),
                 Some(admitted_at + hs_timeout.min(policy.establishment_timeout())),
                 cancellation,
@@ -419,6 +421,7 @@ where
                     return Err(handshake_read_err(err.kind()));
                 }
             };
+            let has_vision_users = prepared.runtime.has_vision_users();
             let hs_ctx = RealityAsyncHandshakeContext::new(
                 Arc::clone(&live.runtime),
                 Arc::clone(&live.network),
@@ -428,7 +431,8 @@ where
                 live.reality_observer.buffers(),
             )
             .with_target_endpoint(live.target_endpoint.clone())
-            .with_proxy_endpoints(Some((verified_client, route_local)));
+            .with_proxy_endpoints(Some((verified_client, route_local)))
+            .with_vision_flow_override(has_vision_users);
             // The parent deadline starts at accept. It must not continue into a
             // successfully established fallback or business stream.
             let capture = handshake_with_prefix(tcp, &wire_buf, admitted_at, hs_ctx);
@@ -482,7 +486,17 @@ where
                     }
                     let reality_direct =
                         if prepared.is_pure_tcp && prepared.runtime.server_encryption().is_none() {
-                            tls_stream.server_direct_control(proof).ok()
+                            match tls_stream.server_direct_control(proof) {
+                                Ok(ctrl) => Some(ctrl),
+                                Err(err) => {
+                                    if has_vision_users {
+                                        prepared.state.raw.handshake_failure(err.to_string());
+                                        drop(handshake_guard);
+                                        return Err(handshake_read_err(err.kind()));
+                                    }
+                                    None
+                                }
+                            }
                         } else {
                             None
                         };

@@ -88,6 +88,7 @@ pub struct EncryptedVlessStream<S> {
     pending_write: Option<PendingWrite>,
     write_failed: Option<io::ErrorKind>,
     write_direct: bool,
+    direct_allowed: bool,
     outbound_direct_masker: Option<DirectHeaderMasker>,
     /// Optional metadata sink; never supplies Direct requests or changes IO.
     #[cfg(feature = "experimental-vless-raw-async")]
@@ -239,10 +240,32 @@ impl<S> EncryptedVlessStream<S> {
             pending_write: None,
             write_failed: None,
             write_direct: false,
+            direct_allowed: true,
             outbound_direct_masker: None,
             #[cfg(feature = "experimental-vless-raw-async")]
             direct_observation: None,
         })
+    }
+
+    /// Wraps an already-authenticated transport with Vision Direct bypass disabled
+    /// (for carried/multiplexed streams such as Mux and Reverse).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the negotiated record parameters cannot initialize
+    /// the authenticated record state.
+    pub fn new_no_direct(
+        inner: S,
+        crypto: EstablishedCrypto,
+    ) -> Result<Self, EncryptedVlessStreamBuildError> {
+        Self::new(inner, crypto).map(|stream| stream.with_direct_allowed(false))
+    }
+
+    /// Configures whether Vision Direct bypass is permitted on this encrypted stream.
+    #[must_use]
+    pub const fn with_direct_allowed(mut self, allowed: bool) -> Self {
+        self.direct_allowed = allowed;
+        self
     }
 
     /// Returns a shared reference to the wrapped transport.
@@ -267,6 +290,12 @@ impl<S> EncryptedVlessStream<S> {
     /// Returns `InvalidInput` if a handshake or encrypted record is incomplete,
     /// or the recorded read failure if the direction has already failed.
     pub fn enter_direct_read(&mut self) -> io::Result<()> {
+        if !self.direct_allowed {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "VLESS encrypted Direct read is disabled on this carrier",
+            ));
+        }
         match self.read_state {
             ReadState::Direct { .. } | ReadState::CleanEof => return Ok(()),
             ReadState::Header { filled: 0, .. } if self.opener.is_some() => {}
@@ -303,6 +332,12 @@ impl<S> EncryptedVlessStream<S> {
     /// `InvalidInput` before an outbound handshake prefix is written, or the
     /// recorded write failure when the direction cannot write.
     pub fn enter_direct_write(&mut self) -> io::Result<()> {
+        if !self.direct_allowed {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "VLESS encrypted Direct write is disabled on this carrier",
+            ));
+        }
         if let Some(kind) = self.write_failed {
             return Err(io::Error::new(kind, "VLESS encrypted write side failed"));
         }
@@ -376,6 +411,7 @@ impl<S> EncryptedVlessStream<S> {
             pending_write,
             write_failed,
             write_direct,
+            direct_allowed,
             outbound_direct_masker,
             #[cfg(feature = "experimental-vless-raw-async")]
             direct_observation,
@@ -394,6 +430,7 @@ impl<S> EncryptedVlessStream<S> {
             pending_write: None,
             write_failed: Some(io::ErrorKind::Unsupported),
             write_direct: false,
+            direct_allowed,
             outbound_direct_masker: None,
             #[cfg(feature = "experimental-vless-raw-async")]
             direct_observation: direct_observation.clone(),
@@ -411,6 +448,7 @@ impl<S> EncryptedVlessStream<S> {
             pending_write,
             write_failed,
             write_direct,
+            direct_allowed,
             outbound_direct_masker,
             #[cfg(feature = "experimental-vless-raw-async")]
             direct_observation,
@@ -488,7 +526,11 @@ impl<S> EncryptedVlessStream<S> {
 
 impl<S> crate::vision_direct::VisionDirectIo for EncryptedVlessStream<S> {
     fn direct_capability(&self) -> weneed_vision_core::RawBypassCapability {
-        weneed_vision_core::RawBypassCapability::BufferedCopy
+        if self.direct_allowed {
+            weneed_vision_core::RawBypassCapability::BufferedCopy
+        } else {
+            weneed_vision_core::RawBypassCapability::Unavailable
+        }
     }
 
     fn enter_direct_read(&mut self) -> io::Result<()> {

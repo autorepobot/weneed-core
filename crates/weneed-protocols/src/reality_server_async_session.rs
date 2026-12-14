@@ -175,6 +175,11 @@ where
     .await
 }
 
+/// Monotonic upper bound for draining `target -> client` after the fallback client
+/// sends TCP FIN (clean EOF), preventing silent/half-open-tolerant `dest` servers
+/// from pinning upstream sockets and listener permits indefinitely.
+pub const FALLBACK_POST_CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
 // One shared transfer body lets deterministic bounded endpoints exercise the
 // actual partial-I/O and cancellation path used after the socket handoff.
 async fn relay_fallback_io_with_limits<C, T, P>(
@@ -190,27 +195,67 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
     P: AsyncRead + Unpin,
 {
+    relay_fallback_io_with_limits_and_drain_timeout(
+        client,
+        target,
+        prefix,
+        cancellation,
+        observer,
+        limits,
+        FALLBACK_POST_CLIENT_EOF_DRAIN_TIMEOUT,
+    )
+    .await
+}
+
+async fn relay_fallback_io_with_limits_and_drain_timeout<C, T, P>(
+    client: C,
+    target: T,
+    prefix: P,
+    cancellation: weneed_reality_server_flight::CancellationToken,
+    observer: &RealityServerAsyncObserver,
+    limits: RealityServerFallbackLimits,
+    post_client_eof_drain_timeout: Duration,
+) -> io::Result<AuthenticatedRelayTermination>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+    P: AsyncRead + Unpin,
+{
     let (mut client_reader, mut client_writer) = tokio::io::split(client);
     let (target_reader, mut target_writer) = tokio::io::split(target);
     let mut target_reader = prefix.chain(target_reader);
     let transfer = async {
-        tokio::try_join!(
-            copy_fallback_direction_with_limit(
-                &mut client_reader,
-                &mut target_writer,
-                observer,
-                false,
-                limits.upload,
-            ),
-            copy_fallback_direction_with_limit(
-                &mut target_reader,
-                &mut client_writer,
-                observer,
-                true,
-                limits.download,
-            ),
-        )?;
-        Ok(AuthenticatedRelayTermination::EndOfStream)
+        let c2t = copy_fallback_direction_with_limit(
+            &mut client_reader,
+            &mut target_writer,
+            observer,
+            false,
+            limits.upload,
+        );
+        let t2c = copy_fallback_direction_with_limit(
+            &mut target_reader,
+            &mut client_writer,
+            observer,
+            true,
+            limits.download,
+        );
+        tokio::pin!(c2t);
+        tokio::pin!(t2c);
+        tokio::select! {
+            c2t_res = &mut c2t => {
+                c2t_res?;
+                let deadline = tokio::time::Instant::now() + post_client_eof_drain_timeout;
+                if let Ok(t2c_res) = tokio::time::timeout_at(deadline, &mut t2c).await {
+                    t2c_res?;
+                }
+                Ok(AuthenticatedRelayTermination::EndOfStream)
+            }
+            t2c_res = &mut t2c => {
+                t2c_res?;
+                c2t.await?;
+                Ok(AuthenticatedRelayTermination::EndOfStream)
+            }
+        }
     };
     tokio::select! {
         biased;

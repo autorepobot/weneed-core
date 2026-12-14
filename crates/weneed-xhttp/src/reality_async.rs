@@ -1077,6 +1077,18 @@ where
     }
 
     #[must_use]
+    pub fn with_vision_flow(mut self, vision_flow: bool) -> Self {
+        self.state.vision_flow = self.state.vision_flow || vision_flow;
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn vision_flow_enabled(&self) -> bool {
+        self.state.vision_flow
+    }
+
+    #[must_use]
     pub fn with_client_config_ktls(
         self,
         cfg: &std::sync::Arc<rustls::ClientConfig>,
@@ -1201,7 +1213,13 @@ where
             Err(error) => {
                 let error = io::Error::new(io::ErrorKind::InvalidData, error);
                 self.observe_tls_failure(TlsFailureOperation::ProcessPackets, &error);
-                if self.state.write_framing == WriteFraming::Tls {
+                if self.state.write_framing == WriteFraming::Tls
+                    && !self
+                        .state
+                        .direct_control
+                        .as_ref()
+                        .is_some_and(RealityDirectControl::write_requested)
+                {
                     let _ = self.poll_write_tls(cx);
                 }
                 return Poll::Ready(Err(error));
@@ -1702,6 +1720,14 @@ where
             }
             if budget.exhausted(cx) {
                 return Poll::Pending;
+            }
+            match self.poll_freeze_terminal_tls(cx, &mut budget) {
+                Poll::Ready(Ok(())) => {}
+                other => return other,
+            }
+            match self.poll_discard_terminal_control(cx, &mut budget) {
+                Poll::Ready(Ok(())) => {}
+                other => return other,
             }
             match self.poll_read_tls(cx) {
                 Poll::Ready(Ok(0)) => self.state.io_flags.eof = true,

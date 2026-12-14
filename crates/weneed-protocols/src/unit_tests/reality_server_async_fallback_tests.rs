@@ -196,3 +196,165 @@ async fn cancelled_partial_prefix_copy_drops_pending_owner_and_recovers() {
     healthy_transfer(&observer).await;
     assert_eq!(observer.snapshot().fallback_downlink_accepted_bytes, 13);
 }
+
+#[tokio::test]
+async fn client_clean_fin_against_silent_dest_releases_within_drain_timeout() {
+    let observer = RealityServerAsyncObserver::default();
+    let client = Endpoint::new(b"hello", false, WriteAfterThree::Continue);
+    // Half-open-tolerant silent dest: never sends EOF on target -> client.
+    let target = Endpoint::new(b"", true, WriteAfterThree::Continue);
+    let uplink = Arc::clone(&target.state);
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        relay_fallback_io_with_limits_and_drain_timeout(
+            client,
+            target,
+            std::io::Cursor::new(Vec::<u8>::new()),
+            CancellationToken::new(),
+            &observer,
+            RealityServerFallbackLimits::default(),
+            Duration::from_millis(80),
+        ),
+    )
+    .await
+    .expect("relay must finish promptly after post-client-EOF drain timeout")
+    .expect("post-client-EOF drain timeout should terminate cleanly");
+    assert_eq!(result, AuthenticatedRelayTermination::EndOfStream);
+    assert_eq!(uplink.lock().expect("lock uplink").accepted, b"hello");
+    assert_eq!(uplink.lock().expect("lock uplink").shutdowns, 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "silent dest must be released promptly after drain timeout, elapsed={:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn client_clean_fin_against_responsive_dest_delivers_delayed_tail() {
+    struct DelayedTarget {
+        read_waker: Arc<Mutex<Option<std::task::Waker>>>,
+        delay_done: Option<Pin<Box<tokio::time::Sleep>>>,
+        reply: &'static [u8],
+        state: Arc<Mutex<WriteState>>,
+    }
+
+    impl AsyncRead for DelayedTarget {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.state.lock().expect("lock target").shutdowns == 0 {
+                // Persist the reader waker so `poll_shutdown` genuinely wakes this task once
+                // client -> target forwards TCP FIN.
+                *self.read_waker.lock().expect("lock read waker") = Some(cx.waker().clone());
+                if self.state.lock().expect("lock target").shutdowns == 0 {
+                    return Poll::Pending;
+                }
+            }
+            let sleep = self
+                .delay_done
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(60))));
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            if self.reply.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            let take = self.reply.len().min(output.remaining());
+            output.put_slice(&self.reply[..take]);
+            self.reply = &self.reply[take..];
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for DelayedTarget {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.state
+                .lock()
+                .expect("lock target")
+                .accepted
+                .extend_from_slice(input);
+            Poll::Ready(Ok(input.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.state.lock().expect("lock target").flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.state.lock().expect("lock target").shutdowns += 1;
+            if let Some(waker) = self.read_waker.lock().expect("lock read waker").take() {
+                waker.wake();
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let observer = RealityServerAsyncObserver::default();
+    let client = Endpoint::new(b"req", false, WriteAfterThree::Continue);
+    let downlink = Arc::clone(&client.state);
+    let target = DelayedTarget {
+        read_waker: Arc::new(Mutex::new(None)),
+        delay_done: None,
+        reply: b"delayed-tail-after-client-fin",
+        state: Arc::new(Mutex::new(WriteState::default())),
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        relay_fallback_io_with_limits_and_drain_timeout(
+            client,
+            target,
+            std::io::Cursor::new(Vec::<u8>::new()),
+            CancellationToken::new(),
+            &observer,
+            RealityServerFallbackLimits::default(),
+            Duration::from_secs(1),
+        ),
+    )
+    .await
+    .expect("responsive target must finish well within drain timeout")
+    .expect("responsive target relay must succeed");
+    assert_eq!(result, AuthenticatedRelayTermination::EndOfStream);
+    assert_eq!(
+        downlink.lock().expect("lock downlink").accepted,
+        b"delayed-tail-after-client-fin"
+    );
+    assert_eq!(downlink.lock().expect("lock downlink").shutdowns, 1);
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_post_client_eof_drain_immediately() {
+    let observer = RealityServerAsyncObserver::default();
+    let client = Endpoint::new(b"hi", false, WriteAfterThree::Continue);
+    let target = Endpoint::new(b"", true, WriteAfterThree::Continue);
+    let cancellation = CancellationToken::new();
+    let started = Instant::now();
+    let mut transfer = Box::pin(relay_fallback_io_with_limits_and_drain_timeout(
+        client,
+        target,
+        std::io::Cursor::new(Vec::<u8>::new()),
+        cancellation.clone(),
+        &observer,
+        RealityServerFallbackLimits::default(),
+        Duration::from_secs(30),
+    ));
+    poll_pending(&mut transfer).await;
+    cancellation.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), transfer)
+        .await
+        .expect("cancellation must interrupt post-client-EOF drain promptly")
+        .expect("cancellation returns Ok(Cancelled)");
+    assert_eq!(result, AuthenticatedRelayTermination::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "cancellation took unexpectedly long: {:?}",
+        started.elapsed()
+    );
+}

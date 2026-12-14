@@ -612,3 +612,87 @@ fn malformed_ciphertext_is_invalid_data() {
         io::ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn encrypted_vless_stream_no_direct_reports_unavailable_and_rejects_direct_transitions() {
+    use crate::vision_direct::VisionDirectIo as _;
+    use crate::vision_stream::vision_client_halves_with_options;
+    use weneed_vision_core::{FrameEncoder, PaddingParameters, RawBypassCapability, VisionCommand};
+
+    let (client_crypto, server_crypto, _) = one_rtt_pair(XorMode::Native);
+    let duplex = EncryptedVlessStream::new_no_direct((Vec::<u8>::new(), Vec::<u8>::new()), client_crypto)
+        .expect("construct no-direct encrypted VLESS stream");
+    assert_eq!(
+        duplex.direct_capability(),
+        RawBypassCapability::Unavailable,
+        "no-direct encrypted stream must report Unavailable before split"
+    );
+
+    let (mut read_half, mut write_half, ()) = duplex
+        .try_split_with(|(r, w)| Ok::<_, std::convert::Infallible>((io::Cursor::new(r), w, ())))
+        .expect("split no-direct encrypted VLESS stream");
+    assert_eq!(
+        read_half.direct_capability(),
+        RawBypassCapability::Unavailable,
+        "read half must preserve Unavailable capability across split"
+    );
+    assert_eq!(
+        write_half.direct_capability(),
+        RawBypassCapability::Unavailable,
+        "write half must preserve Unavailable capability across split"
+    );
+    assert_eq!(
+        read_half
+            .enter_direct_read()
+            .expect_err("no-direct read half must fail closed on enter_direct_read")
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        write_half
+            .enter_direct_write()
+            .expect_err("no-direct write half must fail closed on enter_direct_write")
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+
+    // Peer injects Vision CMD=0x02 Direct inside an authenticated VLESS-encrypted record:
+    // client VisionClientReadHalf over EncryptedVlessStream::new_no_direct must fail closed.
+    let user_id = *b"0123456789abcdef";
+    let mut encoder = FrameEncoder::new(user_id);
+    let prepared = encoder
+        .prepare(b"injected-direct-payload", 0, VisionCommand::Direct)
+        .expect("prepare Vision Direct frame");
+    let op = prepared.operation();
+    let framed = prepared.into_bytes();
+    encoder.complete_write(op).expect("complete Vision frame");
+
+    let (client_crypto2, server_crypto2, server_pad) = one_rtt_pair(XorMode::Native);
+    let mut server_sender = EncryptedVlessStream::new(Vec::<u8>::new(), server_crypto2)
+        .expect("construct server encrypted sender");
+    server_sender
+        .write_all(&framed)
+        .expect("encrypt injected Vision Direct frame");
+    server_sender.flush().expect("flush server encrypted sender");
+    let mut wire = server_pad;
+    wire.extend_from_slice(server_sender.get_ref());
+
+    // Prime client read half with server-encrypted ciphertext and assert fail-closed rejection.
+    let client_stream =
+        EncryptedVlessStream::new_no_direct((io::Cursor::new(wire), Vec::<u8>::new()), client_crypto2)
+            .expect("construct client no-direct encrypted stream");
+    let (enc_r, enc_w, ()) = client_stream
+        .try_split_with(|(r, w)| Ok::<_, std::convert::Infallible>((r, w, ())))
+        .expect("split client encrypted stream");
+    let (mut vision_r, _vision_w, _cls) =
+        vision_client_halves_with_options(enc_r, enc_w, user_id, PaddingParameters::default(), false);
+    let mut out = [0_u8; 64];
+    let err = vision_r
+        .read(&mut out)
+        .expect_err("VisionClientReadHalf over no-direct EncryptedVlessStream must reject CMD=0x02");
+    assert!(
+        err.to_string().contains("Direct") || err.kind() == io::ErrorKind::InvalidData || err.kind() == io::ErrorKind::Unsupported || err.kind() == io::ErrorKind::Other,
+        "unexpected error kind/message for rejected CMD=0x02: {err:?}"
+    );
+    drop(server_crypto);
+}

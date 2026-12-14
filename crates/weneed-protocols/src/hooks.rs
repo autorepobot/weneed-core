@@ -684,13 +684,13 @@ impl AsyncWrite for VisionMuxCarrierIo {
                     }
                     downlink.consume(chunk.len()).map_err(io::Error::other)?;
                     if downlink.take_direct_transition() {
-                        writer.flush().await?;
                         if let Some(ctrl) = &reality_direct {
                             ctrl.request_write();
                         }
                         if let Some(ctrl) = &encryption_direct {
                             ctrl.request_write();
                         }
+                        writer.flush().await?;
                     }
                 }
                 if !allow_direct && downlink.is_direct() {
@@ -716,8 +716,22 @@ impl AsyncWrite for VisionMuxCarrierIo {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(fut) = self.write_fut.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready((state, res)) => {
+                    self.write_fut = None;
+                    self.write_state = Some(state);
+                    res?;
+                }
+            }
+        }
+        if let Some((writer, _, _, _)) = self.write_state.as_mut() {
+            Pin::new(&mut **writer).poll_flush(cx)
+        } else {
+            Poll::Ready(Ok(()))
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -726,10 +740,20 @@ impl AsyncWrite for VisionMuxCarrierIo {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready((writer, res)) => {
                     self.shutdown_fut = None;
-                    let _ = writer;
+                    drop(writer);
                     Poll::Ready(res)
                 }
             };
+        }
+        if let Some(fut) = self.write_fut.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready((state, res)) => {
+                    self.write_fut = None;
+                    self.write_state = Some(state);
+                    res?;
+                }
+            }
         }
         let Some((mut writer, _, _, _)) = self.write_state.take() else {
             return Poll::Ready(Ok(()));
@@ -743,7 +767,7 @@ impl AsyncWrite for VisionMuxCarrierIo {
             Poll::Pending => Poll::Pending,
             Poll::Ready((writer, res)) => {
                 self.shutdown_fut = None;
-                let _ = writer;
+                drop(writer);
                 Poll::Ready(res)
             }
         }
@@ -1086,3 +1110,7 @@ pub trait TransparentInboundTarget: Send + Sync + 'static {
         Box::pin(async {})
     }
 }
+
+#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+#[path = "unit_tests/vision_mux_carrier_direct_tests.rs"]
+mod vision_mux_carrier_direct_tests;

@@ -247,16 +247,37 @@ pub enum AcceptServerTlsOutcome<IO> {
 ///
 /// Returns an `io::Error` on EOF, oversized `ClientHello`, TLS alert/handshake failure, or kTLS
 /// activation error.
+pub async fn accept_server_tls_async<IO>(
+    io: IO,
+    endpoint: &ServerTlsEndpoint,
+    peer_ip: Option<IpAddr>,
+    local_ip: Option<IpAddr>,
+    listener_addr: Option<SocketAddr>,
+) -> io::Result<AcceptServerTlsOutcome<IO>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + 'static,
+{
+    accept_server_tls_async_with_vision(io, endpoint, peer_ip, local_ip, listener_addr, false).await
+}
+
+/// Accepts a server TLS handshake like [`accept_server_tls_async`], while allowing
+/// dynamic-user Vision inbounds to disable `AF_KTLS` activation for this connection.
+///
+/// # Errors
+///
+/// Returns an `io::Error` on EOF, oversized `ClientHello`, TLS alert/handshake failure, or kTLS
+/// activation error.
 #[allow(
     clippy::too_many_lines,
     reason = "Async TLS acceptor coordinates ClientHello buffering, ACME ALPN-01 challenge, ECH replay, handshake completion, and kTLS"
 )]
-pub async fn accept_server_tls_async<IO>(
+pub async fn accept_server_tls_async_with_vision<IO>(
     mut io: IO,
     endpoint: &ServerTlsEndpoint,
     peer_ip: Option<IpAddr>,
     local_ip: Option<IpAddr>,
     listener_addr: Option<SocketAddr>,
+    force_vision_flow: bool,
 ) -> io::Result<AcceptServerTlsOutcome<IO>>
 where
     IO: AsyncRead + AsyncWrite + Unpin + 'static,
@@ -424,12 +445,15 @@ where
     connection.set_buffer_limit(Some(64 * 1024));
     let mut stream = RustlsAsyncStream::new(io, connection)
         .with_handshake_addrs(peer_ip, local_ip)
-        .with_server_config_ktls(&endpoint.config);
+        .with_server_config_ktls(&endpoint.config)
+        .with_vision_flow(force_vision_flow);
     if let Err(err) = stream.complete_server_handshake().await {
         let _ = stream.finish_rejected_handshake().await;
         return Err(err);
     }
-    stream.try_activate_server_ktls()?;
+    if !force_vision_flow {
+        stream.try_activate_server_ktls()?;
+    }
     Ok(AcceptServerTlsOutcome::Established(stream))
 }
 

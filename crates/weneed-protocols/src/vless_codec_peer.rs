@@ -213,11 +213,23 @@ where
     }
 
     fn relay_cancelled(&mut self) -> bool {
-        self.inner_mut().relay_cancelled()
+        self.inner_ref().relay_cancellation().is_cancelled()
     }
 
     fn relay_close_write(&mut self) -> io::Result<()> {
-        self.inner_mut().relay_close_write()
+        self.try_inner_mut()?.relay_close_write()
+    }
+
+    fn relay_flush_after_write(&mut self) -> io::Result<()> {
+        if self.has_pending_direct_write() {
+            self.flush()?;
+        }
+        self.try_inner_mut()?.relay_flush_after_write()
+    }
+
+    fn relay_retryable_flush(&self, error: &io::Error) -> bool {
+        self.inner_ref().relay_retryable_flush(error)
+            || (self.has_pending_direct_write() && retryable_relay_io(error))
     }
 
     fn relay_poll(&self) -> Duration {

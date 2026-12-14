@@ -1645,3 +1645,241 @@ async fn vless_quic_server_hot_reloads_certificate_per_connection() {
     stop.cancel();
     let _ = srv_task.await;
 }
+
+fn assert_vless_live_vision_user_toggle() {
+    use weneed_config_adapter::{
+        ApiNullableUpdate, ApiUserCreateRequest, ApiUserPatchRequest, NativeConnectionPolicyPlan,
+    };
+    use zeroize::Zeroizing;
+
+    let vless_json = json!({
+        "general": {"schema": {"major": 1, "minor": 0}},
+        "inbound": [{
+            "tag": "vless-ktls-dyn",
+            "protocol": "vless",
+            "listen": {"address": "127.0.0.1", "port": 18443},
+            "security": {
+                "type": "tls",
+                "settings": {
+                    "certificates": [{"cert": "placeholder", "key": "placeholder"}],
+                    "ktls": {"tx": true, "rx": true}
+                }
+            },
+            "settings": {"users": [{"uuid": TEST_UUID}]}
+        }],
+        "outbound": [{"tag": "direct", "protocol": "direct"}],
+        "route": {"final": "direct"}
+    });
+    let parsed_vless =
+        parse_native_config_json(&vless_json.to_string()).expect("parse VLESS kTLS config");
+    let vless_plan = parsed_vless
+        .inbounds()
+        .first()
+        .and_then(|ib| ib.vless())
+        .expect("VLESS inbound plan");
+    let vless_rt =
+        crate::VlessInboundRuntime::from_plan(vless_plan).expect("build VlessInboundRuntime");
+    assert!(
+        !vless_rt.has_vision_users(),
+        "VLESS inbound with only non-Vision startup user must initially report has_vision_users=false"
+    );
+
+    let policy = NativeConnectionPolicyPlan::default();
+    let add_vision_vless = ApiUserCreateRequest {
+        expected_config_gen: None,
+        username: None,
+        password: None,
+        token: None,
+        max_realms: None,
+        uuid: Some(Zeroizing::new(
+            "22222222-3333-4444-8555-666666666666".to_owned(),
+        )),
+        name: Some("dyn-vision".to_owned()),
+        flow: Some("vision".to_owned()),
+        enabled: true,
+        not_before_unix_ms: None,
+        expires_at_unix_ms: None,
+        policy: None,
+        public_key: None,
+        pre_shared_key: None,
+        endpoint: None,
+        allowed_ips: None,
+        persistent_keepalive_secs: None,
+        reserved: None,
+    };
+    let (added, _) = vless_rt
+        .add_user(&add_vision_vless, &policy)
+        .expect("dynamically add Vision user to VLESS inbound");
+    assert!(vless_rt.has_vision_users());
+
+    let patch_plain = ApiUserPatchRequest {
+        expected_config_gen: None,
+        password: None,
+        token: None,
+        max_realms: None,
+        name: None,
+        flow: Some(String::new()),
+        enabled: None,
+        not_before_unix_ms: ApiNullableUpdate::Omitted,
+        expires_at_unix_ms: ApiNullableUpdate::Omitted,
+        policy: ApiNullableUpdate::Omitted,
+        public_key: None,
+        pre_shared_key: ApiNullableUpdate::Omitted,
+        endpoint: ApiNullableUpdate::Omitted,
+        allowed_ips: None,
+        persistent_keepalive_secs: None,
+        reserved: None,
+    };
+    vless_rt
+        .patch_user(&added.account_id, &patch_plain, &policy, 0)
+        .expect("patch dynamic user back to empty flow");
+    assert!(!vless_rt.has_vision_users());
+
+    let patch_vision = ApiUserPatchRequest {
+        flow: Some("vision".to_owned()),
+        ..patch_plain
+    };
+    vless_rt
+        .patch_user(TEST_UUID, &patch_vision, &policy, 0)
+        .expect("patch startup VLESS user to vision flow");
+    assert!(vless_rt.has_vision_users());
+}
+
+fn assert_trojan_live_vision_user_toggle() {
+    use weneed_config_adapter::{ApiUserCreateRequest, NativeConnectionPolicyPlan};
+    use zeroize::Zeroizing;
+
+    let trojan_json = json!({
+        "general": {"schema": {"major": 1, "minor": 0}},
+        "inbound": [{
+            "tag": "trojan-ktls-dyn",
+            "protocol": "trojan",
+            "listen": {"address": "127.0.0.1", "port": 18444},
+            "security": {
+                "type": "tls",
+                "settings": {
+                    "certificates": [{"cert": "placeholder", "key": "placeholder"}],
+                    "ktls": {"tx": true, "rx": true}
+                }
+            },
+            "settings": {"users": [{"password": "initial-plain-password"}]}
+        }],
+        "outbound": [{"tag": "direct", "protocol": "direct"}],
+        "route": {"final": "direct"}
+    });
+    let parsed_trojan =
+        parse_native_config_json(&trojan_json.to_string()).expect("parse Trojan kTLS config");
+    let trojan_plan = parsed_trojan
+        .inbounds()
+        .first()
+        .and_then(|ib| ib.trojan())
+        .expect("Trojan inbound plan");
+    let trojan_rt = crate::trojan_accounts::TrojanInboundRuntime::from_plan(trojan_plan, None);
+    assert!(!trojan_rt.has_vision_users());
+
+    let policy = NativeConnectionPolicyPlan::default();
+    let add_vision_trojan = ApiUserCreateRequest {
+        expected_config_gen: None,
+        username: None,
+        password: Some(Zeroizing::new("dyn-vision-password".to_owned())),
+        token: None,
+        max_realms: None,
+        uuid: None,
+        name: Some("dyn-trojan-vision".to_owned()),
+        flow: Some("vision".to_owned()),
+        enabled: true,
+        not_before_unix_ms: None,
+        expires_at_unix_ms: None,
+        policy: None,
+        public_key: None,
+        pre_shared_key: None,
+        endpoint: None,
+        allowed_ips: None,
+        persistent_keepalive_secs: None,
+        reserved: None,
+    };
+    trojan_rt
+        .add_user(&add_vision_trojan, &policy)
+        .expect("dynamically add Vision user to Trojan inbound");
+    assert!(trojan_rt.has_vision_users());
+}
+
+async fn assert_dynamic_vision_override_keeps_rustls() {
+    let ca = TestCa::new();
+    let (_, cert_pem, key_pem) = ca.issue_sec1(&["dyn-ktls-vision.test"]);
+    let (srv_plan, cli_plan) = parse_plans(
+        json!({
+            "certificates": [{"cert": cert_pem, "key": key_pem}],
+            "ktls": {"tx": true, "rx": true}
+        }),
+        json!({
+            "serverName": "dyn-ktls-vision.test",
+            "trust": {"caCerts": [&ca.ca_pem]}
+        }),
+        json!([]),
+    );
+    let srv_prepared =
+        prepared_server_with_admission(&srv_plan).expect("prepare kTLS server config");
+    let ep = srv_prepared.endpoint();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind TLS listener");
+    let addr = listener.local_addr().expect("listener addr");
+
+    let srv_task = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.expect("accept client");
+        let AcceptServerTlsOutcome::Established(mut tls) = Box::pin(
+            crate::raw_tls_config::accept_server_tls_async_with_vision(
+                sock,
+                &ep,
+                None,
+                None,
+                Some(addr),
+                true,
+            ),
+        )
+        .await
+        .expect("accept TLS 1.3 handshake with dynamic vision override")
+        else {
+            panic!("unexpected ACME outcome");
+        };
+        assert!(tls.vision_flow_enabled());
+        assert_eq!(
+            tls.test_ktls_backends(),
+            Some((KtlsTestBackend::Rustls, KtlsTestBackend::Rustls)),
+            "dynamic Vision override must keep TLS 1.3 stream on Rustls rather than activating AF_KTLS"
+        );
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await.expect("read ping");
+        tls.write_all(&buf).await.expect("write pong");
+        tls.flush().await.expect("flush pong");
+        tls.shutdown().await.expect("shutdown server TLS");
+    });
+
+    let cli_meta = prepared_client_meta(&cli_plan).expect("prepare client TLS");
+    let cli_cfg = Arc::clone(&cli_meta.config);
+    tokio::task::spawn_blocking(move || {
+        let tcp = std::net::TcpStream::connect(addr).expect("connect server");
+        let conn = ClientConnection::new(
+            cli_cfg,
+            ServerName::try_from("dyn-ktls-vision.test").expect("server name"),
+        )
+        .expect("client conn");
+        let mut io = StreamOwned::new(conn, tcp);
+        io.write_all(b"ping").expect("write ping");
+        io.flush().expect("flush ping");
+        let mut got = [0u8; 4];
+        io.read_exact(&mut got).expect("read pong");
+        assert_eq!(&got, b"ping");
+    })
+    .await
+    .expect("client task joined");
+    srv_task.await.expect("server task joined");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dynamic_vless_and_trojan_vision_users_toggle_ktls_gating_and_preserve_direct_control() {
+    assert_vless_live_vision_user_toggle();
+    assert_trojan_live_vision_user_toggle();
+    assert_dynamic_vision_override_keeps_rustls().await;
+}

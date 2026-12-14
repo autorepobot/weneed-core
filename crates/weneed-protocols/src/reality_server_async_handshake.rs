@@ -158,6 +158,7 @@ pub struct RealityAsyncHandshakeContext {
     pub buffers: Arc<RealityHandshakeBufferState>,
     pub target_endpoint: RealityAsyncTargetEndpoint,
     pub proxy_endpoints: Option<(Option<SocketAddr>, SocketAddr)>,
+    pub vision_flow_override: bool,
 }
 
 impl RealityAsyncHandshakeContext {
@@ -178,6 +179,7 @@ impl RealityAsyncHandshakeContext {
             buffers,
             target_endpoint: RealityAsyncTargetEndpoint::RuntimeDefault,
             proxy_endpoints: None,
+            vision_flow_override: false,
         }
     }
 
@@ -193,6 +195,12 @@ impl RealityAsyncHandshakeContext {
         proxy_endpoints: Option<(Option<SocketAddr>, SocketAddr)>,
     ) -> Self {
         self.proxy_endpoints = proxy_endpoints;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_vision_flow_override(mut self, vision_flow_override: bool) -> Self {
+        self.vision_flow_override = vision_flow_override;
         self
     }
 }
@@ -377,6 +385,7 @@ pub async fn handshake_generic_with_prefix<C: AsyncRead + AsyncWrite + Unpin + '
         buffers,
         target_endpoint,
         proxy_endpoints,
+        vision_flow_override,
     } = context;
     let lifetime = runtime.connection_lifetime_at(accepted_at, cancellation.clone())?;
     // This snapshot precedes ClientHello capture, exactly as in sync accept.
@@ -431,24 +440,15 @@ pub async fn handshake_generic_with_prefix<C: AsyncRead + AsyncWrite + Unpin + '
         drop(target);
         let tls_phase = lifetime.phase_at(FlightPhase::AuthenticatedHandshake, Instant::now())?;
         let server = cpu.build(prepared, shape, wire, &tls_phase).await?;
-        // Capture leaves its record boundary complete. The new stream's
-        // default complete boundary is equivalent, with no pre-read suffix.
-        let (ktls_tx, ktls_rx) = runtime.ktls_directions();
-        let mut stream = RustlsAsyncStream::new(client, server).with_ktls_plan(
-            weneed_config_adapter::KtlsPlan {
-                tx: ktls_tx,
-                rx: ktls_rx,
-            },
-            runtime.vision_flow(),
-        );
-        with_budget(&tls_phase, async {
-            stream.complete_server_handshake().await.map_err(map_outer_tls_error)
-        }).await?;
-        if !runtime.vision_flow() {
-            stream
-                .try_activate_server_ktls()
-                .map_err(map_outer_tls_error)?;
-        }
+        let effective_vision_flow = runtime.vision_flow() || vision_flow_override;
+        let stream = complete_authenticated_reality_tls(
+            client,
+            server,
+            runtime.ktls_directions(),
+            effective_vision_flow,
+            &tls_phase,
+        )
+        .await?;
         Ok(RealityAsyncHandshakeOutcome::Authenticated(RealityAuthenticatedAsyncHandoff {
             stream: Box::new(stream),
             cancellation,
@@ -476,6 +476,37 @@ pub async fn handshake_generic_with_prefix<C: AsyncRead + AsyncWrite + Unpin + '
             }),
         }))
     }
+}
+
+async fn complete_authenticated_reality_tls<C: AsyncRead + AsyncWrite + Unpin + 'static>(
+    client: C,
+    server: ServerConnection,
+    (ktls_tx, ktls_rx): (bool, bool),
+    effective_vision_flow: bool,
+    tls_phase: &PhaseBudget,
+) -> Result<RustlsAsyncStream<ServerConnection, C>, RuntimeError> {
+    // Capture leaves its record boundary complete. The new stream's
+    // default complete boundary is equivalent, with no pre-read suffix.
+    let mut stream = RustlsAsyncStream::new(client, server).with_ktls_plan(
+        weneed_config_adapter::KtlsPlan {
+            tx: ktls_tx,
+            rx: ktls_rx,
+        },
+        effective_vision_flow,
+    );
+    with_budget(tls_phase, async {
+        stream
+            .complete_server_handshake()
+            .await
+            .map_err(map_outer_tls_error)
+    })
+    .await?;
+    if !effective_vision_flow {
+        stream
+            .try_activate_server_ktls()
+            .map_err(map_outer_tls_error)?;
+    }
+    Ok(stream)
 }
 
 fn effective_proxy_dst(

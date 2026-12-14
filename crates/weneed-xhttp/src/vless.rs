@@ -583,6 +583,20 @@ impl VlessInboundRuntime {
             .count()
     }
 
+    /// Returns whether the inbound default flow or any live user currently uses Vision.
+    #[must_use]
+    pub fn has_vision_users(&self) -> bool {
+        let guard = self
+            .live_users
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.default_flow == Some(VlessFlow::Vision)
+            || guard
+                .entries
+                .iter()
+                .any(|entry| entry.flow == VlessFlow::Vision)
+    }
+
     #[must_use]
     pub fn list_users(&self) -> Vec<VlessUserView> {
         self.live_users

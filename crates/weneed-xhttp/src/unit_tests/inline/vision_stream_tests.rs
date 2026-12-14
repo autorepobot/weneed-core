@@ -642,3 +642,263 @@ fn truncated_framed_input_is_terminal_after_delivered_prefix() {
     assert_eq!(repeated.kind(), io::ErrorKind::InvalidData);
     assert!(repeated.to_string().contains("poisoned"));
 }
+
+#[cfg(feature = "experimental-vless-raw-async")]
+struct OuterCloseTracker {
+    memory: MemoryStream,
+    direct_write: bool,
+    transitions: usize,
+    close_notify_injected: usize,
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+impl OuterCloseTracker {
+    fn new(input: Vec<u8>) -> Self {
+        Self {
+            memory: MemoryStream::new(input),
+            direct_write: false,
+            transitions: 0,
+            close_notify_injected: 0,
+        }
+    }
+
+    fn close_write(&mut self) {
+        if !self.direct_write {
+            self.close_notify_injected += 1;
+        }
+    }
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+impl Read for OuterCloseTracker {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.memory.read(output)
+    }
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+impl Write for OuterCloseTracker {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.memory.write(input)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+impl VisionDirectIo for OuterCloseTracker {
+    fn direct_capability(&self) -> RawBypassCapability {
+        RawBypassCapability::BufferedCopy
+    }
+
+    fn enter_direct_read(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn enter_direct_write(&mut self) -> io::Result<()> {
+        self.direct_write = true;
+        self.transitions += 1;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+#[test]
+fn last_write_direct_commits_immediately_without_second_write_or_flush() {
+    use crate::vless_raw_vision_tests::{
+        tls13_app_record, tls13_client_hello_record, tls13_server_hello_record,
+    };
+
+    // VisionStream: single write carrying VisionCommand::Direct (zero subsequent writes or flushes)
+    // must commit enter_direct_write() immediately so closing inner never injects outer close_notify.
+    let server_hello = tls13_server_hello_record();
+    let mut stream = VisionStream::client_with_entropy(
+        OuterCloseTracker::new(committed_frame(VisionCommand::Continue, &server_hello)),
+        USER_ID,
+        ZeroEntropy,
+    );
+    stream
+        .write_all(&tls13_client_hello_record())
+        .expect("write ClientHello");
+    let mut hello = vec![0_u8; server_hello.len()];
+    stream.read_exact(&mut hello).expect("read ServerHello");
+    let last_payload = tls13_app_record(b"final-long-poll-direct-record");
+    assert_eq!(
+        stream
+            .write(&last_payload)
+            .expect("write final Direct record"),
+        last_payload.len()
+    );
+    assert!(
+        !stream.has_pending_direct_write(),
+        "flushable inner must commit Direct before VisionStream::write returns"
+    );
+    assert_eq!(stream.inner_ref().transitions, 1);
+    assert!(stream.inner_ref().direct_write);
+    stream
+        .try_inner_mut()
+        .expect("committed VisionStream allows try_inner_mut")
+        .close_write();
+    assert_eq!(
+        stream.inner_ref().close_notify_injected,
+        0,
+        "closing inner after last-write Direct must never inject outer close_notify"
+    );
+
+    // VisionClientWriteHalf: same eager commit invariant with zero subsequent writes or flushes.
+    let (_, mut client, mut server) = vision_tls_classifiers(TlsClassifierLimits::default());
+    client.observe(&tls13_client_hello_record());
+    server.observe(&tls13_server_hello_record());
+    let mut writer = VisionClientWriteHalf::with_entropy(
+        OuterCloseTracker::new(Vec::new()),
+        USER_ID,
+        client,
+        ZeroEntropy,
+    );
+    assert_eq!(
+        writer
+            .write(&last_payload)
+            .expect("write final Direct record on write half"),
+        last_payload.len()
+    );
+    assert!(!writer.has_pending_direct_write());
+    assert_eq!(writer.inner().transitions, 1);
+    assert!(writer.inner().direct_write);
+    let mut inner = writer
+        .into_inner()
+        .unwrap_or_else(|_| panic!("committed write half must extract immediately"));
+    inner.close_write();
+    assert_eq!(inner.close_notify_injected, 0);
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+struct BackpressuredDirectCarrier {
+    memory: MemoryStream,
+    can_flush: bool,
+    direct_write: bool,
+    transitions: usize,
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+impl Read for BackpressuredDirectCarrier {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.memory.read(output)
+    }
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+impl Write for BackpressuredDirectCarrier {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.memory.write(input)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.can_flush {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+impl VisionDirectIo for BackpressuredDirectCarrier {
+    fn direct_capability(&self) -> RawBypassCapability {
+        RawBypassCapability::BufferedCopy
+    }
+
+    fn enter_direct_read(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn enter_direct_write(&mut self) -> io::Result<()> {
+        assert!(self.can_flush);
+        self.direct_write = true;
+        self.transitions += 1;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+#[test]
+fn try_inner_mut_blocks_uncommitted_direct_write_and_commits_once_flushable() {
+    use crate::vless_raw_vision_tests::{
+        tls13_app_record, tls13_client_hello_record, tls13_server_hello_record,
+    };
+
+    // VisionStream: try_inner_mut rejects access while flush returns WouldBlock, then commits once flushable.
+    let server_hello = tls13_server_hello_record();
+    let mut stream = VisionStream::client_with_entropy(
+        BackpressuredDirectCarrier {
+            memory: MemoryStream::new(committed_frame(VisionCommand::Continue, &server_hello)),
+            can_flush: true,
+            direct_write: false,
+            transitions: 0,
+        },
+        USER_ID,
+        ZeroEntropy,
+    );
+    stream
+        .write_all(&tls13_client_hello_record())
+        .expect("write ClientHello");
+    let mut hello = vec![0_u8; server_hello.len()];
+    stream.read_exact(&mut hello).expect("read ServerHello");
+    stream.inner.can_flush = false;
+    let payload = tls13_app_record(b"backpressured-last-write-direct");
+    stream.write_all(&payload).expect("write Direct batch");
+    assert!(stream.has_pending_direct_write());
+    assert_eq!(
+        stream
+            .try_inner_mut()
+            .err()
+            .expect("try_inner_mut must refuse stale TLS inner while pending_direct_write")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(!stream.inner_ref().direct_write);
+    stream.inner.can_flush = true;
+    let inner = stream
+        .try_inner_mut()
+        .expect("try_inner_mut commits pending_direct_write once flushable");
+    assert!(inner.direct_write);
+    assert_eq!(inner.transitions, 1);
+    assert!(!stream.has_pending_direct_write());
+
+    // VisionClientWriteHalf: same try_inner_mut barrier.
+    let (_, mut client, mut server) = vision_tls_classifiers(TlsClassifierLimits::default());
+    client.observe(&tls13_client_hello_record());
+    server.observe(&tls13_server_hello_record());
+    let mut writer = VisionClientWriteHalf::with_entropy(
+        BackpressuredDirectCarrier {
+            memory: MemoryStream::new(Vec::new()),
+            can_flush: false,
+            direct_write: false,
+            transitions: 0,
+        },
+        USER_ID,
+        client,
+        ZeroEntropy,
+    );
+    assert_eq!(
+        writer.write(&payload).expect("write Direct batch"),
+        payload.len()
+    );
+    assert!(writer.has_pending_direct_write());
+    assert_eq!(
+        writer
+            .try_inner_mut()
+            .err()
+            .expect("write half try_inner_mut must block uncommitted Direct")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    writer.inner.can_flush = true;
+    let inner = writer
+        .try_inner_mut()
+        .expect("write half try_inner_mut commits once flushable");
+    assert!(inner.direct_write);
+    assert_eq!(inner.transitions, 1);
+    assert!(!writer.has_pending_direct_write());
+}

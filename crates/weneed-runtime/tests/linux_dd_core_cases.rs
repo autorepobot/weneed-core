@@ -653,6 +653,7 @@ fn reality_direct_fin_does_not_count_as_outer_tls_close_notify() {
             assert_eq!(receipt["server_direct_write_committed"], 1);
             assert_eq!(receipt["server_notify_received"], 1);
             assert_eq!(receipt["server_notify_sent"], 1);
+            assert_eq!(receipt["server_tcp_write_shutdown"], 2);
             Ok(())
         },
     );

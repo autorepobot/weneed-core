@@ -13,7 +13,7 @@ use crate::connection_budget::StreamBudget;
 use crate::native_socks_transport::{NativeFrontendReport, NativeSocksDispatcher};
 use crate::prefixed_io::PrefixedIo;
 use crate::raw_server_async_session::select_establishment;
-use crate::raw_tls_config::{AcceptServerTlsOutcome, accept_server_tls_async};
+use crate::raw_tls_config::{AcceptServerTlsOutcome, accept_server_tls_async_with_vision};
 use crate::reality_direct::RealityDirectControl;
 use crate::reality_server_async_handshake::{RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix};
 use crate::reality_server_async_session::relay_fallback;
@@ -198,13 +198,15 @@ where
                 prefix: Bytes::from(wire_buf),
             };
             let tls_endpoint = tls.endpoint();
+            let has_vision_users = prepared.runtime.has_vision_users();
             let hs = match Box::pin(select_establishment(
-                accept_server_tls_async(
+                accept_server_tls_async_with_vision(
                     prefixed,
                     &tls_endpoint,
                     verified_ip,
                     Some(socket_local.ip()),
                     Some(socket_local),
+                    has_vision_users,
                 ),
                 Some(deadline),
                 cancellation,
@@ -285,6 +287,7 @@ where
                     return Err(handshake_read_err(err.kind()));
                 }
             };
+            let has_vision_users = prepared.runtime.has_vision_users();
             let hs_ctx = RealityAsyncHandshakeContext::new(
                 Arc::clone(&live.runtime),
                 Arc::clone(&live.network),
@@ -294,7 +297,8 @@ where
                 live.reality_observer.buffers(),
             )
             .with_target_endpoint(live.target_endpoint.clone())
-            .with_proxy_endpoints(Some((verified_client, route_local)));
+            .with_proxy_endpoints(Some((verified_client, route_local)))
+            .with_vision_flow_override(has_vision_users);
             let outcome = match Box::pin(handshake_with_prefix(
                 tcp,
                 &wire_buf,
@@ -323,7 +327,20 @@ where
                 }
                 RealityAsyncHandshakeOutcome::Authenticated(handoff) => {
                     let (mut tls_stream, _, proof, _) = handoff.into_parts();
-                    let reality_direct = tls_stream.server_direct_control(proof).ok();
+                    let reality_direct = if prepared.is_pure_tcp {
+                        match tls_stream.server_direct_control(proof) {
+                            Ok(ctrl) => Some(ctrl),
+                            Err(err) => {
+                                if has_vision_users {
+                                    drop(handshake_guard);
+                                    return Err(handshake_read_err(err.kind()));
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let conn_sni = tls_stream
                         .requested_server_name()
                         .unwrap_or_default()

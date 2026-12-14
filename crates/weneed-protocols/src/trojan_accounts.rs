@@ -233,6 +233,21 @@ impl TrojanInboundRuntime {
         self.total_user_count() == 0
     }
 
+    /// Returns whether the inbound default flow or any live user currently uses Vision.
+    #[must_use]
+    pub fn has_vision_users(&self) -> bool {
+        if self.inner.default_flow == Some(VlessFlow::Vision) {
+            return true;
+        }
+        self.inner
+            .users
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .iter()
+            .any(|entry| entry.flow == VlessFlow::Vision)
+    }
+
     /// Constant-effort verification of the 56-byte lowercase ASCII hex `SHA224(password)` token.
     #[must_use]
     pub fn authenticate_wire_hash(&self, wire_hash: &PasswordHash) -> TrojanAuthOutcome {
