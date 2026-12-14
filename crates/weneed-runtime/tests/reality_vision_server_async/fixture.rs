@@ -229,44 +229,78 @@ pub(super) struct CoreOwner {
 }
 impl CoreOwner {
     pub fn start(config: &Value, server: bool, material: &Path) -> Result<Self, String> {
-        let resolver_queries = Arc::new(Mutex::new(Vec::new()));
-        let platform = PlatformNetwork::new(
-            Arc::new(AllowAllSocketPolicy),
-            PlatformNetworkCoverage::none()
-                .with(PlatformNetworkPurpose::VlessRawTcp)
-                .with(PlatformNetworkPurpose::RealityTcp)
-                .with(PlatformNetworkPurpose::FreedomTcp)
-                .with(PlatformNetworkPurpose::DnsClassicUdp)
-                .with(PlatformNetworkPurpose::DnsTcp),
-        );
-        let plan = parse_native_config_json(&config.to_string()).map_err(err)?;
-        if server != plan.inbounds().iter().any(|inbound| inbound.vless().is_some()) {
-            return Err("unexpected VLESS fixture role".into());
-        }
-        let prepared = if config.get("dns").is_some() {
-            ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, policy())
+        const MAX_ADDR_IN_USE_ATTEMPTS: usize = 8;
+        let mut candidate = config.clone();
+        for attempt in 0..MAX_ADDR_IN_USE_ATTEMPTS {
+            let resolver_queries = Arc::new(Mutex::new(Vec::new()));
+            let platform = PlatformNetwork::new(
+                Arc::new(AllowAllSocketPolicy),
+                PlatformNetworkCoverage::none()
+                    .with(PlatformNetworkPurpose::VlessRawTcp)
+                    .with(PlatformNetworkPurpose::RealityTcp)
+                    .with(PlatformNetworkPurpose::FreedomTcp)
+                    .with(PlatformNetworkPurpose::DnsClassicUdp)
+                    .with(PlatformNetworkPurpose::DnsTcp),
+            );
+            let plan = parse_native_config_json(&candidate.to_string()).map_err(err)?;
+            if server != plan.inbounds().iter().any(|inbound| inbound.vless().is_some()) {
+                return Err("unexpected VLESS fixture role".into());
+            }
+            let prepared = if candidate.get("dns").is_some() {
+                ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, policy())
+                    .with_vless_client(client_security(material)?)
+                    .prepare()
+                    .map_err(err)?
+            } else {
+                CoreInstanceBuilder::new(
+                    plan,
+                    FixedResolver(Arc::clone(&resolver_queries)),
+                    FirstAddress,
+                    platform,
+                    policy(),
+                )
                 .with_vless_client(client_security(material)?)
                 .prepare()
                 .map_err(err)?
-        } else {
-            CoreInstanceBuilder::new(
-                plan,
-                FixedResolver(Arc::clone(&resolver_queries)),
-                FirstAddress,
-                platform,
-                policy(),
-            )
-            .with_vless_client(client_security(material)?)
-            .prepare()
-            .map_err(err)?
-        };
-        let core = prepared.start().map_err(err)?;
-        Ok(Self {
-            address: core.listener_addrs()[0],
-            control: core.control(),
-            core: Some(core),
-            resolver_queries,
-        })
+            };
+            match prepared.start() {
+                Ok(core) => {
+                    return Ok(Self {
+                        address: core.listener_addrs()[0],
+                        control: core.control(),
+                        core: Some(core),
+                        resolver_queries,
+                    });
+                }
+                Err(start_err)
+                    if attempt + 1 < MAX_ADDR_IN_USE_ATTEMPTS
+                        && matches!(
+                            start_err.failure(),
+                            CoreStartFailure::NativeRawSocks {
+                                kind: std::io::ErrorKind::AddrInUse,
+                            } | CoreStartFailure::DnsListener {
+                                kind: std::io::ErrorKind::AddrInUse,
+                            }
+                        ) =>
+                {
+                    let (reservation, fresh) = listener()?;
+                    drop(reservation);
+                    if let Some(port_slot) = candidate
+                        .get_mut("inbound")
+                        .and_then(Value::as_array_mut)
+                        .and_then(|arr| arr.first_mut())
+                        .and_then(|inb| inb.get_mut("listen"))
+                        .and_then(|listen| listen.get_mut("port"))
+                    {
+                        *port_slot = json!(fresh.port());
+                        continue;
+                    }
+                    return Err(err(start_err));
+                }
+                Err(start_err) => return Err(err(start_err)),
+            }
+        }
+        Err("exhausted AddrInUse retries starting CoreOwner".into())
     }
     pub fn shutdown(&mut self) -> Result<Arc<CoreRunReport>, String> {
         let report = self

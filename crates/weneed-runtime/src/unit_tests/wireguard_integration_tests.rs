@@ -1851,6 +1851,28 @@ fn wg_api_live_peer_crud_cas_revocation_and_redaction() {
         }
         drop(stream);
 
+        // Server kick cleared its Noise session; explicitly initiate a fresh client handshake so
+        // reconnection does not depend on whether an in-flight server RST triggered a responder
+        // initiation before the TCP flow closed.
+        let hs_before_redial = bob_dev.handle.counters().handshakes_completed;
+        let rehandshake_deadline = Instant::now() + Duration::from_secs(3);
+        let mut next_initiate_at = Instant::now();
+        loop {
+            if bob_dev.handle.counters().handshakes_completed > hs_before_redial {
+                break;
+            }
+            assert!(
+                Instant::now() < rehandshake_deadline,
+                "expected Bob to complete a fresh WireGuard handshake after kick (counters={:?})",
+                bob_dev.handle.counters(),
+            );
+            if Instant::now() >= next_initiate_at {
+                bob_dev.handle.initiate_handshakes().await;
+                next_initiate_at = Instant::now() + Duration::from_millis(100);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
         // Reconnect, then PATCH enabled=false and verify active flow terminates & new dial fails
         let mut stream2 = bob_dev
             .handle
@@ -1885,7 +1907,8 @@ fn wg_api_live_peer_crud_cas_revocation_and_redaction() {
         }
         drop(stream2);
 
-        // New dial while disabled must fail (Noise keys wiped and handshake refused)
+        // New dial while disabled must fail (Noise keys wiped and fresh handshake refused)
+        bob_dev.handle.initiate_handshakes().await;
         let redial_disabled = bob_dev
             .handle
             .stack

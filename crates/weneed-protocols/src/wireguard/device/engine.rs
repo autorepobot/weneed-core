@@ -590,16 +590,16 @@ impl DeviceEngine {
                     }
                 }
 
-                let Some(pos) = consumed else {
+                let Some(consumed_init) = consumed else {
                     return;
                 };
-                // `pos` corresponds to active entry order; find the slot with that index.
+                // `peer_idx` corresponds to active entry order; find the slot with that index.
                 let slot = self
                     .peers
                     .iter()
                     .enumerate()
                     .filter(|(_, o)| o.is_some())
-                    .nth(pos)
+                    .nth(consumed_init.peer_idx)
                     .map(|(s, _)| s);
                 let Some(slot) = slot else {
                     return;
@@ -627,15 +627,14 @@ impl DeviceEngine {
                 let Some(entry_mut) = self.peers.get_mut(slot).and_then(Option::as_mut) else {
                     return;
                 };
-                let old_hs_idx = entry_mut.proto.handshake.local_index;
-                let Ok((resp_pkt, keypair)) =
-                    build_response_datagram(&mut entry_mut.proto, new_idx, &self.amnezia)
-                else {
+                let Ok((resp_pkt, keypair)) = build_response_datagram(
+                    &mut entry_mut.proto,
+                    consumed_init,
+                    new_idx,
+                    &self.amnezia,
+                ) else {
                     return;
                 };
-                if old_hs_idx != 0 {
-                    self.local_index_to_slot.remove(&old_hs_idx);
-                }
                 if let Some(old_next) = entry_mut.proto.next.replace(keypair) {
                     self.local_index_to_slot.remove(&old_next.local_index);
                 }
@@ -708,9 +707,20 @@ impl DeviceEngine {
                 if let Some(old_prev) = entry.proto.previous.take() {
                     self.local_index_to_slot.remove(&old_prev.local_index);
                 }
-                entry.proto.previous = entry.proto.current.take();
+                if let Some(old_next) = entry.proto.next.take() {
+                    // Match WireGuard's `add_new_keypair` / `BeginSymmetricSession`: when a
+                    // responder `next` keypair is already staged (e.g. simultaneous handshake
+                    // initiations), shift `next` into `previous` and retire `current` so
+                    // inbound packets encrypted for the crossing responder session remain
+                    // decryptable instead of deadlocking both peers.
+                    if let Some(old_cur) = entry.proto.current.take() {
+                        self.local_index_to_slot.remove(&old_cur.local_index);
+                    }
+                    entry.proto.previous = Some(old_next);
+                } else {
+                    entry.proto.previous = entry.proto.current.take();
+                }
                 entry.proto.current = Some(keypair);
-                entry.proto.next = None;
                 entry.spec.endpoint = Some(src);
                 entry.sticky_socket_idx = Some(sock_idx);
                 entry.handshake_attempts = 0;
@@ -1036,6 +1046,8 @@ impl DeviceEngine {
                         self.local_index_to_slot.remove(&idx);
                     }
                     entry.staged_packets.clear();
+                    entry.next_handshake_deadline = None;
+                    entry.handshake_attempts = 0;
                     let peer_id = entry.peer_id;
                     self.stack.revoke_peer(peer_id).await;
                     let _ = reply.send(true);

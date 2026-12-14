@@ -334,6 +334,29 @@ pub fn dial(
     Ok(stream)
 }
 
+fn classify_run_error(
+    error: &io::Error,
+    cancel: &CancellationToken,
+    lease_cancel: Option<&CancellationToken>,
+) -> DriverEnd {
+    if cancel.is_cancelled() {
+        return DriverEnd::Cancelled;
+    }
+    if let Some(admission) = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<crate::NetworkAdmissionError>())
+    {
+        return match admission {
+            crate::NetworkAdmissionError::Stopped => DriverEnd::Cancelled,
+            _ => DriverEnd::PathRevoked,
+        };
+    }
+    if lease_cancel.is_some_and(CancellationToken::is_cancelled) {
+        return DriverEnd::PathRevoked;
+    }
+    DriverEnd::Failed(MkcpDriverFailure::from_io(error))
+}
+
 pub fn accept(
     mut udp: PacketIo,
     options: Options,
@@ -349,13 +372,14 @@ pub fn accept(
     };
     let driver = async move {
         // Keep the socket and pipe inside this future until its recorded end.
+        let lease_cancel_check = lease_cancel.clone();
         let end = tokio::select! {
             biased;
             () = cancel.cancelled() => DriverEnd::Cancelled,
             () = optional_cancel(lease_cancel) => DriverEnd::PathRevoked,
             result = run(&mut udp, &options, conv, &mut transport, &shared) => match result {
                 Ok(end) => end,
-                Err(error) => DriverEnd::Failed(MkcpDriverFailure::from_io(&error)),
+                Err(error) => classify_run_error(&error, &cancel, lease_cancel_check.as_ref()),
             },
         };
         let failure = match end {
@@ -1100,5 +1124,49 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn classify_run_error_distinguishes_shutdown_revocation_and_real_io_errors() {
+        let live_cancel = CancellationToken::new();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let revoked = CancellationToken::new();
+        revoked.cancel();
+
+        let stopped_err = io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            crate::NetworkAdmissionError::Stopped,
+        );
+        assert_eq!(
+            classify_run_error(&stopped_err, &live_cancel, Some(&live_cancel)),
+            DriverEnd::Cancelled
+        );
+
+        let stale_err = io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            crate::NetworkAdmissionError::StaleCandidate,
+        );
+        assert_eq!(
+            classify_run_error(&stale_err, &live_cancel, Some(&live_cancel)),
+            DriverEnd::PathRevoked
+        );
+
+        let generic_abort = io::Error::new(io::ErrorKind::ConnectionAborted, "socket closed");
+        assert_eq!(
+            classify_run_error(&generic_abort, &cancelled, Some(&live_cancel)),
+            DriverEnd::Cancelled
+        );
+        assert_eq!(
+            classify_run_error(&generic_abort, &live_cancel, Some(&revoked)),
+            DriverEnd::PathRevoked
+        );
+        assert_eq!(
+            classify_run_error(&generic_abort, &live_cancel, Some(&live_cancel)),
+            DriverEnd::Failed(MkcpDriverFailure {
+                kind: io::ErrorKind::ConnectionAborted,
+                raw_os_error: None,
+            })
+        );
     }
 }

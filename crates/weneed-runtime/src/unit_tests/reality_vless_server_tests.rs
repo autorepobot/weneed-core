@@ -686,73 +686,222 @@ fn assert_no_resolver_socket(probe: &TcpListener, calls: &AtomicUsize) {
     assert!(matches!(probe.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
 }
 
+fn ordinary_tls_client_config() -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ORDINARY_ROOT))
+        .expect("add ordinary test root cert");
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("configure TLS 1.3 client")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+fn ordinary_tls_ping_pong(addr: SocketAddr) {
+    let socket = TcpStream::connect_timeout(&addr, BOUND).expect("connect ordinary TLS client");
+    bounded(&socket);
+    let name = ServerName::try_from("www.microsoft.com")
+        .expect("valid server name")
+        .to_owned();
+    let connection =
+        ClientConnection::new(ordinary_tls_client_config(), name).expect("create TLS client");
+    let mut client = StreamOwned::new(connection, socket);
+    client.write_all(b"ping").expect("write TLS ping");
+    client.flush().expect("flush TLS ping");
+    let mut response = [0_u8; 4];
+    client.read_exact(&mut response).expect("read TLS pong");
+    assert_eq!(&response, b"pong");
+}
+
+fn send_ordinary_tls_client_hello_expect_closed(addr: SocketAddr) {
+    let mut socket =
+        TcpStream::connect_timeout(&addr, BOUND).expect("connect ordinary TLS probe client");
+    bounded(&socket);
+    let name = ServerName::try_from("www.microsoft.com")
+        .expect("valid server name")
+        .to_owned();
+    let mut connection =
+        ClientConnection::new(ordinary_tls_client_config(), name).expect("create TLS probe");
+    while connection.wants_write() {
+        let written = connection
+            .write_tls(&mut socket)
+            .expect("write ClientHello bytes");
+        if written == 0 {
+            break;
+        }
+    }
+    let _ = socket.flush();
+    let mut response = Vec::new();
+    match socket.read_to_end(&mut response) {
+        Ok(0) => {}
+        Ok(bytes) => {
+            panic!("expected fail-closed EOF on failed/cancelled REALITY lookup, got {bytes} bytes")
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ) => {}
+        Err(error) => panic!("unexpected probe read error: {error:?}"),
+    }
+}
+
 #[test]
-fn reality_server_core_prepare_defers_socket_creating_resolver_until_start() {
-    let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+fn reality_server_core_defers_socket_creating_resolver_until_handshake_and_caches() {
+    let observation_listener =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind observation fallback target");
+    let observation_port = observation_listener
+        .local_addr()
+        .expect("observation local_addr")
+        .port();
+    let observation = thread::spawn(move || {
+        for _ in 0..2 {
+            let socket = accept(&observation_listener);
+            let server = ServerConnection::new(observation_config()).expect("create TLS server");
+            let mut stream = StreamOwned::new(server, socket);
+            let mut request = [0_u8; 4];
+            stream.read_exact(&mut request).expect("read ping");
+            assert_eq!(&request, b"ping");
+            stream.write_all(b"pong").expect("write pong");
+            stream.flush().expect("flush pong");
+        }
+    });
+
+    let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind resolver probe");
     let (resolver, calls) = startup_resolver(&probe, false, None);
     let port = free_port();
-    let plan = parse_native_config_json(&startup_plan_value(port, "mirror.preparation.test:443").to_string()).unwrap();
-    let prepared = CoreInstanceBuilder::new(
-        plan, resolver, FirstAddress, PlatformNetwork::default(), client_policy(),
-    )
-    .prepare().unwrap();
+    let target = format!("mirror.preparation.test:{observation_port}");
+    let plan = parse_native_config_json(&startup_plan_value(port, &target).to_string())
+        .expect("parse REALITY domain dest plan");
+    let platform = PlatformNetwork::new(
+        Arc::new(AllowAllSocketPolicy),
+        PlatformNetworkCoverage::all(),
+    );
+    let prepared =
+        CoreInstanceBuilder::new(plan, resolver, FirstAddress, platform, client_policy())
+            .prepare()
+            .expect("prepare REALITY core");
     assert_no_resolver_socket(&probe, &calls);
-    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
-    let core = prepared.start().unwrap();
+    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("port free before start"));
+    let core = prepared
+        .start()
+        .expect("start REALITY core without startup DNS");
+    assert_no_resolver_socket(&probe, &calls);
+    assert_eq!(
+        core.listener_addrs(),
+        &[SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
+    );
+
+    // First handshake dynamically resolves `dest` via the injected Resolver (never system DNS).
+    ordinary_tls_ping_pong(core.listener_addrs()[0]);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    drop(probe.accept().unwrap());
-    assert_eq!(core.listener_addrs(), &[SocketAddr::from((Ipv4Addr::LOCALHOST, port))]);
-    let report = core.shutdown().unwrap();
+    drop(accept(&probe));
+
+    // Second handshake within the 60s dynamic DNS TTL reuses the cached address without re-querying.
+    ordinary_tls_ping_pong(core.listener_addrs()[0]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(probe.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "cached REALITY dest resolution must not invoke the resolver a second time"
+    );
+
+    observation.join().expect("join observation fallback target");
+    let report = core.shutdown().expect("shutdown REALITY core");
     assert!(report.cleanup_failures().is_empty(), "{report:?}");
-    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
+    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("rebind port after shutdown"));
 }
 
 #[test]
-fn reality_server_resolution_failure_is_start_failure_before_bind() {
-    let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+fn reality_server_resolution_failure_fails_closed_at_handshake_without_blocking_start() {
+    let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind resolver probe");
     let (resolver, calls) = startup_resolver(&probe, true, None);
     let port = free_port();
-    let plan = parse_native_config_json(&startup_plan_value(port, "mirror.preparation.test:443").to_string()).unwrap();
+    let unused_dest_port = free_port();
+    let target = format!("mirror.preparation.test:{unused_dest_port}");
+    let plan = parse_native_config_json(&startup_plan_value(port, &target).to_string())
+        .expect("parse REALITY plan");
     let prepared = CoreInstanceBuilder::new(
-        plan, resolver, FirstAddress, PlatformNetwork::default(), client_policy(),
-    ).prepare().unwrap();
+        plan,
+        resolver,
+        FirstAddress,
+        PlatformNetwork::default(),
+        client_policy(),
+    )
+    .prepare()
+    .expect("prepare REALITY core");
     assert_no_resolver_socket(&probe, &calls);
-    let error = prepared.start().unwrap_err();
-    assert!(matches!(error.failure(), crate::CoreStartFailure::NativeRawSocks { .. }));
-    assert_eq!(error.report().cleanup_failures(), []);
+    let core = prepared
+        .start()
+        .expect("transient REALITY dest DNS failure must not block core startup");
+    assert_no_resolver_socket(&probe, &calls);
+
+    send_ordinary_tls_client_hello_expect_closed(core.listener_addrs()[0]);
+    drop(accept(&probe));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    drop(probe.accept().unwrap());
-    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
+
+    let report = core.shutdown().expect("shutdown REALITY core");
+    assert!(report.cleanup_failures().is_empty(), "{report:?}");
+    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("rebind port after shutdown"));
 }
 
 #[test]
-fn reality_server_startup_cancellation_is_checked_before_and_after_lookup() {
+fn reality_server_cancellation_stops_before_start_and_during_handshake_lookup() {
     for cancel_during_lookup in [false, true] {
-        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind resolver probe");
         let cancellation = Arc::new(std::sync::OnceLock::new());
         let (resolver, calls) = startup_resolver(
-            &probe, false, cancel_during_lookup.then(|| cancellation.clone()),
+            &probe,
+            false,
+            cancel_during_lookup.then(|| cancellation.clone()),
         );
         let port = free_port();
-        let plan = parse_native_config_json(&startup_plan_value(port, "mirror.preparation.test:443").to_string()).unwrap();
+        let unused_dest_port = free_port();
+        let target = format!("mirror.preparation.test:{unused_dest_port}");
+        let plan = parse_native_config_json(&startup_plan_value(port, &target).to_string())
+            .expect("parse REALITY plan");
         let prepared = CoreInstanceBuilder::new(
-            plan, resolver, FirstAddress, PlatformNetwork::default(), client_policy(),
-        ).prepare().unwrap();
-        cancellation.set(prepared.control()).unwrap();
+            plan,
+            resolver,
+            FirstAddress,
+            PlatformNetwork::default(),
+            client_policy(),
+        )
+        .prepare()
+        .expect("prepare REALITY core");
+        cancellation
+            .set(prepared.control())
+            .expect("store core control");
         assert_no_resolver_socket(&probe, &calls);
         if !cancel_during_lookup {
-            cancellation.get().unwrap().request_shutdown();
-        }
-        let error = prepared.start().unwrap_err();
-        assert_eq!(error.failure(), crate::CoreStartFailure::Cancelled);
-        assert_eq!(error.report().cleanup_failures(), []);
-        assert_eq!(calls.load(Ordering::SeqCst), usize::from(cancel_during_lookup));
-        if cancel_during_lookup {
-            drop(probe.accept().unwrap());
-        } else {
+            cancellation
+                .get()
+                .expect("core control present")
+                .request_shutdown();
+            let error = prepared.start().unwrap_err();
+            assert_eq!(error.failure(), crate::CoreStartFailure::Cancelled);
+            assert_eq!(error.report().cleanup_failures(), []);
             assert_no_resolver_socket(&probe, &calls);
+        } else {
+            let core = prepared
+                .start()
+                .expect("start REALITY core before handshake lookup cancellation");
+            assert_no_resolver_socket(&probe, &calls);
+            send_ordinary_tls_client_hello_expect_closed(core.listener_addrs()[0]);
+            drop(accept(&probe));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let report = core
+                .shutdown()
+                .expect("shutdown after mid-lookup cancellation");
+            assert!(report.cleanup_failures().is_empty(), "{report:?}");
         }
-        drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
+        drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("rebind port after cancel"));
     }
 }
 

@@ -1089,21 +1089,15 @@ async fn resolve_reality_domain_blocking(
     let backend = network.resolution_backend().clone();
     let cancel_c = cancellation.clone();
     let addrs = crate::ws_resolution::ResolutionBlockingBridge::default()
-        .run(deadline, cancellation, move || match resolver {
-            Some(selected) => backend.lookup_with_context_selected(
+        .run(deadline, cancellation, move || {
+            backend.lookup_with_context_selected(
                 &domain,
                 ResolveQuery::BOTH,
-                Some(selected),
+                resolver,
                 deadline,
                 &cancel_c,
                 None,
-            ),
-            None => backend.lookup_dial_target_with_context(
-                &domain,
-                ResolveQuery::BOTH,
-                deadline,
-                &cancel_c,
-            ),
+            )
         })
         .await
         .map_err(|err| io::Error::other(format!("REALITY target DNS resolution failed: {err}")))?;

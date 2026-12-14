@@ -780,27 +780,46 @@ fn native_freedom_preserves_both_half_close_orders_across_restart() {
         || {
             let directory = case_directory("native-freedom")?;
             let mut outcomes = Vec::new();
-            let address = free_address()?;
+            let mut address = free_address()?;
             for download_first in [false, true] {
-                let config = json!({"general":{"schema":{"major":1,"minor":0},"lifecycle":{"shutdownDrainSecs":0}},
-                "inbound":[{"tag":"local","listen":{"address":"127.0.0.1","port":address.port()},
-                "protocol":"socks","settings":{"versions":["5"],"udpRelay":false}}],
-                "outbound":[{"tag":"direct","protocol":"direct"}],
-                "route":{"final":"direct"}});
-                let platform = PlatformNetwork::new(
-                    Arc::new(AllowAllSocketPolicy),
-                    PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp),
-                );
-                let builder = CoreInstanceBuilder::new(
-                    parse_native_config_json(&config.to_string()).map_err(err)?,
-                    NoDns,
-                    FirstAddress,
-                    platform.clone(),
-                    fixture::policy(),
-                );
-                let prepared = builder.prepare().map_err(err)?;
-                assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
-                let core = prepared.start().map_err(err)?;
+                let mut attempts = 0usize;
+                let core = loop {
+                    let config = json!({"general":{"schema":{"major":1,"minor":0},"lifecycle":{"shutdownDrainSecs":0}},
+                    "inbound":[{"tag":"local","listen":{"address":"127.0.0.1","port":address.port()},
+                    "protocol":"socks","settings":{"versions":["5"],"udpRelay":false}}],
+                    "outbound":[{"tag":"direct","protocol":"direct"}],
+                    "route":{"final":"direct"}});
+                    let platform = PlatformNetwork::new(
+                        Arc::new(AllowAllSocketPolicy),
+                        PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp),
+                    );
+                    let builder = CoreInstanceBuilder::new(
+                        parse_native_config_json(&config.to_string()).map_err(err)?,
+                        NoDns,
+                        FirstAddress,
+                        platform,
+                        fixture::policy(),
+                    );
+                    let prepared = builder.prepare().map_err(err)?;
+                    assert_eq!(prepared.status().state(), CoreLifecycleState::Prepared);
+                    match prepared.start() {
+                        Ok(core) => break core,
+                        Err(start_err)
+                            if !download_first
+                                && attempts < 7
+                                && matches!(
+                                    start_err.failure(),
+                                    runtime_api::CoreStartFailure::NativeRawSocks {
+                                        kind: std::io::ErrorKind::AddrInUse,
+                                    }
+                                ) =>
+                        {
+                            attempts += 1;
+                            address = free_address()?;
+                        }
+                        Err(start_err) => return Err(err(start_err)),
+                    }
+                };
                 assert_eq!(core.status().state(), CoreLifecycleState::Running);
                 let exchange = directional_exchange(address, download_first)?;
                 let report = core.shutdown().map_err(err)?;

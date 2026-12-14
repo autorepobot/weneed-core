@@ -911,14 +911,34 @@ pub fn build_initiation_datagrams(
     Ok(packets)
 }
 
-/// Consumes an Initiation packet (after `mac1`/`mac2` validation) and updates handshake state.
+/// Temporary responder state derived from a verified inbound `Initiation` (`Type 1`).
+/// Kept separate from `PeerHandshakeState` so responding to a peer's initiation never
+/// clobbers a concurrent local initiator handshake (`InitiationCreated`) in flight.
+pub struct ConsumedInitiation {
+    pub peer_idx: usize,
+    chain_key: [u8; 32],
+    hash: [u8; 32],
+    remote_index: u32,
+    remote_ephemeral: [u8; 32],
+}
+
+impl Drop for ConsumedInitiation {
+    fn drop(&mut self) {
+        self.chain_key.zeroize();
+        self.hash.zeroize();
+        self.remote_ephemeral.zeroize();
+    }
+}
+
+/// Consumes an Initiation packet (after `mac1`/`mac2` validation) without overwriting
+/// any concurrent local initiator handshake state.
 pub fn consume_initiation_message(
     local_static: &WgSecretKey,
     local_public: &[u8; 32],
     msg: &[u8; MESSAGE_INITIATION_SIZE],
     peers: &mut [WgPeerProtocol],
     disable_cookies: bool,
-) -> Option<usize> {
+) -> Option<ConsumedInitiation> {
     let ck0 = initial_chain_key();
     let mut hash = initial_hash(&ck0);
     let mut chain_key = ck0;
@@ -971,67 +991,62 @@ pub fn consume_initiation_message(
     }
 
     let sender = u32::from_le_bytes(msg[4..8].try_into().ok()?);
-    peer.handshake.chain_key = chain_key;
-    peer.handshake.hash = hash;
-    peer.handshake.remote_index = sender;
-    peer.handshake.remote_ephemeral = eph_remote;
     peer.handshake.last_timestamp = ts;
     peer.handshake.last_initiation_consumed = Some(Instant::now());
-    peer.handshake.phase = HandshakePhase::InitiationConsumed;
 
-    chain_key.zeroize();
-    hash.zeroize();
-    Some(peer_idx)
+    Some(ConsumedInitiation {
+        peer_idx,
+        chain_key,
+        hash,
+        remote_index: sender,
+        remote_ephemeral: eph_remote,
+    })
 }
 
 /// Builds a handshake Response (`Type 2`) and derives the responder symmetric keypair (`next`).
 pub fn build_response_datagram(
     peer: &mut WgPeerProtocol,
+    mut init: ConsumedInitiation,
     new_local_index: u32,
     amnezia: &AmneziaWireConfig,
 ) -> Result<(Vec<u8>, NoiseKeypair), WgCryptoError> {
-    if peer.handshake.phase != HandshakePhase::InitiationConsumed {
-        return Err(WgCryptoError::InvalidInput);
-    }
-
     let eph = WgSecretKey::generate()?;
     let eph_pub = eph.public_key()?;
 
-    peer.handshake.hash = blake2s_256_two(&peer.handshake.hash, &eph_pub);
-    peer.handshake.chain_key = kdf1(&peer.handshake.chain_key, &eph_pub);
+    init.hash = blake2s_256_two(&init.hash, &eph_pub);
+    init.chain_key = kdf1(&init.chain_key, &eph_pub);
 
-    let ss_ee = eph.agree(&peer.handshake.remote_ephemeral)?;
-    peer.handshake.chain_key = kdf1(&peer.handshake.chain_key, &ss_ee.0);
+    let ss_ee = eph.agree(&init.remote_ephemeral)?;
+    init.chain_key = kdf1(&init.chain_key, &ss_ee.0);
 
     let ss_es = eph.agree(&peer.handshake.remote_static)?;
-    peer.handshake.chain_key = kdf1(&peer.handshake.chain_key, &ss_es.0);
+    init.chain_key = kdf1(&init.chain_key, &ss_es.0);
 
-    let (next_ck, tau, mut key) = kdf3(&peer.handshake.chain_key, &peer.handshake.preshared_key);
-    peer.handshake.chain_key = next_ck;
-    peer.handshake.hash = blake2s_256_two(&peer.handshake.hash, &tau);
+    let (next_ck, tau, mut key) = kdf3(&init.chain_key, &peer.handshake.preshared_key);
+    init.chain_key = next_ck;
+    init.hash = blake2s_256_two(&init.hash, &tau);
 
     let mut empty_ct = Vec::with_capacity(16);
-    chacha20_poly1305_seal_in_place(&key, 0, &peer.handshake.hash, &mut empty_ct)?;
+    chacha20_poly1305_seal_in_place(&key, 0, &init.hash, &mut empty_ct)?;
     key.zeroize();
-    peer.handshake.hash = blake2s_256_two(&peer.handshake.hash, &empty_ct);
+    init.hash = blake2s_256_two(&init.hash, &empty_ct);
 
     let mut raw = [0u8; MESSAGE_RESPONSE_SIZE];
     let h2 = amnezia.sample_header_u32(MSG_TYPE_RESPONSE);
     raw[0..4].copy_from_slice(&h2.to_le_bytes());
     raw[4..8].copy_from_slice(&new_local_index.to_le_bytes());
-    raw[8..12].copy_from_slice(&peer.handshake.remote_index.to_le_bytes());
+    raw[8..12].copy_from_slice(&init.remote_index.to_le_bytes());
     raw[12..44].copy_from_slice(&eph_pub);
     raw[44..60].copy_from_slice(&empty_ct);
     peer.cookies.add_macs(&mut raw);
 
-    peer.handshake.local_index = new_local_index;
-    let (recv_key, send_key) = kdf2(&peer.handshake.chain_key, &[]);
+    let (recv_key, send_key) = kdf2(&init.chain_key, &[]);
     let keypair = NoiseKeypair {
         send_key,
         recv_key,
         send_nonce: 0,
         local_index: new_local_index,
-        remote_index: peer.handshake.remote_index,
+        remote_index: init.remote_index,
         is_initiator: false,
         created_at: Instant::now(),
         reject_after: Duration::from_secs(amnezia.reject_after_secs.sample()),
@@ -1039,11 +1054,6 @@ pub fn build_response_datagram(
         replay: AntiReplayWindow::new(),
         first_packet_received: false,
     };
-
-    peer.handshake.chain_key.zeroize();
-    peer.handshake.hash.zeroize();
-    peer.handshake.local_ephemeral = None;
-    peer.handshake.phase = HandshakePhase::Zeroed;
 
     let wire = wrap_control_message(&raw, MSG_TYPE_RESPONSE, peer.reserved, peer.udp_window, amnezia)?;
     Ok((wire, keypair))
@@ -1104,6 +1114,7 @@ pub fn consume_response_message(
     peer.handshake.chain_key.zeroize();
     peer.handshake.hash.zeroize();
     peer.handshake.local_ephemeral = None;
+    peer.handshake.local_index = 0;
     peer.handshake.remote_index = sender;
     peer.handshake.phase = HandshakePhase::Zeroed;
     chain_key.zeroize();

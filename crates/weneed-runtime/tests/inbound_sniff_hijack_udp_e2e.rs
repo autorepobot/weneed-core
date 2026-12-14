@@ -29,8 +29,8 @@ use weneed_config_adapter::load_core_config_json_at;
 use weneed_routing_core::FirstAddress;
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
-    PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy,
-    SocksListenerPolicy, SocksSessionPolicy,
+    CoreStartError, CoreStartFailure, PlatformNetwork, PlatformNetworkCoverage,
+    SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
 
 const TEST_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
@@ -62,8 +62,8 @@ fn free_v4_port() -> u16 {
     static USED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
     let mut held = Vec::new();
     for _ in 0..1024 {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = tcp.local_addr().unwrap().port();
+        let tcp = weneed_protocols::test_ports::reserve_v4_tcp().expect("reserve loopback tcp port");
+        let port = tcp.local_addr().expect("tcp local_addr").port();
         if let Ok(udp) = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
             let mut used = USED
                 .lock()
@@ -153,7 +153,18 @@ fn test_policy() -> CoreHostPolicy {
     CoreHostPolicy::new(32, listener, poll, poll, Duration::from_secs(8)).unwrap()
 }
 
-fn start_core(cfg_json: &str, dir: &Path) -> CoreInstance {
+fn is_addr_in_use_start_error(error: &CoreStartError) -> bool {
+    matches!(
+        error.failure(),
+        CoreStartFailure::NativeRawSocks {
+            kind: std::io::ErrorKind::AddrInUse,
+        } | CoreStartFailure::DnsListener {
+            kind: std::io::ErrorKind::AddrInUse,
+        }
+    )
+}
+
+fn try_start_core(cfg_json: &str, dir: &Path) -> Result<CoreInstance, CoreStartError> {
     let plan = load_core_config_json_at(cfg_json, dir)
         .unwrap_or_else(|e| panic!("config failed: {e}\n{cfg_json}"));
     let platform = PlatformNetwork::new(
@@ -162,9 +173,28 @@ fn start_core(cfg_json: &str, dir: &Path) -> CoreInstance {
     );
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
         .prepare()
-        .unwrap()
+        .expect("prepare core instance")
         .start()
-        .unwrap()
+}
+
+fn start_core(cfg_json: &str, dir: &Path) -> CoreInstance {
+    try_start_core(cfg_json, dir).expect("start core instance")
+}
+
+fn start_core_on_fresh_ports<T>(
+    dir: &Path,
+    mut build: impl FnMut() -> (T, String),
+) -> (T, CoreInstance) {
+    const MAX_ATTEMPTS: usize = 8;
+    for attempt in 0..MAX_ATTEMPTS {
+        let (ports, cfg_json) = build();
+        match try_start_core(&cfg_json, dir) {
+            Ok(core) => return (ports, core),
+            Err(err) if attempt + 1 < MAX_ATTEMPTS && is_addr_in_use_start_error(&err) => {}
+            Err(err) => panic!("start core failed (attempt {}): {err:?}", attempt + 1),
+        }
+    }
+    unreachable!("loop always returns or panics on last attempt")
 }
 
 fn socks5_tcp_echo(socks_port: u16, target_ip: Ipv4Addr, target_port: u16, msg: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -218,104 +248,107 @@ fn socks5_tcp_echo_retry(socks_port: u16, target_ip: Ipv4Addr, target_port: u16,
 fn inbound_detour_udp_supports_vless_and_trojan_mkcp_carriers() {
     let dir = TempDirGuard::new("detour_udp_mkcp");
     let echo = TcpEchoServer::start();
-    let vless_udp_entry = free_v4_udp_port();
-    let trojan_udp_entry = free_v4_udp_port();
-    let cli_socks_vless = free_v4_port();
-    let cli_socks_trojan = free_v4_port();
-
-    let server_cfg = json!({
-        "general": {"schema": {"major": 1, "minor": 0}},
-        "inbound": [
-            {
-                "tag": "udp-to-vless",
-                "protocol": "direct",
-                "listen": {"address": "127.0.0.1", "port": vless_udp_entry, "networks": ["udp"]},
-                "settings": {"overrideAddress": "127.0.0.1", "overridePort": 443},
-                "detour": "vless-mkcp-in"
-            },
-            {
-                "tag": "vless-mkcp-in",
-                "protocol": "vless",
-                "settings": {"users": [{"uuid": TEST_UUID, "name": "detour-vless"}]},
-                "transport": {"type": "mkcp", "settings": {"seed": "vless-detour-seed"}}
-            },
-            {
-                "tag": "udp-to-trojan",
-                "protocol": "direct",
-                "listen": {"address": "127.0.0.1", "port": trojan_udp_entry, "networks": ["udp"]},
-                "settings": {"overrideAddress": "127.0.0.1", "overridePort": 443},
-                "detour": "trojan-mkcp-in"
-            },
-            {
-                "tag": "trojan-mkcp-in",
-                "protocol": "trojan",
-                "settings": {"users": [{"password": "detour-trojan-pw", "name": "detour-trojan"}]},
-                "transport": {"type": "mkcp", "settings": {"seed": "trojan-detour-seed"}}
-            }
-        ],
-        "outbound": [{"tag": "direct", "protocol": "direct"}],
-        "route": {
-            "rules": [
+    let ((vless_udp_entry, trojan_udp_entry), server) = start_core_on_fresh_ports(&dir.0, || {
+        let vless_udp_entry = free_v4_udp_port();
+        let trojan_udp_entry = free_v4_udp_port();
+        let server_cfg = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [
                 {
-                    "when": {"all": [{"inbound": ["vless-mkcp-in"]}, {"inboundUser": ["detour-vless"]}]},
-                    "action": {"type": "route", "outbound": "direct"}
+                    "tag": "udp-to-vless",
+                    "protocol": "direct",
+                    "listen": {"address": "127.0.0.1", "port": vless_udp_entry, "networks": ["udp"]},
+                    "settings": {"overrideAddress": "127.0.0.1", "overridePort": 443},
+                    "detour": "vless-mkcp-in"
                 },
                 {
-                    "when": {"all": [{"inbound": ["trojan-mkcp-in"]}, {"inboundUser": ["detour-trojan"]}]},
-                    "action": {"type": "route", "outbound": "direct"}
+                    "tag": "vless-mkcp-in",
+                    "protocol": "vless",
+                    "settings": {"users": [{"uuid": TEST_UUID, "name": "detour-vless"}]},
+                    "transport": {"type": "mkcp", "settings": {"seed": "vless-detour-seed"}}
                 },
                 {
-                    "when": {"network": ["tcp", "udp"]},
-                    "action": {"type": "reject"}
+                    "tag": "udp-to-trojan",
+                    "protocol": "direct",
+                    "listen": {"address": "127.0.0.1", "port": trojan_udp_entry, "networks": ["udp"]},
+                    "settings": {"overrideAddress": "127.0.0.1", "overridePort": 443},
+                    "detour": "trojan-mkcp-in"
+                },
+                {
+                    "tag": "trojan-mkcp-in",
+                    "protocol": "trojan",
+                    "settings": {"users": [{"password": "detour-trojan-pw", "name": "detour-trojan"}]},
+                    "transport": {"type": "mkcp", "settings": {"seed": "trojan-detour-seed"}}
                 }
             ],
-            "final": "direct"
-        }
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {
+                "rules": [
+                    {
+                        "when": {"all": [{"inbound": ["vless-mkcp-in"]}, {"inboundUser": ["detour-vless"]}]},
+                        "action": {"type": "route", "outbound": "direct"}
+                    },
+                    {
+                        "when": {"all": [{"inbound": ["trojan-mkcp-in"]}, {"inboundUser": ["detour-trojan"]}]},
+                        "action": {"type": "route", "outbound": "direct"}
+                    },
+                    {
+                        "when": {"network": ["tcp", "udp"]},
+                        "action": {"type": "reject"}
+                    }
+                ],
+                "final": "direct"
+            }
+        });
+        ((vless_udp_entry, trojan_udp_entry), server_cfg.to_string())
     });
-    let server = start_core(&server_cfg.to_string(), &dir.0);
 
-    let client_cfg = json!({
-        "general": {"schema": {"major": 1, "minor": 0}},
-        "inbound": [
-            {
-                "tag": "s-vless",
-                "protocol": "socks",
-                "listen": {"address": "127.0.0.1", "port": cli_socks_vless},
-                "settings": {"versions": ["5"], "udpRelay": false}
-            },
-            {
-                "tag": "s-trojan",
-                "protocol": "socks",
-                "listen": {"address": "127.0.0.1", "port": cli_socks_trojan},
-                "settings": {"versions": ["5"], "udpRelay": false}
-            }
-        ],
-        "outbound": [
-            {
-                "tag": "out-vless",
-                "protocol": "vless",
-                "server": {"address": "127.0.0.1", "port": vless_udp_entry},
-                "settings": {"uuid": TEST_UUID},
-                "transport": {"type": "mkcp", "settings": {"seed": "vless-detour-seed"}}
-            },
-            {
-                "tag": "out-trojan",
-                "protocol": "trojan",
-                "server": {"address": "127.0.0.1", "port": trojan_udp_entry},
-                "settings": {"password": "detour-trojan-pw"},
-                "security": {"type": "none"},
-                "transport": {"type": "mkcp", "settings": {"seed": "trojan-detour-seed"}}
-            }
-        ],
-        "route": {
-            "rules": [
-                {"when": {"inbound": ["s-vless"]}, "action": {"type": "route", "outbound": "out-vless"}},
-                {"when": {"inbound": ["s-trojan"]}, "action": {"type": "route", "outbound": "out-trojan"}}
+    let ((cli_socks_vless, cli_socks_trojan), client) = start_core_on_fresh_ports(&dir.0, || {
+        let cli_socks_vless = free_v4_port();
+        let cli_socks_trojan = free_v4_port();
+        let client_cfg = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [
+                {
+                    "tag": "s-vless",
+                    "protocol": "socks",
+                    "listen": {"address": "127.0.0.1", "port": cli_socks_vless},
+                    "settings": {"versions": ["5"], "udpRelay": false}
+                },
+                {
+                    "tag": "s-trojan",
+                    "protocol": "socks",
+                    "listen": {"address": "127.0.0.1", "port": cli_socks_trojan},
+                    "settings": {"versions": ["5"], "udpRelay": false}
+                }
             ],
-            "final": "out-vless"
-        }
+            "outbound": [
+                {
+                    "tag": "out-vless",
+                    "protocol": "vless",
+                    "server": {"address": "127.0.0.1", "port": vless_udp_entry},
+                    "settings": {"uuid": TEST_UUID},
+                    "transport": {"type": "mkcp", "settings": {"seed": "vless-detour-seed"}}
+                },
+                {
+                    "tag": "out-trojan",
+                    "protocol": "trojan",
+                    "server": {"address": "127.0.0.1", "port": trojan_udp_entry},
+                    "settings": {"password": "detour-trojan-pw"},
+                    "security": {"type": "none"},
+                    "transport": {"type": "mkcp", "settings": {"seed": "trojan-detour-seed"}}
+                }
+            ],
+            "route": {
+                "rules": [
+                    {"when": {"inbound": ["s-vless"]}, "action": {"type": "route", "outbound": "out-vless"}},
+                    {"when": {"inbound": ["s-trojan"]}, "action": {"type": "route", "outbound": "out-trojan"}}
+                ],
+                "final": "out-vless"
+            }
+        });
+        ((cli_socks_vless, cli_socks_trojan), client_cfg.to_string())
     });
-    let client = start_core(&client_cfg.to_string(), &dir.0);
 
     assert_eq!(
         socks5_tcp_echo_retry(cli_socks_vless, Ipv4Addr::LOCALHOST, echo.port, b"detour-udp-vless-mkcp"),
@@ -359,44 +392,44 @@ fn inbound_detour_udp_supports_vless_and_trojan_mkcp_carriers() {
 fn vless_reverse_bridge_preserves_mux_cool_source_and_local_addresses() {
     let dir = TempDirGuard::new("vless_rev_src_local");
     let echo = TcpEchoServer::start();
-    let rev_vless_port = free_v4_port();
-    let portal_socks_allowed = free_v4_port();
-    let portal_socks_rejected = free_v4_port();
     let rev_uuid = "6dec0654-6382-4dfd-a88c-99a21af56925";
 
-    let portal = start_core(
-        &json!({
-            "general": {"schema": {"major": 1, "minor": 0}},
-            "inbound": [
-                {
-                    "tag": "portal-vless",
-                    "protocol": "vless",
-                    "listen": {"address": "127.0.0.1", "port": rev_vless_port},
-                    "settings": {"udpRelay": true, "users": [{"uuid": rev_uuid, "name": "rev"}]}
-                },
-                {
-                    "tag": "portal-socks-ok",
-                    "protocol": "socks",
-                    "listen": {"address": "127.0.0.1", "port": portal_socks_allowed},
-                    "settings": {"versions": ["5"], "udpRelay": false}
-                },
-                {
-                    "tag": "portal-socks-deny",
-                    "protocol": "socks",
-                    "listen": {"address": "127.0.0.1", "port": portal_socks_rejected},
-                    "settings": {"versions": ["5"], "udpRelay": false}
-                }
-            ],
-            "outbound": [{
-                "tag": "rev-out",
-                "protocol": "vlessReverse",
-                "settings": {"inbound": "portal-vless", "users": [rev_uuid], "maxWorkers": 4, "maxDrainingWorkers": 2, "drainTimeoutSecs": 2}
-            }],
-            "route": {"final": "rev-out"}
-        })
-        .to_string(),
-        &dir.0,
-    );
+    let ((rev_vless_port, portal_socks_allowed, portal_socks_rejected), portal) =
+        start_core_on_fresh_ports(&dir.0, || {
+            let rev_vless_port = free_v4_port();
+            let portal_socks_allowed = free_v4_port();
+            let portal_socks_rejected = free_v4_port();
+            let cfg = json!({
+                "general": {"schema": {"major": 1, "minor": 0}},
+                "inbound": [
+                    {
+                        "tag": "portal-vless",
+                        "protocol": "vless",
+                        "listen": {"address": "127.0.0.1", "port": rev_vless_port},
+                        "settings": {"udpRelay": true, "users": [{"uuid": rev_uuid, "name": "rev"}]}
+                    },
+                    {
+                        "tag": "portal-socks-ok",
+                        "protocol": "socks",
+                        "listen": {"address": "127.0.0.1", "port": portal_socks_allowed},
+                        "settings": {"versions": ["5"], "udpRelay": false}
+                    },
+                    {
+                        "tag": "portal-socks-deny",
+                        "protocol": "socks",
+                        "listen": {"address": "127.0.0.1", "port": portal_socks_rejected},
+                        "settings": {"versions": ["5"], "udpRelay": false}
+                    }
+                ],
+                "outbound": [{
+                    "tag": "rev-out",
+                    "protocol": "vlessReverse",
+                    "settings": {"inbound": "portal-vless", "users": [rev_uuid], "maxWorkers": 4, "maxDrainingWorkers": 2, "drainTimeoutSecs": 2}
+                }],
+                "route": {"final": "rev-out"}
+            });
+            ((rev_vless_port, portal_socks_allowed, portal_socks_rejected), cfg.to_string())
+        });
 
     // Bridge routes to direct ONLY when preserved Mux.Cool Source IP is 127.0.0.1/32 AND
     // preserved Local port matches `portal_socks_allowed`; traffic from `portal_socks_rejected`
@@ -690,214 +723,268 @@ fn proxy_and_mux_inbounds_tcp_sniff_and_hijack_dns_e2e() {
     let pki = LoopbackPki::build(&dir, &["sniff-e2e.local.test", "127.0.0.1"]);
     let echo = TcpEchoServer::start();
 
-    let p_vless = free_v4_port();
-    let vmess_inbound_port = free_v4_port();
-    let p_trojan = free_v4_port();
-    let p_ss = free_v4_port();
-    let p_anytls = free_v4_port();
-    let p_hy2 = free_v4_udp_port();
-    let p_tuic = free_v4_udp_port();
-    let p_sing_mux = free_v4_port();
-    let p_mux_cool = free_v4_port();
-
-    let s_vless = free_v4_port();
-    let vmess_socks_port = free_v4_port();
-    let s_trojan = free_v4_port();
-    let s_ss = free_v4_port();
-    let s_anytls = free_v4_port();
-    let s_hy2 = free_v4_port();
-    let s_tuic = free_v4_port();
-    let s_sing_mux = free_v4_port();
-    let s_mux_cool = free_v4_port();
-
-    let server_cfg = json!({
-        "general": {"schema": {"major": 1, "minor": 0}},
-        "dns": {
-            "resolvers": [
-                {
-                    "tag": "hosts-fallback",
-                    "type": "hosts",
-                    "settings": {
-                        "entries": {
-                            "hijack.test": ["203.0.113.99"]
+    let (
+        (
+            p_vless,
+            vmess_inbound_port,
+            p_trojan,
+            p_ss,
+            p_anytls,
+            p_hy2,
+            p_tuic,
+            p_sing_mux,
+            p_mux_cool,
+        ),
+        server,
+    ) = start_core_on_fresh_ports(&dir.0, || {
+        let p_vless = free_v4_port();
+        let vmess_inbound_port = free_v4_port();
+        let p_trojan = free_v4_port();
+        let p_ss = free_v4_port();
+        let p_anytls = free_v4_port();
+        let p_hy2 = free_v4_udp_port();
+        let p_tuic = free_v4_udp_port();
+        let p_sing_mux = free_v4_port();
+        let p_mux_cool = free_v4_port();
+        let server_cfg = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "dns": {
+                "resolvers": [
+                    {
+                        "tag": "hosts-fallback",
+                        "type": "hosts",
+                        "settings": {
+                            "entries": {
+                                "hijack.test": ["203.0.113.99"]
+                            }
                         }
                     }
+                ],
+                "rules": [
+                    {
+                        "when": {"all": [{"inbound": ["in-vless"]}, {"domain": ["hijack.test"]}]},
+                        "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.11"]}
+                    },
+                    {
+                        "when": {"all": [{"inbound": ["in-vmess"]}, {"domain": ["hijack.test"]}]},
+                        "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.12"]}
+                    },
+                    {
+                        "when": {"all": [{"inbound": ["in-trojan"]}, {"domain": ["hijack.test"]}]},
+                        "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.13"]}
+                    },
+                    {
+                        "when": {"all": [{"inbound": ["in-ss"]}, {"domain": ["hijack.test"]}]},
+                        "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.14"]}
+                    },
+                    {
+                        "when": {"all": [{"inbound": ["in-anytls"]}, {"domain": ["hijack.test"]}]},
+                        "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.15"]}
+                    },
+                    {
+                        "when": {"all": [{"inbound": ["in-hy2"]}, {"domain": ["hijack.test"]}]},
+                        "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.16"]}
+                    },
+                    {
+                        "when": {"all": [{"inbound": ["in-tuic"]}, {"domain": ["hijack.test"]}]},
+                        "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.17"]}
+                    },
+                    {
+                        "when": {"all": [{"inbound": ["in-sing-mux"]}, {"domain": ["hijack.test"]}]},
+                        "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.18"]}
+                    },
+                    {
+                        "when": {"all": [{"inbound": ["in-mux-cool"]}, {"domain": ["hijack.test"]}]},
+                        "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.19"]}
+                    },
+                    {
+                        "when": {"all": [{"inbound": ["in-vless"]}, {"domain": ["static53.test"]}]},
+                        "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["static53.test. 60 IN A 203.0.113.53"]}
+                    }
+                ],
+                "final": "hosts-fallback"
+            },
+            "inbound": [
+                {
+                    "tag": "in-vless",
+                    "protocol": "vless",
+                    "listen": {"address": "127.0.0.1", "port": p_vless},
+                    "settings": {"users": [{"uuid": TEST_UUID, "name": "u-vless"}]}
+                },
+                {
+                    "tag": "in-vmess",
+                    "protocol": "vmess",
+                    "listen": {"address": "127.0.0.1", "port": vmess_inbound_port},
+                    "settings": {"users": [{"uuid": TEST_UUID, "name": "u-vmess"}]}
+                },
+                {
+                    "tag": "in-trojan",
+                    "protocol": "trojan",
+                    "listen": {"address": "127.0.0.1", "port": p_trojan},
+                    "settings": {"users": [{"password": "trj-sniff-pw", "name": "u-trojan"}]}
+                },
+                {
+                    "tag": "in-ss",
+                    "protocol": "shadowsocks",
+                    "listen": {"address": "127.0.0.1", "port": p_ss},
+                    "settings": {"method": "aes-128-gcm", "password": "ss-sniff-pw"}
+                },
+                {
+                    "tag": "in-anytls",
+                    "protocol": "anytls",
+                    "listen": {"address": "127.0.0.1", "port": p_anytls},
+                    "security": pki.server_security_json(),
+                    "settings": {"users": [{"password": "any-sniff-pw", "name": "u-anytls"}]}
+                },
+                {
+                    "tag": "in-hy2",
+                    "protocol": "hysteria2",
+                    "listen": {"address": "127.0.0.1", "port": p_hy2},
+                    "security": pki.server_security_json(),
+                    "settings": {"users": [{"password": "hy2-sniff-pw", "name": "u-hy2"}]}
+                },
+                {
+                    "tag": "in-tuic",
+                    "protocol": "tuic",
+                    "listen": {"address": "127.0.0.1", "port": p_tuic},
+                    "security": pki.server_security_json(),
+                    "settings": {"users": [{"uuid": TEST_UUID, "password": "tuic-sniff-pw", "name": "u-tuic"}]}
+                },
+                {
+                    "tag": "in-sing-mux",
+                    "protocol": "vless",
+                    "listen": {"address": "127.0.0.1", "port": p_sing_mux},
+                    "multiplex": {"enabled": true},
+                    "settings": {"users": [{"uuid": TEST_UUID, "name": "u-smux"}]}
+                },
+                {
+                    "tag": "in-mux-cool",
+                    "protocol": "vless",
+                    "listen": {"address": "127.0.0.1", "port": p_mux_cool},
+                    "multiplex": {"enabled": true},
+                    "settings": {"users": [{"uuid": TEST_UUID, "name": "u-mcool"}]}
                 }
             ],
-            "rules": [
-                {
-                    "when": {"all": [{"inbound": ["in-vless"]}, {"domain": ["hijack.test"]}]},
-                    "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.11"]}
-                },
-                {
-                    "when": {"all": [{"inbound": ["in-vmess"]}, {"domain": ["hijack.test"]}]},
-                    "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.12"]}
-                },
-                {
-                    "when": {"all": [{"inbound": ["in-trojan"]}, {"domain": ["hijack.test"]}]},
-                    "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.13"]}
-                },
-                {
-                    "when": {"all": [{"inbound": ["in-ss"]}, {"domain": ["hijack.test"]}]},
-                    "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.14"]}
-                },
-                {
-                    "when": {"all": [{"inbound": ["in-anytls"]}, {"domain": ["hijack.test"]}]},
-                    "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.15"]}
-                },
-                {
-                    "when": {"all": [{"inbound": ["in-hy2"]}, {"domain": ["hijack.test"]}]},
-                    "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.16"]}
-                },
-                {
-                    "when": {"all": [{"inbound": ["in-tuic"]}, {"domain": ["hijack.test"]}]},
-                    "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.17"]}
-                },
-                {
-                    "when": {"all": [{"inbound": ["in-sing-mux"]}, {"domain": ["hijack.test"]}]},
-                    "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.18"]}
-                },
-                {
-                    "when": {"all": [{"inbound": ["in-mux-cool"]}, {"domain": ["hijack.test"]}]},
-                    "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["hijack.test. 60 IN A 203.0.113.19"]}
-                },
-                {
-                    "when": {"all": [{"inbound": ["in-vless"]}, {"domain": ["static53.test"]}]},
-                    "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["static53.test. 60 IN A 203.0.113.53"]}
-                }
-            ],
-            "final": "hosts-fallback"
-        },
-        "inbound": [
-            {
-                "tag": "in-vless",
-                "protocol": "vless",
-                "listen": {"address": "127.0.0.1", "port": p_vless},
-                "settings": {"users": [{"uuid": TEST_UUID, "name": "u-vless"}]}
-            },
-            {
-                "tag": "in-vmess",
-                "protocol": "vmess",
-                "listen": {"address": "127.0.0.1", "port": vmess_inbound_port},
-                "settings": {"users": [{"uuid": TEST_UUID, "name": "u-vmess"}]}
-            },
-            {
-                "tag": "in-trojan",
-                "protocol": "trojan",
-                "listen": {"address": "127.0.0.1", "port": p_trojan},
-                "settings": {"users": [{"password": "trj-sniff-pw", "name": "u-trojan"}]}
-            },
-            {
-                "tag": "in-ss",
-                "protocol": "shadowsocks",
-                "listen": {"address": "127.0.0.1", "port": p_ss},
-                "settings": {"method": "aes-128-gcm", "password": "ss-sniff-pw"}
-            },
-            {
-                "tag": "in-anytls",
-                "protocol": "anytls",
-                "listen": {"address": "127.0.0.1", "port": p_anytls},
-                "security": pki.server_security_json(),
-                "settings": {"users": [{"password": "any-sniff-pw", "name": "u-anytls"}]}
-            },
-            {
-                "tag": "in-hy2",
-                "protocol": "hysteria2",
-                "listen": {"address": "127.0.0.1", "port": p_hy2},
-                "security": pki.server_security_json(),
-                "settings": {"users": [{"password": "hy2-sniff-pw", "name": "u-hy2"}]}
-            },
-            {
-                "tag": "in-tuic",
-                "protocol": "tuic",
-                "listen": {"address": "127.0.0.1", "port": p_tuic},
-                "security": pki.server_security_json(),
-                "settings": {"users": [{"uuid": TEST_UUID, "password": "tuic-sniff-pw", "name": "u-tuic"}]}
-            },
-            {
-                "tag": "in-sing-mux",
-                "protocol": "vless",
-                "listen": {"address": "127.0.0.1", "port": p_sing_mux},
-                "multiplex": {"enabled": true},
-                "settings": {"users": [{"uuid": TEST_UUID, "name": "u-smux"}]}
-            },
-            {
-                "tag": "in-mux-cool",
-                "protocol": "vless",
-                "listen": {"address": "127.0.0.1", "port": p_mux_cool},
-                "multiplex": {"enabled": true},
-                "settings": {"users": [{"uuid": TEST_UUID, "name": "u-mcool"}]}
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {
+                "rules": [
+                    {
+                        "when": {"dstPort": [53]},
+                        "action": {"type": "hijackDns"}
+                    },
+                    {
+                        "when": {"network": ["tcp"]},
+                        "action": {"type": "sniff", "overrideDest": false, "timeoutMs": 1000}
+                    },
+                    {
+                        "when": {"protocol": ["dns"]},
+                        "action": {"type": "hijackDns"}
+                    },
+                    {
+                        "when": {"all": [{"protocol": ["http"]}, {"domain": ["sniff-allow.example"]}]},
+                        "action": {"type": "route", "outbound": "direct"}
+                    },
+                    {
+                        "when": {"network": ["tcp"]},
+                        "action": {"type": "reject"}
+                    }
+                ],
+                "final": "direct"
             }
-        ],
-        "outbound": [{"tag": "direct", "protocol": "direct"}],
-        "route": {
-            "rules": [
-                {
-                    "when": {"dstPort": [53]},
-                    "action": {"type": "hijackDns"}
-                },
-                {
-                    "when": {"network": ["tcp"]},
-                    "action": {"type": "sniff", "overrideDest": false, "timeoutMs": 1000}
-                },
-                {
-                    "when": {"protocol": ["dns"]},
-                    "action": {"type": "hijackDns"}
-                },
-                {
-                    "when": {"all": [{"protocol": ["http"]}, {"domain": ["sniff-allow.example"]}]},
-                    "action": {"type": "route", "outbound": "direct"}
-                },
-                {
-                    "when": {"network": ["tcp"]},
-                    "action": {"type": "reject"}
-                }
-            ],
-            "final": "direct"
-        }
+        });
+        (
+            (
+                p_vless,
+                vmess_inbound_port,
+                p_trojan,
+                p_ss,
+                p_anytls,
+                p_hy2,
+                p_tuic,
+                p_sing_mux,
+                p_mux_cool,
+            ),
+            server_cfg.to_string(),
+        )
     });
-    let server = start_core(&server_cfg.to_string(), &dir.0);
 
-    let client_cfg = json!({
-        "general": {"schema": {"major": 1, "minor": 0}},
-        "inbound": [
-            {"tag": "s-vless", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_vless}, "settings": {"versions": ["5"], "udpRelay": false}},
-            {"tag": "s-vmess", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": vmess_socks_port}, "settings": {"versions": ["5"], "udpRelay": false}},
-            {"tag": "s-trojan", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_trojan}, "settings": {"versions": ["5"], "udpRelay": false}},
-            {"tag": "s-ss", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_ss}, "settings": {"versions": ["5"], "udpRelay": false}},
-            {"tag": "s-anytls", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_anytls}, "settings": {"versions": ["5"], "udpRelay": false}},
-            {"tag": "s-hy2", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_hy2}, "settings": {"versions": ["5"], "udpRelay": false}},
-            {"tag": "s-tuic", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_tuic}, "settings": {"versions": ["5"], "udpRelay": false}},
-            {"tag": "s-sing-mux", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_sing_mux}, "settings": {"versions": ["5"], "udpRelay": false}},
-            {"tag": "s-mux-cool", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_mux_cool}, "settings": {"versions": ["5"], "udpRelay": false}}
-        ],
-        "outbound": [
-            {"tag": "o-vless", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_vless}, "settings": {"uuid": TEST_UUID}},
-            {"tag": "o-vmess", "protocol": "vmess", "server": {"address": "127.0.0.1", "port": vmess_inbound_port}, "settings": {"uuid": TEST_UUID}},
-            {"tag": "o-trojan", "protocol": "trojan", "server": {"address": "127.0.0.1", "port": p_trojan}, "security": {"type": "none"}, "settings": {"password": "trj-sniff-pw"}},
-            {"tag": "o-ss", "protocol": "shadowsocks", "server": {"address": "127.0.0.1", "port": p_ss}, "settings": {"method": "aes-128-gcm", "password": "ss-sniff-pw"}},
-            {"tag": "o-anytls", "protocol": "anytls", "server": {"address": "127.0.0.1", "port": p_anytls}, "security": pki.client_security_json("sniff-e2e.local.test"), "settings": {"password": "any-sniff-pw"}},
-            {"tag": "o-hy2", "protocol": "hysteria2", "server": {"address": "127.0.0.1", "port": p_hy2}, "security": pki.client_security_json("sniff-e2e.local.test"), "settings": {"password": "hy2-sniff-pw"}},
-            {"tag": "o-tuic", "protocol": "tuic", "server": {"address": "127.0.0.1", "port": p_tuic}, "security": pki.client_security_json("sniff-e2e.local.test"), "settings": {"uuid": TEST_UUID, "password": "tuic-sniff-pw"}},
-            {"tag": "o-sing-mux", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_sing_mux}, "multiplex": {"enabled": true, "protocol": "smux"}, "settings": {"uuid": TEST_UUID}},
-            {"tag": "o-mux-cool", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_mux_cool}, "multiplex": {"enabled": true, "protocol": "muxCool"}, "settings": {"uuid": TEST_UUID}}
-        ],
-        "route": {
-            "rules": [
-                {"when": {"inbound": ["s-vless"]}, "action": {"type": "route", "outbound": "o-vless"}},
-                {"when": {"inbound": ["s-vmess"]}, "action": {"type": "route", "outbound": "o-vmess"}},
-                {"when": {"inbound": ["s-trojan"]}, "action": {"type": "route", "outbound": "o-trojan"}},
-                {"when": {"inbound": ["s-ss"]}, "action": {"type": "route", "outbound": "o-ss"}},
-                {"when": {"inbound": ["s-anytls"]}, "action": {"type": "route", "outbound": "o-anytls"}},
-                {"when": {"inbound": ["s-hy2"]}, "action": {"type": "route", "outbound": "o-hy2"}},
-                {"when": {"inbound": ["s-tuic"]}, "action": {"type": "route", "outbound": "o-tuic"}},
-                {"when": {"inbound": ["s-sing-mux"]}, "action": {"type": "route", "outbound": "o-sing-mux"}},
-                {"when": {"inbound": ["s-mux-cool"]}, "action": {"type": "route", "outbound": "o-mux-cool"}}
+    let (
+        (
+            s_vless,
+            vmess_socks_port,
+            s_trojan,
+            s_ss,
+            s_anytls,
+            s_hy2,
+            s_tuic,
+            s_sing_mux,
+            s_mux_cool,
+        ),
+        client,
+    ) = start_core_on_fresh_ports(&dir.0, || {
+        let s_vless = free_v4_port();
+        let vmess_socks_port = free_v4_port();
+        let s_trojan = free_v4_port();
+        let s_ss = free_v4_port();
+        let s_anytls = free_v4_port();
+        let s_hy2 = free_v4_port();
+        let s_tuic = free_v4_port();
+        let s_sing_mux = free_v4_port();
+        let s_mux_cool = free_v4_port();
+        let client_cfg = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [
+                {"tag": "s-vless", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_vless}, "settings": {"versions": ["5"], "udpRelay": false}},
+                {"tag": "s-vmess", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": vmess_socks_port}, "settings": {"versions": ["5"], "udpRelay": false}},
+                {"tag": "s-trojan", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_trojan}, "settings": {"versions": ["5"], "udpRelay": false}},
+                {"tag": "s-ss", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_ss}, "settings": {"versions": ["5"], "udpRelay": false}},
+                {"tag": "s-anytls", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_anytls}, "settings": {"versions": ["5"], "udpRelay": false}},
+                {"tag": "s-hy2", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_hy2}, "settings": {"versions": ["5"], "udpRelay": false}},
+                {"tag": "s-tuic", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_tuic}, "settings": {"versions": ["5"], "udpRelay": false}},
+                {"tag": "s-sing-mux", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_sing_mux}, "settings": {"versions": ["5"], "udpRelay": false}},
+                {"tag": "s-mux-cool", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_mux_cool}, "settings": {"versions": ["5"], "udpRelay": false}}
             ],
-            "final": "o-vless"
-        }
+            "outbound": [
+                {"tag": "o-vless", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_vless}, "settings": {"uuid": TEST_UUID}},
+                {"tag": "o-vmess", "protocol": "vmess", "server": {"address": "127.0.0.1", "port": vmess_inbound_port}, "settings": {"uuid": TEST_UUID}},
+                {"tag": "o-trojan", "protocol": "trojan", "server": {"address": "127.0.0.1", "port": p_trojan}, "security": {"type": "none"}, "settings": {"password": "trj-sniff-pw"}},
+                {"tag": "o-ss", "protocol": "shadowsocks", "server": {"address": "127.0.0.1", "port": p_ss}, "settings": {"method": "aes-128-gcm", "password": "ss-sniff-pw"}},
+                {"tag": "o-anytls", "protocol": "anytls", "server": {"address": "127.0.0.1", "port": p_anytls}, "security": pki.client_security_json("sniff-e2e.local.test"), "settings": {"password": "any-sniff-pw"}},
+                {"tag": "o-hy2", "protocol": "hysteria2", "server": {"address": "127.0.0.1", "port": p_hy2}, "security": pki.client_security_json("sniff-e2e.local.test"), "settings": {"password": "hy2-sniff-pw"}},
+                {"tag": "o-tuic", "protocol": "tuic", "server": {"address": "127.0.0.1", "port": p_tuic}, "security": pki.client_security_json("sniff-e2e.local.test"), "settings": {"uuid": TEST_UUID, "password": "tuic-sniff-pw"}},
+                {"tag": "o-sing-mux", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_sing_mux}, "multiplex": {"enabled": true, "protocol": "smux"}, "settings": {"uuid": TEST_UUID}},
+                {"tag": "o-mux-cool", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_mux_cool}, "multiplex": {"enabled": true, "protocol": "muxCool"}, "settings": {"uuid": TEST_UUID}}
+            ],
+            "route": {
+                "rules": [
+                    {"when": {"inbound": ["s-vless"]}, "action": {"type": "route", "outbound": "o-vless"}},
+                    {"when": {"inbound": ["s-vmess"]}, "action": {"type": "route", "outbound": "o-vmess"}},
+                    {"when": {"inbound": ["s-trojan"]}, "action": {"type": "route", "outbound": "o-trojan"}},
+                    {"when": {"inbound": ["s-ss"]}, "action": {"type": "route", "outbound": "o-ss"}},
+                    {"when": {"inbound": ["s-anytls"]}, "action": {"type": "route", "outbound": "o-anytls"}},
+                    {"when": {"inbound": ["s-hy2"]}, "action": {"type": "route", "outbound": "o-hy2"}},
+                    {"when": {"inbound": ["s-tuic"]}, "action": {"type": "route", "outbound": "o-tuic"}},
+                    {"when": {"inbound": ["s-sing-mux"]}, "action": {"type": "route", "outbound": "o-sing-mux"}},
+                    {"when": {"inbound": ["s-mux-cool"]}, "action": {"type": "route", "outbound": "o-mux-cool"}}
+                ],
+                "final": "o-vless"
+            }
+        });
+        (
+            (
+                s_vless,
+                vmess_socks_port,
+                s_trojan,
+                s_ss,
+                s_anytls,
+                s_hy2,
+                s_tuic,
+                s_sing_mux,
+                s_mux_cool,
+            ),
+            client_cfg.to_string(),
+        )
     });
-    let client = start_core(&client_cfg.to_string(), &dir.0);
 
     let cases: [(&str, u16, Ipv4Addr); 9] = [
         ("vless", s_vless, Ipv4Addr::new(203, 0, 113, 11)),
@@ -970,12 +1057,12 @@ fn proxy_and_mux_inbounds_tcp_sniff_and_hijack_dns_e2e() {
 fn vless_reverse_bridge_tcp_sniff_and_hijack_dns_e2e() {
     let dir = TempDirGuard::new("vless_rev_tcp_sniff_hijack");
     let echo = TcpEchoServer::start();
-    let rev_vless_port = free_v4_port();
-    let portal_socks = free_v4_port();
     let rev_uuid = "6dec0654-6382-4dfd-a88c-99a21af56925";
 
-    let portal = start_core(
-        &json!({
+    let ((rev_vless_port, portal_socks), portal) = start_core_on_fresh_ports(&dir.0, || {
+        let rev_vless_port = free_v4_port();
+        let portal_socks = free_v4_port();
+        let cfg = json!({
             "general": {"schema": {"major": 1, "minor": 0}},
             "inbound": [
                 {
@@ -997,10 +1084,9 @@ fn vless_reverse_bridge_tcp_sniff_and_hijack_dns_e2e() {
                 "settings": {"inbound": "portal-vless", "users": [rev_uuid], "maxWorkers": 4, "maxDrainingWorkers": 2, "drainTimeoutSecs": 2}
             }],
             "route": {"final": "rev-out"}
-        })
-        .to_string(),
-        &dir.0,
-    );
+        });
+        ((rev_vless_port, portal_socks), cfg.to_string())
+    });
 
     let bridge = start_core(
         &json!({
@@ -1172,110 +1258,164 @@ fn proxy_and_mux_inbounds_udp_hijack_dns_e2e() {
     let pki = LoopbackPki::build(&dir, &["sniff-udp-e2e.local.test", "127.0.0.1"]);
     let udp_echo = UdpEchoServer::start();
 
-    let p_vless = free_v4_port();
-    let vmess_inbound_port = free_v4_port();
-    let p_trojan = free_v4_port();
-    let p_ss = free_v4_port();
-    let p_anytls = free_v4_port();
-    let p_hy2 = free_v4_udp_port();
-    let p_tuic = free_v4_udp_port();
-    let p_sing_mux = free_v4_port();
-    let p_mux_cool = free_v4_port();
-
-    let s_vless = free_v4_port();
-    let vmess_socks_port = free_v4_port();
-    let s_trojan = free_v4_port();
-    let s_ss = free_v4_port();
-    let s_anytls = free_v4_port();
-    let s_hy2 = free_v4_port();
-    let s_tuic = free_v4_port();
-    let s_sing_mux = free_v4_port();
-    let s_mux_cool = free_v4_port();
-
-    let server_cfg = json!({
-        "general": {"schema": {"major": 1, "minor": 0}},
-        "dns": {
-            "resolvers": [{
-                "tag": "hosts-fallback",
-                "type": "hosts",
-                "settings": {"entries": {"udp-hijack.test": ["203.0.113.99"]}}
-            }],
-            "rules": [
-                {"when": {"all": [{"inbound": ["in-vless"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.31"]}},
-                {"when": {"all": [{"inbound": ["in-vmess"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.32"]}},
-                {"when": {"all": [{"inbound": ["in-trojan"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.33"]}},
-                {"when": {"all": [{"inbound": ["in-ss"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.34"]}},
-                {"when": {"all": [{"inbound": ["in-anytls"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.35"]}},
-                {"when": {"all": [{"inbound": ["in-hy2"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.36"]}},
-                {"when": {"all": [{"inbound": ["in-tuic"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.37"]}},
-                {"when": {"all": [{"inbound": ["in-sing-mux"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.38"]}},
-                {"when": {"all": [{"inbound": ["in-mux-cool"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.39"]}}
+    let (
+        (
+            p_vless,
+            vmess_inbound_port,
+            p_trojan,
+            p_ss,
+            p_anytls,
+            p_hy2,
+            p_tuic,
+            p_sing_mux,
+            p_mux_cool,
+        ),
+        server,
+    ) = start_core_on_fresh_ports(&dir.0, || {
+        let p_vless = free_v4_port();
+        let vmess_inbound_port = free_v4_port();
+        let p_trojan = free_v4_port();
+        let p_ss = free_v4_port();
+        let p_anytls = free_v4_port();
+        let p_hy2 = free_v4_udp_port();
+        let p_tuic = free_v4_udp_port();
+        let p_sing_mux = free_v4_port();
+        let p_mux_cool = free_v4_port();
+        let server_cfg = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "dns": {
+                "resolvers": [{
+                    "tag": "hosts-fallback",
+                    "type": "hosts",
+                    "settings": {"entries": {"udp-hijack.test": ["203.0.113.99"]}}
+                }],
+                "rules": [
+                    {"when": {"all": [{"inbound": ["in-vless"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.31"]}},
+                    {"when": {"all": [{"inbound": ["in-vmess"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.32"]}},
+                    {"when": {"all": [{"inbound": ["in-trojan"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.33"]}},
+                    {"when": {"all": [{"inbound": ["in-ss"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.34"]}},
+                    {"when": {"all": [{"inbound": ["in-anytls"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.35"]}},
+                    {"when": {"all": [{"inbound": ["in-hy2"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.36"]}},
+                    {"when": {"all": [{"inbound": ["in-tuic"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.37"]}},
+                    {"when": {"all": [{"inbound": ["in-sing-mux"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.38"]}},
+                    {"when": {"all": [{"inbound": ["in-mux-cool"]}, {"domain": ["udp-hijack.test"]}]}, "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["udp-hijack.test. 60 IN A 203.0.113.39"]}}
+                ],
+                "final": "hosts-fallback"
+            },
+            "inbound": [
+                {"tag": "in-vless", "protocol": "vless", "listen": {"address": "127.0.0.1", "port": p_vless}, "settings": {"udpRelay": true, "users": [{"uuid": TEST_UUID, "name": "u-vless"}], "udpNat": {}}},
+                {"tag": "in-vmess", "protocol": "vmess", "listen": {"address": "127.0.0.1", "port": vmess_inbound_port}, "settings": {"udpRelay": true, "users": [{"uuid": TEST_UUID, "name": "u-vmess"}], "udpNat": {}}},
+                {"tag": "in-trojan", "protocol": "trojan", "listen": {"address": "127.0.0.1", "port": p_trojan}, "settings": {"udpRelay": true, "users": [{"password": "trj-udp-pw", "name": "u-trojan"}], "udpNat": {}}},
+                {"tag": "in-ss", "protocol": "shadowsocks", "listen": {"address": "127.0.0.1", "port": p_ss}, "settings": {"method": "aes-128-gcm", "password": "ss-udp-pw", "udpRelay": true, "udpNat": {}}},
+                {"tag": "in-anytls", "protocol": "anytls", "listen": {"address": "127.0.0.1", "port": p_anytls}, "security": pki.server_security_json(), "settings": {"udpRelay": true, "users": [{"password": "any-udp-pw", "name": "u-anytls"}], "udpNat": {}}},
+                {"tag": "in-hy2", "protocol": "hysteria2", "listen": {"address": "127.0.0.1", "port": p_hy2}, "security": pki.server_security_json(), "settings": {"udpRelay": true, "users": [{"password": "hy2-udp-pw", "name": "u-hy2"}], "udpNat": {}}},
+                {"tag": "in-tuic", "protocol": "tuic", "listen": {"address": "127.0.0.1", "port": p_tuic}, "security": pki.server_security_json(), "settings": {"udpRelay": true, "users": [{"uuid": TEST_UUID, "password": "tuic-udp-pw", "name": "u-tuic"}], "udpNat": {}}},
+                {"tag": "in-sing-mux", "protocol": "vless", "listen": {"address": "127.0.0.1", "port": p_sing_mux}, "multiplex": {"enabled": true}, "settings": {"udpRelay": true, "users": [{"uuid": TEST_UUID, "name": "u-smux"}], "udpNat": {}}},
+                {"tag": "in-mux-cool", "protocol": "vless", "listen": {"address": "127.0.0.1", "port": p_mux_cool}, "multiplex": {"enabled": true}, "settings": {"udpRelay": true, "users": [{"uuid": TEST_UUID, "name": "u-mcool"}], "udpNat": {}}}
             ],
-            "final": "hosts-fallback"
-        },
-        "inbound": [
-            {"tag": "in-vless", "protocol": "vless", "listen": {"address": "127.0.0.1", "port": p_vless}, "settings": {"udpRelay": true, "users": [{"uuid": TEST_UUID, "name": "u-vless"}], "udpNat": {}}},
-            {"tag": "in-vmess", "protocol": "vmess", "listen": {"address": "127.0.0.1", "port": vmess_inbound_port}, "settings": {"udpRelay": true, "users": [{"uuid": TEST_UUID, "name": "u-vmess"}], "udpNat": {}}},
-            {"tag": "in-trojan", "protocol": "trojan", "listen": {"address": "127.0.0.1", "port": p_trojan}, "settings": {"udpRelay": true, "users": [{"password": "trj-udp-pw", "name": "u-trojan"}], "udpNat": {}}},
-            {"tag": "in-ss", "protocol": "shadowsocks", "listen": {"address": "127.0.0.1", "port": p_ss}, "settings": {"method": "aes-128-gcm", "password": "ss-udp-pw", "udpRelay": true, "udpNat": {}}},
-            {"tag": "in-anytls", "protocol": "anytls", "listen": {"address": "127.0.0.1", "port": p_anytls}, "security": pki.server_security_json(), "settings": {"udpRelay": true, "users": [{"password": "any-udp-pw", "name": "u-anytls"}], "udpNat": {}}},
-            {"tag": "in-hy2", "protocol": "hysteria2", "listen": {"address": "127.0.0.1", "port": p_hy2}, "security": pki.server_security_json(), "settings": {"udpRelay": true, "users": [{"password": "hy2-udp-pw", "name": "u-hy2"}], "udpNat": {}}},
-            {"tag": "in-tuic", "protocol": "tuic", "listen": {"address": "127.0.0.1", "port": p_tuic}, "security": pki.server_security_json(), "settings": {"udpRelay": true, "users": [{"uuid": TEST_UUID, "password": "tuic-udp-pw", "name": "u-tuic"}], "udpNat": {}}},
-            {"tag": "in-sing-mux", "protocol": "vless", "listen": {"address": "127.0.0.1", "port": p_sing_mux}, "multiplex": {"enabled": true}, "settings": {"udpRelay": true, "users": [{"uuid": TEST_UUID, "name": "u-smux"}], "udpNat": {}}},
-            {"tag": "in-mux-cool", "protocol": "vless", "listen": {"address": "127.0.0.1", "port": p_mux_cool}, "multiplex": {"enabled": true}, "settings": {"udpRelay": true, "users": [{"uuid": TEST_UUID, "name": "u-mcool"}], "udpNat": {}}}
-        ],
-        "outbound": [{"tag": "direct", "protocol": "direct"}],
-        "route": {
-            "rules": [
-                {"when": {"dstPort": [53]}, "action": {"type": "hijackDns"}},
-                {"when": {"network": ["udp"]}, "action": {"type": "sniff", "overrideDest": false, "timeoutMs": 1000}},
-                {"when": {"protocol": ["dns"]}, "action": {"type": "hijackDns"}}
-            ],
-            "final": "direct"
-        }
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {
+                "rules": [
+                    {"when": {"dstPort": [53]}, "action": {"type": "hijackDns"}},
+                    {"when": {"network": ["udp"]}, "action": {"type": "sniff", "overrideDest": false, "timeoutMs": 1000}},
+                    {"when": {"protocol": ["dns"]}, "action": {"type": "hijackDns"}}
+                ],
+                "final": "direct"
+            }
+        });
+        (
+            (
+                p_vless,
+                vmess_inbound_port,
+                p_trojan,
+                p_ss,
+                p_anytls,
+                p_hy2,
+                p_tuic,
+                p_sing_mux,
+                p_mux_cool,
+            ),
+            server_cfg.to_string(),
+        )
     });
-    let server = start_core(&server_cfg.to_string(), &dir.0);
 
-    let client_cfg = json!({
-        "general": {"schema": {"major": 1, "minor": 0}},
-        "inbound": [
-            {"tag": "s-vless", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_vless}, "settings": {"versions": ["5"], "udpRelay": true}},
-            {"tag": "s-vmess", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": vmess_socks_port}, "settings": {"versions": ["5"], "udpRelay": true}},
-            {"tag": "s-trojan", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_trojan}, "settings": {"versions": ["5"], "udpRelay": true}},
-            {"tag": "s-ss", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_ss}, "settings": {"versions": ["5"], "udpRelay": true}},
-            {"tag": "s-anytls", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_anytls}, "settings": {"versions": ["5"], "udpRelay": true}},
-            {"tag": "s-hy2", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_hy2}, "settings": {"versions": ["5"], "udpRelay": true}},
-            {"tag": "s-tuic", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_tuic}, "settings": {"versions": ["5"], "udpRelay": true}},
-            {"tag": "s-sing-mux", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_sing_mux}, "settings": {"versions": ["5"], "udpRelay": true}},
-            {"tag": "s-mux-cool", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_mux_cool}, "settings": {"versions": ["5"], "udpRelay": true}}
-        ],
-        "outbound": [
-            {"tag": "o-vless", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_vless}, "settings": {"uuid": TEST_UUID, "udpEncoding": "packetAddr"}},
-            {"tag": "o-vmess", "protocol": "vmess", "server": {"address": "127.0.0.1", "port": vmess_inbound_port}, "settings": {"uuid": TEST_UUID, "udpEncoding": "packetAddr"}},
-            {"tag": "o-trojan", "protocol": "trojan", "server": {"address": "127.0.0.1", "port": p_trojan}, "security": {"type": "none"}, "settings": {"password": "trj-udp-pw"}},
-            {"tag": "o-ss", "protocol": "shadowsocks", "server": {"address": "127.0.0.1", "port": p_ss}, "settings": {"method": "aes-128-gcm", "password": "ss-udp-pw"}},
-            {"tag": "o-anytls", "protocol": "anytls", "server": {"address": "127.0.0.1", "port": p_anytls}, "security": pki.client_security_json("sniff-udp-e2e.local.test"), "settings": {"password": "any-udp-pw", "udpRelay": true, "udpEncoding": "sing-UoTv2"}},
-            {"tag": "o-hy2", "protocol": "hysteria2", "server": {"address": "127.0.0.1", "port": p_hy2}, "security": pki.client_security_json("sniff-udp-e2e.local.test"), "settings": {"password": "hy2-udp-pw"}},
-            {"tag": "o-tuic", "protocol": "tuic", "server": {"address": "127.0.0.1", "port": p_tuic}, "security": pki.client_security_json("sniff-udp-e2e.local.test"), "settings": {"uuid": TEST_UUID, "password": "tuic-udp-pw"}},
-            {"tag": "o-sing-mux", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_sing_mux}, "multiplex": {"enabled": true, "protocol": "smux"}, "settings": {"uuid": TEST_UUID}},
-            {"tag": "o-mux-cool", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_mux_cool}, "multiplex": {"enabled": true, "protocol": "muxCool"}, "settings": {"uuid": TEST_UUID}}
-        ],
-        "route": {
-            "rules": [
-                {"when": {"inbound": ["s-vless"]}, "action": {"type": "route", "outbound": "o-vless"}},
-                {"when": {"inbound": ["s-vmess"]}, "action": {"type": "route", "outbound": "o-vmess"}},
-                {"when": {"inbound": ["s-trojan"]}, "action": {"type": "route", "outbound": "o-trojan"}},
-                {"when": {"inbound": ["s-ss"]}, "action": {"type": "route", "outbound": "o-ss"}},
-                {"when": {"inbound": ["s-anytls"]}, "action": {"type": "route", "outbound": "o-anytls"}},
-                {"when": {"inbound": ["s-hy2"]}, "action": {"type": "route", "outbound": "o-hy2"}},
-                {"when": {"inbound": ["s-tuic"]}, "action": {"type": "route", "outbound": "o-tuic"}},
-                {"when": {"inbound": ["s-sing-mux"]}, "action": {"type": "route", "outbound": "o-sing-mux"}},
-                {"when": {"inbound": ["s-mux-cool"]}, "action": {"type": "route", "outbound": "o-mux-cool"}}
+    let (
+        (
+            s_vless,
+            vmess_socks_port,
+            s_trojan,
+            s_ss,
+            s_anytls,
+            s_hy2,
+            s_tuic,
+            s_sing_mux,
+            s_mux_cool,
+        ),
+        client,
+    ) = start_core_on_fresh_ports(&dir.0, || {
+        let s_vless = free_v4_port();
+        let vmess_socks_port = free_v4_port();
+        let s_trojan = free_v4_port();
+        let s_ss = free_v4_port();
+        let s_anytls = free_v4_port();
+        let s_hy2 = free_v4_port();
+        let s_tuic = free_v4_port();
+        let s_sing_mux = free_v4_port();
+        let s_mux_cool = free_v4_port();
+        let client_cfg = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [
+                {"tag": "s-vless", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_vless}, "settings": {"versions": ["5"], "udpRelay": true}},
+                {"tag": "s-vmess", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": vmess_socks_port}, "settings": {"versions": ["5"], "udpRelay": true}},
+                {"tag": "s-trojan", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_trojan}, "settings": {"versions": ["5"], "udpRelay": true}},
+                {"tag": "s-ss", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_ss}, "settings": {"versions": ["5"], "udpRelay": true}},
+                {"tag": "s-anytls", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_anytls}, "settings": {"versions": ["5"], "udpRelay": true}},
+                {"tag": "s-hy2", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_hy2}, "settings": {"versions": ["5"], "udpRelay": true}},
+                {"tag": "s-tuic", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_tuic}, "settings": {"versions": ["5"], "udpRelay": true}},
+                {"tag": "s-sing-mux", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_sing_mux}, "settings": {"versions": ["5"], "udpRelay": true}},
+                {"tag": "s-mux-cool", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": s_mux_cool}, "settings": {"versions": ["5"], "udpRelay": true}}
             ],
-            "final": "o-vless"
-        }
+            "outbound": [
+                {"tag": "o-vless", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_vless}, "settings": {"uuid": TEST_UUID, "udpEncoding": "packetAddr"}},
+                {"tag": "o-vmess", "protocol": "vmess", "server": {"address": "127.0.0.1", "port": vmess_inbound_port}, "settings": {"uuid": TEST_UUID, "udpEncoding": "packetAddr"}},
+                {"tag": "o-trojan", "protocol": "trojan", "server": {"address": "127.0.0.1", "port": p_trojan}, "security": {"type": "none"}, "settings": {"password": "trj-udp-pw"}},
+                {"tag": "o-ss", "protocol": "shadowsocks", "server": {"address": "127.0.0.1", "port": p_ss}, "settings": {"method": "aes-128-gcm", "password": "ss-udp-pw"}},
+                {"tag": "o-anytls", "protocol": "anytls", "server": {"address": "127.0.0.1", "port": p_anytls}, "security": pki.client_security_json("sniff-udp-e2e.local.test"), "settings": {"password": "any-udp-pw", "udpRelay": true, "udpEncoding": "sing-UoTv2"}},
+                {"tag": "o-hy2", "protocol": "hysteria2", "server": {"address": "127.0.0.1", "port": p_hy2}, "security": pki.client_security_json("sniff-udp-e2e.local.test"), "settings": {"password": "hy2-udp-pw"}},
+                {"tag": "o-tuic", "protocol": "tuic", "server": {"address": "127.0.0.1", "port": p_tuic}, "security": pki.client_security_json("sniff-udp-e2e.local.test"), "settings": {"uuid": TEST_UUID, "password": "tuic-udp-pw"}},
+                {"tag": "o-sing-mux", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_sing_mux}, "multiplex": {"enabled": true, "protocol": "smux"}, "settings": {"uuid": TEST_UUID}},
+                {"tag": "o-mux-cool", "protocol": "vless", "server": {"address": "127.0.0.1", "port": p_mux_cool}, "multiplex": {"enabled": true, "protocol": "muxCool"}, "settings": {"uuid": TEST_UUID}}
+            ],
+            "route": {
+                "rules": [
+                    {"when": {"inbound": ["s-vless"]}, "action": {"type": "route", "outbound": "o-vless"}},
+                    {"when": {"inbound": ["s-vmess"]}, "action": {"type": "route", "outbound": "o-vmess"}},
+                    {"when": {"inbound": ["s-trojan"]}, "action": {"type": "route", "outbound": "o-trojan"}},
+                    {"when": {"inbound": ["s-ss"]}, "action": {"type": "route", "outbound": "o-ss"}},
+                    {"when": {"inbound": ["s-anytls"]}, "action": {"type": "route", "outbound": "o-anytls"}},
+                    {"when": {"inbound": ["s-hy2"]}, "action": {"type": "route", "outbound": "o-hy2"}},
+                    {"when": {"inbound": ["s-tuic"]}, "action": {"type": "route", "outbound": "o-tuic"}},
+                    {"when": {"inbound": ["s-sing-mux"]}, "action": {"type": "route", "outbound": "o-sing-mux"}},
+                    {"when": {"inbound": ["s-mux-cool"]}, "action": {"type": "route", "outbound": "o-mux-cool"}}
+                ],
+                "final": "o-vless"
+            }
+        });
+        (
+            (
+                s_vless,
+                vmess_socks_port,
+                s_trojan,
+                s_ss,
+                s_anytls,
+                s_hy2,
+                s_tuic,
+                s_sing_mux,
+                s_mux_cool,
+            ),
+            client_cfg.to_string(),
+        )
     });
-    let client = start_core(&client_cfg.to_string(), &dir.0);
 
     let cases: [(&str, u16, Ipv4Addr, bool); 9] = [
         ("vless-packetaddr", s_vless, Ipv4Addr::new(203, 0, 113, 31), true),
@@ -1351,87 +1491,103 @@ fn wireguard_endpoint_tcp_and_udp_sniff_and_hijack_dns_e2e() {
     let udp_echo = UdpEchoServer::start();
     let (sk_a, pk_a) = wg_key_pair(31);
     let (sk_b, pk_b) = wg_key_pair(32);
-    let client_wg_port = free_v4_udp_port();
-    let server_wg_port = free_v4_udp_port();
-    let cli_socks = free_v4_port();
-
-    let node_b = start_core(
-        &json!({
-            "general": {"schema": {"major": 1, "minor": 0}},
-            "dns": {
-                "resolvers": [{
-                    "tag": "hosts-fallback",
-                    "type": "hosts",
-                    "settings": {"entries": {"wg-hijack.test": ["203.0.113.99"]}}
+    let (cli_socks, node_b, node_a) = {
+        const MAX_ATTEMPTS: usize = 8;
+        let mut started = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            let client_wg_port = free_v4_udp_port();
+            let server_wg_port = free_v4_udp_port();
+            let cli_socks = free_v4_port();
+            let server_wg_cfg = json!({
+                "general": {"schema": {"major": 1, "minor": 0}},
+                "dns": {
+                    "resolvers": [{
+                        "tag": "hosts-fallback",
+                        "type": "hosts",
+                        "settings": {"entries": {"wg-hijack.test": ["203.0.113.99"]}}
+                    }],
+                    "rules": [{
+                        "when": {"all": [{"inbound": ["wg-b"]}, {"domain": ["wg-hijack.test"]}]},
+                        "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["wg-hijack.test. 60 IN A 203.0.113.44"]}
+                    }],
+                    "final": "hosts-fallback"
+                },
+                "endpoints": [{
+                    "tag": "wg-b",
+                    "type": "wireguard",
+                    "settings": {
+                        "privateKey": sk_b,
+                        "address": ["10.88.0.2/24"],
+                        "listen": {"address": "127.0.0.1", "port": server_wg_port},
+                        "acceptInbound": true,
+                        "peers": [{
+                            "publicKey": pk_a,
+                            "endpoint": {"address": "127.0.0.1", "port": client_wg_port},
+                            "allowedIps": ["10.88.0.1/32"],
+                            "name": "peer-a"
+                        }]
+                    }
                 }],
-                "rules": [{
-                    "when": {"all": [{"inbound": ["wg-b"]}, {"domain": ["wg-hijack.test"]}]},
-                    "action": {"type": "predefined", "rcode": "NOERROR", "answer": ["wg-hijack.test. 60 IN A 203.0.113.44"]}
-                }],
-                "final": "hosts-fallback"
-            },
-            "endpoints": [{
-                "tag": "wg-b",
-                "type": "wireguard",
-                "settings": {
-                    "privateKey": sk_b,
-                    "address": ["10.88.0.2/24"],
-                    "listen": {"address": "127.0.0.1", "port": server_wg_port},
-                    "acceptInbound": true,
-                    "peers": [{
-                        "publicKey": pk_a,
-                        "endpoint": {"address": "127.0.0.1", "port": client_wg_port},
-                        "allowedIps": ["10.88.0.1/32"],
-                        "name": "peer-a"
-                    }]
+                "outbound": [{"tag": "direct", "protocol": "direct"}],
+                "route": {
+                    "rules": [
+                        {"when": {"dstPort": [53]}, "action": {"type": "hijackDns"}},
+                        {"when": {"network": ["tcp", "udp"]}, "action": {"type": "sniff", "overrideDest": false, "timeoutMs": 1000}},
+                        {"when": {"protocol": ["dns"]}, "action": {"type": "hijackDns"}},
+                        {"when": {"all": [{"network": ["tcp"]}, {"protocol": ["http"]}, {"domain": ["wg-allow.example"]}]}, "action": {"type": "route", "outbound": "direct"}},
+                        {"when": {"network": ["tcp"]}, "action": {"type": "reject"}}
+                    ],
+                    "final": "direct"
                 }
-            }],
-            "outbound": [{"tag": "direct", "protocol": "direct"}],
-            "route": {
-                "rules": [
-                    {"when": {"dstPort": [53]}, "action": {"type": "hijackDns"}},
-                    {"when": {"network": ["tcp", "udp"]}, "action": {"type": "sniff", "overrideDest": false, "timeoutMs": 1000}},
-                    {"when": {"protocol": ["dns"]}, "action": {"type": "hijackDns"}},
-                    {"when": {"all": [{"network": ["tcp"]}, {"protocol": ["http"]}, {"domain": ["wg-allow.example"]}]}, "action": {"type": "route", "outbound": "direct"}},
-                    {"when": {"network": ["tcp"]}, "action": {"type": "reject"}}
-                ],
-                "final": "direct"
+            })
+            .to_string();
+            let node_b = match try_start_core(&server_wg_cfg, &dir.0) {
+                Ok(core) => core,
+                Err(err) if attempt + 1 < MAX_ATTEMPTS && is_addr_in_use_start_error(&err) => {
+                    continue;
+                }
+                Err(err) => panic!("start WireGuard node_b failed (attempt {}): {err:?}", attempt + 1),
+            };
+            let client_wg_cfg = json!({
+                "general": {"schema": {"major": 1, "minor": 0}},
+                "inbound": [{
+                    "tag": "socks-in",
+                    "protocol": "socks",
+                    "listen": {"address": "127.0.0.1", "port": cli_socks},
+                    "settings": {"versions": ["5"], "udpRelay": true}
+                }],
+                "endpoints": [{
+                    "tag": "wg-a",
+                    "type": "wireguard",
+                    "settings": {
+                        "privateKey": sk_a,
+                        "address": ["10.88.0.1/24"],
+                        "listen": {"address": "127.0.0.1", "port": client_wg_port},
+                        "acceptInbound": true,
+                        "peers": [{
+                            "publicKey": pk_b,
+                            "endpoint": {"address": "127.0.0.1", "port": server_wg_port},
+                            "allowedIps": ["0.0.0.0/0"],
+                            "name": "peer-b"
+                        }]
+                    }
+                }],
+                "route": {"final": "wg-a"}
+            })
+            .to_string();
+            match try_start_core(&client_wg_cfg, &dir.0) {
+                Ok(node_a) => {
+                    started = Some((cli_socks, node_b, node_a));
+                    break;
+                }
+                Err(err) if attempt + 1 < MAX_ATTEMPTS && is_addr_in_use_start_error(&err) => {
+                    let _ = node_b.shutdown();
+                }
+                Err(err) => panic!("start WireGuard node_a failed (attempt {}): {err:?}", attempt + 1),
             }
-        })
-        .to_string(),
-        &dir.0,
-    );
-
-    let node_a = start_core(
-        &json!({
-            "general": {"schema": {"major": 1, "minor": 0}},
-            "inbound": [{
-                "tag": "socks-in",
-                "protocol": "socks",
-                "listen": {"address": "127.0.0.1", "port": cli_socks},
-                "settings": {"versions": ["5"], "udpRelay": true}
-            }],
-            "endpoints": [{
-                "tag": "wg-a",
-                "type": "wireguard",
-                "settings": {
-                    "privateKey": sk_a,
-                    "address": ["10.88.0.1/24"],
-                    "listen": {"address": "127.0.0.1", "port": client_wg_port},
-                    "acceptInbound": true,
-                    "peers": [{
-                        "publicKey": pk_b,
-                        "endpoint": {"address": "127.0.0.1", "port": server_wg_port},
-                        "allowedIps": ["0.0.0.0/0"],
-                        "name": "peer-b"
-                    }]
-                }
-            }],
-            "route": {"final": "wg-a"}
-        })
-        .to_string(),
-        &dir.0,
-    );
+        }
+        started.expect("start paired WireGuard nodes on free loopback ports")
+    };
 
     // 1. WireGuard TCP sniff positive (HTTP allow + lossless replay)
     let http_ok = b"GET /wg HTTP/1.1\r\nHost: wg-allow.example\r\n\r\n";

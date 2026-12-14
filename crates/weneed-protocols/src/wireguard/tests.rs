@@ -3529,4 +3529,165 @@ mod wg_inbound_audit_tests {
 
         echo_task.abort();
     }
+
+    #[tokio::test]
+    async fn simultaneous_handshake_initiations_do_not_clobber_responses_or_stall_tunnel() {
+        let sk_a = WgSecretKey::from_raw_bytes([0x11u8; 32]).expect("sk_a");
+        let pk_a = sk_a.public_key().expect("pk_a");
+        let sk_b = WgSecretKey::from_raw_bytes([0x22u8; 32]).expect("sk_b");
+        let pk_b = sk_b.public_key().expect("pk_b");
+        let psk = [0x33u8; 32];
+        let tai_a = super::super::crypto::Tai64nClock::new();
+        let tai_b = super::super::crypto::Tai64nClock::new();
+        let amz = AmneziaWireConfig::default();
+
+        let mut peers_a = vec![
+            super::super::protocol::WgPeerProtocol::new(1, &sk_a, pk_b, psk, [0; 3])
+                .expect("proto_a"),
+        ];
+        let mut peers_b = vec![
+            super::super::protocol::WgPeerProtocol::new(1, &sk_b, pk_a, psk, [0; 3])
+                .expect("proto_b"),
+        ];
+
+        // Both peers emit Initiation simultaneously before receiving the peer's Initiation.
+        let init_a = super::super::protocol::build_initiation_datagrams(
+            &sk_a,
+            &pk_a,
+            &mut peers_a[0],
+            101,
+            &tai_a,
+            &amz,
+        )
+        .expect("init_a");
+        let init_b = super::super::protocol::build_initiation_datagrams(
+            &sk_b,
+            &pk_b,
+            &mut peers_b[0],
+            202,
+            &tai_b,
+            &amz,
+        )
+        .expect("init_b");
+
+        let super::super::protocol::DecodedPacket::Initiation {
+            wire_without_pad_and_trailer: init_a_msg,
+        } = super::super::protocol::decode_outer_packet(&init_a[0], &amz)
+        else {
+            panic!("expected initiation A");
+        };
+        let super::super::protocol::DecodedPacket::Initiation {
+            wire_without_pad_and_trailer: init_b_msg,
+        } = super::super::protocol::decode_outer_packet(&init_b[0], &amz)
+        else {
+            panic!("expected initiation B");
+        };
+
+        // Both peers act as responders while their own InitiationCreated is still in flight.
+        let consumed_b_on_a = super::super::protocol::consume_initiation_message(
+            &sk_a,
+            &pk_a,
+            &init_b_msg,
+            &mut peers_a,
+            true,
+        )
+        .expect("A consumes B initiation");
+        let (resp_from_a, _kp_a_next) = super::super::protocol::build_response_datagram(
+            &mut peers_a[0],
+            consumed_b_on_a,
+            103,
+            &amz,
+        )
+        .expect("A builds response");
+
+        let consumed_a_on_b = super::super::protocol::consume_initiation_message(
+            &sk_b,
+            &pk_b,
+            &init_a_msg,
+            &mut peers_b,
+            true,
+        )
+        .expect("B consumes A initiation");
+        let (resp_from_b, _kp_b_next) = super::super::protocol::build_response_datagram(
+            &mut peers_b[0],
+            consumed_a_on_b,
+            204,
+            &amz,
+        )
+        .expect("B builds response");
+
+        // Both crossing Responses MUST still validate against the preserved initiator state,
+        // and consuming a Response must clear handshake.local_index so future rekeys never
+        // evict the active session's local_index.
+        let super::super::protocol::DecodedPacket::Response {
+            wire_without_pad_and_trailer: resp_b_msg,
+        } = super::super::protocol::decode_outer_packet(&resp_from_b, &amz)
+        else {
+            panic!("expected response from B");
+        };
+        let super::super::protocol::DecodedPacket::Response {
+            wire_without_pad_and_trailer: resp_a_msg,
+        } = super::super::protocol::decode_outer_packet(&resp_from_a, &amz)
+        else {
+            panic!("expected response from A");
+        };
+
+        let kp_a_cur = super::super::protocol::consume_response_message(
+            &sk_a,
+            &resp_b_msg,
+            &mut peers_a[0],
+            &amz,
+        )
+        .expect("A consumes crossing response from B");
+        assert_eq!(kp_a_cur.local_index, 101);
+        assert_eq!(peers_a[0].handshake.local_index, 0);
+
+        let kp_b_cur = super::super::protocol::consume_response_message(
+            &sk_b,
+            &resp_a_msg,
+            &mut peers_b[0],
+            &amz,
+        )
+        .expect("B consumes crossing response from A");
+        assert_eq!(kp_b_cur.local_index, 202);
+        assert_eq!(peers_b[0].handshake.local_index, 0);
+
+        // Live device pair with non-zero link latency so both initiations cross in flight:
+        // simultaneous initiations must converge and carry TCP traffic.
+        let (dev_a, _acc_a, dev_b, mut acc_b, _pk_a, _pk_b) =
+            spawn_in_memory_pair([0x44u8; 32], Duration::from_millis(10), false, true).await;
+        tokio::join!(
+            dev_a.handle.initiate_handshakes(),
+            dev_b.handle.initiate_handshakes(),
+        );
+
+        let echo_task = tokio::spawn(async move {
+            let mut flow = acc_b.tcp.recv().await.expect("accepted flow");
+            let mut buf = [0u8; 16];
+            let n = flow.stream.read(&mut buf).await.expect("read");
+            flow.stream.write_all(&buf[..n]).await.expect("write");
+            flow.stream.shutdown().await.expect("echo shutdown");
+            let mut drain = [0u8; 16];
+            let _ = flow.stream.read(&mut drain).await;
+        });
+
+        let mut cli = dev_a
+            .handle
+            .stack
+            .dial_tcp(
+                SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 8080)),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("dial after simultaneous initiations");
+        cli.write_all(b"crossing-ok").await.expect("cli write");
+        let mut reply = [0u8; 11];
+        cli.read_exact(&mut reply).await.expect("cli read");
+        assert_eq!(&reply, b"crossing-ok");
+        cli.shutdown().await.expect("cli shutdown");
+
+        echo_task.await.expect("echo task");
+        dev_a.stop().await;
+        dev_b.stop().await;
+    }
 }

@@ -177,8 +177,16 @@ impl ClientDriverHandle {
         tasks.spawn(async move {
             tokio::select! {
                 biased;
-                end = driver => end,
                 () = stop.cancelled() => DriverEnd::Cancelled,
+                end = driver => {
+                    if stop.is_cancelled()
+                        && matches!(end, DriverEnd::Failed(_) | DriverEnd::PathRevoked)
+                    {
+                        DriverEnd::Cancelled
+                    } else {
+                        end
+                    }
+                }
             }
         });
         state.snapshot.started += 1;
@@ -192,5 +200,88 @@ impl ClientDriverMonitor {
         let mut state = self.0.state();
         state.reap_ready();
         state.snapshot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_classifies_racing_teardown_failure_as_cancelled() {
+        let drivers = ClientDrivers::new(4);
+        let handle = drivers.handle();
+        let monitor = drivers.monitor();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+
+        handle
+            .spawn(async move {
+                let _ = release_rx.await;
+                DriverEnd::Failed(MkcpDriverFailure {
+                    kind: io::ErrorKind::ConnectionAborted,
+                    raw_os_error: None,
+                })
+            })
+            .expect("spawn driver");
+
+        let _ = release_tx.send(());
+        drivers.shutdown(Duration::from_secs(1)).await;
+
+        let snap = monitor.snapshot();
+        assert!(snap.clean(), "expected clean shutdown snapshot: {snap:?}");
+        assert_eq!(snap.started, 1);
+        assert_eq!(snap.joined, 1);
+        assert_eq!(snap.cancelled, 1);
+        assert_eq!(snap.failed, 0);
+        assert_eq!(snap.first_failure, None);
+    }
+
+    #[tokio::test]
+    async fn live_driver_failure_before_shutdown_is_preserved() {
+        let drivers = ClientDrivers::new(4);
+        let handle = drivers.handle();
+        let monitor = drivers.monitor();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+
+        handle
+            .spawn(async move {
+                let _ = done_tx.send(());
+                DriverEnd::Failed(MkcpDriverFailure {
+                    kind: io::ErrorKind::ConnectionAborted,
+                    raw_os_error: None,
+                })
+            })
+            .expect("spawn driver");
+
+        done_rx.await.expect("driver reached failure");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if monitor.snapshot().joined == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "driver failure was not reaped before shutdown"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drivers.shutdown(Duration::from_secs(1)).await;
+
+        let snap = monitor.snapshot();
+        assert!(snap.clean(), "expected clean shutdown snapshot: {snap:?}");
+        assert_eq!(snap.failed, 1);
+        assert_eq!(snap.cancelled, 0);
+        assert_eq!(
+            snap.first_failure,
+            Some(MkcpDriverFailure {
+                kind: io::ErrorKind::ConnectionAborted,
+                raw_os_error: None,
+            })
+        );
     }
 }
