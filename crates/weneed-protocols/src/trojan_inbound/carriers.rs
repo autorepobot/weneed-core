@@ -873,9 +873,14 @@ async fn serve_trojan_carrier_stream_dyn(
                 io,
                 crate::grpc_activity::H2ReadRole::Server,
             );
+            let max_streams = if services.max_streams_per_connection > 0 {
+                services.max_streams_per_connection
+            } else {
+                grpc_cfg.max_streams_per_parent
+            };
             let mut builder = h2::server::Builder::new();
             builder
-                .max_concurrent_streams(grpc_cfg.max_streams_per_parent)
+                .max_concurrent_streams(max_streams.max(1))
                 .max_header_list_size(16 * 1024)
                 .max_send_buffer_size(64 * 1024);
             let mut h2_conn = match select_establishment(

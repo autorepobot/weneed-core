@@ -9,9 +9,9 @@ use std::future::Future;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use weneed_config_adapter::{RealityServerPlan, RealityTargetPlan};
 use weneed_reality_server_flight::{CancellationToken, FallbackReader, FlightError,
@@ -34,6 +34,49 @@ use crate::reality_server_async_observe::{
 };
 use crate::server_network::ServerNetwork;
 
+/// TTL for cached dynamic DNS answers on REALITY domain `dest` targets.
+pub const REALITY_TARGET_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Minimum interval between forced DNS cache invalidations triggered by `dest`
+/// dial failures, preventing DNS lookup storms when `dest` is genuinely down.
+pub const REALITY_TARGET_DNS_REQUERY_DEBOUNCE: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+pub struct RealityTargetDnsCache {
+    resolved_at: Option<Instant>,
+    last_invalidated_at: Option<Instant>,
+    addrs: Vec<IpAddr>,
+}
+
+impl RealityTargetDnsCache {
+    fn cached_addrs_at(&self, now: Instant, ttl: Duration) -> Option<Vec<IpAddr>> {
+        if self.addrs.is_empty() {
+            return None;
+        }
+        let resolved_at = self.resolved_at?;
+        (now.saturating_duration_since(resolved_at) < ttl).then(|| self.addrs.clone())
+    }
+
+    fn store_at(&mut self, now: Instant, addrs: Vec<IpAddr>) {
+        if !addrs.is_empty() {
+            self.resolved_at = Some(now);
+            self.addrs = addrs;
+        }
+    }
+
+    fn invalidate_on_dial_failure_at(&mut self, now: Instant, debounce: Duration) -> bool {
+        if self
+            .last_invalidated_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < debounce)
+        {
+            return false;
+        }
+        self.resolved_at = None;
+        self.last_invalidated_at = Some(now);
+        true
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum RealityAsyncTargetEndpoint {
     #[default]
@@ -43,6 +86,7 @@ pub enum RealityAsyncTargetEndpoint {
         port: u16,
         domain_resolver: Option<DnsResolverId>,
         detour_index: Option<usize>,
+        dns_cache: Arc<Mutex<RealityTargetDnsCache>>,
     },
     #[cfg(unix)]
     Unix { path: Box<str> },
@@ -66,13 +110,16 @@ impl RealityAsyncTargetEndpoint {
                 }
             }
             RealityTargetPlan::Tcp { host, port }
-                if plan.detour_index().is_some() || plan.domain_resolver().is_some() =>
+                if plan.detour_index().is_some()
+                    || plan.domain_resolver().is_some()
+                    || host.parse::<IpAddr>().is_err() =>
             {
                 Some(Self::DynamicTcp {
                     host: host.as_str().into(),
                     port: *port,
                     domain_resolver: plan.domain_resolver(),
                     detour_index: plan.detour_index(),
+                    dns_cache: Arc::new(Mutex::new(RealityTargetDnsCache::default())),
                 })
             }
             RealityTargetPlan::Tcp { .. } => None,
@@ -287,6 +334,7 @@ struct RealityFallbackAsyncHandoffInner<C> {
     prefix: RealityAsyncFallbackPrefix,
     cancellation: CancellationToken,
     fallback_limits: RealityServerFallbackLimits,
+    fallback_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 pub struct RealityFallbackAsyncHandoff<C = TokioTcpStream> {
@@ -299,6 +347,28 @@ impl<C> RealityFallbackAsyncHandoff<C> {
         RealityAsyncFallbackPrefix, CancellationToken) {
         let inner = *self.inner;
         (inner.client, inner.target, inner.prefix, inner.cancellation)
+    }
+
+    #[must_use]
+    pub(crate) fn into_relay_parts(
+        self,
+    ) -> (
+        ObservedAsyncIo<C>,
+        ObservedAsyncIo<RealityTargetIo>,
+        RealityAsyncFallbackPrefix,
+        CancellationToken,
+        RealityServerFallbackLimits,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+    ) {
+        let inner = *self.inner;
+        (
+            inner.client,
+            inner.target,
+            inner.prefix,
+            inner.cancellation,
+            inner.fallback_limits,
+            inner.fallback_permit,
+        )
     }
 
     #[must_use]
@@ -400,6 +470,31 @@ fn emit_reality_dest_warn(network: &ServerNetwork, message: &str) {
             .platform()
             .emit_runtime_warn("inbound.reality", message);
     }
+}
+
+fn emit_fallback_capacity_warn(
+    observer: &RealityServerAsyncObserver,
+    network: &ServerNetwork,
+    target_endpoint: &RealityAsyncTargetEndpoint,
+    runtime_target: SocketAddr,
+) {
+    let Some(suppressed) = observer
+        .take_fallback_capacity_warn_emission(Instant::now(), REALITY_DEST_WARN_LOG_INTERVAL)
+    else {
+        return;
+    };
+    let target = target_endpoint.describe_for_log(runtime_target);
+    let cap = observer.configured_fallback_limit().unwrap_or(0);
+    let message = if suppressed > 0 {
+        format!(
+            "REALITY unauthenticated fallback rejected (limit {cap} reached) for target {target} (suppressed {suppressed} similar rejections in last 5s)"
+        )
+    } else {
+        format!(
+            "REALITY unauthenticated fallback rejected (limit {cap} reached) for target {target}"
+        )
+    };
+    emit_reality_dest_warn(network, &message);
 }
 
 fn record_pre_handoff_error(
@@ -510,6 +605,34 @@ pub async fn handshake_generic_with_prefix<C: AsyncRead + AsyncWrite + Unpin + '
         .authenticate(Arc::clone(&runtime), parsed, wire, unix_time, &auth_budget)
         .await
         .map_err(|err| record_err(RealityPreHandoffFailureStage::ClientHello, err))?;
+
+    // Enforce unauthenticated fallback bulkhead BEFORE dialing `dest` so
+    // scanner floods neither exhaust outbound sockets/WAF quotas on `dest`
+    // nor starve authenticated proxy users.
+    let fallback_permit = if authenticated.is_none() {
+        if let Some(ref reality_obs) = reality_observer {
+            let Ok(permit) = reality_obs.try_acquire_fallback_permit() else {
+                emit_fallback_capacity_warn(
+                    reality_obs,
+                    &network,
+                    &target_endpoint,
+                    runtime_target,
+                );
+                return Err(io_error(
+                    "admitting REALITY unauthenticated fallback",
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "REALITY fallback concurrent connection limit reached",
+                    ),
+                ));
+            };
+            permit
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let dial_phase = lifetime
         .phase_at(FlightPhase::TargetDial, Instant::now())
@@ -639,6 +762,7 @@ pub async fn handshake_generic_with_prefix<C: AsyncRead + AsyncWrite + Unpin + '
                 prefix: RealityAsyncFallbackPrefix { reader: prefix, lease: replay_lease },
                 cancellation,
                 fallback_limits: runtime.fallback_limits(),
+                fallback_permit,
             }),
         }))
     }
@@ -736,61 +860,221 @@ async fn connect_reality_endpoint(
             port,
             domain_resolver,
             detour_index,
+            dns_cache,
         } => {
-            if let Some(detour_idx) = detour_index {
-                let dest_host = if let Ok(ip) = host.parse::<IpAddr>() {
-                    Host::Ip(ip.to_canonical())
-                } else if let Some(resolver_id) = *domain_resolver {
-                    let ip = resolve_reality_domain_blocking(
-                        network,
-                        host,
-                        Some(resolver_id),
-                        deadline,
-                        cancellation,
-                    )
-                    .await?;
-                    Host::Ip(ip)
-                } else {
-                    let domain = DomainName::from_hostname(host)
-                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid REALITY target domain"))?;
-                    Host::Domain(domain)
-                };
-                let target = Destination::new(Network::Tcp, dest_host, *port);
-                let detour_platform = network.platform().clone().with_detour_index(Some(*detour_idx));
-                let (stream, lease, permit, _member) = crate::raw_native::connect_detour_plain_tcp(
-                    &detour_platform,
-                    target,
-                    deadline,
-                    None,
-                    cancellation,
-                    &crate::vless_raw_state::RawSessionFacts::new(),
-                )
-                .await
-                .map_err(|failure| io::Error::other(format!("REALITY detour dial failed: {failure:?}")))?;
-                return Ok(RealityTargetIo::DetourTcp {
-                    stream: OutboundSocket::new(stream, permit),
-                    _lease: lease,
-                });
-            }
-            let addr = if let Ok(ip) = host.parse::<IpAddr>() {
-                SocketAddr::new(ip.to_canonical(), *port)
-            } else {
-                let ip = resolve_reality_domain_blocking(
-                    network,
-                    host,
-                    *domain_resolver,
-                    deadline,
-                    cancellation,
-                )
-                .await?;
-                SocketAddr::new(ip, *port)
-            };
-            network
-                .connect_reality_tokio(addr, deadline, cancellation)
-                .await
-                .map(RealityTargetIo::Tcp)
+            connect_dynamic_tcp_target(
+                network,
+                host,
+                *port,
+                *domain_resolver,
+                *detour_index,
+                dns_cache,
+                deadline,
+                cancellation,
+            )
+            .await
         }
     }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bundles dynamic REALITY detour dial parameters and shared DNS cache without allocating a wrapper"
+)]
+async fn connect_dynamic_detour_target(
+    network: &ServerNetwork,
+    host: &str,
+    port: u16,
+    domain_resolver: Option<DnsResolverId>,
+    detour_idx: usize,
+    dns_cache: &Mutex<RealityTargetDnsCache>,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> io::Result<RealityTargetIo> {
+    let (dest_host, cached_domain) = if let Ok(ip) = host.parse::<IpAddr>() {
+        (Host::Ip(ip.to_canonical()), false)
+    } else if let Some(resolver_id) = domain_resolver {
+        let (addrs, from_cache) = resolve_cached_reality_domain(
+            network,
+            host,
+            Some(resolver_id),
+            dns_cache,
+            deadline,
+            cancellation,
+        )
+        .await?;
+        let primary = *addrs
+            .first()
+            .ok_or_else(|| io::Error::other("empty DNS answer for REALITY target"))?;
+        (Host::Ip(primary), from_cache)
+    } else {
+        let domain = DomainName::from_hostname(host).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid REALITY target domain")
+        })?;
+        (Host::Domain(domain), false)
+    };
+    let target = Destination::new(Network::Tcp, dest_host, port);
+    let detour_platform = network.platform().clone().with_detour_index(Some(detour_idx));
+    let dialed = crate::raw_native::connect_detour_plain_tcp(
+        &detour_platform,
+        target,
+        deadline,
+        None,
+        cancellation,
+        &crate::vless_raw_state::RawSessionFacts::new(),
+    )
+    .await;
+    let (stream, lease, permit, _member) = match dialed {
+        Ok(ok) => ok,
+        Err(failure) => {
+            if cached_domain {
+                let mut guard = dns_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.invalidate_on_dial_failure_at(
+                    Instant::now(),
+                    REALITY_TARGET_DNS_REQUERY_DEBOUNCE,
+                );
+            }
+            return Err(io::Error::other(format!(
+                "REALITY detour dial failed: {failure:?}"
+            )));
+        }
+    };
+    Ok(RealityTargetIo::DetourTcp {
+        stream: OutboundSocket::new(stream, permit),
+        _lease: lease,
+    })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bundles dynamic REALITY target dial parameters and shared DNS cache without allocating a wrapper"
+)]
+async fn connect_dynamic_tcp_target(
+    network: &ServerNetwork,
+    host: &str,
+    port: u16,
+    domain_resolver: Option<DnsResolverId>,
+    detour_index: Option<usize>,
+    dns_cache: &Mutex<RealityTargetDnsCache>,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> io::Result<RealityTargetIo> {
+    if let Some(detour_idx) = detour_index {
+        return connect_dynamic_detour_target(
+            network,
+            host,
+            port,
+            domain_resolver,
+            detour_idx,
+            dns_cache,
+            deadline,
+            cancellation,
+        )
+        .await;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let addr = SocketAddr::new(ip.to_canonical(), port);
+        return network
+            .connect_reality_tokio(addr, deadline, cancellation)
+            .await
+            .map(RealityTargetIo::Tcp);
+    }
+    let (addrs, from_cache) = resolve_cached_reality_domain(
+        network,
+        host,
+        domain_resolver,
+        dns_cache,
+        deadline,
+        cancellation,
+    )
+    .await?;
+    let primary_ip = *addrs
+        .first()
+        .ok_or_else(|| io::Error::other("empty DNS answer for REALITY target"))?;
+    let first_err = match network
+        .connect_reality_tokio(SocketAddr::new(primary_ip, port), deadline, cancellation)
+        .await
+    {
+        Ok(stream) => return Ok(RealityTargetIo::Tcp(stream)),
+        Err(err) => err,
+    };
+    if cancellation.is_cancelled() || Instant::now() >= deadline {
+        return Err(first_err);
+    }
+    let mut failover_ip = None;
+    if from_cache {
+        let should_requery = {
+            let mut guard = dns_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.invalidate_on_dial_failure_at(
+                Instant::now(),
+                REALITY_TARGET_DNS_REQUERY_DEBOUNCE,
+            )
+        };
+        if should_requery
+            && let Ok(fresh_addrs) = resolve_reality_domain_blocking(
+                network,
+                host,
+                domain_resolver,
+                deadline,
+                cancellation,
+            )
+            .await
+        {
+            {
+                let mut guard = dns_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.store_at(Instant::now(), fresh_addrs.clone());
+            }
+            failover_ip = fresh_addrs.iter().copied().find(|&ip| ip != primary_ip);
+        }
+    }
+    if failover_ip.is_none() {
+        failover_ip = addrs.iter().copied().find(|&ip| ip != primary_ip);
+    }
+    if let Some(next_ip) = failover_ip
+        && Instant::now() < deadline
+        && !cancellation.is_cancelled()
+    {
+        return network
+            .connect_reality_tokio(
+                SocketAddr::new(next_ip, port),
+                deadline,
+                cancellation,
+            )
+            .await
+            .map(RealityTargetIo::Tcp);
+    }
+    Err(first_err)
+}
+
+async fn resolve_cached_reality_domain(
+    network: &ServerNetwork,
+    host: &str,
+    resolver: Option<DnsResolverId>,
+    dns_cache: &Mutex<RealityTargetDnsCache>,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> io::Result<(Vec<IpAddr>, bool)> {
+    let now = Instant::now();
+    if let Some(cached) = dns_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .cached_addrs_at(now, REALITY_TARGET_DNS_CACHE_TTL)
+    {
+        return Ok((cached, true));
+    }
+    let addrs =
+        resolve_reality_domain_blocking(network, host, resolver, deadline, cancellation).await?;
+    dns_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .store_at(Instant::now(), addrs.clone());
+    Ok((addrs, false))
 }
 
 async fn resolve_reality_domain_blocking(
@@ -799,7 +1083,7 @@ async fn resolve_reality_domain_blocking(
     resolver: Option<DnsResolverId>,
     deadline: Instant,
     cancellation: &CancellationToken,
-) -> io::Result<IpAddr> {
+) -> io::Result<Vec<IpAddr>> {
     let domain = DomainName::new(host.to_owned())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid REALITY target domain"))?;
     let backend = network.resolution_backend().clone();
@@ -823,10 +1107,17 @@ async fn resolve_reality_domain_blocking(
         })
         .await
         .map_err(|err| io::Error::other(format!("REALITY target DNS resolution failed: {err}")))?;
-    addrs
-        .first()
-        .map(IpAddr::to_canonical)
-        .ok_or_else(|| io::Error::other("empty DNS answer for REALITY target"))
+    let mut canonical = Vec::with_capacity(addrs.len());
+    for ip in addrs {
+        let normalized = ip.to_canonical();
+        if !canonical.contains(&normalized) {
+            canonical.push(normalized);
+        }
+    }
+    if canonical.is_empty() {
+        return Err(io::Error::other("empty DNS answer for REALITY target"));
+    }
+    Ok(canonical)
 }
 
 async fn capture_client_hello<C: AsyncRead + Unpin>(client: &mut ObservedAsyncIo<C>, initial_wire: &[u8],
@@ -1080,5 +1371,109 @@ mod tests {
         drop(prefix);
         assert_eq!(state.snapshot().target_replay_bytes, 0);
         assert_eq!(state.snapshot().target_replay_peak, wire.len());
+    }
+
+    #[test]
+    fn reality_target_dns_cache_honors_ttl_and_debounced_dial_failure_invalidation() {
+        let mut cache = RealityTargetDnsCache::default();
+        let t0 = Instant::now();
+        let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+
+        assert_eq!(cache.cached_addrs_at(t0, REALITY_TARGET_DNS_CACHE_TTL), None);
+        cache.store_at(t0, vec![ip_a, ip_b]);
+        assert_eq!(
+            cache.cached_addrs_at(t0 + Duration::from_secs(59), REALITY_TARGET_DNS_CACHE_TTL),
+            Some(vec![ip_a, ip_b])
+        );
+        assert_eq!(
+            cache.cached_addrs_at(
+                t0 + REALITY_TARGET_DNS_CACHE_TTL,
+                REALITY_TARGET_DNS_CACHE_TTL
+            ),
+            None
+        );
+
+        // First dial-failure invalidation clears cache immediately.
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(cache.invalidate_on_dial_failure_at(t1, REALITY_TARGET_DNS_REQUERY_DEBOUNCE));
+        assert_eq!(cache.cached_addrs_at(t1, REALITY_TARGET_DNS_CACHE_TTL), None);
+
+        // Re-populating and hitting another dial failure within the 2s debounce window is suppressed.
+        cache.store_at(t1, vec![ip_b]);
+        assert!(!cache.invalidate_on_dial_failure_at(
+            t1 + Duration::from_secs(1),
+            REALITY_TARGET_DNS_REQUERY_DEBOUNCE
+        ));
+        assert_eq!(
+            cache.cached_addrs_at(t1 + Duration::from_secs(1), REALITY_TARGET_DNS_CACHE_TTL),
+            Some(vec![ip_b])
+        );
+
+        // Once the 2s debounce expires, dial failure can invalidate again.
+        assert!(cache.invalidate_on_dial_failure_at(
+            t1 + REALITY_TARGET_DNS_REQUERY_DEBOUNCE,
+            REALITY_TARGET_DNS_REQUERY_DEBOUNCE
+        ));
+        assert_eq!(
+            cache.cached_addrs_at(
+                t1 + REALITY_TARGET_DNS_REQUERY_DEBOUNCE,
+                REALITY_TARGET_DNS_CACHE_TTL
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn plain_domain_reality_target_uses_dynamic_tcp_while_literal_ip_uses_runtime_default() {
+        let parse_endpoint = |target: &str| {
+            let doc = format!(
+                r#"{{
+                    "general": {{"schema": {{"major": 1, "minor": 0}}}},
+                    "inbound": [{{
+                        "tag": "in-r",
+                        "protocol": "vless",
+                        "listen": {{"address": "127.0.0.1", "port": 18443}},
+                        "settings": {{"users": [{{"uuid": "11111111-1111-1111-1111-111111111111"}}]}},
+                        "security": {{
+                            "type": "reality",
+                            "settings": {{
+                                "dest": "{target}",
+                                "serverNames": ["www.example.com"],
+                                "privateKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+                                "shortIds": ["1122"]
+                            }}
+                        }}
+                    }}],
+                    "outbound": [{{"tag": "direct", "protocol": "direct"}}],
+                    "route": {{"final": "direct"}}
+                }}"#
+            );
+            let plan = weneed_config_adapter::parse_native_config_json(&doc)
+                .expect("valid native REALITY config");
+            match plan.inbounds()[0]
+                .stream()
+                .expect("stream plan")
+                .security()
+            {
+                weneed_config_adapter::StreamSecurityPlan::Reality(
+                    weneed_config_adapter::RealityPlan::Server(srv),
+                ) => RealityAsyncTargetEndpoint::from_plan(srv),
+                _ => panic!("expected REALITY server plan"),
+            }
+        };
+
+        assert!(matches!(
+            parse_endpoint("www.example.com:443"),
+            Some(RealityAsyncTargetEndpoint::DynamicTcp {
+                ref host,
+                port: 443,
+                domain_resolver: None,
+                detour_index: None,
+                ..
+            }) if host.as_ref() == "www.example.com"
+        ));
+
+        assert!(parse_endpoint("127.0.0.1:8443").is_none());
     }
 }

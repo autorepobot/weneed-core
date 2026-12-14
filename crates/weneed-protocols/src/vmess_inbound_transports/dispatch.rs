@@ -611,9 +611,14 @@ pub(super) async fn serve_grpc_h2(
     let streams = ctx.streams;
 
     let (io, activity) = H2ActivityIo::new(carrier, H2ReadRole::Server);
+    let max_streams = if services.max_streams_per_connection > 0 {
+        services.max_streams_per_connection
+    } else {
+        options.max_streams_per_parent
+    };
     let mut builder = h2::server::Builder::new();
     builder
-        .max_concurrent_streams(options.max_streams_per_parent)
+        .max_concurrent_streams(max_streams.max(1))
         .max_header_list_size(16 * 1024)
         .max_send_buffer_size(64 * 1024);
     let handshake = async {

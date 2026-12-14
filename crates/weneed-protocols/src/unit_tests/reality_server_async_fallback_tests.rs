@@ -505,3 +505,75 @@ fn pre_handoff_failure_counters_and_dest_warn_rate_limit_work_deterministically(
         Some(0)
     );
 }
+
+#[test]
+fn fallback_bulkhead_resolution_enforcement_and_warn_throttle() {
+    use crate::reality_server_async_observe::{
+        DEFAULT_REALITY_FALLBACK_MAX_CONNECTIONS, REALITY_DEST_WARN_LOG_INTERVAL,
+        resolve_fallback_max_connections,
+    };
+
+    assert_eq!(
+        resolve_fallback_max_connections(None, 8_192),
+        Some(DEFAULT_REALITY_FALLBACK_MAX_CONNECTIONS)
+    );
+    assert_eq!(resolve_fallback_max_connections(None, 512), Some(128));
+    assert_eq!(resolve_fallback_max_connections(None, 2), Some(1));
+    assert_eq!(resolve_fallback_max_connections(Some(0), 8_192), None);
+    assert_eq!(
+        resolve_fallback_max_connections(Some(2_048), 8_192),
+        Some(2_048)
+    );
+
+    let observer = RealityServerAsyncObserver::default();
+    observer.configure_fallback_limit(Some(2), 8_192);
+    assert_eq!(observer.configured_fallback_limit(), Some(2));
+
+    let p1 = observer
+        .try_acquire_fallback_permit()
+        .expect("first fallback permit")
+        .expect("bounded permit");
+    let p2 = observer
+        .try_acquire_fallback_permit()
+        .expect("second fallback permit")
+        .expect("bounded permit");
+    assert!(observer.try_acquire_fallback_permit().is_err());
+    assert_eq!(observer.snapshot().fallback_rejected_capacity, 1);
+
+    drop(p1);
+    let _p3 = observer
+        .try_acquire_fallback_permit()
+        .expect("permit released after drop")
+        .expect("bounded permit");
+    drop(p2);
+
+    let t0 = Instant::now();
+    assert_eq!(
+        observer.take_fallback_capacity_warn_emission(t0, REALITY_DEST_WARN_LOG_INTERVAL),
+        Some(0)
+    );
+    assert_eq!(
+        observer.take_fallback_capacity_warn_emission(
+            t0 + Duration::from_secs(2),
+            REALITY_DEST_WARN_LOG_INTERVAL
+        ),
+        None
+    );
+    assert_eq!(
+        observer.take_fallback_capacity_warn_emission(
+            t0 + REALITY_DEST_WARN_LOG_INTERVAL,
+            REALITY_DEST_WARN_LOG_INTERVAL
+        ),
+        Some(1)
+    );
+
+    // Explicit 0 disables the separate bulkhead gate.
+    observer.configure_fallback_limit(Some(0), 8_192);
+    assert_eq!(observer.configured_fallback_limit(), None);
+    assert!(
+        observer
+            .try_acquire_fallback_permit()
+            .expect("unlimited fallback gate")
+            .is_none()
+    );
+}

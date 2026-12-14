@@ -45,6 +45,10 @@ pub struct RealityDirectionLimit {
 pub struct RealityFallbackLimits {
     pub upload: Option<RealityDirectionLimit>,
     pub download: Option<RealityDirectionLimit>,
+    /// Optional cap on concurrent unauthenticated REALITY `dest` fallback
+    /// relays on this inbound (`None` = built-in bulkhead default, `Some(0)` =
+    /// no separate fallback cap, `Some(n)` = exact cap of `n`).
+    pub max_connections: Option<u32>,
 }
 
 /// Validated official Reality client configuration for the implemented Rust path.

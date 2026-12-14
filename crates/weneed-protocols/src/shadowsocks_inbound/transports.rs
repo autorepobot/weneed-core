@@ -207,8 +207,13 @@ pub(super) async fn run_shadowsocks_grpc_h2<IO>(
 {
     let (act_io, activity) =
         crate::grpc_activity::H2ActivityIo::new(io, crate::grpc_activity::H2ReadRole::Server);
+    let max_streams = if services.max_streams_per_connection > 0 {
+        services.max_streams_per_connection
+    } else {
+        grpc_cfg.max_streams_per_parent
+    };
     let mut builder = h2::server::Builder::new();
-    builder.max_concurrent_streams(grpc_cfg.max_streams_per_parent.max(1));
+    builder.max_concurrent_streams(max_streams.max(1));
     builder.initial_window_size(256 * 1024);
     builder.initial_connection_window_size(512 * 1024);
     let Ok(mut connection) = builder.handshake::<_, Bytes>(act_io).await else {

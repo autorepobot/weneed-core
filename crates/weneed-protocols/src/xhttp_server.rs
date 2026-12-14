@@ -357,9 +357,13 @@ fn start_reality_cpu(
     observer: &RawServerAsyncObserver,
     reality: &RealityServerAsyncObserver,
 ) -> Result<Option<RealityCpuOwner>, RawAsyncServeFatal> {
-    if !matches!(security, Security::Reality { .. }) {
+    let Security::Reality { runtime, .. } = security else {
         return Ok(None);
-    }
+    };
+    reality.configure_fallback_limit(
+        runtime.fallback_limits().max_connections,
+        limits.max_active_connections(),
+    );
     let cpu = RealityCpuOwner::start(limits.max_pending_handshakes(), stop.clone())
         .map_err(RawAsyncServeFatal::WorkerSpawn)?;
     reality.install_cpu(cpu.state());

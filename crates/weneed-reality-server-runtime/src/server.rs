@@ -88,6 +88,7 @@ pub struct RealityServerDirectionLimit {
 pub struct RealityServerFallbackLimits {
     pub upload: Option<RealityServerDirectionLimit>,
     pub download: Option<RealityServerDirectionLimit>,
+    pub max_connections: Option<u32>,
 }
 
 pub struct RealityServerRuntime {

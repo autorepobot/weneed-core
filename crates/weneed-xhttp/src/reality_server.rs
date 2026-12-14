@@ -270,6 +270,7 @@ fn convert_fallback_limits(limits: RealityFallbackLimits) -> RealityServerFallba
     RealityServerFallbackLimits {
         upload: limits.upload.map(map_dir),
         download: limits.download.map(map_dir),
+        max_connections: limits.max_connections,
     }
 }
 

@@ -31,6 +31,8 @@ use weneed_runtime::{
 
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 const POLICY_CLOSED_BIT: u32 = 1 << 31;
+const DEFAULT_FFI_MAX_ACTIVE_SESSIONS: usize = 512;
+const DEFAULT_FFI_MAX_PENDING_HANDSHAKES: usize = 64;
 
 fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
@@ -353,14 +355,32 @@ impl Instance {
         coverage
     }
 
-    fn build_core_policy() -> AbiResult<CoreHostPolicy> {
+    fn resolve_ffi_listener_active_capacity(config: &CoreConfigPlan) -> usize {
+        let configured = config
+            .max_connections()
+            .max(config.limits().max_inbound_connections);
+        let requested = usize::try_from(configured).unwrap_or(SocksListenerPolicy::MAX_CAPACITY);
+        requested.clamp(
+            DEFAULT_FFI_MAX_ACTIVE_SESSIONS,
+            SocksListenerPolicy::MAX_CAPACITY,
+        )
+    }
+
+    fn build_core_policy(config: &CoreConfigPlan) -> AbiResult<CoreHostPolicy> {
         let poll = Duration::from_millis(10);
         let handshake =
             SocksHandshakePolicy::new(Duration::from_secs(3), poll).map_err(|_| INTERNAL)?;
         let session = SocksSessionPolicy::new(handshake, Duration::from_secs(5), poll)
             .map_err(|_| INTERNAL)?;
-        let listener = SocksListenerPolicy::new(8, 8, poll, Duration::from_secs(2), session)
-            .map_err(|_| INTERNAL)?;
+        let max_active = Self::resolve_ffi_listener_active_capacity(config);
+        let listener = SocksListenerPolicy::new(
+            DEFAULT_FFI_MAX_PENDING_HANDSHAKES,
+            max_active,
+            poll,
+            Duration::from_secs(2),
+            session,
+        )
+        .map_err(|_| INTERNAL)?;
         CoreHostPolicy::new(1, listener, poll, poll, SHUTDOWN_BUDGET).map_err(|_| INTERNAL)
     }
 
@@ -388,7 +408,7 @@ impl Instance {
         let coverage = Self::build_coverage(&config, packets);
         let platform = PlatformNetwork::new(Arc::clone(&policy), coverage)
             .with_network_authority(authority.clone());
-        let core_policy = Self::build_core_policy()?;
+        let core_policy = Self::build_core_policy(&config)?;
         let native_client = config
             .is_native()
             .then(|| CoreVlessClientConfig::standard(None))

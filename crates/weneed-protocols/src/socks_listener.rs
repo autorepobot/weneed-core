@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::SocksSessionPolicy;
 
-const MAX_LISTENER_CAPACITY: usize = 4_096;
+const MAX_LISTENER_CAPACITY: usize = 65_536;
 
 /// Validated listener admission, polling, session, and shutdown bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,6 +20,9 @@ pub struct SocksListenerPolicy {
 }
 
 impl SocksListenerPolicy {
+    /// Maximum accepted listener session/handshake capacity supported by this policy.
+    pub const MAX_CAPACITY: usize = MAX_LISTENER_CAPACITY;
+
     /// Validate all local listener resource and lifecycle bounds.
     ///
     /// # Errors

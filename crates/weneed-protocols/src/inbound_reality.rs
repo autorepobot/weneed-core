@@ -11,7 +11,7 @@ use std::time::Duration;
 use weneed_config_adapter::{RealityServerPlan, RealityTargetPlan};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_reality_server_runtime::{RealityServerAlpnProfile, RealityServerRuntime};
-use weneed_routing_core::{DomainName, ResolveQuery, Resolver};
+use weneed_routing_core::DomainName;
 
 use crate::PlatformNetwork;
 use crate::raw_server_async_observe::RawServerAsyncObserver;
@@ -24,7 +24,6 @@ use crate::server_resolution::ServerResolutionBackend;
 
 enum InboundRealityTarget {
     Literal(SocketAddr),
-    Domain { name: DomainName, port: u16 },
     Placeholder,
 }
 
@@ -103,9 +102,9 @@ impl InboundRealitySlot {
                 if let Ok(ip) = host.parse::<IpAddr>() {
                     InboundRealityTarget::Literal(SocketAddr::new(ip.to_canonical(), *port))
                 } else {
-                    let name = DomainName::new(host)
+                    let _validated = DomainName::new(host)
                         .map_err(|_| "inbound REALITY target domain is invalid")?;
-                    InboundRealityTarget::Domain { name, port: *port }
+                    InboundRealityTarget::Placeholder
                 }
             }
         };
@@ -172,9 +171,11 @@ impl InboundRealitySlot {
             operation_timeout,
             poll,
         ));
-        let context = network
-            .begin(parent)
-            .map_err(|err| io::Error::other(err.to_string()))?;
+        drop(
+            network
+                .begin(parent)
+                .map_err(|err| io::Error::other(err.to_string()))?,
+        );
         let runtime = match &self.target {
             InboundRealityTarget::Placeholder => inputs
                 .with_target_connector(network.reality_connector())
@@ -184,25 +185,14 @@ impl InboundRealitySlot {
                 .with_resolved_target(*addr)
                 .map_err(|err| io::Error::other(err.to_string()))?
                 .into_runtime(),
-            InboundRealityTarget::Domain { name, port } => {
-                let answers = network
-                    .scoped_resolver(&context)
-                    .lookup(name, ResolveQuery::BOTH)
-                    .map_err(|err| io::Error::other(err.to_string()))?;
-                let ip = answers
-                    .first()
-                    .ok_or_else(|| io::Error::other("empty DNS answer for REALITY target"))?;
-                let resolved_target = SocketAddr::new(ip.to_canonical(), *port);
-                inputs
-                    .with_target_connector(network.reality_connector())
-                    .with_resolved_target(resolved_target)
-                    .map_err(|err| io::Error::other(err.to_string()))?
-                    .into_runtime()
-            }
         };
         let cpu_owner = RealityCpuOwner::start(max_pending_handshakes.max(1), stop.clone())
             .map_err(|err| io::Error::other(err.to_string()))?;
         let reality_observer = RealityServerAsyncObserver::default();
+        reality_observer.configure_fallback_limit(
+            runtime.fallback_limits().max_connections,
+            max_active_connections.max(1),
+        );
         reality_observer.install_cpu(cpu_owner.state());
         let raw_observer = RawServerAsyncObserver::new(
             max_active_connections.max(1),

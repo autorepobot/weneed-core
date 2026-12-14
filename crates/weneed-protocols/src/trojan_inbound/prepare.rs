@@ -23,7 +23,7 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_reality_server_runtime::{RealityServerAlpnProfile, RealityServerRuntime};
 #[cfg(feature = "tun-tcp")]
 use weneed_routing_core::{Host, Network};
-use weneed_routing_core::{DomainName, InboundIdentity, InboundProtocol, ResolveQuery, Resolver};
+use weneed_routing_core::{DomainName, InboundIdentity, InboundProtocol};
 use crate::config_driven_dns::state_store::sha256_bytes;
 #[cfg(feature = "transport-xhttp")]
 use crate::connection_budget::StreamBudget;
@@ -141,7 +141,6 @@ pub(super) fn trojan_dest_to_route_udp(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum TrojanInboundHost {
     Literal(SocketAddr),
-    Domain { name: DomainName, port: u16 },
     Placeholder,
 }
 
@@ -187,9 +186,9 @@ impl TrojanRealitySlot {
                 if let Ok(ip) = host.parse::<IpAddr>() {
                     TrojanInboundHost::Literal(SocketAddr::new(ip.to_canonical(), *port))
                 } else {
-                    let name =
-                        DomainName::new(host).map_err(|_| "Trojan REALITY target domain is invalid")?;
-                    TrojanInboundHost::Domain { name, port: *port }
+                    let _validated = DomainName::new(host)
+                        .map_err(|_| "Trojan REALITY target domain is invalid")?;
+                    TrojanInboundHost::Placeholder
                 }
             }
         };
@@ -242,9 +241,11 @@ impl TrojanRealitySlot {
             operation_timeout,
             poll,
         ));
-        let context = network
-            .begin(parent)
-            .map_err(|err| io::Error::other(err.to_string()))?;
+        drop(
+            network
+                .begin(parent)
+                .map_err(|err| io::Error::other(err.to_string()))?,
+        );
         let runtime = match &self.target {
             TrojanInboundHost::Placeholder => inputs
                 .with_target_connector(network.reality_connector())
@@ -254,25 +255,14 @@ impl TrojanRealitySlot {
                 .with_resolved_target(*addr)
                 .map_err(|err| io::Error::other(err.to_string()))?
                 .into_runtime(),
-            TrojanInboundHost::Domain { name, port } => {
-                let answers = network
-                    .scoped_resolver(&context)
-                    .lookup(name, ResolveQuery::BOTH)
-                    .map_err(|err| io::Error::other(err.to_string()))?;
-                let ip = answers
-                    .first()
-                    .ok_or_else(|| io::Error::other("empty DNS answer for Trojan REALITY target"))?;
-                let resolved_target = SocketAddr::new(ip.to_canonical(), *port);
-                inputs
-                    .with_target_connector(network.reality_connector())
-                    .with_resolved_target(resolved_target)
-                    .map_err(|err| io::Error::other(err.to_string()))?
-                    .into_runtime()
-            }
         };
         let cpu_owner = RealityCpuOwner::start(max_pending_handshakes.max(1), stop.clone())
             .map_err(|err| io::Error::other(err.to_string()))?;
         let reality_observer = RealityServerAsyncObserver::default();
+        reality_observer.configure_fallback_limit(
+            runtime.fallback_limits().max_connections,
+            max_active_connections.max(1),
+        );
         reality_observer.install_cpu(cpu_owner.state());
         let raw_observer = RawServerAsyncObserver::new(
             max_active_connections.max(1),

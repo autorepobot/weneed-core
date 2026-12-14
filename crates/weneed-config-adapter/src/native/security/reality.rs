@@ -339,8 +339,26 @@ fn parse_reality_fallback_limits(
     let download = take_object(&mut obj, "download")?
         .map(parse_reality_direction_limit)
         .transpose()?;
+    let max_connections = match obj.take_exact("maxConnections") {
+        Some(value) => {
+            let path = obj.field_path("maxConnections");
+            let raw = integer(&path, &value)?;
+            let parsed = u32::try_from(raw).map_err(|_| {
+                invalid(
+                    &path,
+                    "fallbackLimits maxConnections exceeds u32::MAX",
+                )
+            })?;
+            Some(parsed)
+        }
+        None => None,
+    };
     obj.finish()?;
-    Ok(crate::RealityFallbackLimits { upload, download })
+    Ok(crate::RealityFallbackLimits {
+        upload,
+        download,
+        max_connections,
+    })
 }
 
 fn parse_reality_direction_limit(

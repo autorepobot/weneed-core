@@ -414,10 +414,30 @@ fn reality_dest_proxy_protocol_fallback_limits_routing_and_spider_x() {
     };
     assert_eq!(fl_srv.fallback_limits().upload.unwrap().after_bytes, 1024);
     assert_eq!(fl_srv.fallback_limits().download.unwrap().bytes_per_sec, 4096);
+    assert_eq!(fl_srv.fallback_limits().max_connections, None);
+
+    // Explicit maxConnections (both 0 = unlimited and positive exact cap).
+    for (raw_max, expected) in [(0_u64, Some(0_u32)), (2048_u64, Some(2048_u32))] {
+        let doc = make_in(
+            "127.0.0.1:8443",
+            json!({"fallbackLimits": {"maxConnections": raw_max}}),
+        );
+        let plan = parse_linux(&doc).expect("valid fallbackLimits.maxConnections");
+        let StreamSecurityPlan::Reality(RealityPlan::Server(srv)) =
+            plan.inbounds()[0].stream().expect("stream plan").security()
+        else {
+            panic!("expected REALITY server plan");
+        };
+        assert_eq!(srv.fallback_limits().max_connections, expected);
+    }
+
     for bad_fl in [
         json!({"fallbackLimits": {"download": {"bytesPerSec": 0}}}),
         json!({"fallbackLimits": {"download": {"bytesPerSec": 8192, "burstBytes": 4096}}}),
         json!({"fallbackLimits": {"download": {"bytesPerSec": 4096, "extra": 1}}}),
+        json!({"fallbackLimits": {"maxConnections": -1}}),
+        json!({"fallbackLimits": {"maxConnections": 4_294_967_296_u64}}),
+        json!({"fallbackLimits": {"maxConnections": "512"}}),
     ] {
         assert!(parse_linux(&make_in("127.0.0.1:8443", bad_fl)).is_err());
     }

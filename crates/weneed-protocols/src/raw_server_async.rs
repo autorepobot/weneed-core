@@ -279,6 +279,10 @@ where
         RawAsyncServeFatal::WorkerSpawn(io::Error::new(io::ErrorKind::InvalidInput, error))
     })?;
     let reality = RealityServerAsyncObserver::default();
+    reality.configure_fallback_limit(
+        runtime.fallback_limits().max_connections,
+        policy.max_active_connections(),
+    );
     observer.install_reality(reality.clone());
     let cpu = RealityCpuOwner::start(limits.max_concurrent_handshakes(), cancellation.clone())
         .map_err(RawAsyncServeFatal::WorkerSpawn)?;
@@ -480,6 +484,10 @@ where
 {
     let (cpu, reality) = if security.is_reality() {
         let reality = RealityServerAsyncObserver::default();
+        reality.configure_fallback_limit(
+            security.reality_fallback_max_connections(),
+            policy.max_active_connections(),
+        );
         observer.install_reality(reality.clone());
         let cpu = RealityCpuOwner::start(policy.max_pending_handshakes(), cancellation.clone())
             .map_err(RawAsyncServeFatal::WorkerSpawn)?;
@@ -538,6 +546,10 @@ where
 {
     let (cpu, reality) = if security.is_reality() {
         let reality = RealityServerAsyncObserver::default();
+        reality.configure_fallback_limit(
+            security.reality_fallback_max_connections(),
+            policy.max_active_connections(),
+        );
         observer.install_reality(reality.clone());
         let cpu = RealityCpuOwner::start(policy.max_pending_handshakes(), cancellation.clone())
             .map_err(RawAsyncServeFatal::WorkerSpawn)?;
@@ -593,6 +605,10 @@ where
 {
     let (cpu, reality) = if server.is_reality() {
         let reality = RealityServerAsyncObserver::default();
+        reality.configure_fallback_limit(
+            server.reality_fallback_max_connections(),
+            policy.max_active_connections(),
+        );
         observer.install_reality(reality.clone());
         let cpu = RealityCpuOwner::start(policy.max_pending_handshakes(), cancellation.clone())
             .map_err(RawAsyncServeFatal::WorkerSpawn)?;

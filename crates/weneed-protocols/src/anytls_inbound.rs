@@ -37,7 +37,7 @@ use weneed_reality_server_runtime::{
     DeadlineError, RealityServerAlpnProfile, RealityServerRuntime, RuntimeError,
 };
 use weneed_routing_core::{
-    DomainName, InboundIdentity, InboundProtocol, ResolveQuery, Resolver,
+    DomainName, InboundIdentity, InboundProtocol,
 };
 
 use crate::anytls_accounts::{AnyTlsAuthOutcome, AnyTlsAuthenticatedUser, AnyTlsInboundRuntime};
@@ -87,7 +87,6 @@ const STREAM_RX_CHANNEL_CAP: usize = 512;
 
 enum AnyTlsRealityTarget {
     Literal(SocketAddr),
-    Domain { name: DomainName, port: u16 },
     Placeholder,
 }
 
@@ -129,9 +128,9 @@ impl AnyTlsRealitySlot {
                 if let Ok(ip) = host.parse::<IpAddr>() {
                     AnyTlsRealityTarget::Literal(SocketAddr::new(ip.to_canonical(), *port))
                 } else {
-                    let name = DomainName::new(host)
+                    let _validated = DomainName::new(host)
                         .map_err(|_| "AnyTLS REALITY target domain is invalid")?;
-                    AnyTlsRealityTarget::Domain { name, port: *port }
+                    AnyTlsRealityTarget::Placeholder
                 }
             }
         };
@@ -187,9 +186,11 @@ impl AnyTlsRealitySlot {
             operation_timeout,
             poll,
         ));
-        let context = network
-            .begin(parent)
-            .map_err(|err| io::Error::other(err.to_string()))?;
+        drop(
+            network
+                .begin(parent)
+                .map_err(|err| io::Error::other(err.to_string()))?,
+        );
         let runtime = match &self.target {
             AnyTlsRealityTarget::Placeholder => inputs
                 .with_target_connector(network.reality_connector())
@@ -199,25 +200,14 @@ impl AnyTlsRealitySlot {
                 .with_resolved_target(*addr)
                 .map_err(|err| io::Error::other(err.to_string()))?
                 .into_runtime(),
-            AnyTlsRealityTarget::Domain { name, port } => {
-                let answers = network
-                    .scoped_resolver(&context)
-                    .lookup(name, ResolveQuery::BOTH)
-                    .map_err(|err| io::Error::other(err.to_string()))?;
-                let ip = answers
-                    .first()
-                    .ok_or_else(|| io::Error::other("empty DNS answer for AnyTLS REALITY target"))?;
-                let resolved_target = SocketAddr::new(ip.to_canonical(), *port);
-                inputs
-                    .with_target_connector(network.reality_connector())
-                    .with_resolved_target(resolved_target)
-                    .map_err(|err| io::Error::other(err.to_string()))?
-                    .into_runtime()
-            }
         };
         let cpu_owner = RealityCpuOwner::start(max_pending_handshakes.max(1), stop.clone())
             .map_err(|err| io::Error::other(err.to_string()))?;
         let reality_observer = RealityServerAsyncObserver::default();
+        reality_observer.configure_fallback_limit(
+            runtime.fallback_limits().max_connections,
+            max_active_connections.max(1),
+        );
         reality_observer.install_cpu(cpu_owner.state());
         let raw_observer = RawServerAsyncObserver::new(
             max_active_connections.max(1),

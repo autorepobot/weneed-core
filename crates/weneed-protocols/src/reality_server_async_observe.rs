@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 use crate::reality_server_async_buffer::{
     RealityHandshakeBufferSnapshot, RealityHandshakeBufferState,
 };
@@ -15,6 +17,35 @@ use crate::reality_server_async_cpu::{RealityCpuSnapshot, RealityCpuState};
 /// Minimum interval between runtime `Warn` log entries emitted for REALITY
 /// `dest` dial or observation failures on one inbound observer.
 pub const REALITY_DEST_WARN_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Built-in upper bound for concurrent unauthenticated REALITY `dest` fallback
+/// relays per REALITY inbound when `fallbackLimits.maxConnections` is omitted.
+pub const DEFAULT_REALITY_FALLBACK_MAX_CONNECTIONS: usize = 512;
+
+/// Resolves the concurrent unauthenticated REALITY `dest` fallback bulkhead:
+/// - `Some(0)` disables the separate fallback bulkhead (governed by outer limits).
+/// - `Some(n)` enforces an exact cap of `n` concurrent unauthenticated fallbacks.
+/// - `None` enforces `min((max_active_connections / 4).max(1), 512)` so
+///   unauthenticated probes never exhaust active slots reserved for users or
+///   trigger WAF/IP bans on `dest`.
+#[must_use]
+pub fn resolve_fallback_max_connections(
+    configured: Option<u32>,
+    max_active_connections: usize,
+) -> Option<usize> {
+    match configured {
+        Some(0) => None,
+        Some(limit) => Some(usize::try_from(limit).unwrap_or(usize::MAX).max(1)),
+        None => Some(
+            (max_active_connections / 4).clamp(1, DEFAULT_REALITY_FALLBACK_MAX_CONNECTIONS),
+        ),
+    }
+}
+
+/// Returned when an unauthenticated REALITY connection is rejected because the
+/// configured fallback bulkhead is already full.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FallbackCapacityExhausted;
 
 /// Pre-handoff failure stage recorded before a REALITY connection enters either
 /// the authenticated application stream or transparent fallback relay.
@@ -39,6 +70,7 @@ pub struct RealityServerAsyncSnapshot {
     pub fallback_completed: usize,
     pub fallback_failed: usize,
     pub fallback_cancelled: usize,
+    pub fallback_rejected_capacity: usize,
     pub client_hello_failures: usize,
     pub target_dial_failures: usize,
     pub target_observation_failures: usize,
@@ -62,6 +94,12 @@ struct DestWarnThrottle {
 }
 
 #[derive(Default)]
+struct FallbackCapacityGate {
+    limit: Option<usize>,
+    permits: Option<Arc<Semaphore>>,
+}
+
+#[derive(Default)]
 struct RealityServerAsyncState {
     outcomes: Mutex<RealityServerAsyncSnapshot>,
     cpu: Mutex<Option<Arc<RealityCpuState>>>,
@@ -69,6 +107,8 @@ struct RealityServerAsyncState {
     fallback_uplink_accepted: AtomicU64,
     fallback_downlink_accepted: AtomicU64,
     dest_warn_throttle: Mutex<DestWarnThrottle>,
+    fallback_capacity: Mutex<FallbackCapacityGate>,
+    fallback_capacity_warn_throttle: Mutex<DestWarnThrottle>,
 }
 
 #[derive(Clone)]
@@ -105,6 +145,90 @@ impl RealityServerAsyncObserver {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         debug_assert!(slot.is_none());
         *slot = Some(state);
+    }
+
+    /// Configures the concurrent unauthenticated fallback bulkhead for this
+    /// REALITY inbound observer.
+    pub fn configure_fallback_limit(
+        &self,
+        configured: Option<u32>,
+        max_active_connections: usize,
+    ) {
+        let resolved = resolve_fallback_max_connections(configured, max_active_connections);
+        let mut gate = self
+            .0
+            .fallback_capacity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.limit = resolved;
+        gate.permits = resolved.map(|cap| Arc::new(Semaphore::new(cap.min(Semaphore::MAX_PERMITS))));
+    }
+
+    #[must_use]
+    pub fn configured_fallback_limit(&self) -> Option<usize> {
+        self.0
+            .fallback_capacity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .limit
+    }
+
+    /// Attempts to reserve one unauthenticated fallback bulkhead slot without
+    /// blocking. Returns `Ok(None)` when no separate fallback cap is enabled,
+    /// `Ok(Some(permit))` on admission, or `Err(FallbackCapacityExhausted)`
+    /// when saturated.
+    ///
+    /// # Errors
+    /// Returns [`FallbackCapacityExhausted`] when the configured fallback
+    /// bulkhead is full.
+    pub fn try_acquire_fallback_permit(
+        &self,
+    ) -> Result<Option<OwnedSemaphorePermit>, FallbackCapacityExhausted> {
+        let permits = self
+            .0
+            .fallback_capacity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .permits
+            .clone();
+        let Some(sem) = permits else {
+            return Ok(None);
+        };
+        if let Ok(permit) = sem.try_acquire_owned() {
+            Ok(Some(permit))
+        } else {
+            let mut outcomes = self
+                .0
+                .outcomes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            outcomes.fallback_rejected_capacity += 1;
+            Err(FallbackCapacityExhausted)
+        }
+    }
+
+    #[must_use]
+    pub fn take_fallback_capacity_warn_emission(
+        &self,
+        now: Instant,
+        interval: Duration,
+    ) -> Option<usize> {
+        let mut throttle = self
+            .0
+            .fallback_capacity_warn_throttle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if throttle
+            .last_emitted
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= interval)
+        {
+            let suppressed = std::mem::take(&mut throttle.suppressed);
+            throttle.last_emitted = Some(now);
+            Some(suppressed)
+        } else {
+            throttle.suppressed = throttle.suppressed.saturating_add(1);
+            None
+        }
     }
 
     pub fn snapshot(&self) -> RealityServerAsyncSnapshot {

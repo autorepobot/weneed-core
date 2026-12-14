@@ -46,6 +46,14 @@ impl WsSecurity {
     pub fn is_reality(&self) -> bool {
         matches!(self, Self::Reality { .. })
     }
+
+    #[must_use]
+    pub fn reality_fallback_max_connections(&self) -> Option<u32> {
+        match self {
+            Self::Reality { runtime, .. } => runtime.fallback_limits().max_connections,
+            Self::Plain | Self::Tls(_) => None,
+        }
+    }
 }
 
 trait Carrier: AsyncRead + AsyncWrite + Send + Unpin {

@@ -98,6 +98,14 @@ impl Server {
         matches!(self.security, LegacyHttpSecurity::Reality { .. })
     }
 
+    #[must_use]
+    pub fn reality_fallback_max_connections(&self) -> Option<u32> {
+        match &self.security {
+            LegacyHttpSecurity::Reality { runtime, .. } => runtime.fallback_limits().max_connections,
+            LegacyHttpSecurity::Plain | LegacyHttpSecurity::Tls { .. } => None,
+        }
+    }
+
     fn deadline(&self, now: Instant) -> Option<Instant> {
         self.limits
             .handshake_timeout()

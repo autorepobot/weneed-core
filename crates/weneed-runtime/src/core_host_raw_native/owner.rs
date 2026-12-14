@@ -122,9 +122,11 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         #[cfg(feature = "transport-xhttp")]
         if prepared.mixed_xhttp_tcp {
-            // Long-lived TCP relays hold a frontend permit each. Keep the
-            // native blocking-pool budget available to DNS and other routes.
-            builder.max_blocking_threads(512 + policy.listener().max_active_sessions());
+            // Keep native blocking-pool headroom bounded independently of large
+            // active-session caps so thread stacks cannot grow unboundedly.
+            builder.max_blocking_threads(
+                512 + policy.listener().max_active_sessions().min(512),
+            );
         }
         let runtime = &*runtime.insert(
             builder
@@ -158,7 +160,7 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
             let auth_owner = auth.insert(SocksAsyncAuthOwner::start(
                 Arc::clone(&prepared.config),
                 0,
-                policy.listener().max_pending_handshakes(),
+                policy.listener().max_pending_handshakes().min(4096),
             )?);
             let _first = observer.auth.set(auth_owner.handle().observer());
         }

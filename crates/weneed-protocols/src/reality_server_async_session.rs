@@ -146,8 +146,8 @@ pub async fn relay_fallback<C: AsyncRead + AsyncWrite + Unpin>(
     handoff: RealityFallbackAsyncHandoff<C>,
     observer: &RealityServerAsyncObserver,
 ) -> io::Result<AuthenticatedRelayTermination> {
-    let limits = handoff.fallback_limits();
-    let (client, target, prefix, cancellation) = handoff.into_parts();
+    let (client, target, prefix, cancellation, limits, _fallback_permit) =
+        handoff.into_relay_parts();
     relay_fallback_io_with_limits(
         client,
         target,

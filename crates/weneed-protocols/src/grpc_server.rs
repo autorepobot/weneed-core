@@ -258,6 +258,8 @@ pub struct GrpcServerOptions {
     pub trusted_proxies: Option<Arc<weneed_config_adapter::SourceList>>,
 }
 
+const DEFAULT_GRPC_MAX_STREAMS_PER_PARENT: u32 = 256;
+
 impl GrpcServerOptions {
     pub fn from_plan(
         plan: &GrpcPlan,
@@ -268,7 +270,8 @@ impl GrpcServerOptions {
             tun_path: plan.tun_path_opt().map(Into::into),
             tun_multi_path: plan.tun_multi_path_opt().map(Into::into),
             max_streams_per_parent: u32::try_from(limits.max_active_connections())
-                .unwrap_or(u32::MAX),
+                .unwrap_or(u32::MAX)
+                .min(DEFAULT_GRPC_MAX_STREAMS_PER_PARENT),
             keepalive: if plan.is_native() {
                 (plan.idle_timeout() > 0)
                     .then(|| Duration::from_secs(u64::from(plan.idle_timeout())))

@@ -280,6 +280,22 @@ impl CliLoadError {
     }
 }
 
+const DEFAULT_CLI_MAX_ACTIVE_SESSIONS: usize = 8_192;
+const DEFAULT_CLI_MAX_PENDING_HANDSHAKES: usize = 512;
+
+fn resolve_cli_listener_active_capacity(
+    configuration: &weneed_config_adapter::CoreConfigPlan,
+) -> usize {
+    let configured = configuration
+        .max_connections()
+        .max(configuration.limits().max_inbound_connections);
+    let requested = usize::try_from(configured).unwrap_or(SocksListenerPolicy::MAX_CAPACITY);
+    requested.clamp(
+        DEFAULT_CLI_MAX_ACTIVE_SESSIONS,
+        SocksListenerPolicy::MAX_CAPACITY,
+    )
+}
+
 fn build_cli_core_host_policy(
     configuration: &weneed_config_adapter::CoreConfigPlan,
     response: GrpcResponsePolicy,
@@ -319,8 +335,15 @@ fn build_cli_core_host_policy(
         poll,
     )
     .map_err(|e| CliLoadError::Other(e.to_string()))?;
-    let listener = SocksListenerPolicy::new(64, 64, poll, Duration::from_secs(8), session)
-        .map_err(|e| CliLoadError::Other(e.to_string()))?;
+    let max_active_sessions = resolve_cli_listener_active_capacity(configuration);
+    let listener = SocksListenerPolicy::new(
+        DEFAULT_CLI_MAX_PENDING_HANDSHAKES,
+        max_active_sessions,
+        poll,
+        Duration::from_secs(8),
+        session,
+    )
+    .map_err(|e| CliLoadError::Other(e.to_string()))?;
     Ok(
         CoreHostPolicy::new(16, listener, poll, poll, Duration::from_secs(15))
             .map_err(|e| CliLoadError::Other(e.to_string()))?
@@ -2012,5 +2035,41 @@ mod cli_signal_reload_tests {
         let _ = host.shutdown_and_take_control();
         let _ = std::fs::remove_file(&cfg_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn cli_listener_active_capacity_scales_with_general_limits_and_clamps_to_policy_max() {
+        let parse_with_max_connections = |max_connections: u32| {
+            let doc = serde_json::json!({
+                "general": {
+                    "schema": {"major": 1, "minor": 0},
+                    "limits": {"maxConnections": max_connections}
+                },
+                "inbound": [{
+                    "tag": "in-socks",
+                    "protocol": "socks",
+                    "listen": {"address": "127.0.0.1", "port": 18080},
+                    "settings": {"versions": ["5"], "udpRelay": false}
+                }],
+                "outbound": [{"tag": "direct", "protocol": "direct"}],
+                "route": {"final": "direct"}
+            })
+            .to_string();
+            load_core_config_json_at(&doc, std::path::Path::new("."))
+                .expect("valid native config")
+        };
+
+        assert_eq!(
+            resolve_cli_listener_active_capacity(&parse_with_max_connections(0)),
+            DEFAULT_CLI_MAX_ACTIVE_SESSIONS
+        );
+        assert_eq!(
+            resolve_cli_listener_active_capacity(&parse_with_max_connections(16_384)),
+            16_384
+        );
+        assert_eq!(
+            resolve_cli_listener_active_capacity(&parse_with_max_connections(200_000)),
+            SocksListenerPolicy::MAX_CAPACITY
+        );
     }
 }
