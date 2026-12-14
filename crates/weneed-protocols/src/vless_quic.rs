@@ -47,8 +47,12 @@ pub(crate) fn configure_datagram_budget(
 pub use client::StreamReservation;
 #[cfg(feature = "transport-hysteria2")]
 pub use socket::wrap_hysteria2_udp_socket;
+#[cfg(feature = "transport-hysteria2")]
+pub(crate) use socket::wrap_hysteria2_udp_socket_tracked;
 #[cfg(feature = "transport-tuic")]
 pub use socket::wrap_tuic_udp_socket;
+#[cfg(feature = "transport-tuic")]
+pub(crate) use socket::wrap_tuic_udp_socket_tracked;
 #[cfg(any(
     feature = "transport-quic",
     feature = "transport-hysteria2",

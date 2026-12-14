@@ -919,6 +919,7 @@ impl TuicOutboundEndpoint {
             ecn: self.inner.general_quic.ecn,
         };
         let authority = self.inner.platform.network_authority().clone();
+        let socket_tracker = driver_tasks.socket_tracker();
 
         let seed_target = self.resolve_initial_server(deadline, cancel, scope).await?;
         let seed_remote = seed_target.pool_or_peer_socket_addr();
@@ -930,7 +931,7 @@ impl TuicOutboundEndpoint {
         let (wrapped_sock, initial_lease) = {
             #[cfg(feature = "tun-tcp")]
             if let Some(detour) = self.inner.platform.detour_dialer() {
-                if let Some(domain) = &detour_domain {
+                let (detour_sock, lease) = if let Some(domain) = &detour_domain {
                     let target = weneed_routing_core::Destination::new(
                         weneed_routing_core::Network::Udp,
                         weneed_routing_core::Host::Domain(domain.clone()),
@@ -951,7 +952,8 @@ impl TuicOutboundEndpoint {
                         .open_quinn_udp_socket(initial_remote, deadline, cancel, authority.clone())
                         .await
                         .map_err(platform_error)?
-                }
+                };
+                (socket_tracker.track_udp_socket(detour_sock), lease)
             } else {
                 let mut prepared_sock =
                     self.prepare_udp_socket(initial_remote, deadline, cancel, scope)?;
@@ -959,8 +961,13 @@ impl TuicOutboundEndpoint {
                     .emit_initial_udp_noise()
                     .await
                     .map_err(platform_error)?;
-                crate::vless_quic::wrap_tuic_udp_socket(prepared_sock, authority.clone(), sock_quic)
-                    .map_err(platform_error)?
+                crate::vless_quic::wrap_tuic_udp_socket_tracked(
+                    prepared_sock,
+                    authority.clone(),
+                    sock_quic,
+                    &socket_tracker,
+                )
+                .map_err(platform_error)?
             }
             #[cfg(not(feature = "tun-tcp"))]
             {
@@ -970,8 +977,13 @@ impl TuicOutboundEndpoint {
                     .emit_initial_udp_noise()
                     .await
                     .map_err(platform_error)?;
-                crate::vless_quic::wrap_tuic_udp_socket(prepared_sock, authority.clone(), sock_quic)
-                    .map_err(platform_error)?
+                crate::vless_quic::wrap_tuic_udp_socket_tracked(
+                    prepared_sock,
+                    authority.clone(),
+                    sock_quic,
+                    &socket_tracker,
+                )
+                .map_err(platform_error)?
             }
         };
 
@@ -985,6 +997,7 @@ impl TuicOutboundEndpoint {
                 let inner_d = inner_c.clone();
                 let auth_d = authority.clone();
                 let hop_domain = hop_detour_domain.clone();
+                let hop_tracker = socket_tracker.clone();
                 Box::pin(async move {
                     let inner = inner_d.upgrade().ok_or_else(|| {
                         io::Error::new(io::ErrorKind::Interrupted, "QUIC endpoint stopped")
@@ -1019,7 +1032,7 @@ impl TuicOutboundEndpoint {
                                 .await
                         }
                         .map_err(|_| io::Error::other("hopping detour UDP prepare failed"))?;
-                        return Ok(wrapped);
+                        return Ok(hop_tracker.track_udp_socket(wrapped));
                     }
                     let mut prep = ep
                         .prepare_udp_socket(next_dest, hop_deadline, &cancel_token, None)
@@ -1028,8 +1041,13 @@ impl TuicOutboundEndpoint {
                         .await
                         .map_err(|_| io::Error::other("hopping UDP noise emit failed"))?;
                     let (wrapped, _hop_lease) =
-                        crate::vless_quic::wrap_tuic_udp_socket(prep, auth_d, sock_quic)
-                            .map_err(|_| io::Error::other("hopping UDP lease failed"))?;
+                        crate::vless_quic::wrap_tuic_udp_socket_tracked(
+                            prep,
+                            auth_d,
+                            sock_quic,
+                            &hop_tracker,
+                        )
+                        .map_err(|_| io::Error::other("hopping UDP lease failed"))?;
                     Ok(wrapped)
                 })
             });

@@ -5,16 +5,21 @@
 
 use std::fmt;
 use std::future::Future;
-use std::io;
-use std::net::UdpSocket;
+use std::io::{self, IoSliceMut};
+use std::net::{SocketAddr, UdpSocket};
 use std::pin::Pin;
 use std::sync::{
     Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    atomic::{
+        AtomicBool, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
+use std::task::{Context, Poll};
 use std::time::Instant;
 
-use quinn::{AsyncTimer, AsyncUdpSocket, Runtime, TokioRuntime};
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncTimer, AsyncUdpSocket, Runtime, TokioRuntime, UdpPoller};
 use tokio::task::JoinSet;
 
 #[derive(Debug, Default)]
@@ -32,6 +37,8 @@ pub(super) struct Counters {
     #[cfg(all(feature = "transport-xhttp-h3", feature = "test-support"))]
     pub(super) h3_get_attempts: AtomicUsize,
     pub(super) last_local_port: AtomicUsize,
+    pub(super) sockets_opened: AtomicUsize,
+    pub(super) sockets_closed: AtomicUsize,
     pub(super) workers_started: AtomicUsize,
     pub(super) workers_joined: AtomicUsize,
     pub(super) worker_budget_exceeded: AtomicBool,
@@ -63,6 +70,8 @@ pub struct QuicTransportSnapshot {
     pub streams: usize,
     pub streams_opened: usize,
     pub last_local_port: usize,
+    pub sockets_opened: usize,
+    pub sockets_closed: usize,
     pub workers_started: usize,
     pub workers_joined: usize,
     pub worker_budget_exceeded: bool,
@@ -97,6 +106,8 @@ impl QuicTransportSnapshot {
         self.peak_retiring_per_pool = self.peak_retiring_per_pool.max(pool.peak_retiring_per_pool);
         self.retirement_waits += pool.retirement_waits;
         self.connections_established += pool.connections_established;
+        self.sockets_opened += pool.sockets_opened;
+        self.sockets_closed += pool.sockets_closed;
         self.tasks_started += pool.tasks_started;
         self.tasks_joined += pool.tasks_joined;
         self.task_failures += pool.task_failures;
@@ -116,6 +127,7 @@ impl QuicTransportSnapshot {
             && self.streams == 0
             && self.tasks_started == self.tasks_joined
             && self.workers_started == self.workers_joined
+            && self.sockets_opened == self.sockets_closed
             && !self.worker_budget_exceeded
             && self.task_failures == 0
             && self.drain_timeouts == 0
@@ -128,6 +140,8 @@ impl Counters {
         let idle = self.endpoint_idle_timeouts.load(Relaxed);
         let drivers = self.driver_drain_timeouts.load(Relaxed);
         let supervisors = self.supervisor_drain_timeouts.load(Relaxed);
+        let sockets_closed = self.sockets_closed.load(Acquire);
+        let sockets_opened = self.sockets_opened.load(Acquire);
         QuicTransportSnapshot {
             connections: self.connections.load(Relaxed),
             retiring_connections: self.retiring.load(Relaxed),
@@ -137,6 +151,8 @@ impl Counters {
             streams: self.streams.load(Relaxed),
             streams_opened: self.opened.load(Relaxed),
             last_local_port: self.last_local_port.load(Relaxed),
+            sockets_opened,
+            sockets_closed,
             workers_started: self.workers_started.load(Relaxed),
             workers_joined: self.workers_joined.load(Relaxed),
             worker_budget_exceeded: self.worker_budget_exceeded.load(Relaxed),
@@ -152,6 +168,111 @@ impl Counters {
             pool_grace_expirations: self.pool_grace_expirations.load(Relaxed),
             h3_driver_failures: self.h3_driver_failures.load(Relaxed),
         }
+    }
+}
+
+/// Drop guard that records when an owned OS UDP socket is closed.
+///
+/// Must be declared *after* the socket field in any owning struct so Rust drops
+/// (and closes) the OS socket before `sockets_closed` is incremented.
+#[derive(Debug)]
+pub(crate) struct SocketCloseGuard {
+    counters: Arc<Counters>,
+}
+
+impl SocketCloseGuard {
+    fn new(counters: Arc<Counters>) -> Self {
+        counters.sockets_opened.fetch_add(1, Release);
+        Self { counters }
+    }
+}
+
+impl Drop for SocketCloseGuard {
+    fn drop(&mut self) {
+        self.counters.sockets_closed.fetch_add(1, Release);
+    }
+}
+
+/// Lightweight handle for tracking QUIC UDP socket lifetimes without retaining `Tasks`.
+#[derive(Clone, Debug)]
+pub(crate) struct SocketTracker {
+    counters: Arc<Counters>,
+}
+
+impl SocketTracker {
+    pub(crate) fn guard(&self) -> SocketCloseGuard {
+        SocketCloseGuard::new(Arc::clone(&self.counters))
+    }
+
+    pub(crate) fn track_udp_socket(
+        &self,
+        inner: Arc<dyn AsyncUdpSocket>,
+    ) -> Arc<dyn AsyncUdpSocket> {
+        Arc::new(TrackedAsyncUdpSocket {
+            inner,
+            _guard: self.guard(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct TrackedAsyncUdpSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+    // Declared after `inner` so the OS UDP socket drops before `_guard`
+    // increments `sockets_closed`.
+    _guard: SocketCloseGuard,
+}
+
+#[derive(Debug)]
+struct TrackedUdpPoller {
+    inner: Pin<Box<dyn UdpPoller>>,
+    // Declared after `inner` so the inner poller releases any clone of the OS
+    // UDP socket before `_socket` drops.
+    _socket: Arc<TrackedAsyncUdpSocket>,
+}
+
+impl UdpPoller for TrackedUdpPoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().inner.as_mut().poll_writable(cx)
+    }
+}
+
+impl AsyncUdpSocket for TrackedAsyncUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        let inner = Arc::clone(&self.inner).create_io_poller();
+        Box::pin(TrackedUdpPoller {
+            inner,
+            _socket: self,
+        })
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
     }
 }
 
@@ -182,6 +303,12 @@ impl Tasks {
             joins: Mutex::new(JoinSet::new()),
             closed: AtomicBool::new(false),
             counters,
+        }
+    }
+
+    pub(crate) fn socket_tracker(&self) -> SocketTracker {
+        SocketTracker {
+            counters: Arc::clone(&self.counters),
         }
     }
 
@@ -390,6 +517,7 @@ impl Runtime for Tasks {
     }
 
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        TokioRuntime.wrap_udp_socket(socket)
+        let wrapped = TokioRuntime.wrap_udp_socket(socket)?;
+        Ok(self.socket_tracker().track_udp_socket(wrapped))
     }
 }

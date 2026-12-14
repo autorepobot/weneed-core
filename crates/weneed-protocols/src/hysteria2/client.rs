@@ -569,6 +569,7 @@ impl Hysteria2OutboundEndpoint {
             ecn: self.inner.general_quic.ecn,
         };
         let authority = self.inner.platform.network_authority().clone();
+        let socket_tracker = driver_tasks.socket_tracker();
 
         let dialed = if let Some(realm_plan) = self.inner.plan.realm() {
             let stun_targets = crate::hysteria_realm::resolve_stun_targets(
@@ -593,8 +594,13 @@ impl Hysteria2OutboundEndpoint {
                 .await
                 .map_err(platform_error)?;
             let (wrapped_sock, initial_lease) =
-                crate::vless_quic::wrap_hysteria2_udp_socket(prepared_sock, authority, sock_quic)
-                    .map_err(platform_error)?;
+                crate::vless_quic::wrap_hysteria2_udp_socket_tracked(
+                    prepared_sock,
+                    authority,
+                    sock_quic,
+                    &socket_tracker,
+                )
+                .map_err(platform_error)?;
             let demux = crate::hysteria_realm::RealmDemuxUdpSocket::wrap(wrapped_sock);
             let local_addr = demux.local_addr().unwrap_or(primary_stun);
             let port_map = crate::hysteria_realm::PortMappingGuard::start(
@@ -735,27 +741,30 @@ impl Hysteria2OutboundEndpoint {
                     return Err(failure(Phase::Connect, Kind::Internal));
                 }
                 #[cfg(feature = "tun-tcp")]
-                if let Some(domain) = &detour_domain {
-                    let target = weneed_routing_core::Destination::new(
-                        weneed_routing_core::Network::Udp,
-                        weneed_routing_core::Host::Domain(domain.clone()),
-                        initial_remote.port(),
-                    );
-                    detour
-                        .open_quinn_udp_destination(
-                            target,
-                            initial_remote,
-                            deadline,
-                            cancel,
-                            authority.clone(),
-                        )
-                        .await
-                        .map_err(platform_error)?
-                } else {
-                    detour
-                        .open_quinn_udp_socket(initial_remote, deadline, cancel, authority.clone())
-                        .await
-                        .map_err(platform_error)?
+                {
+                    let (detour_sock, lease) = if let Some(domain) = &detour_domain {
+                        let target = weneed_routing_core::Destination::new(
+                            weneed_routing_core::Network::Udp,
+                            weneed_routing_core::Host::Domain(domain.clone()),
+                            initial_remote.port(),
+                        );
+                        detour
+                            .open_quinn_udp_destination(
+                                target,
+                                initial_remote,
+                                deadline,
+                                cancel,
+                                authority.clone(),
+                            )
+                            .await
+                            .map_err(platform_error)?
+                    } else {
+                        detour
+                            .open_quinn_udp_socket(initial_remote, deadline, cancel, authority.clone())
+                            .await
+                            .map_err(platform_error)?
+                    };
+                    (socket_tracker.track_udp_socket(detour_sock), lease)
                 }
             } else {
                 let mut prepared_sock =
@@ -764,8 +773,13 @@ impl Hysteria2OutboundEndpoint {
                     .emit_initial_udp_noise()
                     .await
                     .map_err(platform_error)?;
-                crate::vless_quic::wrap_hysteria2_udp_socket(prepared_sock, authority.clone(), sock_quic)
-                    .map_err(platform_error)?
+                crate::vless_quic::wrap_hysteria2_udp_socket_tracked(
+                    prepared_sock,
+                    authority.clone(),
+                    sock_quic,
+                    &socket_tracker,
+                )
+                .map_err(platform_error)?
             };
             let obfs_abstract = ObfsUdpSocket::wrap_if_configured(wrapped_sock, self.inner.plan.obfs())
                 .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
@@ -780,6 +794,7 @@ impl Hysteria2OutboundEndpoint {
                     let inner_d = inner_c.clone();
                     let auth_d = authority.clone();
                     let hop_domain = hop_detour_domain.clone();
+                    let hop_tracker = socket_tracker.clone();
                     Box::pin(async move {
                         let inner = inner_d.upgrade().ok_or_else(|| {
                             io::Error::new(io::ErrorKind::Interrupted, "QUIC endpoint stopped")
@@ -799,32 +814,35 @@ impl Hysteria2OutboundEndpoint {
                                     return Err(io::Error::new(io::ErrorKind::Unsupported, "UDP detour unavailable"));
                                 }
                                 #[cfg(feature = "tun-tcp")]
-                                if let Some(domain) = &hop_domain {
-                                    let target = weneed_routing_core::Destination::new(
-                                        weneed_routing_core::Network::Udp,
-                                        weneed_routing_core::Host::Domain(domain.clone()),
-                                        next_dest.port(),
-                                    );
-                                    detour
-                                        .open_quinn_udp_destination(
-                                            target,
-                                            next_dest,
-                                            hop_deadline,
-                                            &cancel_token,
-                                            auth_d,
-                                        )
-                                        .await
-                                } else {
-                                    detour
-                                        .open_quinn_udp_socket(
-                                            next_dest,
-                                            hop_deadline,
-                                            &cancel_token,
-                                            auth_d,
-                                        )
-                                        .await
+                                {
+                                    let (detour_sock, hop_lease) = if let Some(domain) = &hop_domain {
+                                        let target = weneed_routing_core::Destination::new(
+                                            weneed_routing_core::Network::Udp,
+                                            weneed_routing_core::Host::Domain(domain.clone()),
+                                            next_dest.port(),
+                                        );
+                                        detour
+                                            .open_quinn_udp_destination(
+                                                target,
+                                                next_dest,
+                                                hop_deadline,
+                                                &cancel_token,
+                                                auth_d,
+                                            )
+                                            .await
+                                    } else {
+                                        detour
+                                            .open_quinn_udp_socket(
+                                                next_dest,
+                                                hop_deadline,
+                                                &cancel_token,
+                                                auth_d,
+                                            )
+                                            .await
+                                    }
+                                    .map_err(|_| io::Error::other("hopping detour UDP prepare failed"))?;
+                                    (hop_tracker.track_udp_socket(detour_sock), hop_lease)
                                 }
-                                .map_err(|_| io::Error::other("hopping detour UDP prepare failed"))?
                             } else {
                                 let mut prep = ep
                                     .prepare_udp_socket(next_dest, hop_deadline, &cancel_token, None)
@@ -832,10 +850,11 @@ impl Hysteria2OutboundEndpoint {
                                 prep.emit_initial_udp_noise()
                                     .await
                                     .map_err(|_| io::Error::other("hopping UDP noise emit failed"))?;
-                                crate::vless_quic::wrap_hysteria2_udp_socket(
+                                crate::vless_quic::wrap_hysteria2_udp_socket_tracked(
                                     prep,
                                     auth_d,
                                     sock_quic,
+                                    &hop_tracker,
                                 )
                                 .map_err(|_| {
                                     io::Error::other("hopping UDP lease registration failed")

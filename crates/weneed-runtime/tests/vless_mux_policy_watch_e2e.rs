@@ -66,6 +66,58 @@ fn expires_at_after(min_offset_secs: u64) -> (String, SystemTime) {
     )
 }
 
+/// Sleeps in bounded steps until wall clock reaches `target`.
+fn wait_until_wall_time(target: SystemTime) {
+    while let Ok(rem) = target.duration_since(SystemTime::now()) {
+        if rem.is_zero() {
+            break;
+        }
+        thread::sleep(rem.min(Duration::from_millis(50)));
+    }
+}
+
+/// Attempts one SOCKS5 TCP CONNECT + echo round-trip through `socks_port`.
+/// Returns `true` only if the tunnel connects and echoes `payload` intact.
+fn probe_socks_tcp_echo(
+    socks_port: u16,
+    target_ip: Ipv4Addr,
+    target_port: u16,
+    payload: &[u8],
+    timeout: Duration,
+) -> bool {
+    let Ok(mut stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port)) else {
+        return false;
+    };
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
+    {
+        return false;
+    }
+    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
+        return false;
+    }
+    let mut method = [0u8; 2];
+    if stream.read_exact(&mut method).is_err() || method != [0x05, 0x00] {
+        return false;
+    }
+    let mut req = Vec::with_capacity(10);
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x01]);
+    req.extend_from_slice(&target_ip.octets());
+    req.extend_from_slice(&target_port.to_be_bytes());
+    if stream.write_all(&req).is_err() {
+        return false;
+    }
+    let mut rep = [0u8; 10];
+    if stream.read_exact(&mut rep).is_err() || rep[1] != 0x00 {
+        return false;
+    }
+    if stream.write_all(payload).is_err() {
+        return false;
+    }
+    let mut got = vec![0u8; payload.len()];
+    stream.read_exact(&mut got).is_ok() && got == payload
+}
+
 /// Polls a VLESS inbound server's `active` session count until it drops to
 /// zero (confirming active teardown at `expiresAt`), with a bounded deadline
 /// relative to `expires_wall`.
@@ -624,9 +676,17 @@ fn vless_sing_mux_udp_substream_closes_on_expires_at() {
         .expect("receive initial sing-mux udp echo before expiresAt");
     assert_eq!(&recv_buf[10..n], b"smux-udp-ok");
 
-    // Wait until server actively tears down the expired sing-mux carrier
-    // (state-driven: active == 0 avoids racing an in-flight UDP probe against
-    // outbound NAT socket teardown), then verify post-expiry datagrams do not echo.
+    // Confirm the sing-mux carrier is counted as active before waiting for
+    // active teardown at `expiresAt` (state-driven: waiting for active == 0
+    // avoids racing an in-flight UDP probe against outbound NAT socket teardown).
+    let before_snap = server
+        .control()
+        .native_vless_server_snapshot()
+        .expect("VLESS inbound snapshot must be available before expiresAt");
+    assert_eq!(
+        before_snap.active, 1,
+        "sing-mux carrier must be counted active before expiresAt: {before_snap:?}"
+    );
     wait_until_vless_active_zero(&server, expires_wall, Duration::from_secs(5));
     udp.set_read_timeout(Some(Duration::from_millis(500)))
         .expect("set post-expiry udp read timeout");
@@ -729,26 +789,15 @@ fn vless_reverse_tunnel_holds_max_user_connections_and_closes_on_expires_at() {
     // Wait for bridge reverse tunnel to connect and relay TCP through portal SOCKS5
     let mut established = false;
     for _ in 0..25 {
-        if let Ok(mut s) = TcpStream::connect((Ipv4Addr::LOCALHOST, portal_socks_port)) {
-            let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
-            if s.write_all(&[0x05, 0x01, 0x00]).is_ok() {
-                let mut m = [0u8; 2];
-                if s.read_exact(&mut m).is_ok() && m == [0x05, 0x00] {
-                    let mut req = vec![0x05, 0x01, 0x00, 0x01];
-                    req.extend_from_slice(&echo_v4.octets());
-                    req.extend_from_slice(&echo.addr.port().to_be_bytes());
-                    let _ = s.write_all(&req);
-                    let mut rep = [0u8; 10];
-                    if s.read_exact(&mut rep).is_ok() && rep[1] == 0x00 {
-                        s.write_all(b"rev-ok").unwrap();
-                        let mut got = [0u8; 6];
-                        s.read_exact(&mut got).unwrap();
-                        assert_eq!(&got, b"rev-ok");
-                        established = true;
-                        break;
-                    }
-                }
-            }
+        if probe_socks_tcp_echo(
+            portal_socks_port,
+            echo_v4,
+            echo.addr.port(),
+            b"rev-ok",
+            Duration::from_millis(800),
+        ) {
+            established = true;
+            break;
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -768,30 +817,30 @@ fn vless_reverse_tunnel_holds_max_user_connections_and_closes_on_expires_at() {
         "second VLESS session must be blocked while reverse tunnel holds maxUserConnections=1 slot, got {extra_rep:?}"
     );
 
-    // Wait until portal actively tears down the expired reverse tunnel worker,
-    // then verify portal rejects/fails new traffic after expiresAt.
-    wait_until_vless_active_zero(&portal, expires_wall, Duration::from_secs(5));
-    let mut after = TcpStream::connect((Ipv4Addr::LOCALHOST, portal_socks_port))
-        .expect("connect to portal socks after expiresAt");
-    after
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("set post-expiry socks read timeout");
-    after
-        .write_all(&[0x05, 0x01, 0x00])
-        .expect("write socks greeting");
-    let mut m = [0u8; 2];
-    after
-        .read_exact(&mut m)
-        .expect("read socks greeting reply");
-    let mut req = vec![0x05, 0x01, 0x00, 0x01];
-    req.extend_from_slice(&echo_v4.octets());
-    req.extend_from_slice(&echo.addr.port().to_be_bytes());
-    after.write_all(&req).expect("write socks connect request");
-    let mut rep = [0u8; 10];
-    let after_ok = after.read_exact(&mut rep).is_ok() && rep[1] == 0x00;
+    // Command::Reverse hands the worker off to portal_registry and returns from
+    // the VLESS inbound session handler immediately, so wait past expiresAt and
+    // poll SOCKS5 TCP relay convergence (bounded grace covers OS timer jitter
+    // such as Windows 15.6 ms clock ticks while strictly failing if the expired
+    // worker keeps relaying).
+    wait_until_wall_time(expires_wall);
+    let grace_end = expires_wall + Duration::from_secs(5);
+    let mut rejected = false;
+    while SystemTime::now() < grace_end {
+        if !probe_socks_tcp_echo(
+            portal_socks_port,
+            echo_v4,
+            echo.addr.port(),
+            b"rev-expired",
+            Duration::from_millis(800),
+        ) {
+            rejected = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
     assert!(
-        !after_ok,
-        "portal must reject/fail traffic after reverse tunnel expires at expiresAt"
+        rejected,
+        "portal must tear down expired reverse tunnel worker and reject traffic after expiresAt"
     );
 
     bridge.control().shutdown_and_wait().unwrap();

@@ -115,7 +115,7 @@ async fn silent_peer(protocol: &str, end: End) {
             assert!(done.clean(), "{protocol} {end:?} {done:?}");
             assert!(done.tasks_started > 0);
             assert_eq!(authority.snapshot().active_leases, 0);
-            drop(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, src.port())).unwrap());
+            assert!(src.port() != 0 && done.sockets_opened == 1 && done.sockets_closed == 1, "{protocol} {end:?} {done:?}");
             assert_eq!(dial().await.err().unwrap().kind, Kind::Cancelled);
             $ep.shutdown().await;
             assert_eq!($ep.transport_snapshot(), done);

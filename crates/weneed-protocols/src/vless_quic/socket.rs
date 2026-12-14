@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
@@ -27,6 +28,9 @@ use tokio::net::UdpSocket;
 #[cfg(feature = "transport-quic")]
 use weneed_config_adapter::{QuicPacketSecurity, QuicPlan};
 
+use super::drivers::SocketCloseGuard;
+#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+use super::drivers::SocketTracker;
 use crate::network_causal::{NetworkOwnerKind, NetworkTransportOperation};
 use crate::platform_network::OutboundSocket;
 use crate::{NetworkAdmissionError, NetworkAuthority, PathLease, ResolverScope};
@@ -199,8 +203,24 @@ struct SocketUdpNoise {
 }
 
 #[derive(Debug)]
+struct OwnedUdpSocket {
+    socket: OutboundSocket<UdpSocket>,
+    // Declared after `socket` so the OS UDP socket is closed before `_guard`
+    // increments `sockets_closed`.
+    _guard: Option<SocketCloseGuard>,
+}
+
+impl Deref for OwnedUdpSocket {
+    type Target = OutboundSocket<UdpSocket>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.socket
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct Socket {
-    udp: Arc<OutboundSocket<UdpSocket>>,
+    udp: Arc<OwnedUdpSocket>,
     protection: PacketProtection,
     carrier: Option<UdpClientCarrier>,
     udp_noise: Option<Mutex<SocketUdpNoise>>,
@@ -404,12 +424,13 @@ impl UdpClientCarrier {
 }
 
 impl Socket {
+    #[cfg(test)]
     pub(super) fn new(
         socket: OutboundSocket<UdpSocket>,
         protection: PacketProtection,
         carrier: Option<UdpClientCarrier>,
     ) -> Arc<Self> {
-        Self::new_with_udp_noise(socket, protection, carrier, None)
+        Self::new_with_udp_noise(socket, protection, carrier, None, None)
     }
 
     pub(super) fn new_with_udp_noise(
@@ -417,9 +438,13 @@ impl Socket {
         protection: PacketProtection,
         carrier: Option<UdpClientCarrier>,
         udp_noise: Option<crate::anti_dpi::UdpNoiseSender>,
+        guard: Option<SocketCloseGuard>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            udp: Arc::new(socket),
+            udp: Arc::new(OwnedUdpSocket {
+                socket,
+                _guard: guard,
+            }),
             protection,
             carrier,
             udp_noise: udp_noise.map(|sender| {
@@ -1001,6 +1026,7 @@ fn wrap_hopping_udp_socket(
     prepared: crate::platform_network::PreparedUdpSocket,
     authority: NetworkAuthority,
     quic: weneed_config_adapter::NativeQuicGeneralPlan,
+    guard: Option<SocketCloseGuard>,
 ) -> Result<(Arc<dyn AsyncUdpSocket>, PathLease), crate::PlatformNetworkError> {
     let (udp, lease, udp_noise, _) = prepared.register()?.into_parts_with_sync_udp_noise();
     let carrier = UdpClientCarrier::new_hopping(authority, lease.clone(), None, true);
@@ -1009,6 +1035,7 @@ fn wrap_hopping_udp_socket(
         PacketProtection::unwrapped(),
         Some(carrier),
         udp_noise,
+        guard,
     );
     Ok((wrap_abstract_udp_socket(wrapped, quic), lease))
 }
@@ -1023,7 +1050,17 @@ pub fn wrap_hysteria2_udp_socket(
     authority: NetworkAuthority,
     quic: weneed_config_adapter::NativeQuicGeneralPlan,
 ) -> Result<(Arc<dyn AsyncUdpSocket>, PathLease), crate::PlatformNetworkError> {
-    wrap_hopping_udp_socket(prepared, authority, quic)
+    wrap_hopping_udp_socket(prepared, authority, quic, None)
+}
+
+#[cfg(feature = "transport-hysteria2")]
+pub(crate) fn wrap_hysteria2_udp_socket_tracked(
+    prepared: crate::platform_network::PreparedUdpSocket,
+    authority: NetworkAuthority,
+    quic: weneed_config_adapter::NativeQuicGeneralPlan,
+    tracker: &SocketTracker,
+) -> Result<(Arc<dyn AsyncUdpSocket>, PathLease), crate::PlatformNetworkError> {
+    wrap_hopping_udp_socket(prepared, authority, quic, Some(tracker.guard()))
 }
 
 /// Wraps a prepared platform UDP socket for TUIC QUIC hopping and UDP noise emission.
@@ -1036,7 +1073,17 @@ pub fn wrap_tuic_udp_socket(
     authority: NetworkAuthority,
     quic: weneed_config_adapter::NativeQuicGeneralPlan,
 ) -> Result<(Arc<dyn AsyncUdpSocket>, PathLease), crate::PlatformNetworkError> {
-    wrap_hopping_udp_socket(prepared, authority, quic)
+    wrap_hopping_udp_socket(prepared, authority, quic, None)
+}
+
+#[cfg(feature = "transport-tuic")]
+pub(crate) fn wrap_tuic_udp_socket_tracked(
+    prepared: crate::platform_network::PreparedUdpSocket,
+    authority: NetworkAuthority,
+    quic: weneed_config_adapter::NativeQuicGeneralPlan,
+    tracker: &SocketTracker,
+) -> Result<(Arc<dyn AsyncUdpSocket>, PathLease), crate::PlatformNetworkError> {
+    wrap_hopping_udp_socket(prepared, authority, quic, Some(tracker.guard()))
 }
 
 #[cfg(feature = "transport-xhttp-h3")]
@@ -1050,7 +1097,7 @@ fn shared_peer_error(error: &io::Error) -> bool {
 type WritableFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>;
 
 struct Writable {
-    socket: Arc<OutboundSocket<UdpSocket>>,
+    socket: Arc<OwnedUdpSocket>,
     future: Option<WritableFuture>,
 }
 
@@ -1303,6 +1350,7 @@ mod tests {
             PacketProtection::unwrapped(),
             Some(carrier),
             udp_noise,
+            None,
         );
         sock.udp.writable().await.unwrap();
         sock
@@ -1444,6 +1492,7 @@ mod tests {
                     PacketProtection::unwrapped(),
                     Some(UdpClientCarrier::new_hopping(auth, lease, None, true)),
                     noise,
+                    None,
                 );
                 Ok(sock)
             })

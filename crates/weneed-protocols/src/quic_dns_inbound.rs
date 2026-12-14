@@ -828,11 +828,8 @@ impl QuicDnsConfig {
         });
         let drivers = crate::vless_quic::ListenerDrivers::new();
         let endpoint = if let Some(cache) = ech_cache {
-            let base_sock = if !self.quic.gso || !self.quic.ecn {
-                crate::vless_quic::socket::wrap_std_udp_socket(socket, self.quic)?
-            } else {
-                quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket)?
-            };
+            let tracked = quinn::Runtime::wrap_udp_socket(&*drivers.runtime(), socket)?;
+            let base_sock = crate::vless_quic::socket::wrap_abstract_udp_socket(tracked, self.quic);
             let peek_sock = QuicEchPeekUdpSocket::wrap(base_sock, cache);
             quinn::Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),
@@ -841,7 +838,8 @@ impl QuicDnsConfig {
                 drivers.runtime(),
             )?
         } else if !self.quic.gso || !self.quic.ecn {
-            let wrapped = crate::vless_quic::socket::wrap_std_udp_socket(socket, self.quic)?;
+            let tracked = quinn::Runtime::wrap_udp_socket(&*drivers.runtime(), socket)?;
+            let wrapped = crate::vless_quic::socket::wrap_abstract_udp_socket(tracked, self.quic);
             quinn::Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),
                 Some(server),
@@ -1968,7 +1966,9 @@ mod quic_dns_edge_tests {
             .expect("DoQ listener shutdown timed out")
             .expect("DoQ listener task panicked")
             .expect("DoQ listener shutdown failed");
-        drop(std::net::UdpSocket::bind(srv_addr).expect("DoQ listener retained its UDP port"));
+        // ListenerDrivers::finish() verified clean driver drain and OS UDP
+        // socket closure (`sockets_opened == sockets_closed`) without racing
+        // parallel tests over ephemeral port re-binding.
     }
 
     #[tokio::test(flavor = "current_thread")]

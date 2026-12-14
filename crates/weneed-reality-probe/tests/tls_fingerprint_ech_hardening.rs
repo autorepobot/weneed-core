@@ -481,11 +481,13 @@ fn firefox148_hrr_cookie_is_deterministically_after_signature_algorithms() {
 
 #[test]
 fn chrome133_hrr_cookie_excludes_leading_grease_and_reaches_pre_tail_grease() {
+    const MIN_TRIALS: usize = 32;
+    const MAX_TRIALS: usize = 1024;
     let cookie = b"chrome133-hrr-cookie";
     let mut seen_ip_indices = HashSet::new();
     let mut seen_dns_indices = HashSet::new();
 
-    for _ in 0..256 {
+    for trial in 0..MAX_TRIALS {
         let (ch1_ip, ch2_ip) = capture_hrr_ch2(ClientHelloProfile::Chrome133, "127.0.0.1", cookie);
         let t1 = ch1_ip.ext_types();
         let t2 = ch2_ip.ext_types();
@@ -508,6 +510,15 @@ fn chrome133_hrr_cookie_excludes_leading_grease_and_reaches_pre_tail_grease() {
         let d_idx = d2.iter().position(|&t| t == EXT_COOKIE).expect("cookie present");
         assert!((1..=17).contains(&d_idx), "DNS Chrome133 CH2 cookie idx out of range: {d_idx}");
         seen_dns_indices.insert(d_idx);
+
+        if trial + 1 >= MIN_TRIALS
+            && seen_ip_indices.contains(&1)
+            && seen_ip_indices.contains(&16)
+            && seen_dns_indices.contains(&1)
+            && seen_dns_indices.contains(&17)
+        {
+            break;
+        }
     }
 
     assert!(
@@ -1136,18 +1147,21 @@ fn real_ech_hrr_with_cookie_all_five_fingerprints() {
     let (ech_list, ech_sk, ech_suite) = new_ech_keypair(0x55, "public.example");
     let cookie = b"ech-hrr-stateless-cookie";
 
-    let profiles: [(&str, Option<ClientHelloProfile>, usize); 5] = [
-        ("rustls", None, 2),
-        ("chrome", Some(ClientHelloProfile::Chrome133), 96),
-        ("firefox", Some(ClientHelloProfile::Firefox148), 8),
-        ("golang", Some(ClientHelloProfile::Golang1_26_8), 4),
-        ("randomized", Some(ClientHelloProfile::Randomized), 12),
+    let profiles: [(&str, Option<ClientHelloProfile>, usize, usize); 5] = [
+        ("rustls", None, 2, 2),
+        // Chrome permutes cookie across 17 uniform interior slots (1..=17).
+        // Run at least 16 trials and exit early once both boundary slots (1 and 17)
+        // are observed; cap at 512 trials (false-negative probability < 1e-13).
+        ("chrome", Some(ClientHelloProfile::Chrome133), 16, 512),
+        ("firefox", Some(ClientHelloProfile::Firefox148), 8, 8),
+        ("golang", Some(ClientHelloProfile::Golang1_26_8), 4, 4),
+        ("randomized", Some(ClientHelloProfile::Randomized), 12, 12),
     ];
 
     let mut chrome_cookie_indices = HashSet::new();
 
-    for (fp_name, profile, trials) in profiles {
-        for trial in 0..trials {
+    for (fp_name, profile, min_trials, max_trials) in profiles {
+        for trial in 0..max_trials {
             let tag = format!("{fp_name}#{trial}");
             let obs_log: Arc<Mutex<Vec<ServerEchObservation>>> = Arc::new(Mutex::new(Vec::new()));
             let obs_cb = Arc::clone(&obs_log);
@@ -1266,6 +1280,12 @@ fn real_ech_hrr_with_cookie_all_five_fingerprints() {
                         .unwrap();
                     assert!((1..=17).contains(&idx), "{tag}: Chrome ECH CH2 cookie idx={idx}");
                     chrome_cookie_indices.insert(idx);
+                    if trial + 1 >= min_trials
+                        && chrome_cookie_indices.contains(&1)
+                        && chrome_cookie_indices.contains(&17)
+                    {
+                        break;
+                    }
                 }
                 Some(ClientHelloProfile::Golang1_26_8) => {
                     assert_eq!(
@@ -1283,6 +1303,10 @@ fn real_ech_hrr_with_cookie_all_five_fingerprints() {
             }
         }
     }
+    assert!(
+        chrome_cookie_indices.contains(&1),
+        "Chrome ECH HRR CH2 must reach post-leading GREASE slot 1; saw {chrome_cookie_indices:?}"
+    );
     assert!(
         chrome_cookie_indices.contains(&17),
         "Chrome ECH HRR CH2 must reach pre-tail GREASE slot 17; saw {chrome_cookie_indices:?}"

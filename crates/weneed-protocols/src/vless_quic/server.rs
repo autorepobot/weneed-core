@@ -16,7 +16,7 @@ use super::{
     HANDSHAKE_TIMEOUT, Stream,
     client::ConnectionGuard,
     drivers::{Counters, Tasks},
-    socket::{Socket, wrap_std_udp_socket},
+    socket::Socket,
     transport_config_with_quic_plan,
 };
 pub use super::socket::PacketProtection;
@@ -403,15 +403,20 @@ fn build_server_endpoint(
     let mut sock: Arc<dyn quinn::AsyncUdpSocket> = if protection.is_enabled() {
         let socket = tokio::net::UdpSocket::from_std(listener)?;
         super::socket::wrap_abstract_udp_socket(
-            Socket::new(
+            Socket::new_with_udp_noise(
                 crate::platform_network::OutboundSocket::new(socket, None),
                 protection,
                 None,
+                None,
+                Some(drivers.socket_tracker().guard()),
             ),
             quic,
         )
     } else if !quic.gso || !quic.ecn {
-        wrap_std_udp_socket(listener, quic)?
+        super::socket::wrap_abstract_udp_socket(
+            quinn::Runtime::wrap_udp_socket(&**drivers, listener)?,
+            quic,
+        )
     } else {
         quinn::Runtime::wrap_udp_socket(&**drivers, listener)?
     };

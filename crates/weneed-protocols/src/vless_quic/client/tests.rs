@@ -433,8 +433,10 @@ async fn window_budget_outlives_the_parent_until_driver_completion() {
         assert_eq!(registry.memory_budget.used_bytes(), 0);
         registry.shutdown(DRAIN).await;
         assert_eq!(registry.memory_budget.used_bytes(), 0);
-        assert!(registry.snapshot().clean());
-        drop(UdpSocket::bind((HOST, port)).unwrap());
+        let terminal = registry.snapshot();
+        assert!(terminal.clean(), "{terminal:?}");
+        assert_eq!(terminal.sockets_opened, 1, "{terminal:?}");
+        assert_eq!(terminal.sockets_closed, 1, "{terminal:?}");
         drop(peer);
         server_tasks
             .close_endpoint(
@@ -445,6 +447,10 @@ async fn window_budget_outlives_the_parent_until_driver_completion() {
                 std::future::pending(),
             )
             .await;
+        let server_terminal = server_tasks.counters.snapshot();
+        assert!(server_terminal.clean(), "{server_terminal:?}");
+        assert_eq!(server_terminal.sockets_opened, 1, "{server_terminal:?}");
+        assert_eq!(server_terminal.sockets_closed, 1, "{server_terminal:?}");
     })
     .await
     .unwrap();
@@ -658,7 +664,6 @@ async fn exercise_reconnect(slots: usize, windows: u64) {
         let cancel = CancellationToken::new();
         let remote = endpoint.local_addr().unwrap();
         let mut times = Vec::new();
-        let mut ports = std::collections::BTreeSet::new();
         for sequence in 0..12u8 {
             let dial = Dial {
                 platform: &platform,
@@ -698,7 +703,7 @@ async fn exercise_reconnect(slots: usize, windows: u64) {
             assert!(snapshot.connections <= slots);
             assert!(registry.memory_budget.used_bytes() <= budget);
             assert_eq!(snapshot.connections_established, usize::from(sequence) + 1);
-            ports.insert(u16::try_from(snapshot.last_local_port).unwrap());
+            assert_ne!(snapshot.last_local_port, 0);
             let Stream {
                 _reservation: active,
                 ..
@@ -727,9 +732,8 @@ async fn exercise_reconnect(slots: usize, windows: u64) {
         assert_eq!(registry.memory_budget.used_bytes(), 0);
         assert_eq!(registry.capacity.available_permits(), slots);
         assert_eq!(registry.live_capacity.available_permits(), slots);
-        for port in ports {
-            drop(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap());
-        }
+        assert_eq!(terminal.sockets_opened, 12, "{terminal:?}");
+        assert_eq!(terminal.sockets_closed, 12, "{terminal:?}");
         tasks
             .close_endpoint(
                 endpoint,
@@ -739,6 +743,10 @@ async fn exercise_reconnect(slots: usize, windows: u64) {
                 std::future::pending(),
             )
             .await;
+        let server_terminal = tasks.counters.snapshot();
+        assert!(server_terminal.clean(), "{server_terminal:?}");
+        assert_eq!(server_terminal.sockets_opened, 1, "{server_terminal:?}");
+        assert_eq!(server_terminal.sockets_closed, 1, "{server_terminal:?}");
         eprintln!("Reconnect through first echo in microseconds {times:?}");
     })
     .await
@@ -817,7 +825,9 @@ async fn auxiliary_cleanup_covers_rejected_publication_and_active_stop() {
         assert_eq!(done.connections_established, usize::from(!reject));
         assert!(observed.upgrade().is_none());
         assert_eq!(authority.snapshot().active_leases, 0);
-        drop(UdpSocket::bind(rx.await.unwrap()).unwrap());
+        assert_ne!(rx.await.expect("socket local addr").port(), 0);
+        assert_eq!(done.sockets_opened, 1, "{done:?}");
+        assert_eq!(done.sockets_closed, 1, "{done:?}");
         drop(peer);
     }
     tasks
@@ -1129,13 +1139,9 @@ async fn lifecycle_idle_retirement_respects_quinn_close_then_redial_is_clean() {
         let terminal = registry.snapshot();
         assert!(terminal.clean(), "{terminal:?}");
         assert_eq!(terminal.forced_drains, 0);
-        drop(
-            UdpSocket::bind((
-                Ipv4Addr::UNSPECIFIED,
-                u16::try_from(terminal.last_local_port).unwrap(),
-            ))
-            .unwrap(),
-        );
+        assert_ne!(terminal.last_local_port, 0);
+        assert_eq!(terminal.sockets_opened, 2, "{terminal:?}");
+        assert_eq!(terminal.sockets_closed, 2, "{terminal:?}");
         tasks
             .close_endpoint(
                 endpoint,
@@ -1145,6 +1151,10 @@ async fn lifecycle_idle_retirement_respects_quinn_close_then_redial_is_clean() {
                 std::future::pending(),
             )
             .await;
+        let server_terminal = tasks.counters.snapshot();
+        assert!(server_terminal.clean(), "{server_terminal:?}");
+        assert_eq!(server_terminal.sockets_opened, 1, "{server_terminal:?}");
+        assert_eq!(server_terminal.sockets_closed, 1, "{server_terminal:?}");
     })
     .await
     .unwrap();
@@ -1213,19 +1223,26 @@ async fn quic_new_scope_uses_new_protected_parent_and_revocation_releases_old_so
         drop(first);
         drop(old_peer);
         drop(upstream);
-        while registry.snapshot().connections != 1 {
+        while {
+            let snap = registry.snapshot();
+            snap.connections != 1 || snap.sockets_closed != 1
+        } {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        drop(UdpSocket::bind(old_address).unwrap());
+        let after_revoke = registry.snapshot();
+        assert_eq!(after_revoke.sockets_opened, 2, "{after_revoke:?}");
+        assert_eq!(after_revoke.sockets_closed, 1, "{after_revoke:?}");
         exchange(&mut second.stream, &mut new_peer).await;
 
         authority.stop();
         drop(second);
         registry.shutdown(DRAIN).await;
-        assert!(registry.snapshot().clean(), "{:?}", registry.snapshot());
-        assert_eq!(registry.snapshot().workers_joined, 2);
+        let terminal = registry.snapshot();
+        assert!(terminal.clean(), "{terminal:?}");
+        assert_eq!(terminal.workers_joined, 2);
+        assert_eq!(terminal.sockets_opened, 2, "{terminal:?}");
+        assert_eq!(terminal.sockets_closed, 2, "{terminal:?}");
         assert_eq!(authority.snapshot().active_leases, 0);
-        drop(UdpSocket::bind(next_address).unwrap());
         drop(new_peer);
         drop(next_upstream);
         server_tasks
@@ -1237,8 +1254,10 @@ async fn quic_new_scope_uses_new_protected_parent_and_revocation_releases_old_so
                 std::future::pending(),
             )
             .await;
-        assert!(server_tasks.counters.snapshot().clean());
-        drop(UdpSocket::bind(listener_addr).unwrap());
+        let server_terminal = server_tasks.counters.snapshot();
+        assert!(server_terminal.clean(), "{server_terminal:?}");
+        assert_eq!(server_terminal.sockets_opened, 1, "{server_terminal:?}");
+        assert_eq!(server_terminal.sockets_closed, 1, "{server_terminal:?}");
     })
     .await
     .unwrap();
@@ -1435,10 +1454,11 @@ async fn quic_reports_late_protect_and_joins_it_before_stop_returns() {
         assert_eq!(terminal.connections_established, 1);
         assert_eq!(terminal.last_local_port, usize::from(local.port()));
         assert_eq!(platform.report().sockets_bound(), 1);
+        assert_eq!(terminal.sockets_opened, 1, "{terminal:?}");
+        assert_eq!(terminal.sockets_closed, 1, "{terminal:?}");
         assert_eq!(platform.network_authority().snapshot().active_leases, 0);
         assert_eq!(pending.await.err().unwrap().kind, Kind::Cancelled);
-        drop(UdpSocket::bind(local).expect("the first QUIC carrier port was released"));
-        println!("QUIC preparation exceeded the stop budget, joined after release, late bind fenced and prior UDP port rebound");
+        println!("QUIC preparation exceeded the stop budget, joined after release, late bind fenced and prior UDP socket closed");
         drop(peer);
         drop(upstream);
         server_tasks.close_endpoint(endpoint, 0, Instant::now() + BOUND, true, std::future::pending()).await;

@@ -920,15 +920,16 @@ impl ClientRegistry {
             UdpClientCarrier::new(dial.remote, authority, lease.clone(), dial.scope),
             udp_noise,
         );
+        let drivers = Arc::new(Tasks::new(Arc::clone(&self.tasks.counters)));
         let socket = Socket::new_with_udp_noise(
             socket,
             client.protection.clone(),
             Some(carrier),
             sock_noise,
+            Some(drivers.socket_tracker().guard()),
         );
         let abstract_socket =
             super::socket::wrap_abstract_udp_socket(socket.clone(), client.quic_general);
-        let drivers = Arc::new(Tasks::new(Arc::clone(&self.tasks.counters)));
         let endpoint_config = if client.config.is_chrome_parrot() {
             quinn::EndpointConfig::chrome_parrot()
         } else {
@@ -971,8 +972,10 @@ impl ClientRegistry {
         } else {
             abstract_socket
         };
-        let wrapped = super::socket::wrap_abstract_udp_socket(abstract_socket, client.quic_general);
         let drivers = Arc::new(Tasks::new(Arc::clone(&self.tasks.counters)));
+        let wrapped = drivers.socket_tracker().track_udp_socket(
+            super::socket::wrap_abstract_udp_socket(abstract_socket, client.quic_general),
+        );
         let endpoint_config = if client.config.is_chrome_parrot() {
             quinn::EndpointConfig::chrome_parrot()
         } else {
@@ -1023,11 +1026,14 @@ impl ClientRegistry {
             .port();
         let authority = dial.platform.network_authority().clone();
         let carrier = UdpClientCarrier::new_hopping(authority.clone(), lease.clone(), dial.scope, false);
+        let drivers = Arc::new(Tasks::new(Arc::clone(&self.tasks.counters)));
+        let tracker = drivers.socket_tracker();
         let initial_sock = Socket::new_with_udp_noise(
             udp,
             client.protection.clone(),
             Some(carrier),
             udp_noise,
+            Some(tracker.guard()),
         );
         let initial_abstract =
             super::socket::wrap_abstract_udp_socket(initial_sock.clone(), client.quic_general);
@@ -1042,6 +1048,7 @@ impl ClientRegistry {
             let platform = platform.clone();
             let protection = protection.clone();
             let authority = authority.clone();
+            let tracker = tracker.clone();
             Box::pin(async move {
                 let Some(queue) = queue_weak.upgrade() else {
                     return Err(io::Error::other("hopping socket queue dropped"));
@@ -1068,7 +1075,13 @@ impl ClientRegistry {
                     .map_err(io::Error::other)?
                     .into_parts_with_sync_udp_noise();
                 let carrier = UdpClientCarrier::new_hopping(authority, lease, None, true);
-                let sock = Socket::new_with_udp_noise(udp, protection, Some(carrier), udp_noise);
+                let sock = Socket::new_with_udp_noise(
+                    udp,
+                    protection,
+                    Some(carrier),
+                    udp_noise,
+                    Some(tracker.guard()),
+                );
                 Ok(super::socket::wrap_abstract_udp_socket(sock, quic_general))
             })
         });
@@ -1080,7 +1093,6 @@ impl ClientRegistry {
             hopping.clone(),
             dialer,
         );
-        let drivers = Arc::new(Tasks::new(Arc::clone(&self.tasks.counters)));
         let endpoint_config = if client.config.is_chrome_parrot() {
             quinn::EndpointConfig::chrome_parrot()
         } else {
