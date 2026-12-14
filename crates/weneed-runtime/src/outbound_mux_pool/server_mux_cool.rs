@@ -446,7 +446,7 @@ fn spawn_xudp_global_task(args: XudpTaskArgs) -> JoinHandle<()> {
             admitted_policy,
             udp_session_permit,
         } = args;
-        let _keep_permit = permit;
+        let keep_permit = permit;
         let policy_guard = admitted_policy;
         let policy_watch = policy_guard.as_ref().map(AdmittedPolicySession::watch);
         let (pool, mut reply_rx) = build_mux_udp_nat_pool(
@@ -497,12 +497,18 @@ fn spawn_xudp_global_task(args: XudpTaskArgs) -> JoinHandle<()> {
         }
         session_cancel.cancel();
         pool.close().await;
-        let mut sessions = xudp_table(&sub_ctx.xudp_global).sessions.lock().await;
-        if sessions
-            .get(&key)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &shared))
+        // Release policy/stream permits before sending the End frame so a
+        // client waiting on End sees the slot already freed.
+        drop(policy_guard);
+        drop(keep_permit);
         {
-            sessions.remove(&key);
+            let mut sessions = xudp_table(&sub_ctx.xudp_global).sessions.lock().await;
+            if sessions
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &shared))
+            {
+                sessions.remove(&key);
+            }
         }
         let (cur_sid, cur_tx) = {
             let g = shared.downlink.lock().await;
@@ -647,7 +653,7 @@ fn open_local_udp_substream(
     let sub_cancel = state.cancellation.clone();
     let sub_ctx = state.ctx.clone();
     state.sub_tasks.spawn(async move {
-        let _keep_permit = permit;
+        let keep_permit = permit;
         let policy_guard = admitted_policy;
         let policy_watch = policy_guard.as_ref().map(AdmittedPolicySession::watch);
         let session_cancel = CancellationToken::new();
@@ -696,6 +702,10 @@ fn open_local_udp_substream(
         }
         session_cancel.cancel();
         pool.close().await;
+        // Release policy/stream permits before sending the End frame so a
+        // client waiting on End sees the slot already freed.
+        drop(policy_guard);
+        drop(keep_permit);
         let _ = w_tx.try_send(mux_end_msg(sid));
     });
 }

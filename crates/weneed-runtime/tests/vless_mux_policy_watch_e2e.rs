@@ -34,14 +34,18 @@ const TEST_UUID_BYTES: [u8; 16] = [
     0x11,
 ];
 
-fn rfc3339_utc_after(offset_secs: u64) -> String {
-    let secs = SystemTime::now()
+/// Formats a whole-second UTC RFC3339 timestamp guaranteed to be at least
+/// `min_offset_secs` in the future (rounding up past the current fractional
+/// second so sub-second truncation never collapses the window).
+fn expires_at_after(min_offset_secs: u64) -> (String, SystemTime) {
+    let target_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .expect("system clock must be after UNIX_EPOCH")
         .as_secs()
-        + offset_secs;
-    let days = i64::try_from(secs / 86_400).unwrap();
-    let rem = secs % 86_400;
+        + min_offset_secs
+        + 1;
+    let days = i64::try_from(target_secs / 86_400).expect("UTC day count fits in i64");
+    let rem = target_secs % 86_400;
     let hour = rem / 3600;
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
@@ -56,7 +60,31 @@ fn rfc3339_utc_after(offset_secs: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+    (
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z"),
+        UNIX_EPOCH + Duration::from_secs(target_secs),
+    )
+}
+
+/// Polls a VLESS inbound server's `active` session count until it drops to
+/// zero (confirming active teardown at `expiresAt`), with a bounded deadline
+/// relative to `expires_wall`.
+fn wait_until_vless_active_zero(core: &CoreInstance, expires_wall: SystemTime, grace: Duration) {
+    let control = core.control();
+    let grace_end = expires_wall + grace;
+    loop {
+        let snap = control
+            .native_vless_server_snapshot()
+            .expect("VLESS inbound snapshot must be available");
+        if snap.active == 0 && SystemTime::now() >= expires_wall {
+            return;
+        }
+        assert!(
+            SystemTime::now() < grace_end,
+            "VLESS inbound active sessions did not drop to 0 after expiresAt: {snap:?}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn test_policy() -> CoreHostPolicy {
@@ -301,7 +329,7 @@ fn read_mux_cool_frame(stream: &mut TcpStream) -> std::io::Result<(u16, u8, Opti
 fn vless_native_and_packet_addr_udp_enforce_expires_at_and_evict_oldest() {
     let echo = UdpEchoServer::start();
     let vless_port = free_tcp_port();
-    let expires_at = rfc3339_utc_after(2);
+    let (expires_at, _expires_wall) = expires_at_after(4);
 
     // 1. Test `expiresAt` on BOTH native VLESS UDP and `packetAddr` VLESS UDP
     let cfg_exp = json!({
@@ -355,11 +383,11 @@ fn vless_native_and_packet_addr_udp_enforce_expires_at_and_evict_oldest() {
 
     // Both active VLESS UDP sessions must actively close once `expiresAt` passes!
     assert!(
-        wait_for_tcp_eof(&mut native_client, Duration::from_secs(5)),
+        wait_for_tcp_eof(&mut native_client, Duration::from_secs(10)),
         "active VLESS native UDP session must actively close when expiresAt is reached"
     );
     assert!(
-        wait_for_tcp_eof(&mut pa_client, Duration::from_secs(5)),
+        wait_for_tcp_eof(&mut pa_client, Duration::from_secs(10)),
         "active VLESS packetAddr UDP session must actively close when expiresAt is reached"
     );
     core.control().shutdown_and_wait().unwrap();
@@ -429,7 +457,7 @@ fn vless_mux_cool_udp_and_xudp_substreams_enforce_max_conns_and_expires_at() {
         panic!("expected ipv4");
     };
     let vless_port = free_tcp_port();
-    let expires_at = rfc3339_utc_after(3);
+    let (expires_at, _expires_wall) = expires_at_after(5);
 
     // The outer VLESS Command::Mux carrier does not occupy a
     // maxUserConnections slot; only inner logical substreams count. With maxUserConnections=1:
@@ -487,28 +515,27 @@ fn vless_mux_cool_udp_and_xudp_substreams_enforce_max_conns_and_expires_at() {
         "2nd concurrent Mux.Cool UDP/XUDP substream must be rejected with MuxStatus::End under maxUserConnections=1"
     );
 
-    // End substream 1 -> releases its policy slot -> XUDP substream 3 now succeeds!
-    client.write_all(&encode_mux_cool_end(1)).unwrap();
-    client.flush().unwrap();
-    // Drain End ack if server echoes End for sid 1, then open sid 3 (XUDP)
-    thread::sleep(Duration::from_millis(80));
+    // End substream 1 -> wait explicitly for server's End ack (which is sent
+    // after the policy slot is released) -> XUDP substream 3 now succeeds!
+    client.write_all(&encode_mux_cool_end(1)).expect("write mux End for sid 1");
+    client.flush().expect("flush mux End for sid 1");
+    let (end_sid, end_status, _) =
+        read_mux_cool_frame(&mut client).expect("read mux End ack for sid 1");
+    assert_eq!(end_sid, 1, "expected End ack for sid 1");
+    assert_eq!(end_status, 0x03, "expected MuxStatus::End for sid 1");
+
     let f3 = encode_mux_cool_udp_new(3, echo_v4, echo.port, Some([9u8; 8]), b"xudp3");
-    client.write_all(&f3).unwrap();
-    client.flush().unwrap();
-    loop {
-        let (sid, status, payload) = read_mux_cool_frame(&mut client).unwrap();
-        if sid == 1 && status == 0x03 {
-            continue;
-        }
-        assert_eq!(sid, 3);
-        assert_eq!(status, 0x02, "XUDP substream 3 must succeed after sid 1 freed slot");
-        assert_eq!(payload.as_deref(), Some(b"xudp3".as_slice()));
-        break;
-    }
+    client.write_all(&f3).expect("write mux New for sid 3");
+    client.flush().expect("flush mux New for sid 3");
+    let (sid, status, payload) =
+        read_mux_cool_frame(&mut client).expect("read mux Keep reply for sid 3");
+    assert_eq!(sid, 3);
+    assert_eq!(status, 0x02, "XUDP substream 3 must succeed after sid 1 freed slot");
+    assert_eq!(payload.as_deref(), Some(b"xudp3".as_slice()));
 
     // Now wait until past `expiresAt`: outer VLESS Mux carrier & active XUDP substream must actively close!
     assert!(
-        wait_for_tcp_eof(&mut client, Duration::from_secs(6)),
+        wait_for_tcp_eof(&mut client, Duration::from_secs(10)),
         "active VLESS Command::Mux carrier + XUDP substream must actively close at expiresAt"
     );
     core.control().shutdown_and_wait().unwrap();
@@ -519,7 +546,7 @@ fn vless_sing_mux_udp_substream_closes_on_expires_at() {
     let echo = UdpEchoServer::start();
     let vless_port = free_tcp_port();
     let socks_port = free_tcp_port();
-    let expires_at = rfc3339_utc_after(2);
+    let (expires_at, expires_wall) = expires_at_after(5);
 
     let server_cfg = json!({
         "inbound": [{
@@ -580,8 +607,9 @@ fn vless_sing_mux_udp_substream_closes_on_expires_at() {
         u16::from_be_bytes([rep[8], rep[9]]),
     );
 
-    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind udp client");
+    udp.set_read_timeout(Some(Duration::from_secs(4)))
+        .expect("set initial udp read timeout");
     let IpAddr::V4(echo_v4) = echo.addr().ip() else {
         panic!("expected ipv4");
     };
@@ -589,16 +617,21 @@ fn vless_sing_mux_udp_substream_closes_on_expires_at() {
     dgram.extend_from_slice(&echo_v4.octets());
     dgram.extend_from_slice(&echo.port.to_be_bytes());
     dgram.extend_from_slice(b"smux-udp-ok");
-    udp.send_to(&dgram, relay_addr).unwrap();
+    udp.send_to(&dgram, relay_addr).expect("send initial sing-mux udp datagram");
     let mut recv_buf = [0u8; 256];
-    let (n, _) = udp.recv_from(&mut recv_buf).unwrap();
+    let (n, _) = udp
+        .recv_from(&mut recv_buf)
+        .expect("receive initial sing-mux udp echo before expiresAt");
     assert_eq!(&recv_buf[10..n], b"smux-udp-ok");
 
-    // Wait past expiresAt; server actively tears down sing-mux carrier & UDP substream, so new datagrams stop echoing
-    thread::sleep(Duration::from_millis(2600));
+    // Wait until server actively tears down the expired sing-mux carrier
+    // (state-driven: active == 0 avoids racing an in-flight UDP probe against
+    // outbound NAT socket teardown), then verify post-expiry datagrams do not echo.
+    wait_until_vless_active_zero(&server, expires_wall, Duration::from_secs(5));
     udp.set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
-    udp.send_to(&dgram, relay_addr).unwrap();
+        .expect("set post-expiry udp read timeout");
+    udp.send_to(&dgram, relay_addr)
+        .expect("send post-expiry sing-mux probe");
     let after = udp.recv_from(&mut recv_buf);
     assert!(
         after.is_err(),
@@ -619,7 +652,7 @@ fn vless_reverse_tunnel_holds_max_user_connections_and_closes_on_expires_at() {
     let echo = TcpEchoServer::start();
     let portal_vless_port = free_tcp_port();
     let portal_socks_port = free_tcp_port();
-    let expires_at = rfc3339_utc_after(3);
+    let (expires_at, expires_wall) = expires_at_after(5);
 
     // Portal enforces maxUserConnections: 1 AND expiresAt on the reverse tunnel user!
     let portal_cfg = json!({
@@ -735,19 +768,25 @@ fn vless_reverse_tunnel_holds_max_user_connections_and_closes_on_expires_at() {
         "second VLESS session must be blocked while reverse tunnel holds maxUserConnections=1 slot, got {extra_rep:?}"
     );
 
-    // Wait past expiresAt: reverse tunnel must be actively closed and stop accepting/relaying traffic!
-    thread::sleep(Duration::from_millis(3200));
-    let mut after = TcpStream::connect((Ipv4Addr::LOCALHOST, portal_socks_port)).unwrap();
+    // Wait until portal actively tears down the expired reverse tunnel worker,
+    // then verify portal rejects/fails new traffic after expiresAt.
+    wait_until_vless_active_zero(&portal, expires_wall, Duration::from_secs(5));
+    let mut after = TcpStream::connect((Ipv4Addr::LOCALHOST, portal_socks_port))
+        .expect("connect to portal socks after expiresAt");
     after
         .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    after.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        .expect("set post-expiry socks read timeout");
+    after
+        .write_all(&[0x05, 0x01, 0x00])
+        .expect("write socks greeting");
     let mut m = [0u8; 2];
-    after.read_exact(&mut m).unwrap();
+    after
+        .read_exact(&mut m)
+        .expect("read socks greeting reply");
     let mut req = vec![0x05, 0x01, 0x00, 0x01];
     req.extend_from_slice(&echo_v4.octets());
     req.extend_from_slice(&echo.addr.port().to_be_bytes());
-    after.write_all(&req).unwrap();
+    after.write_all(&req).expect("write socks connect request");
     let mut rep = [0u8; 10];
     let after_ok = after.read_exact(&mut rep).is_ok() && rep[1] == 0x00;
     assert!(
