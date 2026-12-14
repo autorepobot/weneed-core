@@ -17,7 +17,7 @@ const RETIRE_BUDGET: Duration = Duration::from_secs(10);
 // Only extend autonomous cleanup when Quinn has actually armed a long
 // timer. Shared endpoints and explicit stops retain the normal budget.
 const MAX_TIMED_RETIRE: Duration = Duration::from_secs(15);
-const TIMER_SLACK: Duration = Duration::from_millis(250);
+const TIMER_SLACK: Duration = Duration::from_secs(1);
 const JOIN_RESERVE: Duration = Duration::from_millis(250);
 const SUPERVISOR_RESERVE: Duration = Duration::from_millis(50);
 

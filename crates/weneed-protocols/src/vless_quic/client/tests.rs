@@ -1908,7 +1908,12 @@ async fn happy_eyeballs_memory_limit_on_staggered_probe_degrades_to_serial_and_l
         let mut established =
             established.expect("candidate 0 must survive memory-limit serial degradation");
         let mut peer0 = accept_stream(&mut established.stream, &srv0).await;
-        exchange(&mut established.stream, &mut peer0).await;
+        // Run loopback ping-pong exchanges on the now-unthrottled forwarder so RFC 9002 EWMA
+        // decays the artificially delayed Initial RTT (~500ms) back to normal loopback RTT
+        // before graceful QUIC drain.
+        for _ in 0..24 {
+            exchange(&mut established.stream, &mut peer0).await;
+        }
 
         assert_eq!(
             ep1_accepted.load(std::sync::atomic::Ordering::Acquire),
@@ -1922,8 +1927,6 @@ async fn happy_eyeballs_memory_limit_on_staggered_probe_degrades_to_serial_and_l
         );
         assert_eq!(budget.used_bytes(), cost);
 
-        proxy_stop.cancel();
-        let _ = proxy_task.await;
         drop((established, peer0, srv0));
         registry.shutdown(DRAIN).await;
         assert_eq!(budget.used_bytes(), 0);
@@ -1933,6 +1936,8 @@ async fn happy_eyeballs_memory_limit_on_staggered_probe_degrades_to_serial_and_l
         tasks0
             .close_endpoint(ep0, 0, Instant::now() + BOUND, true, std::future::pending())
             .await;
+        proxy_stop.cancel();
+        let _ = proxy_task.await;
         ep1_watcher.abort();
         let _ = ep1_watcher.await;
         tasks1.drain(Instant::now() + BOUND, true).await;
