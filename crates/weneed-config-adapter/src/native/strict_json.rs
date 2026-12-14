@@ -12,6 +12,7 @@ use crate::json::{JsonObject, field_path};
 const MAX_JSON_NESTING: u16 = 256;
 
 pub(crate) fn parse(input: &str) -> Result<(JsonObject, Option<String>), ConfigError> {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut deserializer = serde_json::Deserializer::from_str(input);
     // Native all/any nodes add both an object and an array. Count JSON
     // containers separately so 100 rule levels fit inside a bounded document.

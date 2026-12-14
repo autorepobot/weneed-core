@@ -4,7 +4,7 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
 #[cfg(feature = "transport-grpc")]
@@ -26,10 +26,9 @@ use crate::vless_raw_state::{
     VlessRawPhase as Phase, VlessRawSecurity,
 };
 use crate::xhttp_request_cancellation::XhttpRequestCancellation;
-#[cfg(all(feature = "transport-mkcp", feature = "tun-tcp"))]
-use crate::PlatformNetworkError;
 use crate::{
-    PlatformNetwork, PlatformNetworkPurpose, RealityClientDeadlineError, RealityClientRuntimeError,
+    PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose, RealityClientDeadlineError,
+    RealityClientRuntimeError,
 };
 
 use super::tls_client::{PreparedTlsClient, TlsHandshakeContext};
@@ -727,6 +726,116 @@ pub async fn connect_detour_destination_transport_with_ctx(
         RawIo::with_tcp_socket(RawIo::Plain(socket), lease, reservation),
         locked_member,
     ))
+}
+
+/// Connects to a resolved detour server target over TCP with optional TLS or
+/// REALITY security, sequentially trying RFC 8305 ordered backup IPs when local
+/// DNS resolution (`domainResolver`) produced multiple candidates.
+///
+/// Returns `(io, locked_detour_member, winning_effective_host)`.
+///
+/// # Errors
+/// Returns a [`VlessRawFailure`] if every candidate fails, is cancelled, or expires.
+pub async fn connect_detour_resolved_target_transport_with_ctx(
+    target: &crate::server_resolution::ResolvedServerTarget,
+    ctx: RawTransportDialContext<'_>,
+    reality: Option<&RealityClientConnector>,
+    tls: Option<&PreparedTlsClient>,
+) -> Result<(RawIo, usize, Host), VlessRawFailure> {
+    match target {
+        crate::server_resolution::ResolvedServerTarget::DetourDomain { domain, port, .. } => {
+            let host = Host::Domain(domain.clone());
+            let dest = weneed_routing_core::Destination::new(
+                weneed_routing_core::Network::Tcp,
+                host.clone(),
+                *port,
+            );
+            let (io, locked_member) =
+                connect_detour_destination_transport_with_ctx(dest, ctx, reality, tls).await?;
+            Ok((io, locked_member, host))
+        }
+        crate::server_resolution::ResolvedServerTarget::Socket { candidates, .. } => {
+            let (_, _, he_interleave, _) = ctx.platform.happy_eyeballs_settings();
+            let ip_strategy = ctx.platform.outbound_dial().and_then(|c| c.ip_strategy);
+            let ordered = crate::raw_native::order_socket_addrs_rfc8305(
+                candidates,
+                ip_strategy,
+                he_interleave,
+            );
+            if ordered.is_empty() {
+                return Err(VlessRawFailure::new(
+                    Phase::Connect,
+                    Kind::Io(io::ErrorKind::HostUnreachable),
+                ));
+            }
+            let total = ordered.len();
+            let mut last_err: Option<VlessRawFailure> = None;
+            for (idx, addr) in ordered.into_iter().enumerate() {
+                if ctx.cancel.is_cancelled() {
+                    return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
+                }
+                let now = Instant::now();
+                if now >= ctx.deadline {
+                    return Err(last_err.unwrap_or_else(|| {
+                        VlessRawFailure::new(Phase::Connect, Kind::Deadline)
+                    }));
+                }
+                let remaining_attempts = total.saturating_sub(idx).max(1);
+                let attempt_deadline = if remaining_attempts <= 1 {
+                    ctx.deadline
+                } else {
+                    let rem = ctx.deadline.saturating_duration_since(now);
+                    let divisor = u32::try_from(remaining_attempts).unwrap_or(u32::MAX).max(1);
+                    let slice = (rem / divisor).max(Duration::from_millis(1));
+                    now.checked_add(slice)
+                        .map_or(ctx.deadline, |t| t.min(ctx.deadline))
+                };
+                let canonical_ip = addr.ip().to_canonical();
+                let dest = weneed_routing_core::Destination::new(
+                    weneed_routing_core::Network::Tcp,
+                    Host::Ip(canonical_ip),
+                    addr.port(),
+                );
+                let attempt_ctx = RawTransportDialContext {
+                    platform: ctx.platform,
+                    scope: ctx.scope,
+                    deadline: attempt_deadline,
+                    cancel: ctx.cancel,
+                    facts: ctx.facts,
+                    counters: ctx.counters,
+                };
+                match connect_detour_destination_transport_with_ctx(
+                    dest,
+                    attempt_ctx,
+                    reality,
+                    tls,
+                )
+                .await
+                {
+                    Ok((io, locked_member)) => {
+                        return Ok((io, locked_member, Host::Ip(canonical_ip)));
+                    }
+                    Err(err) => {
+                        let is_terminal = matches!(
+                            err.kind,
+                            Kind::Cancelled
+                                | Kind::Platform(
+                                    PlatformNetworkError::Cancelled
+                                        | PlatformNetworkError::NetworkAdmission(_)
+                                )
+                        );
+                        if is_terminal {
+                            return Err(err);
+                        }
+                        last_err = Some(err);
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                VlessRawFailure::new(Phase::Connect, Kind::Io(io::ErrorKind::HostUnreachable))
+            }))
+        }
+    }
 }
 
 #[cfg(feature = "transport-mkcp")]

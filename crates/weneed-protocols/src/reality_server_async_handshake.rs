@@ -5,6 +5,7 @@
 //! sockets; only owned pure authentication/configuration/TLS state enters the
 //! fixed CPU owner. Fallback moves the original target and complete prefix.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -41,6 +42,10 @@ pub const REALITY_TARGET_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 /// dial failures, preventing DNS lookup storms when `dest` is genuinely down.
 pub const REALITY_TARGET_DNS_REQUERY_DEBOUNCE: Duration = Duration::from_secs(2);
 
+/// Upper bound on distinct IP attempts per REALITY dynamic `dest` dial so
+/// backup/dual-stack IPs and fresh DNS answers are tried without amplifying storms.
+pub const MAX_REALITY_TARGET_DIAL_ATTEMPTS: usize = 4;
+
 #[derive(Debug, Default)]
 pub struct RealityTargetDnsCache {
     resolved_at: Option<Instant>,
@@ -74,6 +79,16 @@ impl RealityTargetDnsCache {
         self.resolved_at = None;
         self.last_invalidated_at = Some(now);
         true
+    }
+
+    fn promote_addr(&mut self, winner: IpAddr) {
+        let canonical = winner.to_canonical();
+        if let Some(pos) = self.addrs.iter().position(|&ip| ip == canonical)
+            && pos > 0
+        {
+            self.addrs.remove(pos);
+            self.addrs.insert(0, canonical);
+        }
     }
 }
 
@@ -877,6 +892,207 @@ async fn connect_reality_endpoint(
     }
 }
 
+enum RealityIpDialFailure {
+    Retryable(io::Error),
+    Terminal(io::Error),
+}
+
+fn prepend_fresh_reality_candidates(
+    pending: &mut VecDeque<IpAddr>,
+    fresh_addrs: &[IpAddr],
+    tried: &[IpAddr],
+) {
+    let existing: Vec<IpAddr> = pending.drain(..).collect();
+    for ip in crate::plain_tcp::interleave_ip_families(fresh_addrs) {
+        if !tried.contains(&ip) && !pending.contains(&ip) {
+            pending.push_back(ip);
+        }
+    }
+    for ip in existing {
+        if !tried.contains(&ip) && !pending.contains(&ip) {
+            pending.push_back(ip);
+        }
+    }
+}
+
+fn reality_attempt_deadline(
+    now: Instant,
+    deadline: Instant,
+    pending: &VecDeque<IpAddr>,
+    tried: &[IpAddr],
+    reserve_requery_slot: bool,
+) -> Instant {
+    let max_more = MAX_REALITY_TARGET_DIAL_ATTEMPTS.saturating_sub(tried.len());
+    let queued_untried = pending
+        .iter()
+        .filter(|ip| !tried.contains(ip))
+        .count();
+    let mut slots = queued_untried.saturating_add(1).min(max_more).max(1);
+    if reserve_requery_slot && slots == 1 && max_more >= 2 {
+        slots = 2;
+    }
+    if slots <= 1 {
+        return deadline;
+    }
+    let rem = deadline.saturating_duration_since(now);
+    let divisor = u32::try_from(slots).unwrap_or(u32::MAX).max(1);
+    let slice = (rem / divisor).max(Duration::from_millis(1));
+    now.checked_add(slice).map_or(deadline, |t| t.min(deadline))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Shared dynamic REALITY domain failover coordinates DNS cache, debounced requery, and bounded IP attempts for both direct and detour paths"
+)]
+async fn dial_resolved_reality_domain_with_failover<DialFn, DialFut>(
+    network: &ServerNetwork,
+    host: &str,
+    domain_resolver: Option<DnsResolverId>,
+    dns_cache: &Mutex<RealityTargetDnsCache>,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+    mut dial_ip: DialFn,
+) -> io::Result<RealityTargetIo>
+where
+    DialFn: FnMut(IpAddr, Instant) -> DialFut,
+    DialFut: Future<Output = Result<RealityTargetIo, RealityIpDialFailure>>,
+{
+    let (addrs, from_cache) = resolve_cached_reality_domain(
+        network,
+        host,
+        domain_resolver,
+        dns_cache,
+        deadline,
+        cancellation,
+    )
+    .await?;
+    let mut pending: VecDeque<IpAddr> = crate::plain_tcp::interleave_ip_families(&addrs).into();
+    if pending.is_empty() {
+        return Err(io::Error::other("empty DNS answer for REALITY target"));
+    }
+
+    let mut tried: Vec<IpAddr> = Vec::with_capacity(MAX_REALITY_TARGET_DIAL_ATTEMPTS);
+    let mut requery_attempted = false;
+    let mut first_err: Option<io::Error> = None;
+
+    while tried.len() < MAX_REALITY_TARGET_DIAL_ATTEMPTS {
+        let Some(ip) = ({
+            let mut next = None;
+            while let Some(candidate) = pending.pop_front() {
+                if !tried.contains(&candidate) {
+                    next = Some(candidate);
+                    break;
+                }
+            }
+            next
+        }) else {
+            break;
+        };
+
+        let now = Instant::now();
+        if cancellation.is_cancelled() || now >= deadline {
+            break;
+        }
+        let attempt_deadline = reality_attempt_deadline(
+            now,
+            deadline,
+            &pending,
+            &tried,
+            from_cache && !requery_attempted,
+        );
+
+        match dial_ip(ip, attempt_deadline).await {
+            Ok(target_io) => {
+                if !tried.is_empty() {
+                    dns_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .promote_addr(ip);
+                }
+                return Ok(target_io);
+            }
+            Err(RealityIpDialFailure::Terminal(err)) => return Err(err),
+            Err(RealityIpDialFailure::Retryable(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                tried.push(ip);
+                if from_cache && !requery_attempted {
+                    requery_attempted = true;
+                    let should_requery = {
+                        let mut guard = dns_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.invalidate_on_dial_failure_at(
+                            Instant::now(),
+                            REALITY_TARGET_DNS_REQUERY_DEBOUNCE,
+                        )
+                    };
+                    if should_requery
+                        && !cancellation.is_cancelled()
+                        && Instant::now() < deadline
+                        && let Ok(fresh_addrs) = resolve_reality_domain_blocking(
+                            network,
+                            host,
+                            domain_resolver,
+                            deadline,
+                            cancellation,
+                        )
+                        .await
+                    {
+                        dns_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .store_at(Instant::now(), fresh_addrs.clone());
+                        prepend_fresh_reality_candidates(&mut pending, &fresh_addrs, &tried);
+                    }
+                }
+            }
+        }
+    }
+
+    Err(first_err.unwrap_or_else(|| io::Error::other("REALITY target dial failed")))
+}
+
+async fn dial_single_detour_destination(
+    detour_platform: &crate::PlatformNetwork,
+    target: Destination,
+    attempt_deadline: Instant,
+    cancellation: &CancellationToken,
+) -> Result<RealityTargetIo, RealityIpDialFailure> {
+    match crate::raw_native::connect_detour_plain_tcp(
+        detour_platform,
+        target,
+        attempt_deadline,
+        None,
+        cancellation,
+        &crate::vless_raw_state::RawSessionFacts::new(),
+    )
+    .await
+    {
+        Ok((stream, lease, permit, _member)) => Ok(RealityTargetIo::DetourTcp {
+            stream: OutboundSocket::new(stream, permit),
+            _lease: lease,
+        }),
+        Err(failure) => {
+            let err = io::Error::other(format!("REALITY detour dial failed: {failure:?}"));
+            let is_terminal = matches!(
+                failure.kind,
+                crate::VlessRawFailureKind::Cancelled
+                    | crate::VlessRawFailureKind::Platform(
+                        crate::PlatformNetworkError::Cancelled
+                            | crate::PlatformNetworkError::NetworkAdmission(_)
+                    )
+            );
+            if is_terminal {
+                Err(RealityIpDialFailure::Terminal(err))
+            } else {
+                Err(RealityIpDialFailure::Retryable(err))
+            }
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Bundles dynamic REALITY detour dial parameters and shared DNS cache without allocating a wrapper"
@@ -891,60 +1107,48 @@ async fn connect_dynamic_detour_target(
     deadline: Instant,
     cancellation: &CancellationToken,
 ) -> io::Result<RealityTargetIo> {
-    let (dest_host, cached_domain) = if let Ok(ip) = host.parse::<IpAddr>() {
-        (Host::Ip(ip.to_canonical()), false)
-    } else if let Some(resolver_id) = domain_resolver {
-        let (addrs, from_cache) = resolve_cached_reality_domain(
-            network,
-            host,
-            Some(resolver_id),
-            dns_cache,
-            deadline,
-            cancellation,
-        )
-        .await?;
-        let primary = *addrs
-            .first()
-            .ok_or_else(|| io::Error::other("empty DNS answer for REALITY target"))?;
-        (Host::Ip(primary), from_cache)
-    } else {
-        let domain = DomainName::from_hostname(host).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid REALITY target domain")
-        })?;
-        (Host::Domain(domain), false)
-    };
-    let target = Destination::new(Network::Tcp, dest_host, port);
     let detour_platform = network.platform().clone().with_detour_index(Some(detour_idx));
-    let dialed = crate::raw_native::connect_detour_plain_tcp(
-        &detour_platform,
-        target,
-        deadline,
-        None,
-        cancellation,
-        &crate::vless_raw_state::RawSessionFacts::new(),
-    )
-    .await;
-    let (stream, lease, permit, _member) = match dialed {
-        Ok(ok) => ok,
-        Err(failure) => {
-            if cached_domain {
-                let mut guard = dns_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.invalidate_on_dial_failure_at(
-                    Instant::now(),
-                    REALITY_TARGET_DNS_REQUERY_DEBOUNCE,
-                );
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let target = Destination::new(Network::Tcp, Host::Ip(ip.to_canonical()), port);
+        return match dial_single_detour_destination(&detour_platform, target, deadline, cancellation)
+            .await
+        {
+            Ok(io) => Ok(io),
+            Err(RealityIpDialFailure::Retryable(err) | RealityIpDialFailure::Terminal(err)) => {
+                Err(err)
             }
-            return Err(io::Error::other(format!(
-                "REALITY detour dial failed: {failure:?}"
-            )));
-        }
+        };
+    }
+    let Some(resolver_id) = domain_resolver else {
+        let domain = DomainName::from_hostname(host)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid REALITY target domain"))?;
+        let target = Destination::new(Network::Tcp, Host::Domain(domain), port);
+        return match dial_single_detour_destination(&detour_platform, target, deadline, cancellation)
+            .await
+        {
+            Ok(io) => Ok(io),
+            Err(RealityIpDialFailure::Retryable(err) | RealityIpDialFailure::Terminal(err)) => {
+                Err(err)
+            }
+        };
     };
-    Ok(RealityTargetIo::DetourTcp {
-        stream: OutboundSocket::new(stream, permit),
-        _lease: lease,
-    })
+    dial_resolved_reality_domain_with_failover(
+        network,
+        host,
+        Some(resolver_id),
+        dns_cache,
+        deadline,
+        cancellation,
+        |ip, attempt_deadline| {
+            let platform = detour_platform.clone();
+            let target = Destination::new(Network::Tcp, Host::Ip(ip), port);
+            async move {
+                dial_single_detour_destination(&platform, target, attempt_deadline, cancellation)
+                    .await
+            }
+        },
+    )
+    .await
 }
 
 #[allow(
@@ -981,75 +1185,30 @@ async fn connect_dynamic_tcp_target(
             .await
             .map(RealityTargetIo::Tcp);
     }
-    let (addrs, from_cache) = resolve_cached_reality_domain(
+    dial_resolved_reality_domain_with_failover(
         network,
         host,
         domain_resolver,
         dns_cache,
         deadline,
         cancellation,
-    )
-    .await?;
-    let primary_ip = *addrs
-        .first()
-        .ok_or_else(|| io::Error::other("empty DNS answer for REALITY target"))?;
-    let first_err = match network
-        .connect_reality_tokio(SocketAddr::new(primary_ip, port), deadline, cancellation)
-        .await
-    {
-        Ok(stream) => return Ok(RealityTargetIo::Tcp(stream)),
-        Err(err) => err,
-    };
-    if cancellation.is_cancelled() || Instant::now() >= deadline {
-        return Err(first_err);
-    }
-    let mut failover_ip = None;
-    if from_cache {
-        let should_requery = {
-            let mut guard = dns_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.invalidate_on_dial_failure_at(
-                Instant::now(),
-                REALITY_TARGET_DNS_REQUERY_DEBOUNCE,
-            )
-        };
-        if should_requery
-            && let Ok(fresh_addrs) = resolve_reality_domain_blocking(
-                network,
-                host,
-                domain_resolver,
-                deadline,
-                cancellation,
-            )
-            .await
-        {
+        |ip, attempt_deadline| async move {
+            match network
+                .connect_reality_tokio(SocketAddr::new(ip, port), attempt_deadline, cancellation)
+                .await
             {
-                let mut guard = dns_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.store_at(Instant::now(), fresh_addrs.clone());
+                Ok(stream) => Ok(RealityTargetIo::Tcp(stream)),
+                Err(err) => {
+                    if cancellation.is_cancelled() {
+                        Err(RealityIpDialFailure::Terminal(err))
+                    } else {
+                        Err(RealityIpDialFailure::Retryable(err))
+                    }
+                }
             }
-            failover_ip = fresh_addrs.iter().copied().find(|&ip| ip != primary_ip);
-        }
-    }
-    if failover_ip.is_none() {
-        failover_ip = addrs.iter().copied().find(|&ip| ip != primary_ip);
-    }
-    if let Some(next_ip) = failover_ip
-        && Instant::now() < deadline
-        && !cancellation.is_cancelled()
-    {
-        return network
-            .connect_reality_tokio(
-                SocketAddr::new(next_ip, port),
-                deadline,
-                cancellation,
-            )
-            .await
-            .map(RealityTargetIo::Tcp);
-    }
-    Err(first_err)
+        },
+    )
+    .await
 }
 
 async fn resolve_cached_reality_domain(
@@ -1469,5 +1628,241 @@ mod tests {
         ));
 
         assert!(parse_endpoint("127.0.0.1:8443").is_none());
+    }
+
+    #[test]
+    fn reality_target_dns_cache_promote_and_attempt_budget_slicing() {
+        let mut cache = RealityTargetDnsCache::default();
+        let now = Instant::now();
+        let ip1 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+        let ip3 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
+        cache.store_at(now, vec![ip1, ip2, ip3]);
+        cache.promote_addr(ip3);
+        assert_eq!(
+            cache.cached_addrs_at(now, REALITY_TARGET_DNS_CACHE_TTL),
+            Some(vec![ip3, ip1, ip2])
+        );
+
+        let v6_a = IpAddr::V6("2001:db8::1".parse().expect("valid IPv6 literal"));
+        let v6_b = IpAddr::V6("2001:db8::2".parse().expect("valid IPv6 literal"));
+        assert_eq!(
+            crate::plain_tcp::interleave_ip_families(&[v6_a, v6_b, ip1, v6_a, ip2]),
+            vec![v6_a, ip1, v6_b, ip2]
+        );
+
+        // A single cached candidate reserves half the deadline for debounced requery + failover.
+        let deadline = now + Duration::from_secs(4);
+        let empty_pending = VecDeque::new();
+        let reserved = reality_attempt_deadline(now, deadline, &empty_pending, &[], true);
+        assert_eq!(reserved.saturating_duration_since(now), Duration::from_secs(2));
+        let unreserved = reality_attempt_deadline(now, deadline, &empty_pending, &[], false);
+        assert_eq!(unreserved, deadline);
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end failover test covers interleaving, winner cache promotion, and stale-cache requery"
+    )]
+    async fn reality_domain_failover_interleaves_families_promotes_winner_and_requeries_stale_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use weneed_routing_core::{ResolveError, Resolver};
+
+        struct SequenceResolver {
+            answers: Vec<Vec<IpAddr>>,
+            calls: AtomicUsize,
+        }
+
+        impl Resolver for SequenceResolver {
+            fn lookup(
+                &self,
+                _domain: &DomainName,
+                _query: ResolveQuery,
+            ) -> Result<Vec<IpAddr>, ResolveError> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let picked = self
+                    .answers
+                    .get(idx)
+                    .or_else(|| self.answers.last())
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(picked)
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let live_addr = listener.local_addr().expect("listener local addr");
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let _ = listener.accept().await;
+            }
+        });
+
+        let v6_dead_1 = IpAddr::V6("2001:db8::10".parse().expect("valid IPv6"));
+        let v6_dead_2 = IpAddr::V6("2001:db8::11".parse().expect("valid IPv6"));
+        let v4_live = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let v4_stale = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+
+        // Scenario 1: [v6_dead_1, v6_dead_2, v4_live] interleaves to try v4_live second and promotes it.
+        let resolver1 = Arc::new(SequenceResolver {
+            answers: vec![vec![v6_dead_1, v6_dead_2, v4_live]],
+            calls: AtomicUsize::new(0),
+        });
+        let network1 = ServerNetwork::new(
+            crate::server_resolution::ServerResolutionBackend::legacy(resolver1),
+            crate::PlatformNetwork::default(),
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+        );
+        let cache1 = Mutex::new(RealityTargetDnsCache::default());
+        let cancel = CancellationToken::new();
+        let attempted1 = Arc::new(Mutex::new(Vec::new()));
+        let attempted1_c = Arc::clone(&attempted1);
+        let res1 = dial_resolved_reality_domain_with_failover(
+            &network1,
+            "reality.example",
+            None,
+            &cache1,
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+            move |ip, _attempt_deadline| {
+                let attempted = Arc::clone(&attempted1_c);
+                async move {
+                    attempted
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(ip);
+                    if ip == v4_live {
+                        let stream = TokioTcpStream::connect(live_addr)
+                            .await
+                            .expect("connect local listener");
+                        Ok(RealityTargetIo::Tcp(OutboundSocket::new(stream, None)))
+                    } else {
+                        Err(RealityIpDialFailure::Retryable(io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            "simulated dead IP",
+                        )))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(res1.is_ok(), "backup IPv4 candidate should succeed after IPv6 failure");
+        assert_eq!(
+            *attempted1
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![v6_dead_1, v4_live]
+        );
+        assert_eq!(
+            cache1
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cached_addrs_at(Instant::now(), REALITY_TARGET_DNS_CACHE_TTL)
+                .and_then(|addrs| addrs.first().copied()),
+            Some(v4_live),
+            "winning backup IP should be promoted to cache front"
+        );
+
+        // Scenario 2: stale cached single IP triggers debounced DNS requery and connects to fresh IP.
+        let resolver2 = Arc::new(SequenceResolver {
+            answers: vec![vec![v4_live]],
+            calls: AtomicUsize::new(0),
+        });
+        let network2 = ServerNetwork::new(
+            crate::server_resolution::ServerResolutionBackend::legacy(Arc::clone(&resolver2) as Arc<dyn Resolver>),
+            crate::PlatformNetwork::default(),
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+        );
+        let cache2 = Mutex::new(RealityTargetDnsCache::default());
+        cache2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .store_at(Instant::now(), vec![v4_stale]);
+        let attempted2 = Arc::new(Mutex::new(Vec::new()));
+        let attempted2_c = Arc::clone(&attempted2);
+        let res2 = dial_resolved_reality_domain_with_failover(
+            &network2,
+            "reality.example",
+            None,
+            &cache2,
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+            move |ip, _attempt_deadline| {
+                let attempted = Arc::clone(&attempted2_c);
+                async move {
+                    attempted
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(ip);
+                    if ip == v4_live {
+                        let stream = TokioTcpStream::connect(live_addr)
+                            .await
+                            .expect("connect local listener");
+                        Ok(RealityTargetIo::Tcp(OutboundSocket::new(stream, None)))
+                    } else {
+                        Err(RealityIpDialFailure::Retryable(io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            "stale cached IP",
+                        )))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(res2.is_ok(), "fresh DNS answer after stale cache failure should succeed");
+        assert_eq!(resolver2.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *attempted2
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![v4_stale, v4_live]
+        );
+
+        // Scenario 3: bounded attempts cap + terminal fast-exit.
+        let many_dead: Vec<IpAddr> = (1..=8)
+            .map(|octet| IpAddr::V4(Ipv4Addr::new(198, 51, 100, octet)))
+            .collect();
+        let resolver3 = Arc::new(SequenceResolver {
+            answers: vec![many_dead],
+            calls: AtomicUsize::new(0),
+        });
+        let network3 = ServerNetwork::new(
+            crate::server_resolution::ServerResolutionBackend::legacy(resolver3),
+            crate::PlatformNetwork::default(),
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+        );
+        let cache3 = Mutex::new(RealityTargetDnsCache::default());
+        let attempts3 = Arc::new(AtomicUsize::new(0));
+        let attempts3_c = Arc::clone(&attempts3);
+        let res3 = dial_resolved_reality_domain_with_failover(
+            &network3,
+            "reality.example",
+            None,
+            &cache3,
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+            move |_ip, _deadline| {
+                let c = Arc::clone(&attempts3_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Err(RealityIpDialFailure::Retryable(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "all dead",
+                    )))
+                }
+            },
+        )
+        .await;
+        assert!(res3.is_err());
+        assert_eq!(attempts3.load(Ordering::SeqCst), MAX_REALITY_TARGET_DIAL_ATTEMPTS);
+
+        drop((res1, res2));
+        let _ = accept_task.await;
     }
 }

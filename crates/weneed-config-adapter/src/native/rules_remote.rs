@@ -1132,10 +1132,7 @@ pub(in crate::native) fn resolve_rule_path(
             })?
             .join(path)
     };
-    if !joined
-        .to_str()
-        .is_some_and(crate::tls::supported_material_path)
-    {
+    if !crate::tls::supported_material_os_path(&joined) {
         return Err(invalid(error_path, "expected a local rule set file path"));
     }
     Ok(normalize_lexical_path(&joined))

@@ -4,7 +4,7 @@
 //! Native pre-TLS SNI demultiplexing router inbound (`protocol: "sniRouter"`).
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use crate::socks_async_auth::SocksAsyncAuthHandle;
 use crate::native_socks_relay::{SocksSessionContext, serve_native_socks_io};
 use crate::native_socks_transport::{NativeFrontendReport, NativeSocksDispatcher};
 use crate::proxy_protocol::{InboundEndpointContext, encode_proxy_protocol_header};
-use crate::raw_native::connect_plain_tcp;
+use crate::raw_native::connect_plain_tcp_candidates;
 #[cfg(unix)]
 use crate::raw_server_async_session::select_establishment;
 use crate::raw_tls_config::PreparedServerTls;
@@ -1095,7 +1095,7 @@ async fn serve_external_dest<O: AsyncSocksSessionObserver + ?Sized>(
 
     let (mut upstream, lease, reservation) = match &dest.target {
         SniRouterDestTarget::Tcp(tcp_target) => {
-            let target_addr = resolve_dest_addr(
+            let target_addrs = resolve_dest_addrs(
                 tcp_target,
                 &services.resolution_backend,
                 services.selector.as_ref(),
@@ -1105,12 +1105,13 @@ async fn serve_external_dest<O: AsyncSocksSessionObserver + ?Sized>(
             .await
             .map_err(SocksSessionError::Dispatch)?;
 
+            let candidates: Vec<(SocketAddr, Option<IpAddr>)> =
+                target_addrs.into_iter().map(|addr| (addr, None)).collect();
             let facts = RawSessionFacts::new();
-            let (upstream, lease, reservation) = match connect_plain_tcp(
+            let (upstream, lease, reservation) = match connect_plain_tcp_candidates(
                 &services.platform,
                 PlatformNetworkPurpose::FreedomTcp,
-                target_addr,
-                None,
+                &candidates,
                 deadline,
                 None,
                 cancellation,
@@ -1288,7 +1289,59 @@ async fn serve_external_dest<O: AsyncSocksSessionObserver + ?Sized>(
     }
 }
 
-/// Resolves an external SNI-router TCP destination into a concrete socket address.
+/// Resolves an external SNI-router TCP destination into ordered candidate socket
+/// addresses with the selector-preferred address first.
+///
+/// # Errors
+///
+/// Returns [`TcpDispatchError`] if the domain name is invalid, resolution is cancelled, or no
+/// address can be resolved.
+pub async fn resolve_dest_addrs(
+    target: &DirectTarget,
+    backend: &ServerResolutionBackend,
+    selector: &dyn AddressSelector,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> Result<Vec<SocketAddr>, TcpDispatchError> {
+    match &target.host {
+        AddressPlan::Ip(ip) => Ok(vec![SocketAddr::new(ip.to_canonical(), target.port)]),
+        AddressPlan::Domain(domain_text) => {
+            let domain = DomainName::new(domain_text.clone())
+                .map_err(|_| TcpDispatchError::InvalidDestination)?;
+            let backend_c = backend.clone();
+            let cancel_c = cancellation.clone();
+            let raw_addrs = ResolutionBlockingBridge::default()
+                .run(deadline, cancellation, move || {
+                    backend_c.lookup_with_context(&domain, ResolveQuery::BOTH, deadline, &cancel_c)
+                })
+                .await
+                .map_err(|err| match err {
+                    weneed_routing_core::ResolveError::Cancelled => TcpDispatchError::Cancelled,
+                    _ => TcpDispatchError::DnsNoAddress,
+                })?;
+            let mut unique = Vec::with_capacity(raw_addrs.len());
+            for ip in raw_addrs {
+                let canonical = ip.to_canonical();
+                if !unique.contains(&canonical) {
+                    unique.push(canonical);
+                }
+            }
+            if unique.is_empty() {
+                return Err(TcpDispatchError::DnsNoAddress);
+            }
+            let idx = selector.select(&unique).min(unique.len() - 1);
+            if idx > 0 {
+                unique.rotate_left(idx);
+            }
+            Ok(unique
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, target.port))
+                .collect())
+        }
+    }
+}
+
+/// Resolves an external SNI-router TCP destination into a concrete primary socket address.
 ///
 /// # Errors
 ///
@@ -1301,34 +1354,11 @@ pub async fn resolve_dest_addr(
     deadline: Instant,
     cancellation: &CancellationToken,
 ) -> Result<SocketAddr, TcpDispatchError> {
-    match &target.host {
-        AddressPlan::Ip(ip) => Ok(SocketAddr::new(ip.to_canonical(), target.port)),
-        AddressPlan::Domain(domain_text) => {
-            let domain = DomainName::new(domain_text.clone())
-                .map_err(|_| TcpDispatchError::InvalidDestination)?;
-            let backend_c = backend.clone();
-            let cancel_c = cancellation.clone();
-            let mut addrs = ResolutionBlockingBridge::default()
-                .run(deadline, cancellation, move || {
-                    backend_c.lookup_with_context(&domain, ResolveQuery::BOTH, deadline, &cancel_c)
-                })
-                .await
-                .map_err(|err| match err {
-                    weneed_routing_core::ResolveError::Cancelled => TcpDispatchError::Cancelled,
-                    _ => TcpDispatchError::DnsNoAddress,
-                })?;
-            addrs.dedup();
-            if addrs.is_empty() {
-                return Err(TcpDispatchError::DnsNoAddress);
-            }
-            let idx = selector.select(&addrs);
-            let ip = addrs
-                .get(idx)
-                .ok_or(TcpDispatchError::DnsNoAddress)?
-                .to_canonical();
-            Ok(SocketAddr::new(ip, target.port))
-        }
-    }
+    resolve_dest_addrs(target, backend, selector, deadline, cancellation)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(TcpDispatchError::DnsNoAddress)
 }
 
 async fn write_all_deadline<IO: tokio::io::AsyncWrite + Unpin>(

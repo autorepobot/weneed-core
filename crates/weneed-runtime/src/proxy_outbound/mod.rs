@@ -36,7 +36,8 @@ use crate::vless_raw_io::{RawIo, RawReader, RawWriter, VlessRawUploadEnd, observ
 use crate::vless_raw_native::connect_unix_transport_with_ctx;
 use crate::vless_raw_native::{
     PreparedTlsClient, RawTransportDialContext, TlsHandshakeContext, VlessRawPrepareError,
-    connect_detour_destination_transport_with_ctx, connect_reality_client_io_candidates_with_ctx,
+    connect_detour_resolved_target_transport_with_ctx,
+    connect_reality_client_io_candidates_with_ctx,
 };
 use crate::vless_raw_state::{
     RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind,
@@ -359,22 +360,22 @@ impl OuterTransportSecurity {
             .resolve_target(dial.platform, dial.deadline, dial.cancel, dial.scope)
             .await?;
         let resolved_scope = target.scope();
-        let effective_control_target = Some(target.effective_host());
         if dial.platform.detour_dialer().is_some() {
             dial.facts
                 .update(|state| state.security = Some(self.raw_security()));
             let (reality, tls) = self.transport_connectors();
-            let (io, locked_member) = connect_detour_destination_transport_with_ctx(
-                target.destination(),
-                make_ctx(resolved_scope),
-                reality,
-                tls,
-            )
-            .await?;
+            let (io, locked_member, winning_host) =
+                connect_detour_resolved_target_transport_with_ctx(
+                    &target,
+                    make_ctx(resolved_scope),
+                    reality,
+                    tls,
+                )
+                .await?;
             return Ok((
                 io,
                 TargetDialMeta {
-                    effective_control_target,
+                    effective_control_target: Some(winning_host),
                     locked_detour_member: Some(locked_member),
                 },
                 resolved_scope,
@@ -400,13 +401,13 @@ impl OuterTransportSecurity {
                 Kind::Io(io::ErrorKind::AddrNotAvailable),
             ));
         }
-        let (io, _peer) = self
+        let (io, peer) = self
             .connect_candidates(dial, &paired, resolved_scope)
             .await?;
         Ok((
             io,
             TargetDialMeta {
-                effective_control_target,
+                effective_control_target: Some(Host::Ip(peer.ip().to_canonical())),
                 locked_detour_member: None,
             },
             resolved_scope,

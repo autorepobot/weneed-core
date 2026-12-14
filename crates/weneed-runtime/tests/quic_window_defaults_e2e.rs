@@ -441,7 +441,16 @@ fn assert_client_initial_windows(
                 if (first_enc & 0x80) == 0 || dgram.len() < off + 7 {
                     break;
                 }
+                let version = u32::from_be_bytes([
+                    dgram[off + 1],
+                    dgram[off + 2],
+                    dgram[off + 3],
+                    dgram[off + 4],
+                ]);
                 let pkt_type = (first_enc & 0x30) >> 4;
+                if version != 1 || pkt_type == 3 {
+                    break;
+                }
                 let dcid_len = usize::from(dgram[off + 5]);
                 let scid_len_pos = off + 6 + dcid_len;
                 if dgram.len() <= scid_len_pos {

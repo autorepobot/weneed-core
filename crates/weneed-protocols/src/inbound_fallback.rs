@@ -8,8 +8,8 @@
 
 use std::io;
 #[cfg(unix)]
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -20,10 +20,10 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::AddressSelector;
 
 use crate::proxy_protocol::encode_proxy_protocol_header;
-use crate::raw_native::connect_plain_tcp;
+use crate::raw_native::connect_plain_tcp_candidates;
 use crate::raw_server_async_session::select_establishment;
 use crate::server_resolution::ServerResolutionBackend;
-use crate::sni_router::{HandshakeDropGuard, SniRouterServices, resolve_dest_addr};
+use crate::sni_router::{HandshakeDropGuard, SniRouterServices, resolve_dest_addrs};
 use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionObserver};
 use crate::socks_handshake::SocksHandshakeIoError;
 use crate::socks_raw_async_session::AsyncRawSocksSessionTermination;
@@ -362,7 +362,25 @@ pub fn extract_http1_request_path(buf: &[u8]) -> Option<&[u8]> {
     })
 }
 
-/// Resolves a fallback destination target to a concrete [`SocketAddr`].
+/// Resolves a fallback destination target to ordered candidate [`SocketAddr`] values.
+///
+/// # Errors
+///
+/// Returns [`TcpDispatchError`] if domain resolution fails, times out, or is cancelled.
+pub async fn resolve_fallback_dest_addrs(
+    target: &DirectTarget,
+    backend: &ServerResolutionBackend,
+    selector: &dyn AddressSelector,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> Result<Vec<SocketAddr>, TcpDispatchError> {
+    if let AddressPlan::Ip(ip) = &target.host {
+        return Ok(vec![SocketAddr::new(ip.to_canonical(), target.port)]);
+    }
+    resolve_dest_addrs(target, backend, selector, deadline, cancellation).await
+}
+
+/// Resolves a fallback destination target to a concrete primary [`SocketAddr`].
 ///
 /// # Errors
 ///
@@ -374,10 +392,11 @@ pub async fn resolve_fallback_dest_addr(
     deadline: Instant,
     cancellation: &CancellationToken,
 ) -> Result<SocketAddr, TcpDispatchError> {
-    if let AddressPlan::Ip(ip) = &target.host {
-        return Ok(SocketAddr::new(ip.to_canonical(), target.port));
-    }
-    resolve_dest_addr(target, backend, selector, deadline, cancellation).await
+    resolve_fallback_dest_addrs(target, backend, selector, deadline, cancellation)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(TcpDispatchError::DnsNoAddress)
 }
 
 fn handshake_read_err(kind: io::ErrorKind) -> AsyncSocksSessionError {
@@ -486,7 +505,7 @@ async fn handle_inbound_fallback_dyn(
 
     match &fb.dest {
         AnyTlsFallbackDest::Tcp(target) => {
-            let backend_addr = resolve_fallback_dest_addr(
+            let backend_addrs = resolve_fallback_dest_addrs(
                 target,
                 &services.resolution_backend,
                 services.selector.as_ref(),
@@ -496,12 +515,13 @@ async fn handle_inbound_fallback_dyn(
             .await
             .map_err(SocksSessionError::Dispatch)?;
 
+            let candidates: Vec<(SocketAddr, Option<IpAddr>)> =
+                backend_addrs.into_iter().map(|addr| (addr, None)).collect();
             let facts = RawSessionFacts::new();
-            let (mut upstream, lease, reservation) = match connect_plain_tcp(
+            let (mut upstream, lease, reservation) = match connect_plain_tcp_candidates(
                 &services.platform,
                 purpose,
-                backend_addr,
-                None,
+                &candidates,
                 dial_deadline,
                 None,
                 cancellation,
@@ -522,8 +542,18 @@ async fn handle_inbound_fallback_dyn(
             };
 
             if fb.proxy_protocol > 0 {
-                let encoded =
-                    encode_proxy_protocol_header(fb.proxy_protocol, verified_peer, backend_addr);
+                let fallback_peer = candidates.first().map_or_else(
+                    || SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
+                    |(addr, _)| *addr,
+                );
+                let connected_backend_addr = upstream.peer_addr().map_or(fallback_peer, |addr| {
+                    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+                });
+                let encoded = encode_proxy_protocol_header(
+                    fb.proxy_protocol,
+                    verified_peer,
+                    connected_backend_addr,
+                );
                 if !encoded.bytes.is_empty()
                     && select_establishment(upstream.write_all(&encoded.bytes), Some(dial_deadline), cancellation)
                         .await

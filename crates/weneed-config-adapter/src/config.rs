@@ -467,6 +467,7 @@ fn load_core_config(input: &str, directory: Option<&Path>) -> Result<CoreConfigP
 /// entry with `"type": "unshare"` so CLI hosts can bootstrap `CLONE_NEWUSER` before spawning threads.
 #[must_use]
 pub fn config_declares_unshare_netns(source: &str) -> bool {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let Ok(Value::Object(root)) = serde_json::from_str::<Value>(source) else {
         return false;
     };
@@ -539,5 +540,21 @@ mod tests {
         let plan = load_core_config_json(native).expect("native JSON must still load");
         assert!(plan.is_native());
         assert_eq!(plan.inbounds().len(), 1);
+    }
+
+    #[test]
+    fn load_core_config_and_unshare_detection_accept_leading_utf8_bom() {
+        let bom_native = "\u{feff}{\
+            \"general\": {\"schema\": {\"major\": 1, \"minor\": 0}},\
+            \"inbound\": [{\"tag\": \"socks-in\", \"protocol\": \"socks\", \"listen\": {\"address\": \"127.0.0.1\", \"port\": 1080}, \"settings\": {\"versions\": [\"5\"], \"udpRelay\": false}}],\
+            \"outbound\": [{\"tag\": \"direct\", \"protocol\": \"direct\"}],\
+            \"route\": {\"final\": \"direct\"}\
+        }";
+        let plan = load_core_config_json(bom_native).expect("leading UTF-8 BOM should be accepted");
+        assert!(plan.is_native());
+        assert_eq!(plan.inbounds().len(), 1);
+
+        let bom_unshare = "\u{feff}{\"general\":{\"networkNamespaces\":[{\"type\":\"unshare\"}]}}";
+        assert!(config_declares_unshare_netns(bom_unshare));
     }
 }

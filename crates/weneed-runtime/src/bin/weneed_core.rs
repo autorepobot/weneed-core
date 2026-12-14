@@ -15,7 +15,8 @@
 )]
 
 //! Weneed Core command-line entry.
-use std::io::{self, Read, Write};
+use std::ffi::OsString;
+use std::io::{self, BufRead, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -61,13 +62,13 @@ fn bounded_file(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 }
 
 fn client_dependencies(
-    root: Option<&str>,
+    root: Option<&Path>,
 ) -> Result<CoreVlessClientConfig, Box<dyn std::error::Error>> {
     use rustls::pki_types::CertificateDer;
     use rustls::pki_types::pem::PemObject;
     let roots = if let Some(path) = root {
         let mut roots = rustls::RootCertStore::empty();
-        let bytes = bounded_file(Path::new(path))?;
+        let bytes = bounded_file(path)?;
         let mut count = 0;
         for certificate in CertificateDer::pem_slice_iter(&bytes) {
             count += 1;
@@ -246,16 +247,16 @@ fn print_cli_info(argument: Option<&str>) -> bool {
 struct CliStartupOptions {
     session_record_capacity: usize,
     #[cfg(all(windows, feature = "tun-tcp"))]
-    wintun_dll: Option<String>,
+    wintun_dll: Option<PathBuf>,
     #[cfg(all(windows, feature = "tun-tcp"))]
-    wintun_helper: Option<String>,
+    wintun_helper: Option<PathBuf>,
 }
 
 struct CliState {
     host: Option<CoreReloadHost>,
     config_path: PathBuf,
     response: GrpcResponsePolicy,
-    root: Option<String>,
+    root: Option<PathBuf>,
     startup_options: CliStartupOptions,
     shutdown_requested: bool,
 }
@@ -401,7 +402,7 @@ fn prepare_from_json_text(
     text: &str,
     directory: &Path,
     response: GrpcResponsePolicy,
-    root: Option<&str>,
+    root: Option<&Path>,
     startup_options: &CliStartupOptions,
 ) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), CliLoadError> {
     let configuration = load_core_config_json_at(text, directory)
@@ -425,10 +426,10 @@ fn prepare_from_json_text(
         let mut opts = weneed_runtime::WindowsSystemTunOptions::new()
             .with_config_dir(directory.to_path_buf());
         if let Some(dll) = startup_options.wintun_dll.as_deref() {
-            opts = opts.with_wintun_dll_path(PathBuf::from(dll));
+            opts = opts.with_wintun_dll_path(dll.to_path_buf());
         }
         if let Some(helper) = startup_options.wintun_helper.as_deref() {
-            opts = opts.with_helper_script_path(PathBuf::from(helper));
+            opts = opts.with_helper_script_path(helper.to_path_buf());
         }
         Some(opts)
     };
@@ -519,19 +520,30 @@ fn prepare_from_json_text(
     Ok((prepared, lifecycle, warnings))
 }
 
+fn read_config_file_utf8(path: &Path) -> Result<(PathBuf, String), CliLoadError> {
+    let abs_path = std::path::absolute(path).map_err(|e| CliLoadError::Other(e.to_string()))?;
+    let source = bounded_file(&abs_path).map_err(|e| CliLoadError::Other(e.to_string()))?;
+    let text = String::from_utf8(source)
+        .map_err(|e| CliLoadError::InvalidConfig(e.to_string()))?;
+    let stripped = if let Some(rest) = text.strip_prefix('\u{feff}') {
+        rest.to_owned()
+    } else {
+        text
+    };
+    Ok((abs_path, stripped))
+}
+
 fn prepare_from_file(
     path: &Path,
     response: GrpcResponsePolicy,
-    root: Option<&str>,
+    root: Option<&Path>,
     startup_options: &CliStartupOptions,
 ) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), String> {
-    let abs_path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let source = bounded_file(&abs_path).map_err(|e| e.to_string())?;
+    let (abs_path, text) = read_config_file_utf8(path).map_err(CliLoadError::into_message)?;
     let directory = abs_path
         .parent()
         .ok_or_else(|| "configuration path requires a directory".to_owned())?;
-    let text = std::str::from_utf8(&source).map_err(|e| e.to_string())?;
-    prepare_from_json_text(text, directory, response, root, startup_options)
+    prepare_from_json_text(&text, directory, response, root, startup_options)
         .map_err(CliLoadError::into_message)
 }
 
@@ -543,20 +555,22 @@ fn load_api_reload_candidate(
     config_path: &Path,
     inline_json: Option<&str>,
     response: GrpcResponsePolicy,
-    root: Option<&str>,
+    root: Option<&Path>,
     startup_options: &CliStartupOptions,
 ) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), CliLoadError> {
-    let abs = std::path::absolute(config_path).map_err(|e| CliLoadError::Other(e.to_string()))?;
+    if let Some(inline_json) = inline_json {
+        let abs = std::path::absolute(config_path).map_err(|e| CliLoadError::Other(e.to_string()))?;
+        let dir = abs
+            .parent()
+            .ok_or_else(|| CliLoadError::Other("configuration path requires a directory".to_owned()))?;
+        let stripped = inline_json.strip_prefix('\u{feff}').unwrap_or(inline_json);
+        return prepare_from_json_text(stripped, dir, response, root, startup_options);
+    }
+    let (abs, text) = read_config_file_utf8(config_path)?;
     let dir = abs
         .parent()
         .ok_or_else(|| CliLoadError::Other("configuration path requires a directory".to_owned()))?;
-    if let Some(inline_json) = inline_json {
-        return prepare_from_json_text(inline_json, dir, response, root, startup_options);
-    }
-    let bytes = bounded_file(&abs).map_err(|e| CliLoadError::Other(e.to_string()))?;
-    let text =
-        std::str::from_utf8(&bytes).map_err(|e| CliLoadError::InvalidConfig(e.to_string()))?;
-    prepare_from_json_text(text, dir, response, root, startup_options)
+    prepare_from_json_text(&text, dir, response, root, startup_options)
 }
 
 impl weneed_runtime::api_runtime::ApiReloadCallback for CliApiReloadCallback {
@@ -656,7 +670,7 @@ impl weneed_runtime::api_runtime::ApiReloadCallback for CliApiReloadCallback {
 
 struct ParsedCliOptions {
     response: GrpcResponsePolicy,
-    root: Option<String>,
+    root: Option<PathBuf>,
     check: bool,
     system_proxy_reg_key: Option<String>,
     dhcp_test_override: Option<String>,
@@ -664,77 +678,88 @@ struct ParsedCliOptions {
     startup_options: CliStartupOptions,
 }
 
-fn parse_cli_options(tail: &[String]) -> Result<ParsedCliOptions, Box<dyn std::error::Error>> {
+fn next_utf8_option<'a>(
+    options: &mut impl Iterator<Item = &'a OsString>,
+    missing_msg: &'static str,
+    utf8_msg: &'static str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let raw = options.next().ok_or(missing_msg)?;
+    raw.to_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| utf8_msg.into())
+}
+
+fn parse_cli_options(tail: &[OsString]) -> Result<ParsedCliOptions, Box<dyn std::error::Error>> {
     let mut response = GrpcResponsePolicy::Strict;
-    let mut root: Option<String> = None;
+    let mut root: Option<PathBuf> = None;
     let mut check = false;
     let mut system_proxy_reg_key: Option<String> = None;
     let mut dhcp_test_override: Option<String> = None;
     let mut mdns_test_override: Option<String> = None;
     let mut session_record_capacity = None;
-    let mut wintun_dll: Option<String> = None;
-    let mut wintun_helper: Option<String> = None;
+    let mut wintun_dll: Option<PathBuf> = None;
+    let mut wintun_helper: Option<PathBuf> = None;
     let mut options = tail.iter();
     while let Some(option) = options.next() {
-        match option.as_str() {
-            "--check" if !check => check = true,
-            "--tun-legacy-missing-status" => response = GrpcResponsePolicy::TunLegacyMissingStatus,
-            "--reality-root" if root.is_none() => {
-                root = Some(
+        match option.to_str() {
+            Some("--check") if !check => check = true,
+            Some("--tun-legacy-missing-status") => {
+                response = GrpcResponsePolicy::TunLegacyMissingStatus;
+            }
+            Some("--reality-root") if root.is_none() => {
+                root = Some(PathBuf::from(
                     options
                         .next()
-                        .ok_or("--reality-root requires a CA.pem path")?
-                        .clone(),
-                );
+                        .ok_or("--reality-root requires a CA.pem path")?,
+                ));
             }
-            "--system-proxy-reg-key" if system_proxy_reg_key.is_none() => {
-                system_proxy_reg_key = Some(
-                    options
-                        .next()
-                        .ok_or("--system-proxy-reg-key requires an HKCU\\... registry path")?
-                        .clone(),
-                );
+            Some("--system-proxy-reg-key") if system_proxy_reg_key.is_none() => {
+                system_proxy_reg_key = Some(next_utf8_option(
+                    &mut options,
+                    "--system-proxy-reg-key requires an HKCU\\... registry path",
+                    "--system-proxy-reg-key must be valid UTF-8",
+                )?);
             }
-            "--dhcp-test-override" => {
-                let spec = options
-                    .next()
-                    .ok_or("--dhcp-test-override requires a key=ip:port specification")?
-                    .clone();
+            Some("--dhcp-test-override") => {
+                let spec = next_utf8_option(
+                    &mut options,
+                    "--dhcp-test-override requires a key=ip:port specification",
+                    "--dhcp-test-override must be valid UTF-8",
+                )?;
                 dhcp_test_override = Some(match dhcp_test_override {
                     Some(prev) => format!("{prev},{spec}"),
                     None => spec,
                 });
             }
-            "--mdns-test-endpoint" if mdns_test_override.is_none() => {
-                mdns_test_override = Some(
-                    options
-                        .next()
-                        .ok_or("--mdns-test-endpoint requires an ip:port socket address")?
-                        .clone(),
-                );
+            Some("--mdns-test-endpoint") if mdns_test_override.is_none() => {
+                mdns_test_override = Some(next_utf8_option(
+                    &mut options,
+                    "--mdns-test-endpoint requires an ip:port socket address",
+                    "--mdns-test-endpoint must be valid UTF-8",
+                )?);
             }
-            "--session-record-capacity" if session_record_capacity.is_none() => {
-                let capacity = options.next()
+            Some("--session-record-capacity") if session_record_capacity.is_none() => {
+                let capacity = options
+                    .next()
+                    .and_then(|value| value.to_str())
                     .and_then(|value| value.parse::<usize>().ok())
                     .filter(|&value| value <= CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
                     .ok_or("--session-record-capacity requires an integer from 0 to 4096")?;
                 session_record_capacity = Some(capacity);
             }
-            "--wintun-dll" if wintun_dll.is_none() => {
-                wintun_dll = Some(
+            Some("--wintun-dll") if wintun_dll.is_none() => {
+                wintun_dll = Some(PathBuf::from(
                     options
                         .next()
-                        .ok_or("--wintun-dll requires a wintun.dll path")?
-                        .clone(),
-                );
+                        .ok_or("--wintun-dll requires a wintun.dll path")?,
+                ));
             }
-            "--wintun-helper" if wintun_helper.is_none() => {
-                wintun_helper = Some(
+            Some("--wintun-helper") if wintun_helper.is_none() => {
+                wintun_helper = Some(PathBuf::from(
                     options
                         .next()
-                        .ok_or("--wintun-helper requires a windows-tun-network.ps1 path")?
-                        .clone(),
-                );
+                        .ok_or("--wintun-helper requires a windows-tun-network.ps1 path")?,
+                ));
             }
             _ => return Err("unrecognized or duplicate command-line option".into()),
         }
@@ -756,6 +781,19 @@ fn parse_cli_options(tail: &[String]) -> Result<ParsedCliOptions, Box<dyn std::e
             wintun_helper,
         },
     })
+}
+
+fn parse_cli_config_and_options(
+    args: &[OsString],
+) -> Result<Option<(PathBuf, ParsedCliOptions)>, Box<dyn std::error::Error>> {
+    let (path, tail) = match args {
+        [flag, path, tail @ ..] if flag == "--config" => (PathBuf::from(path), tail),
+        [flag] if flag == "--config" => return Err("--config requires a path".into()),
+        [path, tail @ ..] => (PathBuf::from(path), tail),
+        [] => return Ok(None),
+    };
+    let opts = parse_cli_options(tail)?;
+    Ok(Some((path, opts)))
 }
 
 fn wait_for_cli_host_stop(shared: &SharedCliHost) -> Option<CoreReloadHost> {
@@ -837,17 +875,13 @@ fn run_cli_host(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    if print_cli_info(args.first().map(String::as_str)) {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if print_cli_info(args.first().and_then(|arg| arg.to_str())) {
         return Ok(());
     }
-    let (path, tail) = match args.as_slice() {
-        [flag, path, tail @ ..] if flag == "--config" => (path, tail),
-        [flag] if flag == "--config" => return Err("--config requires a path".into()),
-        [path, tail @ ..] => (path, tail),
-        [] => return Ok(()),
+    let Some((raw_path, opts)) = parse_cli_config_and_options(&args)? else {
+        return Ok(());
     };
-    let opts = parse_cli_options(tail)?;
     if let Some(reg_key) = &opts.system_proxy_reg_key {
         weneed_runtime::set_process_default_registry_key(reg_key)
             .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
@@ -860,19 +894,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         weneed_runtime::set_process_mdns_test_endpoint(ep)
             .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
     }
-    let path = std::path::absolute(Path::new(path))?;
+    let (path, raw_cfg) = read_config_file_utf8(&raw_path)
+        .map_err(|err| -> Box<dyn std::error::Error> { err.into_message().into() })?;
     if !opts.check {
-        let raw_cfg = std::fs::read_to_string(&path)?;
         weneed_runtime::bootstrap_linux_userns_for_config_json(&raw_cfg)
             .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
     }
-    let (prepared, lifecycle, warnings) = prepare_from_file(
-        &path,
+    let directory = path
+        .parent()
+        .ok_or("configuration path requires a directory")?;
+    let (prepared, lifecycle, warnings) = prepare_from_json_text(
+        &raw_cfg,
+        directory,
         opts.response,
         opts.root.as_deref(),
         &opts.startup_options,
     )
-    .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?;
+    .map_err(|err| -> Box<dyn std::error::Error> { err.into_message().into() })?;
     for warning in warnings {
         eprintln!("{warning}");
     }
@@ -927,11 +965,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     run_cli_host(&shared, core_started_at)
 }
 
+fn dispatch_raw_command_bytes(
+    shared: &Arc<SharedCliHost>,
+    raw_line: &[u8],
+    out: &mut dyn io::Write,
+) -> io::Result<bool> {
+    let Ok(line) = std::str::from_utf8(raw_line) else {
+        writeln!(
+            out,
+            "{}",
+            serde_json::json!({
+                "event": "CLI_COMMAND",
+                "ok": false,
+                "error": "command input must be valid UTF-8"
+            })
+        )?;
+        out.flush()?;
+        return Ok(true);
+    };
+    handle_command(shared, line.trim())
+}
+
 fn read_commands(shared: &Arc<SharedCliHost>, input_error: &Mutex<Option<io::Error>>) {
-    let mut line = String::new();
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut raw_line = Vec::new();
     loop {
-        line.clear();
-        let read = io::stdin().read_line(&mut line);
+        raw_line.clear();
+        let read = reader.read_until(b'\n', &mut raw_line);
         let mut error = input_error
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -945,7 +1006,15 @@ fn read_commands(shared: &Arc<SharedCliHost>, input_error: &Mutex<Option<io::Err
         if active_done {
             return;
         }
-        match read.and_then(|_| handle_command(shared, line.trim())) {
+        let outcome = match read {
+            Ok(0) => Ok(false),
+            Ok(_) => {
+                let mut stdout = io::stdout();
+                dispatch_raw_command_bytes(shared, &raw_line, &mut stdout)
+            }
+            Err(cause) => Err(cause),
+        };
+        match outcome {
             Ok(true) => continue,
             Ok(false) => {}
             Err(cause) => *error = Some(cause),
@@ -1262,28 +1331,39 @@ fn handle_command(shared: &Arc<SharedCliHost>, command: &str) -> io::Result<bool
             io::stdout().flush()?;
             Ok(true)
         }
-        Some("reload") => match parse_reload_command(fields) {
-            ReloadParseOutcome::Request(req) => {
-                let mut out = io::stdout();
-                let handled = if req.is_default_signal_reload() {
-                    execute_signal_reload(shared, &mut out)?
-                } else {
-                    execute_core_reload(shared, req, &mut out)?
-                };
-                out.flush()?;
-                Ok(handled)
+        Some("reload") => {
+            let rest = command.strip_prefix("reload").unwrap_or("");
+            match parse_reload_command_line(rest) {
+                ReloadParseOutcome::Request(req) => {
+                    let mut out = io::stdout();
+                    let handled = if req.is_default_signal_reload() {
+                        execute_signal_reload(shared, &mut out)?
+                    } else {
+                        execute_core_reload(shared, req, &mut out)?
+                    };
+                    out.flush()?;
+                    Ok(handled)
+                }
+                ReloadParseOutcome::InvalidExpectedGen => {
+                    writeln!(
+                        io::stdout(),
+                        "{}",
+                        serde_json::json!({"event":"CORE_RELOAD","ok":false,"conflict":false,"error":"invalid expectedGen"})
+                    )?;
+                    io::stdout().flush()?;
+                    Ok(true)
+                }
+                ReloadParseOutcome::Malformed => {
+                    writeln!(
+                        io::stdout(),
+                        "{}",
+                        serde_json::json!({"event":"CORE_RELOAD","ok":false,"conflict":false,"error":"malformed reload command; quote paths containing spaces"})
+                    )?;
+                    io::stdout().flush()?;
+                    Ok(true)
+                }
             }
-            ReloadParseOutcome::InvalidExpectedGen => {
-                writeln!(
-                    io::stdout(),
-                    "{}",
-                    serde_json::json!({"event":"CORE_RELOAD","ok":false,"conflict":false,"error":"invalid expectedGen"})
-                )?;
-                io::stdout().flush()?;
-                Ok(true)
-            }
-            ReloadParseOutcome::Malformed => Ok(false),
-        },
+        }
         Some("snapshot") => {
             if fields.next().is_some() {
                 return Ok(false);
@@ -1429,6 +1509,58 @@ enum ReloadParseOutcome {
     Request(CliReloadRequest),
     InvalidExpectedGen,
     Malformed,
+}
+
+fn tokenize_reload_args(rest: &str) -> Result<Vec<String>, ()> {
+    let mut tokens = Vec::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            let _ = chars.next();
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let _ = chars.next();
+            let mut token = String::new();
+            let mut closed = false;
+            for next_ch in chars.by_ref() {
+                if next_ch == quote {
+                    closed = true;
+                    break;
+                }
+                token.push(next_ch);
+            }
+            if !closed || token.is_empty() {
+                return Err(());
+            }
+            if chars.peek().is_some_and(|next| !next.is_whitespace()) {
+                return Err(());
+            }
+            tokens.push(token);
+        } else {
+            let mut token = String::new();
+            while let Some(&next_ch) = chars.peek() {
+                if next_ch.is_whitespace() {
+                    break;
+                }
+                if next_ch == '"' || next_ch == '\'' {
+                    return Err(());
+                }
+                token.push(next_ch);
+                let _ = chars.next();
+            }
+            tokens.push(token);
+        }
+    }
+    Ok(tokens)
+}
+
+fn parse_reload_command_line(rest: &str) -> ReloadParseOutcome {
+    let Ok(tokens) = tokenize_reload_args(rest) else {
+        return ReloadParseOutcome::Malformed;
+    };
+    parse_reload_command(tokens.iter().map(String::as_str))
 }
 
 fn parse_reload_command<'a>(fields: impl Iterator<Item = &'a str>) -> ReloadParseOutcome {
@@ -1704,7 +1836,8 @@ mod cli_signal_reload_tests {
         assert_eq!(options.startup_options.session_record_capacity, 0);
         let flag = "--session-record-capacity";
         for count in [0, 1, 7, CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY] {
-            let parsed = parse_cli_options(&[flag.into(), count.to_string()]).unwrap();
+            let parsed = parse_cli_options(&[flag.into(), count.to_string().into()])
+                .expect("valid session record capacity flag");
             assert_eq!(parsed.startup_options.session_record_capacity, count);
         }
         for invalid in ["", "-1", "4097", "4294967296", "invalid"] {
@@ -2071,5 +2204,101 @@ mod cli_signal_reload_tests {
             resolve_cli_listener_active_capacity(&parse_with_max_connections(200_000)),
             SocksListenerPolicy::MAX_CAPACITY
         );
+    }
+
+    #[test]
+    fn parse_cli_args_and_reload_support_unicode_quoted_spaces_and_bom_files() {
+        let unicode_name = "\u{4e2d}\u{6587}\u{914d}\u{7f6e}.json";
+        let (parsed_path, opts) = parse_cli_config_and_options(&[
+            OsString::from("--config"),
+            OsString::from(unicode_name),
+            OsString::from("--check"),
+        ])
+        .expect("unicode config filename should parse cleanly")
+        .expect("invocation should contain config path");
+        assert_eq!(parsed_path, PathBuf::from(unicode_name));
+        assert!(opts.check);
+
+        // Quoted reload path with spaces and Windows-style backslashes preserves backslashes literally.
+        let quoted_line = " \"D:\\my dir\\\u{4e2d}\u{6587} \u{914d}\u{7f6e}.json\" expectedGen=7 discardMutations";
+        assert_eq!(
+            parse_reload_command_line(quoted_line),
+            ReloadParseOutcome::Request(CliReloadRequest {
+                path_arg: Some(PathBuf::from(
+                    "D:\\my dir\\\u{4e2d}\u{6587} \u{914d}\u{7f6e}.json"
+                )),
+                expected_gen: Some(7),
+                discard_mutations: true,
+                is_signal_reload: false,
+            })
+        );
+        assert_eq!(
+            parse_reload_command_line(" \"unclosed path.json"),
+            ReloadParseOutcome::Malformed
+        );
+
+        // UTF-8 BOM config saved under a Unicode CJK filename loads cleanly via prepare_from_file.
+        let dir = std::env::temp_dir().join(format!(
+            "weneed-cli-unicode-bom-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join(unicode_name);
+        let port = alloc_free_port();
+        let bom_doc = format!("\u{feff}{}", minimal_native_socks_json(port));
+        std::fs::write(&cfg_path, bom_doc.as_bytes()).expect("write BOM config file");
+        let startup_options = CliStartupOptions::default();
+        let (prepared, _lifecycle, _warnings) = prepare_from_file(
+            &cfg_path,
+            GrpcResponsePolicy::Strict,
+            None,
+            &startup_options,
+        )
+        .expect("UTF-8 BOM config with Unicode filename should prepare cleanly");
+        drop(prepared);
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_dir(&dir);
+
+        // Invalid UTF-8 bytes on stdin must report CLI_COMMAND error and keep Core alive (Ok(true)).
+        let shared = Arc::new(SharedCliHost {
+            state: Mutex::new(CliState {
+                host: None,
+                config_path: PathBuf::from("unused.json"),
+                response: GrpcResponsePolicy::Strict,
+                root: None,
+                startup_options: CliStartupOptions::default(),
+                shutdown_requested: false,
+            }),
+            changed: Condvar::new(),
+        });
+        let mut out = Vec::new();
+        let keep_running = dispatch_raw_command_bytes(&shared, b"reload \xd6\xd0.json\n", &mut out)
+            .expect("invalid UTF-8 stdin line should not return an I/O error");
+        assert!(keep_running, "invalid UTF-8 stdin line must not stop Core");
+        let ev: serde_json::Value =
+            serde_json::from_slice(&out).expect("CLI_COMMAND error JSON output");
+        assert_eq!(ev["event"], "CLI_COMMAND");
+        assert_eq!(ev["ok"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_cli_config_accepts_non_utf8_unix_path_without_panicking() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw_cfg = OsString::from_vec(b"/tmp/\xd6\xd0\xce\xc4.json".to_vec());
+        let raw_root = OsString::from_vec(b"/tmp/\xd6\xd0-ca.pem".to_vec());
+        let (cfg_path, opts) = parse_cli_config_and_options(&[
+            OsString::from("--config"),
+            raw_cfg.clone(),
+            OsString::from("--reality-root"),
+            raw_root.clone(),
+            OsString::from("--check"),
+        ])
+        .expect("non-UTF-8 Unix path arguments must not fail or panic")
+        .expect("config invocation");
+        assert_eq!(cfg_path, PathBuf::from(raw_cfg));
+        assert_eq!(opts.root, Some(PathBuf::from(raw_root)));
+        assert!(opts.check);
     }
 }

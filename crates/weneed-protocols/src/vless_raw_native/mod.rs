@@ -27,9 +27,9 @@ pub use types::ReservedDownload;
 pub use tls_client::{PreparedTlsClient, TlsHandshakeContext, TlsSessionMeta};
 pub use helpers::{
     RawTransportDialContext, VmessUdpIoReady, connect_detour_destination_transport_with_ctx,
-    connect_reality_client_io, connect_reality_client_io_candidates_with_ctx,
-    connect_reality_destination_io, connect_reality_unix_io, connect_unix_transport_with_ctx,
-    send_header,
+    connect_detour_resolved_target_transport_with_ctx, connect_reality_client_io,
+    connect_reality_client_io_candidates_with_ctx, connect_reality_destination_io,
+    connect_reality_unix_io, connect_unix_transport_with_ctx, send_header,
 };
 #[cfg(feature = "tun-tcp")]
 pub use helpers::VlessUdpIoReady;

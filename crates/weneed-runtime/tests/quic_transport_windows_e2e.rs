@@ -578,6 +578,16 @@ fn collect_crypto_frames(plaintext: &[u8], chunks: &mut BTreeMap<u64, Vec<u8>>, 
                     let _ = read_quic_varint(plaintext, &mut fpos);
                 }
             }
+            0x1c | 0x1d => {
+                // CONNECTION_CLOSE (transport 0x1c has frame_type; app 0x1d omits it).
+                let _ = read_quic_varint(plaintext, &mut fpos);
+                if ft == 0x1c {
+                    let _ = read_quic_varint(plaintext, &mut fpos);
+                }
+                let (reason_len, _) = read_quic_varint(plaintext, &mut fpos).expect("reason_len");
+                let reason_len = usize::try_from(reason_len).expect("usize");
+                fpos = fpos.saturating_add(reason_len).min(plaintext.len());
+            }
             other => panic!("{label}: unexpected QUIC frame 0x{other:x}"),
         }
     }
@@ -637,7 +647,18 @@ fn assert_client_initial_windows(
                 if (first_enc & 0x80) == 0 || dgram.len() < off + 7 {
                     break;
                 }
+                let version = u32::from_be_bytes([
+                    dgram[off + 1],
+                    dgram[off + 2],
+                    dgram[off + 3],
+                    dgram[off + 4],
+                ]);
                 let pkt_type = (first_enc & 0x30) >> 4;
+                // Version Negotiation (version == 0) and Retry (pkt_type == 3) carry no Length
+                // field and cannot be coalesced with subsequent packets (RFC 9000 Sections 17.2.1 and 17.2.5).
+                if version != 1 || pkt_type == 3 {
+                    break;
+                }
                 let dcid_len = usize::from(dgram[off + 5]);
                 let scid_len_pos = off + 6 + dcid_len;
                 if dgram.len() <= scid_len_pos {
@@ -787,6 +808,109 @@ impl rustls::KeyLog for CaptureServerHsSecretKeyLog {
     }
 }
 
+/// Locates `(packet_start, pn_offset, packet_end)` spans for QUIC v1 Server Handshake packets
+/// (`pkt_type == 2`) within a single server-to-client UDP datagram.
+fn scan_server_handshake_packets(dgram: &[u8], label: &str) -> Vec<(usize, usize, usize)> {
+    let mut spans = Vec::new();
+    let mut off = 0usize;
+    while off < dgram.len() {
+        let first_enc = dgram[off];
+        if (first_enc & 0x80) == 0 || dgram.len() < off + 7 {
+            break;
+        }
+        let version = u32::from_be_bytes([
+            dgram[off + 1],
+            dgram[off + 2],
+            dgram[off + 3],
+            dgram[off + 4],
+        ]);
+        let pkt_type = (first_enc & 0x30) >> 4;
+        // RFC 9000 Sections 17.2.1 and 17.2.5: Version Negotiation (version == 0) and Retry (pkt_type == 3)
+        // have no Length varint; the rest of the datagram is opaque Retry token + integrity tag
+        // and cannot contain coalesced packets.
+        if version != 1 || pkt_type == 3 {
+            break;
+        }
+        let dcid_len = usize::from(dgram[off + 5]);
+        let scid_len_pos = off + 6 + dcid_len;
+        if dgram.len() <= scid_len_pos {
+            break;
+        }
+        let scid_len = usize::from(dgram[scid_len_pos]);
+        let mut pos = scid_len_pos + 1 + scid_len;
+        if dgram.len() < pos {
+            break;
+        }
+        if pkt_type == 0 {
+            // Server Initial: skip token_len + payload_len.
+            let Some((token_len, _)) = read_quic_varint(dgram, &mut pos) else {
+                break;
+            };
+            let Ok(token_len) = usize::try_from(token_len) else {
+                break;
+            };
+            let Some(after_token) = pos.checked_add(token_len) else {
+                break;
+            };
+            if after_token > dgram.len() {
+                break;
+            }
+            pos = after_token;
+            let Some((pkt_len, _)) = read_quic_varint(dgram, &mut pos) else {
+                break;
+            };
+            off = pos.saturating_add(usize::try_from(pkt_len).unwrap_or(dgram.len()));
+            continue;
+        }
+        if pkt_type != 2 {
+            let Some((pkt_len, _)) = read_quic_varint(dgram, &mut pos) else {
+                break;
+            };
+            off = pos.saturating_add(usize::try_from(pkt_len).unwrap_or(dgram.len()));
+            continue;
+        }
+        // Server Handshake packet (pkt_type == 2).
+        let (pkt_len, _) = read_quic_varint(dgram, &mut pos)
+            .unwrap_or_else(|| panic!("{label}: truncated Handshake length varint at offset {pos}"));
+        let pkt_len = usize::try_from(pkt_len).expect("usize");
+        let pn_offset = pos;
+        let pkt_end = pn_offset
+            .checked_add(pkt_len)
+            .unwrap_or_else(|| panic!("{label}: Handshake length overflow ({pkt_len})"));
+        assert!(
+            pkt_end <= dgram.len() && pn_offset + 20 <= pkt_end,
+            "{label}: malformed server Handshake packet bounds (off={off}, pn_offset={pn_offset}, pkt_len={pkt_len}, dgram_len={})",
+            dgram.len()
+        );
+        spans.push((off, pn_offset, pkt_end));
+        off = pkt_end;
+    }
+    spans
+}
+
+#[test]
+fn retry_datagram_stops_coalescing_without_misparsing_token_as_handshake() {
+    // Reproduce the 108-byte QUIC v1 Retry datagram layout whose opaque Retry token bytes would
+    // previously be misread as a 1-byte Length varint jumping into a fake Handshake header at
+    // pn_offset = 97 (pn_offset + 20 = 117 > 108).
+    let mut retry = vec![0u8; 108];
+    retry[0] = 0xf0; // Long header, fixed bit, Retry (pkt_type == 3).
+    retry[1..5].copy_from_slice(&1u32.to_be_bytes());
+    retry[5] = 8; // dcid_len
+    retry[14] = 8; // scid_len -> pos = 23
+    retry[23] = 48; // 1-byte varint 48 -> would jump to offset 24 + 48 = 72
+    retry[72] = 0xe0; // Looks like Handshake (pkt_type == 2)
+    retry[73..77].copy_from_slice(&1u32.to_be_bytes());
+    retry[77] = 8; // fake dcid_len
+    retry[86] = 8; // fake scid_len -> pos = 95
+    retry[95] = 0x40; // fake 2-byte varint -> pn_offset = 97, leaving only 11 bytes (< 20)
+    retry[96] = 0x0b;
+    assert!(
+        scan_server_handshake_packets(&retry, "synthetic-retry").is_empty(),
+        "Retry packet must terminate coalescing scan immediately"
+    );
+}
+
 /// Connects a QUIC v1 TLS 1.3 (`TLS13_AES_128_GCM_SHA256`) probe through `UdpCaptureProxy` to a
 /// live running server, captures `SERVER_HANDSHAKE_TRAFFIC_SECRET`, wire-decrypts the server's
 /// QUIC v1 Handshake packets, parses TLS `EncryptedExtensions` (`0x08`) -> extension `0x0039`,
@@ -864,47 +988,8 @@ fn assert_server_wire_transport_params(
     assert!(!s2c.is_empty(), "{label}: no server long-header packets captured");
     let mut hs_chunks: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     for dgram in &s2c {
-        let mut off = 0usize;
-        while off < dgram.len() {
+        for (off, pn_offset, pkt_end) in scan_server_handshake_packets(dgram, label) {
             let first_enc = dgram[off];
-            if (first_enc & 0x80) == 0 || dgram.len() < off + 7 {
-                break;
-            }
-            let pkt_type = (first_enc & 0x30) >> 4;
-            let dcid_len = usize::from(dgram[off + 5]);
-            let scid_len_pos = off + 6 + dcid_len;
-            if dgram.len() <= scid_len_pos {
-                break;
-            }
-            let scid_len = usize::from(dgram[scid_len_pos]);
-            let mut pos = scid_len_pos + 1 + scid_len;
-            if dgram.len() < pos {
-                break;
-            }
-            if pkt_type == 0 {
-                // Server Initial: skip token_len + payload_len.
-                let Some((token_len, _)) = read_quic_varint(dgram, &mut pos) else {
-                    break;
-                };
-                pos += usize::try_from(token_len).expect("usize");
-                let Some((pkt_len, _)) = read_quic_varint(dgram, &mut pos) else {
-                    break;
-                };
-                off = pos.saturating_add(usize::try_from(pkt_len).unwrap_or(dgram.len()));
-                continue;
-            }
-            if pkt_type != 2 {
-                let Some((pkt_len, _)) = read_quic_varint(dgram, &mut pos) else {
-                    break;
-                };
-                off = pos.saturating_add(usize::try_from(pkt_len).unwrap_or(dgram.len()));
-                continue;
-            }
-            // Server Handshake packet (pkt_type == 2).
-            let (pkt_len, _) = read_quic_varint(dgram, &mut pos).expect("hs pkt_len");
-            let pkt_len = usize::try_from(pkt_len).expect("usize");
-            let pn_offset = pos;
-            let pkt_end = pn_offset + pkt_len;
             let sample: [u8; 16] = dgram[pn_offset + 4..pn_offset + 20]
                 .try_into()
                 .expect("sample");
@@ -935,7 +1020,6 @@ fn assert_server_wire_transport_params(
                 .len();
             payload.truncate(plain_len);
             collect_crypto_frames(&payload, &mut hs_chunks, label);
-            off = pkt_end;
         }
     }
 

@@ -758,10 +758,7 @@ pub(super) fn resolve_provider_data_dir(
                 })?
                 .join(path)
         };
-        if !joined
-            .to_str()
-            .is_some_and(crate::tls::supported_material_path)
-        {
+        if !crate::tls::supported_material_os_path(&joined) {
             return Err(invalid(err_path, "expected a valid local dataDir path"));
         }
         normalize_dir_path(&joined)

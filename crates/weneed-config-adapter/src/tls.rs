@@ -1259,9 +1259,8 @@ fn take_raw_alpn(object: &mut JsonObject) -> Result<Box<[Box<str>]>, ConfigError
 
 // Lexical validation only: the host must supply local files. Drive mappings,
 // mounts and reparse targets cannot be proven local from path syntax alone.
-pub(crate) fn supported_material_path(value: &str) -> bool {
-    let path = std::path::Path::new(value);
-    let base_ok = !value.contains('\0') && path.is_absolute();
+pub(crate) fn supported_material_os_path(path: &std::path::Path) -> bool {
+    let base_ok = !path.as_os_str().as_encoded_bytes().contains(&0) && path.is_absolute();
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -1273,6 +1272,10 @@ pub(crate) fn supported_material_path(value: &str) -> bool {
     {
         base_ok
     }
+}
+
+pub(crate) fn supported_material_path(value: &str) -> bool {
+    supported_material_os_path(std::path::Path::new(value))
 }
 
 fn raw_invalid(path: String, reason: &'static str) -> ConfigError {

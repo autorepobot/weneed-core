@@ -275,11 +275,14 @@ async fn dial_vless_detour(
         req.cancel,
     )
     .await?;
-    let (dest, ips_for_digest) = if let Ok(ip) = req.connect_host.parse::<IpAddr>() {
+    let (destinations, ips_for_digest) = if let Ok(ip) = req.connect_host.parse::<IpAddr>() {
         let ip = ip.to_canonical();
-        (Destination::new(Network::Tcp, Host::Ip(ip), req.port), vec![ip])
+        (
+            vec![Destination::new(Network::Tcp, Host::Ip(ip), req.port)],
+            vec![ip],
+        )
     } else if let Some(resolver_id) = req.group_domain_resolver {
-        let ips = resolve_target_ips(
+        let resolved_ips = resolve_target_ips(
             req.connect_host,
             req.port,
             Some(resolver_id),
@@ -288,31 +291,74 @@ async fn dial_vless_detour(
             req.cancel,
         )
         .await?;
-        let first = *ips
-            .first()
-            .ok_or_else(|| FetchError::Dns("empty resolution".to_owned()))?;
-        (Destination::new(Network::Tcp, Host::Ip(first), req.port), ips)
+        let ordered = weneed_protocols::plain_tcp::interleave_ip_families(&resolved_ips);
+        if ordered.is_empty() {
+            return Err(FetchError::Dns("empty resolution".to_owned()));
+        }
+        let dests = ordered
+            .iter()
+            .map(|&ip| Destination::new(Network::Tcp, Host::Ip(ip), req.port))
+            .collect();
+        (dests, resolved_ips)
     } else {
         let domain = DomainName::from_hostname(req.connect_host)
             .map_err(|_| FetchError::InvalidUrl("invalid detour hostname"))?;
         (
-            Destination::new(Network::Tcp, Host::Domain(domain), req.port),
+            vec![Destination::new(
+                Network::Tcp,
+                Host::Domain(domain),
+                req.port,
+            )],
             Vec::new(),
         )
     };
     let path_dns_digest =
         compute_path_dns_digest(identity_digest, req.canonical_for_digest, &ips_for_digest);
-    let ready = open_detour_upload_ready(
-        endpoint.as_ref(),
-        counters,
-        &dest,
-        req.deadline,
-        req.cancel,
-    )
-    .await
-    .map_err(|cause| FetchError::dial_with_path(path, cause))?;
-    let stream = wrap_vless_upload_ready(ready, req.deadline, Arc::clone(owners), req.cancel);
-    Ok((stream, path_dns_digest))
+    let total = destinations.len();
+    let mut last_cause: Option<DialFailureCause> = None;
+    for (idx, dest) in destinations.into_iter().enumerate() {
+        if req.cancel.is_cancelled() {
+            return Err(FetchError::Cancelled);
+        }
+        let now = Instant::now();
+        let rem = req.deadline.saturating_duration_since(now);
+        if rem.is_zero() {
+            return Err(FetchError::TimedOut);
+        }
+        let remaining_attempts = total.saturating_sub(idx).max(1);
+        let attempt_deadline = if remaining_attempts <= 1 {
+            req.deadline
+        } else {
+            let divisor = u32::try_from(remaining_attempts).unwrap_or(u32::MAX).max(1);
+            let slice = (rem / divisor).max(std::time::Duration::from_millis(1));
+            now.checked_add(slice)
+                .map_or(req.deadline, |t| t.min(req.deadline))
+        };
+        match open_detour_upload_ready(
+            endpoint.as_ref(),
+            counters,
+            &dest,
+            attempt_deadline,
+            req.cancel,
+        )
+        .await
+        {
+            Ok(ready) => {
+                let stream =
+                    wrap_vless_upload_ready(ready, req.deadline, Arc::clone(owners), req.cancel);
+                return Ok((stream, path_dns_digest));
+            }
+            Err(cause) => {
+                if req.cancel.is_cancelled() {
+                    return Err(FetchError::Cancelled);
+                }
+                last_cause = Some(cause);
+            }
+        }
+    }
+    let cause = last_cause
+        .unwrap_or_else(|| DialFailureCause::Message("no dialable addresses".to_owned()));
+    Err(FetchError::dial_with_path(path, cause))
 }
 
 pub(crate) fn dial_detour_host_tcp<'a>(

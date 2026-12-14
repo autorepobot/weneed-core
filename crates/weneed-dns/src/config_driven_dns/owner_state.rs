@@ -1022,59 +1022,61 @@ impl OwnerState {
                 evaluations: Vec::new(),
             };
         }
-        let (address, cache_actions, bootstrap_actions, doh_publication, evaluations) = match target.host() {
-            Host::Ip(address) => (*address, Vec::new(), Vec::new(), None, Vec::new()),
-            Host::Domain(domain) => {
-                let outcome = self
-                    .lookup_scoped(
-                        domain.as_str(),
-                        ResolveQuery::BOTH,
-                        LookupRoute::default(),
-                        deadline,
-                        resolver_scope,
-                        cancellation.clone(),
-                    )
-                    .await;
-                match outcome.result {
-                    Ok(addresses) => {
-                        let Some(address) = addresses.first().copied() else {
+        let (candidates, cache_actions, bootstrap_actions, doh_publication, evaluations) =
+            match target.host() {
+                Host::Ip(address) => (
+                    vec![address.to_canonical()],
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                ),
+                Host::Domain(domain) => {
+                    let outcome = self
+                        .lookup_scoped(
+                            domain.as_str(),
+                            ResolveQuery::BOTH,
+                            LookupRoute::default(),
+                            deadline,
+                            resolver_scope,
+                            cancellation.clone(),
+                        )
+                        .await;
+                    match outcome.result {
+                        Ok(addresses) => {
+                            let ordered = interleave_dns_dial_candidates(&addresses);
+                            if ordered.is_empty() {
+                                return DialOutcome {
+                                    result: Err(LookupFailure::EmptyResponse),
+                                    cache_actions: outcome.cache_actions,
+                                    bootstrap_actions: outcome.bootstrap_actions,
+                                    doh_publication: outcome.doh_publication,
+                                    evaluations: outcome.metadata.evaluations,
+                                };
+                            }
+                            (
+                                ordered,
+                                outcome.cache_actions,
+                                outcome.bootstrap_actions,
+                                outcome.doh_publication,
+                                outcome.metadata.evaluations,
+                            )
+                        }
+                        Err(error) => {
                             return DialOutcome {
-                                result: Err(LookupFailure::EmptyResponse),
+                                result: Err(error),
                                 cache_actions: outcome.cache_actions,
                                 bootstrap_actions: outcome.bootstrap_actions,
                                 doh_publication: outcome.doh_publication,
                                 evaluations: outcome.metadata.evaluations,
                             };
-                        };
-                        (
-                            address,
-                            outcome.cache_actions,
-                            outcome.bootstrap_actions,
-                            outcome.doh_publication,
-                            outcome.metadata.evaluations,
-                        )
-                    }
-                    Err(error) => {
-                        return DialOutcome {
-                            result: Err(error),
-                            cache_actions: outcome.cache_actions,
-                            bootstrap_actions: outcome.bootstrap_actions,
-                            doh_publication: outcome.doh_publication,
-                            evaluations: outcome.metadata.evaluations,
-                        };
+                        }
                     }
                 }
-            }
-        };
-        let socket = SocketAddr::new(address, target.port());
-        let result = connect_socket(
-            &self.platform,
-            &self.network_cancellation,
-            socket,
-            deadline,
-            cancellation,
-        )
-        .await;
+            };
+        let result = self
+            .connect_dial_candidates(candidates, target.port(), deadline, cancellation)
+            .await;
         DialOutcome {
             result,
             cache_actions,
@@ -1082,6 +1084,56 @@ impl OwnerState {
             doh_publication,
             evaluations,
         }
+    }
+
+    async fn connect_dial_candidates(
+        &self,
+        candidates: Vec<IpAddr>,
+        port: u16,
+        deadline: Instant,
+        cancellation: watch::Receiver<bool>,
+    ) -> Result<TcpStream, LookupFailure> {
+        const MAX_DIAL_ATTEMPTS: usize = 4;
+        let total = candidates.len().min(MAX_DIAL_ATTEMPTS);
+        let mut last_err = LookupFailure::Network;
+        for (idx, address) in candidates.into_iter().take(total).enumerate() {
+            if *cancellation.borrow() || self.network_cancellation.is_cancelled() {
+                return Err(LookupFailure::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(LookupFailure::DeadlineExceeded);
+            }
+            let remaining_attempts = total.saturating_sub(idx).max(1);
+            let attempt_deadline = if remaining_attempts <= 1 {
+                deadline
+            } else {
+                let rem = deadline.saturating_duration_since(now);
+                let divisor = u32::try_from(remaining_attempts).unwrap_or(u32::MAX).max(1);
+                let slice = (rem / divisor).max(Duration::from_millis(1));
+                now.checked_add(slice)
+                    .map_or(deadline, |t| t.min(deadline))
+            };
+            let socket = SocketAddr::new(address, port);
+            match connect_socket(
+                &self.platform,
+                &self.network_cancellation,
+                socket,
+                attempt_deadline,
+                cancellation.clone(),
+            )
+            .await
+            {
+                Ok(stream) => return Ok(stream),
+                Err(error) => {
+                    last_err = error;
+                    if matches!(error, LookupFailure::Cancelled | LookupFailure::NetworkScope) {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err)
     }
 
     pub(super) fn apply_cache_actions(&mut self, actions: Vec<CacheAction>, counters: &SharedCounters) {
@@ -1464,5 +1516,39 @@ impl OwnerState {
             return;
         }
     }
+}
+
+fn interleave_dns_dial_candidates(addrs: &[IpAddr]) -> Vec<IpAddr> {
+    let mut v4s = std::collections::VecDeque::new();
+    let mut v6s = std::collections::VecDeque::new();
+    let mut first_is_v6 = None;
+    for raw in addrs {
+        let ip = raw.to_canonical();
+        if first_is_v6.is_none() {
+            first_is_v6 = Some(ip.is_ipv6());
+        }
+        if ip.is_ipv6() {
+            if !v6s.contains(&ip) {
+                v6s.push_back(ip);
+            }
+        } else if !v4s.contains(&ip) {
+            v4s.push_back(ip);
+        }
+    }
+    let (mut primary, mut secondary) = if first_is_v6.unwrap_or(false) {
+        (v6s, v4s)
+    } else {
+        (v4s, v6s)
+    };
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    while !primary.is_empty() || !secondary.is_empty() {
+        if let Some(ip) = primary.pop_front() {
+            out.push(ip);
+        }
+        if let Some(ip) = secondary.pop_front() {
+            out.push(ip);
+        }
+    }
+    out
 }
 
