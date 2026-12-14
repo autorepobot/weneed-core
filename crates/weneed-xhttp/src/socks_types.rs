@@ -481,10 +481,13 @@ const fn platform_reply(error: PlatformNetworkError) -> SocksReplyCode {
 const fn io_kind_reply(kind: PlatformIoErrorKind) -> SocksReplyCode {
     match kind {
         PlatformIoErrorKind::ConnectionRefused => SocksReplyCode::ConnectionRefused,
-        PlatformIoErrorKind::NetworkUnreachable => SocksReplyCode::NetworkUnreachable,
-        PlatformIoErrorKind::HostUnreachable | PlatformIoErrorKind::AddressNotAvailable => {
-            SocksReplyCode::HostUnreachable
+        PlatformIoErrorKind::NetworkUnreachable | PlatformIoErrorKind::NetworkDown => {
+            SocksReplyCode::NetworkUnreachable
         }
+        PlatformIoErrorKind::HostUnreachable
+        | PlatformIoErrorKind::HostDown
+        | PlatformIoErrorKind::AddressNotAvailable => SocksReplyCode::HostUnreachable,
+        PlatformIoErrorKind::AddressFamilyNotSupported => SocksReplyCode::AddressTypeNotSupported,
         PlatformIoErrorKind::PermissionDenied => SocksReplyCode::ConnectionNotAllowed,
         PlatformIoErrorKind::TimedOut => SocksReplyCode::TtlExpired,
         PlatformIoErrorKind::AddressInUse | PlatformIoErrorKind::Other => {

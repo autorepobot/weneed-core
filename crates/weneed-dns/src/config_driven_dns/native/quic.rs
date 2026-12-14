@@ -27,6 +27,17 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn from_parts(
+        transport: Arc<dyn DnsQuicClient>,
+        registry: Arc<dyn DnsQuicRegistry>,
+    ) -> Self {
+        Self {
+            transport,
+            registry,
+        }
+    }
+
     pub(super) async fn exchange<T: Send + 'static>(
         &self,
         domain: &str,
@@ -65,6 +76,7 @@ impl Client {
             deadline: io.deadline,
             cancel: &stop.0,
             scope: Some(scope),
+            is_staggered_probe: io.extra.is_some_and(|e| e.is_staggered_probe),
         };
         let mut cancelled = io.cancellation.clone();
         let loop_domain: Box<str> = Box::from(domain);

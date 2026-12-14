@@ -13,8 +13,8 @@ use codec::Codec;
 pub use codec::{MAX_UDP_DATAGRAM, Packet};
 pub use session::MkcpDriverFailure;
 #[cfg(feature = "tun-tcp")]
-pub use session::dial_detour;
-pub use session::{PacketIo, Stream, accept, dial, is_peer_write_closed};
+pub use session::{dial_detour, prepare_dial_detour};
+pub use session::{BoxedDriver, PacketIo, Stream, accept, dial, is_peer_write_closed, prepare_dial};
 pub use socket::LeasedUdp;
 
 use std::sync::Arc;

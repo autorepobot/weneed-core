@@ -489,7 +489,7 @@ impl PlatformNetwork {
                 self.inner.counters.fail(
                     super::FailureOrigin::Begin,
                     PlatformNetworkError::Bind {
-                        kind: error.kind().into(),
+                        kind: super::PlatformIoErrorKind::from_io_error(&error),
                     },
                 )
             })?;
@@ -532,7 +532,9 @@ impl PlatformNetwork {
             self.authority
                 .with_establishment_admission(Some(&lease), scope, || socket.connect(target))
                 .map_err(PlatformNetworkError::NetworkAdmission)?
-                .map_err(|error| PlatformNetworkError::Connect { kind: error.kind().into() })?;
+                .map_err(|error| PlatformNetworkError::Connect {
+                    kind: super::PlatformIoErrorKind::from_io_error(&error),
+                })?;
             self.inner.counters.connects_completed.fetch_add(1, Ordering::AcqRel);
             check_lifetime_with_lease(deadline, cancellation, Some(&lease))?;
         }

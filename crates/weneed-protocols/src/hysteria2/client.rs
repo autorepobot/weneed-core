@@ -86,6 +86,50 @@ struct DialedTransport {
     hopping_guard: Option<Arc<HoppingUdpSocket>>,
 }
 
+struct Hy2EstablishedCandidate {
+    endpoint: quinn::Endpoint,
+    conn: quinn::Connection,
+    initial_lease: crate::PathLease,
+    hopping_guard: Option<Arc<HoppingUdpSocket>>,
+    drivers: Arc<SessionTasks>,
+    memory_guard: crate::quic_shared::QuicMemoryGuard,
+}
+
+struct Hy2RaceAttemptError {
+    failure: VlessRawFailure,
+    denial: Option<weneed_platform_net::quic_memory_budget::QuicMemoryDenial>,
+}
+
+struct Hy2DirectDialContext<'a> {
+    sock_quic: NativeQuicGeneralPlan,
+    authority: &'a crate::NetworkAuthority,
+    transport: &'a Arc<quinn::TransportConfig>,
+    chrome_parrot: bool,
+    known_expired: bool,
+    cost: u64,
+    deadline: Instant,
+    hs_timeout: Option<Duration>,
+    scope: Option<crate::ResolverScope>,
+    driver_tasks: &'a Arc<SessionTasks>,
+    resources: &'a Arc<SessionResources>,
+}
+
+impl Hy2DirectDialContext<'_> {
+    fn attempt_hs_deadline(&self) -> Instant {
+        self.hs_timeout
+            .map_or(self.deadline, |dur| self.deadline.min(Instant::now() + dur))
+    }
+}
+
+struct Hy2HandshakeCtx<'a> {
+    endpoint: &'a quinn::Endpoint,
+    remote: SocketAddr,
+    sni: &'a str,
+    path: &'a crate::PathLease,
+    hs_deadline: Instant,
+    cancel: &'a CancellationToken,
+}
+
 /// Global registry tracking active `Hysteria 2` client instances for orderly shutdown.
 #[derive(Clone, Default)]
 pub struct Hysteria2Registry {
@@ -525,19 +569,6 @@ impl Hysteria2OutboundEndpoint {
             &mut transport, windows, self.inner.plan.datagram_queues(),
         );
         let transport = Arc::new(transport);
-
-        resources.reserve_window(
-            &self.inner.memory_budget, cost, "hysteria2", self.inner.platform.outbound_tag(),
-        ).await?;
-
-        let ech_attempt = match &self.inner.ech {
-            Some(ech) => Some(
-                ech.resolve_async(&self.inner.base_tls_config, deadline)
-                    .await
-                    .map_err(|_| failure(Phase::Connect, Kind::Tls))?,
-            ),
-            None => None,
-        };
         let auth_gen_snapshot = self
             .inner
             .tls_auth_gen
@@ -550,15 +581,6 @@ impl Hysteria2OutboundEndpoint {
         let known_expired = peer_not_after_cached != i64::MAX && now_secs >= peer_not_after_cached
             || (client_not_after != i64::MAX && now_secs >= client_not_after);
 
-        let effective_tls = ech_attempt
-            .as_ref()
-            .map_or_else(|| Arc::clone(&self.inner.base_tls_config), |a| Arc::clone(&a.config));
-        let client_cfg = self.build_quinn_client_cfg(
-            &effective_tls,
-            Arc::clone(&transport),
-            known_expired,
-        )?;
-
         let has_obfs = !matches!(
             self.inner.plan.obfs(),
             weneed_config_adapter::Hysteria2Obfs::None
@@ -569,9 +591,26 @@ impl Hysteria2OutboundEndpoint {
             ecn: self.inner.general_quic.ecn,
         };
         let authority = self.inner.platform.network_authority().clone();
-        let socket_tracker = driver_tasks.socket_tracker();
+        let hs_timeout = self
+            .inner
+            .plan
+            .handshake_timeout_secs()
+            .map(Duration::from_secs)
+            .or_else(|| self.inner.platform.handshake_timeout());
 
-        let dialed = if let Some(realm_plan) = self.inner.plan.realm() {
+        let (endpoint, conn, initial_lease, winning_drivers) = if let Some(realm_plan) =
+            self.inner.plan.realm()
+        {
+            // Keep NAT hole-punching (`realm`) single-path semantics untouched.
+            resources
+                .reserve_window(
+                    &self.inner.memory_budget,
+                    cost,
+                    "hysteria2",
+                    self.inner.platform.outbound_tag(),
+                )
+                .await?;
+            let socket_tracker = driver_tasks.socket_tracker();
             let stun_targets = crate::hysteria_realm::resolve_stun_targets(
                 realm_plan.stun_servers(),
                 realm_plan.ip_mode(),
@@ -720,276 +759,49 @@ impl Hysteria2OutboundEndpoint {
                 Arc::clone(&demux) as Arc<dyn quinn::AsyncUdpSocket>;
             let obfs_sock = ObfsUdpSocket::wrap_if_configured(demux_dyn, self.inner.plan.obfs())
                 .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
-            DialedTransport {
-                remote: winning_peer,
-                endpoint_socket: obfs_sock,
-                initial_lease,
-                hopping_guard: None,
-            }
-        } else {
-            let seed_target = self.resolve_initial_server(deadline, cancel, scope).await?;
-            let seed_remote = seed_target.pool_or_peer_socket_addr();
-            let detour_domain = seed_target.detour_domain();
-            let initial_remote = match self.inner.plan.hopping() {
-                Some(hopping) => sample_hop_destination(seed_remote, hopping).unwrap_or(seed_remote),
-                None => seed_remote,
-            };
-            let (wrapped_sock, initial_lease) = if let Some(detour) = self.inner.platform.detour_dialer() {
-                #[cfg(not(feature = "tun-tcp"))]
-                {
-                    let _ = detour;
-                    return Err(failure(Phase::Connect, Kind::Internal));
-                }
-                #[cfg(feature = "tun-tcp")]
-                {
-                    let (detour_sock, lease) = if let Some(domain) = &detour_domain {
-                        let target = weneed_routing_core::Destination::new(
-                            weneed_routing_core::Network::Udp,
-                            weneed_routing_core::Host::Domain(domain.clone()),
-                            initial_remote.port(),
-                        );
-                        detour
-                            .open_quinn_udp_destination(
-                                target,
-                                initial_remote,
-                                deadline,
-                                cancel,
-                                authority.clone(),
-                            )
-                            .await
-                            .map_err(platform_error)?
-                    } else {
-                        detour
-                            .open_quinn_udp_socket(initial_remote, deadline, cancel, authority.clone())
-                            .await
-                            .map_err(platform_error)?
-                    };
-                    (socket_tracker.track_udp_socket(detour_sock), lease)
-                }
+            let endpoint_config = if chrome_parrot {
+                quinn::EndpointConfig::chrome_parrot()
             } else {
-                let mut prepared_sock =
-                    self.prepare_udp_socket(initial_remote, deadline, cancel, scope)?;
-                prepared_sock
-                    .emit_initial_udp_noise()
-                    .await
-                    .map_err(platform_error)?;
-                crate::vless_quic::wrap_hysteria2_udp_socket_tracked(
-                    prepared_sock,
-                    authority.clone(),
-                    sock_quic,
-                    &socket_tracker,
+                quinn::EndpointConfig::default()
+            };
+            let endpoint = quinn::Endpoint::new_with_abstract_socket(
+                endpoint_config,
+                None,
+                obfs_sock,
+                driver_tasks.clone(),
+            )
+            .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
+            let realm_hs_deadline =
+                hs_timeout.map_or(deadline, |dur| deadline.min(Instant::now() + dur));
+            let conn = self
+                .handshake_candidate_quic(
+                    &endpoint,
+                    winning_peer,
+                    &initial_lease,
+                    &transport,
+                    known_expired,
+                    realm_hs_deadline,
+                    cancel,
                 )
-                .map_err(platform_error)?
-            };
-            let obfs_abstract = ObfsUdpSocket::wrap_if_configured(wrapped_sock, self.inner.plan.obfs())
-                .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
-
-            let (endpoint_socket, hopping_guard): (
-                Arc<dyn quinn::AsyncUdpSocket>,
-                Option<Arc<HoppingUdpSocket>>,
-            ) = if let Some(hopping) = self.inner.plan.hopping() {
-                let inner_c = Arc::downgrade(&self.inner);
-                let hop_detour_domain = detour_domain.clone();
-                let dialer: HopDialFn = Arc::new(move |next_dest| {
-                    let inner_d = inner_c.clone();
-                    let auth_d = authority.clone();
-                    let hop_domain = hop_detour_domain.clone();
-                    let hop_tracker = socket_tracker.clone();
-                    Box::pin(async move {
-                        let inner = inner_d.upgrade().ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::Interrupted, "QUIC endpoint stopped")
-                        })?;
-                        let ep = Hysteria2OutboundEndpoint { inner };
-                        let hop_deadline = Instant::now()
-                            + ep.inner
-                                .platform
-                                .connect_timeout()
-                                .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT);
-                        let cancel_token = ep.inner.pool.stop.clone();
-                        let (wrapped, _hop_lease) =
-                            if let Some(detour) = ep.inner.platform.detour_dialer() {
-                                #[cfg(not(feature = "tun-tcp"))]
-                                {
-                                    let _ = (detour, hop_domain);
-                                    return Err(io::Error::new(io::ErrorKind::Unsupported, "UDP detour unavailable"));
-                                }
-                                #[cfg(feature = "tun-tcp")]
-                                {
-                                    let (detour_sock, hop_lease) = if let Some(domain) = &hop_domain {
-                                        let target = weneed_routing_core::Destination::new(
-                                            weneed_routing_core::Network::Udp,
-                                            weneed_routing_core::Host::Domain(domain.clone()),
-                                            next_dest.port(),
-                                        );
-                                        detour
-                                            .open_quinn_udp_destination(
-                                                target,
-                                                next_dest,
-                                                hop_deadline,
-                                                &cancel_token,
-                                                auth_d,
-                                            )
-                                            .await
-                                    } else {
-                                        detour
-                                            .open_quinn_udp_socket(
-                                                next_dest,
-                                                hop_deadline,
-                                                &cancel_token,
-                                                auth_d,
-                                            )
-                                            .await
-                                    }
-                                    .map_err(|_| io::Error::other("hopping detour UDP prepare failed"))?;
-                                    (hop_tracker.track_udp_socket(detour_sock), hop_lease)
-                                }
-                            } else {
-                                let mut prep = ep
-                                    .prepare_udp_socket(next_dest, hop_deadline, &cancel_token, None)
-                                    .map_err(|_| io::Error::other("hopping UDP prepare failed"))?;
-                                prep.emit_initial_udp_noise()
-                                    .await
-                                    .map_err(|_| io::Error::other("hopping UDP noise emit failed"))?;
-                                crate::vless_quic::wrap_hysteria2_udp_socket_tracked(
-                                    prep,
-                                    auth_d,
-                                    sock_quic,
-                                    &hop_tracker,
-                                )
-                                .map_err(|_| {
-                                    io::Error::other("hopping UDP lease registration failed")
-                                })?
-                            };
-                        ObfsUdpSocket::wrap_if_configured(wrapped, ep.inner.plan.obfs())
-                    })
-                });
-                let hopper = HoppingUdpSocket::new(
-                    initial_remote,
-                    initial_remote,
-                    obfs_abstract,
-                    hopping.clone(),
-                    dialer,
-                );
-                let sock_dyn: Arc<dyn quinn::AsyncUdpSocket> =
-                    Arc::clone(&hopper) as Arc<dyn quinn::AsyncUdpSocket>;
-                (sock_dyn, Some(hopper))
-            } else {
-                (obfs_abstract, None)
-            };
-            DialedTransport {
-                remote: initial_remote,
-                endpoint_socket,
-                initial_lease,
-                hopping_guard,
-            }
-        };
-        let DialedTransport {
-            remote,
-            endpoint_socket,
-            initial_lease,
-            hopping_guard,
-        } = dialed;
-
-        if let Some(hopper) = hopping_guard {
-            let _ = resources.hopper.set(hopper);
-        }
-        let sni = self.select_sni_host(&remote);
-        let runtime_dyn: Arc<dyn quinn::Runtime> = driver_tasks.clone();
-        let endpoint_config = if chrome_parrot {
-            quinn::EndpointConfig::chrome_parrot()
+                .await?;
+            (endpoint, conn, initial_lease, None)
         } else {
-            quinn::EndpointConfig::default()
+            let direct_ctx = Hy2DirectDialContext {
+                sock_quic,
+                authority: &authority,
+                transport: &transport,
+                chrome_parrot,
+                known_expired,
+                cost,
+                deadline,
+                hs_timeout,
+                scope,
+                driver_tasks: &driver_tasks,
+                resources: &resources,
+            };
+            self.establish_direct_quic(&direct_ctx, cancel).await?
         };
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(
-            endpoint_config,
-            None,
-            endpoint_socket,
-            runtime_dyn,
-        )
-        .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
-
-        let hs_deadline = self
-            .inner
-            .plan
-            .handshake_timeout_secs()
-            .map(Duration::from_secs)
-            .or_else(|| self.inner.platform.handshake_timeout())
-            .map_or(deadline, |dur| deadline.min(Instant::now() + dur));
-
-        let connect_once = |cfg: quinn::ClientConfig| {
-            let endpoint_c = endpoint.clone();
-            let sni_c = sni.clone();
-            let cancel_c = cancel.clone();
-            let path = initial_lease.clone();
-            async move {
-                let connecting = endpoint_c
-                    .connect_with(cfg, remote, &sni_c)
-                    .map_err(|_| failure(Phase::Connect, Kind::Tls))?;
-                tokio::select! {
-                    biased;
-                    () = cancel_c.cancelled() => Err(failure(Phase::Connect, Kind::Cancelled)),
-                    () = path.cancelled() => Err(failure(Phase::Connect, Kind::Cancelled)),
-                    res = tokio::time::timeout_at(hs_deadline.into(), connecting) => match res {
-                        Ok(Ok(conn)) => Ok(conn),
-                        Ok(Err(_)) => Err(failure(Phase::Connect, Kind::Tls)),
-                        Err(_) => Err(failure(Phase::Connect, Kind::Deadline)),
-                    },
-                }
-            }
-        };
-
-        let conn = match connect_once(client_cfg).await {
-            Ok(conn) => {
-                if let Some(ref attempt1) = ech_attempt {
-                    attempt1.mark_authenticated();
-                }
-                conn
-            }
-            Err(err) => {
-                if !self.inner.pool.stop.is_cancelled()
-                    && !cancel.is_cancelled()
-                    && Instant::now() < hs_deadline
-                    && let (Some(ech_ref), Some(attempt1)) =
-                        (&self.inner.ech, ech_attempt.as_ref())
-                    && let Some(retry_bytes) = attempt1.take_retry_configs()
-                {
-                    let Ok(attempt2) = ech_ref.build_retry_attempt(
-                        &self.inner.base_tls_config,
-                        &retry_bytes,
-                        hs_deadline,
-                    ) else {
-                        attempt1.mark_failed();
-                        return Err(failure(Phase::Connect, Kind::Tls));
-                    };
-                    let cfg2 = match self.build_quinn_client_cfg(
-                        &attempt2.config,
-                        Arc::clone(&transport),
-                        known_expired,
-                    ) {
-                        Ok(cfg) => cfg,
-                        Err(e2) => {
-                            attempt2.mark_failed();
-                            return Err(e2);
-                        }
-                    };
-                    match connect_once(cfg2).await {
-                        Ok(conn) => {
-                            attempt2.mark_authenticated();
-                            conn
-                        }
-                        Err(err2) => {
-                            attempt2.mark_failed();
-                            return Err(err2);
-                        }
-                    }
-                } else {
-                    if let Some(ref attempt1) = ech_attempt {
-                        attempt1.mark_failed();
-                    }
-                    return Err(err);
-                }
-            }
-        };
+        let hs_deadline = hs_timeout.map_or(deadline, |dur| deadline.min(Instant::now() + dur));
 
         let live_client_not_after = self.current_client_cert_not_after();
         let cert_not_after = AtomicI64::new(live_client_not_after.unwrap_or(i64::MAX));
@@ -1093,6 +905,9 @@ impl Hysteria2OutboundEndpoint {
         });
 
         let released = CancellationToken::new();
+        if let Some(ref drivers) = winning_drivers {
+            resources.unregister_race_drivers(drivers);
+        }
         let io = SessionIo {
             endpoint,
             conn: conn.clone(),
@@ -1100,6 +915,7 @@ impl Hysteria2OutboundEndpoint {
             released: released.clone(),
             lease: initial_lease,
             resources,
+            drivers: winning_drivers,
         };
         let session = Arc::new(PooledSession {
             conn,
@@ -1114,6 +930,726 @@ impl Hysteria2OutboundEndpoint {
             retired: AtomicBool::new(false),
         });
         Ok((session, io))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "candidate socket setup requires peer, detour domain, quic options, authority, deadlines, cancellation, scope, and driver tracker"
+    )]
+    async fn dial_direct_candidate_socket(
+        &self,
+        seed_remote: SocketAddr,
+        detour_domain: Option<&weneed_routing_core::DomainName>,
+        sock_quic: NativeQuicGeneralPlan,
+        authority: &crate::NetworkAuthority,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        scope: Option<crate::ResolverScope>,
+        driver_tasks: &Arc<SessionTasks>,
+    ) -> Result<DialedTransport, VlessRawFailure> {
+        let socket_tracker = driver_tasks.socket_tracker();
+        let initial_remote = match self.inner.plan.hopping() {
+            Some(hopping) => sample_hop_destination(seed_remote, hopping).unwrap_or(seed_remote),
+            None => seed_remote,
+        };
+        let (wrapped_sock, initial_lease) = if let Some(detour) = self.inner.platform.detour_dialer() {
+            #[cfg(not(feature = "tun-tcp"))]
+            {
+                let _ = detour;
+                return Err(failure(Phase::Connect, Kind::Internal));
+            }
+            #[cfg(feature = "tun-tcp")]
+            {
+                let (detour_sock, lease) = if let Some(domain) = detour_domain {
+                    let target = weneed_routing_core::Destination::new(
+                        weneed_routing_core::Network::Udp,
+                        weneed_routing_core::Host::Domain(domain.clone()),
+                        initial_remote.port(),
+                    );
+                    detour
+                        .open_quinn_udp_destination(
+                            target,
+                            initial_remote,
+                            deadline,
+                            cancel,
+                            authority.clone(),
+                        )
+                        .await
+                        .map_err(platform_error)?
+                } else {
+                    detour
+                        .open_quinn_udp_socket(initial_remote, deadline, cancel, authority.clone())
+                        .await
+                        .map_err(platform_error)?
+                };
+                (socket_tracker.track_udp_socket(detour_sock), lease)
+            }
+        } else {
+            let mut prepared_sock =
+                self.prepare_udp_socket(initial_remote, deadline, cancel, scope)?;
+            tokio::select! {
+                biased;
+                () = self.inner.pool.stop.cancelled() => {
+                    return Err(failure(Phase::Connect, Kind::Cancelled));
+                }
+                () = cancel.cancelled() => {
+                    return Err(failure(Phase::Connect, Kind::Cancelled));
+                }
+                res = prepared_sock.emit_initial_udp_noise() => {
+                    res.map_err(platform_error)?;
+                }
+            }
+            crate::vless_quic::wrap_hysteria2_udp_socket_tracked(
+                prepared_sock,
+                authority.clone(),
+                sock_quic,
+                &socket_tracker,
+            )
+            .map_err(platform_error)?
+        };
+        let obfs_abstract = ObfsUdpSocket::wrap_if_configured(wrapped_sock, self.inner.plan.obfs())
+            .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
+
+        let (endpoint_socket, hopping_guard) = self.wrap_hopping_socket(
+            initial_remote,
+            obfs_abstract,
+            detour_domain,
+            sock_quic,
+            authority,
+            socket_tracker,
+        );
+        Ok(DialedTransport {
+            remote: initial_remote,
+            endpoint_socket,
+            initial_lease,
+            hopping_guard,
+        })
+    }
+
+    fn wrap_hopping_socket(
+        &self,
+        initial_remote: SocketAddr,
+        obfs_abstract: Arc<dyn quinn::AsyncUdpSocket>,
+        detour_domain: Option<&weneed_routing_core::DomainName>,
+        sock_quic: NativeQuicGeneralPlan,
+        authority: &crate::NetworkAuthority,
+        socket_tracker: crate::vless_quic::SocketTracker,
+    ) -> (
+        Arc<dyn quinn::AsyncUdpSocket>,
+        Option<Arc<HoppingUdpSocket>>,
+    ) {
+        let Some(hopping) = self.inner.plan.hopping() else {
+            return (obfs_abstract, None);
+        };
+        let inner_c = Arc::downgrade(&self.inner);
+        let hop_detour_domain = detour_domain.cloned();
+        let authority_c = authority.clone();
+        let dialer: HopDialFn = Arc::new(move |next_dest| {
+            let inner_d = inner_c.clone();
+            let auth_d = authority_c.clone();
+            let hop_domain = hop_detour_domain.clone();
+            let hop_tracker = socket_tracker.clone();
+            Box::pin(async move {
+                let inner = inner_d.upgrade().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Interrupted, "QUIC endpoint stopped")
+                })?;
+                let ep = Hysteria2OutboundEndpoint { inner };
+                ep.dial_hop_udp_socket(
+                    next_dest,
+                    hop_domain.as_ref(),
+                    sock_quic,
+                    auth_d,
+                    &hop_tracker,
+                )
+                .await
+            })
+        });
+        let hopper = HoppingUdpSocket::new(
+            initial_remote,
+            initial_remote,
+            obfs_abstract,
+            hopping.clone(),
+            dialer,
+        );
+        let sock_dyn: Arc<dyn quinn::AsyncUdpSocket> =
+            Arc::clone(&hopper) as Arc<dyn quinn::AsyncUdpSocket>;
+        (sock_dyn, Some(hopper))
+    }
+
+    async fn dial_hop_udp_socket(
+        &self,
+        next_dest: SocketAddr,
+        #[cfg_attr(
+            not(feature = "tun-tcp"),
+            allow(
+                unused_variables,
+                reason = "detour domain is only forwarded when tun-tcp detour dialing is enabled"
+            )
+        )]
+        hop_domain: Option<&weneed_routing_core::DomainName>,
+        sock_quic: NativeQuicGeneralPlan,
+        auth_d: crate::NetworkAuthority,
+        hop_tracker: &crate::vless_quic::SocketTracker,
+    ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        let hop_deadline = Instant::now()
+            + self
+                .inner
+                .platform
+                .connect_timeout()
+                .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT);
+        let cancel_token = self.inner.pool.stop.clone();
+        let (wrapped, _hop_lease) = if let Some(detour) = self.inner.platform.detour_dialer() {
+            #[cfg(not(feature = "tun-tcp"))]
+            {
+                let _ = detour;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "UDP detour unavailable",
+                ));
+            }
+            #[cfg(feature = "tun-tcp")]
+            {
+                let (detour_sock, hop_lease) = if let Some(domain) = hop_domain {
+                    let target = weneed_routing_core::Destination::new(
+                        weneed_routing_core::Network::Udp,
+                        weneed_routing_core::Host::Domain(domain.clone()),
+                        next_dest.port(),
+                    );
+                    detour
+                        .open_quinn_udp_destination(
+                            target,
+                            next_dest,
+                            hop_deadline,
+                            &cancel_token,
+                            auth_d,
+                        )
+                        .await
+                } else {
+                    detour
+                        .open_quinn_udp_socket(next_dest, hop_deadline, &cancel_token, auth_d)
+                        .await
+                }
+                .map_err(|_| io::Error::other("hopping detour UDP prepare failed"))?;
+                (hop_tracker.track_udp_socket(detour_sock), hop_lease)
+            }
+        } else {
+            let mut prep = self
+                .prepare_udp_socket(next_dest, hop_deadline, &cancel_token, None)
+                .map_err(|_| io::Error::other("hopping UDP prepare failed"))?;
+            prep.emit_initial_udp_noise()
+                .await
+                .map_err(|_| io::Error::other("hopping UDP noise emit failed"))?;
+            crate::vless_quic::wrap_hysteria2_udp_socket_tracked(
+                prep,
+                auth_d,
+                sock_quic,
+                hop_tracker,
+            )
+            .map_err(|_| io::Error::other("hopping UDP lease registration failed"))?
+        };
+        ObfsUdpSocket::wrap_if_configured(wrapped, self.inner.plan.obfs())
+    }
+
+    async fn connect_quic_once(
+        &self,
+        ctx: &Hy2HandshakeCtx<'_>,
+        cfg: quinn::ClientConfig,
+    ) -> Result<quinn::Connection, VlessRawFailure> {
+        let connecting = ctx
+            .endpoint
+            .connect_with(cfg, ctx.remote, ctx.sni)
+            .map_err(|_| failure(Phase::Connect, Kind::Tls))?;
+        tokio::select! {
+            biased;
+            () = self.inner.pool.stop.cancelled() => Err(failure(Phase::Connect, Kind::Cancelled)),
+            () = ctx.cancel.cancelled() => Err(failure(Phase::Connect, Kind::Cancelled)),
+            () = ctx.path.cancelled() => Err(failure(Phase::Connect, Kind::Cancelled)),
+            res = tokio::time::timeout_at(ctx.hs_deadline.into(), connecting) => match res {
+                Ok(Ok(conn)) => Ok(conn),
+                Ok(Err(conn_err)) => {
+                    let io_err: io::Error = conn_err.into();
+                    if crate::dial_failover::is_local_unreachable_io_error(&io_err) {
+                        Err(VlessRawFailure::io(Phase::Connect, &io_err))
+                    } else {
+                        Err(failure(Phase::Connect, Kind::Tls))
+                    }
+                }
+                Err(_) => Err(failure(Phase::Connect, Kind::Deadline)),
+            },
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "QUIC handshake coordinates endpoint, peer, lease, transport, expiry flag, deadline, and cancellation"
+    )]
+    async fn handshake_candidate_quic(
+        &self,
+        endpoint: &quinn::Endpoint,
+        remote: SocketAddr,
+        initial_lease: &crate::PathLease,
+        transport: &Arc<quinn::TransportConfig>,
+        known_expired: bool,
+        hs_deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<quinn::Connection, VlessRawFailure> {
+        let ech_attempt = match &self.inner.ech {
+            Some(ech) => Some(tokio::select! {
+                biased;
+                () = self.inner.pool.stop.cancelled() => {
+                    return Err(failure(Phase::Connect, Kind::Cancelled));
+                }
+                () = cancel.cancelled() => {
+                    return Err(failure(Phase::Connect, Kind::Cancelled));
+                }
+                resolved = ech.resolve_async(&self.inner.base_tls_config, hs_deadline) => {
+                    resolved.map_err(|_| failure(Phase::Connect, Kind::Tls))?
+                }
+            }),
+            None => None,
+        };
+        let effective_tls = ech_attempt
+            .as_ref()
+            .map_or_else(|| Arc::clone(&self.inner.base_tls_config), |a| Arc::clone(&a.config));
+        let client_cfg =
+            self.build_quinn_client_cfg(&effective_tls, Arc::clone(transport), known_expired)?;
+        let sni = self.select_sni_host(&remote);
+        let ctx = Hy2HandshakeCtx {
+            endpoint,
+            remote,
+            sni: &sni,
+            path: initial_lease,
+            hs_deadline,
+            cancel,
+        };
+
+        match self.connect_quic_once(&ctx, client_cfg).await {
+            Ok(conn) => {
+                if let Some(ref attempt1) = ech_attempt {
+                    attempt1.mark_authenticated();
+                }
+                Ok(conn)
+            }
+            Err(err) => {
+                if !self.inner.pool.stop.is_cancelled()
+                    && !cancel.is_cancelled()
+                    && Instant::now() < hs_deadline
+                    && let (Some(ech_ref), Some(attempt1)) =
+                        (&self.inner.ech, ech_attempt.as_ref())
+                    && let Some(retry_bytes) = attempt1.take_retry_configs()
+                {
+                    let Ok(attempt2) = ech_ref.build_retry_attempt(
+                        &self.inner.base_tls_config,
+                        &retry_bytes,
+                        hs_deadline,
+                    ) else {
+                        attempt1.mark_failed();
+                        return Err(failure(Phase::Connect, Kind::Tls));
+                    };
+                    let cfg2 = match self.build_quinn_client_cfg(
+                        &attempt2.config,
+                        Arc::clone(transport),
+                        known_expired,
+                    ) {
+                        Ok(cfg) => cfg,
+                        Err(e2) => {
+                            attempt2.mark_failed();
+                            return Err(e2);
+                        }
+                    };
+                    match self.connect_quic_once(&ctx, cfg2).await {
+                        Ok(conn) => {
+                            attempt2.mark_authenticated();
+                            Ok(conn)
+                        }
+                        Err(err2) => {
+                            attempt2.mark_failed();
+                            Err(err2)
+                        }
+                    }
+                } else {
+                    if let Some(ref attempt1) = ech_attempt {
+                        attempt1.mark_failed();
+                    }
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    async fn cleanup_hy2_candidate(
+        resources: &SessionResources,
+        conn: Option<quinn::Connection>,
+        endpoint: Option<quinn::Endpoint>,
+        hopping_guard: Option<Arc<HoppingUdpSocket>>,
+        drivers: &Arc<SessionTasks>,
+        memory_guard: crate::quic_shared::QuicMemoryGuard,
+    ) {
+        if let Some(hopper) = hopping_guard {
+            hopper.mark_closed();
+            resources.unregister_race_hopper(&hopper);
+        }
+        if let Some(conn) = conn {
+            conn.close(CLOSE_ERR_CODE_OK.into(), b"");
+            drop(conn);
+        }
+        if let Some(endpoint) = endpoint {
+            endpoint.close(CLOSE_ERR_CODE_OK.into(), b"");
+            drop(endpoint);
+        }
+        resources.finish_race_drivers(drivers, Instant::now()).await;
+        drop(memory_guard);
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "direct Hysteria2 establishment selects single-target preservation vs Q1 staggered Happy Eyeballs racing with deterministic loser teardown"
+    )]
+    async fn establish_direct_quic(
+        &self,
+        ctx: &Hy2DirectDialContext<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<
+        (
+            quinn::Endpoint,
+            quinn::Connection,
+            crate::PathLease,
+            Option<Arc<SessionTasks>>,
+        ),
+        VlessRawFailure,
+    > {
+        let seed_target = self
+            .resolve_initial_server(ctx.deadline, cancel, ctx.scope)
+            .await?;
+        let seed_remote = seed_target.pool_or_peer_socket_addr();
+        let detour_domain = seed_target.detour_domain();
+        let has_static_hopping_ips = self
+            .inner
+            .plan
+            .hopping()
+            .is_some_and(|hopping| !hopping.ips.is_empty());
+
+        let candidates = if detour_domain.is_some() || has_static_hopping_ips {
+            // Preserve static multi-IP hopping pool and detour-domain semantics untouched.
+            vec![seed_remote]
+        } else {
+            let raw_candidates: &[SocketAddr] = match &seed_target {
+                crate::server_resolution::ResolvedServerTarget::Socket { candidates, .. }
+                    if !candidates.is_empty() =>
+                {
+                    candidates
+                }
+                _ => std::slice::from_ref(&seed_remote),
+            };
+            let selected = crate::dial_failover::select_failover_socket_addrs_with_strategy(
+                raw_candidates,
+                self.inner.ip_strategy,
+            );
+            if selected.is_empty() {
+                vec![seed_remote]
+            } else {
+                selected
+            }
+        };
+
+        if candidates.len() <= 1 {
+            let target_remote = candidates.first().copied().unwrap_or(seed_remote);
+            ctx.resources
+                .reserve_window(
+                    &self.inner.memory_budget,
+                    ctx.cost,
+                    "hysteria2",
+                    self.inner.platform.outbound_tag(),
+                )
+                .await?;
+            let DialedTransport {
+                remote,
+                endpoint_socket,
+                initial_lease,
+                hopping_guard,
+            } = self
+                .dial_direct_candidate_socket(
+                    target_remote,
+                    detour_domain.as_ref(),
+                    ctx.sock_quic,
+                    ctx.authority,
+                    ctx.deadline,
+                    cancel,
+                    ctx.scope,
+                    ctx.driver_tasks,
+                )
+                .await?;
+            if let Some(hopper) = hopping_guard
+                && ctx.resources.hopper.set(hopper).is_err()
+            {
+                return Err(failure(Phase::Connect, Kind::Internal));
+            }
+            let endpoint_config = if ctx.chrome_parrot {
+                quinn::EndpointConfig::chrome_parrot()
+            } else {
+                quinn::EndpointConfig::default()
+            };
+            let endpoint = quinn::Endpoint::new_with_abstract_socket(
+                endpoint_config,
+                None,
+                endpoint_socket,
+                ctx.driver_tasks.clone(),
+            )
+            .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
+            let conn = self
+                .handshake_candidate_quic(
+                    &endpoint,
+                    remote,
+                    &initial_lease,
+                    ctx.transport,
+                    ctx.known_expired,
+                    ctx.attempt_hs_deadline(),
+                    cancel,
+                )
+                .await?;
+            return Ok((endpoint, conn, initial_lease, None));
+        }
+
+        let policy = crate::quic_happy_eyeballs::QuicHappyEyeballsPolicy::default();
+        let detour_domain_ref = detour_domain.as_ref();
+        let race_result = crate::quic_happy_eyeballs::race_quic_candidates(
+            candidates,
+            policy,
+            ctx.deadline,
+            cancel,
+            &self.inner.pool.stop,
+            |cand_remote, attempt_cancel, is_staggered| async move {
+                let memory_guard = if is_staggered {
+                    let Some(guard) = self.inner.memory_budget.try_reserve(ctx.cost) else {
+                        return Err(Hy2RaceAttemptError {
+                            failure: failure(
+                                Phase::Connect,
+                                Kind::Platform(PlatformNetworkError::QuicMemoryLimit),
+                            ),
+                            denial: None,
+                        });
+                    };
+                    guard
+                } else {
+                    let handoff = tokio::select! {
+                        biased;
+                        () = self.inner.pool.stop.cancelled() => {
+                            Err(failure(Phase::Connect, Kind::Cancelled))
+                        }
+                        () = attempt_cancel.cancelled() => {
+                            Err(failure(Phase::Connect, Kind::Cancelled))
+                        }
+                        res = ctx
+                            .resources
+                            .claim_window_handoff(&self.inner.memory_budget, ctx.cost) => res,
+                    };
+                    if let Err(err) = handoff {
+                        return Err(Hy2RaceAttemptError {
+                            failure: err,
+                            denial: None,
+                        });
+                    }
+                    match self.inner.memory_budget.reserve(ctx.cost) {
+                        Ok(guard) => guard,
+                        Err(denial) => {
+                            return Err(Hy2RaceAttemptError {
+                                failure: failure(
+                                    Phase::Connect,
+                                    Kind::Platform(PlatformNetworkError::QuicMemoryLimit),
+                                ),
+                                denial: Some(denial),
+                            });
+                        }
+                    }
+                };
+
+                let attempt_drivers = ctx.resources.spawn_race_drivers();
+
+                let dialed = match self
+                    .dial_direct_candidate_socket(
+                        cand_remote,
+                        detour_domain_ref,
+                        ctx.sock_quic,
+                        ctx.authority,
+                        ctx.deadline,
+                        &attempt_cancel,
+                        ctx.scope,
+                        &attempt_drivers,
+                    )
+                    .await
+                {
+                    Ok(dialed) => dialed,
+                    Err(err) => {
+                        Self::cleanup_hy2_candidate(
+                            ctx.resources,
+                            None,
+                            None,
+                            None,
+                            &attempt_drivers,
+                            memory_guard,
+                        )
+                        .await;
+                        return Err(Hy2RaceAttemptError {
+                            failure: err,
+                            denial: None,
+                        });
+                    }
+                };
+
+                let DialedTransport {
+                    remote,
+                    endpoint_socket,
+                    initial_lease,
+                    hopping_guard,
+                } = dialed;
+                if let Some(ref hopper) = hopping_guard {
+                    ctx.resources.register_race_hopper(hopper);
+                }
+
+                let endpoint_config = if ctx.chrome_parrot {
+                    quinn::EndpointConfig::chrome_parrot()
+                } else {
+                    quinn::EndpointConfig::default()
+                };
+                let endpoint = match quinn::Endpoint::new_with_abstract_socket(
+                    endpoint_config,
+                    None,
+                    endpoint_socket,
+                    attempt_drivers.clone(),
+                ) {
+                    Ok(endpoint) => endpoint,
+                    Err(err) => {
+                        Self::cleanup_hy2_candidate(
+                            ctx.resources,
+                            None,
+                            None,
+                            hopping_guard,
+                            &attempt_drivers,
+                            memory_guard,
+                        )
+                        .await;
+                        return Err(Hy2RaceAttemptError {
+                            failure: VlessRawFailure::io(Phase::Connect, &err),
+                            denial: None,
+                        });
+                    }
+                };
+
+                match self
+                    .handshake_candidate_quic(
+                        &endpoint,
+                        remote,
+                        &initial_lease,
+                        ctx.transport,
+                        ctx.known_expired,
+                        ctx.attempt_hs_deadline(),
+                        &attempt_cancel,
+                    )
+                    .await
+                {
+                    Ok(conn)
+                        if !attempt_cancel.is_cancelled()
+                            && !cancel.is_cancelled()
+                            && !self.inner.pool.stop.is_cancelled() =>
+                    {
+                        Ok(Hy2EstablishedCandidate {
+                            endpoint,
+                            conn,
+                            initial_lease,
+                            hopping_guard,
+                            drivers: attempt_drivers,
+                            memory_guard,
+                        })
+                    }
+                    Ok(conn) => {
+                        Self::cleanup_hy2_candidate(
+                            ctx.resources,
+                            Some(conn),
+                            Some(endpoint),
+                            hopping_guard,
+                            &attempt_drivers,
+                            memory_guard,
+                        )
+                        .await;
+                        Err(Hy2RaceAttemptError {
+                            failure: failure(Phase::Connect, Kind::Cancelled),
+                            denial: None,
+                        })
+                    }
+                    Err(err) => {
+                        Self::cleanup_hy2_candidate(
+                            ctx.resources,
+                            None,
+                            Some(endpoint),
+                            hopping_guard,
+                            &attempt_drivers,
+                            memory_guard,
+                        )
+                        .await;
+                        Err(Hy2RaceAttemptError {
+                            failure: err,
+                            denial: None,
+                        })
+                    }
+                }
+            },
+            |err: &Hy2RaceAttemptError| {
+                crate::quic_happy_eyeballs::classify_vless_quic_failure(&err.failure)
+            },
+            |extra: Hy2EstablishedCandidate| async move {
+                Self::cleanup_hy2_candidate(
+                    ctx.resources,
+                    Some(extra.conn),
+                    Some(extra.endpoint),
+                    extra.hopping_guard,
+                    &extra.drivers,
+                    extra.memory_guard,
+                )
+                .await;
+            },
+        )
+        .await;
+
+        match race_result {
+            Ok(winner) => {
+                ctx.resources
+                    .install_window(&self.inner.memory_budget, ctx.cost, winner.memory_guard)?;
+                if let Some(hopper) = winner.hopping_guard {
+                    ctx.resources.unregister_race_hopper(&hopper);
+                    if ctx.resources.hopper.set(hopper).is_err() {
+                        return Err(failure(Phase::Connect, Kind::Internal));
+                    }
+                }
+                Ok((
+                    winner.endpoint,
+                    winner.conn,
+                    winner.initial_lease,
+                    Some(winner.drivers),
+                ))
+            }
+            Err(crate::quic_happy_eyeballs::QuicRaceError::Cancelled) => {
+                Err(failure(Phase::Connect, Kind::Cancelled))
+            }
+            Err(crate::quic_happy_eyeballs::QuicRaceError::Deadline) => {
+                Err(failure(Phase::Connect, Kind::Deadline))
+            }
+            Err(crate::quic_happy_eyeballs::QuicRaceError::NoCandidates) => {
+                Err(failure(Phase::Connect, Kind::Internal))
+            }
+            Err(crate::quic_happy_eyeballs::QuicRaceError::Attempt(err)) => {
+                if err.failure.kind == Kind::Platform(PlatformNetworkError::QuicMemoryLimit)
+                    && let Some(denial) = err.denial
+                {
+                    self.inner.memory_budget.record_rejection(
+                        denial,
+                        "hysteria2",
+                        "client",
+                        self.inner.platform.outbound_tag(),
+                    );
+                }
+                Err(err.failure)
+            }
+        }
     }
 
     async fn resolve_initial_server(
@@ -1140,17 +1676,27 @@ impl Hysteria2OutboundEndpoint {
                 let dom_s = domain.as_str().to_owned();
                 let dom_name = weneed_routing_core::DomainName::new(domain.clone())
                     .map_err(|_| failure(Phase::Connect, Kind::Internal))?;
-                let allow_v4 = self.inner.ip_strategy
-                    != Some(weneed_config_adapter::NativeDnsIpStrategy::Ipv6Only);
-                let allow_v6 = self.inner.ip_strategy
-                    != Some(weneed_config_adapter::NativeDnsIpStrategy::Ipv4Only);
-                let addrs = tokio::net::lookup_host((dom_s, ep.port))
-                    .await
-                    .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
-                let candidates: Box<[SocketAddr]> = addrs
-                    .into_iter()
-                    .filter(|a| (a.is_ipv4() && allow_v4) || (a.is_ipv6() && allow_v6))
-                    .collect();
+                let raw_addrs: Vec<SocketAddr> = tokio::select! {
+                    biased;
+                    () = self.inner.pool.stop.cancelled() => {
+                        return Err(failure(Phase::Connect, Kind::Cancelled));
+                    }
+                    () = cancel.cancelled() => {
+                        return Err(failure(Phase::Connect, Kind::Cancelled));
+                    }
+                    () = tokio::time::sleep_until(deadline.into()) => {
+                        return Err(failure(Phase::Connect, Kind::Deadline));
+                    }
+                    res = tokio::net::lookup_host((dom_s, ep.port)) => {
+                        res.map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?.collect()
+                    }
+                };
+                let candidates: Box<[SocketAddr]> =
+                    crate::dial_failover::select_failover_socket_addrs_with_strategy(
+                        &raw_addrs,
+                        self.inner.ip_strategy,
+                    )
+                    .into_boxed_slice();
                 let addr = candidates
                     .first()
                     .copied()
@@ -2125,3 +2671,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "happy_eyeballs_tests.rs"]
+mod happy_eyeballs_tests;

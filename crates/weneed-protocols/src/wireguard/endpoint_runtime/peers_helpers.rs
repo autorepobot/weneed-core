@@ -23,10 +23,14 @@ use weneed_routing_core::{Host, IpPrefix};
 
 use super::super::allowed_ips::WgCidr;
 use super::super::device::{PreHandshakeIpFilter, WgPeerSpec};
+#[cfg(feature = "tun-tcp")]
+use super::super::device::WgDeviceHandle;
 use super::super::protocol::{AmneziaWireConfig, CpsToken, InclusiveRange, SignaturePacketSpec};
 use super::types::{LivePeerEntry, WireguardEndpointRuntime, format_host, format_ip_prefix};
 #[cfg(feature = "tun-tcp")]
 use crate::dial_detour::DetourDialer;
+#[cfg(feature = "tun-tcp")]
+use crate::tun_udp_outbound::TunUdpError;
 
 impl WireguardEndpointRuntime {
     #[must_use]
@@ -394,49 +398,85 @@ impl WireguardEndpointRuntime {
 }
 
 #[cfg(feature = "tun-tcp")]
+fn is_local_unreachable_tun_udp_error(err: &TunUdpError) -> bool {
+    match err {
+        TunUdpError::Io(kind) => crate::dial_failover::is_local_unreachable_io_error_kind(*kind),
+        TunUdpError::Platform(p) => crate::dial_failover::is_local_unreachable_platform_error(p),
+        TunUdpError::Dispatch(crate::TcpDispatchError::Platform(p)) => {
+            crate::dial_failover::is_local_unreachable_platform_error(p)
+        }
+        TunUdpError::Selected { error, .. } => is_local_unreachable_tun_udp_error(error),
+        _ => false,
+    }
+}
+
+#[cfg(feature = "tun-tcp")]
 pub(super) async fn run_detour_outer_pump(
     detour: DetourDialer,
     mut outbound_rx: tokio::sync::mpsc::Receiver<(usize, SocketAddr, Vec<u8>)>,
     inbound_tx: tokio::sync::mpsc::Sender<(usize, SocketAddr, Vec<u8>)>,
+    device_handle: WgDeviceHandle,
     stop: CancellationToken,
     parent_cancel: CancellationToken,
 ) {
-    let mut active: HashMap<SocketAddr, tokio::sync::mpsc::Sender<Vec<u8>>> = HashMap::new();
-    let (dead_tx, mut dead_rx) = tokio::sync::mpsc::channel::<SocketAddr>(32);
-    let mut pumps = tokio::task::JoinSet::new();
+    let mut active: HashMap<SocketAddr, (u64, tokio::sync::mpsc::Sender<Vec<u8>>)> = HashMap::new();
+    let mut next_gen: u64 = 1;
+    let mut pumps: tokio::task::JoinSet<(SocketAddr, u64)> = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             biased;
             () = parent_cancel.cancelled() => break,
             () = stop.cancelled() => break,
-            Some(gone) = dead_rx.recv() => {
-                active.remove(&gone);
+            Some(joined) = pumps.join_next(), if !pumps.is_empty() => {
+                if let Ok((gone, gone_gen)) = joined
+                    && active
+                        .get(&gone)
+                        .is_some_and(|(cur_gen, _)| *cur_gen == gone_gen)
+                {
+                    active.remove(&gone);
+                }
             }
             item = outbound_rx.recv() => {
                 let Some((sock_idx, dst_addr, payload)) = item else { break };
-                if let Some(tx) = active.get(&dst_addr)
-                    && tx.try_send(payload.clone()).is_ok()
-                {
-                    continue;
-                }
+                let payload = if let Some((_, tx)) = active.get(&dst_addr) {
+                    match tx.try_send(payload) {
+                        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => continue,
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(returned)) => {
+                            active.remove(&dst_addr);
+                            returned
+                        }
+                    }
+                } else {
+                    payload
+                };
                 let deadline = Instant::now() + Duration::from_secs(10);
                 let target = Destination::new(
                     weneed_routing_core::Network::Udp,
                     Host::Ip(dst_addr.ip()),
                     dst_addr.port(),
                 );
-                let Ok(open) = detour.open_udp(target, deadline, stop.clone()).await else {
-                    continue;
+                let open = match detour.open_udp(target, deadline, stop.clone()).await {
+                    Ok(open) => open,
+                    Err(err) => {
+                        if crate::dial_failover::is_local_unreachable_platform_error(&err) {
+                            device_handle.try_report_outer_send_unreachable(dst_addr);
+                        }
+                        continue;
+                    }
                 };
                 let Some(conn) = open.connection else {
                     continue;
                 };
                 let permit = open.stream;
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
-                let _ = tx.try_send(payload);
-                active.insert(dst_addr, tx);
+                if tx.try_send(payload).is_err() {
+                    continue;
+                }
+                let pump_gen = next_gen;
+                next_gen = next_gen.wrapping_add(1).max(1);
+                active.insert(dst_addr, (pump_gen, tx));
                 let in_tx = inbound_tx.clone();
-                let dead_c = dead_tx.clone();
+                let handle_c = device_handle.clone();
                 let stop_c = stop.clone();
                 pumps.spawn(async move {
                     let _permit = permit;
@@ -447,7 +487,10 @@ pub(super) async fn run_detour_outer_pump(
                             () = stop_c.cancelled() => break,
                             pkt = rx.recv() => {
                                 let Some(pkt) = pkt else { break };
-                                if writer.send(&pkt).await.is_err() {
+                                if let Err(err) = writer.send(&pkt).await {
+                                    if is_local_unreachable_tun_udp_error(&err) {
+                                        handle_c.try_report_outer_send_unreachable(dst_addr);
+                                    }
                                     break;
                                 }
                             }
@@ -463,8 +506,10 @@ pub(super) async fn run_detour_outer_pump(
                             }
                         }
                     }
-                    let _ = writer.finish().await;
-                    let _ = dead_c.try_send(dst_addr);
+                    if writer.finish().await.is_err() {
+                        // Detour UDP writer already closed.
+                    }
+                    (dst_addr, pump_gen)
                 });
             }
         }

@@ -1,0 +1,324 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+use super::*;
+use serde_json::json;
+use weneed_config_adapter::OutboundProtocolPlan;
+
+fn parse_tuic_outbound(outbound: &serde_json::Value) -> NativeTuicOutboundPlan {
+    let cfg = weneed_config_adapter::parse_native_config_json(
+        &json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{"tag": "in", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": 1080}}],
+            "outbound": [outbound],
+            "route": {"final": outbound["tag"]}
+        })
+        .to_string(),
+    )
+    .expect("parse tuic outbound config");
+    match cfg.outbounds()[0].protocol() {
+        OutboundProtocolPlan::Tuic(p) => p.clone(),
+        _ => unreachable!(),
+    }
+}
+
+struct StaticMultiResolver(Vec<std::net::IpAddr>);
+
+impl weneed_routing_core::Resolver for StaticMultiResolver {
+    fn lookup(
+        &self,
+        _domain: &weneed_routing_core::DomainName,
+        query: weneed_routing_core::ResolveQuery,
+    ) -> Result<Vec<std::net::IpAddr>, weneed_routing_core::ResolveError> {
+        let out: Vec<std::net::IpAddr> = self
+            .0
+            .iter()
+            .copied()
+            .filter(|ip| {
+                if query == weneed_routing_core::ResolveQuery::IPV4 {
+                    ip.is_ipv4()
+                } else if query == weneed_routing_core::ResolveQuery::IPV6 {
+                    ip.is_ipv6()
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if out.is_empty() {
+            Err(weneed_routing_core::ResolveError::EmptyResponse)
+        } else {
+            Ok(out)
+        }
+    }
+}
+
+async fn serve_mini_tuic_connection(incoming: quinn::Incoming, stop_conn: CancellationToken) {
+    let Ok(conn) = incoming.await else { return };
+    // Drain client Authenticate uni-stream(s) cleanly.
+    let uni_conn = conn.clone();
+    let uni_stop = stop_conn.clone();
+    let uni_task = tokio::spawn(async move {
+        loop {
+            let mut recv = tokio::select! {
+                () = uni_stop.cancelled() => break,
+                res = uni_conn.accept_uni() => match res {
+                    Ok(r) => r,
+                    Err(_) => break,
+                },
+            };
+            let mut discard = [0u8; 128];
+            let _ = recv.read(&mut discard).await;
+        }
+    });
+    loop {
+        let accepted = tokio::select! {
+            () = stop_conn.cancelled() => break,
+            res = conn.accept_bi() => match res {
+                Ok(pair) => pair,
+                Err(_) => break,
+            },
+        };
+        let (mut send, mut recv) = accepted;
+        tokio::spawn(async move {
+            // Read TUIC Connect header: [VER, CMD_CONNECT, ATYP=0x01(IPv4), 4B IP, 2B port]
+            let mut hdr = [0u8; 9];
+            if recv.read_exact(&mut hdr).await.is_err() {
+                return;
+            }
+            let mut buf = [0u8; 256];
+            if let Ok(Some(n)) = recv.read(&mut buf).await
+                && n > 0
+            {
+                let _ = send.write_all(&buf[..n]).await;
+            }
+            let _ = send.finish();
+        });
+    }
+    uni_task.abort();
+}
+
+fn spawn_mini_tuic_echo_server() -> (
+    SocketAddr,
+    CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    use quinn::crypto::rustls::QuicServerConfig;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    let generated = rcgen::generate_simple_self_signed(vec!["tuic.happy.test".to_owned()])
+        .expect("generate tuic test cert");
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut srv_tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls 1.3")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![generated.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into(),
+        )
+        .expect("server cert");
+    srv_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+        QuicServerConfig::try_from(srv_tls).expect("quinn server crypto"),
+    ));
+    let endpoint = quinn::Endpoint::server(srv_cfg, (std::net::Ipv4Addr::LOCALHOST, 0).into())
+        .expect("bind mini tuic server");
+    let addr = endpoint.local_addr().expect("tuic server local addr");
+    let stop = CancellationToken::new();
+    let stop_c = stop.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let incoming = tokio::select! {
+                () = stop_c.cancelled() => break,
+                inc = endpoint.accept() => match inc {
+                    Some(inc) => inc,
+                    None => break,
+                },
+            };
+            tokio::spawn(serve_mini_tuic_connection(incoming, stop_c.clone()));
+        }
+        endpoint.close(0u32.into(), b"");
+    });
+    (addr, stop, task)
+}
+
+async fn bind_alternate_blackhole_for_port(
+    port: u16,
+) -> (std::net::IpAddr, Option<tokio::net::UdpSocket>) {
+    if let Ok(sock) = tokio::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, port)).await {
+        return (std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), Some(sock));
+    }
+    let alt_v4 = std::net::Ipv4Addr::new(127, 0, 0, 2);
+    if let Ok(sock) = tokio::net::UdpSocket::bind((alt_v4, port)).await {
+        return (std::net::IpAddr::V4(alt_v4), Some(sock));
+    }
+    (std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), None)
+}
+
+#[tokio::test]
+async fn tuic_happy_eyeballs_domain_and_port_only_hopping_win_with_zero_leak() {
+    let (live_addr, srv_stop, srv_task) = spawn_mini_tuic_echo_server();
+    let (blackhole_ip, _blackhole_sock) =
+        bind_alternate_blackhole_for_port(live_addr.port()).await;
+    let backend = crate::server_resolution::ServerResolutionBackend::legacy(Arc::new(
+        StaticMultiResolver(vec![blackhole_ip, live_addr.ip()]),
+    ));
+
+    for port_only_hopping in [false, true] {
+        let mut settings = json!({
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "password": "tuic-secret",
+            "zeroRttHandshake": true
+        });
+        let server_obj = if port_only_hopping {
+            settings["hopping"] = json!({
+                "ports": [live_addr.port().to_string()],
+                "intervalSecs": 60
+            });
+            json!({ "address": "tuic.happy.test" })
+        } else {
+            json!({ "address": "tuic.happy.test", "port": live_addr.port() })
+        };
+        let plan = parse_tuic_outbound(&json!({
+            "tag": "tuic-he",
+            "protocol": "tuic",
+            "server": server_obj,
+            "security": {
+                "type": "tls",
+                "settings": { "serverName": "tuic.happy.test", "insecure": true }
+            },
+            "settings": settings
+        }));
+        let ep = TuicOutboundEndpoint::prepare(
+            &plan,
+            PlatformNetwork::default(),
+            Arc::new(RawCounters::default()),
+            Some(backend.clone()),
+            Arc::new(weneed_routing_core::FirstAddress),
+            NativeQuicGeneralPlan::default(),
+            GeneralQuicLimits {
+                max_memory_bytes: 256 * 1024 * 1024,
+                ..GeneralQuicLimits::default()
+            },
+        )
+        .expect("prepare tuic endpoint");
+
+        let cancel = CancellationToken::new();
+        let dest = Destination::new(
+            Network::Tcp,
+            weneed_routing_core::Host::Ip(std::net::Ipv4Addr::LOCALHOST.into()),
+            80,
+        );
+        let mut ready = tokio::time::timeout(
+            Duration::from_secs(15),
+            ep.begin_scoped(
+                &dest,
+                Instant::now() + Duration::from_secs(12),
+                &cancel,
+                Arc::new(RawSessionFacts::new()),
+                None,
+            ),
+        )
+        .await
+        .expect("tuic dial timed out")
+        .expect("tuic Q1 must fail over from blackhole to live peer");
+
+        let msg = b"tuic-he-ok";
+        assert_eq!(ready.writer.write(msg).await.expect("tuic write"), msg.len());
+        let mut echoed = [0u8; 32];
+        let n = ready.reader.read(&mut echoed).await.expect("tuic read");
+        assert_eq!(&echoed[..n], msg);
+
+        let live_used = ep.inner.memory_budget.used_bytes();
+        assert!(live_used > 0, "winning tuic session must hold its memory reservation");
+        assert!(
+            live_used <= 64 * 1024 * 1024,
+            "unexpectedly high live memory budget (possible loser leak): {live_used}"
+        );
+
+        drop(ready);
+        ep.shutdown().await;
+        assert_eq!(ep.inner.memory_budget.used_bytes(), 0);
+        let snap = ep.transport_snapshot();
+        assert!(snap.clean(), "port_only_hopping={port_only_hopping}: {snap:?}");
+    }
+
+    srv_stop.cancel();
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn tuic_static_hopping_ips_preserves_single_seed_semantics() {
+    let (live_addr, srv_stop, srv_task) = spawn_mini_tuic_echo_server();
+    let backend = crate::server_resolution::ServerResolutionBackend::legacy(Arc::new(
+        StaticMultiResolver(vec![
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)),
+        ]),
+    ));
+    let plan = parse_tuic_outbound(&json!({
+        "tag": "tuic-hop-ips",
+        "protocol": "tuic",
+        "security": {
+            "type": "tls",
+            "settings": { "serverName": "tuic.happy.test", "insecure": true }
+        },
+        "settings": {
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "password": "tuic-secret",
+            "hopping": {
+                "ips": ["127.0.0.1"],
+                "ports": [live_addr.port().to_string()],
+                "intervalSecs": 60
+            }
+        }
+    }));
+    let ep = TuicOutboundEndpoint::prepare(
+        &plan,
+        PlatformNetwork::default(),
+        Arc::new(RawCounters::default()),
+        Some(backend),
+        Arc::new(weneed_routing_core::FirstAddress),
+        NativeQuicGeneralPlan::default(),
+        GeneralQuicLimits::default(),
+    )
+    .expect("prepare tuic static hopping.ips endpoint");
+
+    let cancel = CancellationToken::new();
+    let dest = Destination::new(
+        Network::Tcp,
+        weneed_routing_core::Host::Ip(std::net::Ipv4Addr::LOCALHOST.into()),
+        80,
+    );
+    let mut ready = tokio::time::timeout(
+        Duration::from_secs(15),
+        ep.begin_scoped(
+            &dest,
+            Instant::now() + Duration::from_secs(12),
+            &cancel,
+            Arc::new(RawSessionFacts::new()),
+            None,
+        ),
+    )
+    .await
+    .expect("tuic static hopping.ips dial timed out")
+    .expect("tuic static hopping.ips must connect via configured hopping IP");
+
+    let msg = b"tuic-hop-ok";
+    assert_eq!(ready.writer.write(msg).await.expect("write"), msg.len());
+    let mut echoed = [0u8; 32];
+    let n = ready.reader.read(&mut echoed).await.expect("read");
+    assert_eq!(&echoed[..n], msg);
+
+    drop(ready);
+    ep.shutdown().await;
+    let snap = ep.transport_snapshot();
+    assert!(snap.clean(), "{snap:?}");
+    assert_eq!(
+        snap.sockets_opened, 1,
+        "static hopping.ips must preserve single-seed dial without racing: {snap:?}"
+    );
+
+    srv_stop.cancel();
+    let _ = srv_task.await;
+}

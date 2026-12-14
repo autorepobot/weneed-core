@@ -116,6 +116,7 @@ fn pair_with_alpn(alpn: &[u8]) -> (Client, quinn::Endpoint, Arc<Tasks>) {
         name: NAME.to_owned(),
         protection: PacketProtection::new(plan.quic().unwrap()),
         parents: Mutex::new(Vec::new()),
+        dns_pool: DnsPoolState::default(),
         windows: Arc::default(),
         protocol: Protocol::Vless,
         #[cfg(feature = "transport-xhttp-h3")]
@@ -227,6 +228,7 @@ async fn exercise_pooled_replacement(windows: u64) {
                     released: CancellationToken::new(),
                     lease,
                     resources,
+                    drivers: None,
                 };
                 Ok((session, io))
             },
@@ -803,6 +805,7 @@ async fn auxiliary_cleanup_covers_rejected_publication_and_active_stop() {
                         released: CancellationToken::new(),
                         lease,
                         resources,
+                        drivers: None,
                     },
                 ))
             },
@@ -1379,6 +1382,7 @@ async fn quic_reports_late_protect_and_joins_it_before_stop_returns() {
             name: client.name.clone(),
             protection: client.protection.clone(),
             parents: Mutex::new(Vec::new()),
+            dns_pool: DnsPoolState::default(),
             windows: Arc::default(),
             protocol: Protocol::Vless,
             #[cfg(feature = "transport-xhttp-h3")]
@@ -1562,4 +1566,606 @@ async fn g09_quic_client_evicts_and_retires_stale_parent_on_tls_auth_gen_and_exp
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn happy_eyeballs_advances_immediately_on_local_unreachable() {
+    tokio::time::timeout(ROUND_TRIP, async {
+        let (client, endpoint, server_tasks) = pair();
+        let cost = 1_048_576_u64;
+        let client = client.with_memory_cost(cost);
+        let budget = crate::quic_shared::QuicMemoryBudget::new(cost * 2);
+        let registry = ClientRegistry::new(4, 4).with_shared_memory_budget(Arc::clone(&budget));
+        let platform = PlatformNetwork::default();
+        let cancel = CancellationToken::new();
+        let live_addr = endpoint.local_addr().expect("live server local addr");
+        let bad_v6 = SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), live_addr.port());
+        let candidates = vec![
+            // IPv6 remote paired with IPv4 bind source triggers immediate SourceFamilyMismatch
+            // (local unreachable) across every OS without relying on host routing tables.
+            DialCandidate {
+                remote: bad_v6,
+                source: Some(std::net::IpAddr::V4(HOST)),
+            },
+            DialCandidate {
+                remote: live_addr,
+                source: None,
+            },
+        ];
+        let dial = Dial {
+            platform: &platform,
+            remote: bad_v6,
+            detour_domain: None,
+            source: Some(std::net::IpAddr::V4(HOST)),
+            deadline: Instant::now() + BOUND,
+            cancel: &cancel,
+            scope: None,
+        };
+
+        let (established, srv) = tokio::join!(
+            client.dial_candidates(&registry, &dial, &candidates),
+            accept(&endpoint)
+        );
+        let mut established = established.expect("second candidate must win immediately");
+        let mut peer = accept_stream(&mut established.stream, &srv).await;
+        exchange(&mut established.stream, &mut peer).await;
+
+        assert_eq!(budget.used_bytes(), cost);
+        assert_eq!(registry.snapshot().connections_established, 1);
+
+        drop((established, peer, srv));
+        registry.shutdown(DRAIN).await;
+        assert_eq!(budget.used_bytes(), 0);
+        let snap = registry.snapshot();
+        assert!(snap.clean(), "{snap:?}");
+        server_tasks
+            .close_endpoint(endpoint, 0, Instant::now() + BOUND, true, std::future::pending())
+            .await;
+    })
+    .await
+    .expect("local unreachable immediate advance test timed out");
+}
+
+#[tokio::test]
+async fn happy_eyeballs_staggers_cancels_blackhole_reuses_winner_with_zero_memory_leak() {
+    tokio::time::timeout(ROUND_TRIP, async {
+        let (client, endpoint, server_tasks) = pair();
+        let cost = 1_048_576_u64;
+        let client = client.with_memory_cost(cost);
+        let budget = crate::quic_shared::QuicMemoryBudget::new(cost * 2);
+        let registry = ClientRegistry::new(4, 4).with_shared_memory_budget(Arc::clone(&budget));
+        let platform = PlatformNetwork::default();
+        let cancel = CancellationToken::new();
+
+        let blackhole = tokio::net::UdpSocket::bind((HOST, 0))
+            .await
+            .expect("bind silent blackhole udp socket");
+        let blackhole_addr = blackhole.local_addr().expect("blackhole local addr");
+        let live_addr = endpoint.local_addr().expect("live server local addr");
+
+        let candidates = vec![
+            DialCandidate {
+                remote: blackhole_addr,
+                source: None,
+            },
+            DialCandidate {
+                remote: live_addr,
+                source: None,
+            },
+        ];
+        let dial = Dial {
+            platform: &platform,
+            remote: blackhole_addr,
+            detour_domain: None,
+            source: None,
+            deadline: Instant::now() + BOUND,
+            cancel: &cancel,
+            scope: None,
+        };
+
+        let probe_blackhole = async {
+            let mut buf = [0u8; 2048];
+            let (n, _src) = blackhole
+                .recv_from(&mut buf)
+                .await
+                .expect("blackhole must observe primary QUIC Initial datagram");
+            assert!(n > 0);
+        };
+
+        let (established, srv, ()) = tokio::join!(
+            client.dial_candidates(&registry, &dial, &candidates),
+            accept(&endpoint),
+            probe_blackhole,
+        );
+        let mut established = established.expect("staggered second candidate must win");
+        let mut peer = accept_stream(&mut established.stream, &srv).await;
+        exchange(&mut established.stream, &mut peer).await;
+
+        // Losing blackhole attempt must already have released its memory guard,
+        // socket, and connection slot before dial_candidates returned.
+        assert_eq!(
+            budget.used_bytes(),
+            cost,
+            "loser QuicMemoryBudget must be released deterministically before winner returns"
+        );
+        let active_snap = registry.snapshot();
+        assert_eq!(active_snap.connections, 1, "{active_snap:?}");
+        assert_eq!(active_snap.connections_established, 1, "{active_snap:?}");
+        assert_eq!(active_snap.sockets_opened, 2, "{active_snap:?}");
+        assert_eq!(active_snap.sockets_closed, 1, "{active_snap:?}");
+
+        // Second dial with the same candidate list must reuse the pooled winning parent
+        // instead of re-racing the blackholed primary candidate.
+        let mut second = client
+            .dial_candidates(&registry, &dial, &candidates)
+            .await
+            .expect("second dial must reuse pooled winning parent");
+        let mut peer2 = accept_stream(&mut second.stream, &srv).await;
+        exchange(&mut second.stream, &mut peer2).await;
+        let reused_snap = registry.snapshot();
+        assert_eq!(reused_snap.connections_established, 1, "{reused_snap:?}");
+        assert_eq!(reused_snap.sockets_opened, 2, "{reused_snap:?}");
+
+        drop((established, second, peer, peer2, srv));
+        registry.shutdown(DRAIN).await;
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(platform.network_authority().snapshot().active_leases, 0);
+        let final_snap = registry.snapshot();
+        assert!(final_snap.clean(), "{final_snap:?}");
+        assert_eq!(final_snap.sockets_opened, 2, "{final_snap:?}");
+        assert_eq!(final_snap.sockets_closed, 2, "{final_snap:?}");
+        server_tasks
+            .close_endpoint(endpoint, 0, Instant::now() + BOUND, true, std::future::pending())
+            .await;
+    })
+    .await
+    .expect("staggered blackhole failover test timed out");
+}
+
+struct SharedCertPairFixture {
+    client: Client,
+    server_a: (quinn::Endpoint, Arc<Tasks>),
+    server_b: (quinn::Endpoint, Arc<Tasks>),
+}
+
+fn build_shared_cert_client_and_two_servers(cost: u64) -> SharedCertPairFixture {
+    let generated = rcgen::generate_simple_self_signed(vec![NAME.to_owned()])
+        .expect("generate self-signed cert");
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(generated.cert.der().clone())
+        .expect("add root cert");
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls 1.3 client")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(tls).expect("quinn client crypto"),
+    ));
+    client_cfg.transport_config(Arc::new(transport_config(false)));
+
+    let make_server = || {
+        let mut srv_tls = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("tls 1.3 server")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![generated.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into(),
+            )
+            .expect("server cert");
+        srv_tls.alpn_protocols = vec![b"h2".to_vec()];
+        let mut srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(srv_tls).expect("quinn server crypto"),
+        ));
+        srv_cfg.transport_config(Arc::new(transport_config(true)));
+        let tasks = Arc::new(Tasks::new(Arc::new(Counters::default())));
+        let std_sock = UdpSocket::bind((HOST, 0)).expect("bind test server udp");
+        let ep = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(srv_cfg),
+            std_sock,
+            tasks.clone(),
+        )
+        .expect("server endpoint");
+        (ep, tasks)
+    };
+
+    let client = Client {
+        config: client_cfg,
+        name: NAME.to_owned(),
+        protection: PacketProtection::unwrapped(),
+        parents: Mutex::new(Vec::new()),
+        dns_pool: DnsPoolState::default(),
+        windows: Arc::default(),
+        protocol: Protocol::Vless,
+        #[cfg(feature = "transport-xhttp-h3")]
+        native_xmux: None,
+        #[cfg(feature = "transport-xhttp-h3")]
+        hopping: None,
+        quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
+        max_streams_per_connection: 0,
+        memory_cost: cost,
+        ech: None,
+        tls_meta: None,
+    };
+    SharedCertPairFixture {
+        client,
+        server_a: make_server(),
+        server_b: make_server(),
+    }
+}
+
+async fn spawn_delayed_udp_forwarder(
+    target: SocketAddr,
+    delay: Duration,
+    stop: CancellationToken,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let front = Arc::new(
+        tokio::net::UdpSocket::bind((HOST, 0))
+            .await
+            .expect("bind delayed front udp"),
+    );
+    let front_addr = front.local_addr().expect("delayed front addr");
+    let back = Arc::new(
+        tokio::net::UdpSocket::bind((HOST, 0))
+            .await
+            .expect("bind delayed back udp"),
+    );
+    back.connect(target).await.expect("connect back sock");
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        let (first_len, client_peer) = tokio::select! {
+            () = stop.cancelled() => return,
+            res = front.recv_from(&mut buf) => match res {
+                Ok(pair) => pair,
+                Err(_) => return,
+            },
+        };
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        if back.send(&buf[..first_len]).await.is_err() {
+            return;
+        }
+        let mut c2s = [0u8; 4096];
+        let mut s2c = [0u8; 4096];
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => break,
+                res = front.recv_from(&mut c2s) => {
+                    let Ok((n, _)) = res else { break };
+                    if back.send(&c2s[..n]).await.is_err() { break; }
+                }
+                res = back.recv(&mut s2c) => {
+                    let Ok(n) = res else { break };
+                    if front.send_to(&s2c[..n], client_peer).await.is_err() { break; }
+                }
+            }
+        }
+    });
+    (front_addr, task)
+}
+
+#[tokio::test]
+async fn happy_eyeballs_memory_limit_on_staggered_probe_degrades_to_serial_and_lets_first_succeed()
+{
+    tokio::time::timeout(ROUND_TRIP, async {
+        let cost = 1_048_576_u64;
+        let SharedCertPairFixture {
+            client,
+            server_a: (ep0, tasks0),
+            server_b: (ep1, tasks1),
+        } = build_shared_cert_client_and_two_servers(cost);
+        let addr0 = ep0.local_addr().expect("ep0 local addr");
+        let addr1 = ep1.local_addr().expect("ep1 local addr");
+        let proxy_stop = CancellationToken::new();
+        let (delayed_addr, proxy_task) =
+            spawn_delayed_udp_forwarder(addr0, Duration::from_millis(500), proxy_stop.clone())
+                .await;
+
+        let budget = crate::quic_shared::QuicMemoryBudget::new(cost);
+        let registry = ClientRegistry::new(4, 4).with_shared_memory_budget(Arc::clone(&budget));
+        let platform = PlatformNetwork::default();
+        let cancel = CancellationToken::new();
+        let candidates = vec![
+            DialCandidate {
+                remote: delayed_addr,
+                source: None,
+            },
+            DialCandidate {
+                remote: addr1,
+                source: None,
+            },
+        ];
+        let dial = Dial {
+            platform: &platform,
+            remote: delayed_addr,
+            detour_domain: None,
+            source: None,
+            deadline: Instant::now() + BOUND,
+            cancel: &cancel,
+            scope: None,
+        };
+
+        let ep1_accepted = Arc::new(AtomicUsize::new(0));
+        let ep1_accepted_c = Arc::clone(&ep1_accepted);
+        let ep1_watcher = tokio::spawn(async move {
+            if ep1.accept().await.is_some() {
+                ep1_accepted_c.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            ep1
+        });
+
+        let (established, srv0) = tokio::join!(
+            client.dial_candidates(&registry, &dial, &candidates),
+            accept(&ep0),
+        );
+        let mut established =
+            established.expect("candidate 0 must survive memory-limit serial degradation");
+        let mut peer0 = accept_stream(&mut established.stream, &srv0).await;
+        exchange(&mut established.stream, &mut peer0).await;
+
+        assert_eq!(
+            ep1_accepted.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "staggered candidate 1 should have hit QuicMemoryLimit and degraded to serial"
+        );
+        assert_eq!(
+            budget.snapshot().rejected_total,
+            0,
+            "degraded staggered probe must not record a terminal QuicMemoryBudget rejection"
+        );
+        assert_eq!(budget.used_bytes(), cost);
+
+        proxy_stop.cancel();
+        let _ = proxy_task.await;
+        drop((established, peer0, srv0));
+        registry.shutdown(DRAIN).await;
+        assert_eq!(budget.used_bytes(), 0);
+        let snap = registry.snapshot();
+        assert!(snap.clean(), "{snap:?}");
+
+        tasks0
+            .close_endpoint(ep0, 0, Instant::now() + BOUND, true, std::future::pending())
+            .await;
+        ep1_watcher.abort();
+        let _ = ep1_watcher.await;
+        tasks1.drain(Instant::now() + BOUND, true).await;
+    })
+    .await
+    .expect("memory-limit serial degradation test timed out");
+}
+
+#[tokio::test]
+async fn happy_eyeballs_memory_limit_serial_fallback_retries_second_after_first_fails() {
+    tokio::time::timeout(ROUND_TRIP, async {
+        let (client, endpoint, server_tasks) = pair();
+        let cost = 1_048_576_u64;
+        let client = client.with_memory_cost(cost);
+        // Budget allows only 1 connection at a time.
+        let budget = crate::quic_shared::QuicMemoryBudget::new(cost);
+        let registry = ClientRegistry::new(4, 4).with_shared_memory_budget(Arc::clone(&budget));
+        // Per-attempt handshake timeout of 1500ms lets candidate 1 probe at 300ms (hitting
+        // QuicMemoryLimit and degrading to serial), then candidate 0 times out at 1500ms,
+        // deterministically releases its memory guard, and candidate 1 succeeds serially
+        // with generous margin for slow CI runners.
+        let platform = PlatformNetwork::default()
+            .with_phase_timeouts(None, Some(Duration::from_millis(1500)));
+        let cancel = CancellationToken::new();
+
+        let blackhole = tokio::net::UdpSocket::bind((HOST, 0))
+            .await
+            .expect("bind blackhole udp socket");
+        let blackhole_addr = blackhole.local_addr().expect("blackhole local addr");
+        let live_addr = endpoint.local_addr().expect("live server local addr");
+        let candidates = vec![
+            DialCandidate {
+                remote: blackhole_addr,
+                source: None,
+            },
+            DialCandidate {
+                remote: live_addr,
+                source: None,
+            },
+        ];
+        let dial = Dial {
+            platform: &platform,
+            remote: blackhole_addr,
+            detour_domain: None,
+            source: None,
+            deadline: Instant::now() + BOUND,
+            cancel: &cancel,
+            scope: None,
+        };
+
+        let (established, srv) = tokio::join!(
+            client.dial_candidates(&registry, &dial, &candidates),
+            accept(&endpoint),
+        );
+        let mut established =
+            established.expect("candidate 1 must succeed serially after candidate 0 releases budget");
+        let mut peer = accept_stream(&mut established.stream, &srv).await;
+        exchange(&mut established.stream, &mut peer).await;
+
+        assert_eq!(budget.used_bytes(), cost);
+        assert_eq!(budget.snapshot().rejected_total, 0);
+        assert_eq!(registry.snapshot().connections_established, 1);
+
+        drop((established, peer, srv));
+        registry.shutdown(DRAIN).await;
+        assert_eq!(budget.used_bytes(), 0);
+        let snap = registry.snapshot();
+        assert!(snap.clean(), "{snap:?}");
+        server_tasks
+            .close_endpoint(endpoint, 0, Instant::now() + BOUND, true, std::future::pending())
+            .await;
+    })
+    .await
+    .expect("memory-limit serial fallback test timed out");
+}
+
+fn build_doq_client_and_server(cost: u64) -> (Client, quinn::Endpoint, Arc<Tasks>) {
+    let generated = rcgen::generate_simple_self_signed(vec![NAME.to_owned()])
+        .expect("generate doq self-signed cert");
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(generated.cert.der().clone())
+        .expect("add root cert");
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls 1.3 client")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"doq".to_vec()];
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(tls).expect("quinn doq client crypto"),
+    ));
+    client_cfg.transport_config(Arc::new(transport_config(false)));
+
+    let mut srv_tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls 1.3 server")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![generated.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into(),
+        )
+        .expect("server cert");
+    srv_tls.alpn_protocols = vec![b"doq".to_vec()];
+    let mut srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+        QuicServerConfig::try_from(srv_tls).expect("quinn doq server crypto"),
+    ));
+    srv_cfg.transport_config(Arc::new(transport_config(true)));
+    let tasks = Arc::new(Tasks::new(Arc::new(Counters::default())));
+    let std_sock = UdpSocket::bind((HOST, 0)).expect("bind doq server udp");
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(srv_cfg),
+        std_sock,
+        tasks.clone(),
+    )
+    .expect("doq server endpoint");
+    let client = Client {
+        config: client_cfg,
+        name: NAME.to_owned(),
+        protection: PacketProtection::unwrapped(),
+        parents: Mutex::new(Vec::new()),
+        dns_pool: DnsPoolState::default(),
+        windows: Arc::default(),
+        protocol: Protocol::Doq,
+        #[cfg(feature = "transport-xhttp-h3")]
+        native_xmux: None,
+        #[cfg(feature = "transport-xhttp-h3")]
+        hopping: None,
+        quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
+        max_streams_per_connection: 0,
+        memory_cost: cost,
+        ech: None,
+        tls_meta: None,
+    };
+    (client, endpoint, tasks)
+}
+
+#[tokio::test]
+async fn doq_staggered_probe_bypasses_primary_endpoint_lock_and_degrades_cleanly_under_memory_limit()
+{
+    tokio::time::timeout(ROUND_TRIP, async {
+        let cost = 1_048_576_u64;
+        let (client, endpoint, server_tasks) = build_doq_client_and_server(cost);
+
+        // 1. Tight 1x budget: primary blackhole holds the budget and per-endpoint lock for ep0,
+        //    while staggered probe for ep1 immediately observes QuicMemoryLimit without blocking
+        //    on ep0's lock or recording a terminal rejection.
+        let budget = crate::quic_shared::QuicMemoryBudget::new(cost);
+        let registry = ClientRegistry::new(4, 4).with_shared_memory_budget(Arc::clone(&budget));
+        let platform = PlatformNetwork::default()
+            .with_phase_timeouts(Some(Duration::from_millis(1500)), None);
+        let cancel = CancellationToken::new();
+
+        let blackhole = tokio::net::UdpSocket::bind((HOST, 0))
+            .await
+            .expect("bind doq blackhole");
+        let blackhole_addr = blackhole.local_addr().expect("blackhole addr");
+        let live_addr = endpoint.local_addr().expect("live doq server addr");
+
+        let dial_ep0 = Dial {
+            platform: &platform,
+            remote: blackhole_addr,
+            detour_domain: None,
+            source: None,
+            deadline: Instant::now() + BOUND,
+            cancel: &cancel,
+            scope: None,
+        };
+        let dial_ep1 = Dial {
+            platform: &platform,
+            remote: live_addr,
+            detour_domain: None,
+            source: None,
+            deadline: Instant::now() + BOUND,
+            cancel: &cancel,
+            scope: None,
+        };
+
+        let mut ep0_fut = Box::pin(client.with_parent(&registry, &dial_ep0, async |_res| Ok(())));
+        // Drive ep0 until it has reserved the 1x memory budget (and entered handshake).
+        let ep0_reserved = tokio::select! {
+            biased;
+            res = &mut ep0_fut => panic!("blackhole ep0 finished unexpectedly early: {res:?}"),
+            () = async {
+                while budget.used_bytes() < cost {
+                    tokio::task::yield_now().await;
+                }
+            } => true,
+        };
+        assert!(ep0_reserved);
+
+        // Staggered probe for ep1 must NOT deadlock on ep0's per-endpoint lock and must NOT
+        // record a terminal QuicMemoryBudget rejection.
+        let probe_err = client
+            .with_parent_staggered_probe(&registry, &dial_ep1, async |_res| Ok(()))
+            .await
+            .expect_err("staggered probe under 1x budget must return QuicMemoryLimit");
+        assert_eq!(
+            probe_err.kind,
+            Kind::Platform(PlatformNetworkError::QuicMemoryLimit)
+        );
+        assert_eq!(budget.snapshot().rejected_total, 0);
+
+        // Wait for ep0 to hit its 1500ms connect_timeout; deterministic released.await guarantees
+        // budget.used_bytes() == 0 immediately upon return.
+        let ep0_err = ep0_fut.await.expect_err("blackhole ep0 must time out");
+        assert_eq!(ep0_err.kind, Kind::Deadline);
+        assert_eq!(
+            budget.used_bytes(),
+            0,
+            "failed DNS dial must release QuicMemoryGuard before returning"
+        );
+
+        // Serial retry on ep1 now succeeds cleanly with zero spurious rejections.
+        let (res1, srv) = tokio::join!(
+            client.with_parent(&registry, &dial_ep1, async |slot| Ok(slot.remote())),
+            accept(&endpoint),
+        );
+        assert_eq!(res1.expect("serial ep1 retry must succeed"), live_addr);
+        assert_eq!(budget.snapshot().rejected_total, 0);
+        assert_eq!(budget.used_bytes(), cost);
+
+        drop(srv);
+        registry.shutdown(DRAIN).await;
+        assert_eq!(budget.used_bytes(), 0);
+        let snap = registry.snapshot();
+        assert!(snap.clean(), "{snap:?}");
+        server_tasks
+            .close_endpoint(endpoint, 0, Instant::now() + BOUND, true, std::future::pending())
+            .await;
+    })
+    .await
+    .expect("doq staggered probe memory-limit test timed out");
 }

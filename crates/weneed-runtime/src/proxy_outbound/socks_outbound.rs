@@ -605,7 +605,7 @@ impl SocksOutboundEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         scope: Option<crate::ResolverScope>,
-    ) -> Result<SocketAddr, VlessRawFailure> {
+    ) -> Result<Vec<SocketAddr>, VlessRawFailure> {
         let backend = self.resolution_backend.clone().ok_or_else(|| {
             VlessRawFailure::new(Phase::ResponseHeader, Kind::Internal)
         })?;
@@ -630,7 +630,7 @@ impl SocksOutboundEndpoint {
         let named = self.plan.domain_resolver();
         let cancel_c = cancel.clone();
         let bridge = ResolutionBlockingBridge::default();
-        let mut ips = bridge
+        let ips = bridge
             .run(deadline, cancel, move || {
                 backend.lookup_with_context_selected(
                     &domain_c,
@@ -643,12 +643,15 @@ impl SocksOutboundEndpoint {
             })
             .await
             .map_err(|err| map_resolve_failure(&err, authority, resolve_scope))?;
-        ips.retain(|ip| {
-            let ip = ip.to_canonical();
-            (ip.is_ipv4() && allow_v4) || (ip.is_ipv6() && allow_v6)
-        });
-        ips.dedup();
-        if ips.is_empty() {
+        let mut unique = Vec::with_capacity(ips.len());
+        for raw in ips {
+            let ip = raw.to_canonical();
+            if ((ip.is_ipv4() && allow_v4) || (ip.is_ipv6() && allow_v6)) && !unique.contains(&ip)
+            {
+                unique.push(ip);
+            }
+        }
+        if unique.is_empty() {
             return Err(VlessRawFailure::new(
                 Phase::ResponseHeader,
                 Kind::Io(io::ErrorKind::HostUnreachable),
@@ -656,18 +659,31 @@ impl SocksOutboundEndpoint {
         }
         match self.ip_strategy {
             Some(weneed_config_adapter::NativeDnsIpStrategy::PreferIpv4) => {
-                ips.sort_by_key(|ip| u8::from(ip.to_canonical().is_ipv6()));
+                unique.sort_by_key(|ip| u8::from(ip.is_ipv6()));
             }
             Some(weneed_config_adapter::NativeDnsIpStrategy::PreferIpv6) => {
-                ips.sort_by_key(|ip| u8::from(ip.to_canonical().is_ipv4()));
+                unique.sort_by_key(|ip| u8::from(ip.is_ipv4()));
             }
             _ => {}
         }
-        let idx = self.selector.select(&ips);
-        let ip = *ips
-            .get(idx)
-            .ok_or_else(|| VlessRawFailure::new(Phase::ResponseHeader, Kind::Internal))?;
-        Ok(SocketAddr::new(ip.to_canonical(), port))
+        let idx = self.selector.select(&unique).min(unique.len() - 1);
+        if idx > 0 {
+            unique.rotate_left(idx);
+        }
+        let ordered = weneed_protocols::dial_failover::select_failover_ips_with_strategy(
+            &unique,
+            self.ip_strategy,
+        );
+        if ordered.is_empty() {
+            return Err(VlessRawFailure::new(
+                Phase::ResponseHeader,
+                Kind::Io(io::ErrorKind::HostUnreachable),
+            ));
+        }
+        Ok(ordered
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect())
     }
 
     #[cfg(feature = "tun-tcp")]
@@ -878,26 +894,14 @@ impl SocksOutboundEndpoint {
             }
             .into());
         }
-        let relay_addr = match relay_host {
-            Host::Ip(ip) => SocketAddr::new(ip.to_canonical(), relay_port),
+        let relay_addrs = match relay_host {
+            Host::Ip(ip) => vec![SocketAddr::new(ip.to_canonical(), relay_port)],
             Host::Domain(domain) => self
                 .resolve_udp_relay_domain(&domain, relay_port, deadline, cancel, ctrl.scope)
                 .await
                 .map_err(map_raw_failure_to_tun_udp)?,
         };
-        let udp_source = select_dial_source(self.legacy_source, self.plan.dial_sources(), relay_addr)
-            .map_err(map_raw_failure_to_tun_udp)?;
-        let udp = self
-            .platform
-            .connect_udp_with_lease(
-                PlatformNetworkPurpose::FreedomUdp,
-                relay_addr,
-                udp_source,
-                deadline,
-                cancel,
-                ctrl.scope,
-            )
-            .map_err(TunUdpError::Platform)?;
+        let udp = self.connect_udp_relay_candidates(&relay_addrs, deadline, cancel, ctrl.scope)?;
         Ok(crate::tun_udp_outbound::RuntimeUdpConnection::SocksUdp {
             lease: ctrl.lease,
             inner: SocksUdpConnectionKind::Native {
@@ -908,6 +912,58 @@ impl SocksOutboundEndpoint {
             },
         }
         .into())
+    }
+
+    #[cfg(feature = "tun-tcp")]
+    pub(super) fn connect_udp_relay_candidates(
+        &self,
+        relay_addrs: &[SocketAddr],
+        deadline: Instant,
+        cancel: &CancellationToken,
+        scope: Option<crate::ResolverScope>,
+    ) -> Result<crate::platform_network::LeasedUdpSocket, TunUdpError> {
+        let total = relay_addrs.len();
+        let mut last_err: Option<TunUdpError> = None;
+        for (idx, &relay_addr) in relay_addrs.iter().enumerate() {
+            check_dispatch_lifetime(deadline, cancel).map_err(TunUdpError::Dispatch)?;
+            let udp_source = match select_dial_source(
+                self.legacy_source,
+                self.plan.dial_sources(),
+                relay_addr,
+            ) {
+                Ok(source) => source,
+                Err(err) => {
+                    let mapped = map_raw_failure_to_tun_udp(err);
+                    if weneed_protocols::dial_failover::is_local_unreachable_vless_failure(&err)
+                        && idx + 1 < total
+                    {
+                        last_err = Some(mapped);
+                        continue;
+                    }
+                    return Err(mapped);
+                }
+            };
+            match self.platform.connect_udp_with_lease(
+                PlatformNetworkPurpose::FreedomUdp,
+                relay_addr,
+                udp_source,
+                deadline,
+                cancel,
+                scope,
+            ) {
+                Ok(udp) => return Ok(udp),
+                Err(err) => {
+                    if weneed_protocols::dial_failover::is_local_unreachable_platform_error(&err)
+                        && idx + 1 < total
+                    {
+                        last_err = Some(TunUdpError::Platform(err));
+                        continue;
+                    }
+                    return Err(TunUdpError::Platform(err));
+                }
+            }
+        }
+        Err(last_err.unwrap_or(TunUdpError::Io(io::ErrorKind::HostUnreachable)))
     }
 
     #[cfg(feature = "tun-tcp")]

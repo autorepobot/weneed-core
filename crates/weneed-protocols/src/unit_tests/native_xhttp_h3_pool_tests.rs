@@ -581,3 +581,183 @@ async fn h3_pool_preserves_local_h3_protocol_violation_driver_failure() {
         "local H3 protocol violation was lost: {terminal:?}"
     );
 }
+
+fn prepare_split_h3_plans(
+    upload_server: &TestServer,
+    download_server: &TestServer,
+) -> (
+    crate::xhttp_h3_outbound::ClientPlan,
+    crate::xhttp_h3_outbound::DownloadPlan,
+) {
+    use crate::xhttp_h3_outbound::{ClientPlan, DownloadPlan};
+    use rustls::pki_types::pem::PemObject as _;
+
+    let cfg = serde_json::json!({
+        "general":{"schema":{"major":1,"minor":0}},
+        "inbound":[{"tag":"local","protocol":"socks","listen":{"address":"127.0.0.1","port":10801}}],
+        "outbound":[{
+            "tag":"h3-he-out",
+            "protocol":"vless",
+            "server":{"address":"127.0.0.1","port":upload_server.address.port()},
+            "settings":{"uuid":"00112233-4455-6677-8899-aabbccddeeff"},
+            "security":{"type":"tls","settings":{"serverName":SERVER_NAME,"trust":{"caCerts":[upload_server.ca_pem]}}},
+            "transport":{
+                "type":"xhttp",
+                "settings":{
+                    "host":upload_server.authority(),
+                    "path":"/api/",
+                    "httpVersion":"h3",
+                    "mode":"packet-up",
+                    "padding":{"bytes":1},
+                    "packetUp":{"minPostsIntervalMs":0},
+                    "placement":{"seq":{"in":"query","key":"seq"}},
+                    "xmux":{"maxConnections":2,"maxRequests":200},
+                    "download":{
+                        "server":{"address":"127.0.0.1","port":download_server.address.port()},
+                        "security":{"type":"tls","settings":{"serverName":SERVER_NAME,"trust":{"caCerts":[download_server.ca_pem]}}},
+                        "host":download_server.authority(),
+                        "path":"/api/",
+                        "httpVersion":"h3"
+                    }
+                }
+            }
+        }],
+        "route":{"final":"h3-he-out"}
+    });
+    let cfg = weneed_config_adapter::parse_native_config_json(&cfg.to_string())
+        .expect("parse xhttp-h3 split download config");
+    let stream = cfg.outbounds()[0].stream().expect("stream plan");
+    let download_leg = stream.xhttp_download().expect("xhttp h3 download leg");
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(upload_server.ca_pem.as_bytes()).expect("parse upload ca"))
+        .expect("add upload ca");
+    roots
+        .add(CertificateDer::from_pem_slice(download_server.ca_pem.as_bytes()).expect("parse download ca"))
+        .expect("add download ca");
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots.clone()),
+        Arc::clone(&provider),
+    )
+    .build()
+    .expect("build verifier");
+    let deadlines = crate::RealityClientDeadlinePolicy::new(
+        STEP_TIMEOUT,
+        STEP_TIMEOUT,
+        STEP_TIMEOUT,
+        Duration::from_millis(5),
+    )
+    .expect("build deadlines");
+    let security = crate::CoreVlessClientConfig::new(deadlines, [26, 6, 27], provider, verifier);
+
+    let main_plan = ClientPlan::prepare(&cfg.outbounds()[0], stream, &security, Some(&roots))
+        .expect("prepare xhttp-h3 main plan");
+    let download_plan = DownloadPlan::prepare(download_leg, &security, Some(&roots))
+        .expect("prepare xhttp-h3 split download plan");
+    (main_plan, download_plan)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xhttp_h3_happy_eyeballs_main_and_split_download_fail_over_from_blackhole() {
+    use crate::vless_quic::client::{Dial, DialCandidate};
+    use tokio::io::AsyncWriteExt as _;
+
+    // Use independent upload and split-download H3 servers so both legs accept concurrently
+    // and independently race past their own blackholed primary candidates.
+    let upload_server = TestServer::start(None, Some(b"split-payload"));
+    let download_server = TestServer::start(None, None);
+    let blackhole_up = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind upload blackhole udp socket");
+    let blackhole_up_addr = blackhole_up.local_addr().expect("upload blackhole addr");
+    let blackhole_dl = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind download blackhole udp socket");
+    let blackhole_dl_addr = blackhole_dl.local_addr().expect("download blackhole addr");
+
+    let (main_plan, download_plan) = prepare_split_h3_plans(&upload_server, &download_server);
+    let budget = crate::quic_shared::QuicMemoryBudget::new(256 * 1024 * 1024);
+    let registry = Arc::new(
+        ClientRegistry::new(8, 4).with_shared_memory_budget(Arc::clone(&budget)),
+    );
+    let platform = PlatformNetwork::new(
+        Arc::new(AllowAllSocketPolicy),
+        PlatformNetworkCoverage::all(),
+    );
+    let cancel = CancellationToken::new();
+    let up_candidates = vec![
+        DialCandidate {
+            remote: blackhole_up_addr,
+            source: None,
+        },
+        DialCandidate {
+            remote: upload_server.address,
+            source: None,
+        },
+    ];
+    let dl_candidates = vec![
+        DialCandidate {
+            remote: blackhole_dl_addr,
+            source: None,
+        },
+        DialCandidate {
+            remote: download_server.address,
+            source: None,
+        },
+    ];
+    let main_dial = Dial {
+        platform: &platform,
+        remote: blackhole_up_addr,
+        detour_domain: None,
+        source: None,
+        deadline: Instant::now() + STEP_TIMEOUT,
+        cancel: &cancel,
+        scope: None,
+    };
+    let dl_dial = Dial {
+        platform: &platform,
+        remote: blackhole_dl_addr,
+        detour_domain: None,
+        source: None,
+        deadline: Instant::now() + STEP_TIMEOUT,
+        cancel: &cancel,
+        scope: None,
+    };
+
+    let reserved_download = crate::vless_raw_native::ReservedDownload::Http3 {
+        plan: &download_plan,
+        registry: &registry,
+        dial: dl_dial,
+        candidates: dl_candidates,
+    };
+
+    let (mut io, _lease) = main_plan
+        .dial_candidates(&registry, &main_dial, &up_candidates, Some(reserved_download))
+        .await
+        .expect("xhttp-h3 main + split download must fail over from blackhole to live peer");
+
+    io.write_all(b"split-payload")
+        .await
+        .expect("write payload over xhttp-h3");
+    io.shutdown().await.expect("finish xhttp-h3 upload");
+    drop(io);
+
+    // Every failed blackhole attempt's reservation must be released; shutdown drains to 0.
+    tokio::time::timeout(
+        STEP_TIMEOUT + Duration::from_secs(2),
+        registry.shutdown(STEP_TIMEOUT),
+    )
+    .await
+    .expect("xhttp-h3 registry shutdown timed out");
+    assert_eq!(budget.used_bytes(), 0);
+    let terminal = registry.snapshot();
+    assert!(terminal.clean(), "{terminal:?}");
+    assert_eq!(
+        terminal.connections_established, 2,
+        "expected both main and split download H3 connections established: {terminal:?}"
+    );
+    upload_server.stop();
+    download_server.stop();
+}

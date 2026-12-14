@@ -260,8 +260,12 @@ pub enum ReservedDownload<'a> {
     Http1 { plan: &'a crate::xhttp_h1_outbound::DownloadPlan, io: RawIo, slot: crate::xhttp_h1_outbound::H1StreamLease },
     Http2 { plan: &'a crate::xhttp_h2_outbound::DownloadPlan, slot: crate::xhttp_h2_outbound::Reservation },
     #[cfg(feature = "transport-xhttp-h3")]
-    Http3 { plan: &'a crate::xhttp_h3_outbound::DownloadPlan, registry: &'a crate::vless_quic::client::ClientRegistry,
-        dial: crate::vless_quic::client::Dial<'a> },
+    Http3 {
+        plan: &'a crate::xhttp_h3_outbound::DownloadPlan,
+        registry: &'a crate::vless_quic::client::ClientRegistry,
+        dial: crate::vless_quic::client::Dial<'a>,
+        candidates: Vec<crate::vless_quic::client::DialCandidate>,
+    },
     #[cfg(feature = "transport-xhttp-h3")]
     DeferredTcp {
         endpoint: &'a RawEndpoint,
@@ -285,7 +289,14 @@ impl ReservedDownload<'_> {
             Self::Http2 { plan, slot } => plan.open(slot, session, deadline, cancel).await
                 .map(|reader| Box::new(reader) as XhttpDownloadStream),
             #[cfg(feature = "transport-xhttp-h3")]
-            Self::Http3 { plan, registry, dial } => plan.dial(registry, &dial, session).await
+            Self::Http3 {
+                plan,
+                registry,
+                dial,
+                candidates,
+            } => plan
+                .dial_candidates(registry, &dial, &candidates, session)
+                .await
                 .map(|reader| Box::new(reader) as XhttpDownloadStream),
             #[cfg(feature = "transport-xhttp-h3")]
             Self::DeferredTcp { endpoint, leg, target, facts } => {

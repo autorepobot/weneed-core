@@ -74,6 +74,8 @@ pub(crate) struct SessionResources {
     pub(crate) window: OnceLock<QuicMemoryGuard>,
     window_source: Mutex<Option<WindowSource<()>>>,
     pub(crate) hopper: OnceLock<Arc<HoppingUdpSocket>>,
+    race_drivers: Mutex<Vec<Arc<Tasks>>>,
+    race_hoppers: Mutex<Vec<Arc<HoppingUdpSocket>>>,
 }
 
 impl SessionResources {
@@ -84,7 +86,88 @@ impl SessionResources {
             window: OnceLock::new(),
             window_source: Mutex::default(),
             hopper: OnceLock::new(),
+            race_drivers: Mutex::default(),
+            race_hoppers: Mutex::default(),
         })
+    }
+
+    pub(crate) fn spawn_race_drivers(&self) -> Arc<Tasks> {
+        let drivers = Arc::new(Tasks::new(Arc::clone(&self.aux.counters)));
+        self.register_race_drivers(&drivers);
+        drivers
+    }
+
+    pub(crate) async fn finish_race_drivers(&self, drivers: &Arc<Tasks>, deadline: Instant) {
+        drivers.drain(deadline, true).await;
+        self.unregister_race_drivers(drivers);
+    }
+
+    fn register_race_drivers(&self, drivers: &Arc<Tasks>) {
+        self.race_drivers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::clone(drivers));
+    }
+
+    pub(crate) fn unregister_race_drivers(&self, drivers: &Arc<Tasks>) {
+        self.race_drivers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|item| !Arc::ptr_eq(item, drivers));
+    }
+
+    pub(crate) fn register_race_hopper(&self, hopper: &Arc<HoppingUdpSocket>) {
+        self.race_hoppers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::clone(hopper));
+    }
+
+    pub(crate) fn unregister_race_hopper(&self, hopper: &Arc<HoppingUdpSocket>) {
+        self.race_hoppers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|item| !Arc::ptr_eq(item, hopper));
+    }
+
+    pub(crate) async fn claim_window_handoff(
+        &self,
+        budget: &Arc<QuicMemoryBudget>,
+        cost: u64,
+    ) -> Result<(), Failure> {
+        let counters = &self.aux.counters;
+        if let Some(released) = self.windows.claim(budget, counters, cost, &()) {
+            counters.retirement_waits.fetch_add(1, Relaxed);
+            budget.record_wait();
+            released.await.map_err(|_| failure(Kind::Cancelled))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install_window(
+        &self,
+        budget: &Arc<QuicMemoryBudget>,
+        cost: u64,
+        guard: QuicMemoryGuard,
+    ) -> Result<(), Failure> {
+        let counters = &self.aux.counters;
+        self.window.set(guard).map_err(|_| failure(Kind::Internal))?;
+        if let Some(source) = self.windows.source(budget, counters, cost, || ()) {
+            *self.window_source() = Some(source);
+        }
+        Ok(())
+    }
+
+    async fn drain_race_drivers(&self, deadline: Instant) {
+        let pending = std::mem::take(
+            &mut *self
+                .race_drivers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for drivers in pending {
+            drivers.drain(deadline, true).await;
+        }
     }
 
     fn window_source(&self) -> MutexGuard<'_, Option<WindowSource<()>>> {
@@ -122,6 +205,13 @@ impl SessionResources {
         if let Some(hopper) = self.hopper.get() {
             hopper.mark_closed();
         }
+        let hoppers = self
+            .race_hoppers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for hopper in hoppers.iter() {
+            hopper.mark_closed();
+        }
     }
 }
 
@@ -129,6 +219,13 @@ impl Drop for SessionResources {
     fn drop(&mut self) {
         self.stop_hopping();
         self.aux.abort_pending();
+        let pending = self
+            .race_drivers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for drivers in pending.iter() {
+            drivers.abort_pending();
+        }
     }
 }
 
@@ -249,7 +346,11 @@ impl<S: Send + Sync + 'static> SessionPool<S> {
                     drop(permit);
                     let pool = attempt.pool;
                     drop(attempt.cancel);
-                    io.run(&attempt.drivers.0, &attempt.stop, &attempt.shutdown, || {
+                    let active_drivers = io
+                        .drivers
+                        .clone()
+                        .unwrap_or_else(|| Arc::clone(&attempt.drivers.0));
+                    io.run(&active_drivers, &attempt.stop, &attempt.shutdown, || {
                         if let Some(handoff) = &handoff {
                             handoff.retire();
                         }
@@ -338,6 +439,10 @@ impl<S: Send + Sync + 'static> Attempt<S> {
                 io.resources.stop_hopping();
                 io.conn.close(io.code.into(), b"");
                 io.endpoint.close(io.code.into(), b"");
+                if let Some(ref drivers) = io.drivers {
+                    self.resources.register_race_drivers(drivers);
+                }
+                drop(io);
                 rejected
             }
             Err(err) => err,
@@ -347,6 +452,7 @@ impl<S: Send + Sync + 'static> Attempt<S> {
         self.resources.stop_hopping();
         self.resources.aux.stop_auxiliary().await;
         self.drivers.0.drain(Instant::now(), true).await;
+        self.resources.drain_race_drivers(Instant::now()).await;
         drop(self);
         if let Some(tx) = reply {
             let _ = tx.send(Err(error));
@@ -362,6 +468,7 @@ pub(crate) struct SessionIo {
     pub(crate) released: CancellationToken,
     pub(crate) lease: PathLease,
     pub(crate) resources: Arc<SessionResources>,
+    pub(crate) drivers: Option<Arc<Tasks>>,
 }
 
 impl SessionIo {

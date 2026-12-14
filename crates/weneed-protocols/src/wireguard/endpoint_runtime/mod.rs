@@ -14,6 +14,8 @@ mod lifecycle;
 mod peers_helpers;
 mod types;
 
+#[cfg(test)]
+pub(super) use lifecycle::dial_inner_tcp_candidates;
 #[cfg(feature = "tun-tcp")]
 pub use types::{WgOutboundUdpReader, WgOutboundUdpWriter};
 pub use types::{

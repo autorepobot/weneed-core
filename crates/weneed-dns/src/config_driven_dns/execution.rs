@@ -186,6 +186,7 @@ pub(super) struct ServerDialExtra {
     pub(super) local_ingress: Option<Arc<loop_guard::LocalDnsIngressRegistry>>,
     pub(super) bind_sources: weneed_config_adapter::DirectDialSources,
     pub(super) dynamic_quarantine: Option<(Box<str>, u64)>,
+    pub(super) is_staggered_probe: bool,
 }
 
 #[derive(Clone)]
@@ -213,6 +214,21 @@ pub(super) struct ServerWork {
     pub(super) v6: Option<FamilyWork>,
     pub(super) records: Option<RecordWork>,
     pub(super) endpoint_failover: EndpointFailover,
+}
+
+impl ServerWork {
+    fn with_staggered_probe(mut self, is_staggered: bool) -> Self {
+        if let Some(v4) = &mut self.v4 {
+            v4.question.extra.is_staggered_probe = is_staggered;
+        }
+        if let Some(v6) = &mut self.v6 {
+            v6.question.extra.is_staggered_probe = is_staggered;
+        }
+        if let Some(records) = &mut self.records {
+            records.question.extra.is_staggered_probe = is_staggered;
+        }
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -416,6 +432,7 @@ pub(super) fn prepare_resolved_server_work(
             weneed_config_adapter::NativeDnsServer::fixed_dial_sources,
         ),
         dynamic_quarantine: None,
+        is_staggered_probe: false,
     };
     let question = |query| QuestionWork {
         query,
@@ -1296,10 +1313,10 @@ pub(super) fn order_happy_eyeballs_endpoints(
     out
 }
 
-#[derive(Clone, Copy)]
-struct HappyEyeballsParams {
-    delay_ms: u64,
-    max_concurrent_try: usize,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct HappyEyeballsParams {
+    pub(super) delay_ms: u64,
+    pub(super) max_concurrent_try: usize,
 }
 
 #[derive(Default)]
@@ -1387,6 +1404,10 @@ async fn execute_single_endpoint_attempt(
     enforce_domain_doh_replay_boundary(work.endpoint_failover, outcome)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "Happy Eyeballs coordinator manages staggered candidate launches, cancellation, and serial degradation under capacity limits in one linear select loop"
+)]
 async fn execute_server_work_happy_eyeballs(
     work: ServerWork,
     server: PreparedServer,
@@ -1397,25 +1418,27 @@ async fn execute_server_work_happy_eyeballs(
     params: HappyEyeballsParams,
 ) -> LookupOutcome {
     let stagger = Duration::from_millis(params.delay_ms.max(1));
-    let max_concurrent = params.max_concurrent_try.max(1);
+    let mut max_concurrent = params.max_concurrent_try.max(1);
     let (race_cancel_tx, race_cancel_rx) = watch::channel(*cancellation.borrow());
     let mut queue = std::collections::VecDeque::from(endpoints);
-    let mut jobs = tokio::task::JoinSet::new();
+    let mut jobs: tokio::task::JoinSet<(SocketAddr, bool, LookupOutcome)> =
+        tokio::task::JoinSet::new();
     let mut next_launch_at: Option<Instant> = None;
     let mut failures = EndpointFailureState::default();
 
-    let spawn_next = |jobs: &mut tokio::task::JoinSet<LookupOutcome>,
+    let spawn_next = |jobs: &mut tokio::task::JoinSet<(SocketAddr, bool, LookupOutcome)>,
                       queue: &mut std::collections::VecDeque<SocketAddr>|
      -> bool {
         let Some(endpoint) = queue.pop_front() else {
             return false;
         };
-        let work_cloned = work.clone();
+        let is_staggered = !jobs.is_empty();
+        let work_cloned = work.clone().with_staggered_probe(is_staggered);
         let server_cloned = server.clone();
         let cancel_rx = race_cancel_rx.clone();
         let counters_cloned = Arc::clone(&counters);
         jobs.spawn(async move {
-            Box::pin(execute_single_endpoint_attempt(
+            let outcome = Box::pin(execute_single_endpoint_attempt(
                 &work_cloned,
                 &server_cloned,
                 endpoint,
@@ -1423,12 +1446,13 @@ async fn execute_server_work_happy_eyeballs(
                 cancel_rx,
                 counters_cloned,
             ))
-            .await
+            .await;
+            (endpoint, is_staggered, outcome)
         });
         true
     };
 
-    if spawn_next(&mut jobs, &mut queue) && !queue.is_empty() {
+    if spawn_next(&mut jobs, &mut queue) && !queue.is_empty() && max_concurrent > 1 {
         next_launch_at = Some(Instant::now() + stagger);
     }
 
@@ -1446,7 +1470,14 @@ async fn execute_server_work_happy_eyeballs(
             }
             joined = jobs.join_next() => {
                 let Some(joined) = joined else { break; };
-                let outcome = joined.unwrap_or_else(|_| LookupOutcome::failure(LookupFailure::Network));
+                let (endpoint, is_staggered, outcome) = match joined {
+                    Ok(item) => item,
+                    Err(_) => (
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                        false,
+                        LookupOutcome::failure(LookupFailure::Network),
+                    ),
+                };
                 if outcome.result.is_ok()
                     || is_cacheable_negative_outcome(&server, &outcome)
                     || outcome.result == Err(LookupFailure::Cancelled)
@@ -1454,6 +1485,18 @@ async fn execute_server_work_happy_eyeballs(
                     let _ = race_cancel_tx.send(true);
                     jobs.shutdown().await;
                     return outcome;
+                }
+                if is_staggered && outcome.result == Err(LookupFailure::QueueFull) {
+                    // Staggered probe hit QuicMemoryLimit / socket capacity while an earlier
+                    // candidate was in flight: preserve active candidate(s), re-queue this
+                    // endpoint for serial fallback, and degrade concurrency to 1.
+                    max_concurrent = 1;
+                    next_launch_at = None;
+                    queue.push_front(endpoint);
+                    if jobs.is_empty() {
+                        spawn_next(&mut jobs, &mut queue);
+                    }
+                    continue;
                 }
                 if outcome.result == Err(LookupFailure::DeadlineExceeded) {
                     failures.saw_timeout = true;
@@ -1467,7 +1510,8 @@ async fn execute_server_work_happy_eyeballs(
                 if !queue.is_empty() {
                     saturating_increment(&counters.endpoint_failovers);
                     if jobs.len() < max_concurrent && spawn_next(&mut jobs, &mut queue) {
-                        next_launch_at = (!queue.is_empty()).then(|| Instant::now() + stagger);
+                        next_launch_at = (!queue.is_empty() && max_concurrent > 1)
+                            .then(|| Instant::now() + stagger);
                     }
                 }
             }
@@ -1481,7 +1525,8 @@ async fn execute_server_work_happy_eyeballs(
                 next_launch_at = None;
                 if jobs.len() < max_concurrent && spawn_next(&mut jobs, &mut queue) {
                     saturating_increment(&counters.endpoint_failovers);
-                    next_launch_at = (!queue.is_empty()).then(|| Instant::now() + stagger);
+                    next_launch_at = (!queue.is_empty() && max_concurrent > 1)
+                        .then(|| Instant::now() + stagger);
                 }
             }
         }
@@ -1490,6 +1535,40 @@ async fn execute_server_work_happy_eyeballs(
     let _ = race_cancel_tx.send(true);
     jobs.shutdown().await;
     failures.into_outcome()
+}
+
+const DEFAULT_QUIC_HAPPY_EYEBALLS_MAX_CANDIDATES: usize = 4;
+
+pub(super) fn resolve_happy_eyeballs_plan(
+    endpoints: &[SocketAddr],
+    native_srv: &weneed_config_adapter::NativeDnsServer,
+    is_quic_transport: bool,
+) -> Option<(Vec<SocketAddr>, HappyEyeballsParams)> {
+    let explicit = native_srv.happy_eyeballs();
+    let (he_enabled, delay_ms, interleave, max_concurrent_try) =
+        explicit.unwrap_or(if is_quic_transport {
+            (true, 300, 1, 2)
+        } else {
+            (true, 300, 1, 4)
+        });
+    if !he_enabled {
+        return None;
+    }
+    let mut ordered =
+        order_happy_eyeballs_endpoints(endpoints, native_srv.dial_ip_strategy(), interleave);
+    if is_quic_transport && explicit.is_none() {
+        ordered.truncate(DEFAULT_QUIC_HAPPY_EYEBALLS_MAX_CANDIDATES);
+    }
+    if ordered.len() <= 1 {
+        return None;
+    }
+    Some((
+        ordered,
+        HappyEyeballsParams {
+            delay_ms,
+            max_concurrent_try,
+        },
+    ))
 }
 
 pub(super) async fn execute_server_work(
@@ -1513,29 +1592,23 @@ pub(super) async fn execute_server_work(
         && work.endpoint_failover == EndpointFailover::General
         && let Some(native_srv) = server.native_server.as_ref()
     {
-        let (he_enabled, delay_ms, interleave, max_concurrent_try) =
-            native_srv.happy_eyeballs().unwrap_or((true, 300, 1, 4));
-        if he_enabled {
-            let ordered = order_happy_eyeballs_endpoints(
-                &work.endpoints,
-                native_srv.dial_ip_strategy(),
-                interleave,
-            );
-            if ordered.len() > 1 {
-                return Box::pin(execute_server_work_happy_eyeballs(
-                    work,
-                    server,
-                    ordered,
-                    deadline,
-                    cancellation,
-                    counters,
-                    HappyEyeballsParams {
-                        delay_ms,
-                        max_concurrent_try,
-                    },
-                ))
-                .await;
-            }
+        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+        let is_quic_transport = server.transport.over_quic();
+        #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
+        let is_quic_transport = false;
+        if let Some((ordered, params)) =
+            resolve_happy_eyeballs_plan(&work.endpoints, native_srv, is_quic_transport)
+        {
+            return Box::pin(execute_server_work_happy_eyeballs(
+                work,
+                server,
+                ordered,
+                deadline,
+                cancellation,
+                counters,
+                params,
+            ))
+            .await;
         }
     }
     let mut failures = EndpointFailureState::default();

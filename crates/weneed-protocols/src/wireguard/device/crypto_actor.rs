@@ -15,6 +15,7 @@ use super::super::protocol::{
     AmneziaWireConfig, CookieChecker, DecodedPacket, NoiseKeypair, REJECT_AFTER_MESSAGES,
     WgPeerProtocol, decode_outer_packet, extract_ip_packet, seal_transport_packet,
 };
+use super::endpoint_failover::canonicalize_socket_addr;
 use super::engine::DeviceEngine;
 use super::handle::{DeviceCmd, SharedCounters, WgPeerSpec};
 
@@ -633,6 +634,7 @@ impl DeviceEngine {
             if !accepted_commit {
                 continue;
             }
+            let canon_src = canonicalize_socket_addr(meta.src);
             if meta.target_idx == 3
                 && meta.promoted_idx != 0
                 && entry
@@ -646,6 +648,11 @@ impl DeviceEngine {
                 if let Some(p) = prev_old {
                     self.local_index_to_slot.remove(&p.local_index);
                 }
+                entry.spec.endpoint = Some(canon_src);
+                entry.sticky_socket_idx = Some(meta.sock_idx);
+                entry.handshake_attempts = 0;
+                entry.next_handshake_deadline = None;
+                entry.endpoint_failover.on_authenticated_reply(canon_src);
                 self.flush_staged_and_keepalive(meta.slot, outer_tx, false)
                     .await;
             }
@@ -656,8 +663,12 @@ impl DeviceEngine {
                 .proto
                 .udp_window
                 .max(meta.total_padded_or_decrypted_len);
-            entry.spec.endpoint = Some(meta.src);
+            entry.spec.endpoint = Some(canon_src);
             entry.sticky_socket_idx = Some(meta.sock_idx);
+            let clear_streak = entry.handshake_attempts == 0;
+            entry
+                .endpoint_failover
+                .sync_observed_endpoint(canon_src, clear_streak);
             entry.last_recv_auth_pkt = Some(Instant::now());
 
             let Some(ip_packet) = extract_ip_packet(&plaintext_vec) else {

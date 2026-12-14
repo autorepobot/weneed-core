@@ -569,7 +569,7 @@ impl Socket {
                             res = self.udp.writable() => {
                                 if let Err(error) = res {
                                     return Err(crate::PlatformNetworkError::Connect {
-                                        kind: error.kind().into(),
+                                        kind: crate::PlatformIoErrorKind::from_io_error(&error),
                                     });
                                 }
                             }
@@ -577,7 +577,7 @@ impl Socket {
                     }
                     Err(err) => {
                         return Err(crate::PlatformNetworkError::Connect {
-                            kind: err.kind().into(),
+                            kind: crate::PlatformIoErrorKind::from_io_error(&err),
                         });
                     }
                 }

@@ -388,6 +388,7 @@ pub struct WireguardEndpointRuntime {
     pub(super) stack_handle: Mutex<Option<WgVirtualStackHandle>>,
     pub(super) endpoint_refresh_notify: Arc<tokio::sync::Notify>,
     pub(super) runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
+    pub(super) has_v4_outer: AtomicBool,
     pub(super) has_v6_outer: AtomicBool,
     pub(super) bound_outer_addrs: Mutex<Vec<SocketAddr>>,
 }

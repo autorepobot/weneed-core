@@ -109,6 +109,7 @@ impl WireguardEndpointRuntime {
             stack_handle: Mutex::new(None),
             endpoint_refresh_notify: Arc::new(tokio::sync::Notify::new()),
             runtime_handle: Mutex::new(None),
+            has_v4_outer: AtomicBool::new(true),
             has_v6_outer: AtomicBool::new(false),
             bound_outer_addrs: Mutex::new(Vec::new()),
         }
@@ -556,6 +557,15 @@ impl WireguardEndpointRuntime {
     }
 
     #[must_use]
+    pub(crate) fn allows_ipv4_peer_resolution(&self) -> bool {
+        let has_detour = self.plan.dial.options.detour_index.is_some();
+        !matches!(
+            self.plan.dial.ip_strategy,
+            Some(NativeDnsIpStrategy::Ipv6Only)
+        ) && (self.has_v4_outer.load(AtomicOrdering::Acquire) || has_detour)
+    }
+
+    #[must_use]
     pub(crate) fn allows_ipv6_peer_resolution(&self) -> bool {
         let has_detour = self.plan.dial.options.detour_index.is_some();
         !matches!(
@@ -771,6 +781,12 @@ impl WireguardEndpointRuntime {
 
         let mut tasks = tokio::task::JoinSet::new();
         let mut permits = Vec::new();
+        #[cfg(feature = "tun-tcp")]
+        let mut detour_pump_args: Option<(
+            crate::dial_detour::DetourDialer,
+            tokio::sync::mpsc::Receiver<(usize, SocketAddr, Vec<u8>)>,
+            tokio::sync::mpsc::Sender<(usize, SocketAddr, Vec<u8>)>,
+        )> = None;
         let outer = if let Some(detour_idx) = self.plan.dial.options.detour_index {
             #[cfg(feature = "tun-tcp")]
             {
@@ -787,14 +803,9 @@ impl WireguardEndpointRuntime {
                     })?;
                 let (out_tx, out_rx) = tokio::sync::mpsc::channel(512);
                 let (in_tx, in_rx) = tokio::sync::mpsc::channel(512);
-                tasks.spawn(run_detour_outer_pump(
-                    detour,
-                    out_rx,
-                    in_tx,
-                    stop.clone(),
-                    parent_cancel.clone(),
-                ));
-                let dummy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+                detour_pump_args = Some((detour, out_rx, in_tx));
+                let dummy_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+                self.has_v4_outer.store(true, AtomicOrdering::Release);
                 self.has_v6_outer.store(true, AtomicOrdering::Release);
                 WgOuterTransport::Channel {
                     outbound_tx: out_tx,
@@ -848,6 +859,11 @@ impl WireguardEndpointRuntime {
                     .map(|udp| (udp, false))
                     .collect()
             };
+            let has_v4 = raw_sockets.iter().any(|(s, dual_stack)| {
+                s.local_addr().is_ok_and(|la| {
+                    la.is_ipv4() || (*dual_stack && la.is_ipv6() && la.ip().is_unspecified())
+                })
+            });
             let local_addrs: Vec<SocketAddr> = raw_sockets
                 .iter()
                 .filter_map(|(s, _)| s.local_addr().ok())
@@ -857,6 +873,7 @@ impl WireguardEndpointRuntime {
                 .bound_outer_addrs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = local_addrs;
+            self.has_v4_outer.store(has_v4, AtomicOrdering::Release);
             self.has_v6_outer.store(has_v6, AtomicOrdering::Release);
             let mut tokio_sockets = Vec::with_capacity(raw_sockets.len());
             for (std_udp, dual_stack) in raw_sockets {
@@ -885,6 +902,17 @@ impl WireguardEndpointRuntime {
         )
         .map_err(|e| io::Error::other(format!("WireGuard device start failed: {e}")))?;
         let handle = device.handle.clone();
+        #[cfg(feature = "tun-tcp")]
+        if let Some((detour, out_rx, in_tx)) = detour_pump_args {
+            tasks.spawn(run_detour_outer_pump(
+                detour,
+                out_rx,
+                in_tx,
+                handle.clone(),
+                stop.clone(),
+                parent_cancel.clone(),
+            ));
+        }
         *self
             .device_handle
             .lock()
@@ -1013,15 +1041,12 @@ impl WireguardEndpointRuntime {
                 })
                 .collect()
         };
+        let has_detour = self.plan.dial.options.detour_index.is_some();
+        let allow_v4 = self.allows_ipv4_peer_resolution();
+        let allow_v6 = self.allows_ipv6_peer_resolution();
         for (pk, domain, port) in to_resolve {
             let timeout = Duration::from_secs(self.plan.dial.connect_timeout_secs.unwrap_or(10));
             let deadline = Instant::now() + timeout;
-            let has_detour = self.plan.dial.options.detour_index.is_some();
-            let allow_v4 = !matches!(
-                self.plan.dial.ip_strategy,
-                Some(NativeDnsIpStrategy::Ipv6Only)
-            );
-            let allow_v6 = self.allows_ipv6_peer_resolution();
             if let Ok(ips) = self
                 .resolve_domain(
                     domain,
@@ -1033,16 +1058,26 @@ impl WireguardEndpointRuntime {
                     cancel,
                 )
                 .await
-                && let Some(&ip) = ips.first()
             {
-                let candidate = SocketAddr::new(ip, port);
-                let resolved = if has_detour {
-                    Ok(candidate)
-                } else {
-                    self.resolve_peer_endpoint_addr(candidate)
-                };
-                if let Ok(addr) = resolved {
-                    handle.update_peer_endpoint(pk, addr).await;
+                let interleaved_ips = crate::dial_failover::interleave_ips_with_strategy(
+                    &ips,
+                    self.plan.dial.ip_strategy,
+                    usize::MAX,
+                );
+                let mut candidates = Vec::with_capacity(interleaved_ips.len());
+                for ip in interleaved_ips {
+                    let candidate = SocketAddr::new(ip, port);
+                    let resolved = if has_detour {
+                        Ok(candidate)
+                    } else {
+                        self.resolve_peer_endpoint_addr(candidate)
+                    };
+                    if let Ok(addr) = resolved {
+                        candidates.push(addr);
+                    }
+                }
+                if !candidates.is_empty() {
+                    handle.update_peer_endpoint_candidates(pk, candidates).await;
                 }
             }
         }
@@ -1109,12 +1144,12 @@ impl WireguardEndpointRuntime {
         Ok(filtered)
     }
 
-    pub(super) async fn resolve_inner_target(
+    pub(in crate::wireguard) async fn resolve_inner_target_candidates(
         &self,
         target: &Destination,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<SocketAddr, TcpDispatchError> {
+    ) -> Result<Vec<SocketAddr>, TcpDispatchError> {
         let has_v4 = self.plan.settings.has_ipv4;
         let has_v6 = self.plan.settings.has_ipv6;
         match target.host() {
@@ -1123,7 +1158,7 @@ impl WireguardEndpointRuntime {
                 if (canonical.is_ipv4() && !has_v4) || (canonical.is_ipv6() && !has_v6) {
                     return Err(TcpDispatchError::DnsNoAddress);
                 }
-                Ok(SocketAddr::new(canonical, target.port()))
+                Ok(vec![SocketAddr::new(canonical, target.port())])
             }
             Host::Domain(domain) => {
                 let ips = self
@@ -1137,10 +1172,32 @@ impl WireguardEndpointRuntime {
                         cancel,
                     )
                     .await?;
-                let ip = ips.first().copied().ok_or(TcpDispatchError::DnsNoAddress)?;
-                Ok(SocketAddr::new(ip, target.port()))
+                let selected = crate::dial_failover::select_failover_ips(&ips);
+                if selected.is_empty() {
+                    return Err(TcpDispatchError::DnsNoAddress);
+                }
+                Ok(selected
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, target.port()))
+                    .collect())
             }
         }
+    }
+
+    #[cfg(feature = "tun-tcp")]
+    pub(super) async fn resolve_inner_target(
+        &self,
+        target: &Destination,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<SocketAddr, TcpDispatchError> {
+        let candidates = self
+            .resolve_inner_target_candidates(target, deadline, cancel)
+            .await?;
+        candidates
+            .first()
+            .copied()
+            .ok_or(TcpDispatchError::DnsNoAddress)
     }
 
     /// Ensures client-only endpoint runtime is started inside Tokio if called lazily in unit tests.
@@ -1194,14 +1251,14 @@ impl WireguardEndpointRuntime {
                 return Err(VlessRawFailure::new(Phase::Connect, Kind::Internal));
             }
             let now = Instant::now();
-            let Some(timeout) = deadline.checked_duration_since(now) else {
+            if deadline.checked_duration_since(now).is_none() {
                 return Err(VlessRawFailure::new(Phase::Connect, Kind::Deadline));
-            };
+            }
             let _permit = rt.streams.reserve().map_err(|_| {
                 VlessRawFailure::new(Phase::Connect, Kind::Io(io::ErrorKind::WouldBlock))
             })?;
-            let resolved_addr = rt
-                .resolve_inner_target(target, deadline, cancel)
+            let candidates = rt
+                .resolve_inner_target_candidates(target, deadline, cancel)
                 .await
                 .map_err(|err| match err {
                     TcpDispatchError::Cancelled => {
@@ -1219,11 +1276,7 @@ impl WireguardEndpointRuntime {
                 .ensure_stack()
                 .await
                 .map_err(|err| VlessRawFailure::io(Phase::Connect, &err))?;
-            let stream = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled)),
-                res = stack.dial_tcp(resolved_addr, timeout) => res.map_err(|err| VlessRawFailure::io(Phase::Connect, &err))?,
-            };
+            let stream = dial_inner_tcp_candidates(&stack, &candidates, deadline, cancel).await?;
             let now_ready = Instant::now();
             facts.update(|state| {
                 state.tcp_connected_at = Some(now_ready);
@@ -1317,6 +1370,72 @@ impl WireguardEndpointRuntime {
     }
 }
 
+pub(in crate::wireguard) async fn dial_inner_tcp_candidates(
+    stack: &WgVirtualStackHandle,
+    candidates: &[SocketAddr],
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<super::super::stack::WgTcpStream, VlessRawFailure> {
+    if candidates.is_empty() {
+        return Err(VlessRawFailure::new(
+            Phase::Connect,
+            Kind::Io(io::ErrorKind::AddrNotAvailable),
+        ));
+    }
+    let total = candidates.len();
+    let mut last_err: Option<VlessRawFailure> = None;
+    for (idx, &candidate_addr) in candidates.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
+        }
+        let now = Instant::now();
+        let Some(remaining) = deadline
+            .checked_duration_since(now)
+            .filter(|duration| !duration.is_zero())
+        else {
+            return Err(
+                last_err.unwrap_or_else(|| VlessRawFailure::new(Phase::Connect, Kind::Deadline))
+            );
+        };
+        let remaining_attempts = total.saturating_sub(idx).max(1);
+        let attempt_timeout = if remaining_attempts <= 1 {
+            remaining
+        } else {
+            let divisor = u32::try_from(remaining_attempts).unwrap_or(u32::MAX).max(1);
+            (remaining / divisor)
+                .max(Duration::from_millis(1))
+                .min(remaining)
+        };
+        let attempt = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
+            }
+            res = stack.dial_tcp(candidate_addr, attempt_timeout) => res,
+        };
+        match attempt {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                let failure = VlessRawFailure::io(Phase::Connect, &err);
+                let is_terminal = matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::NotConnected
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::OutOfMemory
+                );
+                if is_terminal {
+                    return Err(failure);
+                }
+                last_err = Some(failure);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        VlessRawFailure::new(Phase::Connect, Kind::Io(io::ErrorKind::AddrNotAvailable))
+    }))
+}
+
 fn platform_network_err_to_io(err: PlatformNetworkError) -> io::Error {
     let kind = match err {
         PlatformNetworkError::Create { kind }
@@ -1326,10 +1445,14 @@ fn platform_network_err_to_io(err: PlatformNetworkError) -> io::Error {
         | PlatformNetworkError::Finalize { kind } => match kind {
             PlatformIoErrorKind::ConnectionRefused => io::ErrorKind::ConnectionRefused,
             PlatformIoErrorKind::NetworkUnreachable => io::ErrorKind::NetworkUnreachable,
-            PlatformIoErrorKind::HostUnreachable => io::ErrorKind::HostUnreachable,
+            PlatformIoErrorKind::HostUnreachable | PlatformIoErrorKind::HostDown => {
+                io::ErrorKind::HostUnreachable
+            }
+            PlatformIoErrorKind::NetworkDown => io::ErrorKind::NetworkDown,
             PlatformIoErrorKind::PermissionDenied => io::ErrorKind::PermissionDenied,
             PlatformIoErrorKind::AddressInUse => io::ErrorKind::AddrInUse,
-            PlatformIoErrorKind::AddressNotAvailable => io::ErrorKind::AddrNotAvailable,
+            PlatformIoErrorKind::AddressFamilyNotSupported
+            | PlatformIoErrorKind::AddressNotAvailable => io::ErrorKind::AddrNotAvailable,
             PlatformIoErrorKind::TimedOut => io::ErrorKind::TimedOut,
             PlatformIoErrorKind::Other => io::ErrorKind::Other,
         },

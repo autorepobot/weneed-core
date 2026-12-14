@@ -17,6 +17,7 @@ use super::super::stack::{
     WgStackAcceptedReceivers, WgStackConfig, WgVirtualStack, WgVirtualStackHandle,
 };
 use super::crypto_actor::{WgSocketMeta, run_device_actor, spawn_crypto_worker_pool};
+use super::endpoint_failover::canonicalize_socket_addr;
 use super::engine::DeviceEngine;
 
 pub(super) const MAX_STAGED_PACKETS_PER_PEER: usize = 64;
@@ -169,6 +170,7 @@ pub struct WgPeerSnapshot {
     pub name: Box<str>,
     pub enabled: bool,
     pub endpoint: Option<SocketAddr>,
+    pub endpoint_candidates: Vec<SocketAddr>,
     pub allowed_ips: Vec<WgCidr>,
     pub has_active_session: bool,
 }
@@ -185,6 +187,13 @@ pub(super) enum DeviceCmd {
     },
     UpdatePeerEndpoint {
         public_key: [u8; 32],
+        endpoint: SocketAddr,
+    },
+    UpdatePeerEndpointCandidates {
+        public_key: [u8; 32],
+        candidates: Vec<SocketAddr>,
+    },
+    OuterSendUnreachable {
         endpoint: SocketAddr,
     },
     SetPeerEnabled {
@@ -351,10 +360,10 @@ impl WgDevice {
                         (sock, is_dual)
                     })
                     .collect();
-                spawn_udp_socket_io_tasks(with_meta, &stop_rx, &mut udp_rx_tasks)
+                spawn_udp_socket_io_tasks(with_meta, &stop_rx, &mut udp_rx_tasks, cmd_tx.clone())
             }
             WgOuterTransport::UdpSocketsWithMeta(sockets) => {
-                spawn_udp_socket_io_tasks(sockets, &stop_rx, &mut udp_rx_tasks)
+                spawn_udp_socket_io_tasks(sockets, &stop_rx, &mut udp_rx_tasks, cmd_tx.clone())
             }
             WgOuterTransport::InMemory(mut io_ch) => {
                 let local_addr = io_ch.local_addr;
@@ -539,13 +548,59 @@ impl WgDeviceHandle {
     }
 
     pub async fn update_peer_endpoint(&self, public_key: [u8; 32], endpoint: SocketAddr) {
-        let _ = self
+        if self
             .cmd_tx
             .send(DeviceCmd::UpdatePeerEndpoint {
                 public_key,
                 endpoint,
             })
-            .await;
+            .await
+            .is_err()
+        {
+            // Device actor already stopped.
+        }
+    }
+
+    pub async fn update_peer_endpoint_candidates(
+        &self,
+        public_key: [u8; 32],
+        candidates: Vec<SocketAddr>,
+    ) {
+        if self
+            .cmd_tx
+            .send(DeviceCmd::UpdatePeerEndpointCandidates {
+                public_key,
+                candidates,
+            })
+            .await
+            .is_err()
+        {
+            // Device actor already stopped.
+        }
+    }
+
+    /// Reports a local route or address-family unreachability failure from an outer transport
+    /// without blocking the caller.
+    pub fn try_report_outer_send_unreachable(&self, endpoint: SocketAddr) {
+        if self
+            .cmd_tx
+            .try_send(DeviceCmd::OuterSendUnreachable { endpoint })
+            .is_err()
+        {
+            // Command channel full or actor stopped; handshake timer handles subsequent retry.
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn report_outer_send_unreachable(&self, endpoint: SocketAddr) {
+        if self
+            .cmd_tx
+            .send(DeviceCmd::OuterSendUnreachable { endpoint })
+            .await
+            .is_err()
+        {
+            // Device actor already stopped.
+        }
     }
 
     pub async fn set_peer_enabled(&self, account_id: &str, enabled: bool) -> Result<bool, String> {
@@ -657,6 +712,7 @@ fn spawn_udp_socket_io_tasks(
     sockets: Vec<(Arc<UdpSocket>, bool)>,
     stop_rx: &watch::Receiver<bool>,
     udp_rx_tasks: &mut Vec<JoinHandle<()>>,
+    cmd_tx: mpsc::Sender<DeviceCmd>,
 ) -> (
     mpsc::Sender<(usize, SocketAddr, Vec<u8>)>,
     mpsc::Receiver<(usize, SocketAddr, Vec<u8>)>,
@@ -691,8 +747,7 @@ fn spawn_udp_socket_io_tasks(
                     res = sock.recv_from(&mut buf) => {
                         match res {
                             Ok((n, src)) => {
-                                let canon_src =
-                                    SocketAddr::new(src.ip().to_canonical(), src.port());
+                                let canon_src = canonicalize_socket_addr(src);
                                 if let Some(pkt) = buf.get(..n)
                                     && tx_clone.send((sock_idx, canon_src, pkt.to_vec())).await.is_err()
                                 {
@@ -723,17 +778,31 @@ fn spawn_udp_socket_io_tasks(
                     if let Some((sock, is_v6, is_dual_stack_v6)) =
                         send_sockets.get(sock_idx).or_else(|| send_sockets.first())
                     {
-                        let wire_dst = match (dst, *is_v6, *is_dual_stack_v6) {
-                            (SocketAddr::V4(v4), true, true) => SocketAddr::V6(
+                        let canon_dst = canonicalize_socket_addr(dst);
+                        let wire_dst = match (canon_dst, *is_v6, *is_dual_stack_v6) {
+                            (SocketAddr::V4(v4), true, true) => Some(SocketAddr::V6(
                                 std::net::SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0),
-                            ),
-                            (SocketAddr::V6(v6), false, _) => match v6.ip().to_ipv4_mapped() {
-                                Some(v4) => SocketAddr::V4(std::net::SocketAddrV4::new(v4, v6.port())),
-                                None => dst,
-                            },
-                            _ => dst,
+                            )),
+                            (SocketAddr::V4(_), true, false) | (SocketAddr::V6(_), false, _) => None,
+                            _ => Some(canon_dst),
                         };
-                        let _ = sock.send_to(&data, wire_dst).await;
+                        let Some(wire_dst) = wire_dst else {
+                            if cmd_tx
+                                .try_send(DeviceCmd::OuterSendUnreachable { endpoint: canon_dst })
+                                .is_err()
+                            {
+                                // Command channel full or actor stopped; timer fallback handles retry.
+                            }
+                            continue;
+                        };
+                        if let Err(err) = sock.send_to(&data, wire_dst).await
+                            && crate::dial_failover::is_local_unreachable_io_error(&err)
+                            && cmd_tx
+                                .try_send(DeviceCmd::OuterSendUnreachable { endpoint: canon_dst })
+                                .is_err()
+                        {
+                            // Command channel full or actor stopped; timer fallback handles retry.
+                        }
                     }
                 }
             }

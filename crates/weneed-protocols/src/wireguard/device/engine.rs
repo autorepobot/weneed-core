@@ -24,6 +24,9 @@ use super::crypto_actor::{
     WgSocketMeta, extract_dst_ip, extract_src_ip, peer_spec_active, select_outbound_socket,
     try_open_with_keypairs,
 };
+use super::endpoint_failover::{
+    LocalUnreachableDecision, PeerEndpointFailover, canonicalize_socket_addr,
+};
 use super::handle::{
     DeviceCmd, MAX_STAGED_PACKETS_PER_PEER, PreHandshakeIpFilter, SharedCounters, WgPeerSnapshot,
     WgPeerSpec, WgUdpNoiseConfig,
@@ -33,6 +36,7 @@ pub(super) struct PeerRuntimeEntry {
     pub(super) peer_id: u32,
     pub(super) proto: WgPeerProtocol,
     pub(super) spec: WgPeerSpec,
+    pub(super) endpoint_failover: PeerEndpointFailover,
     pub(super) sticky_socket_idx: Option<usize>,
     pub(super) staged_packets: VecDeque<Vec<u8>>,
     pub(super) last_sent_pkt: Option<Instant>,
@@ -155,11 +159,15 @@ impl DeviceEngine {
             }
         };
 
+        let mut spec = spec;
+        spec.endpoint = spec.endpoint.map(canonicalize_socket_addr);
+        let endpoint_failover = PeerEndpointFailover::from_static_endpoint(spec.endpoint);
         let ka_secs = spec.persistent_keepalive.sample();
         let entry = PeerRuntimeEntry {
             peer_id,
             proto,
             spec,
+            endpoint_failover,
             sticky_socket_idx: None,
             staged_packets: VecDeque::new(),
             last_sent_pkt: None,
@@ -522,6 +530,7 @@ impl DeviceEngine {
                     specs_hold.push((
                         entry.peer_id,
                         entry.spec,
+                        entry.endpoint_failover,
                         entry.sticky_socket_idx,
                         entry.staged_packets,
                         entry.last_sent_pkt,
@@ -550,6 +559,7 @@ impl DeviceEngine {
                 for ((slot, proto), (
                     peer_id,
                     spec,
+                    endpoint_failover,
                     sticky_socket_idx,
                     staged_packets,
                     last_sent_pkt,
@@ -573,6 +583,7 @@ impl DeviceEngine {
                             peer_id,
                             proto,
                             spec,
+                            endpoint_failover,
                             sticky_socket_idx,
                             staged_packets,
                             last_sent_pkt,
@@ -639,8 +650,13 @@ impl DeviceEngine {
                     self.local_index_to_slot.remove(&old_next.local_index);
                 }
                 self.local_index_to_slot.insert(new_idx, slot);
-                entry_mut.spec.endpoint = Some(src);
+                let canon_src = canonicalize_socket_addr(src);
+                entry_mut.spec.endpoint = Some(canon_src);
                 entry_mut.sticky_socket_idx = Some(sock_idx);
+                let clear_streak = entry_mut.handshake_attempts == 0;
+                entry_mut
+                    .endpoint_failover
+                    .sync_observed_endpoint(canon_src, clear_streak);
                 let now = Instant::now();
                 entry_mut.last_recv_auth_pkt = Some(now);
                 entry_mut.last_sent_pkt = Some(now);
@@ -649,7 +665,9 @@ impl DeviceEngine {
                     .handshakes_completed
                     .fetch_add(1, Ordering::Relaxed);
                 self.counters.tx_packets.fetch_add(1, Ordering::Relaxed);
-                let _ = outer_tx.send((sock_idx, src, resp_pkt)).await;
+                if outer_tx.send((sock_idx, canon_src, resp_pkt)).await.is_err() {
+                    // Outer transport stopped.
+                }
             }
             DecodedPacket::Response {
                 wire_without_pad_and_trailer: wire,
@@ -720,12 +738,14 @@ impl DeviceEngine {
                 } else {
                     entry.proto.previous = entry.proto.current.take();
                 }
+                let canon_src = canonicalize_socket_addr(src);
                 entry.proto.current = Some(keypair);
-                entry.spec.endpoint = Some(src);
+                entry.spec.endpoint = Some(canon_src);
                 entry.sticky_socket_idx = Some(sock_idx);
                 entry.handshake_attempts = 0;
                 entry.next_handshake_deadline = None;
                 entry.last_recv_auth_pkt = Some(Instant::now());
+                entry.endpoint_failover.on_authenticated_reply(canon_src);
                 self.counters
                     .handshakes_completed
                     .fetch_add(1, Ordering::Relaxed);
@@ -784,6 +804,7 @@ impl DeviceEngine {
                     return;
                 };
 
+                let canon_src = canonicalize_socket_addr(src);
                 if promoted_idx == entry.proto.next.as_ref().map_or(0, |k| k.local_index)
                     && promoted_idx != 0
                 {
@@ -792,6 +813,11 @@ impl DeviceEngine {
                     if let Some(p) = prev_old {
                         self.local_index_to_slot.remove(&p.local_index);
                     }
+                    entry.spec.endpoint = Some(canon_src);
+                    entry.sticky_socket_idx = Some(sock_idx);
+                    entry.handshake_attempts = 0;
+                    entry.next_handshake_deadline = None;
+                    entry.endpoint_failover.on_authenticated_reply(canon_src);
                     self.flush_staged_and_keepalive(slot, outer_tx, false).await;
                 }
 
@@ -799,8 +825,12 @@ impl DeviceEngine {
                     return;
                 };
                 entry.proto.udp_window = entry.proto.udp_window.max(total_padded_or_decrypted_len);
-                entry.spec.endpoint = Some(src);
+                entry.spec.endpoint = Some(canon_src);
                 entry.sticky_socket_idx = Some(sock_idx);
+                let clear_streak = entry.handshake_attempts == 0;
+                entry
+                    .endpoint_failover
+                    .sync_observed_endpoint(canon_src, clear_streak);
                 let now = Instant::now();
                 entry.last_recv_auth_pkt = Some(now);
 
@@ -871,10 +901,20 @@ impl DeviceEngine {
                 let max_attempts = u32::try_from(self.amnezia.max_handshake_attempts.sample())
                     .unwrap_or(18);
                 if entry.handshake_attempts < max_attempts {
+                    if let Some(next_ep) = entry
+                        .endpoint_failover
+                        .on_handshake_timeout(entry.spec.endpoint)
+                        && entry.spec.endpoint != Some(next_ep)
+                    {
+                        entry.spec.endpoint = Some(next_ep);
+                        entry.sticky_socket_idx = None;
+                    }
                     to_initiate.push(slot);
                 } else {
                     entry.next_handshake_deadline = None;
                     entry.staged_packets.clear();
+                    entry.handshake_attempts = 0;
+                    entry.endpoint_failover.reset_failure_streak();
                 }
             }
 
@@ -975,14 +1015,78 @@ impl DeviceEngine {
                 if let Some(&slot) = self.pubkey_to_slot.get(&public_key)
                     && let Some(Some(entry)) = self.peers.get_mut(slot)
                 {
-                    let changed = entry.spec.endpoint != Some(endpoint);
-                    entry.spec.endpoint = Some(endpoint);
+                    let canon = canonicalize_socket_addr(endpoint);
+                    let changed = entry.spec.endpoint != Some(canon);
+                    entry.endpoint_failover.reset_static(Some(canon));
+                    entry.spec.endpoint = Some(canon);
                     if changed {
                         entry.sticky_socket_idx = None;
                         if entry.proto.current.is_none() {
                             entry.handshake_attempts = 0;
                         }
                     }
+                }
+            }
+            DeviceCmd::UpdatePeerEndpointCandidates {
+                public_key,
+                candidates,
+            } => {
+                if let Some(&slot) = self.pubkey_to_slot.get(&public_key)
+                    && let Some(Some(entry)) = self.peers.get_mut(slot)
+                {
+                    let has_valid_reply =
+                        entry.proto.current.is_some() || entry.last_recv_auth_pkt.is_some();
+                    let next_ep = entry.endpoint_failover.update_candidates(
+                        entry.spec.endpoint,
+                        entry.handshake_attempts,
+                        has_valid_reply,
+                        &candidates,
+                    );
+                    let changed = entry.spec.endpoint != next_ep;
+                    entry.spec.endpoint = next_ep;
+                    if changed {
+                        entry.sticky_socket_idx = None;
+                        if entry.proto.current.is_none() {
+                            entry.handshake_attempts = 0;
+                        }
+                    }
+                }
+            }
+            DeviceCmd::OuterSendUnreachable { endpoint } => {
+                let mut to_initiate = Vec::new();
+                let mut should_refresh = false;
+                let now_unix_ms = self.effective_now_unix_ms();
+                let accept_inbound = self.accept_inbound;
+                for (slot, entry_opt) in self.peers.iter_mut().enumerate() {
+                    let Some(entry) = entry_opt.as_mut() else {
+                        continue;
+                    };
+                    if !peer_spec_active(&entry.spec, accept_inbound, now_unix_ms) {
+                        continue;
+                    }
+                    match entry
+                        .endpoint_failover
+                        .on_local_unreachable(entry.spec.endpoint, endpoint)
+                    {
+                        LocalUnreachableDecision::StaleEndpoint => {}
+                        LocalUnreachableDecision::Rotated(next_ep) => {
+                            entry.spec.endpoint = Some(next_ep);
+                            entry.sticky_socket_idx = None;
+                            entry.handshake_attempts = entry.handshake_attempts.saturating_sub(1);
+                            to_initiate.push(slot);
+                        }
+                        LocalUnreachableDecision::ExhaustedSweep => {
+                            should_refresh = true;
+                        }
+                    }
+                }
+                if should_refresh
+                    && let Some(notify) = self.endpoint_refresh_notify.as_ref()
+                {
+                    notify.notify_one();
+                }
+                for slot in to_initiate {
+                    self.send_handshake_initiation(slot, outer_tx).await;
                 }
             }
             DeviceCmd::SetPeerEnabled {
@@ -1048,6 +1152,8 @@ impl DeviceEngine {
                     entry.staged_packets.clear();
                     entry.next_handshake_deadline = None;
                     entry.handshake_attempts = 0;
+                    entry.last_recv_auth_pkt = None;
+                    entry.endpoint_failover.reset_failure_streak();
                     let peer_id = entry.peer_id;
                     self.stack.revoke_peer(peer_id).await;
                     let _ = reply.send(true);
@@ -1066,6 +1172,7 @@ impl DeviceEngine {
                             name: e.spec.name.clone(),
                             enabled: e.spec.enabled,
                             endpoint: e.spec.endpoint,
+                            endpoint_candidates: e.endpoint_failover.candidates().to_vec(),
                             allowed_ips: e.spec.allowed_ips.clone(),
                             has_active_session: e.proto.current.is_some(),
                         })
@@ -1082,6 +1189,7 @@ impl DeviceEngine {
                             name: e.spec.name.clone(),
                             enabled: e.spec.enabled,
                             endpoint: e.spec.endpoint,
+                            endpoint_candidates: e.endpoint_failover.candidates().to_vec(),
                             allowed_ips: e.spec.allowed_ips.clone(),
                             has_active_session: e.proto.current.is_some(),
                         }
@@ -1106,15 +1214,25 @@ impl DeviceEngine {
                         spec.preshared_key,
                         spec.reserved,
                     );
+                    let mut spec = spec;
+                    spec.endpoint = spec.endpoint.map(canonicalize_socket_addr);
                     if revoke || !spec.enabled {
                         let idxs = entry.proto.revoke_sessions();
                         for idx in idxs {
                             self.local_index_to_slot.remove(&idx);
                         }
                         entry.staged_packets.clear();
+                        entry.next_handshake_deadline = None;
+                        entry.handshake_attempts = 0;
+                        entry.last_recv_auth_pkt = None;
                         self.stack.revoke_peer(peer_id).await;
                     }
+                    let endpoint_changed = entry.spec.endpoint != spec.endpoint;
+                    entry.endpoint_failover.reset_static(spec.endpoint);
                     entry.spec = spec;
+                    if endpoint_changed {
+                        entry.sticky_socket_idx = None;
+                    }
                     let ka_secs = if entry.spec.enabled {
                         entry.spec.persistent_keepalive.sample()
                     } else {

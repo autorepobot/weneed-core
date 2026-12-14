@@ -155,6 +155,26 @@ impl Drop for ClientDrivers {
 }
 
 impl ClientDriverHandle {
+    /// Checks that this client registry is open and has capacity for a new driver,
+    /// returning the registry's shutdown token so an in-flight handshake can observe
+    /// shutdown before spawning the established driver.
+    ///
+    /// # Errors
+    /// Returns an error if the driver registry has shut down or reached its active task capacity.
+    pub fn check_admissible(&self) -> io::Result<CancellationToken> {
+        let inner = self.0.upgrade().ok_or(io::ErrorKind::Interrupted)?;
+        let mut state = inner.state();
+        state.reap_ready();
+        let tasks = state.tasks.as_ref().ok_or(io::ErrorKind::Interrupted)?;
+        if tasks.len() >= inner.capacity {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "mKCP driver capacity exhausted",
+            ));
+        }
+        Ok(inner.stop.clone())
+    }
+
     /// Spawns a bounded mKCP driver task owned by this client registry.
     ///
     /// # Errors

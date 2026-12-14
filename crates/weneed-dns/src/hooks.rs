@@ -193,6 +193,10 @@ pub struct DnsQuicDial<'a> {
     pub deadline: Instant,
     pub cancel: &'a CancellationToken,
     pub scope: Option<ResolverScope>,
+    /// True when launched as a secondary concurrent Happy Eyeballs probe while an earlier
+    /// candidate is still in flight; avoids terminal `QuicMemoryBudget` rejection accounting
+    /// when memory limits force serial degradation.
+    pub is_staggered_probe: bool,
 }
 
 /// Stream reservation held across a single `DoQ` or `DoH3` query on a pooled parent.

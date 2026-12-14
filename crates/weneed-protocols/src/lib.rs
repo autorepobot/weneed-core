@@ -169,11 +169,14 @@ mod vless_raw_vision_tests {
 #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
 pub mod adaptive_udp_nat_pool;
 pub mod dial_detour_hooks;
+pub mod dial_failover;
 pub mod hooks;
 pub mod inbound_listener;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod plain_tcp;
 pub mod policy_types;
+#[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+pub mod quic_happy_eyeballs;
 pub mod stats_hooks;
 pub mod tcp_session;
 pub mod tls_bridge;

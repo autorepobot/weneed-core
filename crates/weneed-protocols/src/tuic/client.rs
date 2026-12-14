@@ -76,6 +76,58 @@ const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMAND_WRITER_CONCURRENCY: usize = 32;
 const COMMAND_WRITE_DEADLINE: Duration = Duration::from_secs(3);
 
+struct TuicDialedTransport {
+    remote: SocketAddr,
+    endpoint_socket: Arc<dyn quinn::AsyncUdpSocket>,
+    initial_lease: crate::PathLease,
+    hopping_guard: Option<Arc<HoppingUdpSocket>>,
+}
+
+struct TuicEstablishedCandidate {
+    endpoint: quinn::Endpoint,
+    conn: quinn::Connection,
+    zero_rtt_accepted: Option<quinn::ZeroRttAccepted>,
+    initial_lease: crate::PathLease,
+    hopping_guard: Option<Arc<HoppingUdpSocket>>,
+    drivers: Arc<SessionTasks>,
+    memory_guard: crate::quic_shared::QuicMemoryGuard,
+}
+
+struct TuicRaceAttemptError {
+    failure: VlessRawFailure,
+    denial: Option<weneed_platform_net::quic_memory_budget::QuicMemoryDenial>,
+}
+
+struct TuicDirectDialContext<'a> {
+    sock_quic: NativeQuicGeneralPlan,
+    authority: &'a crate::NetworkAuthority,
+    transport: &'a Arc<quinn::TransportConfig>,
+    chrome_parrot: bool,
+    known_expired: bool,
+    cost: u64,
+    deadline: Instant,
+    hs_timeout: Option<Duration>,
+    scope: Option<crate::ResolverScope>,
+    driver_tasks: &'a Arc<SessionTasks>,
+    resources: &'a Arc<SessionResources>,
+}
+
+impl TuicDirectDialContext<'_> {
+    fn attempt_hs_deadline(&self) -> Instant {
+        self.hs_timeout
+            .map_or(self.deadline, |dur| self.deadline.min(Instant::now() + dur))
+    }
+}
+
+struct TuicHandshakeCtx<'a> {
+    endpoint: &'a quinn::Endpoint,
+    remote: SocketAddr,
+    sni: &'a str,
+    path: &'a crate::PathLease,
+    hs_deadline: Instant,
+    cancel: &'a CancellationToken,
+}
+
 /// Global registry tracking active `TUIC` client outbound instances for orderly shutdown.
 #[derive(Clone, Default)]
 pub struct TuicRegistry {
@@ -880,19 +932,6 @@ impl TuicOutboundEndpoint {
             &mut transport, windows, self.inner.plan.datagram_queues(),
         );
         let transport = Arc::new(transport);
-
-        resources.reserve_window(
-            &self.inner.memory_budget, cost, "tuic", self.inner.platform.outbound_tag(),
-        ).await?;
-
-        let ech_attempt = match &self.inner.ech {
-            Some(ech) => Some(
-                ech.resolve_async(&self.inner.base_tls_config, deadline)
-                    .await
-                    .map_err(|_| failure(Phase::Connect, Kind::Tls))?,
-            ),
-            None => None,
-        };
         let auth_gen_snapshot = self
             .inner
             .tls_auth_gen
@@ -905,286 +944,33 @@ impl TuicOutboundEndpoint {
         let known_expired = peer_not_after_cached != i64::MAX && now_secs >= peer_not_after_cached
             || (client_not_after != i64::MAX && now_secs >= client_not_after);
 
-        let effective_tls = ech_attempt
-            .as_ref()
-            .map_or_else(|| Arc::clone(&self.inner.base_tls_config), |a| Arc::clone(&a.config));
-        let (client_cfg, allow_0rtt) = self.build_quinn_client_cfg(
-            &effective_tls,
-            Arc::clone(&transport),
-            known_expired,
-        )?;
-
         let sock_quic = NativeQuicGeneralPlan {
             gso: self.inner.general_quic.gso && q.gso,
             ecn: self.inner.general_quic.ecn,
         };
         let authority = self.inner.platform.network_authority().clone();
-        let socket_tracker = driver_tasks.socket_tracker();
-
-        let seed_target = self.resolve_initial_server(deadline, cancel, scope).await?;
-        let seed_remote = seed_target.pool_or_peer_socket_addr();
-        let detour_domain = seed_target.detour_domain();
-        let initial_remote = match self.inner.plan.hopping() {
-            Some(hopping) => sample_hop_destination(seed_remote, hopping).unwrap_or(seed_remote),
-            None => seed_remote,
-        };
-        let (wrapped_sock, initial_lease) = {
-            #[cfg(feature = "tun-tcp")]
-            if let Some(detour) = self.inner.platform.detour_dialer() {
-                let (detour_sock, lease) = if let Some(domain) = &detour_domain {
-                    let target = weneed_routing_core::Destination::new(
-                        weneed_routing_core::Network::Udp,
-                        weneed_routing_core::Host::Domain(domain.clone()),
-                        initial_remote.port(),
-                    );
-                    detour
-                        .open_quinn_udp_destination(
-                            target,
-                            initial_remote,
-                            deadline,
-                            cancel,
-                            authority.clone(),
-                        )
-                        .await
-                        .map_err(platform_error)?
-                } else {
-                    detour
-                        .open_quinn_udp_socket(initial_remote, deadline, cancel, authority.clone())
-                        .await
-                        .map_err(platform_error)?
-                };
-                (socket_tracker.track_udp_socket(detour_sock), lease)
-            } else {
-                let mut prepared_sock =
-                    self.prepare_udp_socket(initial_remote, deadline, cancel, scope)?;
-                prepared_sock
-                    .emit_initial_udp_noise()
-                    .await
-                    .map_err(platform_error)?;
-                crate::vless_quic::wrap_tuic_udp_socket_tracked(
-                    prepared_sock,
-                    authority.clone(),
-                    sock_quic,
-                    &socket_tracker,
-                )
-                .map_err(platform_error)?
-            }
-            #[cfg(not(feature = "tun-tcp"))]
-            {
-                let mut prepared_sock =
-                    self.prepare_udp_socket(initial_remote, deadline, cancel, scope)?;
-                prepared_sock
-                    .emit_initial_udp_noise()
-                    .await
-                    .map_err(platform_error)?;
-                crate::vless_quic::wrap_tuic_udp_socket_tracked(
-                    prepared_sock,
-                    authority.clone(),
-                    sock_quic,
-                    &socket_tracker,
-                )
-                .map_err(platform_error)?
-            }
-        };
-
-        let (endpoint_socket, hopping_guard): (
-            Arc<dyn quinn::AsyncUdpSocket>,
-            Option<Arc<HoppingUdpSocket>>,
-        ) = if let Some(hopping) = self.inner.plan.hopping() {
-            let inner_c = Arc::downgrade(&self.inner);
-            let hop_detour_domain = detour_domain.clone();
-            let dialer: HopDialFn = Arc::new(move |next_dest| {
-                let inner_d = inner_c.clone();
-                let auth_d = authority.clone();
-                let hop_domain = hop_detour_domain.clone();
-                let hop_tracker = socket_tracker.clone();
-                Box::pin(async move {
-                    let inner = inner_d.upgrade().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::Interrupted, "QUIC endpoint stopped")
-                    })?;
-                    let ep = TuicOutboundEndpoint { inner };
-                    let hop_deadline = Instant::now()
-                        + ep.inner
-                            .platform
-                            .connect_timeout()
-                            .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT);
-                    let cancel_token = ep.inner.pool.stop.clone();
-                    #[cfg(feature = "tun-tcp")]
-                    if let Some(detour) = ep.inner.platform.detour_dialer() {
-                        let (wrapped, _hop_lease) = if let Some(domain) = &hop_domain {
-                            let target = weneed_routing_core::Destination::new(
-                                weneed_routing_core::Network::Udp,
-                                weneed_routing_core::Host::Domain(domain.clone()),
-                                next_dest.port(),
-                            );
-                            detour
-                                .open_quinn_udp_destination(
-                                    target,
-                                    next_dest,
-                                    hop_deadline,
-                                    &cancel_token,
-                                    auth_d,
-                                )
-                                .await
-                        } else {
-                            detour
-                                .open_quinn_udp_socket(next_dest, hop_deadline, &cancel_token, auth_d)
-                                .await
-                        }
-                        .map_err(|_| io::Error::other("hopping detour UDP prepare failed"))?;
-                        return Ok(hop_tracker.track_udp_socket(wrapped));
-                    }
-                    let mut prep = ep
-                        .prepare_udp_socket(next_dest, hop_deadline, &cancel_token, None)
-                        .map_err(|_| io::Error::other("hopping UDP prepare failed"))?;
-                    prep.emit_initial_udp_noise()
-                        .await
-                        .map_err(|_| io::Error::other("hopping UDP noise emit failed"))?;
-                    let (wrapped, _hop_lease) =
-                        crate::vless_quic::wrap_tuic_udp_socket_tracked(
-                            prep,
-                            auth_d,
-                            sock_quic,
-                            &hop_tracker,
-                        )
-                        .map_err(|_| io::Error::other("hopping UDP lease failed"))?;
-                    Ok(wrapped)
-                })
-            });
-            let hopper = HoppingUdpSocket::new(
-                initial_remote,
-                initial_remote,
-                wrapped_sock,
-                hopping.clone(),
-                dialer,
-            );
-            let sock_dyn: Arc<dyn quinn::AsyncUdpSocket> =
-                Arc::clone(&hopper) as Arc<dyn quinn::AsyncUdpSocket>;
-            (sock_dyn, Some(hopper))
-        } else {
-            (wrapped_sock, None)
-        };
-
-        if let Some(hopper) = hopping_guard {
-            let _ = resources.hopper.set(hopper);
-        }
-        let sni = self.select_sni_host(&initial_remote);
-        let runtime_dyn: Arc<dyn quinn::Runtime> = driver_tasks.clone();
-        let endpoint_config = if chrome_parrot {
-            quinn::EndpointConfig::chrome_parrot()
-        } else {
-            quinn::EndpointConfig::default()
-        };
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(
-            endpoint_config,
-            None,
-            endpoint_socket,
-            runtime_dyn,
-        )
-        .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
-
-        let hs_deadline = self
+        let hs_timeout = self
             .inner
             .plan
             .handshake_timeout_secs()
             .map(Duration::from_secs)
-            .or_else(|| self.inner.platform.handshake_timeout())
-            .map_or(deadline, |dur| deadline.min(Instant::now() + dur));
+            .or_else(|| self.inner.platform.handshake_timeout());
 
-        let connect_once = |cfg: quinn::ClientConfig, allow_early: bool| {
-            let endpoint_c = endpoint.clone();
-            let sni_c = sni.clone();
-            let cancel_c = cancel.clone();
-            let path = initial_lease.clone();
-            async move {
-                let connecting = endpoint_c
-                    .connect_with(cfg, initial_remote, &sni_c)
-                    .map_err(|_| failure(Phase::Connect, Kind::Tls))?;
-                if allow_early {
-                    match connecting.into_0rtt() {
-                        Ok((conn, zrtt)) => Ok((conn, Some(zrtt))),
-                        Err(connecting_1rtt) => {
-                            let c = tokio::select! {
-                                biased;
-                                () = cancel_c.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
-                                () = path.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
-                                res = tokio::time::timeout_at(hs_deadline.into(), connecting_1rtt) => match res {
-                                    Ok(Ok(c)) => c,
-                                    Ok(Err(_)) => return Err(failure(Phase::Connect, Kind::Tls)),
-                                    Err(_) => return Err(failure(Phase::Connect, Kind::Deadline)),
-                                },
-                            };
-                            Ok((c, None))
-                        }
-                    }
-                } else {
-                    let c = tokio::select! {
-                        biased;
-                        () = cancel_c.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
-                        () = path.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
-                        res = tokio::time::timeout_at(hs_deadline.into(), connecting) => match res {
-                            Ok(Ok(c)) => c,
-                            Ok(Err(_)) => return Err(failure(Phase::Connect, Kind::Tls)),
-                            Err(_) => return Err(failure(Phase::Connect, Kind::Deadline)),
-                        },
-                    };
-                    Ok((c, None))
-                }
-            }
+        let direct_ctx = TuicDirectDialContext {
+            sock_quic,
+            authority: &authority,
+            transport: &transport,
+            chrome_parrot,
+            known_expired,
+            cost,
+            deadline,
+            hs_timeout,
+            scope,
+            driver_tasks: &driver_tasks,
+            resources: &resources,
         };
-
-        let (conn, zero_rtt_accepted) = match connect_once(client_cfg, allow_0rtt).await {
-            Ok(pair) => {
-                if let Some(ref attempt1) = ech_attempt {
-                    attempt1.mark_authenticated();
-                }
-                pair
-            }
-            Err(err) => {
-                if !self.inner.pool.stop.is_cancelled()
-                    && !cancel.is_cancelled()
-                    && Instant::now() < hs_deadline
-                    && let (Some(ech_ref), Some(attempt1)) =
-                        (&self.inner.ech, ech_attempt.as_ref())
-                    && let Some(retry_bytes) = attempt1.take_retry_configs()
-                {
-                    let Ok(attempt2) = ech_ref.build_retry_attempt(
-                        &self.inner.base_tls_config,
-                        &retry_bytes,
-                        hs_deadline,
-                    ) else {
-                        attempt1.mark_failed();
-                        return Err(failure(Phase::Connect, Kind::Tls));
-                    };
-                    let (cfg2, allow_0rtt_2) = match self.build_quinn_client_cfg(
-                        &attempt2.config,
-                        Arc::clone(&transport),
-                        known_expired,
-                    ) {
-                        Ok(pair) => pair,
-                        Err(e2) => {
-                            attempt2.mark_failed();
-                            return Err(e2);
-                        }
-                    };
-                    match connect_once(cfg2, allow_0rtt_2).await {
-                        Ok(pair) => {
-                            attempt2.mark_authenticated();
-                            pair
-                        }
-                        Err(err2) => {
-                            attempt2.mark_failed();
-                            return Err(err2);
-                        }
-                    }
-                } else {
-                    if let Some(ref attempt1) = ech_attempt {
-                        attempt1.mark_failed();
-                    }
-                    return Err(err);
-                }
-            }
-        };
+        let (endpoint, conn, zero_rtt_accepted, initial_lease, winning_drivers) =
+            self.establish_direct_quic(&direct_ctx, cancel).await?;
 
         let cmd_writer = CommandWriter::new(conn.clone(), &resources.aux);
         let initial_client_not_after = self.current_client_cert_not_after();
@@ -1330,6 +1116,9 @@ impl TuicOutboundEndpoint {
         }
 
         let released = CancellationToken::new();
+        if let Some(ref drivers) = winning_drivers {
+            resources.unregister_race_drivers(drivers);
+        }
         let io = SessionIo {
             endpoint,
             conn: conn.clone(),
@@ -1337,6 +1126,7 @@ impl TuicOutboundEndpoint {
             released: released.clone(),
             lease: initial_lease,
             resources,
+            drivers: winning_drivers,
         };
         let session = Arc::new(PooledSession {
             conn,
@@ -1352,6 +1142,767 @@ impl TuicOutboundEndpoint {
             retired: AtomicBool::new(false),
         });
         Ok((session, io))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "TUIC candidate socket setup requires peer, detour domain, quic options, authority, deadlines, cancellation, scope, and driver tracker"
+    )]
+    async fn dial_direct_candidate_socket(
+        &self,
+        seed_remote: SocketAddr,
+        #[cfg_attr(
+            not(feature = "tun-tcp"),
+            allow(
+                unused_variables,
+                reason = "detour domain is only forwarded when tun-tcp detour dialing is enabled"
+            )
+        )]
+        detour_domain: Option<&weneed_routing_core::DomainName>,
+        sock_quic: NativeQuicGeneralPlan,
+        authority: &crate::NetworkAuthority,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        scope: Option<crate::ResolverScope>,
+        driver_tasks: &Arc<SessionTasks>,
+    ) -> Result<TuicDialedTransport, VlessRawFailure> {
+        let socket_tracker = driver_tasks.socket_tracker();
+        let initial_remote = match self.inner.plan.hopping() {
+            Some(hopping) => sample_hop_destination(seed_remote, hopping).unwrap_or(seed_remote),
+            None => seed_remote,
+        };
+        let (wrapped_sock, initial_lease) = self
+            .open_initial_udp_socket(
+                initial_remote,
+                detour_domain,
+                sock_quic,
+                authority,
+                deadline,
+                cancel,
+                scope,
+                &socket_tracker,
+            )
+            .await?;
+        let (endpoint_socket, hopping_guard) = self.wrap_hopping_socket(
+            initial_remote,
+            wrapped_sock,
+            detour_domain,
+            sock_quic,
+            authority,
+            socket_tracker,
+        );
+        Ok(TuicDialedTransport {
+            remote: initial_remote,
+            endpoint_socket,
+            initial_lease,
+            hopping_guard,
+        })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "initial TUIC UDP socket setup requires destination, optional detour domain, quic options, authority, deadline, cancellation, scope, and tracker"
+    )]
+    async fn open_initial_udp_socket(
+        &self,
+        initial_remote: SocketAddr,
+        #[cfg_attr(
+            not(feature = "tun-tcp"),
+            allow(
+                unused_variables,
+                reason = "detour domain is only forwarded when tun-tcp detour dialing is enabled"
+            )
+        )]
+        detour_domain: Option<&weneed_routing_core::DomainName>,
+        sock_quic: NativeQuicGeneralPlan,
+        authority: &crate::NetworkAuthority,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        scope: Option<crate::ResolverScope>,
+        socket_tracker: &crate::vless_quic::SocketTracker,
+    ) -> Result<(Arc<dyn quinn::AsyncUdpSocket>, crate::PathLease), VlessRawFailure> {
+        #[cfg(feature = "tun-tcp")]
+        if let Some(detour) = self.inner.platform.detour_dialer() {
+            let (detour_sock, lease) = if let Some(domain) = detour_domain {
+                let target = weneed_routing_core::Destination::new(
+                    weneed_routing_core::Network::Udp,
+                    weneed_routing_core::Host::Domain(domain.clone()),
+                    initial_remote.port(),
+                );
+                detour
+                    .open_quinn_udp_destination(
+                        target,
+                        initial_remote,
+                        deadline,
+                        cancel,
+                        authority.clone(),
+                    )
+                    .await
+                    .map_err(platform_error)?
+            } else {
+                detour
+                    .open_quinn_udp_socket(initial_remote, deadline, cancel, authority.clone())
+                    .await
+                    .map_err(platform_error)?
+            };
+            return Ok((socket_tracker.track_udp_socket(detour_sock), lease));
+        }
+
+        let mut prepared_sock = self.prepare_udp_socket(initial_remote, deadline, cancel, scope)?;
+        tokio::select! {
+            biased;
+            () = self.inner.pool.stop.cancelled() => {
+                return Err(failure(Phase::Connect, Kind::Cancelled));
+            }
+            () = cancel.cancelled() => {
+                return Err(failure(Phase::Connect, Kind::Cancelled));
+            }
+            res = prepared_sock.emit_initial_udp_noise() => {
+                res.map_err(platform_error)?;
+            }
+        }
+        crate::vless_quic::wrap_tuic_udp_socket_tracked(
+            prepared_sock,
+            authority.clone(),
+            sock_quic,
+            socket_tracker,
+        )
+        .map_err(platform_error)
+    }
+
+    fn wrap_hopping_socket(
+        &self,
+        initial_remote: SocketAddr,
+        wrapped_sock: Arc<dyn quinn::AsyncUdpSocket>,
+        detour_domain: Option<&weneed_routing_core::DomainName>,
+        sock_quic: NativeQuicGeneralPlan,
+        authority: &crate::NetworkAuthority,
+        socket_tracker: crate::vless_quic::SocketTracker,
+    ) -> (
+        Arc<dyn quinn::AsyncUdpSocket>,
+        Option<Arc<HoppingUdpSocket>>,
+    ) {
+        let Some(hopping) = self.inner.plan.hopping() else {
+            return (wrapped_sock, None);
+        };
+        let inner_c = Arc::downgrade(&self.inner);
+        let hop_detour_domain = detour_domain.cloned();
+        let authority_c = authority.clone();
+        let dialer: HopDialFn = Arc::new(move |next_dest| {
+            let inner_d = inner_c.clone();
+            let auth_d = authority_c.clone();
+            let hop_domain = hop_detour_domain.clone();
+            let hop_tracker = socket_tracker.clone();
+            Box::pin(async move {
+                let inner = inner_d.upgrade().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Interrupted, "QUIC endpoint stopped")
+                })?;
+                let ep = TuicOutboundEndpoint { inner };
+                ep.dial_hop_udp_socket(
+                    next_dest,
+                    hop_domain.as_ref(),
+                    sock_quic,
+                    auth_d,
+                    &hop_tracker,
+                )
+                .await
+            })
+        });
+        let hopper = HoppingUdpSocket::new(
+            initial_remote,
+            initial_remote,
+            wrapped_sock,
+            hopping.clone(),
+            dialer,
+        );
+        let sock_dyn: Arc<dyn quinn::AsyncUdpSocket> =
+            Arc::clone(&hopper) as Arc<dyn quinn::AsyncUdpSocket>;
+        (sock_dyn, Some(hopper))
+    }
+
+    async fn dial_hop_udp_socket(
+        &self,
+        next_dest: SocketAddr,
+        #[cfg_attr(
+            not(feature = "tun-tcp"),
+            allow(
+                unused_variables,
+                reason = "detour domain is only forwarded when tun-tcp detour dialing is enabled"
+            )
+        )]
+        hop_domain: Option<&weneed_routing_core::DomainName>,
+        sock_quic: NativeQuicGeneralPlan,
+        auth_d: crate::NetworkAuthority,
+        hop_tracker: &crate::vless_quic::SocketTracker,
+    ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        let hop_deadline = Instant::now()
+            + self
+                .inner
+                .platform
+                .connect_timeout()
+                .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT);
+        let cancel_token = self.inner.pool.stop.clone();
+        #[cfg(feature = "tun-tcp")]
+        if let Some(detour) = self.inner.platform.detour_dialer() {
+            let (wrapped, _hop_lease) = if let Some(domain) = hop_domain {
+                let target = weneed_routing_core::Destination::new(
+                    weneed_routing_core::Network::Udp,
+                    weneed_routing_core::Host::Domain(domain.clone()),
+                    next_dest.port(),
+                );
+                detour
+                    .open_quinn_udp_destination(
+                        target,
+                        next_dest,
+                        hop_deadline,
+                        &cancel_token,
+                        auth_d,
+                    )
+                    .await
+            } else {
+                detour
+                    .open_quinn_udp_socket(next_dest, hop_deadline, &cancel_token, auth_d)
+                    .await
+            }
+            .map_err(|_| io::Error::other("hopping detour UDP prepare failed"))?;
+            return Ok(hop_tracker.track_udp_socket(wrapped));
+        }
+        let mut prep = self
+            .prepare_udp_socket(next_dest, hop_deadline, &cancel_token, None)
+            .map_err(|_| io::Error::other("hopping UDP prepare failed"))?;
+        prep.emit_initial_udp_noise()
+            .await
+            .map_err(|_| io::Error::other("hopping UDP noise emit failed"))?;
+        let (wrapped, _hop_lease) = crate::vless_quic::wrap_tuic_udp_socket_tracked(
+            prep,
+            auth_d,
+            sock_quic,
+            hop_tracker,
+        )
+        .map_err(|_| io::Error::other("hopping UDP lease failed"))?;
+        Ok(wrapped)
+    }
+
+    async fn connect_quic_once(
+        &self,
+        ctx: &TuicHandshakeCtx<'_>,
+        cfg: quinn::ClientConfig,
+        allow_early: bool,
+    ) -> Result<(quinn::Connection, Option<quinn::ZeroRttAccepted>), VlessRawFailure> {
+        let connecting = ctx
+            .endpoint
+            .connect_with(cfg, ctx.remote, ctx.sni)
+            .map_err(|_| failure(Phase::Connect, Kind::Tls))?;
+        let connecting_1rtt = if allow_early {
+            match connecting.into_0rtt() {
+                Ok((conn, zrtt)) => return Ok((conn, Some(zrtt))),
+                Err(connecting_1rtt) => connecting_1rtt,
+            }
+        } else {
+            connecting
+        };
+        let conn = tokio::select! {
+            biased;
+            () = self.inner.pool.stop.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
+            () = ctx.cancel.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
+            () = ctx.path.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
+            res = tokio::time::timeout_at(ctx.hs_deadline.into(), connecting_1rtt) => match res {
+                Ok(Ok(c)) => c,
+                Ok(Err(conn_err)) => {
+                    let io_err: io::Error = conn_err.into();
+                    if crate::dial_failover::is_local_unreachable_io_error(&io_err) {
+                        return Err(VlessRawFailure::io(Phase::Connect, &io_err));
+                    }
+                    return Err(failure(Phase::Connect, Kind::Tls));
+                }
+                Err(_) => return Err(failure(Phase::Connect, Kind::Deadline)),
+            },
+        };
+        Ok((conn, None))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "TUIC QUIC handshake coordinates endpoint, peer, lease, transport, expiry flag, 0-RTT gate, deadline, and cancellation"
+    )]
+    async fn handshake_candidate_quic(
+        &self,
+        endpoint: &quinn::Endpoint,
+        remote: SocketAddr,
+        initial_lease: &crate::PathLease,
+        transport: &Arc<quinn::TransportConfig>,
+        known_expired: bool,
+        allow_early_fast_return: bool,
+        hs_deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<(quinn::Connection, Option<quinn::ZeroRttAccepted>), VlessRawFailure> {
+        let ech_attempt = match &self.inner.ech {
+            Some(ech) => Some(tokio::select! {
+                biased;
+                () = self.inner.pool.stop.cancelled() => {
+                    return Err(failure(Phase::Connect, Kind::Cancelled));
+                }
+                () = cancel.cancelled() => {
+                    return Err(failure(Phase::Connect, Kind::Cancelled));
+                }
+                resolved = ech.resolve_async(&self.inner.base_tls_config, hs_deadline) => {
+                    resolved.map_err(|_| failure(Phase::Connect, Kind::Tls))?
+                }
+            }),
+            None => None,
+        };
+        let effective_tls = ech_attempt
+            .as_ref()
+            .map_or_else(|| Arc::clone(&self.inner.base_tls_config), |a| Arc::clone(&a.config));
+        let (client_cfg, allow_0rtt) =
+            self.build_quinn_client_cfg(&effective_tls, Arc::clone(transport), known_expired)?;
+        let sni = self.select_sni_host(&remote);
+        let ctx = TuicHandshakeCtx {
+            endpoint,
+            remote,
+            sni: &sni,
+            path: initial_lease,
+            hs_deadline,
+            cancel,
+        };
+
+        let effective_early = allow_0rtt && allow_early_fast_return;
+        match self.connect_quic_once(&ctx, client_cfg, effective_early).await {
+            Ok(pair) => {
+                if let Some(ref attempt1) = ech_attempt {
+                    attempt1.mark_authenticated();
+                }
+                Ok(pair)
+            }
+            Err(err) => {
+                if !self.inner.pool.stop.is_cancelled()
+                    && !cancel.is_cancelled()
+                    && Instant::now() < hs_deadline
+                    && let (Some(ech_ref), Some(attempt1)) =
+                        (&self.inner.ech, ech_attempt.as_ref())
+                    && let Some(retry_bytes) = attempt1.take_retry_configs()
+                {
+                    let Ok(attempt2) = ech_ref.build_retry_attempt(
+                        &self.inner.base_tls_config,
+                        &retry_bytes,
+                        hs_deadline,
+                    ) else {
+                        attempt1.mark_failed();
+                        return Err(failure(Phase::Connect, Kind::Tls));
+                    };
+                    let (cfg2, allow_0rtt_2) = match self.build_quinn_client_cfg(
+                        &attempt2.config,
+                        Arc::clone(transport),
+                        known_expired,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(e2) => {
+                            attempt2.mark_failed();
+                            return Err(e2);
+                        }
+                    };
+                    match self
+                        .connect_quic_once(&ctx, cfg2, allow_0rtt_2 && allow_early_fast_return)
+                        .await
+                    {
+                        Ok(pair) => {
+                            attempt2.mark_authenticated();
+                            Ok(pair)
+                        }
+                        Err(err2) => {
+                            attempt2.mark_failed();
+                            Err(err2)
+                        }
+                    }
+                } else {
+                    if let Some(ref attempt1) = ech_attempt {
+                        attempt1.mark_failed();
+                    }
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    async fn cleanup_tuic_candidate(
+        resources: &SessionResources,
+        conn: Option<quinn::Connection>,
+        endpoint: Option<quinn::Endpoint>,
+        hopping_guard: Option<Arc<HoppingUdpSocket>>,
+        drivers: &Arc<SessionTasks>,
+        memory_guard: crate::quic_shared::QuicMemoryGuard,
+    ) {
+        if let Some(hopper) = hopping_guard {
+            hopper.mark_closed();
+            resources.unregister_race_hopper(&hopper);
+        }
+        if let Some(conn) = conn {
+            conn.close(CLOSE_ERR_CODE_OK.into(), b"");
+            drop(conn);
+        }
+        if let Some(endpoint) = endpoint {
+            endpoint.close(CLOSE_ERR_CODE_OK.into(), b"");
+            drop(endpoint);
+        }
+        resources.finish_race_drivers(drivers, Instant::now()).await;
+        drop(memory_guard);
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "direct TUIC establishment selects single-target preservation vs Q1 staggered Happy Eyeballs racing with deterministic loser teardown"
+    )]
+    async fn establish_direct_quic(
+        &self,
+        ctx: &TuicDirectDialContext<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<
+        (
+            quinn::Endpoint,
+            quinn::Connection,
+            Option<quinn::ZeroRttAccepted>,
+            crate::PathLease,
+            Option<Arc<SessionTasks>>,
+        ),
+        VlessRawFailure,
+    > {
+        let seed_target = self
+            .resolve_initial_server(ctx.deadline, cancel, ctx.scope)
+            .await?;
+        let seed_remote = seed_target.pool_or_peer_socket_addr();
+        let detour_domain = seed_target.detour_domain();
+        let has_static_hopping_ips = self
+            .inner
+            .plan
+            .hopping()
+            .is_some_and(|hopping| !hopping.ips.is_empty());
+
+        let candidates = if detour_domain.is_some() || has_static_hopping_ips {
+            vec![seed_remote]
+        } else {
+            let raw_candidates: &[SocketAddr] = match &seed_target {
+                crate::server_resolution::ResolvedServerTarget::Socket { candidates, .. }
+                    if !candidates.is_empty() =>
+                {
+                    candidates
+                }
+                _ => std::slice::from_ref(&seed_remote),
+            };
+            let selected = crate::dial_failover::select_failover_socket_addrs_with_strategy(
+                raw_candidates,
+                self.inner.ip_strategy,
+            );
+            if selected.is_empty() {
+                vec![seed_remote]
+            } else {
+                selected
+            }
+        };
+
+        if candidates.len() <= 1 {
+            let target_remote = candidates.first().copied().unwrap_or(seed_remote);
+            ctx.resources
+                .reserve_window(
+                    &self.inner.memory_budget,
+                    ctx.cost,
+                    "tuic",
+                    self.inner.platform.outbound_tag(),
+                )
+                .await?;
+            let TuicDialedTransport {
+                remote,
+                endpoint_socket,
+                initial_lease,
+                hopping_guard,
+            } = self
+                .dial_direct_candidate_socket(
+                    target_remote,
+                    detour_domain.as_ref(),
+                    ctx.sock_quic,
+                    ctx.authority,
+                    ctx.deadline,
+                    cancel,
+                    ctx.scope,
+                    ctx.driver_tasks,
+                )
+                .await?;
+            if let Some(hopper) = hopping_guard
+                && ctx.resources.hopper.set(hopper).is_err()
+            {
+                return Err(failure(Phase::Connect, Kind::Internal));
+            }
+            let endpoint_config = if ctx.chrome_parrot {
+                quinn::EndpointConfig::chrome_parrot()
+            } else {
+                quinn::EndpointConfig::default()
+            };
+            let endpoint = quinn::Endpoint::new_with_abstract_socket(
+                endpoint_config,
+                None,
+                endpoint_socket,
+                ctx.driver_tasks.clone(),
+            )
+            .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
+            let (conn, zero_rtt_accepted) = self
+                .handshake_candidate_quic(
+                    &endpoint,
+                    remote,
+                    &initial_lease,
+                    ctx.transport,
+                    ctx.known_expired,
+                    true,
+                    ctx.attempt_hs_deadline(),
+                    cancel,
+                )
+                .await?;
+            return Ok((endpoint, conn, zero_rtt_accepted, initial_lease, None));
+        }
+
+        let policy = crate::quic_happy_eyeballs::QuicHappyEyeballsPolicy::default();
+        let detour_domain_ref = detour_domain.as_ref();
+        let race_result = crate::quic_happy_eyeballs::race_quic_candidates(
+            candidates,
+            policy,
+            ctx.deadline,
+            cancel,
+            &self.inner.pool.stop,
+            |cand_remote, attempt_cancel, is_staggered| async move {
+                let memory_guard = if is_staggered {
+                    let Some(guard) = self.inner.memory_budget.try_reserve(ctx.cost) else {
+                        return Err(TuicRaceAttemptError {
+                            failure: failure(
+                                Phase::Connect,
+                                Kind::Platform(PlatformNetworkError::QuicMemoryLimit),
+                            ),
+                            denial: None,
+                        });
+                    };
+                    guard
+                } else {
+                    let handoff = tokio::select! {
+                        biased;
+                        () = self.inner.pool.stop.cancelled() => {
+                            Err(failure(Phase::Connect, Kind::Cancelled))
+                        }
+                        () = attempt_cancel.cancelled() => {
+                            Err(failure(Phase::Connect, Kind::Cancelled))
+                        }
+                        res = ctx
+                            .resources
+                            .claim_window_handoff(&self.inner.memory_budget, ctx.cost) => res,
+                    };
+                    if let Err(err) = handoff {
+                        return Err(TuicRaceAttemptError {
+                            failure: err,
+                            denial: None,
+                        });
+                    }
+                    match self.inner.memory_budget.reserve(ctx.cost) {
+                        Ok(guard) => guard,
+                        Err(denial) => {
+                            return Err(TuicRaceAttemptError {
+                                failure: failure(
+                                    Phase::Connect,
+                                    Kind::Platform(PlatformNetworkError::QuicMemoryLimit),
+                                ),
+                                denial: Some(denial),
+                            });
+                        }
+                    }
+                };
+
+                let attempt_drivers = ctx.resources.spawn_race_drivers();
+
+                let dialed = match self
+                    .dial_direct_candidate_socket(
+                        cand_remote,
+                        detour_domain_ref,
+                        ctx.sock_quic,
+                        ctx.authority,
+                        ctx.deadline,
+                        &attempt_cancel,
+                        ctx.scope,
+                        &attempt_drivers,
+                    )
+                    .await
+                {
+                    Ok(dialed) => dialed,
+                    Err(err) => {
+                        Self::cleanup_tuic_candidate(
+                            ctx.resources,
+                            None,
+                            None,
+                            None,
+                            &attempt_drivers,
+                            memory_guard,
+                        )
+                        .await;
+                        return Err(TuicRaceAttemptError {
+                            failure: err,
+                            denial: None,
+                        });
+                    }
+                };
+
+                let TuicDialedTransport {
+                    remote,
+                    endpoint_socket,
+                    initial_lease,
+                    hopping_guard,
+                } = dialed;
+                if let Some(ref hopper) = hopping_guard {
+                    ctx.resources.register_race_hopper(hopper);
+                }
+
+                let endpoint_config = if ctx.chrome_parrot {
+                    quinn::EndpointConfig::chrome_parrot()
+                } else {
+                    quinn::EndpointConfig::default()
+                };
+                let endpoint = match quinn::Endpoint::new_with_abstract_socket(
+                    endpoint_config,
+                    None,
+                    endpoint_socket,
+                    attempt_drivers.clone(),
+                ) {
+                    Ok(endpoint) => endpoint,
+                    Err(err) => {
+                        Self::cleanup_tuic_candidate(
+                            ctx.resources,
+                            None,
+                            None,
+                            hopping_guard,
+                            &attempt_drivers,
+                            memory_guard,
+                        )
+                        .await;
+                        return Err(TuicRaceAttemptError {
+                            failure: VlessRawFailure::io(Phase::Connect, &err),
+                            denial: None,
+                        });
+                    }
+                };
+
+                // Require real QUIC+TLS handshake completion while racing multiple candidates
+                // so a cached 0-RTT session ticket cannot falsely elect a blackholed address.
+                match self
+                    .handshake_candidate_quic(
+                        &endpoint,
+                        remote,
+                        &initial_lease,
+                        ctx.transport,
+                        ctx.known_expired,
+                        false,
+                        ctx.attempt_hs_deadline(),
+                        &attempt_cancel,
+                    )
+                    .await
+                {
+                    Ok((conn, zero_rtt_accepted))
+                        if !attempt_cancel.is_cancelled()
+                            && !cancel.is_cancelled()
+                            && !self.inner.pool.stop.is_cancelled() =>
+                    {
+                        Ok(TuicEstablishedCandidate {
+                            endpoint,
+                            conn,
+                            zero_rtt_accepted,
+                            initial_lease,
+                            hopping_guard,
+                            drivers: attempt_drivers,
+                            memory_guard,
+                        })
+                    }
+                    Ok((conn, _)) => {
+                        Self::cleanup_tuic_candidate(
+                            ctx.resources,
+                            Some(conn),
+                            Some(endpoint),
+                            hopping_guard,
+                            &attempt_drivers,
+                            memory_guard,
+                        )
+                        .await;
+                        Err(TuicRaceAttemptError {
+                            failure: failure(Phase::Connect, Kind::Cancelled),
+                            denial: None,
+                        })
+                    }
+                    Err(err) => {
+                        Self::cleanup_tuic_candidate(
+                            ctx.resources,
+                            None,
+                            Some(endpoint),
+                            hopping_guard,
+                            &attempt_drivers,
+                            memory_guard,
+                        )
+                        .await;
+                        Err(TuicRaceAttemptError {
+                            failure: err,
+                            denial: None,
+                        })
+                    }
+                }
+            },
+            |err: &TuicRaceAttemptError| {
+                crate::quic_happy_eyeballs::classify_vless_quic_failure(&err.failure)
+            },
+            |extra: TuicEstablishedCandidate| async move {
+                Self::cleanup_tuic_candidate(
+                    ctx.resources,
+                    Some(extra.conn),
+                    Some(extra.endpoint),
+                    extra.hopping_guard,
+                    &extra.drivers,
+                    extra.memory_guard,
+                )
+                .await;
+            },
+        )
+        .await;
+
+        match race_result {
+            Ok(winner) => {
+                ctx.resources
+                    .install_window(&self.inner.memory_budget, ctx.cost, winner.memory_guard)?;
+                if let Some(hopper) = winner.hopping_guard {
+                    ctx.resources.unregister_race_hopper(&hopper);
+                    if ctx.resources.hopper.set(hopper).is_err() {
+                        return Err(failure(Phase::Connect, Kind::Internal));
+                    }
+                }
+                Ok((
+                    winner.endpoint,
+                    winner.conn,
+                    winner.zero_rtt_accepted,
+                    winner.initial_lease,
+                    Some(winner.drivers),
+                ))
+            }
+            Err(crate::quic_happy_eyeballs::QuicRaceError::Cancelled) => {
+                Err(failure(Phase::Connect, Kind::Cancelled))
+            }
+            Err(crate::quic_happy_eyeballs::QuicRaceError::Deadline) => {
+                Err(failure(Phase::Connect, Kind::Deadline))
+            }
+            Err(crate::quic_happy_eyeballs::QuicRaceError::NoCandidates) => {
+                Err(failure(Phase::Connect, Kind::Internal))
+            }
+            Err(crate::quic_happy_eyeballs::QuicRaceError::Attempt(err)) => {
+                if err.failure.kind == Kind::Platform(PlatformNetworkError::QuicMemoryLimit)
+                    && let Some(denial) = err.denial
+                {
+                    self.inner.memory_budget.record_rejection(
+                        denial,
+                        "tuic",
+                        "client",
+                        self.inner.platform.outbound_tag(),
+                    );
+                }
+                Err(err.failure)
+            }
+        }
     }
 
     async fn resolve_initial_server(
@@ -1373,17 +1924,27 @@ impl TuicOutboundEndpoint {
                 let dom_s = domain.as_str().to_owned();
                 let dom_name = weneed_routing_core::DomainName::new(domain.clone())
                     .map_err(|_| failure(Phase::Connect, Kind::Internal))?;
-                let allow_v4 = self.inner.ip_strategy
-                    != Some(weneed_config_adapter::NativeDnsIpStrategy::Ipv6Only);
-                let allow_v6 = self.inner.ip_strategy
-                    != Some(weneed_config_adapter::NativeDnsIpStrategy::Ipv4Only);
-                let addrs = tokio::net::lookup_host((dom_s, ep.port))
-                    .await
-                    .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
-                let candidates: Box<[SocketAddr]> = addrs
-                    .into_iter()
-                    .filter(|a| (a.is_ipv4() && allow_v4) || (a.is_ipv6() && allow_v6))
-                    .collect();
+                let raw_addrs: Vec<SocketAddr> = tokio::select! {
+                    biased;
+                    () = self.inner.pool.stop.cancelled() => {
+                        return Err(failure(Phase::Connect, Kind::Cancelled));
+                    }
+                    () = cancel.cancelled() => {
+                        return Err(failure(Phase::Connect, Kind::Cancelled));
+                    }
+                    () = tokio::time::sleep_until(deadline.into()) => {
+                        return Err(failure(Phase::Connect, Kind::Deadline));
+                    }
+                    res = tokio::net::lookup_host((dom_s, ep.port)) => {
+                        res.map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?.collect()
+                    }
+                };
+                let candidates: Box<[SocketAddr]> =
+                    crate::dial_failover::select_failover_socket_addrs_with_strategy(
+                        &raw_addrs,
+                        self.inner.ip_strategy,
+                    )
+                    .into_boxed_slice();
                 let addr = candidates
                     .first()
                     .copied()
@@ -2287,3 +2848,7 @@ fn failure(phase: Phase, kind: Kind) -> VlessRawFailure {
 fn platform_error(err: PlatformNetworkError) -> VlessRawFailure {
     failure(Phase::Connect, Kind::Platform(err))
 }
+
+#[cfg(test)]
+#[path = "happy_eyeballs_tests.rs"]
+mod happy_eyeballs_tests;

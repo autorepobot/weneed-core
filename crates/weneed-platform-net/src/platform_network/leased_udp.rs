@@ -135,7 +135,7 @@ impl PreparedUdpSocket {
             })
             .await
             .map_err(|error| PlatformNetworkError::Connect {
-                kind: error.kind().into(),
+                kind: super::PlatformIoErrorKind::from_io_error(&error),
             })
     }
 
@@ -152,7 +152,7 @@ impl PreparedUdpSocket {
             .socket
             .map(tokio::net::UdpSocket::from_std)
             .map_err(|error| PlatformNetworkError::Finalize {
-                kind: error.kind().into(),
+                kind: super::PlatformIoErrorKind::from_io_error(&error),
             })?;
         check_lifetime_with_lease(self.deadline, &self.cancel, Some(&self.lease))?;
         self.authority

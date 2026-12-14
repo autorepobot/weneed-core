@@ -57,6 +57,18 @@ pub(in crate::config_driven_dns) struct Client {
 }
 
 impl Client {
+    #[cfg(test)]
+    pub(in crate::config_driven_dns) fn for_test(
+        transport: Arc<dyn crate::hooks::DnsQuicClient>,
+        registry: Arc<dyn DnsQuicRegistry>,
+    ) -> Self {
+        Self {
+            transport: dns_quic::Client::from_parts(transport, registry),
+            padding: false,
+            authenticated: true,
+        }
+    }
+
     pub(in crate::config_driven_dns) const fn uses_authenticated_tls(&self) -> bool {
         self.authenticated
     }

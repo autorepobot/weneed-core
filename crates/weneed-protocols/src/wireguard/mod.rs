@@ -25,6 +25,8 @@ pub mod stack;
 pub(crate) mod weneed_stack;
 
 #[cfg(test)]
+mod failover_tests;
+#[cfg(test)]
 mod tests;
 
 pub use allowed_ips::{AllowedIpsTable, WgCidr};

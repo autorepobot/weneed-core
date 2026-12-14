@@ -125,11 +125,11 @@ impl PlatformTcpConnectAttempt {
             check_lifetime_with_lease(deadline, cancellation, lease)?;
             if let Some(error) = stream.take_error().map_err(|error| {
                 observe_connect_io_error("sync_take_error", &error);
-                wait_error(error.kind())
+                wait_error(&error)
             })? {
                 observe_connect_io_error("sync_pending_so_error", &error);
                 return Err(PlatformNetworkError::Connect {
-                    kind: error.kind().into(),
+                    kind: super::PlatformIoErrorKind::from_io_error(&error),
                 });
             }
             match stream.peek(&mut byte) {
@@ -146,7 +146,7 @@ impl PlatformTcpConnectAttempt {
                 Err(error) => {
                     observe_connect_io_error("sync_pending_peek", &error);
                     return Err(PlatformNetworkError::Connect {
-                        kind: error.kind().into(),
+                        kind: super::PlatformIoErrorKind::from_io_error(&error),
                     });
                 }
             }
@@ -166,10 +166,10 @@ impl PlatformTcpConnectAttempt {
     ) -> Result<TcpStream, PlatformNetworkError> {
         let stream: TcpStream = self.socket.into();
         let mut stream = MioTcpStream::from_std(stream);
-        let mut poll = Poll::new().map_err(|error| wait_error(error.kind()))?;
+        let mut poll = Poll::new().map_err(|error| wait_error(&error))?;
         poll.registry()
             .register(&mut stream, CONNECT_TOKEN, Interest::WRITABLE)
-            .map_err(|error| wait_error(error.kind()))?;
+            .map_err(|error| wait_error(&error))?;
         let mut events = Events::with_capacity(4);
         loop {
             let timeout = remaining(deadline, cancellation)?.min(poll_interval);
@@ -177,15 +177,15 @@ impl PlatformTcpConnectAttempt {
             match poll.poll(&mut events, Some(timeout)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(wait_error(error.kind())),
+                Err(error) => return Err(wait_error(&error)),
             }
             check_lifetime_with_lease(deadline, cancellation, lease)?;
             if let Some(error) = stream
                 .take_error()
-                .map_err(|error| wait_error(error.kind()))?
+                .map_err(|error| wait_error(&error))?
             {
                 return Err(PlatformNetworkError::Connect {
-                    kind: error.kind().into(),
+                    kind: super::PlatformIoErrorKind::from_io_error(&error),
                 });
             }
             if !events.iter().any(|event| event.token() == CONNECT_TOKEN) {
@@ -196,14 +196,14 @@ impl PlatformTcpConnectAttempt {
                 Err(error) if is_connect_pending(&error) => {}
                 Err(error) => {
                     return Err(PlatformNetworkError::Connect {
-                        kind: error.kind().into(),
+                        kind: super::PlatformIoErrorKind::from_io_error(&error),
                     });
                 }
             }
         }
         poll.registry()
             .deregister(&mut stream)
-            .map_err(|error| finalize_error(error.kind()))?;
+            .map_err(|error| finalize_error(&error))?;
         let stream = TcpStream::from(stream);
         finalize_stream(stream, self.tcp_no_delay)
     }
@@ -254,7 +254,7 @@ impl PlatformTcpConnectAttempt {
             check()?;
             let stream: TcpStream = self.socket.into();
             let stream =
-                TokioTcpStream::from_std(stream).map_err(|error| finalize_error(error.kind()))?;
+                TokioTcpStream::from_std(stream).map_err(|error| finalize_error(&error))?;
             if !self.immediately_connected {
                 loop {
                     check()?;
@@ -272,16 +272,16 @@ impl PlatformTcpConnectAttempt {
                             return Err(PlatformNetworkError::DeadlineExceeded);
                         }
                         ready = writable => {
-                            ready.map_err(|error| wait_error(error.kind()))?;
+                            ready.map_err(|error| wait_error(&error))?;
                         }
                     }
                     check()?;
                     if let Some(error) = stream
                         .take_error()
-                        .map_err(|error| wait_error(error.kind()))?
+                        .map_err(|error| wait_error(&error))?
                     {
                         return Err(PlatformNetworkError::Connect {
-                            kind: error.kind().into(),
+                            kind: super::PlatformIoErrorKind::from_io_error(&error),
                         });
                     }
                     match stream.peer_addr() {
@@ -289,7 +289,7 @@ impl PlatformTcpConnectAttempt {
                         Err(error) if is_connect_pending(&error) => {}
                         Err(error) => {
                             return Err(PlatformNetworkError::Connect {
-                                kind: error.kind().into(),
+                                kind: super::PlatformIoErrorKind::from_io_error(&error),
                             });
                         }
                     }
@@ -297,7 +297,7 @@ impl PlatformTcpConnectAttempt {
             }
             stream
                 .set_nodelay(tcp_no_delay)
-                .map_err(|error| finalize_error(error.kind()))?;
+                .map_err(|error| finalize_error(&error))?;
             check()?;
             egress_meta.record_for_stream(&stream);
             Ok(stream)
@@ -395,21 +395,25 @@ fn finalize_stream(
 ) -> Result<TcpStream, PlatformNetworkError> {
     stream.set_nonblocking(false).map_err(|error| {
         observe_connect_io_error("finalize_blocking", &error);
-        finalize_error(error.kind())
+        finalize_error(&error)
     })?;
     stream.set_nodelay(tcp_no_delay).map_err(|error| {
         observe_connect_io_error("finalize_nodelay", &error);
-        finalize_error(error.kind())
+        finalize_error(&error)
     })?;
     Ok(stream)
 }
 
-fn wait_error(kind: io::ErrorKind) -> PlatformNetworkError {
-    PlatformNetworkError::Wait { kind: kind.into() }
+fn wait_error(error: &io::Error) -> PlatformNetworkError {
+    PlatformNetworkError::Wait {
+        kind: super::PlatformIoErrorKind::from_io_error(error),
+    }
 }
 
-fn finalize_error(kind: io::ErrorKind) -> PlatformNetworkError {
-    PlatformNetworkError::Finalize { kind: kind.into() }
+fn finalize_error(error: &io::Error) -> PlatformNetworkError {
+    PlatformNetworkError::Finalize {
+        kind: super::PlatformIoErrorKind::from_io_error(error),
+    }
 }
 
 pub(super) fn selected_lease_source(

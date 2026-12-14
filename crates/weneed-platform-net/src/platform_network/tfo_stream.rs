@@ -883,7 +883,7 @@ async fn wait_for_async_tcp_connect(
             }
             ready = stream.writable() => {
                 if let Err(err) = ready {
-                    let pe = PlatformNetworkError::Wait { kind: err.kind().into() };
+                    let pe = PlatformNetworkError::Wait { kind: super::PlatformIoErrorKind::from_io_error(&err) };
                     return Err((pe, err));
                 }
             }
@@ -893,14 +893,14 @@ async fn wait_for_async_tcp_connect(
             Ok(Some(err)) => {
                 observe_connect_io_error("tfo_wait_so_error", &err);
                 let pe = PlatformNetworkError::Connect {
-                    kind: err.kind().into(),
+                    kind: super::PlatformIoErrorKind::from_io_error(&err),
                 };
                 return Err((pe, err));
             }
             Ok(None) => {}
             Err(err) => {
                 let pe = PlatformNetworkError::Wait {
-                    kind: err.kind().into(),
+                    kind: super::PlatformIoErrorKind::from_io_error(&err),
                 };
                 return Err((pe, err));
             }
@@ -917,7 +917,7 @@ async fn wait_for_async_tcp_connect(
             Err(err) => {
                 observe_connect_io_error("tfo_wait_peer_addr", &err);
                 let pe = PlatformNetworkError::Connect {
-                    kind: err.kind().into(),
+                    kind: super::PlatformIoErrorKind::from_io_error(&err),
                 };
                 return Err((pe, err));
             }
@@ -935,7 +935,7 @@ async fn fallback_standard_async_connect(
 ) -> Result<TokioTcpStream, (PlatformNetworkError, io::Error)> {
     if let Err(err) = socket.set_nonblocking(true) {
         let pe = PlatformNetworkError::Finalize {
-            kind: err.kind().into(),
+            kind: super::PlatformIoErrorKind::from_io_error(&err),
         };
         return Err((pe, err));
     }
@@ -945,7 +945,7 @@ async fn fallback_standard_async_connect(
         Err(err) => {
             observe_connect_io_error("tfo_fallback_connect", &err);
             let pe = PlatformNetworkError::Connect {
-                kind: err.kind().into(),
+                kind: super::PlatformIoErrorKind::from_io_error(&err),
             };
             return Err((pe, err));
         }
@@ -954,7 +954,7 @@ async fn fallback_standard_async_connect(
     let stream = TokioTcpStream::from_std(std_stream).map_err(|err| {
         (
             PlatformNetworkError::Finalize {
-                kind: err.kind().into(),
+                kind: super::PlatformIoErrorKind::from_io_error(&err),
             },
             err,
         )
@@ -965,7 +965,7 @@ async fn fallback_standard_async_connect(
     stream.set_nodelay(tcp_no_delay).map_err(|err| {
         (
             PlatformNetworkError::Finalize {
-                kind: err.kind().into(),
+                kind: super::PlatformIoErrorKind::from_io_error(&err),
             },
             err,
         )
@@ -1015,7 +1015,7 @@ fn finalize_tokio_tcp_stream(
     socket.set_nonblocking(true).map_err(|err| {
         (
             PlatformNetworkError::Finalize {
-                kind: err.kind().into(),
+                kind: super::PlatformIoErrorKind::from_io_error(&err),
             },
             err,
         )
@@ -1024,7 +1024,7 @@ fn finalize_tokio_tcp_stream(
     let stream = TokioTcpStream::from_std(std_stream).map_err(|err| {
         (
             PlatformNetworkError::Finalize {
-                kind: err.kind().into(),
+                kind: super::PlatformIoErrorKind::from_io_error(&err),
             },
             err,
         )
@@ -1032,7 +1032,7 @@ fn finalize_tokio_tcp_stream(
     stream.set_nodelay(tcp_no_delay).map_err(|err| {
         (
             PlatformNetworkError::Finalize {
-                kind: err.kind().into(),
+                kind: super::PlatformIoErrorKind::from_io_error(&err),
             },
             err,
         )
@@ -1066,7 +1066,7 @@ fn map_windows_connect_ex_error(
     }
     (
         PlatformNetworkError::Connect {
-            kind: err.kind().into(),
+            kind: super::PlatformIoErrorKind::from_io_error(&err),
         },
         err,
     )
@@ -1241,7 +1241,7 @@ async fn execute_darwin_tfo_connect(
             let stream = TokioTcpStream::from_std(std_stream).map_err(|err| {
                 (
                     PlatformNetworkError::Finalize {
-                        kind: err.kind().into(),
+                        kind: super::PlatformIoErrorKind::from_io_error(&err),
                     },
                     err,
                 )
@@ -1253,7 +1253,7 @@ async fn execute_darwin_tfo_connect(
             stream.set_nodelay(tcp_no_delay).map_err(|err| {
                 (
                     PlatformNetworkError::Finalize {
-                        kind: err.kind().into(),
+                        kind: super::PlatformIoErrorKind::from_io_error(&err),
                     },
                     err,
                 )
@@ -1292,7 +1292,7 @@ async fn execute_darwin_tfo_connect(
         Err(err) => {
             observe_connect_io_error("darwin_connectx_tfo", &err);
             let pe = PlatformNetworkError::Connect {
-                kind: err.kind().into(),
+                kind: super::PlatformIoErrorKind::from_io_error(&err),
             };
             Err((pe, err))
         }
@@ -1336,7 +1336,7 @@ async fn execute_freebsd_tfo_connect(
             let stream = TokioTcpStream::from_std(std_stream).map_err(|err| {
                 (
                     PlatformNetworkError::Finalize {
-                        kind: err.kind().into(),
+                        kind: super::PlatformIoErrorKind::from_io_error(&err),
                     },
                     err,
                 )
@@ -1348,7 +1348,7 @@ async fn execute_freebsd_tfo_connect(
             stream.set_nodelay(tcp_no_delay).map_err(|err| {
                 (
                     PlatformNetworkError::Finalize {
-                        kind: err.kind().into(),
+                        kind: super::PlatformIoErrorKind::from_io_error(&err),
                     },
                     err,
                 )
@@ -1387,7 +1387,7 @@ async fn execute_freebsd_tfo_connect(
         Err(err) => {
             observe_connect_io_error("freebsd_sendto_tfo", &err);
             let pe = PlatformNetworkError::Connect {
-                kind: err.kind().into(),
+                kind: super::PlatformIoErrorKind::from_io_error(&err),
             };
             Err((pe, err))
         }

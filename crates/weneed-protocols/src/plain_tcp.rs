@@ -515,39 +515,7 @@ async fn connect_plain_tcp_platform_single(
 /// family first and interleaving IPv4/IPv6 candidates one-by-one (RFC 8305).
 #[must_use]
 pub fn interleave_ip_families(addrs: &[IpAddr]) -> Vec<IpAddr> {
-    use std::collections::VecDeque;
-
-    let mut v4s = VecDeque::new();
-    let mut v6s = VecDeque::new();
-    let mut first_is_v6 = None;
-    for raw in addrs {
-        let ip = raw.to_canonical();
-        if first_is_v6.is_none() {
-            first_is_v6 = Some(ip.is_ipv6());
-        }
-        if ip.is_ipv6() {
-            if !v6s.contains(&ip) {
-                v6s.push_back(ip);
-            }
-        } else if !v4s.contains(&ip) {
-            v4s.push_back(ip);
-        }
-    }
-    let (mut primary, mut secondary) = if first_is_v6.unwrap_or(false) {
-        (v6s, v4s)
-    } else {
-        (v4s, v6s)
-    };
-    let mut out = Vec::with_capacity(primary.len() + secondary.len());
-    while !primary.is_empty() || !secondary.is_empty() {
-        if let Some(ip) = primary.pop_front() {
-            out.push(ip);
-        }
-        if let Some(ip) = secondary.pop_front() {
-            out.push(ip);
-        }
-    }
-    out
+    crate::dial_failover::interleave_ip_families(addrs)
 }
 
 /// Orders socket address candidates according to RFC 8305 family strategy and interleave factor.

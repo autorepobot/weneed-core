@@ -30,7 +30,7 @@ use crate::PlatformNetworkError;
 use crate::PlatformNetworkPurpose;
 
 #[cfg(feature = "transport-mkcp")]
-use super::helpers::dial_mkcp_target;
+use super::helpers::{MkcpDialSources, dial_mkcp_target_with_sources};
 #[cfg(feature = "transport-httpupgrade")]
 use super::helpers::request_io_failure;
 use super::helpers::{
@@ -615,6 +615,20 @@ impl RawEndpoint {
             #[cfg(feature = "transport-xhttp-h3")]
             DownloadCarrier::Http3(plan) => {
                 let registry = self.quic_registry.as_ref().ok_or_else(missing)?;
+                let candidates = match target {
+                    crate::server_resolution::ResolvedServerTarget::Socket {
+                        candidates, ..
+                    } => candidates
+                        .iter()
+                        .map(|&addr| crate::vless_quic::client::DialCandidate {
+                            remote: addr,
+                            source: leg.sources.for_address(addr.ip()),
+                        })
+                        .collect(),
+                    crate::server_resolution::ResolvedServerTarget::DetourDomain { .. } => {
+                        Vec::new()
+                    }
+                };
                 let dial = crate::vless_quic::client::Dial {
                     platform: &leg.platform,
                     remote,
@@ -624,7 +638,12 @@ impl RawEndpoint {
                     cancel,
                     scope,
                 };
-                Ok(ReservedDownload::Http3 { plan, registry, dial })
+                Ok(ReservedDownload::Http3 {
+                    plan,
+                    registry,
+                    dial,
+                    candidates,
+                })
             }
         }
     }
@@ -928,6 +947,96 @@ impl RawEndpoint {
     }
 
     #[cfg(feature = "tun-tcp")]
+    fn open_shadowsocks_direct_udp_candidates(
+        &self,
+        ss: &NativeShadowsocksOutboundState,
+        candidates: &[SocketAddr],
+        scope: Option<crate::ResolverScope>,
+        target: &Destination,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<NativeShadowsocksUdpReady, crate::tun_udp_outbound::TunUdpError> {
+        use std::collections::VecDeque;
+
+        use crate::tun_udp_outbound::TunUdpError;
+        let ip_strategy = self.platform.outbound_dial().and_then(|c| c.ip_strategy);
+        let ordered =
+            crate::dial_failover::select_failover_socket_addrs_with_strategy(candidates, ip_strategy);
+        if ordered.is_empty() {
+            return Err(TunUdpError::Io(std::io::ErrorKind::HostUnreachable));
+        }
+        let total = ordered.len();
+        let mut last_err = None;
+        for (idx, &server) in ordered.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(TunUdpError::Dispatch(crate::TcpDispatchError::Cancelled));
+            }
+            if Instant::now() >= deadline {
+                return Err(TunUdpError::Dispatch(
+                    crate::TcpDispatchError::DeadlineExceeded,
+                ));
+            }
+            let source = self.dial_source(server);
+            match self.platform.connect_udp_with_lease(
+                PlatformNetworkPurpose::FreedomUdp,
+                server,
+                source,
+                deadline,
+                cancel,
+                scope,
+            ) {
+                Ok(socket) => {
+                    let remaining: VecDeque<(SocketAddr, Option<IpAddr>)> = ordered
+                        .get(idx + 1..)
+                        .unwrap_or_default()
+                        .iter()
+                        .copied()
+                        .map(|cand| (cand, self.dial_source(cand)))
+                        .collect();
+                    let failover = (!remaining.is_empty()).then(|| {
+                        crate::shadowsocks_outbound::ShadowsocksNativeUdpFailover {
+                            platform: self.platform.clone(),
+                            remaining,
+                            scope,
+                            cancel: cancel.clone(),
+                        }
+                    });
+                    let lease = Some(socket.lease().clone());
+                    let (reader, writer) =
+                        crate::shadowsocks_outbound::build_native_udp_pair_with_failover(
+                            socket,
+                            failover,
+                            &ss.plan,
+                            target.clone(),
+                            Arc::clone(&ss.response_bloom),
+                            self.ntp_clock.clone(),
+                        )?;
+                    return Ok(NativeShadowsocksUdpReady {
+                        reader,
+                        writer,
+                        lease,
+                        #[cfg(feature = "transport-mkcp")]
+                        mkcp_peer_close: None,
+                    });
+                }
+                Err(err) => {
+                    if crate::dial_failover::is_local_unreachable_platform_error(&err)
+                        && idx + 1 < total
+                    {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    return Err(TunUdpError::Platform(err));
+                }
+            }
+        }
+        Err(last_err.map_or(
+            TunUdpError::Io(std::io::ErrorKind::HostUnreachable),
+            TunUdpError::Platform,
+        ))
+    }
+
+    #[cfg(feature = "tun-tcp")]
     async fn open_shadowsocks_native_udp_session(
         &self,
         ss: &NativeShadowsocksOutboundState,
@@ -960,40 +1069,110 @@ impl RawEndpoint {
                 .await;
         }
         let crate::server_resolution::ResolvedServerTarget::Socket {
-            addr: server,
-            scope,
-            ..
+            candidates, scope, ..
         } = resolved
         else {
             return Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteRejected));
         };
-        let source = self.dial_source(server);
-        let socket = self
-            .platform
-            .connect_udp_with_lease(
-                PlatformNetworkPurpose::FreedomUdp,
-                server,
-                source,
-                deadline,
-                cancel,
-                scope,
-            )
-            .map_err(TunUdpError::Platform)?;
-        let lease = Some(socket.lease().clone());
-        let (reader, writer) = crate::shadowsocks_outbound::build_native_udp_pair(
-            socket,
-            &ss.plan,
-            target.clone(),
-            Arc::clone(&ss.response_bloom),
-            self.ntp_clock.clone(),
-        )?;
-        Ok(NativeShadowsocksUdpReady {
-            reader,
-            writer,
-            lease,
-            #[cfg(feature = "transport-mkcp")]
-            mkcp_peer_close: None,
-        })
+        self.open_shadowsocks_direct_udp_candidates(
+            ss,
+            &candidates,
+            scope,
+            target,
+            deadline,
+            cancel,
+        )
+    }
+
+    #[cfg(feature = "tun-tcp")]
+    async fn open_shadowsocks_detour_udp_candidates(
+        &self,
+        detour: &crate::dial_detour::DetourDialer,
+        ss: &NativeShadowsocksOutboundState,
+        candidates: &[SocketAddr],
+        target: &Destination,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<NativeShadowsocksUdpReady, crate::tun_udp_outbound::TunUdpError> {
+        use std::collections::VecDeque;
+
+        use crate::tun_udp_outbound::TunUdpError;
+        let ip_strategy = self.platform.outbound_dial().and_then(|c| c.ip_strategy);
+        let ordered =
+            crate::dial_failover::select_failover_socket_addrs_with_strategy(candidates, ip_strategy);
+        if ordered.is_empty() {
+            return Err(TunUdpError::Io(std::io::ErrorKind::HostUnreachable));
+        }
+        let total = ordered.len();
+        let mut last_err = None;
+        for (idx, &addr) in ordered.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(TunUdpError::Dispatch(crate::TcpDispatchError::Cancelled));
+            }
+            if Instant::now() >= deadline {
+                return Err(TunUdpError::Dispatch(
+                    crate::TcpDispatchError::DeadlineExceeded,
+                ));
+            }
+            let udp_dest = Destination::new(
+                weneed_routing_core::Network::Udp,
+                Host::Ip(addr.ip().to_canonical()),
+                addr.port(),
+            );
+            match detour.open_udp(udp_dest, deadline, cancel.clone()).await {
+                Ok(open) => {
+                    let Some(conn) = open.connection else {
+                        return Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteRejected));
+                    };
+                    let remaining: VecDeque<SocketAddr> = ordered
+                        .get(idx + 1..)
+                        .unwrap_or_default()
+                        .iter()
+                        .copied()
+                        .collect();
+                    let failover = (!remaining.is_empty()).then(|| {
+                        crate::shadowsocks_outbound::ShadowsocksDetourUdpFailover {
+                            detour: detour.clone(),
+                            remaining,
+                            cancel: cancel.clone(),
+                        }
+                    });
+                    let lease = conn.lease();
+                    let (det_reader, det_writer) = conn.split();
+                    let (reader, writer) =
+                        crate::shadowsocks_outbound::build_detour_native_udp_pair_with_failover(
+                            det_reader,
+                            det_writer,
+                            open.stream,
+                            failover,
+                            &ss.plan,
+                            target.clone(),
+                            Arc::clone(&ss.response_bloom),
+                            self.ntp_clock.clone(),
+                        )?;
+                    return Ok(NativeShadowsocksUdpReady {
+                        reader,
+                        writer,
+                        lease,
+                        #[cfg(feature = "transport-mkcp")]
+                        mkcp_peer_close: None,
+                    });
+                }
+                Err(err) => {
+                    if crate::dial_failover::is_local_unreachable_platform_error(&err)
+                        && idx + 1 < total
+                    {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    return Err(TunUdpError::Platform(err));
+                }
+            }
+        }
+        Err(last_err.map_or(
+            TunUdpError::Io(std::io::ErrorKind::HostUnreachable),
+            TunUdpError::Platform,
+        ))
     }
 
     #[cfg(feature = "tun-tcp")]
@@ -1007,47 +1186,53 @@ impl RawEndpoint {
         cancel: &CancellationToken,
     ) -> Result<NativeShadowsocksUdpReady, crate::tun_udp_outbound::TunUdpError> {
         use crate::tun_udp_outbound::TunUdpError;
-        let udp_dest = match resolved {
-            crate::server_resolution::ResolvedServerTarget::Socket { addr, .. } => {
-                Destination::new(
-                    weneed_routing_core::Network::Udp,
-                    Host::Ip(addr.ip()),
-                    addr.port(),
-                )
-            }
+        match resolved {
             crate::server_resolution::ResolvedServerTarget::DetourDomain {
                 domain, port, ..
-            } => Destination::new(
-                weneed_routing_core::Network::Udp,
-                Host::Domain(domain.clone()),
-                *port,
-            ),
-        };
-        let open = detour
-            .open_udp(udp_dest, deadline, cancel.clone())
-            .await
-            .map_err(TunUdpError::Platform)?;
-        let Some(conn) = open.connection else {
-            return Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteRejected));
-        };
-        let lease = conn.lease();
-        let (det_reader, det_writer) = conn.split();
-        let (reader, writer) = crate::shadowsocks_outbound::build_detour_native_udp_pair(
-            det_reader,
-            det_writer,
-            open.stream,
-            &ss.plan,
-            target.clone(),
-            Arc::clone(&ss.response_bloom),
-            self.ntp_clock.clone(),
-        )?;
-        Ok(NativeShadowsocksUdpReady {
-            reader,
-            writer,
-            lease,
-            #[cfg(feature = "transport-mkcp")]
-            mkcp_peer_close: None,
-        })
+            } => {
+                let udp_dest = Destination::new(
+                    weneed_routing_core::Network::Udp,
+                    Host::Domain(domain.clone()),
+                    *port,
+                );
+                let open = detour
+                    .open_udp(udp_dest, deadline, cancel.clone())
+                    .await
+                    .map_err(TunUdpError::Platform)?;
+                let Some(conn) = open.connection else {
+                    return Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteRejected));
+                };
+                let lease = conn.lease();
+                let (det_reader, det_writer) = conn.split();
+                let (reader, writer) = crate::shadowsocks_outbound::build_detour_native_udp_pair(
+                    det_reader,
+                    det_writer,
+                    open.stream,
+                    &ss.plan,
+                    target.clone(),
+                    Arc::clone(&ss.response_bloom),
+                    self.ntp_clock.clone(),
+                )?;
+                Ok(NativeShadowsocksUdpReady {
+                    reader,
+                    writer,
+                    lease,
+                    #[cfg(feature = "transport-mkcp")]
+                    mkcp_peer_close: None,
+                })
+            }
+            crate::server_resolution::ResolvedServerTarget::Socket { candidates, .. } => {
+                self.open_shadowsocks_detour_udp_candidates(
+                    detour,
+                    ss,
+                    candidates,
+                    target,
+                    deadline,
+                    cancel,
+                )
+                .await
+            }
+        }
     }
 
     #[allow(
@@ -1062,14 +1247,29 @@ impl RawEndpoint {
         facts: &Arc<RawSessionFacts>,
     ) -> Result<RawIo, VlessRawFailure> {
         Box::pin(async move {
+        #[cfg(any(feature = "transport-xhttp-h3", feature = "transport-quic"))]
         let server = target.pool_or_peer_socket_addr();
+        #[cfg(any(feature = "transport-xhttp-h3", feature = "transport-quic"))]
         let scope = target.scope();
+        #[cfg(any(feature = "transport-xhttp-h3", feature = "transport-quic"))]
         let source = self.dial_source_target(&target);
         #[cfg(feature = "transport-xhttp-h3")]
         if let Some(xhttp) = &self.xhttp_h3 {
-            use crate::vless_quic::client::Dial;
+            use crate::vless_quic::client::{Dial, DialCandidate};
             let registry = self.quic_registry.as_ref()
                 .ok_or_else(|| VlessRawFailure::new(Phase::Connect, Kind::Internal))?;
+            let candidates = match &target {
+                crate::server_resolution::ResolvedServerTarget::Socket { candidates, .. } => {
+                    candidates
+                        .iter()
+                        .map(|&addr| DialCandidate {
+                            remote: addr,
+                            source: self.dial_source(addr),
+                        })
+                        .collect()
+                }
+                crate::server_resolution::ResolvedServerTarget::DetourDomain { .. } => Vec::new(),
+            };
             let mut dial = Dial {
                 platform: &self.platform,
                 remote: server,
@@ -1103,7 +1303,9 @@ impl RawEndpoint {
             } else {
                 None
             };
-            let (io, lease) = Box::pin(xhttp.dial(registry, &dial, download_dial)).await?;
+            let (io, lease) =
+                Box::pin(xhttp.dial_candidates(registry, &dial, &candidates, download_dial))
+                    .await?;
             facts.update(|state| {
                 state.authenticated_at = Some(Instant::now());
                 state.tcp_or_tls_ready_at = state.authenticated_at;
@@ -1116,15 +1318,32 @@ impl RawEndpoint {
         if let Some(quic) = &self.quic {
             let registry = self.quic_registry.as_ref()
                 .ok_or_else(|| VlessRawFailure::new(Phase::Connect, Kind::Internal))?;
-            let established = Box::pin(quic.dial(registry, &crate::vless_quic::client::Dial {
-                platform: &self.platform,
-                remote: server,
-                detour_domain: target.detour_domain(),
-                source,
-                deadline,
-                cancel,
-                scope,
-            })).await?;
+            let candidates = match &target {
+                crate::server_resolution::ResolvedServerTarget::Socket { candidates, .. } => {
+                    candidates
+                        .iter()
+                        .map(|&addr| crate::vless_quic::client::DialCandidate {
+                            remote: addr,
+                            source: self.dial_source(addr),
+                        })
+                        .collect()
+                }
+                crate::server_resolution::ResolvedServerTarget::DetourDomain { .. } => Vec::new(),
+            };
+            let established = Box::pin(quic.dial_candidates(
+                registry,
+                &crate::vless_quic::client::Dial {
+                    platform: &self.platform,
+                    remote: server,
+                    detour_domain: target.detour_domain(),
+                    source,
+                    deadline,
+                    cancel,
+                    scope,
+                },
+                &candidates,
+            ))
+            .await?;
             if let Some(guard) = established.tls_guard {
                 facts.set_tls_session_guard(guard);
             }
@@ -1138,15 +1357,15 @@ impl RawEndpoint {
         }
         #[cfg(feature = "transport-mkcp")]
         if let Some(options) = &self.mkcp {
-            let source = self.dial_source_target(&target);
+            let sources = MkcpDialSources::new(self.legacy_source, self.native_sources);
             let owner = self.mkcp_driver.as_ref()
                 .ok_or_else(|| VlessRawFailure::new(Phase::Connect, Kind::Internal))?;
             if let Some(tls) = &self.tls {
                 return tls
-                    .authenticate_mkcp(
+                    .authenticate_mkcp_with_sources(
                         &self.platform,
                         &target,
-                        source,
+                        sources,
                         options,
                         owner,
                         super::tls_client::TlsHandshakeContext {
@@ -1158,10 +1377,10 @@ impl RawEndpoint {
                     )
                     .await;
             }
-            let (io, lease) = dial_mkcp_target(
+            let (io, lease) = dial_mkcp_target_with_sources(
                 &self.platform,
                 &target,
-                source,
+                sources,
                 options,
                 owner,
                 deadline,
@@ -1230,6 +1449,7 @@ impl RawEndpoint {
         self.legacy_source.or_else(|| self.native_sources.for_address(server.ip()))
     }
 
+    #[cfg(any(feature = "transport-xhttp-h3", feature = "transport-quic"))]
     pub(super) fn dial_source_target(&self, target: &crate::server_resolution::ResolvedServerTarget) -> Option<IpAddr> {
         match target {
             crate::server_resolution::ResolvedServerTarget::Socket { addr, .. } => self.dial_source(*addr),
@@ -1411,3 +1631,7 @@ impl RawEndpoint {
         Ok(sent)
     }
 }
+
+#[cfg(all(test, feature = "tun-tcp"))]
+#[path = "../unit_tests/shadowsocks_udp_dial_failover_tests.rs"]
+mod shadowsocks_native_udp_failover_tests;

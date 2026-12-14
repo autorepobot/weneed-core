@@ -954,7 +954,7 @@ mod tests {
             udp_relay.send_to(&resp, peer).await.unwrap();
 
             let mut eof_buf = [0_u8; 1];
-            let _ = ctrl.read(&mut eof_buf).await;
+            drop(ctrl.read(&mut eof_buf).await);
         });
 
         let plan = weneed_config_adapter::parse_native_config_json(&format!(
@@ -1009,6 +1009,274 @@ mod tests {
 
         drop((reader, writer));
         server_task.await.unwrap();
+    }
+
+    struct StaticRelayResolver(Vec<IpAddr>);
+    impl weneed_routing_core::Resolver for StaticRelayResolver {
+        fn lookup(
+            &self,
+            _domain: &DomainName,
+            _query: weneed_routing_core::ResolveQuery,
+        ) -> Result<Vec<IpAddr>, weneed_routing_core::ResolveError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct FamilyRejectUdpPolicy {
+        reject_v6_with: weneed_platform_net::PlatformPolicyError,
+        udp_attempts: Arc<std::sync::Mutex<Vec<weneed_platform_net::PlatformAddressFamily>>>,
+    }
+    impl weneed_platform_net::PlatformSocketPolicy for FamilyRejectUdpPolicy {
+        fn protect(
+            &self,
+            descriptor: weneed_platform_net::PlatformSocketDescriptor,
+            _socket: weneed_platform_net::PlatformSocketRef<'_>,
+        ) -> Result<(), weneed_platform_net::PlatformPolicyError> {
+            if descriptor.kind() == weneed_platform_net::PlatformSocketKind::Udp {
+                self.udp_attempts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(descriptor.family());
+                if descriptor.family() == weneed_platform_net::PlatformAddressFamily::Ipv6 {
+                    return Err(self.reject_v6_with);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct DenyAllUdpPolicy {
+        udp_attempts: Arc<std::sync::Mutex<usize>>,
+    }
+    impl weneed_platform_net::PlatformSocketPolicy for DenyAllUdpPolicy {
+        fn protect(
+            &self,
+            descriptor: weneed_platform_net::PlatformSocketDescriptor,
+            _socket: weneed_platform_net::PlatformSocketRef<'_>,
+        ) -> Result<(), weneed_platform_net::PlatformPolicyError> {
+            if descriptor.kind() == weneed_platform_net::PlatformSocketKind::Udp {
+                let mut count = self
+                    .udp_attempts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *count += 1;
+                return Err(weneed_platform_net::PlatformPolicyError::Denied);
+            }
+            Ok(())
+        }
+    }
+
+    fn socks5_udp_test_plan(ctrl_port: u16) -> weneed_config_adapter::CoreConfigPlan {
+        weneed_config_adapter::parse_native_config_json(&format!(
+            r#"{{
+                "general": {{"schema": {{"major": 1, "minor": 0}}}},
+                "inbound": [{{
+                    "tag": "in",
+                    "protocol": "socks",
+                    "listen": {{"address": "127.0.0.1", "port": 1080}},
+                    "settings": {{"udpRelay": false}}
+                }}],
+                "outbound": [{{
+                    "tag": "socks-out",
+                    "protocol": "socks",
+                    "server": {{"address": "127.0.0.1", "port": {ctrl_port}}},
+                    "settings": {{"version": "5", "udpRelay": true}}
+                }}],
+                "route": {{"final": "socks-out"}}
+            }}"#
+        ))
+        .expect("parse SOCKS5 test plan")
+    }
+
+    fn spawn_socks5_domain_relay_server(
+        tcp_listener: tokio::net::TcpListener,
+        udp_relay: tokio::net::UdpSocket,
+        udp_port: u16,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let (mut ctrl, _) = tcp_listener.accept().await.expect("accept SOCKS5 control");
+            let mut greeting = [0_u8; 3];
+            ctrl.read_exact(&mut greeting).await.expect("read greeting");
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            ctrl.write_all(&[0x05, 0x00]).await.expect("write auth choice");
+
+            let mut assoc_req = [0_u8; 10];
+            ctrl.read_exact(&mut assoc_req)
+                .await
+                .expect("read UDP ASSOCIATE request");
+            assert_eq!(assoc_req[0..4], [0x05, 0x03, 0x00, 0x01]);
+            // Reply with ATYP=0x03 domain BND.ADDR ("udp-relay.test") and real UDP relay port.
+            let domain = b"udp-relay.test";
+            let mut reply = Vec::with_capacity(7 + domain.len());
+            reply.extend_from_slice(&[0x05, 0x00, 0x00, 0x03]);
+            reply.push(u8::try_from(domain.len()).expect("domain fits u8"));
+            reply.extend_from_slice(domain);
+            reply.extend_from_slice(&udp_port.to_be_bytes());
+            ctrl.write_all(&reply)
+                .await
+                .expect("write UDP ASSOCIATE domain reply");
+
+            let mut pkt = [0_u8; 128];
+            let (n, peer) = udp_relay
+                .recv_from(&mut pkt)
+                .await
+                .expect("recv relayed UDP datagram");
+            let expected_hdr = [0x00, 0x00, 0x00, 0x01, 198, 51, 100, 11, 0x00, 0x35];
+            assert_eq!(&pkt[..10], &expected_hdr);
+            assert_eq!(&pkt[10..n], b"domain-ping");
+
+            let mut resp = Vec::from(expected_hdr);
+            resp.extend_from_slice(b"domain-pong");
+            udp_relay
+                .send_to(&resp, peer)
+                .await
+                .expect("send UDP relay response");
+
+            let mut eof_buf = [0_u8; 1];
+            drop(ctrl.read(&mut eof_buf).await);
+        })
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_associate_domain_relay_interleaves_caps_and_skips_local_unreachable() {
+        use weneed_platform_net::{PlatformAddressFamily, PlatformPolicyError};
+
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind SOCKS5 TCP listener");
+        let ctrl_port = tcp_listener.local_addr().expect("ctrl local addr").port();
+        let udp_relay = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind SOCKS5 UDP relay");
+        let udp_port = udp_relay.local_addr().expect("udp local addr").port();
+        let server_task = spawn_socks5_domain_relay_server(tcp_listener, udp_relay, udp_port);
+
+        let v6_1: IpAddr = "2001:db8::1".parse().expect("valid v6");
+        let v6_2: IpAddr = "2001:db8::2".parse().expect("valid v6");
+        let v6_3: IpAddr = "2001:db8::3".parse().expect("valid v6");
+        let live_v4: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let v4_2: IpAddr = "192.0.2.2".parse().expect("valid v4");
+        let v4_3: IpAddr = "192.0.2.3".parse().expect("valid v4");
+
+        let plan = socks5_udp_test_plan(ctrl_port);
+        let udp_attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let platform = PlatformNetwork::new(
+            Arc::new(FamilyRejectUdpPolicy {
+                reject_v6_with: PlatformPolicyError::SourceAddressUnavailable,
+                udp_attempts: Arc::clone(&udp_attempts),
+            }),
+            crate::PlatformNetworkCoverage::all(),
+        );
+        let backend = ServerResolutionBackend::legacy(Arc::new(StaticRelayResolver(vec![
+            v6_1, v6_2, v6_3, live_v4, v4_2, v4_3,
+        ])));
+        let endpoint = SocksOutboundEndpoint::prepare(
+            &plan.outbounds()[0],
+            platform,
+            None,
+            Arc::new(RawCounters::default()),
+            Some(backend),
+            Arc::new(weneed_routing_core::FirstAddress),
+        )
+        .expect("prepare SOCKS5 outbound endpoint");
+
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let relay_domain = DomainName::new("udp-relay.test").expect("valid relay domain");
+        let resolved_candidates = endpoint
+            .resolve_udp_relay_domain(&relay_domain, udp_port, deadline, &cancel, None)
+            .await
+            .expect("resolve domain relay candidates");
+        assert_eq!(
+            resolved_candidates,
+            vec![
+                SocketAddr::new(v6_1, udp_port),
+                SocketAddr::new(live_v4, udp_port),
+                SocketAddr::new(v6_2, udp_port),
+                SocketAddr::new(v4_2, udp_port),
+            ],
+            "domain relay resolution must interleave IPv6/IPv4 and cap at 4 candidates"
+        );
+
+        let dest = Destination::new(
+            weneed_routing_core::Network::Udp,
+            Host::Ip("198.51.100.11".parse().expect("valid dest IP")),
+            53,
+        );
+        let conn = endpoint
+            .open_udp_with_mode(&dest, false, deadline, &cancel, None)
+            .await
+            .expect("SOCKS5 UDP ASSOCIATE should skip unreachable v6 relay and use live v4");
+        let (mut reader, mut writer) = conn.split();
+        writer.send(b"domain-ping").await.expect("send UDP ping");
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(3), reader.recv())
+            .await
+            .expect("receive UDP pong before timeout")
+            .expect("recv UDP pong");
+        assert_eq!(reply, b"domain-pong");
+
+        let recorded = udp_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            recorded.ends_with(&[PlatformAddressFamily::Ipv4]),
+            "expected IPv4 relay candidate to win after IPv6 skip: {recorded:?}"
+        );
+        assert!(
+            recorded.len() <= 2,
+            "must skip directly from first IPv6 candidate to interleaved IPv4 candidate: {recorded:?}"
+        );
+
+        drop((reader, writer));
+        server_task.await.expect("join SOCKS5 server task");
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_associate_domain_relay_stops_on_hard_policy_denial() {
+        use weneed_platform_net::PlatformPolicyError;
+
+        let live_v4: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let v4_2: IpAddr = "192.0.2.2".parse().expect("valid v4");
+        let plan = socks5_udp_test_plan(1080);
+        let denied_attempts = Arc::new(std::sync::Mutex::new(0usize));
+        let denied_platform = PlatformNetwork::new(
+            Arc::new(DenyAllUdpPolicy {
+                udp_attempts: Arc::clone(&denied_attempts),
+            }),
+            crate::PlatformNetworkCoverage::all(),
+        );
+        let denied_endpoint = SocksOutboundEndpoint::prepare(
+            &plan.outbounds()[0],
+            denied_platform,
+            None,
+            Arc::new(RawCounters::default()),
+            None,
+            Arc::new(weneed_routing_core::FirstAddress),
+        )
+        .expect("prepare denied SOCKS5 endpoint");
+        let denied_err = denied_endpoint
+            .connect_udp_relay_candidates(
+                &[SocketAddr::new(live_v4, 5353), SocketAddr::new(v4_2, 5353)],
+                Instant::now() + std::time::Duration::from_secs(5),
+                &CancellationToken::new(),
+                None,
+            )
+            .expect_err("hard policy Denied must not advance to second relay candidate");
+        assert_eq!(
+            denied_err,
+            crate::tun_udp_outbound::TunUdpError::Platform(PlatformNetworkError::PolicyDenied {
+                reason: PlatformPolicyError::Denied,
+            }),
+            "expected exact PolicyDenied::Denied on hard policy denial"
+        );
+        assert_eq!(
+            *denied_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            1,
+            "hard policy denial must stop after the first relay candidate"
+        );
     }
 
     #[tokio::test]

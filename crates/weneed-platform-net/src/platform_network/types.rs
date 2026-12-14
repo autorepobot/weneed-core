@@ -438,6 +438,9 @@ pub enum PlatformIoErrorKind {
     ConnectionRefused,
     NetworkUnreachable,
     HostUnreachable,
+    NetworkDown,
+    HostDown,
+    AddressFamilyNotSupported,
     PermissionDenied,
     AddressInUse,
     AddressNotAvailable,
@@ -445,18 +448,108 @@ pub enum PlatformIoErrorKind {
     Other,
 }
 
-impl From<io::ErrorKind> for PlatformIoErrorKind {
-    fn from(kind: io::ErrorKind) -> Self {
+impl PlatformIoErrorKind {
+    /// Classifies a platform raw OS error code when it maps to a stable category not
+    /// distinguished by [`io::ErrorKind`] alone (e.g. `EAFNOSUPPORT`, `EHOSTDOWN`,
+    /// `ENETDOWN`, and their Windows Winsock equivalents).
+    #[must_use]
+    pub const fn from_raw_os_error(code: i32) -> Option<Self> {
+        from_raw_os_error_platform(code)
+    }
+
+    /// Classifies an [`io::ErrorKind`] into its corresponding [`PlatformIoErrorKind`].
+    #[must_use]
+    pub const fn from_io_error_kind(kind: io::ErrorKind) -> Self {
         match kind {
             io::ErrorKind::ConnectionRefused => Self::ConnectionRefused,
             io::ErrorKind::NetworkUnreachable => Self::NetworkUnreachable,
             io::ErrorKind::HostUnreachable => Self::HostUnreachable,
+            io::ErrorKind::NetworkDown => Self::NetworkDown,
             io::ErrorKind::PermissionDenied => Self::PermissionDenied,
             io::ErrorKind::AddrInUse => Self::AddressInUse,
             io::ErrorKind::AddrNotAvailable => Self::AddressNotAvailable,
             io::ErrorKind::TimedOut => Self::TimedOut,
             _ => Self::Other,
         }
+    }
+
+    /// Classifies an [`io::Error`] using both platform raw OS error codes and
+    /// [`io::ErrorKind`], preserving local address-family / host-down / network-down
+    /// fidelity across Unix and Windows targets.
+    #[must_use]
+    pub fn from_io_error(error: &io::Error) -> Self {
+        if let Some(code) = error.raw_os_error()
+            && let Some(kind) = Self::from_raw_os_error(code)
+        {
+            return kind;
+        }
+        Self::from_io_error_kind(error.kind())
+    }
+
+    /// Returns `true` when this category indicates a local route, interface, bind-address,
+    /// permission, or address-family unreachability failure.
+    #[must_use]
+    pub const fn is_local_unreachable(self) -> bool {
+        matches!(
+            self,
+            Self::NetworkUnreachable
+                | Self::HostUnreachable
+                | Self::NetworkDown
+                | Self::HostDown
+                | Self::AddressFamilyNotSupported
+                | Self::PermissionDenied
+                | Self::AddressNotAvailable
+        )
+    }
+}
+
+#[cfg(unix)]
+const fn from_raw_os_error_platform(code: i32) -> Option<PlatformIoErrorKind> {
+    match code {
+        libc::ENETUNREACH => Some(PlatformIoErrorKind::NetworkUnreachable),
+        libc::EHOSTUNREACH => Some(PlatformIoErrorKind::HostUnreachable),
+        libc::ENETDOWN => Some(PlatformIoErrorKind::NetworkDown),
+        libc::EHOSTDOWN => Some(PlatformIoErrorKind::HostDown),
+        libc::EAFNOSUPPORT => Some(PlatformIoErrorKind::AddressFamilyNotSupported),
+        libc::EADDRNOTAVAIL => Some(PlatformIoErrorKind::AddressNotAvailable),
+        libc::EACCES | libc::EPERM => Some(PlatformIoErrorKind::PermissionDenied),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+const fn from_raw_os_error_platform(code: i32) -> Option<PlatformIoErrorKind> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_NETWORK_UNREACHABLE: i32 = 1231;
+    const ERROR_HOST_UNREACHABLE: i32 = 1232;
+    const WSAEACCES: i32 = 10013;
+    const WSAEAFNOSUPPORT: i32 = 10047;
+    const WSAEADDRNOTAVAIL: i32 = 10049;
+    const WSAENETDOWN: i32 = 10050;
+    const WSAENETUNREACH: i32 = 10051;
+    const WSAEHOSTDOWN: i32 = 10064;
+    const WSAEHOSTUNREACH: i32 = 10065;
+
+    match code {
+        WSAENETUNREACH | ERROR_NETWORK_UNREACHABLE => Some(PlatformIoErrorKind::NetworkUnreachable),
+        WSAEHOSTUNREACH | ERROR_HOST_UNREACHABLE => Some(PlatformIoErrorKind::HostUnreachable),
+        WSAENETDOWN => Some(PlatformIoErrorKind::NetworkDown),
+        WSAEHOSTDOWN => Some(PlatformIoErrorKind::HostDown),
+        WSAEAFNOSUPPORT => Some(PlatformIoErrorKind::AddressFamilyNotSupported),
+        WSAEADDRNOTAVAIL => Some(PlatformIoErrorKind::AddressNotAvailable),
+        WSAEACCES | ERROR_ACCESS_DENIED => Some(PlatformIoErrorKind::PermissionDenied),
+        _ => None,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn from_raw_os_error_platform(_code: i32) -> Option<PlatformIoErrorKind> {
+    None
+}
+
+impl From<io::ErrorKind> for PlatformIoErrorKind {
+    fn from(kind: io::ErrorKind) -> Self {
+        Self::from_io_error_kind(kind)
     }
 }
 
@@ -489,6 +582,23 @@ impl PlatformNetworkError {
     #[must_use]
     pub const fn is_local_limit(self) -> bool {
         matches!(self, Self::OutboundSocketLimit | Self::QuicMemoryLimit)
+    }
+
+    /// Returns `true` when this error indicates a local route, interface, bind source,
+    /// or address-family unreachability failure where advancing to another candidate IP
+    /// family may succeed immediately.
+    #[must_use]
+    pub const fn is_local_unreachable(self) -> bool {
+        match self {
+            Self::SourceFamilyMismatch
+            | Self::PolicyDenied {
+                reason: PlatformPolicyError::SourceAddressUnavailable,
+            } => true,
+            Self::Create { kind } | Self::Bind { kind } | Self::Connect { kind } => {
+                kind.is_local_unreachable()
+            }
+            _ => false,
+        }
     }
 }
 
@@ -630,6 +740,11 @@ pub(super) fn failure_category(error: PlatformNetworkError) -> &'static str {
                 PlatformIoErrorKind::ConnectionRefused => concat!($stage, ".connection_refused"),
                 PlatformIoErrorKind::NetworkUnreachable => concat!($stage, ".network_unreachable"),
                 PlatformIoErrorKind::HostUnreachable => concat!($stage, ".host_unreachable"),
+                PlatformIoErrorKind::NetworkDown => concat!($stage, ".network_down"),
+                PlatformIoErrorKind::HostDown => concat!($stage, ".host_down"),
+                PlatformIoErrorKind::AddressFamilyNotSupported => {
+                    concat!($stage, ".address_family_not_supported")
+                }
                 PlatformIoErrorKind::PermissionDenied => concat!($stage, ".permission_denied"),
                 PlatformIoErrorKind::AddressInUse => concat!($stage, ".address_in_use"),
                 PlatformIoErrorKind::AddressNotAvailable => {

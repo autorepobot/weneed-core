@@ -391,18 +391,23 @@ mod quic_bridge {
                     cancel: dial.cancel,
                     scope: dial.scope,
                 };
-                self.0
-                    .with_parent(&runtime_reg.0, &native_dial, async move |reservation| {
-                        let connection = reservation.connection().clone();
-                        let wrapped: Box<dyn DnsQuicStreamReservation> =
-                            Box::new(RuntimeQuicReservation {
-                                connection,
-                                reservation: Some(reservation),
-                            });
-                        Ok(operation(wrapped).await)
-                    })
-                    .await
-                    .map_err(map_quic_failure)
+                let run = async move |reservation: StreamReservation| {
+                    let connection = reservation.connection().clone();
+                    let wrapped: Box<dyn DnsQuicStreamReservation> =
+                        Box::new(RuntimeQuicReservation {
+                            connection,
+                            reservation: Some(reservation),
+                        });
+                    Ok(operation(wrapped).await)
+                };
+                let result = if dial.is_staggered_probe {
+                    self.0
+                        .with_parent_staggered_probe(&runtime_reg.0, &native_dial, run)
+                        .await
+                } else {
+                    self.0.with_parent(&runtime_reg.0, &native_dial, run).await
+                };
+                result.map_err(map_quic_failure)
             })
         }
     }

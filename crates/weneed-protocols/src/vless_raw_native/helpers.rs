@@ -839,100 +839,302 @@ pub async fn connect_detour_resolved_target_transport_with_ctx(
 }
 
 #[cfg(feature = "transport-mkcp")]
-pub(super) async fn dial_mkcp_target(
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MkcpDialSources {
+    pub legacy: Option<IpAddr>,
+    pub native: weneed_config_adapter::DirectDialSources,
+}
+
+#[cfg(feature = "transport-mkcp")]
+impl MkcpDialSources {
+    #[must_use]
+    pub const fn new(
+        legacy: Option<IpAddr>,
+        native: weneed_config_adapter::DirectDialSources,
+    ) -> Self {
+        Self { legacy, native }
+    }
+
+    #[must_use]
+    pub const fn from_single(source: Option<IpAddr>) -> Self {
+        Self {
+            legacy: source,
+            native: weneed_config_adapter::DirectDialSources {
+                ipv4: None,
+                ipv6: None,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn for_addr(self, server: SocketAddr) -> Option<IpAddr> {
+        self.legacy.or_else(|| self.native.for_address(server.ip()))
+    }
+}
+
+#[cfg(feature = "transport-mkcp")]
+#[derive(Clone, Copy)]
+pub(super) struct MkcpDialParams<'a> {
+    pub(super) platform: &'a PlatformNetwork,
+    pub(super) options: &'a crate::mkcp::Options,
+    pub(super) deadline: Instant,
+    pub(super) cancel: &'a CancellationToken,
+}
+
+#[cfg(feature = "transport-mkcp")]
+pub(super) type PreparedMkcpAttempt = (
+    crate::mkcp::Stream,
+    crate::mkcp::BoxedDriver,
+    crate::PathLease,
+);
+
+#[cfg(feature = "transport-mkcp")]
+pub(super) fn mkcp_ordered_candidates(
+    platform: &PlatformNetwork,
+    candidates: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    let ip_strategy = platform.outbound_dial().and_then(|c| c.ip_strategy);
+    crate::dial_failover::select_failover_socket_addrs_with_strategy(candidates, ip_strategy)
+}
+
+#[cfg(all(feature = "transport-mkcp", feature = "tun-tcp"))]
+pub(super) async fn prepare_mkcp_detour_destination(
+    params: &MkcpDialParams<'_>,
+    detour: &crate::dial_detour::DetourDialer,
+    dest: Destination,
+    scope: Option<crate::ResolverScope>,
+) -> Result<PreparedMkcpAttempt, VlessRawFailure> {
+    if params.cancel.is_cancelled() {
+        return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
+    }
+    if Instant::now() >= params.deadline {
+        return Err(VlessRawFailure::new(Phase::Connect, Kind::Deadline));
+    }
+    let authority = params.platform.network_authority();
+    let candidate = authority
+        .begin_candidate_scoped(scope)
+        .map_err(|error| {
+            VlessRawFailure::new(
+                Phase::Connect,
+                Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
+            )
+        })?;
+    let lease = authority.commit_candidate(candidate).map_err(|error| {
+        VlessRawFailure::new(
+            Phase::Connect,
+            Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
+        )
+    })?;
+    let open = detour
+        .open_udp(dest, params.deadline, params.cancel.clone())
+        .await
+        .map_err(|error| VlessRawFailure::new(Phase::Connect, Kind::Platform(error)))?;
+    let Some(conn) = open.connection else {
+        return Err(VlessRawFailure::io(
+            Phase::Connect,
+            &io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "detour outbound blackholed mKCP UDP",
+            ),
+        ));
+    };
+    authority.publish_candidate(&lease).map_err(|error| {
+        VlessRawFailure::new(
+            Phase::Connect,
+            Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
+        )
+    })?;
+    let (reader, writer) = conn.split();
+    let (io, driver) = crate::mkcp::prepare_dial_detour(
+        reader,
+        writer,
+        authority.clone(),
+        lease.clone(),
+        open.stream,
+        params.options.clone(),
+        params.cancel.clone(),
+    )
+    .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
+    Ok((io, driver, lease))
+}
+
+#[cfg(feature = "transport-mkcp")]
+pub(super) fn prepare_mkcp_direct_candidate(
+    params: &MkcpDialParams<'_>,
+    server: SocketAddr,
+    source: Option<IpAddr>,
+    scope: Option<crate::ResolverScope>,
+) -> Result<PreparedMkcpAttempt, VlessRawFailure> {
+    if params.cancel.is_cancelled() {
+        return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
+    }
+    if Instant::now() >= params.deadline {
+        return Err(VlessRawFailure::new(Phase::Connect, Kind::Deadline));
+    }
+    let (socket, lease, udp_noise, peer_ip) = params
+        .platform
+        .connect_udp_with_lease(
+            PlatformNetworkPurpose::VlessMkcpUdp,
+            server,
+            source,
+            params.deadline,
+            params.cancel,
+            scope,
+        )
+        .map_err(|error| VlessRawFailure::new(Phase::Connect, Kind::Platform(error)))?
+        .into_parts_with_udp_noise();
+    params.options.apply_udp_socket_buffers(&*socket);
+    let udp = crate::mkcp::LeasedUdp {
+        socket,
+        authority: params.platform.network_authority().clone(),
+        lease: lease.clone(),
+        udp_noise,
+        peer_ip,
+    };
+    let (io, driver) = crate::mkcp::prepare_dial(udp, params.options.clone(), params.cancel.clone())
+        .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
+    Ok((io, driver, lease))
+}
+
+#[cfg(all(feature = "transport-mkcp", feature = "tun-tcp"))]
+async fn dial_mkcp_detour_target(
+    params: &MkcpDialParams<'_>,
+    detour: &crate::dial_detour::DetourDialer,
+    target: &crate::server_resolution::ResolvedServerTarget,
+    owner: &crate::mkcp::client::ClientDriverHandle,
+) -> Result<(crate::mkcp::Stream, crate::PathLease), VlessRawFailure> {
+    match target {
+        crate::server_resolution::ResolvedServerTarget::DetourDomain {
+            domain,
+            port,
+            scope,
+        } => {
+            let dest = Destination::new(
+                weneed_routing_core::Network::Udp,
+                Host::Domain(domain.clone()),
+                *port,
+            );
+            let (io, driver, lease) =
+                prepare_mkcp_detour_destination(params, detour, dest, *scope).await?;
+            owner
+                .spawn(driver)
+                .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
+            Ok((io, lease))
+        }
+        crate::server_resolution::ResolvedServerTarget::Socket {
+            candidates, scope, ..
+        } => {
+            let ordered = mkcp_ordered_candidates(params.platform, candidates);
+            if ordered.is_empty() {
+                return Err(VlessRawFailure::new(
+                    Phase::Connect,
+                    Kind::Io(io::ErrorKind::HostUnreachable),
+                ));
+            }
+            let total = ordered.len();
+            let mut last_err = None;
+            for (idx, server) in ordered.into_iter().enumerate() {
+                let dest = Destination::new(
+                    weneed_routing_core::Network::Udp,
+                    Host::Ip(server.ip().to_canonical()),
+                    server.port(),
+                );
+                match prepare_mkcp_detour_destination(params, detour, dest, *scope).await {
+                    Ok((io, driver, lease)) => {
+                        owner
+                            .spawn(driver)
+                            .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
+                        return Ok((io, lease));
+                    }
+                    Err(err) => {
+                        if crate::dial_failover::is_local_unreachable_vless_failure(&err)
+                            && idx + 1 < total
+                        {
+                            last_err = Some(err);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                VlessRawFailure::new(Phase::Connect, Kind::Io(io::ErrorKind::HostUnreachable))
+            }))
+        }
+    }
+}
+
+#[cfg(feature = "transport-mkcp")]
+fn dial_mkcp_direct_target(
+    params: &MkcpDialParams<'_>,
+    target: &crate::server_resolution::ResolvedServerTarget,
+    sources: MkcpDialSources,
+    owner: &crate::mkcp::client::ClientDriverHandle,
+) -> Result<(crate::mkcp::Stream, crate::PathLease), VlessRawFailure> {
+    let crate::server_resolution::ResolvedServerTarget::Socket {
+        candidates, scope, ..
+    } = target
+    else {
+        return Err(VlessRawFailure::new(Phase::Connect, Kind::Internal));
+    };
+    let ordered = mkcp_ordered_candidates(params.platform, candidates);
+    if ordered.is_empty() {
+        return Err(VlessRawFailure::new(
+            Phase::Connect,
+            Kind::Io(io::ErrorKind::HostUnreachable),
+        ));
+    }
+    let total = ordered.len();
+    let mut last_err = None;
+    for (idx, server) in ordered.into_iter().enumerate() {
+        let source = sources.for_addr(server);
+        match prepare_mkcp_direct_candidate(params, server, source, *scope) {
+            Ok((io, driver, lease)) => {
+                owner
+                    .spawn(driver)
+                    .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
+                return Ok((io, lease));
+            }
+            Err(err) => {
+                if crate::dial_failover::is_local_unreachable_vless_failure(&err)
+                    && idx + 1 < total
+                {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        VlessRawFailure::new(Phase::Connect, Kind::Io(io::ErrorKind::HostUnreachable))
+    }))
+}
+
+#[cfg(feature = "transport-mkcp")]
+pub(super) async fn dial_mkcp_target_with_sources(
     platform: &PlatformNetwork,
     target: &crate::server_resolution::ResolvedServerTarget,
-    source: Option<IpAddr>,
+    sources: MkcpDialSources,
     options: &crate::mkcp::Options,
     owner: &crate::mkcp::client::ClientDriverHandle,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<(crate::mkcp::Stream, crate::PathLease), VlessRawFailure> {
+    let _owner_stop = owner
+        .check_admissible()
+        .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
+    let params = MkcpDialParams {
+        platform,
+        options,
+        deadline,
+        cancel,
+    };
     #[cfg(feature = "tun-tcp")]
     if let Some(detour) = platform.detour_dialer() {
-        let authority = platform.network_authority();
-        let candidate = authority
-            .begin_candidate_scoped(target.scope())
-            .map_err(|error| {
-                VlessRawFailure::new(
-                    Phase::Connect,
-                    Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
-                )
-            })?;
-        let lease = authority.commit_candidate(candidate).map_err(|error| {
-            VlessRawFailure::new(
-                Phase::Connect,
-                Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
-            )
-        })?;
-        let dest = weneed_routing_core::Destination::new(
-            weneed_routing_core::Network::Udp,
-            target.effective_host(),
-            target.pool_or_peer_socket_addr().port(),
-        );
-        let open = detour
-            .open_udp(dest, deadline, cancel.clone())
-            .await
-            .map_err(|error| VlessRawFailure::new(Phase::Connect, Kind::Platform(error)))?;
-        let Some(conn) = open.connection else {
-            return Err(VlessRawFailure::io(
-                Phase::Connect,
-                &io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    "detour outbound blackholed mKCP UDP",
-                ),
-            ));
-        };
-        authority.publish_candidate(&lease).map_err(|error| {
-            VlessRawFailure::new(
-                Phase::Connect,
-                Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
-            )
-        })?;
-        let (reader, writer) = conn.split();
-        let io = crate::mkcp::dial_detour(
-            reader,
-            writer,
-            authority.clone(),
-            lease.clone(),
-            open.stream,
-            options.clone(),
-            cancel.clone(),
-            owner,
-        )
-        .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
-        return Ok((io, lease));
+        return dial_mkcp_detour_target(&params, &detour, target, owner).await;
     }
-    let crate::server_resolution::ResolvedServerTarget::Socket {
-        addr: server,
-        scope,
-        ..
-    } = *target
-    else {
-        return Err(VlessRawFailure::new(Phase::Connect, Kind::Internal));
-    };
-    let (socket, lease, udp_noise, peer_ip) = platform
-        .connect_udp_with_lease(
-            PlatformNetworkPurpose::VlessMkcpUdp,
-            server,
-            source,
-            deadline,
-            cancel,
-            scope,
-        )
-        .map_err(|error| VlessRawFailure::new(Phase::Connect, Kind::Platform(error)))?
-        .into_parts_with_udp_noise();
-    options.apply_udp_socket_buffers(&*socket);
-    let udp = crate::mkcp::LeasedUdp {
-        socket,
-        authority: platform.network_authority().clone(),
-        lease: lease.clone(),
-        udp_noise,
-        peer_ip,
-    };
-    let io = crate::mkcp::dial(udp, options.clone(), cancel.clone(), owner)
-        .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
-    Ok((io, lease))
+    dial_mkcp_direct_target(&params, target, sources, owner)
 }
 
 pub(super) fn reality_failure(error: RealityClientRuntimeError, tcp_connected: bool) -> VlessRawFailure {

@@ -236,3 +236,7 @@ mod tests;
 
 #[cfg(test)]
 mod extended_resolver_tests;
+
+#[cfg(all(test, any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
+#[path = "../unit_tests/quic_happy_eyeballs_tests.rs"]
+mod quic_happy_eyeballs_tests;

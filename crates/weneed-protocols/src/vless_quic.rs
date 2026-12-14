@@ -28,7 +28,7 @@ mod window;
 pub use drivers::QuicTransportSnapshot;
 pub(crate) use drivers::ListenerDrivers;
 #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
-pub(crate) use drivers::Tasks as SessionTasks;
+pub(crate) use drivers::{SocketTracker, Tasks as SessionTasks};
 
 /// Configure and reserve both datagram queues from the same size.
 #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]

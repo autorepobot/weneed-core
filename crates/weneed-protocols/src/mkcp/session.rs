@@ -271,6 +271,51 @@ impl AsyncWrite for Stream {
     }
 }
 
+/// Boxed mKCP background driver future returned by [`prepare_dial`] and [`prepare_dial_detour`].
+pub type BoxedDriver = Pin<Box<dyn Future<Output = DriverEnd> + Send + 'static>>;
+
+/// Prepares an mKCP stream and its unspawned driver over a TUN UDP detour.
+///
+/// The caller may drive the returned [`BoxedDriver`] inline during an upper-layer
+/// handshake (such as TLS) and drop it synchronously on failure without spawning
+/// a background task into [`super::client::ClientDriverHandle`], then hand it to
+/// [`super::client::ClientDriverHandle::spawn`] once the handshake succeeds.
+///
+/// # Errors
+/// Returns an error if generating the conversation ID fails.
+#[cfg(feature = "tun-tcp")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Public detour dial preparation accepts explicit TUN UDP halves, admission authority, and options"
+)]
+pub fn prepare_dial_detour(
+    reader: crate::tun_udp_outbound::TunUdpReader,
+    writer: crate::tun_udp_outbound::TunUdpWriter,
+    authority: crate::NetworkAuthority,
+    lease: crate::PathLease,
+    stream: Option<crate::connection_budget::StreamPermit>,
+    options: Options,
+    cancel: CancellationToken,
+) -> io::Result<(Stream, BoxedDriver)> {
+    let mut conv = [0; 2];
+    aws_lc_rs::rand::fill(&mut conv).map_err(io::Error::other)?;
+    let lease_cancel = lease.cancellation_token();
+    let (stream, driver) = accept(
+        PacketIo::Detour {
+            reader: tokio::sync::Mutex::new(reader),
+            writer: tokio::sync::Mutex::new(writer),
+            authority,
+            lease,
+            _stream: stream,
+        },
+        options,
+        u16::from_be_bytes(conv),
+        cancel,
+        Some(lease_cancel),
+    );
+    Ok((stream, Box::pin(driver)))
+}
+
 /// Dials an mKCP stream over a TUN UDP detour and spawns its bounded driver task.
 ///
 /// # Errors
@@ -290,24 +335,32 @@ pub fn dial_detour(
     cancel: CancellationToken,
     owner: &super::client::ClientDriverHandle,
 ) -> io::Result<Stream> {
+    let (stream, driver) =
+        prepare_dial_detour(reader, writer, authority, lease, stream, options, cancel)?;
+    owner.spawn(driver)?;
+    Ok(stream)
+}
+
+/// Prepares an mKCP stream and its unspawned driver over a leased UDP socket.
+///
+/// # Errors
+/// Returns an error if generating the conversation ID fails.
+pub fn prepare_dial(
+    udp: LeasedUdp,
+    options: Options,
+    cancel: CancellationToken,
+) -> io::Result<(Stream, BoxedDriver)> {
     let mut conv = [0; 2];
     aws_lc_rs::rand::fill(&mut conv).map_err(io::Error::other)?;
-    let lease_cancel = lease.cancellation_token();
+    let lease_cancel = udp.lease.cancellation_token();
     let (stream, driver) = accept(
-        PacketIo::Detour {
-            reader: tokio::sync::Mutex::new(reader),
-            writer: tokio::sync::Mutex::new(writer),
-            authority,
-            lease,
-            _stream: stream,
-        },
+        PacketIo::Dialed(udp),
         options,
         u16::from_be_bytes(conv),
         cancel,
         Some(lease_cancel),
     );
-    owner.spawn(driver)?;
-    Ok(stream)
+    Ok((stream, Box::pin(driver)))
 }
 
 /// Dials an mKCP stream over a leased UDP socket and spawns its bounded driver task.
@@ -320,16 +373,7 @@ pub fn dial(
     cancel: CancellationToken,
     owner: &super::client::ClientDriverHandle,
 ) -> io::Result<Stream> {
-    let mut conv = [0; 2];
-    aws_lc_rs::rand::fill(&mut conv).map_err(io::Error::other)?;
-    let lease_cancel = udp.lease.cancellation_token();
-    let (stream, driver) = accept(
-        PacketIo::Dialed(udp),
-        options,
-        u16::from_be_bytes(conv),
-        cancel,
-        Some(lease_cancel),
-    );
+    let (stream, driver) = prepare_dial(udp, options, cancel)?;
     owner.spawn(driver)?;
     Ok(stream)
 }

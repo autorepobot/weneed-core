@@ -23,7 +23,9 @@ use weneed_config_adapter::{
 use weneed_h3_transport::{h3, h3_quinn};
 
 use crate::vless_quic::StreamReservation;
-use crate::vless_quic::client::{Client, ClientRegistry, Dial, H3PacketWriter};
+use crate::vless_quic::client::{
+    Client, ClientRegistry, Dial, DialCandidate, H3PacketWriter, prioritize_winning_candidate,
+};
 use crate::vless_raw_native::{ReservedDownload, VlessRawPrepareError};
 use crate::vless_raw_state::{VlessRawFailure, VlessRawPhase};
 use weneed_xhttp::xhttp_client_request::{
@@ -343,29 +345,55 @@ impl ClientPlan {
         dial: &Dial<'_>,
         independent: Option<ReservedDownload<'_>>,
     ) -> Result<(ClientIo, PathLease), VlessRawFailure> {
+        self.dial_candidates(registry, dial, &[], independent).await
+    }
+
+    /// Dials one logical XHTTP/H3 session across family-interleaved candidates using QUIC Happy Eyeballs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed VLESS raw failure if carrier reservation, stream setup, or download opening fails.
+    pub async fn dial_candidates(
+        &self,
+        registry: &Arc<ClientRegistry>,
+        dial: &Dial<'_>,
+        candidates: &[DialCandidate],
+        independent: Option<ReservedDownload<'_>>,
+    ) -> Result<(ClientIo, PathLease), VlessRawFailure> {
+        let ordered = self.carrier.order_candidates(dial, candidates);
         let packet = self.mode == XhttpClientMode::PacketUp;
         if self.split_across_connections {
             debug_assert!(independent.is_none());
-            return Box::pin(self.carrier.with_h3_pair(
+            return Box::pin(self.carrier.with_h3_pair_candidates(
                 registry,
                 dial,
+                &ordered,
                 packet,
                 async |upload, download| {
                     let lease = upload.lease().clone();
-                    let io = Box::pin(self.open(upload, Some(download), None, registry, dial))
-                        .await?;
+                    let io = Box::pin(self.open(
+                        upload,
+                        Some(download),
+                        None,
+                        registry,
+                        dial,
+                        &ordered,
+                    ))
+                    .await?;
                     Ok((io, lease))
                 },
             ))
             .await;
         }
-        Box::pin(self.carrier.with_parent_mode(
+        Box::pin(self.carrier.with_parent_mode_ordered(
             registry,
             dial,
+            &ordered,
             packet,
             async |parent| {
                 let lease = parent.lease().clone();
-                let io = Box::pin(self.open(parent, None, independent, registry, dial)).await?;
+                let io = Box::pin(self.open(parent, None, independent, registry, dial, &ordered))
+                    .await?;
                 Ok((io, lease))
             },
         ))
@@ -422,6 +450,7 @@ impl ClientPlan {
             download_trace,
             registry,
             dial,
+            ordered_candidates,
         } = inputs;
         let (budget, maximum, first) = preflight;
         let download = if needs_h3_download {
@@ -453,9 +482,10 @@ impl ClientPlan {
                 carrier: Arc::clone(&self.carrier),
                 registry: Arc::downgrade(registry),
                 platform: dial.platform.clone(),
-                remote: dial.remote,
+                remote: parent.remote(),
                 detour_domain: dial.detour_domain.clone(),
-                source: dial.source,
+                source: parent.source(),
+                candidates: prioritize_winning_candidate(ordered_candidates, parent.candidate()),
                 scope: Some(parent.lease().scope()),
                 cancel: dial.cancel.clone(),
             },
@@ -555,7 +585,17 @@ impl ClientPlan {
                 plan,
                 registry,
                 dial,
-            } => Box::new(Box::pin(plan.dial_paired(registry, &dial, id, Some(parent))).await?),
+                candidates,
+            } => Box::new(
+                Box::pin(plan.dial_paired_candidates(
+                    registry,
+                    &dial,
+                    &candidates,
+                    id,
+                    Some(parent),
+                ))
+                .await?,
+            ),
             download => Box::pin(download.open(id, dial.deadline, dial.cancel)).await?,
         };
         Ok(ReadState::External(reader))
@@ -568,6 +608,7 @@ impl ClientPlan {
         external: Option<ReservedDownload<'_>>,
         registry: &Arc<ClientRegistry>,
         dial: &Dial<'_>,
+        ordered_candidates: &[DialCandidate],
     ) -> Result<ClientIo, VlessRawFailure> {
         let sender = parent.h3_sender()?;
         let trace = Trace::new(self.mode, &parent);
@@ -607,6 +648,7 @@ impl ClientPlan {
             download_trace,
             registry,
             dial,
+            ordered_candidates,
         };
         let (recv, mut upload, post) = match &self.requests {
             PreparedRequestSet::PacketUp {
@@ -674,6 +716,7 @@ struct OpenLegInputs<'a, 'b> {
     download_trace: Trace,
     registry: &'a Arc<ClientRegistry>,
     dial: &'a Dial<'b>,
+    ordered_candidates: &'a [DialCandidate],
 }
 
 fn check_stream_head_budget(
@@ -818,18 +861,43 @@ impl DownloadPlan {
         dial: &Dial<'_>,
         session: &str,
     ) -> Result<DownloadIo, VlessRawFailure> {
-        self.dial_paired(registry, dial, session, None).await
+        self.dial_paired_candidates(registry, dial, &[], session, None)
+            .await
     }
 
-    async fn dial_paired(
+    /// Opens an independent XHTTP/H3 download stream across family-interleaved candidates.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed VLESS raw failure if carrier reservation or the GET request fails.
+    pub async fn dial_candidates(
         &self,
         registry: &ClientRegistry,
         dial: &Dial<'_>,
+        candidates: &[DialCandidate],
+        session: &str,
+    ) -> Result<DownloadIo, VlessRawFailure> {
+        self.dial_paired_candidates(registry, dial, candidates, session, None)
+            .await
+    }
+
+    async fn dial_paired_candidates(
+        &self,
+        registry: &ClientRegistry,
+        dial: &Dial<'_>,
+        candidates: &[DialCandidate],
         session: &str,
         main: Option<&StreamReservation>,
     ) -> Result<DownloadIo, VlessRawFailure> {
+        let mut ordered = self.carrier.order_candidates(dial, candidates);
+        if let Some(main_parent) = main {
+            let winner = main_parent.candidate();
+            if ordered.contains(&winner) {
+                ordered = prioritize_winning_candidate(&ordered, winner);
+            }
+        }
         self.carrier
-            .with_parent(registry, dial, async |mut parent| {
+            .with_parent_mode_ordered(registry, dial, &ordered, false, async |mut parent| {
                 // A pooled connection can predate an ECH retry or key change.
                 // Validate both selected parents before submitting a GET.
                 self.carrier.check_parent_identity(&parent, main)?;
@@ -1081,6 +1149,7 @@ struct PacketDial {
     remote: std::net::SocketAddr,
     detour_domain: Option<weneed_routing_core::DomainName>,
     source: Option<std::net::IpAddr>,
+    candidates: Vec<DialCandidate>,
     scope: Option<crate::ResolverScope>,
     cancel: crate::CancellationToken,
 }
@@ -1098,7 +1167,7 @@ impl PacketDial {
         };
         let registry = self.registry.upgrade().ok_or(io::ErrorKind::Interrupted)?;
         self.carrier
-            .reserve_h3_continuation(&registry, &dial)
+            .reserve_h3_continuation_ordered(&registry, &dial, &self.candidates)
             .await
             .map_err(io::Error::other)
     }

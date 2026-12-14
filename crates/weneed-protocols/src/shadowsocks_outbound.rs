@@ -6,12 +6,20 @@
 //! Native `protocol: "shadowsocks"` TCP, `sing-UoT` (v1/v2), `sing-mux`,
 //! and Native/carrier UDP outbound drivers.
 
+#[cfg(feature = "tun-tcp")]
+use std::collections::VecDeque;
 use std::io;
+#[cfg(feature = "tun-tcp")]
+use std::net::{IpAddr, SocketAddr};
+#[cfg(feature = "tun-tcp")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::oneshot;
+#[cfg(feature = "tun-tcp")]
+use tokio::sync::{mpsc, watch};
 #[cfg(feature = "tun-tcp")]
 use weneed_config_adapter::ShadowsocksUdpEncoding;
 use weneed_config_adapter::{NativeShadowsocksOutboundPlan, ShadowsocksMethod};
@@ -630,17 +638,372 @@ impl ShadowsocksUdpReplyGuard {
 }
 
 #[cfg(feature = "tun-tcp")]
+const NATIVE_UDP_FAILOVER_CONNECT_BUDGET: Duration = Duration::from_secs(5);
+
+/// Remaining candidate targets for direct Shadowsocks native UDP initial-send failover.
+#[cfg(feature = "tun-tcp")]
+pub struct ShadowsocksNativeUdpFailover {
+    pub platform: crate::PlatformNetwork,
+    pub remaining: VecDeque<(SocketAddr, Option<IpAddr>)>,
+    pub scope: Option<crate::ResolverScope>,
+    pub cancel: CancellationToken,
+}
+
+/// Remaining candidate targets for detour-backed Shadowsocks native UDP initial-send failover.
+#[cfg(feature = "tun-tcp")]
+pub struct ShadowsocksDetourUdpFailover {
+    pub detour: crate::dial_detour::DetourDialer,
+    pub remaining: VecDeque<SocketAddr>,
+    pub cancel: CancellationToken,
+}
+
+/// Shared native UDP socket slot supporting initial-send local-unreachable failover.
+#[cfg(feature = "tun-tcp")]
+pub struct NativeUdpSocketSlot {
+    socket_tx: watch::Sender<Arc<LeasedUdpSocket>>,
+    initial_send_done: AtomicBool,
+    failover: tokio::sync::Mutex<Option<ShadowsocksNativeUdpFailover>>,
+}
+
+#[cfg(feature = "tun-tcp")]
+impl NativeUdpSocketSlot {
+    fn new(socket: LeasedUdpSocket, failover: Option<ShadowsocksNativeUdpFailover>) -> Self {
+        let failover = failover.filter(|state| !state.remaining.is_empty());
+        let initial_send_done = AtomicBool::new(failover.is_none());
+        let (socket_tx, _initial_rx) = watch::channel(Arc::new(socket));
+        Self {
+            socket_tx,
+            initial_send_done,
+            failover: tokio::sync::Mutex::new(failover),
+        }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<Arc<LeasedUdpSocket>> {
+        self.socket_tx.subscribe()
+    }
+
+    fn current(&self) -> Arc<LeasedUdpSocket> {
+        Arc::clone(&self.socket_tx.borrow())
+    }
+
+    async fn clear_failover(&self) {
+        self.initial_send_done.store(true, Ordering::Release);
+        let mut guard = self.failover.lock().await;
+        *guard = None;
+    }
+
+    async fn send_datagram(&self, wire: &[u8]) -> io::Result<()> {
+        if self.initial_send_done.load(Ordering::Acquire) {
+            return send_leased_udp_datagram(&self.current(), wire).await;
+        }
+        let mut guard = self.failover.lock().await;
+        if self.initial_send_done.load(Ordering::Acquire) {
+            drop(guard);
+            return send_leased_udp_datagram(&self.current(), wire).await;
+        }
+        match send_leased_udp_datagram(&self.current(), wire).await {
+            Ok(()) => {
+                *guard = None;
+                self.initial_send_done.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(err) => {
+                let Some(failover) = guard.take() else {
+                    self.initial_send_done.store(true, Ordering::Release);
+                    return Err(err);
+                };
+                if !crate::dial_failover::is_local_unreachable_io_error(&err) {
+                    self.initial_send_done.store(true, Ordering::Release);
+                    return Err(err);
+                }
+                let result = self.failover_initial_send(failover, wire, err).await;
+                self.initial_send_done.store(true, Ordering::Release);
+                result
+            }
+        }
+    }
+
+    async fn failover_initial_send(
+        &self,
+        mut failover: ShadowsocksNativeUdpFailover,
+        wire: &[u8],
+        mut last_err: io::Error,
+    ) -> io::Result<()> {
+        while let Some((addr, source)) = failover.remaining.pop_front() {
+            if failover.cancel.is_cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let connect_deadline = Instant::now() + NATIVE_UDP_FAILOVER_CONNECT_BUDGET;
+            match failover.platform.connect_udp_with_lease(
+                crate::PlatformNetworkPurpose::FreedomUdp,
+                addr,
+                source,
+                connect_deadline,
+                &failover.cancel,
+                failover.scope,
+            ) {
+                Ok(next_socket) => match send_leased_udp_datagram(&next_socket, wire).await {
+                    Ok(()) => {
+                        drop(self.socket_tx.send_replace(Arc::new(next_socket)));
+                        return Ok(());
+                    }
+                    Err(send_err)
+                        if crate::dial_failover::is_local_unreachable_io_error(&send_err) =>
+                    {
+                        last_err = send_err;
+                        drop(next_socket);
+                    }
+                    Err(send_err) => return Err(send_err),
+                },
+                Err(platform_err)
+                    if crate::dial_failover::is_local_unreachable_platform_error(&platform_err) =>
+                {
+                    last_err = platform_network_error_to_io(platform_err);
+                }
+                Err(platform_err) => return Err(platform_network_error_to_io(platform_err)),
+            }
+        }
+        Err(last_err)
+    }
+}
+
+#[cfg(feature = "tun-tcp")]
+type DetourReaderSwap = (
+    crate::tun_udp_outbound::TunUdpReader,
+    Arc<Option<crate::connection_budget::StreamPermit>>,
+);
+
+/// Internal initial-send failover state for detour-backed Shadowsocks native UDP writers.
+#[cfg(feature = "tun-tcp")]
+pub struct DetourNativeFailoverState {
+    failover: ShadowsocksDetourUdpFailover,
+    swap_tx: mpsc::Sender<DetourReaderSwap>,
+}
+
+#[cfg(feature = "tun-tcp")]
+async fn send_leased_udp_datagram(socket: &LeasedUdpSocket, wire: &[u8]) -> io::Result<()> {
+    let sent = socket.send(wire).await?;
+    if sent != wire.len() {
+        return Err(io::Error::from(io::ErrorKind::WriteZero));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "tun-tcp")]
+async fn recv_native_udp_datagram(
+    socket_rx: &mut watch::Receiver<Arc<LeasedUdpSocket>>,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    loop {
+        let socket = Arc::clone(&*socket_rx.borrow_and_update());
+        tokio::select! {
+            biased;
+            changed = socket_rx.changed() => {
+                if changed.is_err() {
+                    return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+                }
+            }
+            res = socket.recv(buf) => {
+                match res {
+                    Ok(n) => return Ok(n),
+                    Err(err) => {
+                        if socket_rx.has_changed().unwrap_or(false) {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tun-tcp")]
+async fn recv_detour_udp_datagram(
+    reader: &mut Box<crate::tun_udp_outbound::TunUdpReader>,
+    swap_rx: &mut Option<mpsc::Receiver<DetourReaderSwap>>,
+    permit: &mut Arc<Option<crate::connection_budget::StreamPermit>>,
+) -> io::Result<Vec<u8>> {
+    loop {
+        let swap_update = {
+            let mut recv_fut = Box::pin(reader.recv());
+            loop {
+                if let Some(rx) = swap_rx.as_mut() {
+                    tokio::select! {
+                        biased;
+                        swapped = rx.recv() => {
+                            match swapped {
+                                Some(update) => break update,
+                                None => {
+                                    // Candidate 0 succeeded and dropped `swap_tx`; disarm
+                                    // failover without cancelling the in-flight `recv_fut`.
+                                    *swap_rx = None;
+                                }
+                            }
+                        }
+                        res = &mut recv_fut => {
+                            match res {
+                                Ok(pkt) => return Ok(pkt),
+                                Err(err) => {
+                                    if let Ok(update) = rx.try_recv() {
+                                        break update;
+                                    }
+                                    return Err(tun_udp_error_to_io(err));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    return recv_fut.await.map_err(tun_udp_error_to_io);
+                }
+            }
+        };
+        let (next_reader, next_permit) = swap_update;
+        **reader = next_reader;
+        *permit = next_permit;
+    }
+}
+
+#[cfg(feature = "tun-tcp")]
+async fn send_detour_udp_datagram(
+    writer: &mut Box<crate::tun_udp_outbound::TunUdpWriter>,
+    failover: &mut Option<DetourNativeFailoverState>,
+    permit: &mut Arc<Option<crate::connection_budget::StreamPermit>>,
+    wire: &[u8],
+) -> io::Result<()> {
+    match Box::pin(writer.send(wire)).await {
+        Ok(()) => {
+            *failover = None;
+            Ok(())
+        }
+        Err(err) => {
+            let Some(mut fo_state) = failover.take() else {
+                return Err(tun_udp_error_to_io(err));
+            };
+            if !is_local_unreachable_tun_udp_error(&err) {
+                return Err(tun_udp_error_to_io(err));
+            }
+            let mut last_err = err;
+            while let Some(addr) = fo_state.failover.remaining.pop_front() {
+                if fo_state.failover.cancel.is_cancelled() {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                let dest = Destination::new(
+                    Network::Udp,
+                    Host::Ip(addr.ip().to_canonical()),
+                    addr.port(),
+                );
+                let connect_deadline = Instant::now() + NATIVE_UDP_FAILOVER_CONNECT_BUDGET;
+                match fo_state
+                    .failover
+                    .detour
+                    .open_udp(dest, connect_deadline, fo_state.failover.cancel.clone())
+                    .await
+                {
+                    Ok(open) => {
+                        let Some(conn) = open.connection else {
+                            return Err(tun_udp_error_to_io(
+                                crate::tun_udp_outbound::TunUdpError::Dispatch(
+                                    crate::TcpDispatchError::RouteRejected,
+                                ),
+                            ));
+                        };
+                        let (next_reader, mut next_writer) = conn.split();
+                        match Box::pin(next_writer.send(wire)).await {
+                            Ok(()) => {
+                                let next_permit = Arc::new(open.stream);
+                                **writer = next_writer;
+                                *permit = Arc::clone(&next_permit);
+                                if let Err(mpsc::error::SendError((unused_reader, _))) =
+                                    fo_state.swap_tx.send((next_reader, next_permit)).await
+                                {
+                                    drop(unused_reader);
+                                }
+                                return Ok(());
+                            }
+                            Err(send_err) if is_local_unreachable_tun_udp_error(&send_err) => {
+                                last_err = send_err;
+                            }
+                            Err(send_err) => return Err(tun_udp_error_to_io(send_err)),
+                        }
+                    }
+                    Err(platform_err)
+                        if crate::dial_failover::is_local_unreachable_platform_error(
+                            &platform_err,
+                        ) =>
+                    {
+                        last_err = crate::tun_udp_outbound::TunUdpError::Platform(platform_err);
+                    }
+                    Err(platform_err) => return Err(platform_network_error_to_io(platform_err)),
+                }
+            }
+            Err(tun_udp_error_to_io(last_err))
+        }
+    }
+}
+
+#[cfg(feature = "tun-tcp")]
+fn is_local_unreachable_tun_udp_error(err: &crate::tun_udp_outbound::TunUdpError) -> bool {
+    match err {
+        crate::tun_udp_outbound::TunUdpError::Platform(platform)
+        | crate::tun_udp_outbound::TunUdpError::Dispatch(crate::TcpDispatchError::Platform(
+            platform,
+        )) => crate::dial_failover::is_local_unreachable_platform_error(platform),
+        crate::tun_udp_outbound::TunUdpError::Io(kind) => {
+            crate::dial_failover::is_local_unreachable_io_error_kind(*kind)
+        }
+        crate::tun_udp_outbound::TunUdpError::Selected { error, .. } => {
+            is_local_unreachable_tun_udp_error(error)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "tun-tcp")]
+fn platform_network_error_to_io(err: crate::PlatformNetworkError) -> io::Error {
+    use crate::{PlatformIoErrorKind, PlatformNetworkError};
+
+    let kind = match err {
+        PlatformNetworkError::Cancelled => io::ErrorKind::Interrupted,
+        PlatformNetworkError::DeadlineExceeded => io::ErrorKind::TimedOut,
+        PlatformNetworkError::SourceFamilyMismatch => io::ErrorKind::AddrNotAvailable,
+        PlatformNetworkError::Create { kind }
+        | PlatformNetworkError::Bind { kind }
+        | PlatformNetworkError::Connect { kind }
+        | PlatformNetworkError::Wait { kind }
+        | PlatformNetworkError::Finalize { kind } => match kind {
+            PlatformIoErrorKind::ConnectionRefused => io::ErrorKind::ConnectionRefused,
+            PlatformIoErrorKind::NetworkUnreachable => io::ErrorKind::NetworkUnreachable,
+            PlatformIoErrorKind::HostUnreachable | PlatformIoErrorKind::HostDown => {
+                io::ErrorKind::HostUnreachable
+            }
+            PlatformIoErrorKind::NetworkDown => io::ErrorKind::NetworkDown,
+            PlatformIoErrorKind::AddressFamilyNotSupported => io::ErrorKind::Unsupported,
+            PlatformIoErrorKind::PermissionDenied => io::ErrorKind::PermissionDenied,
+            PlatformIoErrorKind::AddressInUse => io::ErrorKind::AddrInUse,
+            PlatformIoErrorKind::AddressNotAvailable => io::ErrorKind::AddrNotAvailable,
+            PlatformIoErrorKind::TimedOut => io::ErrorKind::TimedOut,
+            PlatformIoErrorKind::Other => io::ErrorKind::Other,
+        },
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, err)
+}
+
+#[cfg(feature = "tun-tcp")]
 pub enum ShadowsocksUdpReader {
     Native {
-        socket: Arc<LeasedUdpSocket>,
+        _slot: Arc<NativeUdpSocketSlot>,
+        socket_rx: watch::Receiver<Arc<LeasedUdpSocket>>,
         state: Arc<tokio::sync::Mutex<ShadowsocksUdpClientState>>,
         guard: ShadowsocksUdpReplyGuard,
     },
     DetourNative {
         reader: Box<crate::tun_udp_outbound::TunUdpReader>,
+        swap_rx: Option<mpsc::Receiver<DetourReaderSwap>>,
         state: Arc<tokio::sync::Mutex<ShadowsocksUdpClientState>>,
         guard: ShadowsocksUdpReplyGuard,
-        _permit: Arc<Option<crate::connection_budget::StreamPermit>>,
+        permit: Arc<Option<crate::connection_budget::StreamPermit>>,
     },
     UotV2(UotLengthReader<ClientStreamReader<ReadHalf<OwnedRawIo>>>),
     UotV2Multi(UotMultiReader<ClientStreamReader<ReadHalf<OwnedRawIo>>>),
@@ -650,15 +1013,16 @@ pub enum ShadowsocksUdpReader {
 #[cfg(feature = "tun-tcp")]
 pub enum ShadowsocksUdpWriter {
     Native {
-        socket: Arc<LeasedUdpSocket>,
+        slot: Arc<NativeUdpSocketSlot>,
         state: Arc<tokio::sync::Mutex<ShadowsocksUdpClientState>>,
         target: Destination,
     },
     DetourNative {
         writer: Box<crate::tun_udp_outbound::TunUdpWriter>,
+        failover: Option<DetourNativeFailoverState>,
         state: Arc<tokio::sync::Mutex<ShadowsocksUdpClientState>>,
         target: Destination,
-        _permit: Arc<Option<crate::connection_budget::StreamPermit>>,
+        permit: Arc<Option<crate::connection_budget::StreamPermit>>,
     },
     UotV2 {
         io: ClientStreamWriter<WriteHalf<OwnedRawIo>>,
@@ -721,13 +1085,14 @@ impl ShadowsocksUdpReader {
     pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
         match self {
             Self::Native {
-                socket,
+                socket_rx,
                 state,
                 guard,
+                ..
             } => {
                 let mut buf = vec![0u8; MAX_UDP_READ_FRAME];
                 loop {
-                    let n = socket.recv(&mut buf).await?;
+                    let n = recv_native_udp_datagram(socket_rx, &mut buf).await?;
                     let Some(pkt) = buf.get(..n) else {
                         continue;
                     };
@@ -738,12 +1103,13 @@ impl ShadowsocksUdpReader {
             }
             Self::DetourNative {
                 reader,
+                swap_rx,
                 state,
                 guard,
-                ..
+                permit,
             } => loop {
                 // Box::pin breaks async recursion between TunUdpReader <-> ShadowsocksUdpReader.
-                let pkt = Box::pin(reader.recv()).await.map_err(tun_udp_error_to_io)?;
+                let pkt = recv_detour_udp_datagram(reader, swap_rx, permit).await?;
                 if let Some(payload) = decode_admitted_ss_reply(state, guard, &pkt).await {
                     return Ok(payload);
                 }
@@ -762,10 +1128,12 @@ impl ShadowsocksUdpReader {
     /// Returns an `io::Error` if reading fails or this reader is connected `sing-UoTv2`.
     pub async fn recv_with_addr(&mut self) -> io::Result<(Destination, Vec<u8>)> {
         match self {
-            Self::Native { socket, state, .. } => {
+            Self::Native {
+                socket_rx, state, ..
+            } => {
                 let mut buf = vec![0u8; MAX_UDP_READ_FRAME];
                 loop {
-                    let n = socket.recv(&mut buf).await?;
+                    let n = recv_native_udp_datagram(socket_rx, &mut buf).await?;
                     let Some(pkt) = buf.get(..n) else {
                         continue;
                     };
@@ -778,8 +1146,14 @@ impl ShadowsocksUdpReader {
                     }
                 }
             }
-            Self::DetourNative { reader, state, .. } => loop {
-                let pkt = Box::pin(reader.recv()).await.map_err(tun_udp_error_to_io)?;
+            Self::DetourNative {
+                reader,
+                swap_rx,
+                state,
+                permit,
+                ..
+            } => loop {
+                let pkt = recv_detour_udp_datagram(reader, swap_rx, permit).await?;
                 let decoded = {
                     let mut st = state.lock().await;
                     st.decode_reply(&pkt).ok()
@@ -806,7 +1180,7 @@ impl ShadowsocksUdpWriter {
     pub async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
         match self {
             Self::Native {
-                socket,
+                slot,
                 state,
                 target,
             } => {
@@ -814,24 +1188,20 @@ impl ShadowsocksUdpWriter {
                     let mut st = state.lock().await;
                     st.encode_packet(target, payload)?
                 };
-                let sent = socket.send(&wire).await?;
-                if sent != wire.len() {
-                    return Err(io::Error::from(io::ErrorKind::WriteZero));
-                }
-                Ok(())
+                slot.send_datagram(&wire).await
             }
             Self::DetourNative {
                 writer,
+                failover,
                 state,
                 target,
-                ..
+                permit,
             } => {
                 let wire = {
                     let mut st = state.lock().await;
                     st.encode_packet(target, payload)?
                 };
-                Box::pin(writer.send(&wire)).await.map_err(tun_udp_error_to_io)?;
-                Ok(())
+                send_detour_udp_datagram(writer, failover, permit, &wire).await
             }
             Self::UotV2 { io, .. } => {
                 let len = u16::try_from(payload.len()).map_err(|_| {
@@ -862,24 +1232,25 @@ impl ShadowsocksUdpWriter {
     /// Returns an `io::Error` if encoding or transmission fails, or if connected `sing-UoTv2` is used.
     pub async fn send_to(&mut self, target: &Destination, payload: &[u8]) -> io::Result<()> {
         match self {
-            Self::Native { socket, state, .. } => {
+            Self::Native { slot, state, .. } => {
                 let wire = {
                     let mut st = state.lock().await;
                     st.encode_packet(target, payload)?
                 };
-                let sent = socket.send(&wire).await?;
-                if sent != wire.len() {
-                    return Err(io::Error::from(io::ErrorKind::WriteZero));
-                }
-                Ok(())
+                slot.send_datagram(&wire).await
             }
-            Self::DetourNative { writer, state, .. } => {
+            Self::DetourNative {
+                writer,
+                failover,
+                state,
+                permit,
+                ..
+            } => {
                 let wire = {
                     let mut st = state.lock().await;
                     st.encode_packet(target, payload)?
                 };
-                Box::pin(writer.send(&wire)).await.map_err(tun_udp_error_to_io)?;
-                Ok(())
+                send_detour_udp_datagram(writer, failover, permit, &wire).await
             }
             Self::UotV2Multi { io, .. } | Self::UotV1 { io, .. } => {
                 let len = u16::try_from(payload.len()).map_err(|_| {
@@ -904,10 +1275,18 @@ impl ShadowsocksUdpWriter {
     /// Returns an `io::Error` if shutting down the underlying detour or `UoT` transport fails.
     pub async fn close(&mut self) -> io::Result<()> {
         match self {
-            Self::Native { .. } => Ok(()),
-            Self::DetourNative { writer, .. } => Box::pin(writer.close())
-                .await
-                .map_err(tun_udp_error_to_io),
+            Self::Native { slot, .. } => {
+                slot.clear_failover().await;
+                Ok(())
+            }
+            Self::DetourNative {
+                writer, failover, ..
+            } => {
+                *failover = None;
+                Box::pin(writer.close())
+                    .await
+                    .map_err(tun_udp_error_to_io)
+            }
             Self::UotV2 {
                 io,
                 #[cfg(feature = "transport-ws")]
@@ -948,7 +1327,25 @@ pub fn build_native_udp_pair(
     reply_bloom: Arc<PingPongBloomFilter>,
     ntp_clock: Option<Arc<NtpClock>>,
 ) -> io::Result<(ShadowsocksUdpReader, ShadowsocksUdpWriter)> {
-    let socket = Arc::new(socket);
+    build_native_udp_pair_with_failover(socket, None, plan, target, reply_bloom, ntp_clock)
+}
+
+/// Builds a native UDP `(reader, writer)` pair bound to a direct leased UDP socket with
+/// optional initial-send local-unreachable candidate failover.
+///
+/// # Errors
+/// Returns an `io::Error` if client UDP crypto state initialization fails.
+#[cfg(feature = "tun-tcp")]
+pub fn build_native_udp_pair_with_failover(
+    socket: LeasedUdpSocket,
+    failover: Option<ShadowsocksNativeUdpFailover>,
+    plan: &NativeShadowsocksOutboundPlan,
+    target: Destination,
+    reply_bloom: Arc<PingPongBloomFilter>,
+    ntp_clock: Option<Arc<NtpClock>>,
+) -> io::Result<(ShadowsocksUdpReader, ShadowsocksUdpWriter)> {
+    let slot = Arc::new(NativeUdpSocketSlot::new(socket, failover));
+    let socket_rx = slot.subscribe();
     let state = ShadowsocksUdpClientState::new(
         plan.method(),
         plan.psk_chain().to_vec(),
@@ -959,12 +1356,13 @@ pub fn build_native_udp_pair(
     let guard = ShadowsocksUdpReplyGuard::new(target.clone());
     Ok((
         ShadowsocksUdpReader::Native {
-            socket: Arc::clone(&socket),
+            _slot: Arc::clone(&slot),
+            socket_rx,
             state: Arc::clone(&state),
             guard,
         },
         ShadowsocksUdpWriter::Native {
-            socket,
+            slot,
             state,
             target,
         },
@@ -985,6 +1383,38 @@ pub fn build_detour_native_udp_pair(
     reply_bloom: Arc<PingPongBloomFilter>,
     ntp_clock: Option<Arc<NtpClock>>,
 ) -> io::Result<(ShadowsocksUdpReader, ShadowsocksUdpWriter)> {
+    build_detour_native_udp_pair_with_failover(
+        reader,
+        writer,
+        permit,
+        None,
+        plan,
+        target,
+        reply_bloom,
+        ntp_clock,
+    )
+}
+
+/// Builds a native UDP `(reader, writer)` pair layered over an upstream detour UDP tunnel
+/// with optional initial-send local-unreachable candidate failover.
+///
+/// # Errors
+/// Returns an `io::Error` if client UDP crypto state initialization fails.
+#[cfg(feature = "tun-tcp")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Public detour UDP builder extends build_detour_native_udp_pair with optional failover candidates"
+)]
+pub fn build_detour_native_udp_pair_with_failover(
+    reader: crate::tun_udp_outbound::TunUdpReader,
+    writer: crate::tun_udp_outbound::TunUdpWriter,
+    permit: Option<crate::connection_budget::StreamPermit>,
+    failover: Option<ShadowsocksDetourUdpFailover>,
+    plan: &NativeShadowsocksOutboundPlan,
+    target: Destination,
+    reply_bloom: Arc<PingPongBloomFilter>,
+    ntp_clock: Option<Arc<NtpClock>>,
+) -> io::Result<(ShadowsocksUdpReader, ShadowsocksUdpWriter)> {
     let state = ShadowsocksUdpClientState::new(
         plan.method(),
         plan.psk_chain().to_vec(),
@@ -994,18 +1424,33 @@ pub fn build_detour_native_udp_pair(
     let state = Arc::new(tokio::sync::Mutex::new(state));
     let guard = ShadowsocksUdpReplyGuard::new(target.clone());
     let permit = Arc::new(permit);
+    let (swap_rx, failover_state) = match failover.filter(|fo| !fo.remaining.is_empty()) {
+        Some(fo) => {
+            let (swap_tx, swap_rx) = mpsc::channel(1);
+            (
+                Some(swap_rx),
+                Some(DetourNativeFailoverState {
+                    failover: fo,
+                    swap_tx,
+                }),
+            )
+        }
+        None => (None, None),
+    };
     Ok((
         ShadowsocksUdpReader::DetourNative {
             reader: Box::new(reader),
+            swap_rx,
             state: Arc::clone(&state),
             guard,
-            _permit: Arc::clone(&permit),
+            permit: Arc::clone(&permit),
         },
         ShadowsocksUdpWriter::DetourNative {
             writer: Box::new(writer),
+            failover: failover_state,
             state,
             target,
-            _permit: permit,
+            permit,
         },
     ))
 }
@@ -1162,3 +1607,7 @@ pub async fn open_uot_udp_pair_with_mode(
         ShadowsocksUdpEncoding::Native => return Err(TunUdpError::Unsupported),
     })
 }
+
+#[cfg(all(test, feature = "tun-tcp"))]
+#[path = "unit_tests/shadowsocks_native_udp_failover_tests.rs"]
+mod native_udp_failover_tests;

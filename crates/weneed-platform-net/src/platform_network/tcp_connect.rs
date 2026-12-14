@@ -814,7 +814,7 @@ impl PlatformNetwork {
                 self.inner.counters.fail(
                     FailureOrigin::Begin,
                     PlatformNetworkError::Bind {
-                        kind: error.kind().into(),
+                        kind: PlatformIoErrorKind::from_io_error(&error),
                     },
                 )
             })?;
@@ -997,7 +997,7 @@ impl PlatformNetwork {
                 return Err(self.inner.counters.fail(
                     FailureOrigin::Begin,
                     PlatformNetworkError::Connect {
-                        kind: error.kind().into(),
+                        kind: PlatformIoErrorKind::from_io_error(&error),
                     },
                 ));
             }
