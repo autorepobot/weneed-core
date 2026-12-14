@@ -54,13 +54,69 @@ async fn ordinary_activity_extends_idle_without_waking_the_relay_but_eof_wakes_i
     }
     assert!(!flag.0.load(Ordering::Acquire));
 
-    // EOF can shorten the deadline. Subsequent traffic cannot extend that budget.
+    // EOF can shorten the deadline. A zero-duration half-close budget expires immediately.
     policy.record_eof(crate::SocksRelayDirection::Downlink);
     assert!(flag.0.load(Ordering::Acquire));
     policy.record_activity();
     tokio::time::timeout(Duration::from_secs(1), wait)
         .await
-        .unwrap();
+        .expect("zero uplink_only budget expires promptly");
+}
+
+#[tokio::test]
+async fn half_close_idle_timeouts_refresh_on_activity_and_expire_when_silent() {
+    for (eof_dir, uplink_only, downlink_only) in [
+        (
+            crate::SocksRelayDirection::Downlink,
+            Some(Duration::from_millis(120)),
+            None,
+        ),
+        (
+            crate::SocksRelayDirection::Uplink,
+            None,
+            Some(Duration::from_millis(120)),
+        ),
+    ] {
+        let mut policy = AsyncPolicyMonitor::new(
+            None,
+            Some(crate::connection_policy::EffectiveStreamTimeouts {
+                conn_idle: Some(Duration::from_secs(10)),
+                uplink_only,
+                downlink_only,
+                udp_idle: None,
+                buffer_bytes: ASYNC_SOCKS_RELAY_BUFFER_BYTES,
+                live_counters: None,
+            }),
+        );
+        // Pre-EOF silence must not consume the post-EOF idle window.
+        policy.started_at -= Duration::from_secs(2);
+        let wait = policy.wait_cancelled_or_timed_out();
+        tokio::pin!(wait);
+
+        policy.record_eof(eof_dir);
+
+        // Ongoing activity in the surviving direction keeps resetting the 120 ms idle budget
+        // well past the initial 120 ms mark (~240 ms total active transfer).
+        for _ in 0..6 {
+            tokio::select! {
+                () = &mut wait => panic!("half-close idle timeout fired during active traffic ({eof_dir:?})"),
+                () = tokio::time::sleep(Duration::from_millis(40)) => {
+                    policy.record_activity();
+                }
+            }
+        }
+
+        // Once activity stops, the timer expires after the idle budget.
+        let silent_started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(2), &mut wait)
+            .await
+            .expect("half-close idle timeout must fire once surviving direction goes silent");
+        assert!(
+            silent_started.elapsed() >= Duration::from_millis(80),
+            "half-close timer expired too early after last activity ({eof_dir:?}): {:?}",
+            silent_started.elapsed()
+        );
+    }
 }
 
 #[derive(Default)]

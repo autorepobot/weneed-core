@@ -201,6 +201,7 @@ async fn cancelled_partial_prefix_copy_drops_pending_owner_and_recovers() {
 async fn client_clean_fin_against_silent_dest_releases_within_drain_timeout() {
     let observer = RealityServerAsyncObserver::default();
     let client = Endpoint::new(b"hello", false, WriteAfterThree::Continue);
+    let downlink = Arc::clone(&client.state);
     // Half-open-tolerant silent dest: never sends EOF on target -> client.
     let target = Endpoint::new(b"", true, WriteAfterThree::Continue);
     let uplink = Arc::clone(&target.state);
@@ -223,6 +224,11 @@ async fn client_clean_fin_against_silent_dest_releases_within_drain_timeout() {
     assert_eq!(result, AuthenticatedRelayTermination::EndOfStream);
     assert_eq!(uplink.lock().expect("lock uplink").accepted, b"hello");
     assert_eq!(uplink.lock().expect("lock uplink").shutdowns, 1);
+    assert_eq!(
+        downlink.lock().expect("lock downlink").shutdowns,
+        1,
+        "post-client-EOF drain timeout must issue graceful TCP shutdown toward client"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "silent dest must be released promptly after drain timeout, elapsed={:?}",
@@ -363,7 +369,9 @@ async fn cancellation_interrupts_post_client_eof_drain_immediately() {
 async fn silent_bidirectional_fallback_closes_after_idle_timeout() {
     let observer = RealityServerAsyncObserver::default();
     let client = Endpoint::new(b"", true, WriteAfterThree::Continue);
+    let client_state = Arc::clone(&client.state);
     let target = Endpoint::new(b"", true, WriteAfterThree::Continue);
+    let target_state = Arc::clone(&target.state);
     let started = Instant::now();
     let result = tokio::time::timeout(
         Duration::from_secs(2),
@@ -387,6 +395,82 @@ async fn silent_bidirectional_fallback_closes_after_idle_timeout() {
         "idle close took unexpectedly long: {:?}",
         started.elapsed()
     );
+    assert_eq!(
+        client_state.lock().expect("lock client state").shutdowns,
+        1,
+        "bidirectional idle timeout must issue graceful TCP shutdown toward client"
+    );
+    assert_eq!(
+        target_state.lock().expect("lock target state").shutdowns,
+        1,
+        "bidirectional idle timeout must issue graceful TCP shutdown toward target"
+    );
+}
+
+#[tokio::test]
+async fn post_client_eof_streaming_target_refreshes_drain_idle_without_truncation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let observer = RealityServerAsyncObserver::default();
+    let (mut client_peer, client_relay) = tokio::io::duplex(4096);
+    let (mut target_peer, target_relay) = tokio::io::duplex(4096);
+
+    let relay_obs = observer.clone();
+    let relay_task = tokio::spawn(async move {
+        relay_fallback_io_with_limits_and_timeouts(
+            client_relay,
+            target_relay,
+            std::io::Cursor::new(Vec::<u8>::new()),
+            CancellationToken::new(),
+            &relay_obs,
+            RealityServerFallbackLimits::default(),
+            Duration::from_millis(180),
+            Duration::from_secs(10),
+        )
+        .await
+    });
+
+    client_peer
+        .write_all(b"GET /half-close HTTP/1.0\r\n\r\n")
+        .await
+        .expect("client writes request");
+    client_peer
+        .shutdown()
+        .await
+        .expect("client sends clean FIN");
+
+    let target_task = tokio::spawn(async move {
+        let mut req = Vec::new();
+        target_peer
+            .read_to_end(&mut req)
+            .await
+            .expect("target reads request and FIN");
+        assert_eq!(req, b"GET /half-close HTTP/1.0\r\n\r\n");
+        // Stream 4 chunks spaced 80 ms apart (~320 ms > 180 ms post-EOF idle timeout).
+        for chunk in [b"resp-1-", b"resp-2-", b"resp-3-", b"resp-4!"] {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            target_peer
+                .write_all(chunk)
+                .await
+                .expect("target writes response chunk");
+        }
+        target_peer.shutdown().await.expect("target sends FIN");
+    });
+
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), client_peer.read_to_end(&mut received))
+        .await
+        .expect("client receives full streamed response")
+        .expect("client read succeeds");
+    assert_eq!(received, b"resp-1-resp-2-resp-3-resp-4!");
+
+    target_task.await.expect("target task joins");
+    let result = tokio::time::timeout(Duration::from_secs(2), relay_task)
+        .await
+        .expect("relay finishes cleanly")
+        .expect("relay task joins")
+        .expect("streaming half-close relay succeeds");
+    assert_eq!(result, AuthenticatedRelayTermination::EndOfStream);
 }
 
 #[tokio::test]

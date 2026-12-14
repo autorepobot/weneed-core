@@ -425,9 +425,10 @@ impl Write for CancellationAwareAuthenticatedSession {
     }
 }
 
-/// Monotonic upper bound for draining `target -> client` after the fallback client
-/// sends TCP FIN (clean EOF), preventing silent/half-open-tolerant `dest` servers
-/// from pinning upstream sockets and listener permits indefinitely.
+/// Monotonic refreshing idle bound for draining `target -> client` after the
+/// fallback client sends TCP FIN (clean EOF). Active response chunks from
+/// `target` refresh the timer so legitimate half-closed downloads are not
+/// truncated, while silent half-open `dest` servers are reclaimed after 3s.
 pub const FALLBACK_POST_CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Monotonic bidirectional idle timeout for unauthenticated REALITY `dest`
@@ -655,22 +656,22 @@ fn finish_second_direction(
     bidirectional_idle_timeout: Duration,
 ) -> Result<(RelayDirection, DirectionTermination), RuntimeError> {
     if first == (RelayDirection::ClientToTarget, DirectionTermination::EndOfStream) {
-        return match receiver.recv_timeout(post_client_eof_drain_timeout) {
-            Ok((direction, result)) => result.map(|termination| (direction, termination)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                stop_relay(&shared.stopped, &shared.client_control, &shared.target_control);
-                match receive_direction_result(receiver) {
-                    Ok(second) => Ok(second),
-                    Err(err @ RuntimeError::RelayThreadPanicked(_)) => Err(err),
-                    Err(_) => Ok((
-                        RelayDirection::TargetToClient,
-                        DirectionTermination::StoppedByPeer,
-                    )),
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(RuntimeError::RelayThreadPanicked("unknown fallback direction"))
-            }
+        // Anchor the post-EOF idle window at client EOF so pre-EOF silence never
+        // shortens the drain budget, while ongoing `target -> client` chunks keep
+        // refreshing `last_activity` without truncating half-closed responses.
+        touch_activity(&shared.last_activity);
+        if let Some(second) =
+            receive_direction_until_idle(receiver, shared, post_client_eof_drain_timeout)?
+        {
+            return Ok(second);
+        }
+        return match receive_direction_result(receiver) {
+            Ok(second) => Ok(second),
+            Err(err @ RuntimeError::RelayThreadPanicked(_)) => Err(err),
+            Err(_) => Ok((
+                RelayDirection::TargetToClient,
+                DirectionTermination::StoppedByPeer,
+            )),
         };
     }
     if let Some(second) = receive_direction_until_idle(receiver, shared, bidirectional_idle_timeout)?
@@ -1551,5 +1552,57 @@ mod tests {
             "silent fallback must close promptly after idle timeout, elapsed={:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn relay_client_clean_fin_streaming_dest_refreshes_post_eof_idle_without_truncation() {
+        let cancellation = CancellationToken::new();
+        let (session, mut client_peer, mut target_peer) =
+            fallback_session(cancellation, &[], Duration::from_millis(20));
+        // Short 180 ms idle timeout; target streams 4 chunks spaced 80 ms apart (~320 ms total).
+        let session = session.with_post_client_eof_drain_timeout(Duration::from_millis(180));
+        let relay = thread::spawn(move || session.relay());
+
+        let target_worker = thread::spawn(move || {
+            target_peer
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set target read timeout");
+            let mut req = Vec::new();
+            target_peer
+                .read_to_end(&mut req)
+                .expect("read client request and FIN");
+            assert_eq!(req, b"stream-after-fin");
+            for chunk in [b"part-1-", b"part-2-", b"part-3-", b"part-4!"] {
+                thread::sleep(Duration::from_millis(80));
+                target_peer
+                    .write_all(chunk)
+                    .expect("write streaming response chunk");
+            }
+            target_peer
+                .shutdown(Shutdown::Write)
+                .expect("target clean FIN");
+        });
+
+        client_peer
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set client read timeout");
+        client_peer
+            .write_all(b"stream-after-fin")
+            .expect("write client request");
+        client_peer
+            .shutdown(Shutdown::Write)
+            .expect("client clean FIN");
+        let mut resp = Vec::new();
+        client_peer
+            .read_to_end(&mut resp)
+            .expect("read full streamed response");
+        assert_eq!(resp, b"part-1-part-2-part-3-part-4!");
+
+        target_worker.join().expect("target worker joined");
+        let termination = relay
+            .join()
+            .expect("relay thread joined")
+            .expect("streaming half-close relay succeeds");
+        assert_eq!(termination, FallbackRelayTermination::EndOfStream);
     }
 }

@@ -292,6 +292,7 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
             counters.partial_writes += u64::from(written < count - committed);
             counters.committed_bytes += written as u64;
             if let Some(m) = monitor {
+                m.record_activity();
                 m.add_uplink_bytes(written as u64);
             }
             committed += written;
@@ -426,6 +427,7 @@ pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
             counters.partial_writes += u64::from(written < count - committed);
             counters.committed_bytes += written as u64;
             if let Some(m) = monitor {
+                m.record_activity();
                 m.add_downlink_bytes(written as u64);
             }
             committed += written;

@@ -174,17 +174,19 @@ impl AsyncPolicyMonitor {
                             Some(next_sleep.map_or(rem_dur, |cur: Duration| cur.min(rem_dur)));
                     }
                 };
-                check(
-                    self.last_activity_ns.load(Ordering::Acquire),
-                    timeouts.conn_idle,
-                );
+                let last_activity = self.last_activity_ns.load(Ordering::Acquire);
+                check(last_activity, timeouts.conn_idle);
                 let dl_eof = self.downlink_eof_ns.load(Ordering::Acquire);
                 if dl_eof != Self::EOF_NONE {
-                    check(dl_eof, timeouts.uplink_only);
+                    // Refreshing post-EOF idle budget: continuing uplink activity extends the
+                    // deadline while keeping the full window from the observed downlink EOF.
+                    check(dl_eof.max(last_activity), timeouts.uplink_only);
                 }
                 let ul_eof = self.uplink_eof_ns.load(Ordering::Acquire);
                 if ul_eof != Self::EOF_NONE {
-                    check(ul_eof, timeouts.downlink_only);
+                    // Refreshing post-EOF idle budget: continuing downlink activity extends the
+                    // deadline while keeping the full window from the observed uplink EOF.
+                    check(ul_eof.max(last_activity), timeouts.downlink_only);
                 }
             }
             if next_sleep.is_some_and(|d| d.is_zero()) {

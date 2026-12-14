@@ -195,9 +195,11 @@ where
     .await
 }
 
-/// Monotonic upper bound for draining `target -> client` after the fallback client
-/// sends TCP FIN (clean EOF), preventing silent/half-open-tolerant `dest` servers
-/// from pinning upstream sockets and listener permits indefinitely.
+/// Monotonic refreshing idle bound for draining `target -> client` after the
+/// fallback client sends TCP FIN (clean EOF). Each chunk forwarded from `target`
+/// toward `client` refreshes the timer so legitimate half-closed downloads are
+/// never truncated, while silent half-open `dest` servers are reclaimed after
+/// 3 seconds of inactivity.
 pub const FALLBACK_POST_CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Monotonic bidirectional idle timeout for unauthenticated REALITY `dest`
@@ -206,14 +208,22 @@ pub const FALLBACK_POST_CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs
 /// listener slots without deviating from mainstream HTTPS/H2 keep-alive lifespans.
 pub const FALLBACK_BIDIRECTIONAL_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Bounded grace window for issuing a clean TCP write-side `shutdown()` (FIN)
+/// when a REALITY fallback idle or post-EOF timer expires, avoiding abrupt RST
+/// drops while ensuring slow/unresponsive peers cannot stall teardown.
+pub const FALLBACK_TIMEOUT_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+
 struct FallbackIdleTracker {
+    started_at: tokio::time::Instant,
     last_activity: std::sync::Mutex<tokio::time::Instant>,
 }
 
 impl FallbackIdleTracker {
     fn new() -> Self {
+        let now = tokio::time::Instant::now();
         Self {
-            last_activity: std::sync::Mutex::new(tokio::time::Instant::now()),
+            started_at: now,
+            last_activity: std::sync::Mutex::new(now),
         }
     }
 
@@ -226,24 +236,37 @@ impl FallbackIdleTracker {
     }
 
     async fn wait_idle(&self, timeout: Duration) {
+        self.wait_idle_since(self.started_at, timeout).await;
+    }
+
+    async fn wait_idle_since(&self, floor: tokio::time::Instant, timeout: Duration) {
         loop {
-            let deadline = {
+            let anchor = {
                 let guard = self
                     .last_activity
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *guard + timeout
+                (*guard).max(floor)
             };
-            tokio::time::sleep_until(deadline).await;
-            let latest = *self
-                .last_activity
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tokio::time::sleep_until(anchor + timeout).await;
+            let latest = {
+                let guard = self
+                    .last_activity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (*guard).max(floor)
+            };
             if tokio::time::Instant::now() >= latest + timeout {
                 return;
             }
         }
     }
+}
+
+enum RealityFallbackExit {
+    Done(io::Result<AuthenticatedRelayTermination>),
+    PostClientEofTimeout,
+    BidirectionalIdleTimeout,
 }
 
 // One shared transfer body lets deterministic bounded endpoints exercise the
@@ -325,47 +348,93 @@ where
     let (target_reader, mut target_writer) = tokio::io::split(target);
     let mut target_reader = prefix.chain(target_reader);
     let idle = FallbackIdleTracker::new();
-    let transfer = async {
-        let c2t = copy_fallback_direction_with_limit(
-            &mut client_reader,
-            &mut target_writer,
-            observer,
-            false,
-            limits.upload,
-            Some(&idle),
-        );
-        let t2c = copy_fallback_direction_with_limit(
-            &mut target_reader,
-            &mut client_writer,
-            observer,
-            true,
-            limits.download,
-            Some(&idle),
-        );
-        tokio::pin!(c2t);
-        tokio::pin!(t2c);
-        tokio::select! {
-            c2t_res = &mut c2t => {
-                c2t_res?;
-                let deadline = tokio::time::Instant::now() + post_client_eof_drain_timeout;
-                if let Ok(t2c_res) = tokio::time::timeout_at(deadline, &mut t2c).await {
-                    t2c_res?;
+    let exit = {
+        let transfer = async {
+            let c2t = copy_fallback_direction_with_limit(
+                &mut client_reader,
+                &mut target_writer,
+                observer,
+                false,
+                limits.upload,
+                Some(&idle),
+            );
+            let t2c = copy_fallback_direction_with_limit(
+                &mut target_reader,
+                &mut client_writer,
+                observer,
+                true,
+                limits.download,
+                Some(&idle),
+            );
+            tokio::pin!(c2t);
+            tokio::pin!(t2c);
+            tokio::select! {
+                c2t_res = &mut c2t => {
+                    if let Err(err) = c2t_res {
+                        return RealityFallbackExit::Done(Err(err));
+                    }
+                    let client_eof_at = tokio::time::Instant::now();
+                    tokio::select! {
+                        biased;
+                        t2c_res = &mut t2c => {
+                            RealityFallbackExit::Done(
+                                t2c_res.map(|()| AuthenticatedRelayTermination::EndOfStream),
+                            )
+                        }
+                        () = idle.wait_idle_since(client_eof_at, post_client_eof_drain_timeout) => {
+                            RealityFallbackExit::PostClientEofTimeout
+                        }
+                    }
                 }
-                Ok(AuthenticatedRelayTermination::EndOfStream)
+                t2c_res = &mut t2c => {
+                    if let Err(err) = t2c_res {
+                        return RealityFallbackExit::Done(Err(err));
+                    }
+                    RealityFallbackExit::Done(
+                        c2t.await.map(|()| AuthenticatedRelayTermination::EndOfStream),
+                    )
+                }
             }
-            t2c_res = &mut t2c => {
-                t2c_res?;
-                c2t.await?;
-                Ok(AuthenticatedRelayTermination::EndOfStream)
+        };
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                RealityFallbackExit::Done(Ok(AuthenticatedRelayTermination::Cancelled))
+            }
+            outcome = transfer => outcome,
+            () = idle.wait_idle(bidirectional_idle_timeout) => {
+                RealityFallbackExit::BidirectionalIdleTimeout
             }
         }
     };
-    tokio::select! {
-        biased;
-        () = cancellation.cancelled() => Ok(AuthenticatedRelayTermination::Cancelled),
-        result = transfer => result,
-        () = idle.wait_idle(bidirectional_idle_timeout) => {
-            Ok(AuthenticatedRelayTermination::EndOfStream)
+
+    match exit {
+        RealityFallbackExit::Done(result) => result,
+        RealityFallbackExit::PostClientEofTimeout => {
+            // `c2t` already shut down `target_writer` on client EOF; issue a bounded
+            // TCP FIN toward the client so teardown closes cleanly instead of RST.
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => Ok(AuthenticatedRelayTermination::Cancelled),
+                outcome = tokio::time::timeout(
+                    FALLBACK_TIMEOUT_SHUTDOWN_GRACE,
+                    client_writer.shutdown(),
+                ) => match outcome {
+                    Ok(Ok(()) | Err(_)) | Err(_) => Ok(AuthenticatedRelayTermination::EndOfStream),
+                },
+            }
+        }
+        RealityFallbackExit::BidirectionalIdleTimeout => {
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => Ok(AuthenticatedRelayTermination::Cancelled),
+                outcome = tokio::time::timeout(FALLBACK_TIMEOUT_SHUTDOWN_GRACE, async {
+                    let (_client_res, _target_res) =
+                        tokio::join!(client_writer.shutdown(), target_writer.shutdown());
+                }) => match outcome {
+                    Ok(()) | Err(_) => Ok(AuthenticatedRelayTermination::EndOfStream),
+                },
+            }
         }
     }
 }

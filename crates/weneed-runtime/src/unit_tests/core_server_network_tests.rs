@@ -298,44 +298,72 @@ fn core_stop_cancels_configured_dns_and_late_answer_cannot_dial() {
 }
 
 #[test]
-fn core_reality_startup_uses_configured_dns_before_listener_bind() {
+fn core_reality_handshake_uses_configured_dns_after_listener_bind() {
     let mut dns = HeldDns::new();
-    let observation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let observation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind observation peer");
+    let observation_port = observation
+        .local_addr()
+        .expect("observation local_addr")
+        .port();
     let port = free_port();
     let mut value: serde_json::Value = serde_json::from_str(&reality_server_json(
         port,
-        observation.local_addr().unwrap(),
+        observation.local_addr().expect("observation local_addr"),
     ))
-    .unwrap();
-    value["inbound"][0]["security"]["settings"]["dest"] = serde_json::json!(format!(
-        "observation.a9.test:{}",
-        observation.local_addr().unwrap().port()
-    ));
+    .expect("parse reality_server_json");
+    value["inbound"][0]["security"]["settings"]["dest"] =
+        serde_json::json!(format!("observation.a9.test:{observation_port}"));
     value["dns"] = dns.config();
     let counting = CountingPolicy::new(None);
     let platform = counted_platform(&counting);
     let prepared = configured_server(&value, platform.clone());
     assert_eq!(platform.report(), PlatformNetworkReport::default());
-    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
-    let start = thread::spawn(move || prepared.start());
-    dns.wait_query("observation.a9.test");
-    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
-    dns.release();
-    let core = start.join().unwrap().unwrap();
+    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("port free before start"));
+
+    // REALITY target domain resolution is deferred until handshake so listener bind never blocks
+    // on startup DNS or leaks startup sockets.
+    let core = prepared
+        .start()
+        .expect("start REALITY core without startup DNS query");
     assert_eq!(
         core.listener_addrs(),
         &[SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
     );
-    let report = core.shutdown().unwrap();
+    assert!(
+        counting.purposes().is_empty(),
+        "expected no startup DNS or target sockets before handshake, got {:?}",
+        counting.purposes()
+    );
+    assert_no_target_connection(&observation);
+
+    let server_addr = core.listener_addrs()[0];
+    let client_thread = thread::spawn(move || super::reality_async_core::client(server_addr));
+    dns.wait_query("observation.a9.test");
+    assert_no_target_connection(&observation);
+    let observation_owner = observation_peer(observation);
+    dns.release();
+    let client_stream = client_thread.join().expect("REALITY client handshake");
+    drop(client_stream);
+    observation_owner.join().expect("observation peer join");
+
+    let report = core.shutdown().expect("shutdown REALITY core");
     assert!(report.cleanup_failures().is_empty(), "{report:?}");
-    assert_eq!(report.configured_network().unwrap().lookups_succeeded(), 1);
+    assert_eq!(
+        report
+            .configured_network()
+            .expect("configured DNS report")
+            .lookups_succeeded(),
+        1
+    );
     assert_eq!(
         counting.purposes(),
-        vec![PlatformNetworkPurpose::DnsClassicUdp]
+        vec![
+            PlatformNetworkPurpose::DnsClassicUdp,
+            PlatformNetworkPurpose::RealityTcp,
+        ]
     );
-    assert_eq!(report.platform().connects_started(), 0);
-    assert_no_target_connection(&observation);
-    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
+    assert_eq!(report.platform().connects_started(), 1);
+    drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("port released after shutdown"));
 }
 
 
