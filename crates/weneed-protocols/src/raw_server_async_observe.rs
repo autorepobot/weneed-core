@@ -632,11 +632,14 @@ impl RawServerAsyncObserver {
     }
 
     pub(crate) fn frontend_admitted(&self) {
-        self.connection_accepted();
+        // Publish admission in reverse of snapshot sampling order so a live
+        // snapshot never observes active > 0 before its matching handshake or
+        // task-started counter is visible.
         self.task_started();
-        self.0.active.increment();
-        self.0.handshakes.increment();
         self.0.session_tasks.increment();
+        self.0.handshakes.increment();
+        self.0.active.increment();
+        self.connection_accepted();
     }
 
     pub(crate) fn frontend_joined(&self, error: Option<&tokio::task::JoinError>) {
@@ -681,8 +684,8 @@ impl RawServerAsyncObserver {
     }
 
     pub fn handshake_failure(&self, failure: String) {
-        self.0.handshake_failures.fetch_add(1, Ordering::AcqRel);
         self.record_handshake_cause(failure);
+        self.0.handshake_failures.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn record_handshake_cause(&self, failure: String) {
@@ -702,7 +705,6 @@ impl RawServerAsyncObserver {
     }
 
     pub fn dispatch_failure(&self, failure: String) {
-        self.0.dispatch_failures.fetch_add(1, Ordering::AcqRel);
         Self::record_first(
             &mut self
                 .0
@@ -712,10 +714,10 @@ impl RawServerAsyncObserver {
                 .dispatch,
             failure,
         );
+        self.0.dispatch_failures.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn relay_failure(&self, failure: String) {
-        self.0.relay_failures.fetch_add(1, Ordering::AcqRel);
         Self::record_first(
             &mut self
                 .0
@@ -725,12 +727,14 @@ impl RawServerAsyncObserver {
                 .relay,
             failure,
         );
+        self.0.relay_failures.fetch_add(1, Ordering::AcqRel);
     }
 
     fn record_first(slot: &mut Option<Box<str>>, failure: String) {
         if slot.is_none() {
             let mut failure = failure;
-            failure.truncate(MAX_RECORDED_FAILURE_BYTES);
+            let limit = failure.floor_char_boundary(MAX_RECORDED_FAILURE_BYTES);
+            failure.truncate(limit);
             *slot = Some(failure.into_boxed_str());
         }
     }
@@ -836,25 +840,37 @@ impl RawServerAsyncObserver {
             }, |state| state.snapshot_values())
     }
 
-    fn snapshot_prelude(&self) -> SnapshotPrelude {
+    fn snapshot_locked_diagnostics(&self) -> SnapshotLockedDiagnostics {
         let state = &self.0;
-        let alpn = state
-            .alpn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let failures = state
-            .first_failures
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            alpn.first.clone(),
-            alpn.different,
+        let (first_negotiated_alpn, different_alpn_selections) = {
+            let alpn = state
+                .alpn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (alpn.first.clone(), alpn.different)
+        };
+        let first_failures = {
+            let failures = state
+                .first_failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 failures.handshake.clone(),
                 failures.dispatch.clone(),
                 failures.relay.clone(),
-            ),
-            self.bridge_snapshot_values(),
+            )
+        };
+        let reality = state
+            .reality
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(RealityServerAsyncObserver::snapshot);
+        (
+            first_negotiated_alpn,
+            different_alpn_selections,
+            first_failures,
+            reality,
         )
     }
 
@@ -865,8 +881,28 @@ impl RawServerAsyncObserver {
     #[must_use]
     pub fn snapshot(&self) -> RawServerAsyncSnapshot {
         let state = &self.0;
-        let (first_negotiated_alpn, different_alpn_selections, first_failures, bridge_values) =
-            self.snapshot_prelude();
+        // Sample lifecycle gauges and atomic counters BEFORE locked diagnostic
+        // and sub-observer snapshots so Acquire-Release transitivity preserves
+        // happens-before invariants (e.g., handshakes == 0 => reality started,
+        // failure counter > 0 => first failure recorded, !owner_alive => joined).
+        let listener_alive = state.listener_alive.load(Ordering::Acquire);
+        let owner_alive = state.owner_alive.load(Ordering::Acquire);
+        let runtime_alive = state.runtime_alive.load(Ordering::Acquire);
+        let worker_threads = usize::from(runtime_alive)
+            * crate::raw_server_async::RAW_SERVER_DRIVER_WORKERS;
+        let frontend_drain_timed_out = state.frontend_drain_timed_out.load(Ordering::Acquire);
+        let reserved_active = state.reserved_active.get();
+        let reserved_handshakes = state.reserved_handshakes.get();
+        let tasks_joined = state.tasks_joined.load(Ordering::Acquire);
+        let tasks_finished = state.tasks_finished.load(Ordering::Acquire);
+        let accepted = state.accepted.load(Ordering::Acquire);
+        let active = state.active.get();
+        let active_peak = state.active.get_peak();
+        let handshakes = state.handshakes.get();
+        let handshake_peak = state.handshakes.get_peak();
+        let session_tasks = state.session_tasks.get();
+        let session_task_peak = state.session_tasks.get_peak();
+        let tasks_started = state.tasks_started.load(Ordering::Acquire);
         let (
             bridge_queued,
             bridge_queue_peak,
@@ -878,7 +914,7 @@ impl RawServerAsyncObserver {
             bridge_dropped_replies,
             bridge_panics,
             bridge_worker_alive,
-        ) = bridge_values;
+        ) = self.bridge_snapshot_values();
         let raw_reads = state.raw_reads_pending.get();
         let raw_writes = state.raw_writes_pending.get();
         let raw_shutdowns = state.raw_shutdowns_pending.get();
@@ -901,12 +937,20 @@ impl RawServerAsyncObserver {
                 || (state.active_capacity, bridge_active, bridge_active_peak),
                 |bridge| bridge.inflight_snapshot(),
             );
-        let reality = state
-            .reality
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(RealityServerAsyncObserver::snapshot);
+        let handshake_failures = state.handshake_failures.load(Ordering::Acquire);
+        let handshakes_cancelled = state.handshakes_cancelled.load(Ordering::Acquire);
+        let dispatch_failures = state.dispatch_failures.load(Ordering::Acquire);
+        let sessions_started = state.sessions_started.load(Ordering::Acquire);
+        let sessions_completed = state.sessions_completed.load(Ordering::Acquire);
+        let sessions_blocked = state.sessions_blocked.load(Ordering::Acquire);
+        let sessions_cancelled = state.sessions_cancelled.load(Ordering::Acquire);
+        let relay_failures = state.relay_failures.load(Ordering::Acquire);
+        let tls_handshakes_completed = state.tls_handshakes_completed.load(Ordering::Acquire);
+        let tls13_handshakes = state.tls13_handshakes.load(Ordering::Acquire);
+        let tls_handshake_failures = state.tls_handshake_failures.load(Ordering::Acquire);
+        let tls_handshakes_cancelled = state.tls_handshakes_cancelled.load(Ordering::Acquire);
+        let (first_negotiated_alpn, different_alpn_selections, first_failures, reality) =
+            self.snapshot_locked_diagnostics();
         #[cfg(feature = "transport-ws")]
         let ws_retirement = state
             .ws_retirement
@@ -924,26 +968,25 @@ impl RawServerAsyncObserver {
         .map(|closure| closure.heap_bytes().1)
         .sum();
         RawServerAsyncSnapshot {
-            listener_alive: state.listener_alive.load(Ordering::Acquire),
-            owner_alive: state.owner_alive.load(Ordering::Acquire),
-            runtime_alive: state.runtime_alive.load(Ordering::Acquire),
-            worker_threads: usize::from(state.runtime_alive.load(Ordering::Acquire))
-                * crate::raw_server_async::RAW_SERVER_DRIVER_WORKERS,
-            frontend_drain_timed_out: state.frontend_drain_timed_out.load(Ordering::Acquire),
+            listener_alive,
+            owner_alive,
+            runtime_alive,
+            worker_threads,
+            frontend_drain_timed_out,
             active_capacity: state.active_capacity,
             handshake_capacity: state.handshake_capacity,
-            reserved_active: state.reserved_active.get(),
-            reserved_handshakes: state.reserved_handshakes.get(),
-            active: state.active.get(),
-            active_peak: state.active.get_peak(),
-            handshakes: state.handshakes.get(),
-            handshake_peak: state.handshakes.get_peak(),
-            accepted: state.accepted.load(Ordering::Acquire),
-            tasks_started: state.tasks_started.load(Ordering::Acquire),
-            tasks_finished: state.tasks_finished.load(Ordering::Acquire),
-            tasks_joined: state.tasks_joined.load(Ordering::Acquire),
-            session_tasks: state.session_tasks.get(),
-            session_task_peak: state.session_tasks.get_peak(),
+            reserved_active,
+            reserved_handshakes,
+            active,
+            active_peak,
+            handshakes,
+            handshake_peak,
+            accepted,
+            tasks_started,
+            tasks_finished,
+            tasks_joined,
+            session_tasks,
+            session_task_peak,
             raw_io,
             raw_io_peak,
             raw_reads_pending: raw_reads,
@@ -973,19 +1016,19 @@ impl RawServerAsyncObserver {
             bridge_dropped_replies,
             bridge_panics,
             bridge_worker_alive,
-            handshake_failures: state.handshake_failures.load(Ordering::Acquire),
-            handshakes_cancelled: state.handshakes_cancelled.load(Ordering::Acquire),
-            dispatch_failures: state.dispatch_failures.load(Ordering::Acquire),
-            sessions_started: state.sessions_started.load(Ordering::Acquire),
-            sessions_completed: state.sessions_completed.load(Ordering::Acquire),
-            sessions_blocked: state.sessions_blocked.load(Ordering::Acquire),
-            sessions_cancelled: state.sessions_cancelled.load(Ordering::Acquire),
-            relay_failures: state.relay_failures.load(Ordering::Acquire),
+            handshake_failures,
+            handshakes_cancelled,
+            dispatch_failures,
+            sessions_started,
+            sessions_completed,
+            sessions_blocked,
+            sessions_cancelled,
+            relay_failures,
             worker_panics: task_panics + bridge_panics,
-            tls_handshakes_completed: state.tls_handshakes_completed.load(Ordering::Acquire),
-            tls13_handshakes: state.tls13_handshakes.load(Ordering::Acquire),
-            tls_handshake_failures: state.tls_handshake_failures.load(Ordering::Acquire),
-            tls_handshakes_cancelled: state.tls_handshakes_cancelled.load(Ordering::Acquire),
+            tls_handshakes_completed,
+            tls13_handshakes,
+            tls_handshake_failures,
+            tls_handshakes_cancelled,
             first_negotiated_alpn,
             different_alpn_selections,
             vless_responses_flushed: state.vless_responses_flushed.load(Ordering::Acquire),
@@ -1110,12 +1153,12 @@ type BridgeSnapshotValues = (
     usize,
 );
 
-/// Locked ALPN/first-failure clones plus the bridge counters for one snapshot.
-type SnapshotPrelude = (
+/// Locked ALPN, first-failure, and Reality snapshots sampled after atomics.
+type SnapshotLockedDiagnostics = (
     Option<Box<[u8]>>,
     usize,
     (Option<Box<str>>, Option<Box<str>>, Option<Box<str>>),
-    BridgeSnapshotValues,
+    Option<RealityServerAsyncSnapshot>,
 );
 
 #[derive(Clone, Copy)]

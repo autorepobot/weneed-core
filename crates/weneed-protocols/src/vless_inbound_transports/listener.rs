@@ -375,8 +375,8 @@ where
                 crate::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             let outer_is_tls13 =
                 tls_stream.negotiated_protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
-            prepared.state.raw.tls_handshake_completed_with_version(outer_is_tls13);
             prepared.state.raw.record_alpn(alpn.as_deref());
+            prepared.state.raw.tls_handshake_completed_with_version(outer_is_tls13);
             let conn_sni = tls_stream
                 .requested_server_name()
                 .unwrap_or_default()
@@ -461,8 +461,10 @@ where
             };
             match outcome {
                 RealityAsyncHandshakeOutcome::Fallback(handoff) => {
-                    drop(handshake_guard);
+                    // Publish fallback_started before releasing the handshake
+                    // permit so snapshots observing handshakes == 0 always see it.
                     live.reality_observer.started(true);
+                    drop(handshake_guard);
                     match Box::pin(relay_fallback(handoff, &live.reality_observer)).await {
                         Ok(_) if cancellation.is_cancelled() => live.reality_observer.cancelled(true),
                         Ok(_) => live.reality_observer.completed(true),
@@ -472,11 +474,6 @@ where
                 }
                 RealityAsyncHandshakeOutcome::Authenticated(handoff) => {
                     let (mut tls_stream, _, proof, boundary) = handoff.into_parts();
-                    if prepared.is_pure_tcp {
-                        // The authenticated carrier has finished the outer handshake.
-                        // The session lease releases its semaphore only once.
-                        observer.observe(crate::socks_async_session::AsyncSocksSessionEvent::HandshakeFinished, Instant::now());
-                    }
                     let alpn = tls_stream.negotiated_server_alpn().map(<[u8]>::to_vec);
                     if validate_reality_transport_alpn(&prepared.transport, alpn.as_deref()).is_err()
                     {
@@ -497,6 +494,12 @@ where
                         .as_deref()
                         .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned());
                     live.reality_observer.started(false);
+                    if prepared.is_pure_tcp {
+                        // The authenticated carrier has finished the outer handshake
+                        // and published authenticated_started before releasing the permit.
+                        // The session lease releases its semaphore only once.
+                        observer.observe(crate::socks_async_session::AsyncSocksSessionEvent::HandshakeFinished, Instant::now());
+                    }
                     let result = dispatch_vless_carrier(
                         super::observation::ServerTlsIo {
                             stream: tls_stream,
@@ -516,6 +519,11 @@ where
                         handshake_guard,
                     )
                     .await;
+                    match &result {
+                        Ok(AsyncRawSocksSessionTermination::Cancelled) => live.reality_observer.cancelled(false),
+                        Ok(_) => live.reality_observer.completed(false),
+                        Err(error) => live.reality_observer.failed(false, &format!("{error:?}")),
+                    }
                     if prepared.is_pure_tcp {
                         use crate::raw_server_async_session::RawAsyncServerEof;
                         use crate::SocksHandshakeIoError;
@@ -538,11 +546,6 @@ where
                             }
                             _ => prepared.state.observe_result(&result),
                         }
-                    }
-                    match &result {
-                        Ok(AsyncRawSocksSessionTermination::Cancelled) => live.reality_observer.cancelled(false),
-                        Ok(_) => live.reality_observer.completed(false),
-                        Err(error) => live.reality_observer.failed(false, &format!("{error:?}")),
                     }
                     result
                 }

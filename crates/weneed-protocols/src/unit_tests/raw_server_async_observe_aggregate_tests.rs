@@ -196,3 +196,101 @@ fn aggregate_raw_io_adapter_drop_releases_all_overlapping_directions() {
     assert_eq!(after.raw_writes_pending, 0);
     assert_eq!(after.raw_shutdowns_pending, 0);
 }
+
+#[test]
+fn snapshot_preserves_happens_before_between_counters_and_diagnostics_under_concurrency() {
+    use super::RealityServerAsyncObserver;
+    use std::sync::Barrier;
+
+    // Exercise tight concurrent sampling across many fresh observers without
+    // wall-clock sleeps: any snapshot that observes a post-publish counter must
+    // also observe the diagnostic or Reality state published before it.
+    for _ in 0..1_000 {
+        let observer = RawServerAsyncObserver::new(2, 1);
+        let reality = RealityServerAsyncObserver::default();
+        observer.install_reality(reality.clone());
+
+        let start = Arc::new(Barrier::new(2));
+        let writer_observer = observer.clone();
+        let writer_reality = reality.clone();
+        let writer_start = Arc::clone(&start);
+
+        let writer = std::thread::spawn(move || {
+            writer_start.wait();
+            writer_observer.frontend_admitted();
+            writer_reality.started(false);
+            writer_observer.handshake_permit_released();
+            writer_observer.record_alpn(Some(b"h2"));
+            writer_observer.tls_handshake_completed_with_version(true);
+            writer_observer.handshake_failure("handshake timeout".to_owned());
+            writer_observer.dispatch_failure("dispatch rejected".to_owned());
+            writer_observer.relay_failure("relay reset".to_owned());
+            writer_reality.completed(false);
+            writer_observer.sessions_completed();
+        });
+
+        start.wait();
+        loop {
+            let snapshot = observer.snapshot();
+            let reality_snapshot = snapshot
+                .reality
+                .as_ref()
+                .expect("installed reality observer must be present in snapshot");
+            if snapshot.active == 1 && snapshot.handshakes == 0 {
+                assert_eq!(
+                    reality_snapshot.authenticated_started, 1,
+                    "handshakes == 0 must not be visible before authenticated_started == 1"
+                );
+            }
+            if snapshot.tls_handshakes_completed == 1 {
+                assert_eq!(
+                    snapshot.first_negotiated_alpn.as_deref(),
+                    Some(b"h2".as_slice()),
+                    "tls_handshakes_completed must not precede first_negotiated_alpn"
+                );
+            }
+            if snapshot.handshake_failures == 1 {
+                assert!(
+                    snapshot.first_handshake_failure.is_some(),
+                    "handshake_failures == 1 must not precede first_handshake_failure"
+                );
+            }
+            if snapshot.dispatch_failures == 1 {
+                assert!(
+                    snapshot.first_dispatch_failure.is_some(),
+                    "dispatch_failures == 1 must not precede first_dispatch_failure"
+                );
+            }
+            if snapshot.relay_failures == 1 {
+                assert!(
+                    snapshot.first_relay_failure.is_some(),
+                    "relay_failures == 1 must not precede first_relay_failure"
+                );
+            }
+            if snapshot.sessions_completed == 1 {
+                assert_eq!(
+                    reality_snapshot.authenticated_completed, 1,
+                    "sessions_completed == 1 must not precede authenticated_completed == 1"
+                );
+                break;
+            }
+            std::thread::yield_now();
+        }
+        writer.join().expect("writer thread must complete cleanly");
+    }
+}
+
+#[test]
+fn record_first_failure_truncates_safely_on_multibyte_utf8_boundary() {
+    let observer = RawServerAsyncObserver::new(2, 1);
+    let mut long_message = "a".repeat(super::MAX_RECORDED_FAILURE_BYTES - 1);
+    long_message.push_str("\u{2026}\u{2026}");
+    observer.handshake_failure(long_message);
+    let snapshot = observer.snapshot();
+    assert_eq!(snapshot.handshake_failures, 1);
+    let recorded = snapshot
+        .first_handshake_failure
+        .expect("handshake failure cause must be recorded");
+    assert!(recorded.len() <= super::MAX_RECORDED_FAILURE_BYTES);
+    assert_eq!(recorded.len(), super::MAX_RECORDED_FAILURE_BYTES - 1);
+}
