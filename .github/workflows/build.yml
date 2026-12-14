@@ -540,7 +540,37 @@ jobs:
           libc=musl
           if [[ "$MACHINE" == ARM ]]; then libc=musl_eabi; fi
           sdk="openwrt-sdk-$OPENWRT_VERSION-${SDK_TARGET//\//-}_gcc-14.3.0_$libc.Linux-x86_64.tar.zst"
-          curl -fsSL "$url/$sdk" | tar --zstd -xf - --strip-components=1
+          mirrors=(
+            "$url"
+            "https://ftp.halifax.rwth-aachen.de/openwrt-extended/releases/$OPENWRT_VERSION/targets/$SDK_TARGET"
+            "https://openwrt.tetaneutral.net/releases/$OPENWRT_VERSION/targets/$SDK_TARGET"
+            "https://mirrors.cicku.me/openwrt/releases/$OPENWRT_VERSION/targets/$SDK_TARGET"
+          )
+          sdk_tmp="$sdk.part"
+          downloaded=0
+          for mirror in "${mirrors[@]}"; do
+            echo "Trying OpenWrt SDK mirror: $mirror"
+            rm -f "$sdk_tmp"
+            if curl -fsSL \
+                --connect-timeout 10 \
+                --retry 1 \
+                --retry-delay 2 \
+                --retry-all-errors \
+                -o "$sdk_tmp" "$mirror/$sdk"; then
+              mv "$sdk_tmp" "$sdk"
+              downloaded=1
+              echo "Downloaded OpenWrt SDK from: $mirror"
+              break
+            fi
+            rm -f "$sdk_tmp"
+            echo "::warning::OpenWrt SDK download failed from $mirror; trying the next mirror"
+          done
+          if [[ "$downloaded" -ne 1 ]]; then
+            echo "::error::Failed to download OpenWrt SDK from all mirrors"
+            exit 1
+          fi
+          tar --zstd -xf "$sdk" --strip-components=1
+          rm -f "$sdk"
           ./scripts/feeds update packages
           curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh
           sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
