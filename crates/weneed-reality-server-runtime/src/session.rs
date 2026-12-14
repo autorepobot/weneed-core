@@ -1231,9 +1231,16 @@ mod tests {
     }
 
     fn tcp_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let runtime = listener.accept().unwrap().0;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test listener");
+        let peer = TcpStream::connect(listener.local_addr().expect("listener local addr"))
+            .expect("connect loopback test peer");
+        let runtime = listener.accept().expect("accept loopback test peer").0;
+        // Disable Nagle so macOS/BSD 100 ms delayed ACK never stalls small loopback test writes/FINs.
+        runtime
+            .set_nodelay(true)
+            .expect("disable Nagle on loopback runtime socket");
+        peer.set_nodelay(true)
+            .expect("disable Nagle on loopback peer socket");
         (runtime, peer)
     }
 
@@ -1559,8 +1566,10 @@ mod tests {
         let cancellation = CancellationToken::new();
         let (session, mut client_peer, mut target_peer) =
             fallback_session(cancellation, &[], Duration::from_millis(20));
-        // Short 180 ms idle timeout; target streams 4 chunks spaced 80 ms apart (~320 ms total).
-        let session = session.with_post_client_eof_drain_timeout(Duration::from_millis(180));
+        // 400 ms idle timeout; target streams 4 chunks spaced 150 ms apart (~600 ms total > 400 ms),
+        // leaving ample margin for CI runner scheduling and OS timer coalescing.
+        let session = session.with_post_client_eof_drain_timeout(Duration::from_millis(400));
+        let started = Instant::now();
         let relay = thread::spawn(move || session.relay());
 
         let target_worker = thread::spawn(move || {
@@ -1573,7 +1582,7 @@ mod tests {
                 .expect("read client request and FIN");
             assert_eq!(req, b"stream-after-fin");
             for chunk in [b"part-1-", b"part-2-", b"part-3-", b"part-4!"] {
-                thread::sleep(Duration::from_millis(80));
+                thread::sleep(Duration::from_millis(150));
                 target_peer
                     .write_all(chunk)
                     .expect("write streaming response chunk");
@@ -1584,7 +1593,7 @@ mod tests {
         });
 
         client_peer
-            .set_read_timeout(Some(Duration::from_secs(3)))
+            .set_read_timeout(Some(Duration::from_secs(4)))
             .expect("set client read timeout");
         client_peer
             .write_all(b"stream-after-fin")
@@ -1596,13 +1605,15 @@ mod tests {
         client_peer
             .read_to_end(&mut resp)
             .expect("read full streamed response");
-        assert_eq!(resp, b"part-1-part-2-part-3-part-4!");
-
+        let relay_result = relay.join().expect("relay thread joined");
+        assert_eq!(
+            resp,
+            b"part-1-part-2-part-3-part-4!",
+            "streaming half-close truncated: relay_result={relay_result:?}, elapsed={:?}",
+            started.elapsed()
+        );
         target_worker.join().expect("target worker joined");
-        let termination = relay
-            .join()
-            .expect("relay thread joined")
-            .expect("streaming half-close relay succeeds");
+        let termination = relay_result.expect("streaming half-close relay succeeds");
         assert_eq!(termination, FallbackRelayTermination::EndOfStream);
     }
 }

@@ -753,7 +753,7 @@ mod tests {
                 client_relay,
                 backend_relay,
                 &relay_cancel,
-                Duration::from_millis(180),
+                Duration::from_millis(400),
             )
             .await
         });
@@ -771,9 +771,9 @@ mod tests {
                 .await
                 .expect("backend reads request");
             assert_eq!(req, b"GET /stream HTTP/1.0\r\n\r\n");
-            // Stream 4 chunks spaced 80 ms apart (total ~320 ms > 180 ms idle timeout).
+            // Stream 4 chunks spaced 150 ms apart (total ~600 ms > 400 ms idle timeout).
             for chunk in [b"chunk-1-", b"chunk-2-", b"chunk-3-", b"chunk-4!"] {
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 backend_peer
                     .write_all(chunk)
                     .await
@@ -812,18 +812,18 @@ mod tests {
                 client_relay,
                 backend_relay,
                 &relay_cancel,
-                Duration::from_millis(200),
+                Duration::from_millis(350),
             )
             .await
         });
 
-        // Client takes longer than idle_timeout (260 ms > 200 ms) before sending FIN
+        // Client takes longer than idle_timeout (450 ms > 350 ms) before sending FIN
         // while backend has not sent any bytes yet.
         client_peer
             .write_all(b"POST /slow ")
             .await
             .expect("client writes first part");
-        tokio::time::sleep(Duration::from_millis(260)).await;
+        tokio::time::sleep(Duration::from_millis(450)).await;
         client_peer
             .write_all(b"done")
             .await
@@ -837,7 +837,7 @@ mod tests {
                 .await
                 .expect("backend reads full upload");
             assert_eq!(req, b"POST /slow done");
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
             backend_peer
                 .write_all(b"200 OK")
                 .await
@@ -1064,7 +1064,7 @@ mod tests {
                 InboundFallbackTimeouts {
                     bidirectional_idle: Some(Duration::from_secs(300)),
                     post_client_eof_idle: Duration::from_secs(30),
-                    post_backend_eof_idle: Some(Duration::from_millis(180)),
+                    post_backend_eof_idle: Some(Duration::from_millis(400)),
                     shutdown_grace: Duration::from_millis(500),
                 },
             )
@@ -1086,9 +1086,9 @@ mod tests {
         );
 
         let upload_task = tokio::spawn(async move {
-            // Stream 4 chunks spaced 80 ms apart (~320 ms total > 180 ms idle timeout).
+            // Stream 4 chunks spaced 150 ms apart (~600 ms total > 400 ms idle timeout).
             for chunk in [b"up-1-", b"up-2-", b"up-3-", b"up-4!"] {
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 client_peer
                     .write_all(chunk)
                     .await

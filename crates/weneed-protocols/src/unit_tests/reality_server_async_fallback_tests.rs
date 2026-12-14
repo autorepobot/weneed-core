@@ -424,7 +424,7 @@ async fn post_client_eof_streaming_target_refreshes_drain_idle_without_truncatio
             CancellationToken::new(),
             &relay_obs,
             RealityServerFallbackLimits::default(),
-            Duration::from_millis(180),
+            Duration::from_millis(400),
             Duration::from_secs(10),
         )
         .await
@@ -446,9 +446,9 @@ async fn post_client_eof_streaming_target_refreshes_drain_idle_without_truncatio
             .await
             .expect("target reads request and FIN");
         assert_eq!(req, b"GET /half-close HTTP/1.0\r\n\r\n");
-        // Stream 4 chunks spaced 80 ms apart (~320 ms > 180 ms post-EOF idle timeout).
+        // Stream 4 chunks spaced 150 ms apart (~600 ms > 400 ms post-EOF idle timeout).
         for chunk in [b"resp-1-", b"resp-2-", b"resp-3-", b"resp-4!"] {
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
             target_peer
                 .write_all(chunk)
                 .await
@@ -491,15 +491,15 @@ async fn active_traffic_refreshes_bidirectional_fallback_idle_timeout() {
             &relay_obs,
             RealityServerFallbackLimits::default(),
             Duration::from_secs(2),
-            Duration::from_millis(180),
+            Duration::from_millis(400),
         )
         .await
     });
 
-    // Send 4 round-trips spaced 80 ms apart (total ~320 ms > 180 ms idle timeout).
+    // Send 4 round-trips spaced 150 ms apart (total ~600 ms > 400 ms idle timeout).
     // Each byte transferred must refresh the bidirectional idle deadline.
     for round in 0..4u8 {
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         client_peer
             .write_all(&[round])
             .await
