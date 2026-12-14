@@ -240,6 +240,10 @@ fn replay(profile: ClientHelloProfile, record: &[u8], reality: bool) {
         .with_root_certificates(RootCertStore::empty())
         .with_no_client_auth()
         .with_client_hello_profile(profile);
+    // Both pinned Chrome133 fixtures were captured with AES-GCM first.
+    if profile == ClientHelloProfile::Chrome133 {
+        config.aes_hardware_override = Some(true);
+    }
     if reality {
         let server = PrivateKey::from_private_key(&X25519, &SERVER_PRIVATE).unwrap();
         let public: [u8; 32] = server
