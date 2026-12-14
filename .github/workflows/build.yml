@@ -600,7 +600,9 @@ jobs:
           include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
 
           CARGO_PKG_VARS += PATH="$(WENEED_RUST_BIN):$(HOME)/.cargo/bin:$(PATH)" RUSTC="$(WENEED_RUST_BIN)/rustc"
-          CARGO_PKG_VARS += BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(TOOLCHAIN_DIR) -isystem $(TOOLCHAIN_DIR)/include"
+          BINDGEN_CLANG_TARGET = $(patsubst riscv64gc-%,riscv64-%,$(RUSTC_TARGET_ARCH))
+          BINDGEN_CLANG_ARGS = --target=$(BINDGEN_CLANG_TARGET) $(if $(filter riscv64gc-%,$(RUSTC_TARGET_ARCH)),-march=rv64gc -mabi=lp64d) --sysroot=$(TOOLCHAIN_DIR) -isystem $(TOOLCHAIN_DIR)/include
+          CARGO_PKG_VARS += BINDGEN_EXTRA_CLANG_ARGS_$(subst -,_,$(RUSTC_TARGET_ARCH))="$(strip $(BINDGEN_CLANG_ARGS))"
 
           define Package/weneed-core
             SECTION:=net

@@ -74,7 +74,7 @@ fn verify_padding(body: &[u8]) -> Choice {
     for offset in whole * 8..candidates {
         let offset = u16::try_from(offset).expect("public padding offset <=255");
         let delta = i32::from(last) - i32::from(offset);
-        let required = ((!delta) >> 31).to_ne_bytes()[0];
+        let required = ((!delta) >> 31).to_le_bytes()[0];
         mismatch |= u64::from((body[body.len() - 1 - usize::from(offset)] ^ last) & required);
     }
     let fits = u16::try_from(candidates)
@@ -111,7 +111,7 @@ impl Key {
         for offset in 0..candidates {
             let offset = u16::try_from(offset).expect("public padding offset <=255");
             let delta = i32::from(last) - i32::from(offset);
-            let required = ((!delta) >> 31).to_ne_bytes()[0];
+            let required = ((!delta) >> 31).to_le_bytes()[0];
             mismatch |= (body[body.len() - 1 - usize::from(offset)] ^ last) & required;
         }
         let fits = u16::try_from(candidates)
@@ -870,7 +870,7 @@ mod padding_tests {
         for padding in 0..=255u8 {
             for offset in 0..=255u8 {
                 let delta = i32::from(padding) - i32::from(offset);
-                let required = ((!delta) >> 31).to_ne_bytes()[0];
+                let required = ((!delta) >> 31).to_le_bytes()[0];
                 let expected = if offset <= padding { 0xff } else { 0x00 };
                 assert_eq!(required, expected, "padding={padding} offset={offset}");
             }
@@ -917,7 +917,7 @@ mod padding8_tests {
                 for (lane, mask) in actual.into_iter().enumerate() {
                     let offset = u16::from(start) + u16::try_from(7 - lane).unwrap();
                     let delta = i32::from(last) - i32::from(offset);
-                    assert_eq!(mask, ((!delta) >> 31).to_ne_bytes()[0]);
+                    assert_eq!(mask, ((!delta) >> 31).to_le_bytes()[0]);
                 }
             }
         }
