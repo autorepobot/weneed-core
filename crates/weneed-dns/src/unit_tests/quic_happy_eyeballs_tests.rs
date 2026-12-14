@@ -86,10 +86,9 @@ enum MockEndpointBehavior {
         entered: Arc<Notify>,
         released: Arc<Notify>,
     },
-    DelayThenConnect {
-        delay: Duration,
+    WaitThenConnect {
+        wait_for: Arc<Notify>,
         live_addr: SocketAddr,
-        entered: Option<Arc<Notify>>,
     },
     HoldBudgetThenFail {
         wait_for: Arc<Notify>,
@@ -195,18 +194,14 @@ impl DnsQuicClient for BudgetedMockDoqClient {
                     dial.cancel.cancelled().await;
                     return Err(DnsQuicFailure::Cancelled);
                 }
-                MockEndpointBehavior::DelayThenConnect {
-                    delay,
+                MockEndpointBehavior::WaitThenConnect {
+                    wait_for,
                     live_addr,
-                    entered,
                 } => {
-                    if let Some(notify) = entered {
-                        notify.notify_waiters();
-                    }
                     tokio::select! {
                         biased;
                         () = dial.cancel.cancelled() => return Err(DnsQuicFailure::Cancelled),
-                        () = tokio::time::sleep(delay) => live_addr,
+                        () = wait_for.notified() => live_addr,
                     }
                 }
                 MockEndpointBehavior::HoldBudgetThenFail { wait_for, failure } => {
@@ -630,15 +625,16 @@ async fn doq_happy_eyeballs_memory_limit_degrades_to_serial_and_lets_primary_suc
     let ep1: SocketAddr = "198.51.100.20:853".parse().expect("ep1");
     let ep2: SocketAddr = "[2001:db8::21]:853".parse().expect("ep2");
 
-    // Budget fits exactly ONE QUIC connection.
+    // Budget fits exactly ONE QUIC connection. Hold ep0 causally until ep1's staggered probe
+    // hits QuicMemoryLimit and degrades concurrency to serial, then let ep0 complete and win.
     let budget = QuicMemoryBudget::new(QUIC_CONN_COST);
+    let release_primary = Arc::new(Notify::new());
     let mut behaviors = HashMap::new();
     behaviors.insert(
         ep0,
-        MockEndpointBehavior::DelayThenConnect {
-            delay: Duration::from_millis(500),
+        MockEndpointBehavior::WaitThenConnect {
+            wait_for: Arc::clone(&release_primary),
             live_addr,
-            entered: None,
         },
     );
     behaviors.insert(ep1, MockEndpointBehavior::ConnectNow(live_addr));
@@ -648,6 +644,11 @@ async fn doq_happy_eyeballs_memory_limit_degrades_to_serial_and_lets_primary_suc
         cli_ep.clone(),
         behaviors,
     ));
+    let limit_notify = Arc::clone(&mock.staggered_limit_notify);
+    let release_task = tokio::spawn(async move {
+        limit_notify.notified().await;
+        release_primary.notify_waiters();
+    });
     let default_srv = parse_native_dns_server(&json!({
         "tag": "r0",
         "type": "quic",
@@ -671,6 +672,7 @@ async fn doq_happy_eyeballs_memory_limit_degrades_to_serial_and_lets_primary_suc
     .await
     .expect("DoQ serial degradation primary-win test timed out");
 
+    let _release_join = release_task.await;
     assert_eq!(outcome.result, Ok(vec![IpAddr::V4(answer_ip)]));
     assert_eq!(mock.staggered_limit_hits.load(Ordering::Acquire), 1);
     assert_eq!(budget.snapshot().rejected_total, 0);

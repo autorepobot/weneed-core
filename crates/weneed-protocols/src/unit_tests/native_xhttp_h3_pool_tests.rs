@@ -662,7 +662,7 @@ fn prepare_split_h3_plans(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn xhttp_h3_happy_eyeballs_main_and_split_download_fail_over_from_blackhole() {
     use crate::vless_quic::client::{Dial, DialCandidate};
-    use tokio::io::AsyncWriteExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     // Use independent upload and split-download H3 servers so both legs accept concurrently
     // and independently race past their own blackholed primary candidates.
@@ -742,6 +742,19 @@ async fn xhttp_h3_happy_eyeballs_main_and_split_download_fail_over_from_blackhol
         .await
         .expect("write payload over xhttp-h3");
     io.shutdown().await.expect("finish xhttp-h3 upload");
+    // Drain the split GET download response to EOF before dropping `io` so dropping the
+    // download reader cannot send HTTP/3 STOP_SENDING(0x0) while `download_server` is still
+    // flushing its 200 OK response headers/FIN.
+    let mut downloaded = Vec::new();
+    tokio::time::timeout(STEP_TIMEOUT, io.read_to_end(&mut downloaded))
+        .await
+        .expect("xhttp-h3 split download response drain timed out")
+        .expect("read xhttp-h3 split download response to EOF");
+    assert!(
+        downloaded.is_empty(),
+        "expected empty 200 OK split download response body, got {} bytes",
+        downloaded.len()
+    );
     drop(io);
 
     // Every failed blackhole attempt's reservation must be released; shutdown drains to 0.
