@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 use weneed_config_adapter::{LegacyHttpPlan, LegacyHttpVersions};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_reality_server_runtime::{
-    AuthenticatedRelayTermination, DeadlineError, RealityServerRuntime, RuntimeError,
+    DeadlineError, RealityServerRuntime, RuntimeError,
 };
 use weneed_routing_core::{AddressSelector, Dialer, Resolver};
 
@@ -342,21 +342,12 @@ pub async fn run<R, D, S>(
                     .await;
                 }
                 RealityAsyncHandshakeOutcome::Fallback(handoff) => {
-                    permits.release_handshake();
-                    reality.started(true);
-                    match Box::pin(crate::reality_server_async_session::relay_fallback(
-                        handoff, &reality,
+                    Box::pin(crate::reality_server_async_session::run_observed_fallback_relay(
+                        handoff,
+                        &reality,
+                        || permits.release_handshake(),
                     ))
-                    .await
-                    {
-                        Ok(AuthenticatedRelayTermination::EndOfStream) => {
-                            reality.completed(true);
-                        }
-                        Ok(AuthenticatedRelayTermination::Cancelled) => {
-                            reality.cancelled(true);
-                        }
-                        Err(error) => reality.failed(true, &error.to_string()),
-                    }
+                    .await;
                 }
             }
         }

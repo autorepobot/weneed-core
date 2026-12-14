@@ -174,10 +174,12 @@ pub async fn run<R, D, S>(
                     (Box::new(stream), Some(boundary))
                 }
                 RealityAsyncHandshakeOutcome::Fallback(handoff) => {
-                    permits.release_handshake();
-                    let _ =
-                        crate::reality_server_async_session::relay_fallback(handoff, &reality)
-                            .await;
+                    Box::pin(crate::reality_server_async_session::run_observed_fallback_relay(
+                        handoff,
+                        &reality,
+                        || permits.release_handshake(),
+                    ))
+                    .await;
                     return;
                 }
             }

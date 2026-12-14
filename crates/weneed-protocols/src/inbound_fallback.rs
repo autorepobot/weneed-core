@@ -33,6 +33,159 @@ use crate::{PlatformNetworkPurpose, TcpDispatchError};
 
 const MAX_HTTP_SNIFF_BYTES: usize = 4096;
 
+/// Monotonic idle timeout for draining `upstream -> client` after the client
+/// sends clean TCP FIN (half-closes its write direction). Each chunk read from
+/// or written toward the client refreshes the timer, so legitimate large
+/// streaming responses after client `SHUT_WR` are never truncated while silent
+/// half-open backends are reclaimed after 30 seconds of inactivity.
+pub const INBOUND_FALLBACK_POST_CLIENT_EOF_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn copy_fallback_half<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    last_activity: Option<&std::sync::Mutex<tokio::time::Instant>>,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0_u8; 16 * 1024];
+    let mut batches = 0_u8;
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            writer.flush().await?;
+            writer.shutdown().await?;
+            return Ok(());
+        }
+        if let Some(tracker) = last_activity {
+            let mut guard = tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = tokio::time::Instant::now();
+        }
+        let mut offset = 0;
+        while offset < read {
+            let slice = buffer.get(offset..read).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "fallback write slice out of bounds")
+            })?;
+            let written = writer.write(slice).await?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            if let Some(tracker) = last_activity {
+                let mut guard = tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = tokio::time::Instant::now();
+            }
+            offset += written;
+        }
+        writer.flush().await?;
+        batches = batches.wrapping_add(1);
+        if batches == 16 {
+            batches = 0;
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+async fn wait_backend_idle_after_client_eof(
+    last_activity: &std::sync::Mutex<tokio::time::Instant>,
+    client_eof_at: tokio::time::Instant,
+    idle_timeout: Duration,
+) {
+    loop {
+        let anchor = {
+            let guard = last_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (*guard).max(client_eof_at)
+        };
+        tokio::time::sleep_until(anchor + idle_timeout).await;
+        let latest = {
+            let guard = last_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (*guard).max(client_eof_at)
+        };
+        if tokio::time::Instant::now() >= latest + idle_timeout {
+            return;
+        }
+    }
+}
+
+async fn relay_inbound_fallback_bidirectional<C, U>(
+    client: C,
+    upstream: U,
+    cancellation: &CancellationToken,
+) -> AsyncRawSocksSessionTermination
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    relay_inbound_fallback_bidirectional_with_timeout(
+        client,
+        upstream,
+        cancellation,
+        INBOUND_FALLBACK_POST_CLIENT_EOF_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+async fn relay_inbound_fallback_bidirectional_with_timeout<C, U>(
+    client: C,
+    upstream: U,
+    cancellation: &CancellationToken,
+    post_client_eof_backend_idle_timeout: Duration,
+) -> AsyncRawSocksSessionTermination
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut client_reader, mut client_writer) = tokio::io::split(client);
+    let (mut upstream_reader, mut upstream_writer) = tokio::io::split(upstream);
+    let backend_last_activity = std::sync::Mutex::new(tokio::time::Instant::now());
+
+    let transfer = async {
+        let c2u = copy_fallback_half(&mut client_reader, &mut upstream_writer, None);
+        let u2c = copy_fallback_half(
+            &mut upstream_reader,
+            &mut client_writer,
+            Some(&backend_last_activity),
+        );
+        tokio::pin!(c2u);
+        tokio::pin!(u2c);
+        tokio::select! {
+            c2u_res = &mut c2u => {
+                c2u_res?;
+                let client_eof_at = tokio::time::Instant::now();
+                tokio::select! {
+                    biased;
+                    u2c_res = &mut u2c => u2c_res,
+                    () = wait_backend_idle_after_client_eof(
+                        &backend_last_activity,
+                        client_eof_at,
+                        post_client_eof_backend_idle_timeout,
+                    ) => Ok(()),
+                }
+            }
+            u2c_res = &mut u2c => {
+                u2c_res?;
+                c2u.await
+            }
+        }
+    };
+
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => AsyncRawSocksSessionTermination::Cancelled,
+        result = transfer => match result {
+            Ok(()) | Err(_) => AsyncRawSocksSessionTermination::DirectionsClosed,
+        },
+    }
+}
+
 #[must_use]
 pub fn looks_like_http1_prefix(buf: &[u8]) -> bool {
     const METHODS: &[&[u8]] = &[
@@ -249,19 +402,11 @@ async fn handle_inbound_fallback_dyn(
                 return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
             }
 
-            tokio::select! {
-                biased;
-                () = cancellation.cancelled() => {
-                    drop(reservation);
-                    drop(lease);
-                    Ok(AsyncRawSocksSessionTermination::Cancelled)
-                }
-                _ = tokio::io::copy_bidirectional(&mut io, &mut upstream) => {
-                    drop(reservation);
-                    drop(lease);
-                    Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
-                }
-            }
+            let termination =
+                relay_inbound_fallback_bidirectional(io, upstream, cancellation).await;
+            drop(reservation);
+            drop(lease);
+            Ok(termination)
         }
         AnyTlsFallbackDest::Unix(path) => {
             #[cfg(not(unix))]
@@ -321,14 +466,216 @@ async fn handle_inbound_fallback_dyn(
                 {
                     return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
                 }
-                tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => Ok(AsyncRawSocksSessionTermination::Cancelled),
-                    _ = tokio::io::copy_bidirectional(&mut io, &mut upstream) => {
-                        Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
-                    }
-                }
+                Ok(relay_inbound_fallback_bidirectional(io, upstream, cancellation).await)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn post_client_eof_silent_backend_reclaims_after_idle_timeout() {
+        let (mut client_peer, client_relay) = tokio::io::duplex(4096);
+        let (mut backend_peer, backend_relay) = tokio::io::duplex(4096);
+        let cancellation = CancellationToken::new();
+
+        let relay_cancel = cancellation.clone();
+        let relay = tokio::spawn(async move {
+            relay_inbound_fallback_bidirectional_with_timeout(
+                client_relay,
+                backend_relay,
+                &relay_cancel,
+                Duration::from_millis(120),
+            )
+            .await
+        });
+
+        client_peer
+            .write_all(b"GET / HTTP/1.0\r\n\r\n")
+            .await
+            .expect("client writes request");
+        client_peer.shutdown().await.expect("client sends clean FIN");
+
+        let mut req = Vec::new();
+        backend_peer
+            .read_to_end(&mut req)
+            .await
+            .expect("backend receives request and client FIN");
+        assert_eq!(req, b"GET / HTTP/1.0\r\n\r\n");
+
+        // Backend intentionally stays silent and keeps its write half open.
+        let started = Instant::now();
+        let termination = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("post-FIN backend idle timeout must reclaim silent backend")
+            .expect("relay task joins");
+        assert_eq!(termination, AsyncRawSocksSessionTermination::DirectionsClosed);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "silent backend took too long to reclaim: {:?}",
+            started.elapsed()
+        );
+        drop(backend_peer);
+    }
+
+    #[tokio::test]
+    async fn post_client_eof_streaming_backend_refreshes_idle_timeout_without_truncation() {
+        let (mut client_peer, client_relay) = tokio::io::duplex(4096);
+        let (mut backend_peer, backend_relay) = tokio::io::duplex(4096);
+        let cancellation = CancellationToken::new();
+
+        let relay_cancel = cancellation.clone();
+        let relay = tokio::spawn(async move {
+            relay_inbound_fallback_bidirectional_with_timeout(
+                client_relay,
+                backend_relay,
+                &relay_cancel,
+                Duration::from_millis(180),
+            )
+            .await
+        });
+
+        client_peer
+            .write_all(b"GET /stream HTTP/1.0\r\n\r\n")
+            .await
+            .expect("client writes request");
+        client_peer.shutdown().await.expect("client sends clean FIN");
+
+        let backend_task = tokio::spawn(async move {
+            let mut req = Vec::new();
+            backend_peer
+                .read_to_end(&mut req)
+                .await
+                .expect("backend reads request");
+            assert_eq!(req, b"GET /stream HTTP/1.0\r\n\r\n");
+            // Stream 4 chunks spaced 80 ms apart (total ~320 ms > 180 ms idle timeout).
+            for chunk in [b"chunk-1-", b"chunk-2-", b"chunk-3-", b"chunk-4!"] {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                backend_peer
+                    .write_all(chunk)
+                    .await
+                    .expect("backend writes streaming chunk");
+            }
+            backend_peer
+                .shutdown()
+                .await
+                .expect("backend sends clean FIN");
+        });
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), client_peer.read_to_end(&mut received))
+            .await
+            .expect("client receives full streamed response")
+            .expect("client read succeeds");
+        assert_eq!(received, b"chunk-1-chunk-2-chunk-3-chunk-4!");
+
+        backend_task.await.expect("backend task joins");
+        let termination = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay finishes cleanly")
+            .expect("relay task joins");
+        assert_eq!(termination, AsyncRawSocksSessionTermination::DirectionsClosed);
+    }
+
+    #[tokio::test]
+    async fn post_client_eof_gives_full_idle_window_even_after_slow_client_upload() {
+        let (mut client_peer, client_relay) = tokio::io::duplex(4096);
+        let (mut backend_peer, backend_relay) = tokio::io::duplex(4096);
+        let cancellation = CancellationToken::new();
+
+        let relay_cancel = cancellation.clone();
+        let relay = tokio::spawn(async move {
+            relay_inbound_fallback_bidirectional_with_timeout(
+                client_relay,
+                backend_relay,
+                &relay_cancel,
+                Duration::from_millis(200),
+            )
+            .await
+        });
+
+        // Client takes longer than idle_timeout (260 ms > 200 ms) before sending FIN
+        // while backend has not sent any bytes yet.
+        client_peer
+            .write_all(b"POST /slow ")
+            .await
+            .expect("client writes first part");
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        client_peer
+            .write_all(b"done")
+            .await
+            .expect("client writes second part");
+        client_peer.shutdown().await.expect("client sends FIN");
+
+        let backend_task = tokio::spawn(async move {
+            let mut req = Vec::new();
+            backend_peer
+                .read_to_end(&mut req)
+                .await
+                .expect("backend reads full upload");
+            assert_eq!(req, b"POST /slow done");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            backend_peer
+                .write_all(b"200 OK")
+                .await
+                .expect("backend writes reply");
+            backend_peer.shutdown().await.expect("backend closes");
+        });
+
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), client_peer.read_to_end(&mut reply))
+            .await
+            .expect("client receives reply")
+            .expect("client read succeeds");
+        assert_eq!(reply, b"200 OK");
+
+        backend_task.await.expect("backend joins");
+        let termination = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay finishes")
+            .expect("relay joins");
+        assert_eq!(termination, AsyncRawSocksSessionTermination::DirectionsClosed);
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_inbound_fallback_post_fin_drain_immediately() {
+        let (mut client_peer, client_relay) = tokio::io::duplex(4096);
+        let (mut backend_peer, backend_relay) = tokio::io::duplex(4096);
+        let cancellation = CancellationToken::new();
+
+        let relay_cancel = cancellation.clone();
+        let relay = tokio::spawn(async move {
+            relay_inbound_fallback_bidirectional_with_timeout(
+                client_relay,
+                backend_relay,
+                &relay_cancel,
+                Duration::from_secs(30),
+            )
+            .await
+        });
+
+        client_peer
+            .write_all(b"GET /cancel HTTP/1.0\r\n\r\n")
+            .await
+            .expect("client writes request");
+        client_peer.shutdown().await.expect("client sends FIN");
+        let mut req = Vec::new();
+        backend_peer
+            .read_to_end(&mut req)
+            .await
+            .expect("backend sees FIN");
+
+        let started = Instant::now();
+        cancellation.cancel();
+        let termination = tokio::time::timeout(Duration::from_secs(1), relay)
+            .await
+            .expect("cancellation must interrupt post-FIN drain immediately")
+            .expect("relay task joins");
+        assert_eq!(termination, AsyncRawSocksSessionTermination::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(backend_peer);
     }
 }

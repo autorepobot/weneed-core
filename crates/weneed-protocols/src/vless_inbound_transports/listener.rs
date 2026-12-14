@@ -33,7 +33,7 @@ use crate::reality_server_async_cpu::RealityCpuOwner;
 use crate::reality_server_async_handshake::{
     RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix,
 };
-use crate::reality_server_async_session::relay_fallback;
+use crate::reality_server_async_session::run_observed_fallback_relay;
 use crate::sni_router::{HandshakeDropGuard, SniRouterServices};
 use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionObserver};
 use crate::socks_raw_async_session::{
@@ -448,6 +448,7 @@ where
                 prepared.state.raw.clone(),
                 live.reality_observer.buffers(),
             )
+            .with_reality_observer(live.reality_observer.clone())
             .with_target_endpoint(live.target_endpoint.clone())
             .with_proxy_endpoints(Some((verified_client, route_local)))
             .with_vision_flow_override(has_vision_users);
@@ -485,13 +486,12 @@ where
                 RealityAsyncHandshakeOutcome::Fallback(handoff) => {
                     // Publish fallback_started before releasing the handshake
                     // permit so snapshots observing handshakes == 0 always see it.
-                    live.reality_observer.started(true);
-                    drop(handshake_guard);
-                    match Box::pin(relay_fallback(handoff, &live.reality_observer)).await {
-                        Ok(_) if cancellation.is_cancelled() => live.reality_observer.cancelled(true),
-                        Ok(_) => live.reality_observer.completed(true),
-                        Err(error) => live.reality_observer.failed(true, &error.to_string()),
-                    }
+                    Box::pin(run_observed_fallback_relay(
+                        handoff,
+                        &live.reality_observer,
+                        || drop(handshake_guard),
+                    ))
+                    .await;
                     Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
                 }
                 RealityAsyncHandshakeOutcome::Authenticated(handoff) => {

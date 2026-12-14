@@ -572,6 +572,15 @@ impl RawServerAsyncObserver {
         *slot = Some(observer);
     }
 
+    #[must_use]
+    pub fn reality_observer(&self) -> Option<RealityServerAsyncObserver> {
+        self.0
+            .reality
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn listener_alive(&self, alive: bool) {
         self.0.listener_alive.store(alive, Ordering::Release);
     }

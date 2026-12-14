@@ -7,6 +7,7 @@
 use crate::SocketTransport;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
 type SocketKey = [u8; 8];
 type Holders = BTreeMap<u32, u32>;
@@ -116,6 +117,7 @@ pub(crate) struct SnapshotInfo {
 pub(crate) struct LookupInfo {
     first: SnapshotInfo,
     recheck: Option<SnapshotInfo>,
+    recheck_attempts: usize,
 }
 
 fn pcb_address(inp: &[u8], v4_offset: usize, port: usize, v4: bool) -> Option<SocketAddr> {
@@ -251,11 +253,40 @@ fn snapshot(
     Some((key, holders))
 }
 
+/// Bounded recheck backoffs used only when a socket momentarily has multiple
+/// holders (e.g., a short-lived `fork()` + `FD_CLOEXEC` helper such as
+/// `/sbin/route` during host network probing). Total sleep is at most 30 ms.
+const RECHECK_BACKOFFS: [Option<Duration>; 6] = [
+    None,
+    Some(Duration::from_millis(1)),
+    Some(Duration::from_millis(2)),
+    Some(Duration::from_millis(4)),
+    Some(Duration::from_millis(8)),
+    Some(Duration::from_millis(15)),
+];
+
+fn pause_for_recheck(backoff: Option<Duration>) {
+    match backoff {
+        None => std::thread::yield_now(),
+        Some(delay) => std::thread::sleep(delay),
+    }
+}
+
 pub(crate) fn resolve(
+    layout: Layout,
+    query: Query,
+    read: impl FnMut(&str) -> Option<Vec<u8>>,
+    info: &mut LookupInfo,
+) -> Option<Identity> {
+    resolve_with_pause(layout, query, read, info, pause_for_recheck)
+}
+
+fn resolve_with_pause(
     layout: Layout,
     query: Query,
     mut read: impl FnMut(&str) -> Option<Vec<u8>>,
     info: &mut LookupInfo,
+    mut pause: impl FnMut(Option<Duration>),
 ) -> Option<Identity> {
     let (key, first) = snapshot(layout, query, &mut read, &mut info.first)?;
     let (&pid, &uid) = first.first_key_value()?;
@@ -266,27 +297,47 @@ pub(crate) fn resolve(
         });
     }
 
-    // Forked processes may still hold close-on-exec descriptors. Give a
-    // runnable child one chance to progress without sleeping on the caller.
-    std::thread::yield_now();
-    let again = info.recheck.insert(SnapshotInfo::default());
-    let (current_key, current) = snapshot(layout, query, &mut read, again)?;
-    if key != current_key || info.first.rank != again.rank {
-        return None;
+    // Forked processes may momentarily inherit close-on-exec descriptors until
+    // `execve` completes (or back-to-back child spawns overlap). Retry with
+    // short bounded backoffs so transient children clear without guessing PIDs
+    // when sharing is genuinely persistent.
+    let mut last_current: Option<Holders> = None;
+    for backoff in RECHECK_BACKOFFS {
+        pause(backoff);
+        info.recheck_attempts += 1;
+        let again = info.recheck.insert(SnapshotInfo::default());
+        let (current_key, current) = snapshot(layout, query, &mut read, again)?;
+        if key != current_key || info.first.rank != again.rank {
+            return None;
+        }
+        let (&pid, &uid) = current.first_key_value()?;
+        if current.len() == 1 {
+            // A sole surviving holder must be the same PID and UID seen in the
+            // initial snapshot.
+            return (first.get(&pid) == Some(&uid)).then_some(Identity {
+                pid: Some(pid),
+                uid,
+            });
+        }
+        // If zero holders from the initial snapshot survive with their original
+        // UID, ownership was replaced rather than transiently shared.
+        if !current.iter().any(|(p, u)| first.get(p) == Some(u)) {
+            return None;
+        }
+        last_current = Some(current);
     }
-    // A sole surviving holder must be the same PID and UID in both samples.
-    // Persistent sharing proves at most a common UID, never a process name.
-    let (&pid, &uid) = current.first_key_value()?;
+
+    // Persistent sharing across all bounded rechecks proves at most a common
+    // UID, never a single process identity.
+    let current = last_current?;
+    let (&_pid, &uid) = current.first_key_value()?;
     if current
         .iter()
         .any(|(p, u)| *u != uid || first.get(p) != Some(u))
     {
         return None;
     }
-    Some(Identity {
-        pid: (current.len() == 1).then_some(pid),
-        uid,
-    })
+    Some(Identity { pid: None, uid })
 }
 
 #[cfg(test)]

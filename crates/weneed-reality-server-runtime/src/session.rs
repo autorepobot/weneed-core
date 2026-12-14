@@ -4,11 +4,10 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use weneed_reality_server_flight::{CancellationToken, FallbackTargetFlight};
 use rustls::{ServerConnection, Stream, StreamOwned};
@@ -431,6 +430,12 @@ impl Write for CancellationAwareAuthenticatedSession {
 /// from pinning upstream sockets and listener permits indefinitely.
 pub const FALLBACK_POST_CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Monotonic bidirectional idle timeout for unauthenticated REALITY `dest`
+/// fallback relays. Any byte transferred in either direction refreshes the timer;
+/// completely silent connections are closed after 120 seconds to reclaim active
+/// listener slots without deviating from mainstream HTTPS/H2 keep-alive lifespans.
+pub const FALLBACK_BIDIRECTIONAL_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub struct FallbackSession {
     pub(crate) target_to_client: FallbackTargetFlight<TcpStream>,
     pub(crate) client_reader: TcpStream,
@@ -439,6 +444,7 @@ pub struct FallbackSession {
     pub(crate) cancellation: CancellationToken,
     pub(crate) cancellation_poll: Duration,
     pub(crate) post_client_eof_drain_timeout: Duration,
+    pub(crate) bidirectional_idle_timeout: Duration,
     pub(crate) target_reservation: Option<Box<dyn Send + Sync>>,
 }
 
@@ -517,6 +523,7 @@ impl FallbackSession {
             cancellation,
             cancellation_poll,
             post_client_eof_drain_timeout: FALLBACK_POST_CLIENT_EOF_DRAIN_TIMEOUT,
+            bidirectional_idle_timeout: FALLBACK_BIDIRECTIONAL_IDLE_TIMEOUT,
             target_reservation: None,
         })
     }
@@ -524,6 +531,12 @@ impl FallbackSession {
     #[must_use]
     pub const fn with_post_client_eof_drain_timeout(mut self, timeout: Duration) -> Self {
         self.post_client_eof_drain_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_bidirectional_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.bidirectional_idle_timeout = timeout;
         self
     }
 
@@ -559,6 +572,7 @@ impl FallbackSession {
             cancellation,
             cancellation_poll,
             post_client_eof_drain_timeout,
+            bidirectional_idle_timeout,
         } = self;
 
         configure_relay_timeouts(
@@ -578,12 +592,14 @@ impl FallbackSession {
                 RuntimeError::io("cloning fallback target control socket", error)
             })?);
         let stopped = Arc::new(AtomicBool::new(false));
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
 
         let shared = RelaySharedControl {
             cancellation,
             stopped,
             client_control,
             target_control,
+            last_activity,
         };
 
         thread::scope(|scope| {
@@ -611,36 +627,60 @@ impl FallbackSession {
                 return Err(error);
             }
 
-            let first = receive_direction_result(&receiver)?;
-            let second = if first == (RelayDirection::ClientToTarget, DirectionTermination::EndOfStream) {
-                match receiver.recv_timeout(post_client_eof_drain_timeout) {
-                    Ok((direction, result)) => result.map(|termination| (direction, termination))?,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        stop_relay(
-                            &shared.stopped,
-                            &shared.client_control,
-                            &shared.target_control,
-                        );
-                        match receive_direction_result(&receiver) {
-                            Ok(second) => second,
-                            Err(err @ RuntimeError::RelayThreadPanicked(_)) => return Err(err),
-                            Err(_) => (
-                                RelayDirection::TargetToClient,
-                                DirectionTermination::StoppedByPeer,
-                            ),
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        return Err(RuntimeError::RelayThreadPanicked(
-                            "unknown fallback direction",
-                        ));
-                    }
-                }
-            } else {
-                receive_direction_result(&receiver)?
+            let Some(first) = receive_direction_until_idle(
+                &receiver,
+                &shared,
+                bidirectional_idle_timeout,
+            )?
+            else {
+                return reap_stopped_pair(&receiver, &shared);
             };
+            let second = finish_second_direction(
+                first,
+                &receiver,
+                &shared,
+                post_client_eof_drain_timeout,
+                bidirectional_idle_timeout,
+            )?;
             Ok(combine_direction_results(first, second))
         })
+    }
+}
+
+fn finish_second_direction(
+    first: (RelayDirection, DirectionTermination),
+    receiver: &mpsc::Receiver<(RelayDirection, Result<DirectionTermination, RuntimeError>)>,
+    shared: &RelaySharedControl,
+    post_client_eof_drain_timeout: Duration,
+    bidirectional_idle_timeout: Duration,
+) -> Result<(RelayDirection, DirectionTermination), RuntimeError> {
+    if first == (RelayDirection::ClientToTarget, DirectionTermination::EndOfStream) {
+        return match receiver.recv_timeout(post_client_eof_drain_timeout) {
+            Ok((direction, result)) => result.map(|termination| (direction, termination)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                stop_relay(&shared.stopped, &shared.client_control, &shared.target_control);
+                match receive_direction_result(receiver) {
+                    Ok(second) => Ok(second),
+                    Err(err @ RuntimeError::RelayThreadPanicked(_)) => Err(err),
+                    Err(_) => Ok((
+                        RelayDirection::TargetToClient,
+                        DirectionTermination::StoppedByPeer,
+                    )),
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(RuntimeError::RelayThreadPanicked("unknown fallback direction"))
+            }
+        };
+    }
+    if let Some(second) = receive_direction_until_idle(receiver, shared, bidirectional_idle_timeout)?
+    {
+        return Ok(second);
+    }
+    match receive_direction_result(receiver) {
+        Ok(done) => Ok(done),
+        Err(err @ RuntimeError::RelayThreadPanicked(_)) => Err(err),
+        Err(_) => Ok((other_direction(first.0), DirectionTermination::StoppedByPeer)),
     }
 }
 
@@ -650,6 +690,80 @@ struct RelaySharedControl {
     stopped: Arc<AtomicBool>,
     client_control: Arc<TcpStream>,
     target_control: Arc<TcpStream>,
+    last_activity: Arc<Mutex<Instant>>,
+}
+
+fn touch_activity(last_activity: &Mutex<Instant>) {
+    let mut guard = last_activity
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Instant::now();
+}
+
+const fn other_direction(direction: RelayDirection) -> RelayDirection {
+    match direction {
+        RelayDirection::ClientToTarget => RelayDirection::TargetToClient,
+        RelayDirection::TargetToClient => RelayDirection::ClientToTarget,
+    }
+}
+
+fn receive_direction_until_idle(
+    receiver: &mpsc::Receiver<(RelayDirection, Result<DirectionTermination, RuntimeError>)>,
+    shared: &RelaySharedControl,
+    idle_timeout: Duration,
+) -> Result<Option<(RelayDirection, DirectionTermination)>, RuntimeError> {
+    loop {
+        let last = *shared
+            .last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let elapsed = last.elapsed();
+        let Some(remaining) = idle_timeout.checked_sub(elapsed) else {
+            stop_relay(&shared.stopped, &shared.client_control, &shared.target_control);
+            return Ok(None);
+        };
+        if remaining.is_zero() {
+            stop_relay(&shared.stopped, &shared.client_control, &shared.target_control);
+            return Ok(None);
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok((direction, result)) => return result.map(|term| Some((direction, term))),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let latest = *shared
+                    .last_activity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if latest.elapsed() >= idle_timeout {
+                    stop_relay(&shared.stopped, &shared.client_control, &shared.target_control);
+                    return Ok(None);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(RuntimeError::RelayThreadPanicked(
+                    "unknown fallback direction",
+                ));
+            }
+        }
+    }
+}
+
+fn reap_stopped_pair(
+    receiver: &mpsc::Receiver<(RelayDirection, Result<DirectionTermination, RuntimeError>)>,
+    shared: &RelaySharedControl,
+) -> Result<FallbackRelayTermination, RuntimeError> {
+    let mut cancelled = shared.cancellation.is_cancelled();
+    for _ in 0..2 {
+        match receive_direction_result(receiver) {
+            Ok((_, DirectionTermination::Cancelled)) => cancelled = true,
+            Err(err @ RuntimeError::RelayThreadPanicked(_)) => return Err(err),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(if cancelled {
+        FallbackRelayTermination::Cancelled
+    } else {
+        FallbackRelayTermination::EndOfStream
+    })
 }
 
 fn spawn_relay_direction<'scope, R, S>(
@@ -667,15 +781,7 @@ where
 {
     spawner.spawn(scope, direction.spawn_operation(), move || {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            relay_direction(
-                direction,
-                reader,
-                writer,
-                &shared.cancellation,
-                &shared.stopped,
-                &shared.client_control,
-                &shared.target_control,
-            )
+            relay_direction(direction, reader, writer, &shared)
         }))
         .unwrap_or_else(|_| {
             stop_relay(
@@ -700,11 +806,13 @@ fn relay_direction<R: Read>(
     direction: RelayDirection,
     reader: &mut R,
     writer: &mut TcpStream,
-    cancellation: &CancellationToken,
-    stopped: &AtomicBool,
-    client_control: &TcpStream,
-    target_control: &TcpStream,
+    shared: &RelaySharedControl,
 ) -> Result<DirectionTermination, RuntimeError> {
+    let cancellation = &shared.cancellation;
+    let stopped = &shared.stopped;
+    let client_control = &shared.client_control;
+    let target_control = &shared.target_control;
+    let last_activity = &shared.last_activity;
     let mut buffer = [0u8; 16 * 1024];
     loop {
         if cancellation.is_cancelled() {
@@ -738,7 +846,10 @@ fn relay_direction<R: Read>(
                 }
                 return Ok(DirectionTermination::EndOfStream);
             }
-            Ok(read) => read,
+            Ok(read) => {
+                touch_activity(last_activity);
+                read
+            }
             Err(error) if super::io::is_retryable_io(&error) => continue,
             Err(_error) if cancellation.is_cancelled() => {
                 stop_relay(stopped, client_control, target_control);
@@ -759,9 +870,14 @@ fn relay_direction<R: Read>(
                 ),
             ));
         };
-        if let Some(termination) =
-            write_relay_all(writer, chunk, direction, cancellation, stopped)?
-        {
+        if let Some(termination) = write_relay_all(
+            writer,
+            chunk,
+            direction,
+            cancellation,
+            stopped,
+            last_activity,
+        )? {
             if termination == DirectionTermination::Cancelled {
                 stop_relay(stopped, client_control, target_control);
             }
@@ -776,6 +892,7 @@ fn write_relay_all<W: Write>(
     direction: RelayDirection,
     cancellation: &CancellationToken,
     stopped: &AtomicBool,
+    last_activity: &Mutex<Instant>,
 ) -> Result<Option<DirectionTermination>, RuntimeError> {
     while !pending.is_empty() {
         if cancellation.is_cancelled() {
@@ -792,6 +909,7 @@ fn write_relay_all<W: Write>(
                 ));
             }
             Ok(written) => {
+                touch_activity(last_activity);
                 pending = pending.get(written..).ok_or_else(|| {
                     RuntimeError::io(
                         direction.write_operation(),
@@ -1263,6 +1381,7 @@ mod tests {
         };
         let cancellation = CancellationToken::new();
         let stopped = AtomicBool::new(false);
+        let last_activity = Mutex::new(Instant::now());
         assert_eq!(
             write_relay_all(
                 &mut writer,
@@ -1270,6 +1389,7 @@ mod tests {
                 RelayDirection::ClientToTarget,
                 &cancellation,
                 &stopped,
+                &last_activity,
             )
             .unwrap(),
             None
@@ -1285,6 +1405,7 @@ mod tests {
         };
         let cancellation = CancellationToken::new();
         let stopped = AtomicBool::new(false);
+        let last_activity = Mutex::new(Instant::now());
 
         assert_eq!(
             write_relay_all(
@@ -1293,6 +1414,7 @@ mod tests {
                 RelayDirection::ClientToTarget,
                 &cancellation,
                 &stopped,
+                &last_activity,
             )
             .unwrap(),
             None
@@ -1408,5 +1530,26 @@ mod tests {
             .expect("relay thread joined")
             .expect("responsive half-close relay succeeds");
         assert_eq!(termination, FallbackRelayTermination::EndOfStream);
+    }
+
+    #[test]
+    fn relay_bidirectional_silent_fallback_closes_after_idle_timeout() {
+        let cancellation = CancellationToken::new();
+        let (session, _client_peer, _target_peer) =
+            fallback_session(cancellation, &[], Duration::from_millis(20));
+        let session = session.with_bidirectional_idle_timeout(Duration::from_millis(120));
+        let started = Instant::now();
+        let relay = thread::spawn(move || session.relay());
+
+        let termination = relay
+            .join()
+            .expect("relay thread joined")
+            .expect("bidirectional idle timeout terminates cleanly");
+        assert_eq!(termination, FallbackRelayTermination::EndOfStream);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "silent fallback must close promptly after idle timeout, elapsed={:?}",
+            started.elapsed()
+        );
     }
 }

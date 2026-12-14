@@ -358,3 +358,150 @@ async fn cancellation_interrupts_post_client_eof_drain_immediately() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn silent_bidirectional_fallback_closes_after_idle_timeout() {
+    let observer = RealityServerAsyncObserver::default();
+    let client = Endpoint::new(b"", true, WriteAfterThree::Continue);
+    let target = Endpoint::new(b"", true, WriteAfterThree::Continue);
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        relay_fallback_io_with_limits_and_timeouts(
+            client,
+            target,
+            std::io::Cursor::new(Vec::<u8>::new()),
+            CancellationToken::new(),
+            &observer,
+            RealityServerFallbackLimits::default(),
+            Duration::from_secs(3),
+            Duration::from_millis(120),
+        ),
+    )
+    .await
+    .expect("bidirectional idle timeout must close silent fallback promptly")
+    .expect("idle close terminates cleanly as EndOfStream");
+    assert_eq!(result, AuthenticatedRelayTermination::EndOfStream);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "idle close took unexpectedly long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn active_traffic_refreshes_bidirectional_fallback_idle_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let observer = RealityServerAsyncObserver::default();
+    let (mut client_peer, client_relay) = tokio::io::duplex(4096);
+    let (mut target_peer, target_relay) = tokio::io::duplex(4096);
+
+    let relay_obs = observer.clone();
+    let relay_task = tokio::spawn(async move {
+        relay_fallback_io_with_limits_and_timeouts(
+            client_relay,
+            target_relay,
+            std::io::Cursor::new(Vec::<u8>::new()),
+            CancellationToken::new(),
+            &relay_obs,
+            RealityServerFallbackLimits::default(),
+            Duration::from_secs(2),
+            Duration::from_millis(180),
+        )
+        .await
+    });
+
+    // Send 4 round-trips spaced 80 ms apart (total ~320 ms > 180 ms idle timeout).
+    // Each byte transferred must refresh the bidirectional idle deadline.
+    for round in 0..4u8 {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        client_peer
+            .write_all(&[round])
+            .await
+            .expect("client writes heartbeat byte");
+        let mut from_client = [0u8; 1];
+        target_peer
+            .read_exact(&mut from_client)
+            .await
+            .expect("target reads heartbeat byte");
+        assert_eq!(from_client, [round]);
+
+        target_peer
+            .write_all(&[round.wrapping_add(0x10)])
+            .await
+            .expect("target writes echo byte");
+        let mut from_target = [0u8; 1];
+        client_peer
+            .read_exact(&mut from_target)
+            .await
+            .expect("client reads echo byte");
+        assert_eq!(from_target, [round.wrapping_add(0x10)]);
+    }
+
+    client_peer.shutdown().await.expect("client shuts down");
+    target_peer.shutdown().await.expect("target shuts down");
+    let result = tokio::time::timeout(Duration::from_secs(2), relay_task)
+        .await
+        .expect("relay finishes after both peers close")
+        .expect("relay task joins")
+        .expect("active relay succeeds without idle timeout");
+    assert_eq!(result, AuthenticatedRelayTermination::EndOfStream);
+    let snap = observer.snapshot();
+    assert_eq!(snap.fallback_uplink_accepted_bytes, 4);
+    assert_eq!(snap.fallback_downlink_accepted_bytes, 4);
+}
+
+#[test]
+fn pre_handoff_failure_counters_and_dest_warn_rate_limit_work_deterministically() {
+    use crate::reality_server_async_observe::{
+        REALITY_DEST_WARN_LOG_INTERVAL, RealityPreHandoffFailureStage,
+    };
+
+    let observer = RealityServerAsyncObserver::default();
+    observer.pre_handoff_failure(RealityPreHandoffFailureStage::ClientHello);
+    observer.pre_handoff_failure(RealityPreHandoffFailureStage::TargetDial);
+    observer.pre_handoff_failure(RealityPreHandoffFailureStage::TargetDial);
+    observer.pre_handoff_failure(RealityPreHandoffFailureStage::TargetObservation);
+    observer.pre_handoff_failure(RealityPreHandoffFailureStage::OuterTls);
+
+    let snap = observer.snapshot();
+    assert_eq!(snap.client_hello_failures, 1);
+    assert_eq!(snap.target_dial_failures, 2);
+    assert_eq!(snap.target_observation_failures, 1);
+    assert_eq!(snap.outer_tls_failures, 1);
+
+    let t0 = Instant::now();
+    assert_eq!(
+        observer.take_dest_warn_emission(t0, REALITY_DEST_WARN_LOG_INTERVAL),
+        Some(0)
+    );
+    assert_eq!(
+        observer.take_dest_warn_emission(
+            t0 + Duration::from_secs(1),
+            REALITY_DEST_WARN_LOG_INTERVAL
+        ),
+        None
+    );
+    assert_eq!(
+        observer.take_dest_warn_emission(
+            t0 + Duration::from_secs(4),
+            REALITY_DEST_WARN_LOG_INTERVAL
+        ),
+        None
+    );
+    assert_eq!(
+        observer.take_dest_warn_emission(
+            t0 + REALITY_DEST_WARN_LOG_INTERVAL,
+            REALITY_DEST_WARN_LOG_INTERVAL
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        observer.take_dest_warn_emission(
+            t0 + REALITY_DEST_WARN_LOG_INTERVAL + Duration::from_secs(5),
+            REALITY_DEST_WARN_LOG_INTERVAL
+        ),
+        Some(0)
+    );
+}

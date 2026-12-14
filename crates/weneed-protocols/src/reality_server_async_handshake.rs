@@ -24,11 +24,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream as TokioTcpStream;
 use weneed_routing_core::{Destination, DnsResolverId, DomainName, Host, Network, ResolveQuery};
 
-use crate::raw_server_async_observe::{ObservedAsyncIo, RawServerAsyncObserver, TlsBoundaryObserver};
 use crate::platform_network::OutboundSocket;
+use crate::raw_server_async_observe::{ObservedAsyncIo, RawServerAsyncObserver, TlsBoundaryObserver};
 use crate::reality_async::RustlsAsyncStream;
 use crate::reality_server_async_buffer::{BufferKind, BufferLease, OwnedClientWire, RealityHandshakeBufferState};
 use crate::reality_server_async_cpu::RealityCpuHandle;
+use crate::reality_server_async_observe::{
+    REALITY_DEST_WARN_LOG_INTERVAL, RealityPreHandoffFailureStage, RealityServerAsyncObserver,
+};
 use crate::server_network::ServerNetwork;
 
 #[derive(Clone, Debug, Default)]
@@ -73,6 +76,17 @@ impl RealityAsyncTargetEndpoint {
                 })
             }
             RealityTargetPlan::Tcp { .. } => None,
+        }
+    }
+
+    fn describe_for_log(&self, runtime_fallback: SocketAddr) -> String {
+        match self {
+            Self::RuntimeDefault => runtime_fallback.to_string(),
+            Self::DynamicTcp { host, port, .. } => format!("{host}:{port}"),
+            #[cfg(unix)]
+            Self::Unix { path } => format!("unix:{path}"),
+            #[cfg(not(unix))]
+            Self::UnixUnsupported => "unix:unsupported".to_owned(),
         }
     }
 }
@@ -155,6 +169,7 @@ pub struct RealityAsyncHandshakeContext {
     pub cpu: RealityCpuHandle,
     pub cancellation: CancellationToken,
     pub observer: RawServerAsyncObserver,
+    pub reality_observer: Option<RealityServerAsyncObserver>,
     pub buffers: Arc<RealityHandshakeBufferState>,
     pub target_endpoint: RealityAsyncTargetEndpoint,
     pub proxy_endpoints: Option<(Option<SocketAddr>, SocketAddr)>,
@@ -176,11 +191,18 @@ impl RealityAsyncHandshakeContext {
             cpu,
             cancellation,
             observer,
+            reality_observer: None,
             buffers,
             target_endpoint: RealityAsyncTargetEndpoint::RuntimeDefault,
             proxy_endpoints: None,
             vision_flow_override: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_reality_observer(mut self, reality_observer: RealityServerAsyncObserver) -> Self {
+        self.reality_observer = Some(reality_observer);
+        self
     }
 
     #[must_use]
@@ -366,10 +388,71 @@ fn allocate_replay_scratch() -> Result<Vec<u8>, RuntimeError> {
     Ok(scratch)
 }
 
+fn emit_reality_dest_warn(network: &ServerNetwork, message: &str) {
+    if let Some(log) = network.log_runtime() {
+        log.emit_runtime(
+            weneed_config_adapter::NativeLogLevel::Warn,
+            "inbound.reality",
+            message,
+        );
+    } else {
+        network
+            .platform()
+            .emit_runtime_warn("inbound.reality", message);
+    }
+}
+
+fn record_pre_handoff_error(
+    reality_observer: Option<&RealityServerAsyncObserver>,
+    network: &ServerNetwork,
+    target_endpoint: &RealityAsyncTargetEndpoint,
+    runtime_target: SocketAddr,
+    stage: RealityPreHandoffFailureStage,
+    error: &RuntimeError,
+) {
+    if matches!(error, RuntimeError::Deadline(DeadlineError::Cancelled { .. })) {
+        return;
+    }
+    if let Some(observer) = reality_observer {
+        observer.pre_handoff_failure(stage);
+    }
+    let stage_label = match stage {
+        RealityPreHandoffFailureStage::TargetDial => "dial",
+        RealityPreHandoffFailureStage::TargetObservation => "observation",
+        RealityPreHandoffFailureStage::ClientHello | RealityPreHandoffFailureStage::OuterTls => {
+            return;
+        }
+    };
+    let suppressed = match reality_observer {
+        Some(observer) => {
+            let Some(suppressed) =
+                observer.take_dest_warn_emission(Instant::now(), REALITY_DEST_WARN_LOG_INTERVAL)
+            else {
+                return;
+            };
+            suppressed
+        }
+        None => 0,
+    };
+    let target = target_endpoint.describe_for_log(runtime_target);
+    let message = if suppressed > 0 {
+        format!(
+            "REALITY dest {stage_label} failed for target {target}: {error} (suppressed {suppressed} similar failures in last 5s)"
+        )
+    } else {
+        format!("REALITY dest {stage_label} failed for target {target}: {error}")
+    };
+    emit_reality_dest_warn(network, &message);
+}
+
 /// Runs one async Reality server handshake over a generic async stream with optional prefix bytes.
 ///
 /// # Errors
 /// Returns [`RuntimeError`] on `ClientHello` capture, authentication, target dial/observation, deadline, or TLS failure.
+#[allow(
+    clippy::too_many_lines,
+    reason = "Coordinates sequential Reality handshake phases while recording per-stage telemetry and rate-limited dest warnings"
+)]
 pub async fn handshake_generic_with_prefix<C: AsyncRead + AsyncWrite + Unpin + 'static>(
     client: C,
     initial_wire: &[u8],
@@ -382,38 +465,72 @@ pub async fn handshake_generic_with_prefix<C: AsyncRead + AsyncWrite + Unpin + '
         cpu,
         cancellation,
         observer,
+        reality_observer,
         buffers,
         target_endpoint,
         proxy_endpoints,
         vision_flow_override,
     } = context;
-    let lifetime = runtime.connection_lifetime_at(accepted_at, cancellation.clone())?;
+    let reality_observer = reality_observer.or_else(|| observer.reality_observer());
+    let runtime_target = runtime.target_address();
+    let record_err = |stage: RealityPreHandoffFailureStage, error: RuntimeError| -> RuntimeError {
+        record_pre_handoff_error(
+            reality_observer.as_ref(),
+            &network,
+            &target_endpoint,
+            runtime_target,
+            stage,
+            &error,
+        );
+        error
+    };
+    let lifetime = runtime
+        .connection_lifetime_at(accepted_at, cancellation.clone())
+        .map_err(|err| record_err(RealityPreHandoffFailureStage::ClientHello, err))?;
     // This snapshot precedes ClientHello capture, exactly as in sync accept.
-    let unix_time = runtime.unix_time_now()?;
+    let unix_time = runtime
+        .unix_time_now()
+        .map_err(|err| record_err(RealityPreHandoffFailureStage::ClientHello, err))?;
     let (mut client, boundary_observer) = ObservedAsyncIo::client_tls(client, &observer);
-    let client_phase = lifetime.phase_at(FlightPhase::ClientHello, Instant::now())?;
-    let (parsed, wire) = capture_client_hello(&mut client, initial_wire, runtime.client_hello_accumulator()?,
-        &client_phase, &buffers).await?;
+    let client_phase = lifetime
+        .phase_at(FlightPhase::ClientHello, Instant::now())
+        .map_err(|err| record_err(RealityPreHandoffFailureStage::ClientHello, err))?;
+    let client_hello_acc = runtime
+        .client_hello_accumulator()
+        .map_err(|err| record_err(RealityPreHandoffFailureStage::ClientHello, err))?;
+    let (parsed, wire) =
+        capture_client_hello(&mut client, initial_wire, client_hello_acc, &client_phase, &buffers)
+            .await
+            .map_err(|err| record_err(RealityPreHandoffFailureStage::ClientHello, err))?;
 
     // No new Authentication phase and no second ClientHello 3s limit. The
     // original next check would be TargetDial, used only as the total label.
     let auth_budget = lifetime.total_budget(FlightPhase::TargetDial);
-    let (authenticated, wire) = cpu.authenticate(Arc::clone(&runtime), parsed, wire, unix_time, &auth_budget).await?;
+    let (authenticated, wire) = cpu
+        .authenticate(Arc::clone(&runtime), parsed, wire, unix_time, &auth_budget)
+        .await
+        .map_err(|err| record_err(RealityPreHandoffFailureStage::ClientHello, err))?;
 
-    let dial_phase = lifetime.phase_at(FlightPhase::TargetDial, Instant::now())?;
+    let dial_phase = lifetime
+        .phase_at(FlightPhase::TargetDial, Instant::now())
+        .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetDial, err))?;
     let target = with_budget(&dial_phase, async {
         connect_reality_endpoint(
             &network,
             &target_endpoint,
-            runtime.target_address(),
+            runtime_target,
             dial_phase.deadline(),
             &cancellation,
         )
         .await
         .map_err(map_target_dial_error)
-    }).await?;
+    })
+    .await
+    .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetDial, err))?;
     let mut target = ObservedAsyncIo::target(target, &observer);
-    let observation_phase = lifetime.phase_at(FlightPhase::TargetObservation, Instant::now())?;
+    let observation_phase = lifetime
+        .phase_at(FlightPhase::TargetObservation, Instant::now())
+        .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetObservation, err))?;
     forward_client_hello_to_target(
         &mut target,
         &runtime,
@@ -421,25 +538,58 @@ pub async fn handshake_generic_with_prefix<C: AsyncRead + AsyncWrite + Unpin + '
         wire.as_slice(),
         &observation_phase,
     )
-    .await?;
+    .await
+    .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetObservation, err))?;
     let mut observation = runtime.observation(&lifetime);
     let mut replay_lease = BufferLease::new(&buffers, BufferKind::TargetReplay);
-    let mut scratch = allocate_replay_scratch()?;
+    let mut scratch = allocate_replay_scratch()
+        .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetObservation, err))?;
 
     if let Some(authenticated) = authenticated {
-        let (prepared, wire) = cpu.prepare(Arc::clone(&runtime), authenticated, wire,
-            lifetime.clone(), &observation_phase).await?;
+        let (prepared, wire) = cpu
+            .prepare(
+                Arc::clone(&runtime),
+                authenticated,
+                wire,
+                lifetime.clone(),
+                &observation_phase,
+            )
+            .await
+            .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetObservation, err))?;
         loop {
-            observation_phase.remaining_at(Instant::now())?;
-            if prepared.observation_progress(&observation)? == HandshakeFit::Ready { break; }
-            ingest_next(&mut target, &mut observation, &observation_phase, &mut scratch, &mut replay_lease).await?;
+            observation_phase
+                .remaining_at(Instant::now())
+                .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetObservation, err))?;
+            if prepared
+                .observation_progress(&observation)
+                .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetObservation, err))?
+                == HandshakeFit::Ready
+            {
+                break;
+            }
+            ingest_next(
+                &mut target,
+                &mut observation,
+                &observation_phase,
+                &mut scratch,
+                &mut replay_lease,
+            )
+            .await
+            .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetObservation, err))?;
         }
-        let shape = prepared.finish_observation(observation, Instant::now())?;
+        let shape = prepared
+            .finish_observation(observation, Instant::now())
+            .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetObservation, err))?;
         drop(replay_lease);
         drop(scratch);
         drop(target);
-        let tls_phase = lifetime.phase_at(FlightPhase::AuthenticatedHandshake, Instant::now())?;
-        let server = cpu.build(prepared, shape, wire, &tls_phase).await?;
+        let tls_phase = lifetime
+            .phase_at(FlightPhase::AuthenticatedHandshake, Instant::now())
+            .map_err(|err| record_err(RealityPreHandoffFailureStage::OuterTls, err))?;
+        let server = cpu
+            .build(prepared, shape, wire, &tls_phase)
+            .await
+            .map_err(|err| record_err(RealityPreHandoffFailureStage::OuterTls, err))?;
         let effective_vision_flow = runtime.vision_flow() || vision_flow_override;
         let stream = complete_authenticated_reality_tls(
             client,
@@ -448,7 +598,8 @@ pub async fn handshake_generic_with_prefix<C: AsyncRead + AsyncWrite + Unpin + '
             effective_vision_flow,
             &tls_phase,
         )
-        .await?;
+        .await
+        .map_err(|err| record_err(RealityPreHandoffFailureStage::OuterTls, err))?;
         Ok(RealityAsyncHandshakeOutcome::Authenticated(RealityAuthenticatedAsyncHandoff {
             stream: Box::new(stream),
             cancellation,
@@ -460,11 +611,26 @@ pub async fn handshake_generic_with_prefix<C: AsyncRead + AsyncWrite + Unpin + '
         // never appended to the subsequent live fallback direction again.
         drop(wire);
         while observation.shape_snapshot().is_err() {
-            ingest_next(&mut target, &mut observation, &observation_phase, &mut scratch, &mut replay_lease).await?;
+            ingest_next(
+                &mut target,
+                &mut observation,
+                &observation_phase,
+                &mut scratch,
+                &mut replay_lease,
+            )
+            .await
+            .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetObservation, err))?;
         }
-        let handoff = lifetime.phase_at(FlightPhase::FallbackHandoff, Instant::now())?;
-        handoff.remaining_at(Instant::now())?;
-        let (prefix, _old_lifetime) = observation.into_fallback_at(Instant::now(), io::empty())?.into_parts();
+        let handoff = lifetime
+            .phase_at(FlightPhase::FallbackHandoff, Instant::now())
+            .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetObservation, err))?;
+        handoff
+            .remaining_at(Instant::now())
+            .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetObservation, err))?;
+        let (prefix, _old_lifetime) = observation
+            .into_fallback_at(Instant::now(), io::empty())
+            .map_err(|err| record_err(RealityPreHandoffFailureStage::TargetObservation, err.into()))?
+            .into_parts();
         drop(scratch);
         Ok(RealityAsyncHandshakeOutcome::Fallback(RealityFallbackAsyncHandoff {
             inner: Box::new(RealityFallbackAsyncHandoffInner {

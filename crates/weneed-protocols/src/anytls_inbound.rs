@@ -62,7 +62,7 @@ use crate::reality_server_async_handshake::{
     RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix,
 };
 use crate::reality_server_async_observe::RealityServerAsyncObserver;
-use crate::reality_server_async_session::relay_fallback;
+use crate::reality_server_async_session::run_observed_fallback_relay;
 use crate::server_network::ServerNetwork;
 use crate::sni_router::{HandshakeDropGuard, SniRouterServices};
 use crate::socks_async_session::{
@@ -552,8 +552,12 @@ where
             };
             match outcome {
                 RealityAsyncHandshakeOutcome::Fallback(handoff) => {
-                    drop(handshake_guard);
-                    let _ = Box::pin(relay_fallback(handoff, &live.reality_observer)).await;
+                    Box::pin(run_observed_fallback_relay(
+                        handoff,
+                        &live.reality_observer,
+                        || drop(handshake_guard),
+                    ))
+                    .await;
                     Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
                 }
                 RealityAsyncHandshakeOutcome::Authenticated(handoff) => {

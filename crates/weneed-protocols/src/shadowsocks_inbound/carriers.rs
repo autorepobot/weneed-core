@@ -14,7 +14,7 @@ use crate::native_socks_transport::{NativeFrontendReport, NativeSocksDispatcher}
 use crate::raw_server_async_session::select_establishment;
 use crate::raw_tls_config::{AcceptServerTlsOutcome, accept_server_tls_async};
 use crate::reality_server_async_handshake::{RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix};
-use crate::reality_server_async_session::relay_fallback;
+use crate::reality_server_async_session::run_observed_fallback_relay;
 use crate::sni_router::{HandshakeDropGuard, SniRouterServices};
 use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver};
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawUploadReady};
@@ -306,8 +306,12 @@ where
             };
             match outcome {
                 RealityAsyncHandshakeOutcome::Fallback(handoff) => {
-                    drop(handshake_guard);
-                    let _ = Box::pin(relay_fallback(handoff, &live.reality_observer)).await;
+                    Box::pin(run_observed_fallback_relay(
+                        handoff,
+                        &live.reality_observer,
+                        || drop(handshake_guard),
+                    ))
+                    .await;
                     Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
                 }
                 RealityAsyncHandshakeOutcome::Authenticated(handoff) => {

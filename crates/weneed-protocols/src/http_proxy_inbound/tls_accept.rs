@@ -646,9 +646,10 @@ pub async fn accept_proxy_reality_with_context(
     };
     match outcome {
         crate::reality_server_async_handshake::RealityAsyncHandshakeOutcome::Fallback(handoff) => {
-            let _ = Box::pin(crate::reality_server_async_session::relay_fallback(
+            Box::pin(crate::reality_server_async_session::run_observed_fallback_relay(
                 handoff,
                 &live.reality_observer,
+                || {},
             ))
             .await;
             Ok(None)

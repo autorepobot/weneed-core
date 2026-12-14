@@ -51,12 +51,12 @@ pub async fn run_reality_session<R, D, S>(
             return;
         }
     };
-    // This boundary is outer TLS flush / fallback handoff, never VLESS header
-    // completion. Application waiters remain in the independent active cap.
-    context.permits.release_handshake();
     match outcome {
         RealityAsyncHandshakeOutcome::Authenticated(handoff) => {
             reality.started(false);
+            // This boundary is outer TLS flush / fallback handoff, never VLESS header
+            // completion. Application waiters remain in the independent active cap.
+            context.permits.release_handshake();
             let application = RealityApplicationContext {
                 bridge: context.bridge.clone(),
                 observer: context.observer.clone(),
@@ -88,12 +88,10 @@ pub async fn run_reality_session<R, D, S>(
             }
         }
         RealityAsyncHandshakeOutcome::Fallback(handoff) => {
-            reality.started(true);
-            match relay_fallback(handoff, &reality).await {
-                Ok(AuthenticatedRelayTermination::EndOfStream) => reality.completed(true),
-                Ok(AuthenticatedRelayTermination::Cancelled) => reality.cancelled(true),
-                Err(error) => reality.failed(true, &error.to_string()),
-            }
+            Box::pin(run_observed_fallback_relay(handoff, &reality, || {
+                context.permits.release_handshake();
+            }))
+            .await;
         }
     }
 }
@@ -115,6 +113,28 @@ impl AsyncRead for AsyncReplayPrefix {
         let count = self.0.read(output.initialize_unfilled_to(count))?;
         output.advance(count);
         Poll::Ready(Ok(()))
+    }
+}
+
+/// Records `fallback_started`, runs `on_started` (typically releasing the
+/// handshake permit so snapshots observing `handshakes == 0` always see
+/// `fallback_started`), relays the fallback stream, and records the terminal
+/// outcome (`completed`, `cancelled`, or `failed`) on `observer`.
+pub async fn run_observed_fallback_relay<C, F>(
+    handoff: RealityFallbackAsyncHandoff<C>,
+    observer: &RealityServerAsyncObserver,
+    on_started: F,
+)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(),
+{
+    observer.started(true);
+    on_started();
+    match relay_fallback(handoff, observer).await {
+        Ok(AuthenticatedRelayTermination::EndOfStream) => observer.completed(true),
+        Ok(AuthenticatedRelayTermination::Cancelled) => observer.cancelled(true),
+        Err(error) => observer.failed(true, &error.to_string()),
     }
 }
 
@@ -180,6 +200,52 @@ where
 /// from pinning upstream sockets and listener permits indefinitely.
 pub const FALLBACK_POST_CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Monotonic bidirectional idle timeout for unauthenticated REALITY `dest`
+/// fallback relays. Any byte transferred in either direction refreshes the timer;
+/// completely silent connections are closed after 120 seconds to reclaim active
+/// listener slots without deviating from mainstream HTTPS/H2 keep-alive lifespans.
+pub const FALLBACK_BIDIRECTIONAL_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct FallbackIdleTracker {
+    last_activity: std::sync::Mutex<tokio::time::Instant>,
+}
+
+impl FallbackIdleTracker {
+    fn new() -> Self {
+        Self {
+            last_activity: std::sync::Mutex::new(tokio::time::Instant::now()),
+        }
+    }
+
+    fn touch(&self) {
+        let mut guard = self
+            .last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = tokio::time::Instant::now();
+    }
+
+    async fn wait_idle(&self, timeout: Duration) {
+        loop {
+            let deadline = {
+                let guard = self
+                    .last_activity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard + timeout
+            };
+            tokio::time::sleep_until(deadline).await;
+            let latest = *self
+                .last_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if tokio::time::Instant::now() >= latest + timeout {
+                return;
+            }
+        }
+    }
+}
+
 // One shared transfer body lets deterministic bounded endpoints exercise the
 // actual partial-I/O and cancellation path used after the socket handoff.
 async fn relay_fallback_io_with_limits<C, T, P>(
@@ -195,7 +261,7 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
     P: AsyncRead + Unpin,
 {
-    relay_fallback_io_with_limits_and_drain_timeout(
+    relay_fallback_io_with_limits_and_timeouts(
         client,
         target,
         prefix,
@@ -203,10 +269,12 @@ where
         observer,
         limits,
         FALLBACK_POST_CLIENT_EOF_DRAIN_TIMEOUT,
+        FALLBACK_BIDIRECTIONAL_IDLE_TIMEOUT,
     )
     .await
 }
 
+#[cfg(test)]
 async fn relay_fallback_io_with_limits_and_drain_timeout<C, T, P>(
     client: C,
     target: T,
@@ -221,9 +289,42 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
     P: AsyncRead + Unpin,
 {
+    relay_fallback_io_with_limits_and_timeouts(
+        client,
+        target,
+        prefix,
+        cancellation,
+        observer,
+        limits,
+        post_client_eof_drain_timeout,
+        FALLBACK_BIDIRECTIONAL_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Explicit timeout parameters let deterministic tests exercise both post-EOF drain and bidirectional idle bounds"
+)]
+async fn relay_fallback_io_with_limits_and_timeouts<C, T, P>(
+    client: C,
+    target: T,
+    prefix: P,
+    cancellation: weneed_reality_server_flight::CancellationToken,
+    observer: &RealityServerAsyncObserver,
+    limits: RealityServerFallbackLimits,
+    post_client_eof_drain_timeout: Duration,
+    bidirectional_idle_timeout: Duration,
+) -> io::Result<AuthenticatedRelayTermination>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+    P: AsyncRead + Unpin,
+{
     let (mut client_reader, mut client_writer) = tokio::io::split(client);
     let (target_reader, mut target_writer) = tokio::io::split(target);
     let mut target_reader = prefix.chain(target_reader);
+    let idle = FallbackIdleTracker::new();
     let transfer = async {
         let c2t = copy_fallback_direction_with_limit(
             &mut client_reader,
@@ -231,6 +332,7 @@ where
             observer,
             false,
             limits.upload,
+            Some(&idle),
         );
         let t2c = copy_fallback_direction_with_limit(
             &mut target_reader,
@@ -238,6 +340,7 @@ where
             observer,
             true,
             limits.download,
+            Some(&idle),
         );
         tokio::pin!(c2t);
         tokio::pin!(t2c);
@@ -261,6 +364,9 @@ where
         biased;
         () = cancellation.cancelled() => Ok(AuthenticatedRelayTermination::Cancelled),
         result = transfer => result,
+        () = idle.wait_idle(bidirectional_idle_timeout) => {
+            Ok(AuthenticatedRelayTermination::EndOfStream)
+        }
     }
 }
 
@@ -358,7 +464,10 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    Box::pin(copy_fallback_direction_with_limit(reader, writer, observer, downlink, None)).await
+    Box::pin(copy_fallback_direction_with_limit(
+        reader, writer, observer, downlink, None, None,
+    ))
+    .await
 }
 
 async fn copy_fallback_direction_with_limit<R, W>(
@@ -367,6 +476,7 @@ async fn copy_fallback_direction_with_limit<R, W>(
     observer: &RealityServerAsyncObserver,
     downlink: bool,
     limit: Option<RealityServerDirectionLimit>,
+    idle: Option<&FallbackIdleTracker>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -382,6 +492,9 @@ where
             writer.shutdown().await?;
             return Ok(());
         }
+        if let Some(tracker) = idle {
+            tracker.touch();
+        }
         let mut offset = 0;
         while offset < read {
             let chunk_end = if let Some(ref mut l) = limiter {
@@ -395,6 +508,9 @@ where
             let written = writer.write(slice).await?;
             if written == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
+            }
+            if let Some(tracker) = idle {
+                tracker.touch();
             }
             if let Some(ref mut l) = limiter {
                 l.record_written(written);

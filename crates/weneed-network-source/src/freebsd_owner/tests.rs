@@ -236,11 +236,12 @@ fn legacy_tcp_and_udp_embed_inpcb_without_an_inner_length() {
     );
 }
 
-fn simulate(samples: Vec<Vec<u8>>) -> Option<Identity> {
+fn simulate_with_trace(samples: Vec<Vec<u8>>) -> (Option<Identity>, LookupInfo, Vec<Option<Duration>>) {
     let mut rows = samples.into_iter().enumerate();
     let mut info = LookupInfo::default();
-    let answer = resolve(
-        Layout::for_major(15).unwrap(),
+    let mut pauses = Vec::new();
+    let answer = resolve_with_pause(
+        Layout::for_major(15).expect("FreeBSD 15 layout"),
         tcp(),
         |name| {
             let (i, row) = rows.next().expect("unexpected extra snapshot");
@@ -255,12 +256,26 @@ fn simulate(samples: Vec<Vec<u8>>) -> Option<Identity> {
             Some(row)
         },
         &mut info,
+        |delay| pauses.push(delay),
     );
     assert!(
         rows.next().is_none(),
         "not all required snapshots were read"
     );
-    answer
+    (answer, info, pauses)
+}
+
+fn simulate(samples: Vec<Vec<u8>>) -> Option<Identity> {
+    simulate_with_trace(samples).0
+}
+
+fn repeat_snapshots(pcb_table: &[u8], file_table: &[u8], count: usize) -> Vec<Vec<u8>> {
+    let mut samples = Vec::with_capacity(count * 2);
+    for _ in 0..count {
+        samples.push(pcb_table.to_vec());
+        samples.push(file_table.to_vec());
+    }
+    samples
 }
 
 #[test]
@@ -270,10 +285,19 @@ fn single_holder_needs_one_snapshot_and_fork_order_is_irrelevant() {
         pid: Some(1001),
         uid: 42,
     });
+    let mut direct_rows = [data.clone(), files(&[(1001, 42), (1001, 42)])].into_iter();
+    let mut direct_info = LookupInfo::default();
     assert_eq!(
-        simulate(vec![data.clone(), files(&[(1001, 42), (1001, 42)])]),
+        resolve(
+            Layout::for_major(15).expect("FreeBSD 15 layout"),
+            tcp(),
+            |_| direct_rows.next(),
+            &mut direct_info,
+        ),
         unique
     );
+    assert_eq!(direct_info.recheck_attempts, 0);
+
     for first in [[(2002, 42), (1001, 42)], [(1001, 42), (2002, 42)]] {
         assert_eq!(
             simulate(vec![
@@ -296,33 +320,87 @@ fn single_holder_needs_one_snapshot_and_fork_order_is_irrelevant() {
                 uid: 42
             })
         );
-        assert_eq!(
-            simulate(vec![
-                data.clone(),
-                files(&first),
-                data.clone(),
-                files(&first)
-            ]),
-            Some(Identity { pid: None, uid: 42 })
-        );
+        let persistent_samples =
+            repeat_snapshots(&data, &files(&first), 1 + RECHECK_BACKOFFS.len());
+        let (answer, info, pauses) = simulate_with_trace(persistent_samples);
+        assert_eq!(answer, Some(Identity { pid: None, uid: 42 }));
+        assert_eq!(info.recheck_attempts, RECHECK_BACKOFFS.len());
+        assert_eq!(pauses.as_slice(), RECHECK_BACKOFFS.as_slice());
     }
+}
+
+#[test]
+fn delayed_and_back_to_back_cloexec_forks_converge_to_surviving_owner() {
+    let data = table(&[pcb(tcp(), KEY)]);
+    let owner = Some(Identity {
+        pid: Some(7549),
+        uid: 0,
+    });
+
+    // Delayed single fork child takes two rechecks to finish execve/CLOEXEC.
+    let (answer, info, pauses) = simulate_with_trace(vec![
+        data.clone(),
+        files(&[(7549, 0), (8001, 0)]),
+        data.clone(),
+        files(&[(7549, 0), (8001, 0)]),
+        data.clone(),
+        files(&[(7549, 0)]),
+    ]);
+    assert_eq!(answer, owner);
+    assert_eq!(info.recheck_attempts, 2);
+    assert_eq!(pauses.as_slice(), &RECHECK_BACKOFFS[..2]);
+
+    // Back-to-back child spawns (e.g. consecutive `/sbin/route` probes):
+    // child 8001 exits and child 8002 forks before the first recheck, then
+    // child 8002 finishes execve before the second recheck.
+    let (answer, info, pauses) = simulate_with_trace(vec![
+        data.clone(),
+        files(&[(7549, 0), (8001, 0)]),
+        data.clone(),
+        files(&[(7549, 0), (8002, 0)]),
+        data.clone(),
+        files(&[(7549, 0)]),
+    ]);
+    assert_eq!(answer, owner);
+    assert_eq!(info.recheck_attempts, 2);
+    assert_eq!(pauses.as_slice(), &RECHECK_BACKOFFS[..2]);
 }
 
 #[test]
 fn conflicting_or_replaced_holders_cannot_supply_process_facts() {
     let data = table(&[pcb(tcp(), KEY)]);
     let first = files(&[(1001, 42), (2002, 77)]);
+
+    // Persistent conflicting UIDs across all bounded rechecks must return None.
+    let mut persistent_conflict = vec![data.clone(), first.clone()];
+    persistent_conflict.extend(repeat_snapshots(
+        &data,
+        &files(&[(2002, 77), (1001, 42)]),
+        RECHECK_BACKOFFS.len(),
+    ));
+    assert_eq!(simulate(persistent_conflict), None);
+
+    // Persistent churning child PID never present in `first` must return None.
+    let mut persistent_churn = vec![data.clone(), files(&[(1001, 42), (2002, 42)])];
+    persistent_churn.extend(repeat_snapshots(
+        &data,
+        &files(&[(1001, 42), (3003, 42)]),
+        RECHECK_BACKOFFS.len(),
+    ));
+    assert_eq!(simulate(persistent_churn), None);
+
+    // Immediate terminal rejections stop on the first recheck without wasting retries.
     for second in [
-        files(&[(2002, 77), (1001, 42)]),
         files(&[(1001, 77)]),
         files(&[(3003, 42)]),
+        files(&[(3003, 42), (4004, 42)]),
         file(128, 3003, 42, OTHER),
         vec![0; 123],
     ] {
-        assert_eq!(
-            simulate(vec![data.clone(), first.clone(), data.clone(), second]),
-            None
-        );
+        let (answer, info, _) =
+            simulate_with_trace(vec![data.clone(), first.clone(), data.clone(), second]);
+        assert_eq!(answer, None);
+        assert_eq!(info.recheck_attempts, 1);
     }
     assert_eq!(
         simulate(vec![

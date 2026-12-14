@@ -5,11 +5,26 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::reality_server_async_buffer::{
     RealityHandshakeBufferSnapshot, RealityHandshakeBufferState,
 };
 use crate::reality_server_async_cpu::{RealityCpuSnapshot, RealityCpuState};
+
+/// Minimum interval between runtime `Warn` log entries emitted for REALITY
+/// `dest` dial or observation failures on one inbound observer.
+pub const REALITY_DEST_WARN_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Pre-handoff failure stage recorded before a REALITY connection enters either
+/// the authenticated application stream or transparent fallback relay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RealityPreHandoffFailureStage {
+    ClientHello,
+    TargetDial,
+    TargetObservation,
+    OuterTls,
+}
 
 /// Reality-specific counters sampled alongside the raw executor snapshot.
 /// Runtime snapshots are not transactions; terminal joins establish the
@@ -24,6 +39,10 @@ pub struct RealityServerAsyncSnapshot {
     pub fallback_completed: usize,
     pub fallback_failed: usize,
     pub fallback_cancelled: usize,
+    pub client_hello_failures: usize,
+    pub target_dial_failures: usize,
+    pub target_observation_failures: usize,
+    pub outer_tls_failures: usize,
     pub fallback_uplink_accepted_bytes: u64,
     pub fallback_downlink_accepted_bytes: u64,
     pub direct_read_committed: usize,
@@ -37,12 +56,19 @@ pub struct RealityServerAsyncSnapshot {
 }
 
 #[derive(Default)]
+struct DestWarnThrottle {
+    last_emitted: Option<Instant>,
+    suppressed: usize,
+}
+
+#[derive(Default)]
 struct RealityServerAsyncState {
     outcomes: Mutex<RealityServerAsyncSnapshot>,
     cpu: Mutex<Option<Arc<RealityCpuState>>>,
     buffers: Arc<RealityHandshakeBufferState>,
     fallback_uplink_accepted: AtomicU64,
     fallback_downlink_accepted: AtomicU64,
+    dest_warn_throttle: Mutex<DestWarnThrottle>,
 }
 
 #[derive(Clone)]
@@ -148,6 +174,45 @@ impl RealityServerAsyncObserver {
             counters.fallback_cancelled += 1;
         } else {
             counters.authenticated_cancelled += 1;
+        }
+    }
+
+    pub fn pre_handoff_failure(&self, stage: RealityPreHandoffFailureStage) {
+        let mut counters = self
+            .0
+            .outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match stage {
+            RealityPreHandoffFailureStage::ClientHello => counters.client_hello_failures += 1,
+            RealityPreHandoffFailureStage::TargetDial => counters.target_dial_failures += 1,
+            RealityPreHandoffFailureStage::TargetObservation => {
+                counters.target_observation_failures += 1;
+            }
+            RealityPreHandoffFailureStage::OuterTls => counters.outer_tls_failures += 1,
+        }
+    }
+
+    /// Checks whether a REALITY `dest` failure warning should be emitted at
+    /// `now` under `interval` throttling. Returns `Some(suppressed_count)` when
+    /// a warning should be emitted, or `None` when suppressed.
+    #[must_use]
+    pub fn take_dest_warn_emission(&self, now: Instant, interval: Duration) -> Option<usize> {
+        let mut throttle = self
+            .0
+            .dest_warn_throttle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if throttle
+            .last_emitted
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= interval)
+        {
+            let suppressed = std::mem::take(&mut throttle.suppressed);
+            throttle.last_emitted = Some(now);
+            Some(suppressed)
+        } else {
+            throttle.suppressed = throttle.suppressed.saturating_add(1);
+            None
         }
     }
 

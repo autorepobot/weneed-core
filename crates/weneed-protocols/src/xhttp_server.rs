@@ -17,7 +17,7 @@ use tokio::task::{JoinError, JoinSet};
 use weneed_config_adapter::{NativeXhttpPlan, XhttpHttpVersion, XhttpPlan};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_reality_server_runtime::{
-    AuthenticatedRelayTermination, DeadlineError, RealityServerRuntime, RuntimeError,
+    DeadlineError, RealityServerRuntime, RuntimeError,
 };
 use weneed_routing_core::{AddressSelector, Dialer, Resolver};
 
@@ -38,7 +38,7 @@ use crate::reality_server_async_handshake::{
     handshake,
 };
 use crate::reality_server_async_observe::RealityServerAsyncObserver;
-use crate::reality_server_async_session::relay_fallback;
+use crate::reality_server_async_session::run_observed_fallback_relay;
 use crate::server_network::ServerNetwork;
 use crate::tcp_inbound::TcpInboundListener;
 use crate::vless_stream_server::{self, StreamOwner};
@@ -858,14 +858,17 @@ impl Server {
                 return;
             }
         };
-        context.permits.release_handshake();
         match outcome {
             RealityAsyncHandshakeOutcome::Authenticated(handoff) => {
+                context.permits.release_handshake();
                 Box::pin(self.run_reality_authenticated(handoff, &context, conn_endpoint))
                     .await;
             }
             RealityAsyncHandshakeOutcome::Fallback(handoff) => {
-                self.run_fallback(handoff).await;
+                Box::pin(run_observed_fallback_relay(handoff, &self.reality, || {
+                    context.permits.release_handshake();
+                }))
+                .await;
             }
         }
     }
@@ -899,18 +902,6 @@ impl Server {
                 context.observer.handshakes_cancelled();
             }
             Err(error) => context.observer.handshake_failure(error.to_string()),
-        }
-    }
-
-    async fn run_fallback(
-        &self,
-        handoff: crate::reality_server_async_handshake::RealityFallbackAsyncHandoff,
-    ) {
-        self.reality.started(true);
-        match Box::pin(relay_fallback(handoff, &self.reality)).await {
-            Ok(AuthenticatedRelayTermination::EndOfStream) => self.reality.completed(true),
-            Ok(AuthenticatedRelayTermination::Cancelled) => self.reality.cancelled(true),
-            Err(error) => self.reality.failed(true, &error.to_string()),
         }
     }
 

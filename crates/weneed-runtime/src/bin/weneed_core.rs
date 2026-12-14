@@ -1707,8 +1707,9 @@ mod cli_signal_reload_tests {
     }
 
     fn alloc_free_port() -> u16 {
-        let sock = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        sock.local_addr().unwrap().port()
+        // Use the process-wide non-ephemeral test port allocator so parallel
+        // CLI reload tests never pick colliding loopback ports.
+        weneed_protocols::test_ports::free_v4_tcp_port()
     }
 
     #[test]
@@ -1792,7 +1793,7 @@ mod cli_signal_reload_tests {
         assert!(execute_signal_reload(&shared, &mut out).unwrap());
         let ev1: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(ev1["event"], "CORE_RELOAD");
-        assert_eq!(ev1["ok"], true);
+        assert_eq!(ev1["ok"], true, "unexpected CORE_RELOAD event: {ev1}");
         assert_eq!(ev1["configGen"], 2);
 
         // Negative: after a runtime mutation, non-signal reload without discardMutations returns conflict=true.
@@ -1827,7 +1828,7 @@ mod cli_signal_reload_tests {
         out.clear();
         assert!(execute_signal_reload(&shared, &mut out).unwrap());
         let ev3: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(ev3["ok"], true);
+        assert_eq!(ev3["ok"], true, "unexpected CORE_RELOAD event: {ev3}");
         assert_eq!(ev3["configGen"], 4);
         assert_eq!(ev3["hasRuntimeMutations"], false);
 
@@ -2002,7 +2003,7 @@ mod cli_signal_reload_tests {
         );
         let ev: serde_json::Value = serde_json::from_slice(&out_bytes).unwrap();
         assert_eq!(ev["event"], "CORE_RELOAD");
-        assert_eq!(ev["ok"], true);
+        assert_eq!(ev["ok"], true, "unexpected SIGHUP CORE_RELOAD event: {ev}");
         assert_eq!(ev["configGen"], 2);
 
         listener.shutdown_and_join();

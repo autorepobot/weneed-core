@@ -23,9 +23,9 @@ use crate::RealityServerBuildError;
 /// Total handshake budget for a standalone REALITY listener.
 pub const REALITY_FLIGHT_DEADLINE: Duration = Duration::from_secs(10);
 const CLIENT_HELLO_DEADLINE: Duration = Duration::from_secs(3);
-const TARGET_DIAL_DEADLINE: Duration = Duration::from_secs(2);
-const TARGET_OBSERVATION_DEADLINE: Duration = Duration::from_secs(3);
-const AUTHENTICATED_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(3);
+const TARGET_DIAL_DEADLINE: Duration = Duration::from_secs(3);
+const TARGET_OBSERVATION_DEADLINE: Duration = Duration::from_secs(4);
+const AUTHENTICATED_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(4);
 const FALLBACK_HANDOFF_DEADLINE: Duration = Duration::from_secs(2);
 const CANCELLATION_POLL: Duration = Duration::from_millis(20);
 
