@@ -1390,6 +1390,9 @@ impl RawEndpoint {
         let Some(client) = &self.http_upgrade else {
             return Ok(0);
         };
+        // HTTPUpgrade is not a pure-TCP Vision bypass carrier; revoke any
+        // outer TLS/REALITY direct handle extracted before the upgrade.
+        io.clear_direct_control();
         if !header.is_empty() && (client.plan.fast_open() || client.plan.early_data().is_some()) {
             facts.update(|s| {
                 s.carrier_write_observed = true;

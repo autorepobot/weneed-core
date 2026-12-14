@@ -339,7 +339,7 @@ where
                     return Err(handshake_read_err(err.kind()));
                 }
             };
-            let tls_stream = match hs {
+            let mut tls_stream = match hs {
                 AcceptServerTlsOutcome::Established(stream) => stream,
                 AcceptServerTlsOutcome::AcmeChallengeServed => {
                     drop(handshake_guard);
@@ -377,6 +377,24 @@ where
                 crate::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             let outer_is_tls13 =
                 tls_stream.negotiated_protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
+            let reality_direct = if outer_is_tls13
+                && prepared.is_pure_tcp
+                && prepared.runtime.server_encryption().is_none()
+            {
+                match tls_stream.tls_server_direct_control() {
+                    Ok(ctrl) => Some(ctrl),
+                    Err(err) => {
+                        if has_vision_users {
+                            prepared.state.raw.handshake_failure(err.to_string());
+                            drop(handshake_guard);
+                            return Err(handshake_read_err(err.kind()));
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             prepared.state.raw.record_alpn(alpn.as_deref());
             prepared.state.raw.tls_handshake_completed_with_version(outer_is_tls13);
             let conn_sni = tls_stream
@@ -394,7 +412,7 @@ where
                 alpn.as_deref(),
                 VlessCarrierMeta {
                     outer_is_tls13_or_reality: outer_is_tls13,
-                    reality_direct: None,
+                    reality_direct,
                     conn_sni,
                     conn_alpn,
                     endpoint,

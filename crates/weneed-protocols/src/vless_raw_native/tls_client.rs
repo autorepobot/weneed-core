@@ -976,6 +976,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trojan_vision_endpoint_rejects_tls12_on_begin_and_mux_carrier() {
+        for is_mux in [false, true] {
+            let (server_cfg, tls12_and_13_client) = test_tls_configs(&rustls::version::TLS12);
+            let (addr, server_thread) = spawn_single_tls_server(server_cfg);
+
+            let json = format!(
+                r#"{{
+                  "inbound": [{{
+                    "tag": "in-socks",
+                    "protocol": "socks",
+                    "listen": {{ "address": "127.0.0.1", "port": 1080 }}
+                  }}],
+                  "outbound": [{{
+                    "tag": "trojan-vision",
+                    "protocol": "trojan",
+                    "server": {{ "address": "127.0.0.1", "port": {} }},
+                    "settings": {{
+                      "password": "trojan-tls12-reject-pw",
+                      "flow": "vision"
+                    }},
+                    "security": {{
+                      "type": "tls",
+                      "settings": {{
+                        "serverName": "vision-tls.test",
+                        "minVersion": "1.3",
+                        "insecure": true
+                      }}
+                    }}
+                  }}],
+                  "route": {{ "final": "trojan-vision" }}
+                }}"#,
+                addr.port()
+            );
+            let parsed = weneed_config_adapter::parse_native_config_json(&json)
+                .expect("parse Trojan Vision test config");
+            let outbound = &parsed.outbounds()[0];
+            let weneed_config_adapter::OutboundProtocolPlan::Trojan(trojan_plan) =
+                outbound.protocol()
+            else {
+                panic!("expected Trojan outbound plan");
+            };
+            let mut ep = RawEndpoint::prepare_native_trojan_with_context(
+                outbound,
+                trojan_plan,
+                crate::vless_raw_native::types::RawEndpointPrepareContext {
+                    platform: PlatformNetwork::default(),
+                    download_platform: None,
+                    client: None,
+                    counters: Arc::new(RawCounters::default()),
+                    resolution_backend: None,
+                    selector: Arc::new(weneed_routing_core::FirstAddress),
+                    ws_domain_mode: crate::vless_raw_native::types::WsDomainResolutionMode::Startup,
+                    quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
+                    quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+                },
+            )
+            .expect("prepare Trojan Vision endpoint");
+            // Simulate a runtime TLS client config permitting Tls12And13 to prove the post-handshake Vision gate.
+            ep.tls = Some(tls12_and_13_client);
+
+            let facts = Arc::new(RawSessionFacts::new());
+            let cancel = CancellationToken::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let err = if is_mux {
+                match ep
+                    .open_mux_carrier(None, deadline, &cancel, Arc::clone(&facts), None)
+                    .await
+                {
+                    Ok(_) => panic!("Trojan Vision XUDP mux + TLS 1.2 must fail"),
+                    Err(e) => e,
+                }
+            } else {
+                let dst =
+                    Destination::new(Network::Tcp, Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)), 80);
+                match ep
+                    .begin_scoped(&dst, deadline, &cancel, Arc::clone(&facts), None)
+                    .await
+                {
+                    Ok(_) => panic!("Trojan Vision TCP + TLS 1.2 must fail"),
+                    Err(e) => e,
+                }
+            };
+            assert_eq!(err.phase, Phase::Authentication);
+            assert_eq!(err.kind, Kind::ProtocolVersion);
+            let bytes_received = server_thread.join().expect("join TLS 1.2 server thread");
+            assert_eq!(
+                bytes_received, 0,
+                "Trojan Vision header must NOT be sent after TLS 1.2 Vision rejection"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn tls_client_tfo_connect_uses_tfo_tls_ktls_probe_and_roundtrips() {
         use std::io::Write as _;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

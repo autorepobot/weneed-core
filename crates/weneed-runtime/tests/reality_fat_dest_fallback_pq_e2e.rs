@@ -973,6 +973,9 @@ fn reality_require_pq_key_exchange_async_core_wire_tee_and_server_tls_io_mixed_f
                 let mut resp = Vec::new();
                 tls.read_to_end(&mut resp).expect("fallback probe read");
                 assert_eq!(resp, CAMOUFLAGE_HTTP_RESP);
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+                let _ = tls.sock.shutdown(Shutdown::Write);
                 ok_counter.fetch_add(1, Ordering::AcqRel);
             }));
         }
@@ -985,6 +988,33 @@ fn reality_require_pq_key_exchange_async_core_wire_tee_and_server_tls_io_mixed_f
     let all_sessions = tee.wait_for_sessions(5, Duration::from_secs(10));
     let _ = client.shutdown().expect("client shutdown");
     let srv_ctrl = server.control();
+    // Wait for the server's async session tasks to settle before
+    // `server.shutdown()` cancels in-flight relays (avoids racing terminal
+    // counters against shutdown `cancelled` on fast loopback teardown). The
+    // non-PQ REALITY spiderX crawl may reset/close abruptly on Windows loopback
+    // after seeing the camouflage response, so require all 3 fallbacks to
+    // finish cleanly or fail on peer close while the 2 clean HTTPS probes
+    // complete normally.
+    let settle_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(snap) = srv_ctrl.native_vless_server_snapshot()
+            && snap.active == 0
+            && snap.reality.as_ref().is_some_and(|r| {
+                r.authenticated_completed == 2
+                    && r.fallback_started == 3
+                    && r.fallback_completed + r.fallback_failed == 3
+                    && r.fallback_cancelled == 0
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "server did not finish settling 2 authenticated + 3 fallback sessions before shutdown: {:?}",
+            srv_ctrl.native_vless_server_snapshot()
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
     let srv_report = server.shutdown().expect("server shutdown");
     assert_eq!(srv_report.cleanup_failures(), []);
     drop(tee);
@@ -1020,9 +1050,19 @@ fn reality_require_pq_key_exchange_async_core_wire_tee_and_server_tls_io_mixed_f
     let reality_snap = srv_snap.reality.as_ref().expect("reality snapshot");
     assert_eq!(reality_snap.authenticated_completed, 2);
     assert_eq!(
-        reality_snap.fallback_completed, 3,
+        reality_snap.fallback_started, 3,
         "expected 1 non-PQ client fallback + 2 unauthenticated HTTPS probes = 3 fallbacks"
     );
+    assert_eq!(
+        reality_snap.fallback_completed + reality_snap.fallback_failed,
+        3,
+        "all 3 fallback relays must settle before shutdown: {reality_snap:?}"
+    );
+    assert!(
+        reality_snap.fallback_completed >= 2,
+        "both explicit HTTPS fallback probes must complete cleanly: {reality_snap:?}"
+    );
+    assert_eq!(reality_snap.fallback_cancelled, 0);
     assert_eq!(
         (
             srv_snap.close_notify_received,

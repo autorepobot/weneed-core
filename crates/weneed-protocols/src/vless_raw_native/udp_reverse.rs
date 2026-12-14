@@ -536,6 +536,7 @@ impl RawEndpoint {
                     drop(request_buffer);
                     result.map_err(|e| facts.fail(e))?;
                     facts.update(|s| s.request_submitted_at = Some(Instant::now()));
+                    io.clear_direct_control();
                     let (read_half, write_half, classification) = vision_client_halves_with_options(
                         BodyFacadeRead::new_no_direct(),
                         BodyFacadeWrite::new_no_direct(),
@@ -563,6 +564,7 @@ impl RawEndpoint {
                     })
                 }
                 RawBodyKind::Encrypted | RawBodyKind::VisionEncrypted => {
+                    io.clear_direct_control();
                     let vless = self.vless_runtime(&facts)?;
                     let encryption = vless.encryption().ok_or_else(|| {
                         facts.fail(VlessRawFailure::new(

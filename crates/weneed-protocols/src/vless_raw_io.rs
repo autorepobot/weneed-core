@@ -546,9 +546,15 @@ impl RawIo {
             Self::TfoReality(stream) => stream.direct_control_if_available(),
             #[cfg(unix)]
             Self::UnixReality(stream) => stream.direct_control_if_available(),
-            Self::Prefixed(stream) => stream.io.take_reality_direct_control(),
-            Self::Shadowsocks(stream) => stream.get_mut().take_reality_direct_control(),
+            Self::Tls(stream) => stream.client_tls_direct_control_if_available(),
+            Self::AntiDpiTls(stream) => stream.client_tls_direct_control_if_available(),
+            Self::TfoTls(stream) => stream.client_tls_direct_control_if_available(),
+            #[cfg(unix)]
+            Self::UnixTls(stream) => stream.client_tls_direct_control_if_available(),
             Self::Network(network) => network.inner.take_reality_direct_control(),
+            // Non-pure-TCP wrappers (`Prefixed` TCP HTTP header, `Shadowsocks`,
+            // `Ws`, `Grpc`, `Xhttp*`, `Quic`, `Mkcp*`, `Http1`, `LegacyH2`, etc.)
+            // never expose outer TLS/REALITY direct bypass controls.
             _ => Ok(None),
         }
     }
@@ -971,6 +977,18 @@ impl OwnedRawIo {
         self
     }
 
+    #[must_use]
+    pub const fn has_direct_control(&self) -> bool {
+        self.direct.is_some()
+    }
+
+    /// Revokes any previously extracted outer TLS/REALITY direct-bypass handle
+    /// when a non-pure-TCP layer (`HTTPUpgrade`, Shadowsocks AEAD, VLESS
+    /// Encryption, Mux, or Reverse) is layered on top of this connection.
+    pub fn clear_direct_control(&mut self) {
+        self.direct = None;
+    }
+
     /// Wraps the inner transport in a Shadowsocks AEAD stream layer.
     ///
     /// # Errors
@@ -986,6 +1004,8 @@ impl OwnedRawIo {
                 "unexpected unconsumed HTTPUpgrade prefix before Shadowsocks encryption",
             ));
         }
+        self.direct = None;
+        self.encryption_direct = None;
         let inner = self
             .inner
             .take()
@@ -2045,6 +2065,10 @@ impl NativeSocksRead for RawReader {
                 && !self.whole_connection_close
                 && s.security == Some(VlessRawSecurity::Tls)
                 && s.negotiated_alpn_escaped.as_deref() != Some("h3")
+                && !self
+                    .direct
+                    .as_ref()
+                    .is_some_and(RealityDirectControl::read_requested)
             {
                 s.tls_peer_close_notify_at.get_or_insert_with(Instant::now);
             }

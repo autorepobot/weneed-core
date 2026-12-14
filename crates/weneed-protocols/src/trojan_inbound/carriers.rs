@@ -222,7 +222,7 @@ where
                     return Err(handshake_read_err(err.kind()));
                 }
             };
-            let tls_stream = match hs {
+            let mut tls_stream = match hs {
                 AcceptServerTlsOutcome::Established(stream) => stream,
                 AcceptServerTlsOutcome::AcmeChallengeServed => {
                     drop(handshake_guard);
@@ -247,6 +247,23 @@ where
                 crate::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             let outer_tls13 = tls_stream.negotiated_protocol_version()
                 == Some(rustls::ProtocolVersion::TLSv1_3);
+            let reality_direct = if outer_tls13
+                && prepared.is_pure_tcp
+                && prepared.plan.shadowsocks().is_none()
+            {
+                match tls_stream.tls_server_direct_control() {
+                    Ok(ctrl) => Some(ctrl),
+                    Err(err) => {
+                        if has_vision_users {
+                            drop(handshake_guard);
+                            return Err(handshake_read_err(err.kind()));
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let conn_sni = tls_stream
                 .requested_server_name()
                 .unwrap_or_default()
@@ -257,7 +274,7 @@ where
             Box::pin(serve_trojan_carrier_stream(
                 tls_stream,
                 outer_tls13,
-                None,
+                reality_direct,
                 conn_sni,
                 conn_alpn,
                 endpoint,
@@ -327,7 +344,9 @@ where
                 }
                 RealityAsyncHandshakeOutcome::Authenticated(handoff) => {
                     let (mut tls_stream, _, proof, _) = handoff.into_parts();
-                    let reality_direct = if prepared.is_pure_tcp {
+                    let reality_direct = if prepared.is_pure_tcp
+                        && prepared.plan.shadowsocks().is_none()
+                    {
                         match tls_stream.server_direct_control(proof) {
                             Ok(ctrl) => Some(ctrl),
                             Err(err) => {

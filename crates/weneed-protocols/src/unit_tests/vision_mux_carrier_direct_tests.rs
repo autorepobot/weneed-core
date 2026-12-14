@@ -321,7 +321,9 @@ impl AsyncWrite for TapDuplex {
     }
 }
 
-fn build_test_tls13_configs() -> (Arc<ClientConfig>, Arc<ServerConfig>) {
+fn build_test_tls_configs(
+    version: &'static rustls::SupportedProtocolVersion,
+) -> (Arc<ClientConfig>, Arc<ServerConfig>) {
     let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("generate CA key");
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -338,13 +340,13 @@ fn build_test_tls13_configs() -> (Arc<ClientConfig>, Arc<ServerConfig>) {
         .add(CertificateDer::from(issuer.der().to_vec()))
         .expect("add CA root");
     let client_cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("client TLS 1.3")
+        .with_protocol_versions(&[version])
+        .expect("client TLS version")
         .with_root_certificates(roots)
         .with_no_client_auth();
     let mut server_cfg = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("server TLS 1.3")
+        .with_protocol_versions(&[version])
+        .expect("server TLS version")
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from(leaf_cert.der().to_vec())],
@@ -353,6 +355,10 @@ fn build_test_tls13_configs() -> (Arc<ClientConfig>, Arc<ServerConfig>) {
         .expect("server cert");
     server_cfg.send_tls13_tickets = 0;
     (Arc::new(client_cfg), Arc::new(server_cfg))
+}
+
+fn build_test_tls13_configs() -> (Arc<ClientConfig>, Arc<ServerConfig>) {
+    build_test_tls_configs(&rustls::version::TLS13)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -473,4 +479,423 @@ async fn vision_mux_carrier_post_direct_peer_alert_race_emits_zero_outer_tls_byt
         s2c_before_race,
         "direct shutdown must emit zero outer TLS close_notify bytes"
     );
+}
+
+async fn assert_plain_tls13_direct_control_and_bypass() {
+    let (client_cfg, server_cfg) = build_test_tls_configs(&rustls::version::TLS13);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let client_conn = ClientConnection::new(
+        client_cfg,
+        ServerName::try_from("vision-race.test").expect("server name"),
+    )
+    .expect("create TLS 1.3 client conn");
+    let server_conn = ServerConnection::new(server_cfg).expect("create TLS 1.3 server conn");
+    let mut client_tls = RustlsAsyncStream::new(client_io, client_conn);
+    let mut server_tls = RustlsAsyncStream::new(server_io, server_conn);
+
+    // Incomplete handshakes must fail closed on both sides.
+    assert_eq!(
+        client_tls
+            .client_tls_direct_control_if_available()
+            .expect_err("handshaking client must refuse direct control")
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        server_tls
+            .tls_server_direct_control()
+            .expect_err("handshaking server must refuse direct control")
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    tokio::try_join!(
+        client_tls.complete_client_handshake(),
+        server_tls.complete_server_handshake(),
+    )
+    .expect("complete plain TLS 1.3 handshake");
+
+    let cli_ctrl = client_tls
+        .client_tls_direct_control_if_available()
+        .expect("completed TLS 1.3 client direct control result")
+        .expect("completed TLS 1.3 client must grant direct control");
+    let srv_ctrl = server_tls
+        .tls_server_direct_control()
+        .expect("completed TLS 1.3 server must grant direct control");
+
+    cli_ctrl.request_write();
+    srv_ctrl.request_read();
+    client_tls.flush().await.expect("commit client direct write");
+    let raw_payload = b"plain-tls13-direct-bypass-raw-bytes";
+    client_tls
+        .write_all(raw_payload)
+        .await
+        .expect("write raw payload in direct mode");
+    client_tls.shutdown().await.expect("direct TCP shutdown");
+
+    let mut received = Vec::new();
+    server_tls
+        .read_to_end(&mut received)
+        .await
+        .expect("server reads raw direct bytes to EOF");
+    assert_eq!(received, raw_payload);
+
+    let cli_closure = client_tls.closure_snapshot();
+    assert!(
+        cli_closure.local_close_notify_flushed_at.is_none(),
+        "direct TLS 1.3 shutdown must NOT send outer close_notify"
+    );
+    assert!(
+        cli_closure.local_shutdown_at.is_some(),
+        "direct TLS 1.3 shutdown must still record local transport shutdown"
+    );
+    assert!(
+        server_tls.closure_snapshot().peer_close_notify_at.is_none(),
+        "direct TLS 1.3 EOF must NOT record outer peer close_notify"
+    );
+}
+
+async fn assert_plain_tls12_refuses_direct_and_keeps_close_notify() {
+    let (client_cfg, server_cfg) = build_test_tls_configs(&rustls::version::TLS12);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let client_conn = ClientConnection::new(
+        client_cfg,
+        ServerName::try_from("vision-race.test").expect("server name"),
+    )
+    .expect("create TLS 1.2 client conn");
+    let server_conn = ServerConnection::new(server_cfg).expect("create TLS 1.2 server conn");
+    let mut client_tls = RustlsAsyncStream::new(client_io, client_conn);
+    let mut server_tls = RustlsAsyncStream::new(server_io, server_conn);
+
+    tokio::try_join!(
+        client_tls.complete_client_handshake(),
+        server_tls.complete_server_handshake(),
+    )
+    .expect("complete plain TLS 1.2 handshake");
+
+    assert!(
+        client_tls
+            .client_tls_direct_control_if_available()
+            .expect("TLS 1.2 client must downgrade cleanly to None")
+            .is_none(),
+        "outer TLS 1.2 client must NEVER grant direct control"
+    );
+    assert_eq!(
+        server_tls
+            .tls_server_direct_control()
+            .expect_err("outer TLS 1.2 server must refuse direct control")
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    // Normal outer TLS 1.2 payload and close_notify remain intact.
+    client_tls
+        .write_all(b"tls12-normal-body")
+        .await
+        .expect("write TLS 1.2 payload");
+    client_tls.shutdown().await.expect("TLS 1.2 client shutdown");
+
+    let mut received = Vec::new();
+    server_tls
+        .read_to_end(&mut received)
+        .await
+        .expect("server reads TLS 1.2 payload to close_notify");
+    assert_eq!(received, b"tls12-normal-body");
+    server_tls.shutdown().await.expect("TLS 1.2 server shutdown");
+
+    assert!(
+        client_tls
+            .closure_snapshot()
+            .local_close_notify_flushed_at
+            .is_some(),
+        "outer TLS 1.2 client must flush clean close_notify"
+    );
+    assert!(
+        server_tls.closure_snapshot().peer_close_notify_at.is_some(),
+        "outer TLS 1.2 server must observe peer close_notify"
+    );
+}
+
+async fn assert_post_close_notify_tls13_refuses_direct_control() {
+    let (client_cfg, server_cfg) = build_test_tls_configs(&rustls::version::TLS13);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let client_conn = ClientConnection::new(
+        client_cfg,
+        ServerName::try_from("vision-race.test").expect("server name"),
+    )
+    .expect("create post-close TLS 1.3 client conn");
+    let server_conn =
+        ServerConnection::new(server_cfg).expect("create post-close TLS 1.3 server conn");
+    let mut client_tls = RustlsAsyncStream::new(client_io, client_conn);
+    let mut server_tls = RustlsAsyncStream::new(server_io, server_conn);
+
+    tokio::try_join!(
+        client_tls.complete_client_handshake(),
+        server_tls.complete_server_handshake(),
+    )
+    .expect("complete post-close TLS 1.3 handshake");
+
+    client_tls.shutdown().await.expect("send client close_notify");
+    server_tls.shutdown().await.expect("send server close_notify");
+
+    assert_eq!(
+        client_tls
+            .client_tls_direct_control_if_available()
+            .expect_err("post-close_notify client must refuse direct control")
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        server_tls
+            .tls_server_direct_control()
+            .expect_err("post-close_notify server must refuse direct control")
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plain_tls_direct_control_grants_tls13_and_refuses_tls12_handshaking_and_post_close_notify()
+{
+    assert_plain_tls13_direct_control_and_bypass().await;
+    assert_plain_tls12_refuses_direct_and_keeps_close_notify().await;
+    assert_post_close_notify_tls13_refuses_direct_control().await;
+}
+
+fn encode_vision_direct_frame(payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(0x02);
+    let len = u16::try_from(payload.len()).expect("payload length fits u16");
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&0u16.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+async fn assert_carrier_without_direct_control_stays_unavailable(is_trojan: bool) {
+    let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+    let (srv_rd, srv_wr) = tokio::io::split(server_side);
+    let mut carrier = if is_trojan {
+        VisionMuxCarrierIo::new_trojan_tcp(
+            srv_rd,
+            srv_wr,
+            Vec::new(),
+            TEST_USER_ID,
+            PaddingParameters::default(),
+            None,
+        )
+    } else {
+        VisionMuxCarrierIo::new_vless_tcp(
+            srv_rd,
+            srv_wr,
+            Vec::new(),
+            TEST_USER_ID,
+            PaddingParameters::default(),
+            None,
+            None,
+        )
+    };
+
+    let inner_client_hello = synthetic_inner_tls13_client_hello();
+    let framed_ch = encode_vision_continue_frame(&inner_client_hello);
+    client_side
+        .write_all(&framed_ch)
+        .await
+        .expect("write framed inner ClientHello");
+    let mut decoded_ch = vec![0u8; inner_client_hello.len()];
+    carrier
+        .read_exact(&mut decoded_ch)
+        .await
+        .expect("carrier reads inner ClientHello");
+    assert_eq!(decoded_ch, inner_client_hello);
+
+    // Server writes inner TLS 1.3 ServerHello + ApplicationData. Without a direct control
+    // handle, capability MUST downgrade to Unavailable and NEVER emit CMD=0x02 on wire.
+    let inner_server_hello = synthetic_inner_tls13_server_hello();
+    let inner_app = build_tls13_record(0x17, &[0xAB; 64]);
+    carrier
+        .write_all(&inner_server_hello)
+        .await
+        .expect("carrier writes inner ServerHello");
+    carrier
+        .write_all(&inner_app)
+        .await
+        .expect("carrier writes inner ApplicationData");
+    carrier.flush().await.expect("carrier flushes downlink");
+
+    let mut downlink_wire = vec![0u8; 4096];
+    let n = client_side
+        .read(&mut downlink_wire)
+        .await
+        .expect("read downlink Vision frames");
+    downlink_wire.truncate(n);
+    assert!(
+        downlink_wire.len() > 16 && downlink_wire[..16] == TEST_USER_ID,
+        "downlink must start with Vision UUID/sync marker"
+    );
+    let mut pos = 16usize;
+    while pos + 5 <= downlink_wire.len() {
+        let cmd = downlink_wire[pos];
+        assert_ne!(
+            cmd, 0x02,
+            "carrier without direct control must NEVER emit CMD=0x02 Direct (trojan={is_trojan})"
+        );
+        let content_len =
+            usize::from(u16::from_be_bytes([downlink_wire[pos + 1], downlink_wire[pos + 2]]));
+        let pad_len =
+            usize::from(u16::from_be_bytes([downlink_wire[pos + 3], downlink_wire[pos + 4]]));
+        pos = pos + 5 + content_len + pad_len;
+        if cmd == 0x01 {
+            break;
+        }
+    }
+
+    // Injecting an uplink CMD=0x02 Direct frame must fail closed with InvalidData.
+    let injected_direct = encode_vision_direct_frame(&build_tls13_record(0x17, &[0x99; 32]));
+    client_side
+        .write_all(&injected_direct)
+        .await
+        .expect("inject uplink CMD=0x02 frame");
+    let mut probe = [0u8; 64];
+    let err = carrier
+        .read(&mut probe)
+        .await
+        .expect_err("carrier without direct control must reject injected CMD=0x02");
+    let vision_err = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<weneed_vision_core::VisionReaderError>());
+    assert!(
+        matches!(
+            vision_err,
+            Some(weneed_vision_core::VisionReaderError::UnsupportedDirect)
+        ),
+        "injected CMD=0x02 without direct control must fail closed with UnsupportedDirect, got {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn anti_split_vision_mux_carrier_downgrades_to_unavailable_when_direct_absent() {
+    assert_carrier_without_direct_control_stays_unavailable(false).await;
+    assert_carrier_without_direct_control_stays_unavailable(true).await;
+}
+
+async fn establish_loopback_raw_tls(
+    version: &'static rustls::SupportedProtocolVersion,
+) -> (
+    crate::raw_tls_async::RawTlsAsyncStream,
+    tokio::task::JoinHandle<()>,
+) {
+    let (client_cfg, server_cfg) = build_test_tls_configs(version);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback TLS listener");
+    let addr = listener.local_addr().expect("listener local_addr");
+    let srv_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept loopback client");
+        let conn = ServerConnection::new(server_cfg).expect("server conn");
+        let mut srv = RustlsAsyncStream::new(tcp, conn);
+        let _ = srv.complete_server_handshake().await;
+        let mut drain = [0u8; 32];
+        let _ = srv.read(&mut drain).await;
+    });
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect loopback TLS");
+    let cli_conn = ClientConnection::new(
+        client_cfg,
+        ServerName::try_from("vision-race.test").expect("server name"),
+    )
+    .expect("client conn");
+    let facts = Arc::new(crate::vless_raw_state::RawSessionFacts::new());
+    let mut raw_tls = crate::raw_tls_async::RawTlsAsyncStream::new(tcp, cli_conn, facts);
+    raw_tls
+        .complete_handshake()
+        .await
+        .expect("complete RawTlsAsyncStream handshake");
+    (raw_tls, srv_task)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn owned_raw_io_gates_plain_tls_direct_by_version_prefixed_and_shadowsocks() {
+    let counters = crate::vless_raw_state::RawCounters::default();
+
+    // Plain TLS 1.3 pure TCP grants direct control; wrapping in Shadowsocks revokes it.
+    let (tls13, srv1) = establish_loopback_raw_tls(&rustls::version::TLS13).await;
+    let facts1 = Arc::new(crate::vless_raw_state::RawSessionFacts::new());
+    let mut owned1 = crate::vless_raw_io::OwnedRawIo::new(
+        crate::vless_raw_io::RawIo::Tls(Box::new(tls13)),
+        facts1,
+        &counters,
+    )
+    .expect("wrap plain TLS 1.3 in OwnedRawIo");
+    assert!(
+        owned1.has_direct_control(),
+        "pure-TCP plain TLS 1.3 OwnedRawIo must acquire direct control"
+    );
+
+    let ss_cfg = weneed_config_adapter::parse_native_config_json(
+        r#"{
+            "inbound": [{"tag": "s", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": 1080}}],
+            "outbound": [{
+                "tag": "trj-ss",
+                "protocol": "trojan",
+                "server": {"address": "127.0.0.1", "port": 443},
+                "security": {"type": "tls", "settings": {"serverName": "vision-race.test"}},
+                "settings": {
+                    "password": "pw",
+                    "shadowsocks": {"method": "aes-128-gcm", "password": "ss-pw"}
+                }
+            }],
+            "route": {"final": "trj-ss"}
+        }"#,
+    )
+    .expect("parse Trojan Shadowsocks test config");
+    let ss_plan = match ss_cfg.outbounds()[0].protocol() {
+        weneed_config_adapter::OutboundProtocolPlan::Trojan(trj) => trj
+            .native()
+            .and_then(weneed_config_adapter::NativeTrojanOutboundPlan::shadowsocks)
+            .expect("Trojan Shadowsocks plan"),
+        _ => panic!("expected Trojan outbound"),
+    };
+    owned1
+        .wrap_shadowsocks(ss_plan)
+        .expect("wrap OwnedRawIo in Shadowsocks AEAD");
+    assert!(
+        !owned1.has_direct_control(),
+        "wrap_shadowsocks must revoke any previously extracted direct control"
+    );
+    drop(owned1);
+    let _ = srv1.await;
+
+    // Plain TLS 1.2 pure TCP must never acquire direct control.
+    let (tls12, srv2) = establish_loopback_raw_tls(&rustls::version::TLS12).await;
+    let facts2 = Arc::new(crate::vless_raw_state::RawSessionFacts::new());
+    let owned2 = crate::vless_raw_io::OwnedRawIo::new(
+        crate::vless_raw_io::RawIo::Tls(Box::new(tls12)),
+        facts2,
+        &counters,
+    )
+    .expect("wrap plain TLS 1.2 in OwnedRawIo");
+    assert!(
+        !owned2.has_direct_control(),
+        "pure-TCP plain TLS 1.2 OwnedRawIo must NOT acquire direct control"
+    );
+    drop(owned2);
+    let _ = srv2.await;
+
+    // Prefixed (TCP HTTP header obfuscation) wrapping plain TLS 1.3 must NOT acquire direct control.
+    let (tls13_prefixed, srv3) = establish_loopback_raw_tls(&rustls::version::TLS13).await;
+    let facts3 = Arc::new(crate::vless_raw_state::RawSessionFacts::new());
+    let prefixed = crate::vless_raw_io::RawIo::Prefixed(Box::new(crate::prefixed_io::PrefixedIo {
+        io: crate::vless_raw_io::RawIo::Tls(Box::new(tls13_prefixed)),
+        prefix: bytes::Bytes::new(),
+    }));
+    let owned3 = crate::vless_raw_io::OwnedRawIo::new(prefixed, facts3, &counters)
+        .expect("wrap Prefixed TLS 1.3 in OwnedRawIo");
+    assert!(
+        !owned3.has_direct_control(),
+        "Prefixed (TCP HTTP header) RawIo must NOT acquire outer TLS direct control"
+    );
+    drop(owned3);
+    let _ = srv3.await;
 }

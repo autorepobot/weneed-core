@@ -161,9 +161,14 @@ impl RawEndpoint {
                     )
                     .await?;
                 let (reader, writer) = if is_vision {
+                    let (facade_read, facade_write) = if io.has_direct_control() {
+                        (BodyFacadeRead::new(), BodyFacadeWrite::new())
+                    } else {
+                        (BodyFacadeRead::new_no_direct(), BodyFacadeWrite::new_no_direct())
+                    };
                     let (read_half, write_half, classification) = vision_client_halves_with_options(
-                        BodyFacadeRead::new(),
-                        BodyFacadeWrite::new(),
+                        facade_read,
+                        facade_write,
                         trojan.vision_sync_marker,
                         trojan.vision_padding,
                         true,
@@ -446,9 +451,14 @@ impl RawEndpoint {
                     drop(request_buffer);
                     result.map_err(|e| facts.fail(e))?;
                     facts.update(|s| s.request_submitted_at = Some(Instant::now()));
+                    let (facade_read, facade_write) = if io.has_direct_control() {
+                        (BodyFacadeRead::new(), BodyFacadeWrite::new())
+                    } else {
+                        (BodyFacadeRead::new_no_direct(), BodyFacadeWrite::new_no_direct())
+                    };
                     let (read_half, write_half, classification) = vision_client_halves_with_options(
-                        BodyFacadeRead::new(),
-                        BodyFacadeWrite::new(),
+                        facade_read,
+                        facade_write,
                         user_id,
                         vless.vision_padding_params(),
                         false,
@@ -473,6 +483,9 @@ impl RawEndpoint {
                     }))
                 }
                 RawBodyKind::Encrypted | RawBodyKind::VisionEncrypted => {
+                    // VLESS Encryption retires its own inner AEAD layer while keeping
+                    // outer TLS/REALITY active; never retain an outer direct handle.
+                    io.clear_direct_control();
                     // Resumable encryption handshake on the connected transport,
                     // then the request header inside encrypted records.
                     let vless = self.vless_runtime(&facts)?;
@@ -742,6 +755,7 @@ impl RawEndpoint {
                     )
                     .await?;
                 let (reader, writer) = if is_vision {
+                    io.clear_direct_control();
                     let (read_half, write_half, classification) = vision_client_halves_with_options(
                         BodyFacadeRead::new_no_direct(),
                         BodyFacadeWrite::new_no_direct(),
@@ -986,6 +1000,7 @@ impl RawEndpoint {
                     drop(request_buffer);
                     result.map_err(|e| facts.fail(e))?;
                     facts.update(|s| s.request_submitted_at = Some(Instant::now()));
+                    io.clear_direct_control();
                     let (read_half, write_half, classification) = vision_client_halves_with_options(
                         BodyFacadeRead::new_no_direct(),
                         BodyFacadeWrite::new_no_direct(),
@@ -1013,6 +1028,7 @@ impl RawEndpoint {
                     })
                 }
                 RawBodyKind::Encrypted | RawBodyKind::VisionEncrypted => {
+                    io.clear_direct_control();
                     let is_vision = matches!(self.body, RawBodyKind::VisionEncrypted);
                     if is_vision && mux_tcp_dest.is_some() {
                         return Err(facts.fail(VlessRawFailure::new(

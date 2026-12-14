@@ -359,9 +359,15 @@ impl VisionMuxCarrierIo {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        let allow_direct = reality_direct.is_some();
+        let capability = if allow_direct {
+            RawBypassCapability::BufferedCopy
+        } else {
+            RawBypassCapability::Unavailable
+        };
         let (uplink, downlink) = vision_direction_transforms_with_options(
             sync_marker,
-            RawBypassCapability::BufferedCopy,
+            capability,
             padding,
             true,
         );
@@ -379,7 +385,7 @@ impl VisionMuxCarrierIo {
             out_buf: Vec::new(),
             out_off: 0,
             read_eof: false,
-            allow_direct: true,
+            allow_direct,
             write_state: Some((Box::new(writer), downlink, reality_direct, None)),
             write_fut: None,
             shutdown_fut: None,
@@ -436,9 +442,15 @@ impl VisionMuxCarrierIo {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        let allow_direct = reality_direct.is_some() || encryption_direct.is_some();
+        let capability = if allow_direct {
+            RawBypassCapability::BufferedCopy
+        } else {
+            RawBypassCapability::Unavailable
+        };
         let (uplink, downlink) = vision_direction_transforms_with_options(
             user_id,
-            RawBypassCapability::BufferedCopy,
+            capability,
             padding,
             false,
         );
@@ -456,7 +468,7 @@ impl VisionMuxCarrierIo {
             out_buf: Vec::new(),
             out_off: 0,
             read_eof: false,
-            allow_direct: true,
+            allow_direct,
             write_state: Some((Box::new(writer), downlink, reality_direct, encryption_direct)),
             write_fut: None,
             shutdown_fut: None,

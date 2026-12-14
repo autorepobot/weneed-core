@@ -622,6 +622,37 @@ where
             .clone())
     }
 
+    /// Grants a raw bypass control for a completed plain TLS 1.3 server stream
+    /// on pure-TCP carriers. Never grants direct control on TLS 1.2, incomplete
+    /// handshakes, active kTLS, or after local `close_notify` has been sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PermissionDenied` if the stream is not a completed non-kTLS
+    /// TLS 1.3 server connection without prior local `close_notify`.
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub fn tls_server_direct_control(&mut self) -> io::Result<RealityDirectControl> {
+        let Some(conn) = self.state.connection.as_rustls() else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "TLS server Direct is incompatible with active kTLS",
+            ));
+        };
+        if conn.is_handshaking()
+            || conn.protocol_version() != Some(ProtocolVersion::TLSv1_3)
+            || self.state.io_flags.sent_close_notify
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "TLS server Direct requires a completed TLS 1.3 handshake before close_notify",
+            ));
+        }
+        Ok(self
+            .state.direct_control
+            .get_or_insert_with(RealityDirectControl::default)
+            .clone())
+    }
+
     /// # Errors
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
@@ -926,6 +957,53 @@ where
             ConnectionBackend::Transitioning => None,
         }
     }
+
+    /// Grants a raw bypass control for a completed plain TLS 1.3 client stream
+    /// on pure-TCP carriers, or returns `Ok(None)` when TLS 1.2 was negotiated
+    /// or a non-Vision session has transitioned to kTLS.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PermissionDenied` if the backend is transitioning, if Vision is
+    /// enabled on an active kTLS session, or if the TLS handshake is incomplete
+    /// or has already sent `close_notify`.
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub fn client_tls_direct_control_if_available(
+        &mut self,
+    ) -> io::Result<Option<RealityDirectControl>> {
+        match &self.state.connection {
+            ConnectionBackend::Rustls(conn) => {
+                if conn.is_handshaking() || self.state.io_flags.sent_close_notify {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "TLS client Direct requires a completed handshake before close_notify",
+                    ));
+                }
+                if conn.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
+                    return Ok(None);
+                }
+                Ok(Some(
+                    self.state
+                        .direct_control
+                        .get_or_insert_with(RealityDirectControl::default)
+                        .clone(),
+                ))
+            }
+            ConnectionBackend::Ktls(_) => {
+                if self.state.vision_flow {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "TLS client Direct is unavailable when Vision is enabled on kTLS",
+                    ));
+                }
+                Ok(None)
+            }
+            ConnectionBackend::Transitioning => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "TLS client Direct is unavailable while TLS backend is transitioning",
+            )),
+        }
+    }
 }
 
 impl<IO> RustlsAsyncStream<ClientConnection, IO>
@@ -1122,6 +1200,17 @@ where
     #[must_use]
     pub fn closure_snapshot(&self) -> TlsClosureSnapshot {
         self.state.closure
+    }
+
+    #[cfg(feature = "experimental-vless-raw-async")]
+    #[must_use]
+    pub fn direct_write_requested(&self) -> bool {
+        self.state.write_framing != WriteFraming::Tls
+            || self
+                .state
+                .direct_control
+                .as_ref()
+                .is_some_and(RealityDirectControl::write_requested)
     }
 
     fn observe_tls_failure(&mut self, operation: TlsFailureOperation, error: &io::Error) {

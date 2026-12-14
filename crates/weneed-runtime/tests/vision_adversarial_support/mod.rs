@@ -725,6 +725,10 @@ impl CamouflageTlsServer {
                                 let _ = tls.flush();
                                 tls.conn.send_close_notify();
                                 let _ = tls.flush();
+                                let _ = tls.sock.shutdown(Shutdown::Write);
+                                let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(200)));
+                                let mut drain = [0u8; 512];
+                                while matches!(tls.sock.read(&mut drain), Ok(read_n) if read_n > 0) {}
                             }
                         }));
                     }

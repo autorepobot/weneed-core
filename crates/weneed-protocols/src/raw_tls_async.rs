@@ -337,6 +337,18 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawTlsAsyncStream<IO> {
         self.inner.peer_certificates()
     }
 
+    /// Grants a raw bypass control for a completed plain TLS 1.3 client stream
+    /// on pure-TCP carriers, or returns `Ok(None)` for TLS 1.2 or non-Vision kTLS.
+    ///
+    /// # Errors
+    /// Returns `PermissionDenied` if the handshake is incomplete, local `close_notify`
+    /// was already sent, the backend is transitioning, or Vision is enabled on kTLS.
+    pub fn client_tls_direct_control_if_available(
+        &mut self,
+    ) -> io::Result<Option<crate::reality_direct::RealityDirectControl>> {
+        self.inner.client_tls_direct_control_if_available()
+    }
+
     pub fn set_tls_session_guard(
         &mut self,
         guard: weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard,
@@ -427,9 +439,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawTlsAsyncStream<IO> {
 
     // A blocked write must not block receiving plaintext. The combined waker
     // preserves both directional waiters if this flush replaces socket write
-    // readiness. No new control record is flushed after upload shutdown starts.
+    // readiness. No new control record is flushed after upload shutdown starts
+    // or once direct-write outer TLS bypass has been requested.
     fn poll_read_control(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         if !self.closing
+            && !self.inner.direct_write_requested()
             && let Poll::Ready(Err(error)) = Pin::new(&mut self.inner).poll_flush(cx)
         {
             return Err(error);
