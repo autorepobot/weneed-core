@@ -1,0 +1,252 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: Fedora Copr test
+
+on:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  copr-test:
+    name: RHEL 10 / Copr (4 architectures)
+    runs-on: ubuntu-26.04
+    container:
+      image: quay.io/packit/packit
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fix Git safe directory
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+          git -C "$GITHUB_WORKSPACE" status --short
+
+      - name: Verify Packit environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          packit --version
+          git --version
+          python3 --version
+          command -v rpmbuild
+          rpmbuild --version
+
+      - name: Install SHA-256 compatible GitPython
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 -m pip install --user \
+            --no-cache-dir \
+            --force-reinstall \
+            "git+https://github.com/gitpython-developers/GitPython.git@88c847813295aff0d0ac8bfda0f43e133571b439"
+
+          python3 - <<'PY'
+          import git
+
+          print("GitPython:", git.__file__)
+          print("SHA-1 support:",
+                bool(git.Repo.re_hexsha_only.fullmatch("a" * 40)))
+          print("SHA-256 support:",
+                bool(git.Repo.re_hexsha_only.fullmatch("a" * 64)))
+
+          assert git.Repo.re_hexsha_only.fullmatch("a" * 64)
+          PY
+
+      - name: Generate isolated Packit configuration and RPM spec
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          worktree="$RUNNER_TEMP/packit-copr-worktree"
+          branch="packit-copr-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          # Create an isolated worktree from the exact pushed commit.
+          git worktree add -b "$branch" "$worktree" "$GITHUB_SHA"
+
+          # Read the workspace version without compiling anything.
+          version="$(python3 -c \
+            'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' \
+            "$worktree/Cargo.toml")"
+
+          test -n "$version"
+          echo "Upstream version: $version"
+          echo "Test RPM version: ${version}.test"
+
+          cat > "$worktree/.packit.yaml" <<'PACKIT'
+          # SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+          # SPDX-License-Identifier: BSD-3-Clause
+
+          upstream_project_url: https://github.com/autorepobot/weneed-core
+          upstream_package_name: weneed-core
+          downstream_package_name: weneed-core
+          specfile_path: weneed-core.spec
+          version_suffix: ".test"
+
+          actions:
+            get-current-version:
+              - python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])'
+          PACKIT
+
+          cat > "$worktree/weneed-core.spec" <<'SPEC'
+          # SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+          # SPDX-License-Identifier: BSD-3-Clause
+
+          %global rust_version 1.100.1
+
+          Name:           weneed-core
+          Version:        __WORKSPACE_VERSION__
+          Release:        1%{?dist}
+          Summary:        Weneed Core
+          License:        BSD-3-Clause
+          URL:            https://github.com/autorepobot/weneed-core
+          Source0:        %{name}-%{version}.tar.gz
+
+          BuildRequires:  ca-certificates
+          BuildRequires:  clang
+          BuildRequires:  clang-devel
+          BuildRequires:  cmake
+          BuildRequires:  curl
+          BuildRequires:  gcc
+          BuildRequires:  gcc-c++
+          BuildRequires:  gzip
+          BuildRequires:  libatomic
+          BuildRequires:  llvm-devel
+          BuildRequires:  make
+          BuildRequires:  ninja-build
+          BuildRequires:  perl
+          BuildRequires:  pkgconf-pkg-config
+          BuildRequires:  python3
+          BuildRequires:  tar
+          BuildRequires:  xz
+
+          %description
+          Weneed Core is a Rust-based networking core.
+
+          %prep
+          %autosetup -p1
+
+          curl --proto '=https' --tlsv1.2 -sSf \
+            https://sh.rustup.rs -o rustup-init.sh
+
+          sh rustup-init.sh \
+            -y --profile minimal \
+            --default-toolchain %{rust_version} \
+            --no-modify-path
+
+          export PATH="$HOME/.cargo/bin:$PATH"
+
+          rustup component add clippy
+
+          cargo install --locked --version 0.73.2 bindgen-cli
+
+          bindgen --version
+
+          %build
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export CARGO_TERM_COLOR=never
+          export CARGO_BUILD_JOBS=3
+          export CARGO_INCREMENTAL=0
+          export CARGO_PROFILE_TEST_DEBUG=0
+
+          test "$(rustc --version | awk '{print $2}')" = "%{rust_version}"
+
+          cargo clippy --locked \
+            -p weneed-runtime --bin weneed-core \
+            --features production -- -D warnings
+
+          cargo build --locked --release \
+            -p weneed-runtime --bin weneed-core \
+            --features production
+
+          target/release/weneed-core --version
+
+          %check
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export CARGO_TERM_COLOR=never
+          export CARGO_BUILD_JOBS=3
+          export CARGO_INCREMENTAL=0
+          export CARGO_PROFILE_TEST_DEBUG=0
+
+          cargo test --locked --workspace --lib --tests \
+            --features weneed-runtime/production
+
+          %install
+          install -Dpm0755 target/release/weneed-core \
+            %{buildroot}%{_bindir}/weneed-core
+
+          install -Dpm0644 LICENSE \
+            %{buildroot}%{_licensedir}/%{name}/LICENSE
+
+          install -Dpm0644 THIRD_PARTY_LICENSES \
+            %{buildroot}%{_licensedir}/%{name}/THIRD_PARTY_LICENSES
+
+          %files
+          %license %{_licensedir}/%{name}/LICENSE
+          %license %{_licensedir}/%{name}/THIRD_PARTY_LICENSES
+          %{_bindir}/weneed-core
+          SPEC
+
+          sed -i "s/__WORKSPACE_VERSION__/${version}/" \
+            "$worktree/weneed-core.spec"
+
+          # Commit temporary packaging metadata locally.
+          # Never push this commit to GitHub.
+          git -C "$worktree" config user.name "github-actions[bot]"
+          git -C "$worktree" config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git -C "$worktree" add .packit.yaml weneed-core.spec
+
+          git -C "$worktree" commit \
+            -m "ci: prepare temporary RHEL 10 Copr test packaging"
+
+          echo "PACKIT_WORKTREE=$worktree" >> "$GITHUB_ENV"
+
+      - name: Validate Packit configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PACKIT_WORKTREE"
+          packit config validate
+
+      - name: Submit and wait for RHEL 10 Copr builds
+        shell: bash
+        env:
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+        run: |
+          set -euo pipefail
+
+          test -n "$COPR_CONFIG"
+
+          umask 077
+          mkdir -p "$HOME/.config"
+
+          printf '%s\n' "$COPR_CONFIG" > "$HOME/.config/copr"
+          chmod 600 "$HOME/.config/copr"
+
+          cd "$PACKIT_WORKTREE"
+
+          packit build in-copr \
+            --owner repobot \
+            --project weneed-core-test \
+            --targets rhel-10-x86_64,rhel-10-aarch64,rhel-10-ppc64le,rhel-10-s390x \
+            --enable-net \
+            --wait
