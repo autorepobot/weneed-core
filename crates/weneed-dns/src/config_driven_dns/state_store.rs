@@ -648,13 +648,21 @@ fn ensure_no_parent_traversal(path: &Path) -> io::Result<()> {
 /// # Errors
 /// Returns an [`io::Error`] if creating, writing, syncing, or renaming the temporary file fails.
 pub fn write_atomic_file(path: &Path, bytes: &[u8], private_mode: bool) -> io::Result<()> {
+    replace_file(path, private_mode, |file| file.write_all(bytes))
+}
+
+fn replace_file(
+    path: &Path,
+    private_mode: bool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("ruleset");
     let mut nonce = [0u8; 8];
-    let _ = rand::fill(&mut nonce);
+    rand::fill(&mut nonce).map_err(|_| io::Error::other("state file nonce generation failed"))?;
     let temp = parent.join(format!(".{file_name}.{}.tmp", hex_encode(&nonce)));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -665,17 +673,23 @@ pub fn write_atomic_file(path: &Path, bytes: &[u8], private_mode: bool) -> io::R
     }
     #[cfg(not(unix))]
     let _ = private_mode;
-    let mut f = opts.open(&temp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    #[cfg(windows)]
-    if fs::symlink_metadata(path).is_ok() {
-        let _ = fs::remove_file(path);
+    let mut file = opts.open(&temp)?;
+    let staged = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    // Never unlink the previous value: rename is the sole commit point on every OS.
+    let result = staged.and_then(|()| fs::rename(&temp, path));
+    if let Err(error) = result {
+        if let Err(cleanup) = fs::remove_file(&temp)
+            && cleanup.kind() != io::ErrorKind::NotFound
+        {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{error}; temporary state file cleanup failed: {cleanup}"),
+            ));
+        }
+        return Err(error);
     }
-    fs::rename(&temp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&temp);
-    })
+    Ok(())
 }
 
 fn create_directory(path: &Path) -> Result<(), ConfiguredNetworkSpawnError> {
@@ -709,6 +723,38 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
     use weneed_routing_core::IpInterval;
+
+    #[test]
+    fn atomic_replacement_preserves_previous_value_and_cleans_failed_staging() {
+        let mut nonce = [0; 8];
+        rand::fill(&mut nonce).expect("test directory nonce");
+        let dir = std::env::temp_dir().join(format!("state-replace-{}", hex_encode(&nonce)));
+        fs::create_dir(&dir).expect("create isolated state directory");
+        let path = dir.join("selection");
+        write_atomic_file(&path, b"old", true).expect("seed selection");
+        let error = replace_file(&path, true, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::from(io::ErrorKind::WriteZero))
+        }).expect_err("injected staging failure");
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(fs::read(&path).expect("previous selection"), b"old");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let pinned = OpenOptions::new().read(true).share_mode(1).open(&path)
+                .expect("deny delete sharing");
+            assert!(write_atomic_file(&path, b"blocked", true).is_err());
+            drop(pinned);
+            assert_eq!(fs::read(&path).expect("previous selection"), b"old");
+        }
+        write_atomic_file(&path, b"new", true).expect("replace selection");
+        assert_eq!(fs::read(&path).expect("replacement selection"), b"new");
+        fs::remove_file(&path).expect("remove fixture file");
+        fs::create_dir(&path).expect("block rename with directory");
+        assert!(write_atomic_file(&path, b"blocked", true).is_err());
+        fs::remove_dir(&path).expect("destination directory preserved");
+        fs::remove_dir(dir).expect("no temporary files left");
+    }
 
     #[test]
     fn hmac_cache_roundtrip_and_tamper_detection_work() {
