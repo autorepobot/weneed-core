@@ -302,6 +302,7 @@ pub struct PreparedTunCore {
     routed_dns: bool,
     native_reverse_mapping: bool,
     dns_query_timeout: std::time::Duration,
+    planned_reload_binds: crate::core_host::ReloadBindInventory,
 }
 
 impl PreparedTunCore {
@@ -753,6 +754,16 @@ impl PreparedTunCore {
             std::time::Duration::from_secs(4),
             crate::PreparedDnsPlan::query_timeout,
         );
+        let mut planned_reload_binds = cohosted_inbounds
+            .as_ref()
+            .map_or_default(crate::core_host_raw_native::PreparedNativeRawCore::planned_reload_binds);
+        planned_reload_binds.has_tun = true;
+        if let Some(dns) = dns_ingress.as_ref() {
+            planned_reload_binds.extend_from_dns_planned(&dns.planned_bind_endpoints());
+        }
+        planned_reload_binds.extend_tcp_stoppable(cert_manager.planned_challenge_addrs());
+        planned_reload_binds.extend_from_api_plan(config);
+        planned_reload_binds.extend_from_wireguard_config(config);
         Ok(Self {
             bundle,
             authority,
@@ -777,6 +788,7 @@ impl PreparedTunCore {
             routed_dns,
             native_reverse_mapping,
             dns_query_timeout,
+            planned_reload_binds,
         })
     }
 
@@ -1690,6 +1702,7 @@ pub(crate) struct RuntimeTunHostMeta {
     pub(crate) api_bridge: Arc<crate::api_runtime::ApiControlBridge>,
     pub(crate) route_mode: Arc<crate::RouteModeController>,
     pub(crate) stats: Arc<crate::StatsCollector>,
+    pub(crate) bind_inventory: crate::core_host::ReloadBindInventory,
 }
 
 impl StartedSystemTunCore for TunCore {
@@ -1728,6 +1741,7 @@ impl PreparedSystemTunCore<RuntimeTunHostMeta> for PreparedTunCore {
                 api_bridge: self.api_bridge_arc(),
                 route_mode: self.route_mode_arc(),
                 stats: self.stats_arc(),
+                bind_inventory: self.planned_reload_binds.clone(),
             },
         }
     }

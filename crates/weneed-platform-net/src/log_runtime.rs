@@ -215,7 +215,7 @@ fn acquire_shared_log_file(
     path: &Path,
     canonical_key: &str,
     rotation: Option<NativeLogRotationPlan>,
-) -> io::Result<Arc<SharedLogFile>> {
+) -> io::Result<(Arc<SharedLogFile>, bool)> {
     let mut registry = OPEN_LOG_FILES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -223,21 +223,22 @@ fn acquire_shared_log_file(
     if let Some(weak) = registry.get(canonical_key)
         && let Some(shared) = weak.upgrade()
     {
-        shared.update_rotation(rotation);
-        return Ok(shared);
+        return Ok((shared, true));
     }
     let shared = SharedLogFile::open_initial(path, rotation)?;
     registry.insert(canonical_key.to_owned(), Arc::downgrade(&shared));
-    Ok(shared)
+    Ok((shared, false))
 }
 
 /// Process-local runtime/access/dnsQuery logger constructed from a validated `NativeLogPlan`.
 ///
 /// Construction via [`Self::new_prepared`] has zero filesystem side effects so `--check` never
-/// creates log directories or files; [`Self::activate`] opens active file sinks lazily on start.
+/// creates log directories or files; [`Self::activate`] opens active file sinks lazily on start
+/// while deferring rotation updates on already-open shared files until [`Self::commit_activated`].
 pub struct LogRuntime {
     plan: NativeLogPlan,
     files: Mutex<BTreeMap<String, Arc<SharedLogFile>>>,
+    pending_rotations: Mutex<Vec<(Arc<SharedLogFile>, Option<NativeLogRotationPlan>)>>,
 }
 
 impl LogRuntime {
@@ -246,6 +247,7 @@ impl LogRuntime {
         Arc::new(Self {
             plan: plan.clone(),
             files: Mutex::new(BTreeMap::new()),
+            pending_rotations: Mutex::new(Vec::new()),
         })
     }
 
@@ -288,18 +290,47 @@ impl LogRuntime {
             }
         }
         if requested.is_empty() {
+            self.pending_rotations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             return Ok(());
         }
         let mut opened = BTreeMap::new();
+        let mut staged_rotations = Vec::new();
         for (key, (path, rotation)) in requested {
-            let file = acquire_shared_log_file(path, &key, rotation)?;
+            let (file, reused) = acquire_shared_log_file(path, &key, rotation)?;
+            if reused {
+                staged_rotations.push((Arc::clone(&file), rotation));
+            }
             opened.insert(key, file);
         }
         *self
             .files
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = opened;
+        *self
+            .pending_rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = staged_rotations;
         Ok(())
+    }
+
+    /// Commits deferred rotation updates on reused shared log files after the
+    /// owning generation starts and publishes cleanly.
+    ///
+    /// Leaving rotation updates staged until commit ensures that a rolled-back
+    /// candidate startup never mutates an active generation's rotation policy.
+    pub fn commit_activated(&self) {
+        let staged = std::mem::take(
+            &mut *self
+                .pending_rotations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (file, rotation) in staged {
+            file.update_rotation(rotation);
+        }
     }
 
     #[must_use]
@@ -1691,6 +1722,113 @@ mod tests {
         drop(disabled_rt);
         assert!(!disabled_path.exists());
 
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn log_runtime_two_phase_activate_preserves_active_rotation_until_commit() {
+        use std::num::{NonZeroU64, NonZeroUsize};
+
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after unix epoch")
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("weneed-log-2pc-{uniq}"));
+        let shared_path = temp_root.join("runtime.log");
+        let canonical_key = format!("two-phase-commit-{uniq}");
+
+        let make_plan = |max_bytes: u64, max_files: usize| NativeLogPlan {
+            runtime: weneed_config_adapter::NativeRuntimeLogPlan {
+                level: NativeLogLevel::Warn,
+                ip_mask: NativeIpMask::None,
+                modules: BTreeMap::new(),
+                outputs: Box::new([NativeLogOutputPlan {
+                    target: NativeLogOutputTarget::File {
+                        path: shared_path.clone(),
+                        canonical_key: canonical_key.clone(),
+                        rotation: Some(NativeLogRotationPlan {
+                            max_bytes: NonZeroU64::new(max_bytes),
+                            interval_secs: None,
+                            max_files: NonZeroUsize::new(max_files).expect("nonzero max_files"),
+                        }),
+                    },
+                    format: NativeLogFormat::Text,
+                    timestamp: false,
+                }]),
+            },
+            ..NativeLogPlan::default()
+        };
+
+        let rot1 = NativeLogRotationPlan {
+            max_bytes: NonZeroU64::new(4096),
+            interval_secs: None,
+            max_files: NonZeroUsize::new(3).expect("nonzero max_files"),
+        };
+        let rot3 = NativeLogRotationPlan {
+            max_bytes: NonZeroU64::new(128),
+            interval_secs: None,
+            max_files: NonZeroUsize::new(4).expect("nonzero max_files"),
+        };
+
+        let gen1 = LogRuntime::new_prepared(&make_plan(4096, 3));
+        gen1.activate().expect("activate gen1");
+        gen1.commit_activated();
+        set_active_log_runtime(&gen1);
+
+        let inspect_rotation = || {
+            let reg = OPEN_LOG_FILES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let shared = reg
+                .get(&canonical_key)
+                .and_then(Weak::upgrade)
+                .expect("shared log file still open");
+            *shared
+                .rotation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        assert_eq!(inspect_rotation(), Some(rot1));
+
+        // Rolled-back candidate activates with tighter rotation and drops without commit.
+        let gen2_rolled_back = LogRuntime::new_prepared(&make_plan(64, 2));
+        gen2_rolled_back.activate().expect("activate gen2");
+        assert_eq!(
+            inspect_rotation(),
+            Some(rot1),
+            "activate() alone must not mutate existing generation rotation"
+        );
+        drop(gen2_rolled_back);
+        assert_eq!(
+            inspect_rotation(),
+            Some(rot1),
+            "dropping uncommitted candidate must preserve active rotation"
+        );
+        emit_global_runtime_warn("core", "still-gen1-after-rollback");
+
+        // Committed candidate stages rotation on activate() and applies it on commit_activated().
+        let gen3_committed = LogRuntime::new_prepared(&make_plan(128, 4));
+        gen3_committed.activate().expect("activate gen3");
+        assert_eq!(
+            inspect_rotation(),
+            Some(rot1),
+            "rotation must remain unchanged until commit_activated()"
+        );
+        gen3_committed.commit_activated();
+        set_active_log_runtime(&gen3_committed);
+        assert_eq!(
+            inspect_rotation(),
+            Some(rot3),
+            "commit_activated() must atomically apply new rotation"
+        );
+
+        drop(gen3_committed);
+        drop(gen1);
+        let content = fs::read_to_string(&shared_path).expect("read shared log");
+        assert!(
+            content.contains("still-gen1-after-rollback"),
+            "global runtime warn must still route to gen1: {content}"
+        );
         let _ = fs::remove_dir_all(&temp_root);
     }
 }

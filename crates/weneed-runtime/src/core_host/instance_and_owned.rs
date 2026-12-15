@@ -18,6 +18,7 @@ pub struct CoreInstance {
     pub(super) local_addrs: Box<[SocketAddr]>,
     pub(super) api_addrs: Box<[SocketAddr]>,
     pub(super) acme_addrs: Box<[SocketAddr]>,
+    pub(super) bind_inventory: super::ReloadBindInventory,
     pub(super) owner_armed: bool,
 }
 
@@ -37,6 +38,10 @@ impl CoreInstance {
     #[must_use]
     pub fn acme_challenge_addrs(&self) -> &[SocketAddr] {
         &self.acme_addrs
+    }
+
+    pub(crate) fn bind_inventory(&self) -> &super::ReloadBindInventory {
+        &self.bind_inventory
     }
 
     /// Create a cloneable status/shutdown/wait control.

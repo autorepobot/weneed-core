@@ -109,6 +109,7 @@ where
     plan.local_addrs = out.local_addrs;
     plan.api_addrs = out.api_addrs;
     plan.acme_addrs = out.acme_addrs;
+    plan.bind_inventory = out.host_meta.bind_inventory;
     plan.windows_tun = Some(Box::new(out.prepared));
     plan.state_plan = out.state_plan;
     plan.route_mode = Some(out.host_meta.route_mode);
@@ -123,6 +124,7 @@ pub(super) struct SystemTunPlanMeta {
     pub(super) local_addrs: Box<[SocketAddr]>,
     pub(super) api_addrs: Box<[SocketAddr]>,
     pub(super) acme_addrs: Box<[SocketAddr]>,
+    pub(super) bind_inventory: super::ReloadBindInventory,
     pub(super) api_bridge: Arc<crate::api_runtime::ApiControlBridge>,
     pub(super) route_mode: Arc<crate::RouteModeController>,
     pub(super) stats: Arc<crate::StatsCollector>,
@@ -160,6 +162,7 @@ pub(super) fn assemble_unix_system_tun_plan(
     plan.local_addrs = meta.local_addrs;
     plan.api_addrs = meta.api_addrs;
     plan.acme_addrs = meta.acme_addrs;
+    plan.bind_inventory = meta.bind_inventory;
     plan.state_plan = meta.state_plan;
     plan.route_mode = Some(meta.route_mode);
     plan.log_runtime = Some(meta.log_runtime);
@@ -233,6 +236,7 @@ where
             local_addrs: out.local_addrs,
             api_addrs: out.api_addrs,
             acme_addrs: out.acme_addrs,
+            bind_inventory: out.host_meta.bind_inventory,
             api_bridge: out.host_meta.api_bridge,
             route_mode: out.host_meta.route_mode,
             stats: out.host_meta.stats,
@@ -298,6 +302,7 @@ where
             local_addrs: out.local_addrs,
             api_addrs: out.api_addrs,
             acme_addrs: out.acme_addrs,
+            bind_inventory: out.host_meta.bind_inventory,
             api_bridge: out.host_meta.api_bridge,
             route_mode: out.host_meta.route_mode,
             stats: out.host_meta.stats,
@@ -363,6 +368,7 @@ where
             local_addrs: out.local_addrs,
             api_addrs: out.api_addrs,
             acme_addrs: out.acme_addrs,
+            bind_inventory: out.host_meta.bind_inventory,
             api_bridge: out.host_meta.api_bridge,
             route_mode: out.host_meta.route_mode,
             stats: out.host_meta.stats,
@@ -428,6 +434,7 @@ where
             local_addrs: out.local_addrs,
             api_addrs: out.api_addrs,
             acme_addrs: out.acme_addrs,
+            bind_inventory: out.host_meta.bind_inventory,
             api_bridge: out.host_meta.api_bridge,
             route_mode: out.host_meta.route_mode,
             stats: out.host_meta.stats,

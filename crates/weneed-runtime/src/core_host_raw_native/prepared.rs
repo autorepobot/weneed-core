@@ -358,6 +358,18 @@ pub(super) fn compile_raw_inbound_targets(
     })
 }
 
+struct RawWorkerExitGuard(
+    Arc<std::sync::atomic::AtomicBool>,
+    crate::core_host::AcceptStopSignal,
+);
+
+impl Drop for RawWorkerExitGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.1.mark_stopped();
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RawCoreTestFault {
@@ -1010,6 +1022,68 @@ impl PreparedNativeRawCore {
     pub(crate) fn bind_addrs(&self) -> &[SocketAddr] {
         &self.bind_addrs
     }
+    pub(crate) fn planned_reload_binds(&self) -> crate::core_host::ReloadBindInventory {
+        let mut inventory = crate::core_host::ReloadBindInventory::default();
+        for entry in &self.inbounds {
+            if !inventory.tcp_stoppable.contains(&entry.bind_addr) {
+                inventory.tcp_stoppable.push(entry.bind_addr);
+            }
+        }
+        #[cfg(feature = "tun-tcp")]
+        for entry in &self.udp_inbounds {
+            if !inventory.udp_shared_fd.contains(&entry.bind_addr) {
+                inventory.udp_shared_fd.push(entry.bind_addr);
+            }
+        }
+        #[cfg(feature = "transport-hysteria2")]
+        for target in &self.hy2_inbounds {
+            for sock in &target.sockets {
+                if !inventory.udp_shared_fd.contains(&sock.bind_addr) {
+                    inventory.udp_shared_fd.push(sock.bind_addr);
+                }
+            }
+        }
+        #[cfg(feature = "transport-tuic")]
+        for target in &self.tuic_inbounds {
+            for sock in &target.sockets {
+                if !inventory.udp_shared_fd.contains(&sock.bind_addr) {
+                    inventory.udp_shared_fd.push(sock.bind_addr);
+                }
+            }
+        }
+        for entry in &self.trojan_udp_inbounds {
+            if !inventory.udp_shared_fd.contains(&entry.bind_addr) {
+                inventory.udp_shared_fd.push(entry.bind_addr);
+            }
+        }
+        for entry in &self.shadowsocks_udp_inbounds {
+            if !inventory.udp_shared_fd.contains(&entry.bind_addr) {
+                inventory.udp_shared_fd.push(entry.bind_addr);
+            }
+        }
+        for group in &self.host_selection_groups {
+            let wants_tcp = group
+                .plan
+                .networks
+                .contains(&weneed_routing_core::Network::Tcp);
+            let wants_udp = group
+                .plan
+                .networks
+                .contains(&weneed_routing_core::Network::Udp);
+            for range in &*group.plan.ports {
+                let bounds = (range.from(), range.to());
+                if wants_tcp && !inventory.tcp_stoppable_port_ranges.contains(&bounds) {
+                    inventory.tcp_stoppable_port_ranges.push(bounds);
+                }
+                if wants_udp && !inventory.udp_shared_port_ranges.contains(&bounds) {
+                    inventory.udp_shared_port_ranges.push(bounds);
+                }
+            }
+        }
+        inventory.extend_from_inbound_unix_config(&self.config);
+        inventory.extend_from_wireguard_config(&self.config);
+        inventory
+    }
     pub(crate) fn policy_enforcer(&self) -> Arc<crate::PolicyEnforcer> {
         Arc::clone(&self.bundle.policy_enforcer)
     }
@@ -1147,17 +1221,8 @@ impl PreparedNativeRawCore {
         let worker = thread::Builder::new()
             .name("weneed-socks-raw-native".to_owned())
             .spawn(move || {
-                struct ExitGuard(
-                    Arc<std::sync::atomic::AtomicBool>,
-                    crate::core_host::AcceptStopSignal,
-                );
-                impl Drop for ExitGuard {
-                    fn drop(&mut self) {
-                        self.0.store(true, std::sync::atomic::Ordering::Release);
-                        self.1.mark_stopped();
-                    }
-                }
-                let _exit_guard = ExitGuard(owned_finished, owned_accept_stop.clone());
+                let _exit_guard =
+                    RawWorkerExitGuard(owned_finished, owned_accept_stop.clone());
                 run_owner(RunOwnerArgs {
                     prepared: self,
                     live_reload: live_reload.as_ref(),
@@ -1184,7 +1249,12 @@ impl PreparedNativeRawCore {
             }
         };
         match started.recv() {
-            Ok(Ok((report_source, local_addrs))) => Ok(NativeRawCoreService {
+            Ok(Ok(super::listeners::ReadyPayload {
+                counters: report_source,
+                local_addrs,
+                tcp_addrs,
+                udp_addrs,
+            })) => Ok(NativeRawCoreService {
                 stop,
                 session_stop,
                 has_shutdown_drain,
@@ -1193,6 +1263,8 @@ impl PreparedNativeRawCore {
                 observer,
                 report_source,
                 local_addrs,
+                tcp_addrs,
+                udp_addrs,
                 worker: Some(worker),
             }),
             outcome => {

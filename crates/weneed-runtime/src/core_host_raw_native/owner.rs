@@ -25,7 +25,7 @@ use super::listeners::bind_quic_udp_listener;
 #[cfg(feature = "tun-tcp")]
 use super::listeners::bind_raw_udp_listener;
 use super::listeners::{
-    ReadySender, bind_raw_tcp_listener, bind_trojan_udp_listener, empty_report, listeners_collide,
+    ReadyPayload, ReadySender, bind_raw_tcp_listener, bind_trojan_udp_listener, empty_report, listeners_collide,
 };
 #[cfg(test)]
 use super::prepared::{RawCoreTestFault, startup_fault};
@@ -403,10 +403,16 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                 + trojan_udp_inbounds.len()
                 + shadowsocks_udp_inbounds.len(),
         );
+        let mut tcp_addrs_vec = Vec::with_capacity(inbounds.len());
+        let mut udp_addrs_vec = Vec::with_capacity(
+            udp_inbounds.len() + trojan_udp_inbounds.len() + shadowsocks_udp_inbounds.len(),
+        );
         for entry in &inbounds {
             let listener = bind_raw_tcp_listener(entry, Some(log_runtime_ref))?;
             listener.set_nonblocking(true)?;
-            local_addrs_vec.push(listener.local_addr()?);
+            let bound = listener.local_addr()?;
+            local_addrs_vec.push(bound);
+            tcp_addrs_vec.push(bound);
             std_listeners.push(listener);
         }
         #[cfg(feature = "tun-tcp")]
@@ -415,7 +421,9 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
         for entry in &udp_inbounds {
             let udp = bind_raw_udp_listener(entry, Some(log_runtime_ref))?;
             udp.set_nonblocking(true)?;
-            local_addrs_vec.push(udp.local_addr()?);
+            let bound = udp.local_addr()?;
+            local_addrs_vec.push(bound);
+            udp_addrs_vec.push(bound);
             std_udp_sockets.push(udp);
         }
         #[cfg(feature = "transport-hysteria2")]
@@ -428,6 +436,7 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                 udp.set_nonblocking(true)?;
                 let actual_addr = udp.local_addr()?;
                 local_addrs_vec.push(actual_addr);
+                udp_addrs_vec.push(actual_addr);
                 bound_sockets.push(crate::hysteria2::BoundHy2Socket {
                     socket: udp,
                     local_addr: actual_addr,
@@ -446,6 +455,7 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                 udp.set_nonblocking(true)?;
                 let actual_addr = udp.local_addr()?;
                 local_addrs_vec.push(actual_addr);
+                udp_addrs_vec.push(actual_addr);
                 bound_sockets.push(crate::tuic::BoundTuicSocket {
                     socket: udp,
                     local_addr: actual_addr,
@@ -458,7 +468,9 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
         for entry in &trojan_udp_inbounds {
             let udp = bind_trojan_udp_listener(entry, Some(log_runtime_ref))?;
             udp.set_nonblocking(true)?;
-            local_addrs_vec.push(udp.local_addr()?);
+            let bound = udp.local_addr()?;
+            local_addrs_vec.push(bound);
+            udp_addrs_vec.push(bound);
             std_trojan_udp_sockets.push(udp);
         }
         let mut std_shadowsocks_udp_sockets =
@@ -466,18 +478,23 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
         for entry in &shadowsocks_udp_inbounds {
             let udp = bind_trojan_udp_listener(entry, Some(log_runtime_ref))?;
             udp.set_nonblocking(true)?;
-            local_addrs_vec.push(udp.local_addr()?);
+            let bound = udp.local_addr()?;
+            local_addrs_vec.push(bound);
+            udp_addrs_vec.push(bound);
             std_shadowsocks_udp_sockets.push(udp);
         }
         let mut wg_bound = Vec::with_capacity(prepared.bundle.wireguard_start_order.len());
         for wg_ep in &*prepared.bundle.wireguard_start_order {
             let bound_addrs = wg_ep.bind_listeners()?;
-            local_addrs_vec.extend(bound_addrs);
+            local_addrs_vec.extend(bound_addrs.iter().copied());
+            udp_addrs_vec.extend(bound_addrs);
             wg_bound.push(Arc::clone(wg_ep));
         }
         #[cfg(test)]
         startup_fault(&prepared, RawCoreTestFault::AfterBind);
         let local_addrs: Box<[SocketAddr]> = local_addrs_vec.into_boxed_slice();
+        let tcp_addrs: Box<[SocketAddr]> = tcp_addrs_vec.into_boxed_slice();
+        let udp_addrs: Box<[SocketAddr]> = udp_addrs_vec.into_boxed_slice();
         let config = Arc::clone(&prepared.config);
         let counters = Arc::clone(&prepared.bundle.counters);
         let dispatcher = Arc::clone(&prepared.bundle.dispatcher);
@@ -1538,7 +1555,12 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
             }
             observer.update(|s| s.listener_alive = true);
             ready
-                .send(Ok((counters, local_addrs)))
+                .send(Ok(ReadyPayload {
+                    counters,
+                    local_addrs,
+                    tcp_addrs,
+                    udp_addrs,
+                }))
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
             let make_accept_stop_hook = || -> Box<dyn FnOnce() + Send> {
                 let aux_stop = aux_stop.clone();

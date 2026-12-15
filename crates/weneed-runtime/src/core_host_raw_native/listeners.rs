@@ -176,6 +176,8 @@ pub(crate) struct NativeRawCoreService {
     pub(super) observer: Arc<CoreNativeRawSocksObserver>,
     pub(super) report_source: Arc<DispatcherCounters>,
     pub(super) local_addrs: Box<[SocketAddr]>,
+    pub(super) tcp_addrs: Box<[SocketAddr]>,
+    pub(super) udp_addrs: Box<[SocketAddr]>,
     pub(super) worker: Option<JoinHandle<CoreNativeRawSocksReport>>,
 }
 impl NativeRawCoreService {
@@ -206,6 +208,12 @@ impl NativeRawCoreService {
     pub(crate) fn local_addrs(&self) -> &[SocketAddr] {
         &self.local_addrs
     }
+    pub(crate) fn tcp_addrs(&self) -> &[SocketAddr] {
+        &self.tcp_addrs
+    }
+    pub(crate) fn udp_addrs(&self) -> &[SocketAddr] {
+        &self.udp_addrs
+    }
     pub(crate) fn shutdown(mut self) -> CoreNativeRawSocksReport {
         self.finish()
     }
@@ -229,8 +237,13 @@ impl Drop for NativeRawCoreService {
         }
     }
 }
-pub(super) type ReadySender =
-    mpsc::SyncSender<Result<(Arc<DispatcherCounters>, Box<[SocketAddr]>), io::ErrorKind>>;
+pub(super) struct ReadyPayload {
+    pub(super) counters: Arc<DispatcherCounters>,
+    pub(super) local_addrs: Box<[SocketAddr]>,
+    pub(super) tcp_addrs: Box<[SocketAddr]>,
+    pub(super) udp_addrs: Box<[SocketAddr]>,
+}
+pub(super) type ReadySender = mpsc::SyncSender<Result<ReadyPayload, io::ErrorKind>>;
 
 pub(super) fn listen_ip(listen: &InboundListenPlan) -> IpAddr {
     match listen {

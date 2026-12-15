@@ -1854,24 +1854,572 @@ fn concurrent_reload_hosts_keep_fake_ip_leases_instance_scoped() {
 
 #[test]
 fn reload_addrs_overlap_detects_cross_family_dual_stack_ipv6_wildcard_vs_ipv4() {
-    use super::addrs_overlap;
+    use crate::core_host::{ReloadBindInventory, ReloadOverlapKind};
 
-    let v6_any: SocketAddr = "[::]:18080".parse().unwrap();
-    let v4_any: SocketAddr = "0.0.0.0:18080".parse().unwrap();
-    let v4_lo: SocketAddr = "127.0.0.1:18080".parse().unwrap();
-    let v6_lo: SocketAddr = "[::1]:18080".parse().unwrap();
-    let v4_other: SocketAddr = "127.0.0.1:18081".parse().unwrap();
+    let tcp_overlap = |a: &[SocketAddr], b: &[SocketAddr]| {
+        let mut lhs = ReloadBindInventory::default();
+        lhs.extend_tcp_stoppable(a);
+        let mut rhs = ReloadBindInventory::default();
+        rhs.extend_tcp_stoppable(b);
+        lhs.assess_overlap(&rhs).kind == ReloadOverlapKind::StoppableOnly
+    };
+
+    let v6_any: SocketAddr = "[::]:18080".parse().expect("valid v6 wildcard");
+    let v4_any: SocketAddr = "0.0.0.0:18080".parse().expect("valid v4 wildcard");
+    let v4_lo: SocketAddr = "127.0.0.1:18080".parse().expect("valid v4 loopback");
+    let v6_lo: SocketAddr = "[::1]:18080".parse().expect("valid v6 loopback");
+    let v4_other: SocketAddr = "127.0.0.1:18081".parse().expect("valid other port");
 
     // Positive: [::]:P (potentially dualStack: true) overlaps 0.0.0.0:P, 127.0.0.1:P, and [::1]:P.
-    assert!(addrs_overlap(&[v6_any], &[v4_any]));
-    assert!(addrs_overlap(&[v4_any], &[v6_any]));
-    assert!(addrs_overlap(&[v6_any], &[v4_lo]));
-    assert!(addrs_overlap(&[v4_lo], &[v6_any]));
-    assert!(addrs_overlap(&[v6_any], &[v6_lo]));
+    assert!(tcp_overlap(&[v6_any], &[v4_any]));
+    assert!(tcp_overlap(&[v4_any], &[v6_any]));
+    assert!(tcp_overlap(&[v6_any], &[v4_lo]));
+    assert!(tcp_overlap(&[v4_lo], &[v6_any]));
+    assert!(tcp_overlap(&[v6_any], &[v6_lo]));
 
     // Negative: IPv4 wildcard 0.0.0.0:P does NOT overlap IPv6 loopback [::1]:P,
     // distinct loopbacks do not overlap, and different ports do not overlap.
-    assert!(!addrs_overlap(&[v4_any], &[v6_lo]));
-    assert!(!addrs_overlap(&[v4_lo], &[v6_lo]));
-    assert!(!addrs_overlap(&[v6_any], &[v4_other]));
+    assert!(!tcp_overlap(&[v4_any], &[v6_lo]));
+    assert!(!tcp_overlap(&[v4_lo], &[v6_lo]));
+    assert!(!tcp_overlap(&[v6_any], &[v4_other]));
+}
+
+fn free_loopback_udp_port() -> u16 {
+    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind ephemeral loopback UDP port")
+        .local_addr()
+        .expect("read bound UDP local addr")
+        .port()
+}
+
+fn build_dns_a_query_host_test(txid: u16) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(32);
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    pkt.push(4);
+    pkt.extend_from_slice(b"host");
+    pkt.push(4);
+    pkt.extend_from_slice(b"test");
+    pkt.push(0);
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    pkt
+}
+
+fn query_dns_udp_a_record(port: u16, txid: u16) -> Ipv4Addr {
+    let sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind UDP DNS client");
+    sock.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set UDP read timeout");
+    sock.set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set UDP write timeout");
+    let query = build_dns_a_query_host_test(txid);
+    sock.send_to(&query, (Ipv4Addr::LOCALHOST, port))
+        .expect("send UDP DNS query");
+    let mut resp = [0u8; 512];
+    let n = sock.recv(&mut resp).expect("recv UDP DNS reply");
+    assert!(n >= 16, "truncated DNS UDP reply ({n} bytes)");
+    assert_eq!(&resp[0..2], &txid.to_be_bytes());
+    Ipv4Addr::new(resp[n - 4], resp[n - 3], resp[n - 2], resp[n - 1])
+}
+
+fn query_dns_tcp_a_record(port: u16, txid: u16) -> Ipv4Addr {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect TCP DNS");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set TCP DNS read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set TCP DNS write timeout");
+    let query = build_dns_a_query_host_test(txid);
+    let len_be = u16::try_from(query.len())
+        .expect("DNS query fits in u16")
+        .to_be_bytes();
+    stream.write_all(&len_be).expect("write DNS TCP length");
+    stream.write_all(&query).expect("write DNS TCP query");
+    let mut resp_len_buf = [0u8; 2];
+    stream
+        .read_exact(&mut resp_len_buf)
+        .expect("read DNS TCP reply length");
+    let resp_len = usize::from(u16::from_be_bytes(resp_len_buf));
+    assert!(resp_len >= 16, "truncated DNS TCP reply ({resp_len} bytes)");
+    let mut resp = vec![0u8; resp_len];
+    stream.read_exact(&mut resp).expect("read DNS TCP reply body");
+    assert_eq!(&resp[0..2], &txid.to_be_bytes());
+    Ipv4Addr::new(
+        resp[resp_len - 4],
+        resp[resp_len - 3],
+        resp[resp_len - 2],
+        resp[resp_len - 1],
+    )
+}
+
+fn open_live_socks_tunnel(proxy_port: u16, target_port: u16, initial_msg: &[u8]) -> TcpStream {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy_port)).expect("connect SOCKS");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set SOCKS read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set SOCKS write timeout");
+    stream.write_all(&[5, 1, 0]).expect("write SOCKS greeting");
+    let mut greeting = [0u8; 2];
+    stream
+        .read_exact(&mut greeting)
+        .expect("read SOCKS greeting");
+    assert_eq!(greeting, [5, 0]);
+    let mut req = Vec::from([5u8, 1, 0, 1]);
+    req.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream.write_all(&req).expect("write SOCKS request");
+    let mut reply = [0u8; 10];
+    stream.read_exact(&mut reply).expect("read SOCKS reply");
+    assert_eq!(reply[1], 0);
+    stream.write_all(initial_msg).expect("write initial bytes");
+    let mut echo = vec![0u8; initial_msg.len()];
+    stream.read_exact(&mut echo).expect("read initial echo");
+    assert_eq!(echo, initial_msg);
+    stream
+}
+
+fn wait_for_active_session(host: &CoreReloadHost) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if host
+            .active_control()
+            .is_some_and(|ctrl| ctrl.has_active_sessions())
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for active session visibility before reload");
+}
+
+#[test]
+fn same_port_dns_udp_reload_with_drain_secs_cuts_over_cleanly_without_addr_in_use() {
+    let dir = temp_dir("udp-drain-cutover");
+    let log_path = dir.join("runtime.log");
+    let (echo_port, _echo) = spawn_echo();
+    let socks_port = free_loopback_port();
+    let dns_udp_port = free_loopback_udp_port();
+
+    let make_cfg = |resolved_ip: &str| {
+        format!(
+            r#"{{
+                "general": {{
+                    "schema": {{"major": 1, "minor": 0}},
+                    "lifecycle": {{"startupTimeoutSecs": 15, "shutdownDrainSecs": 1, "reloadDrainSecs": 30}},
+                    "log": {{
+                        "runtime": {{
+                            "level": "warn",
+                            "outputs": [{{"type": "file", "path": "{}", "format": "text", "timestamp": false}}]
+                        }}
+                    }}
+                }},
+                "dns": {{
+                    "resolvers": [{{"tag": "h", "type": "hosts", "settings": {{"entries": {{"host.test": "{resolved_ip}"}}}}}}],
+                    "final": "h"
+                }},
+                "inbound": [
+                    {{
+                        "tag": "socks",
+                        "protocol": "socks",
+                        "listen": {{"address": "127.0.0.1", "port": {socks_port}}},
+                        "settings": {{"versions": ["5"], "udpRelay": false}}
+                    }},
+                    {{
+                        "tag": "dns-udp",
+                        "protocol": "dns",
+                        "listen": {{"address": "127.0.0.1", "port": {dns_udp_port}, "networks": ["udp"]}}
+                    }}
+                ],
+                "outbound": [{{"tag": "d", "protocol": "direct"}}],
+                "route": {{"final": "d"}}
+            }}"#,
+            log_path.to_string_lossy().replace('\\', "\\\\")
+        )
+    };
+
+    let prepare = |cfg_text: &str| {
+        let plan = load_core_config_json_at(cfg_text, &dir).expect("parse udp reload config");
+        let lc = plan.lifecycle();
+        let platform = PlatformNetwork::new(
+            Arc::new(AllowAllSocketPolicy),
+            PlatformNetworkCoverage::all(),
+        );
+        ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
+            .prepare()
+            .map(|p| (p, lc))
+    };
+
+    let (prep1, lc1) = prepare(&make_cfg("127.0.0.1")).expect("prepare gen1");
+    let mut host = CoreReloadHost::new(prep1.start().expect("start gen1"), lc1);
+
+    assert_eq!(
+        query_dns_udp_a_record(dns_udp_port, 0x1101),
+        Ipv4Addr::new(127, 0, 0, 1)
+    );
+    let _gen1_tunnel = open_live_socks_tunnel(socks_port, echo_port, b"udp-gen1");
+    wait_for_active_session(&host);
+
+    // Same-port reload with reloadDrainSecs=30 and an active session must detect
+    // the shared-FD DNS UDP overlap and perform a clean full cutover instead of
+    // entering stop_accepting_listeners() and failing with AddrInUse.
+    let snap = host
+        .reload_with(CoreReloadOptions::default(), || {
+            prepare(&make_cfg("127.0.0.2"))
+        })
+        .expect("same-port UDP reload must succeed cleanly");
+    assert_eq!(snap.config_gen, 2);
+    assert_eq!(
+        query_dns_udp_a_record(dns_udp_port, 0x1102),
+        Ipv4Addr::new(127, 0, 0, 2)
+    );
+    assert_eq!(socks_round_trip(socks_port, echo_port, b"udp-gen2"), b"udp-gen2");
+
+    let (_ctrl, wait_res) = host.shutdown_and_take_control();
+    let report = wait_res.expect("wait report").expect("active report");
+    assert!(
+        report.is_clean(),
+        "cleanup failures: {:?}",
+        report.cleanup_failures()
+    );
+
+    let log_text = fs::read_to_string(&log_path).expect("read runtime log");
+    assert!(
+        log_text.contains("shared-FD UDP/QUIC/WireGuard"),
+        "expected warning explaining full cutover for shared-FD UDP overlap: {log_text}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn same_port_dns_tcp_reload_with_active_sessions_stops_dns_accept_and_rebinds_cleanly() {
+    let dir = temp_dir("dns-tcp-drain");
+    let (echo_port, _echo) = spawn_echo();
+    let socks_port = free_loopback_port();
+    let dns_tcp_port = free_loopback_port();
+
+    let make_cfg = |resolved_ip: &str| {
+        format!(
+            r#"{{
+                "general": {{
+                    "schema": {{"major": 1, "minor": 0}},
+                    "lifecycle": {{"startupTimeoutSecs": 15, "shutdownDrainSecs": 1, "reloadDrainSecs": 30}}
+                }},
+                "dns": {{
+                    "resolvers": [{{"tag": "h", "type": "hosts", "settings": {{"entries": {{"host.test": "{resolved_ip}"}}}}}}],
+                    "final": "h"
+                }},
+                "inbound": [
+                    {{
+                        "tag": "socks",
+                        "protocol": "socks",
+                        "listen": {{"address": "127.0.0.1", "port": {socks_port}}},
+                        "settings": {{"versions": ["5"], "udpRelay": false}}
+                    }},
+                    {{
+                        "tag": "dns-tcp",
+                        "protocol": "dns",
+                        "listen": {{"address": "127.0.0.1", "port": {dns_tcp_port}, "networks": ["tcp"]}}
+                    }}
+                ],
+                "outbound": [{{"tag": "d", "protocol": "direct"}}],
+                "route": {{"final": "d"}}
+            }}"#
+        )
+    };
+
+    let prepare = |cfg_text: &str| {
+        let plan = load_core_config_json_at(cfg_text, &dir).expect("parse dns tcp config");
+        let lc = plan.lifecycle();
+        let platform = PlatformNetwork::new(
+            Arc::new(AllowAllSocketPolicy),
+            PlatformNetworkCoverage::all(),
+        );
+        ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
+            .prepare()
+            .map(|p| (p, lc))
+    };
+
+    let (prep1, lc1) = prepare(&make_cfg("127.0.0.10")).expect("prepare gen1");
+    let mut host = CoreReloadHost::new(prep1.start().expect("start gen1"), lc1);
+
+    assert_eq!(
+        query_dns_tcp_a_record(dns_tcp_port, 0x2201),
+        Ipv4Addr::new(127, 0, 0, 10)
+    );
+    let mut gen1_tunnel = open_live_socks_tunnel(socks_port, echo_port, b"dnstcp-gen1");
+    wait_for_active_session(&host);
+
+    // Pure TCP overlap (SOCKS TCP + DNS TCP) must release both TCP accept sockets while
+    // preserving Gen-1's live SOCKS session during reloadDrainSecs.
+    let snap = host
+        .reload_with(CoreReloadOptions::default(), || {
+            prepare(&make_cfg("127.0.0.20"))
+        })
+        .expect("same-port DNS-TCP reload with active drain must succeed");
+    assert_eq!(snap.config_gen, 2);
+
+    // Gen-1 stream stays alive during drain!
+    gen1_tunnel
+        .write_all(b"still-alive!")
+        .expect("write draining gen1 stream");
+    let mut drain_buf = [0u8; 12];
+    gen1_tunnel
+        .read_exact(&mut drain_buf)
+        .expect("read draining gen1 stream");
+    assert_eq!(&drain_buf, b"still-alive!");
+
+    // New TCP DNS query lands on Gen-2!
+    assert_eq!(
+        query_dns_tcp_a_record(dns_tcp_port, 0x2202),
+        Ipv4Addr::new(127, 0, 0, 20)
+    );
+    assert_eq!(
+        socks_round_trip(socks_port, echo_port, b"dnstcp-gen2"),
+        b"dnstcp-gen2"
+    );
+
+    drop(gen1_tunnel);
+    let (_ctrl, wait_res) = host.shutdown_and_take_control();
+    let report = wait_res.expect("wait report").expect("active report");
+    assert!(
+        report.is_clean(),
+        "cleanup failures: {:?}",
+        report.cleanup_failures()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_and_business_tcp_cross_role_port_swap_reloads_cleanly() {
+    let dir = temp_dir("api-business-swap");
+    let (echo_port, _echo) = spawn_echo();
+    let port_a = free_loopback_port();
+    let port_b = free_loopback_port();
+
+    let make_cfg = |api_port: u16, socks_port: u16| {
+        format!(
+            r#"{{
+                "general": {{
+                    "schema": {{"major": 1, "minor": 0}},
+                    "lifecycle": {{"startupTimeoutSecs": 15, "shutdownDrainSecs": 1, "reloadDrainSecs": 10}},
+                    "api": {{
+                        "enabled": true,
+                        "secret": "swap-secret-012345",
+                        "protocols": ["weneedHttp"],
+                        "listen": {{"address": "127.0.0.1", "port": {api_port}}}
+                    }}
+                }},
+                "inbound": [{{
+                    "tag": "socks",
+                    "protocol": "socks",
+                    "listen": {{"address": "127.0.0.1", "port": {socks_port}}},
+                    "settings": {{"versions": ["5"], "udpRelay": false}}
+                }}],
+                "outbound": [{{"tag": "direct", "protocol": "direct"}}],
+                "route": {{"final": "direct"}}
+            }}"#
+        )
+    };
+
+    let prepare = |cfg_text: &str| {
+        let plan = load_core_config_json_at(cfg_text, &dir).expect("parse swap config");
+        let lc = plan.lifecycle();
+        let platform = PlatformNetwork::new(
+            Arc::new(AllowAllSocketPolicy),
+            PlatformNetworkCoverage::all(),
+        );
+        crate::CoreInstanceBuilder::new(plan, NoDns, FirstAddress, platform, test_policy())
+            .prepare()
+            .map(|p| (p, lc))
+    };
+
+    let (prep1, lc1) = prepare(&make_cfg(port_a, port_b)).expect("prepare gen1");
+    let mut host = CoreReloadHost::new(prep1.start().expect("start gen1"), lc1);
+    assert_eq!(socks_round_trip(port_b, echo_port, b"before-swap"), b"before-swap");
+
+    // Swap API (port_a -> port_b) and SOCKS (port_b -> port_a) in one hot-reload!
+    let snap = host
+        .reload_with(CoreReloadOptions::default(), || {
+            prepare(&make_cfg(port_b, port_a))
+        })
+        .expect("API/business cross-role port swap must reload cleanly");
+    assert_eq!(snap.config_gen, 2);
+    assert_eq!(socks_round_trip(port_a, echo_port, b"after-swap!"), b"after-swap!");
+    let req = format!(
+        "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port_b}\r\nAuthorization: Bearer swap-secret-012345\r\nConnection: close\r\n\r\n"
+    );
+    let (status, _, body) = http_exchange(port_b, req.as_bytes());
+    assert_eq!(status, 200);
+    let body_str = String::from_utf8(body).expect("utf8 status");
+    assert!(body_str.contains("\"configGen\":2"), "{body_str}");
+
+    let (_ctrl, wait_res) = host.shutdown_and_take_control();
+    let report = wait_res.expect("wait report").expect("active report");
+    assert!(
+        report.is_clean(),
+        "cleanup failures: {:?}",
+        report.cleanup_failures()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rapid_disjoint_a_to_b_to_a_reload_clears_draining_generation_port_conflict() {
+    let dir = temp_dir("rapid-aba-drain");
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&state_dir).expect("create state dir");
+    let (echo_port, _echo) = spawn_echo();
+    let port_a = free_loopback_port();
+    let port_b = free_loopback_port();
+
+    let prepare = |port: u16| {
+        let cfg = make_config(port, &state_dir, 30);
+        let plan = load_core_config_json_at(&cfg, &dir).expect("parse aba config");
+        let lc = plan.lifecycle();
+        let platform = PlatformNetwork::new(
+            Arc::new(AllowAllSocketPolicy),
+            PlatformNetworkCoverage::all(),
+        );
+        ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
+            .prepare()
+            .map(|p| (p, lc))
+    };
+
+    // Gen 1 listens on port A with an active live session.
+    let (prep1, lc1) = prepare(port_a).expect("prepare gen1");
+    let mut host = CoreReloadHost::new(prep1.start().expect("start gen1"), lc1);
+    let mut gen1_tunnel = open_live_socks_tunnel(port_a, echo_port, b"aba-gen1");
+    wait_for_active_session(&host);
+
+    // Gen 1 -> Gen 2 (disjoint port B): Gen 1 enters draining while still holding port A.
+    let snap2 = host
+        .reload_with(CoreReloadOptions::default(), || prepare(port_b))
+        .expect("A -> B disjoint reload must succeed");
+    assert_eq!(snap2.config_gen, 2);
+    assert_eq!(snap2.draining_generations, 1);
+
+    // Gen 2 -> Gen 3 (back to port A while Gen 1 is STILL draining!):
+    // CoreReloadHost must stop accepting on draining Gen 1 before Gen 3 binds port A,
+    // without disrupting Gen 1's active draining session.
+    let snap3 = host
+        .reload_with(CoreReloadOptions::default(), || prepare(port_a))
+        .expect("B -> A reload while Gen 1 is draining on port A must succeed");
+    assert_eq!(snap3.config_gen, 3);
+
+    gen1_tunnel
+        .write_all(b"gen1-drains!")
+        .expect("write draining gen1 tunnel");
+    let mut buf = [0u8; 12];
+    gen1_tunnel
+        .read_exact(&mut buf)
+        .expect("read draining gen1 tunnel");
+    assert_eq!(&buf, b"gen1-drains!");
+
+    assert_eq!(socks_round_trip(port_a, echo_port, b"aba-gen3"), b"aba-gen3");
+
+    drop(gen1_tunnel);
+    let (_ctrl, wait_res) = host.shutdown_and_take_control();
+    let report = wait_res.expect("wait report").expect("active report");
+    assert!(
+        report.is_clean(),
+        "cleanup failures: {:?}",
+        report.cleanup_failures()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_candidate_start_rollback_preserves_shared_log_file_rotation() {
+    let dir = temp_dir("log-rollback-rot");
+    let shared_log = dir.join("shared.log");
+    let gen1_port = free_loopback_port();
+    let blocker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind port blocker");
+    let blocked_port = blocker.local_addr().expect("blocker local addr").port();
+
+    let make_cfg = |port: u16, max_bytes: u64| {
+        format!(
+            r#"{{
+                "general": {{
+                    "schema": {{"major": 1, "minor": 0}},
+                    "lifecycle": {{"startupTimeoutSecs": 15, "shutdownDrainSecs": 1, "reloadDrainSecs": 0}},
+                    "log": {{
+                        "runtime": {{
+                            "level": "warn",
+                            "outputs": [{{
+                                "type": "file",
+                                "path": "{}",
+                                "format": "text",
+                                "timestamp": false,
+                                "rotation": {{"maxBytes": {max_bytes}, "maxFiles": 3}}
+                            }}]
+                        }}
+                    }}
+                }},
+                "inbound": [{{
+                    "tag": "socks",
+                    "protocol": "socks",
+                    "listen": {{"address": "127.0.0.1", "port": {port}}},
+                    "settings": {{"versions": ["5"], "udpRelay": false}}
+                }}],
+                "outbound": [{{"tag": "direct", "protocol": "direct"}}],
+                "route": {{"final": "direct"}}
+            }}"#,
+            shared_log.to_string_lossy().replace('\\', "\\\\")
+        )
+    };
+
+    let prepare = |cfg_text: &str| {
+        let plan = load_core_config_json_at(cfg_text, &dir).expect("parse log rollback config");
+        let lc = plan.lifecycle();
+        let platform = PlatformNetwork::new(
+            Arc::new(AllowAllSocketPolicy),
+            PlatformNetworkCoverage::all(),
+        );
+        crate::CoreInstanceBuilder::new(plan, NoDns, FirstAddress, platform, test_policy())
+            .prepare()
+            .map(|p| (p, lc))
+    };
+
+    // Gen 1 opens shared.log with a generous 64 KiB rotation threshold.
+    let (prep1, lc1) = prepare(&make_cfg(gen1_port, 65_536)).expect("prepare gen1");
+    let mut host = CoreReloadHost::new(prep1.start().expect("start gen1"), lc1);
+
+    // Candidate targets blocked_port (disjoint from Gen 1) with a tiny 1024-byte rotation
+    // threshold. Candidate activates its LogRuntime before failing bind with AddrInUse.
+    let err = host
+        .reload_with(CoreReloadOptions::default(), || {
+            prepare(&make_cfg(blocked_port, 1024))
+        })
+        .expect_err("candidate binding occupied port must fail");
+    assert!(matches!(err, CoreReloadError::Start(_)));
+    assert_eq!(host.current_config_gen(), 1);
+
+    // Emit >2 KiB of warnings through Gen 1; because Gen 2 rolled back before commit,
+    // Gen 1's 64 KiB rotation threshold must still be in force (no .1 archive created!).
+    let gen1_log = host
+        .active_control()
+        .expect("gen1 control")
+        .log_runtime()
+        .expect("gen1 log runtime");
+    let payload = "A".repeat(180);
+    for _ in 0..16 {
+        gen1_log.emit_runtime(weneed_config_adapter::NativeLogLevel::Warn, "core", &payload);
+    }
+    let archive_1 = dir.join("shared.log.1");
+    assert!(
+        !archive_1.exists(),
+        "rolled-back candidate must not overwrite active generation SharedLogFile rotation"
+    );
+
+    drop(blocker);
+    let (_ctrl, wait_res) = host.shutdown_and_take_control();
+    let report = wait_res.expect("wait report").expect("active report");
+    assert!(
+        report.is_clean(),
+        "cleanup failures: {:?}",
+        report.cleanup_failures()
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

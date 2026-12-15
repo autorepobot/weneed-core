@@ -329,6 +329,7 @@ fn pending_network_authority() -> crate::NetworkAuthority {
 }
 
 mod builders;
+mod reload_binds;
 mod tun_plans;
 mod plan_prepare;
 mod plan_raw_and_dispatch;
@@ -339,6 +340,9 @@ mod prepared_plan;
 mod instance_and_owned;
 mod supervisor;
 
+pub(crate) use reload_binds::{
+    ReloadBindInventory, ReloadOverlapAssessment, ReloadOverlapKind,
+};
 pub(crate) use weneed_tls_certs::accept_stop::AcceptStopSignal;
 pub use builders::{ConfiguredCoreInstanceBuilder, CoreInstanceBuilder};
 pub use control::CoreControl;

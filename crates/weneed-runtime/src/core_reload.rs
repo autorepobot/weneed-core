@@ -7,7 +7,7 @@
 
 use std::error::Error;
 use std::fmt;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -17,6 +17,7 @@ use weneed_config_adapter::NativeLifecyclePlan;
 
 use crate::api_runtime::RuntimeGenerationState;
 use crate::config_driven_dns::state_store::enter_handoff;
+use crate::core_host::{ReloadBindInventory, ReloadOverlapAssessment, ReloadOverlapKind};
 use crate::inbound_accounts::InboundAccountManager;
 use crate::{
     CoreControl, CoreInstance, CorePrepareError, CoreRunReport, CoreStartError, CoreWaitError,
@@ -86,6 +87,7 @@ impl Error for CoreReloadError {
 struct DrainingGeneration {
     cancel_grace: Arc<AtomicBool>,
     control: CoreControl,
+    bind_inventory: ReloadBindInventory,
     join: JoinHandle<Result<Arc<CoreRunReport>, CoreWaitError>>,
 }
 
@@ -255,19 +257,27 @@ impl CoreReloadHost {
             candidate.reverse_pool_digests(),
         );
         candidate.inherit_ntp_from(prev_ntp_clock.as_deref());
-        let mut active_addrs: Vec<SocketAddr> = Vec::new();
-        if let Some(active) = self.active.as_ref() {
-            active_addrs.extend_from_slice(active.listener_addrs());
-            active_addrs.extend_from_slice(active.acme_challenge_addrs());
-        }
-        let mut candidate_addrs: Vec<SocketAddr> = candidate.listener_addrs().to_vec();
-        candidate_addrs.extend_from_slice(candidate.acme_challenge_addrs());
-        let overlap = addrs_overlap(&active_addrs, &candidate_addrs);
+        let assessment = self.active.as_ref().map_or(
+            ReloadOverlapAssessment {
+                kind: ReloadOverlapKind::None,
+                api_handoff_incompatible: false,
+            },
+            |active| {
+                active
+                    .bind_inventory()
+                    .assess_overlap(candidate.bind_inventory())
+            },
+        );
+        self.clear_conflicting_draining_generations(candidate.bind_inventory());
 
         let _handoff = enter_handoff(existing_state);
         let _fake_ip_handoff =
             crate::config_driven_dns::fake_ip::enter_handoff(active_ctrl.fake_ip_registry());
-        let _api_handoff = crate::api_runtime::enter_api_handoff(prev_api_handoff.as_ref());
+        let _api_handoff = if assessment.api_handoff_incompatible {
+            crate::api_runtime::enter_api_handoff(None)
+        } else {
+            crate::api_runtime::enter_api_handoff(prev_api_handoff.as_ref())
+        };
         let prev_sysproxy_handoff = self
             .active
             .as_ref()
@@ -306,48 +316,81 @@ impl CoreReloadHost {
             );
         };
 
-        if overlap {
-            // Same or wildcard-overlapping socket address. When reloadDrainSecs > 0
-            // and live sessions exist, stop accepting on old listeners first so
-            // the new generation binds cleanly while old sessions drain gracefully.
-            let drain_active = self.active_lifecycle.reload_drain_secs > 0
-                && self
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.control().has_active_sessions());
-            sysproxy_handoff.mark_old_stopped();
-            if drain_active {
-                if let Some(active) = self.active.as_ref() {
-                    active.control().stop_accepting_listeners();
-                }
-                let new_instance = match candidate.start() {
-                    Ok(instance) => instance,
-                    Err(err) => {
-                        if let Some(old) = self.active.take() {
-                            let _ = old.shutdown();
-                        }
-                        return Err(CoreReloadError::Start(err));
+        match assessment.kind {
+            ReloadOverlapKind::StoppableOnly => {
+                // Only accept-stoppable stream listeners (TCP / ACME / DNS-TCP / Unix)
+                // collide. When reloadDrainSecs > 0 and live sessions exist, stop
+                // accepting on the active generation first so the candidate binds
+                // cleanly while active sessions drain gracefully.
+                let drain_active = self.active_lifecycle.reload_drain_secs > 0
+                    && self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.control().has_active_sessions());
+                sysproxy_handoff.mark_old_stopped();
+                if drain_active {
+                    if let Some(active) = self.active.as_ref() {
+                        active.control().stop_accepting_listeners();
                     }
-                };
+                    let new_instance = match candidate.start() {
+                        Ok(instance) => instance,
+                        Err(err) => {
+                            if let Some(old) = self.active.take() {
+                                let _ = old.shutdown();
+                            }
+                            return Err(CoreReloadError::Start(err));
+                        }
+                    };
+                    reverse_handoff.mark_adopted();
+                    netns_handoff
+                        .set_candidate(new_instance.control().linux_netns_handoff_handle());
+                    netns_handoff.mark_adopted();
+                    finish_reload_generation(self, &new_instance);
+                    self.replace_and_drain_active(new_instance, new_lifecycle, true);
+                    return Ok(self.snapshot());
+                }
+                let old = self.active.take().ok_or(CoreReloadError::ActiveStopped)?;
+                netns_handoff.mark_old_stopped();
+                old.control().skip_shutdown_drain();
+                let _ = old.shutdown();
+                let new_instance = candidate.start().map_err(CoreReloadError::Start)?;
                 reverse_handoff.mark_adopted();
                 netns_handoff.set_candidate(new_instance.control().linux_netns_handoff_handle());
                 netns_handoff.mark_adopted();
                 finish_reload_generation(self, &new_instance);
-                self.replace_and_drain_active(new_instance, new_lifecycle);
+                self.active = Some(new_instance);
+                self.active_lifecycle = new_lifecycle;
                 return Ok(self.snapshot());
             }
-            let old = self.active.take().ok_or(CoreReloadError::ActiveStopped)?;
-            netns_handoff.mark_old_stopped();
-            old.control().skip_shutdown_drain();
-            let _ = old.shutdown();
-            let new_instance = candidate.start().map_err(CoreReloadError::Start)?;
-            reverse_handoff.mark_adopted();
-            netns_handoff.set_candidate(new_instance.control().linux_netns_handoff_handle());
-            netns_handoff.mark_adopted();
-            finish_reload_generation(self, &new_instance);
-            self.active = Some(new_instance);
-            self.active_lifecycle = new_lifecycle;
-            return Ok(self.snapshot());
+            ReloadOverlapKind::RequiresFullCutover => {
+                // Overlapping shared-FD UDP/QUIC/WireGuard, TUN, or incompatible API
+                // endpoints cannot release their OS bindings while live sessions drain;
+                // stop the active generation cleanly before binding the candidate.
+                let drain_active = self.active_lifecycle.reload_drain_secs > 0
+                    && self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.control().has_active_sessions());
+                if drain_active && let Some(active) = self.active.as_ref() {
+                    active.control().emit_runtime_warning(
+                        "hot-reload detected overlapping shared-FD UDP/QUIC/WireGuard, TUN, or incompatible API endpoints; stopping active generation before binding candidate instead of parallel session drain",
+                    );
+                }
+                sysproxy_handoff.mark_old_stopped();
+                let old = self.active.take().ok_or(CoreReloadError::ActiveStopped)?;
+                netns_handoff.mark_old_stopped();
+                old.control().skip_shutdown_drain();
+                let _ = old.shutdown();
+                let new_instance = candidate.start().map_err(CoreReloadError::Start)?;
+                reverse_handoff.mark_adopted();
+                netns_handoff.set_candidate(new_instance.control().linux_netns_handoff_handle());
+                netns_handoff.mark_adopted();
+                finish_reload_generation(self, &new_instance);
+                self.active = Some(new_instance);
+                self.active_lifecycle = new_lifecycle;
+                return Ok(self.snapshot());
+            }
+            ReloadOverlapKind::None => {}
         }
 
         // Disjoint listener addresses: start candidate BEFORE touching active generation.
@@ -357,21 +400,59 @@ impl CoreReloadHost {
         netns_handoff.set_candidate(new_instance.control().linux_netns_handoff_handle());
         netns_handoff.mark_adopted();
         finish_reload_generation(self, &new_instance);
-        self.replace_and_drain_active(new_instance, new_lifecycle);
+        self.replace_and_drain_active(new_instance, new_lifecycle, false);
 
         Ok(self.snapshot())
+    }
+
+    fn clear_conflicting_draining_generations(&mut self, candidate_binds: &ReloadBindInventory) {
+        let mut idx = 0;
+        while idx < self.draining.len() {
+            let assessment = {
+                let Some(entry) = self.draining.get(idx) else {
+                    break;
+                };
+                entry.bind_inventory.assess_overlap(candidate_binds)
+            };
+            match assessment.kind {
+                ReloadOverlapKind::None => {
+                    idx += 1;
+                }
+                ReloadOverlapKind::StoppableOnly if !assessment.api_handoff_incompatible => {
+                    if let Some(entry) = self.draining.get_mut(idx) {
+                        entry.control.stop_accepting_listeners();
+                        entry.bind_inventory =
+                            entry.bind_inventory.with_stoppable_listeners_released();
+                    }
+                    idx += 1;
+                }
+                ReloadOverlapKind::StoppableOnly | ReloadOverlapKind::RequiresFullCutover => {
+                    let entry = self.draining.swap_remove(idx);
+                    entry.cancel_grace.store(true, Ordering::Release);
+                    entry.control.skip_shutdown_drain();
+                    entry.control.request_shutdown();
+                    let _ = entry.join.join();
+                }
+            }
+        }
     }
 
     fn replace_and_drain_active(
         &mut self,
         new_instance: CoreInstance,
         new_lifecycle: NativeLifecyclePlan,
+        stoppable_released: bool,
     ) {
         let Some(old) = self.active.replace(new_instance) else {
             self.active_lifecycle = new_lifecycle;
             return;
         };
         let old_lifecycle = std::mem::replace(&mut self.active_lifecycle, new_lifecycle);
+        let bind_inventory = if stoppable_released {
+            old.bind_inventory().with_stoppable_listeners_released()
+        } else {
+            old.bind_inventory().clone()
+        };
         let cancel_grace = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel_grace);
         let control = old.control();
@@ -386,6 +467,7 @@ impl CoreReloadHost {
             self.draining.push(DrainingGeneration {
                 cancel_grace,
                 control,
+                bind_inventory,
                 join,
             });
         }
@@ -444,29 +526,6 @@ fn drain_retired_instance(
     }
     old.control().skip_shutdown_drain();
     old.shutdown()
-}
-
-fn addrs_overlap(a: &[SocketAddr], b: &[SocketAddr]) -> bool {
-    a.iter().any(|x| {
-        b.iter().any(|y| {
-            if x.port() != y.port() {
-                return false;
-            }
-            let x_ip = x.ip().to_canonical();
-            let y_ip = y.ip().to_canonical();
-            if x_ip == y_ip {
-                return true;
-            }
-            let x_v6_wild = x_ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-            let y_v6_wild = y_ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-            if x_v6_wild || y_v6_wild {
-                return true;
-            }
-            x_ip.is_ipv4()
-                && y_ip.is_ipv4()
-                && (x_ip.is_unspecified() || y_ip.is_unspecified())
-        })
-    })
 }
 
 #[cfg(test)]

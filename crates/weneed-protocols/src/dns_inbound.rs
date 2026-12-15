@@ -7,6 +7,7 @@ use std::io;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -53,6 +54,16 @@ pub enum DnsInboundPrepareError {
 }
 
 type CorePrepareError = DnsInboundPrepareError;
+
+/// Planned socket endpoints compiled for a [`PreparedDnsIngress`] before binding.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DnsPlannedBindEndpoints {
+    pub tcp_addrs: Vec<SocketAddr>,
+    pub udp_addrs: Vec<SocketAddr>,
+    pub tcp_host_selection_ports: Vec<(u16, u16)>,
+    pub udp_host_selection_ports: Vec<(u16, u16)>,
+    pub unix_endpoints: Vec<(Box<str>, bool)>,
+}
 
 pub struct PreparedDnsIngress {
     inbounds: Vec<PreparedInbound>,
@@ -448,6 +459,41 @@ impl PreparedDnsIngress {
         self.inbounds.is_empty()
     }
 
+    /// Returns all planned TCP, UDP/QUIC, dynamic host-selection, and Unix endpoints
+    /// compiled for this DNS ingress before binding any OS socket.
+    #[must_use]
+    pub fn planned_bind_endpoints(&self) -> DnsPlannedBindEndpoints {
+        let mut out = DnsPlannedBindEndpoints::default();
+        for inbound in &self.inbounds {
+            for socket in &inbound.sockets {
+                match socket.carrier {
+                    ListenerPlan::Tcp(_) => out.tcp_addrs.push(socket.address),
+                    ListenerPlan::Udp => out.udp_addrs.push(socket.address),
+                    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+                    ListenerPlan::Quic(_) => out.udp_addrs.push(socket.address),
+                }
+            }
+            for hs in &*inbound.host_selections {
+                let wants_tcp = hs.networks.contains(&Network::Tcp);
+                let wants_udp = hs.networks.contains(&Network::Udp);
+                for range in &*hs.ports {
+                    let bounds = (range.from(), range.to());
+                    if wants_tcp {
+                        out.tcp_host_selection_ports.push(bounds);
+                    }
+                    if wants_udp {
+                        out.udp_host_selection_ports.push(bounds);
+                    }
+                }
+            }
+            for unix_sock in &*inbound.unix_sockets {
+                out.unix_endpoints
+                    .push((Box::from(unix_sock.path()), unix_sock.is_abstract()));
+            }
+        }
+        out
+    }
+
     /// Binds all configured DNS ingress listeners and spawns the dedicated DNS runtime thread.
     ///
     /// # Errors
@@ -475,6 +521,12 @@ impl PreparedDnsIngress {
         let io_guard = runtime.enter();
         let mut listeners = Vec::new();
         let mut local_addrs = Vec::new();
+        let mut tcp_addrs = Vec::new();
+        let mut udp_addrs = Vec::new();
+        #[cfg(unix)]
+        let mut unix_endpoints = Vec::new();
+        #[cfg(not(unix))]
+        let unix_endpoints = Vec::new();
         for inbound in self.inbounds {
             let service = TunDns::for_socket_ingress(
                 resolver.clone(),
@@ -545,14 +597,26 @@ impl PreparedDnsIngress {
                         ))
                     }
                 };
-                local_addrs.push(match &listener {
-                    Listener::Tcp(listener, _, _) => listener.local_addr()?,
-                    Listener::Udp(socket) => socket.local_addr()?,
+                match &listener {
+                    Listener::Tcp(listener, _, _) => {
+                        let bound = listener.local_addr()?;
+                        local_addrs.push(bound);
+                        tcp_addrs.push(bound);
+                    }
+                    Listener::Udp(socket) => {
+                        let bound = socket.local_addr()?;
+                        local_addrs.push(bound);
+                        udp_addrs.push(bound);
+                    }
                     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-                    Listener::Quic(listener) => listener.local_addr()?,
+                    Listener::Quic(listener) => {
+                        let bound = listener.local_addr()?;
+                        local_addrs.push(bound);
+                        udp_addrs.push(bound);
+                    }
                     #[cfg(unix)]
                     Listener::Unix(_) => unreachable!("TCP/UDP socket loop never builds Unix listener"),
-                });
+                }
                 listeners.push(BoundListener {
                     listener,
                     service: service.clone(),
@@ -638,14 +702,26 @@ impl PreparedDnsIngress {
                             }
                         }
                     };
-                    local_addrs.push(match &listener {
-                        Listener::Tcp(l, _, _) => l.local_addr()?,
-                        Listener::Udp(u) => u.local_addr()?,
+                    match &listener {
+                        Listener::Tcp(l, _, _) => {
+                            let bound = l.local_addr()?;
+                            local_addrs.push(bound);
+                            tcp_addrs.push(bound);
+                        }
+                        Listener::Udp(u) => {
+                            let bound = u.local_addr()?;
+                            local_addrs.push(bound);
+                            udp_addrs.push(bound);
+                        }
                         #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-                        Listener::Quic(q) => q.local_addr()?,
+                        Listener::Quic(q) => {
+                            let bound = q.local_addr()?;
+                            local_addrs.push(bound);
+                            udp_addrs.push(bound);
+                        }
                         #[cfg(unix)]
                         Listener::Unix(_) => unreachable!("host selection never builds Unix listener"),
-                    });
+                    }
                     listeners.push(BoundListener {
                         listener,
                         service: service.clone(),
@@ -675,6 +751,7 @@ impl PreparedDnsIngress {
                 )?;
                 std_unix.set_nonblocking(true)?;
                 let unix_listener = tokio::net::UnixListener::from_std(std_unix)?;
+                unix_endpoints.push((Box::from(unix_sock.path()), unix_sock.is_abstract()));
                 listeners.push(BoundListener {
                     listener: Listener::Unix(Box::new(UnixDnsListener {
                         listener: unix_listener,
@@ -705,27 +782,50 @@ impl PreparedDnsIngress {
             .collect();
         let (activate, ready) = oneshot::channel();
         #[cfg(feature = "tun-tcp")]
-        let (finished, completion) = oneshot::channel::<()>();
+        let (finished_tx, completion) = oneshot::channel::<()>();
+        let accept_stop = crate::policy_types::AcceptStopSignal::new();
+        let worker_accept_stop = accept_stop.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = Arc::clone(&finished);
         let worker_stop = stop.clone();
         let worker = thread::Builder::new()
             .name("weneed-dns-ingress".into())
             .spawn(move || {
+                struct ExitGuard(Arc<AtomicBool>, crate::policy_types::AcceptStopSignal);
+                impl Drop for ExitGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                        self.1.mark_stopped();
+                    }
+                }
+                let _exit_guard = ExitGuard(worker_finished, worker_accept_stop.clone());
                 #[cfg(feature = "tun-tcp")]
-                let _finished = finished;
+                let _finished = finished_tx;
                 runtime.block_on(async {
                     tokio::select! {
                         biased;
                         () = worker_stop.cancelled() => return Ok(()),
                         released = ready => if released.is_err() { return Ok(()); },
                     }
-                    run_listeners(listeners, &worker_stop, self.shutdown_timeout).await
+                    run_listeners(
+                        listeners,
+                        &worker_stop,
+                        &worker_accept_stop,
+                        self.shutdown_timeout,
+                    )
+                    .await
                 })
             })?;
         Ok(DnsIngressOwner {
             stop,
+            accept_stop,
+            finished,
             worker: Some(worker),
             activate: Some(activate),
             local_addrs,
+            tcp_addrs,
+            udp_addrs,
+            unix_endpoints,
             #[cfg(feature = "tun-tcp")]
             completion,
             #[cfg(target_os = "linux")]
@@ -895,9 +995,14 @@ fn prepare_quic_sockets(
 
 pub struct DnsIngressOwner {
     stop: CancellationToken,
+    accept_stop: crate::policy_types::AcceptStopSignal,
+    finished: Arc<AtomicBool>,
     worker: Option<JoinHandle<io::Result<()>>>,
     activate: Option<oneshot::Sender<()>>,
     local_addrs: Vec<SocketAddr>,
+    tcp_addrs: Vec<SocketAddr>,
+    udp_addrs: Vec<SocketAddr>,
+    unix_endpoints: Vec<(Box<str>, bool)>,
     #[cfg(feature = "tun-tcp")]
     completion: oneshot::Receiver<()>,
     #[cfg(target_os = "linux")]
@@ -908,6 +1013,31 @@ impl DnsIngressOwner {
     #[must_use]
     pub fn local_addrs(&self) -> &[SocketAddr] {
         &self.local_addrs
+    }
+
+    #[must_use]
+    pub fn tcp_addrs(&self) -> &[SocketAddr] {
+        &self.tcp_addrs
+    }
+
+    #[must_use]
+    pub fn udp_addrs(&self) -> &[SocketAddr] {
+        &self.udp_addrs
+    }
+
+    #[must_use]
+    pub fn unix_endpoints(&self) -> &[(Box<str>, bool)] {
+        &self.unix_endpoints
+    }
+
+    /// Returns a handle that closes all TCP and Unix DNS listening sockets while
+    /// allowing already-accepted stream DNS sessions to finish draining.
+    pub fn stop_accepting_handle(&self) -> impl Fn() + Send + Sync + 'static {
+        let signal = self.accept_stop.clone();
+        let finished = Arc::clone(&self.finished);
+        move || {
+            signal.trigger_and_wait(|| finished.load(Ordering::Acquire));
+        }
     }
 
     pub fn activate(&mut self) {
@@ -983,67 +1113,146 @@ struct BoundListener {
     listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
 }
 
-async fn run_listeners(
-    listeners: Vec<BoundListener>,
-    stop: &CancellationToken,
-    drain_timeout: Duration,
-) -> io::Result<()> {
-    let mut tasks = JoinSet::new();
-    let closing = CancellationToken::new();
-    for BoundListener {
+struct StoppableReleaseGuard {
+    remaining: Arc<AtomicUsize>,
+    accept_stop: crate::policy_types::AcceptStopSignal,
+    released: bool,
+}
+
+impl StoppableReleaseGuard {
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.accept_stop.mark_stopped();
+            }
+        }
+    }
+}
+
+impl Drop for StoppableReleaseGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn is_stoppable_listener(listener: &Listener) -> bool {
+    matches!(listener, Listener::Tcp(_, _, _)) || {
+        #[cfg(unix)]
+        {
+            matches!(listener, Listener::Unix(_))
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
+fn spawn_bound_listener(
+    tasks: &mut JoinSet<io::Result<()>>,
+    bound: BoundListener,
+    stop: CancellationToken,
+    accept_stop: &crate::policy_types::AcceptStopSignal,
+    remaining_stoppable: &Arc<AtomicUsize>,
+) {
+    let BoundListener {
         listener,
         service,
         access_control,
         local_ingress,
         resource_budgets,
         listener_budget,
-    } in listeners
-    {
-        let stop = closing.clone();
-        tasks.spawn(async move {
-            match listener {
-                Listener::Tcp(socket, carrier, tcp_opts) => {
-                    serve_tcp(
-                        socket,
-                        service,
-                        access_control,
-                        *tcp_opts,
-                        carrier,
-                        local_ingress,
-                        resource_budgets,
-                        listener_budget,
-                        &stop,
-                    )
-                    .await
-                }
-                #[cfg(unix)]
-                Listener::Unix(unix_listener) => {
-                    let UnixDnsListener {
-                        listener,
-                        path,
-                        anchor,
-                        carrier,
-                        options,
-                    } = *unix_listener;
-                    serve_unix(
-                        listener,
-                        path,
-                        anchor,
-                        options,
-                        service,
-                        carrier,
-                        local_ingress,
-                        resource_budgets,
-                        listener_budget,
-                        &stop,
-                    )
-                    .await
-                }
-                Listener::Udp(socket) => serve_udp(socket, service, access_control, local_ingress, &stop).await,
-                #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-                Listener::Quic(listener) => listener.run(service, &stop).await,
+    } = bound;
+    let accept_cancel = accept_stop.cancel.clone();
+    let remaining_stoppable = Arc::clone(remaining_stoppable);
+    let accept_signal = accept_stop.clone();
+    tasks.spawn(async move {
+        match listener {
+            Listener::Tcp(socket, carrier, tcp_opts) => {
+                let release_guard = StoppableReleaseGuard {
+                    remaining: remaining_stoppable,
+                    accept_stop: accept_signal,
+                    released: false,
+                };
+                serve_tcp(
+                    socket,
+                    service,
+                    access_control,
+                    *tcp_opts,
+                    carrier,
+                    local_ingress,
+                    resource_budgets,
+                    listener_budget,
+                    &stop,
+                    &accept_cancel,
+                    release_guard,
+                )
+                .await
             }
-        });
+            #[cfg(unix)]
+            Listener::Unix(unix_listener) => {
+                let release_guard = StoppableReleaseGuard {
+                    remaining: remaining_stoppable,
+                    accept_stop: accept_signal,
+                    released: false,
+                };
+                let UnixDnsListener {
+                    listener,
+                    path,
+                    anchor,
+                    carrier,
+                    options,
+                } = *unix_listener;
+                serve_unix(
+                    listener,
+                    path,
+                    anchor,
+                    options,
+                    service,
+                    carrier,
+                    local_ingress,
+                    resource_budgets,
+                    listener_budget,
+                    &stop,
+                    &accept_cancel,
+                    release_guard,
+                )
+                .await
+            }
+            Listener::Udp(socket) => {
+                serve_udp(socket, service, access_control, local_ingress, &stop).await
+            }
+            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            Listener::Quic(listener) => listener.run(service, &stop).await,
+        }
+    });
+}
+
+async fn run_listeners(
+    listeners: Vec<BoundListener>,
+    stop: &CancellationToken,
+    accept_stop: &crate::policy_types::AcceptStopSignal,
+    drain_timeout: Duration,
+) -> io::Result<()> {
+    let stoppable_count = listeners
+        .iter()
+        .filter(|entry| is_stoppable_listener(&entry.listener))
+        .count();
+    if stoppable_count == 0 {
+        accept_stop.mark_stopped();
+    }
+    let remaining_stoppable = Arc::new(AtomicUsize::new(stoppable_count));
+    let mut tasks = JoinSet::new();
+    let closing = CancellationToken::new();
+    for bound in listeners {
+        spawn_bound_listener(
+            &mut tasks,
+            bound,
+            closing.clone(),
+            accept_stop,
+            &remaining_stoppable,
+        );
     }
     let result = tokio::select! {
         biased;
@@ -1089,20 +1298,32 @@ async fn serve_tcp(
     resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
     listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
     stop: &CancellationToken,
+    accept_stop: &CancellationToken,
+    mut release_guard: StoppableReleaseGuard,
 ) -> io::Result<()> {
     let listener_local = listener.local_addr()?;
+    let mut listener = Some(listener);
     let limit = service.max_tcp_connections();
     let mut sessions = JoinSet::new();
     loop {
         tokio::select! {
             biased;
             () = stop.cancelled() => break,
+            () = accept_stop.cancelled(), if listener.is_some() => {
+                drop(listener.take());
+                release_guard.release();
+            }
             result = sessions.join_next(), if !sessions.is_empty() => {
                 if result.is_some_and(|result| result.is_err()) {
                     return Err(io::Error::other("DNS TCP session panicked"));
                 }
             }
-            accepted = listener.accept(), if sessions.len() < limit => {
+            accepted = async {
+                match listener.as_ref() {
+                    Some(l) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            }, if listener.is_some() && sessions.len() < limit => {
                 let (mut stream, source) = match accepted {
                     Ok(connection) => connection,
                     Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => continue,
@@ -1160,7 +1381,7 @@ async fn serve_tcp(
 async fn serve_unix(
     listener: tokio::net::UnixListener,
     path: Box<str>,
-    anchor: Option<Arc<UnixAclAnchor>>,
+    mut anchor: Option<Arc<UnixAclAnchor>>,
     unix_opts: InboundSocketOptions,
     service: TunDns,
     carrier: Arc<TcpCarrier>,
@@ -1168,7 +1389,10 @@ async fn serve_unix(
     resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
     listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
     stop: &CancellationToken,
+    accept_stop: &CancellationToken,
+    mut release_guard: StoppableReleaseGuard,
 ) -> io::Result<()> {
+    let mut listener = Some(listener);
     let limit = service.max_tcp_connections();
     let mut sessions = JoinSet::new();
     let socket_local = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -1177,13 +1401,25 @@ async fn serve_unix(
         tokio::select! {
             biased;
             () = stop.cancelled() => break,
+            () = accept_stop.cancelled(), if listener.is_some() => {
+                drop(listener.take());
+                if let Some(a) = anchor.take() {
+                    a.cleanup_owned(Path::new(&*path));
+                }
+                release_guard.release();
+            }
             joined = sessions.join_next(), if !sessions.is_empty() => {
                 if joined.is_some_and(|res| res.is_err()) {
                     result = Err(io::Error::other("DNS Unix session panicked"));
                     break;
                 }
             }
-            accepted = listener.accept(), if sessions.len() < limit => {
+            accepted = async {
+                match listener.as_ref() {
+                    Some(l) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            }, if listener.is_some() && sessions.len() < limit => {
                 let (mut stream, _) = match accepted {
                     Ok(conn) => conn,
                     Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => continue,

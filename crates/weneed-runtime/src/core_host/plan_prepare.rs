@@ -383,7 +383,6 @@ pub(super) fn warn_if_brutal_unavailable(config: &CoreConfigPlan, log: &crate::L
 pub(super) fn log_runtime_for_config(config: &CoreConfigPlan) -> Arc<crate::LogRuntime> {
     if config.is_native() {
         let rt = crate::LogRuntime::new_prepared(config.log());
-        crate::log_runtime::set_active_log_runtime(&rt);
         #[cfg(target_os = "linux")]
         warn_if_brutal_unavailable(config, &rt);
         rt

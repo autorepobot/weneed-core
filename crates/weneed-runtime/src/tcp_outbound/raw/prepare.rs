@@ -175,9 +175,7 @@ where
     route_mode.set_event_bus(Arc::clone(&event_bus));
     let stats = Arc::new(crate::stats_runtime::StatsCollector::from_plan(config.stats()));
     let log_runtime = if config.is_native() {
-        let rt = crate::LogRuntime::new_prepared(config.log());
-        crate::log_runtime::set_active_log_runtime(&rt);
-        rt
+        crate::LogRuntime::new_prepared(config.log())
     } else {
         crate::LogRuntime::disabled()
     };

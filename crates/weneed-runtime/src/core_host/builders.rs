@@ -452,6 +452,7 @@ where
             .map(|mut plan| {
                 cert_manager.set_outbound_groups(plan.outbound_groups.as_ref());
                 plan.acme_addrs = cert_manager.planned_challenge_addrs().to_vec().into_boxed_slice();
+                plan.bind_inventory.extend_tcp_stoppable(&plan.acme_addrs);
                 plan.cert_manager = Some(cert_manager);
                 plan.network_notifications = source;
                 plan.shared.set_live_reload(live_reload);
@@ -774,6 +775,7 @@ where
             .map(|mut plan| {
                 cert_manager.set_outbound_groups(plan.outbound_groups.as_ref());
                 plan.acme_addrs = cert_manager.planned_challenge_addrs().to_vec().into_boxed_slice();
+                plan.bind_inventory.extend_tcp_stoppable(&plan.acme_addrs);
                 plan.cert_manager = Some(cert_manager);
                 plan.network_notifications = source;
                 plan.shared.set_live_reload(live_reload);

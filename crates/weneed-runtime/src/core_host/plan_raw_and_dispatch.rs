@@ -149,6 +149,19 @@ struct NativeRawPlanAssembly<'a> {
     system_proxy: Option<weneed_config_adapter::NativeSystemProxyPlan>,
 }
 
+fn build_planned_bind_inventory(
+    base: super::ReloadBindInventory,
+    network_starter: Option<&dyn CoreNetworkStarter>,
+    config: &CoreConfigPlan,
+) -> super::ReloadBindInventory {
+    let mut inventory = base;
+    if let Some(dns_binds) = network_starter.and_then(CoreNetworkStarter::planned_dns_binds) {
+        inventory.extend_from_dns_planned(&dns_binds);
+    }
+    inventory.extend_from_api_plan(config);
+    inventory
+}
+
 fn assemble_native_raw_plan(a: NativeRawPlanAssembly<'_>) -> Result<PreparedCorePlan, CorePrepareError> {
     let NativeRawPlanAssembly {
         mut native,
@@ -193,6 +206,11 @@ fn assemble_native_raw_plan(a: NativeRawPlanAssembly<'_>) -> Result<PreparedCore
     )?;
     let local_addrs = native.bind_addrs().to_vec().into_boxed_slice();
     let api_addrs = api_parts.server.listener_addrs().to_vec().into_boxed_slice();
+    let bind_inventory = build_planned_bind_inventory(
+        native.planned_reload_binds(),
+        network_starter.as_deref(),
+        native.config(),
+    );
     let shared = Arc::new(
         CoreShared::new()
             .with_stats(native.stats())
@@ -208,6 +226,7 @@ fn assemble_native_raw_plan(a: NativeRawPlanAssembly<'_>) -> Result<PreparedCore
     let mut plan = PreparedCorePlan::new_empty(platform, policy, shared);
     plan.local_addrs = local_addrs;
     plan.api_addrs = api_addrs;
+    plan.bind_inventory = bind_inventory;
     plan.network_starter = network_starter;
     plan.rule_sets = rule_sets;
     plan.dns_slot = dns_slot;
@@ -463,6 +482,11 @@ pub(super) fn prepare_inboundless_core_plan(
         outbound_groups.as_ref(),
     )?;
     let api_addrs = api_parts.server.listener_addrs().to_vec().into_boxed_slice();
+    let bind_inventory = build_planned_bind_inventory(
+        super::ReloadBindInventory::default(),
+        network_starter.as_deref(),
+        &config,
+    );
     let shared = Arc::new(
         CoreShared::new()
             .with_stats(stats)
@@ -476,6 +500,7 @@ pub(super) fn prepare_inboundless_core_plan(
     shared.set_api_addrs(&api_addrs);
     let mut plan = PreparedCorePlan::new_empty(platform, policy, shared);
     plan.api_addrs = api_addrs;
+    plan.bind_inventory = bind_inventory;
     plan.network_starter = network_starter;
     plan.rule_sets = rule_sets;
     plan.dns_slot = dns_slot;
@@ -573,6 +598,10 @@ impl Resolver for DeferredConfiguredResolver {
 pub(super) trait CoreNetworkStarter: Send {
     fn set_outbound_groups(&self, _groups: &Arc<crate::OutboundGroupRegistry>) {}
 
+    fn planned_dns_binds(&self) -> Option<crate::dns_inbound::DnsPlannedBindEndpoints> {
+        None
+    }
+
     #[cfg(target_os = "linux")]
     fn set_linux_netns_map(&mut self, _map: crate::netns_runtime::LinuxNetnsMap) {}
 
@@ -643,6 +672,10 @@ impl CoreNetworkStarter for ConfiguredCoreNetworkStarter {
         self.plan.set_detour_outbound_groups(&any_groups);
     }
 
+    fn planned_dns_binds(&self) -> Option<crate::dns_inbound::DnsPlannedBindEndpoints> {
+        Some(self.dns_ingress.planned_bind_endpoints())
+    }
+
     #[cfg(target_os = "linux")]
     fn set_linux_netns_map(&mut self, map: crate::netns_runtime::LinuxNetnsMap) {
         self.dns_ingress.set_linux_netns_map(map, false);
@@ -688,9 +721,16 @@ impl CoreNetworkStarter for ConfiguredCoreNetworkStarter {
             return Err(CoreStartFailure::Cancelled);
         }
         if !self.dns_ingress.is_empty() {
-            owned.dns_ingress = Some(self.dns_ingress.start(
-                &resolver, owned.platform.network_authority(), shared.cancellation.clone(),
-            ).map_err(|error| CoreStartFailure::DnsListener { kind: error.kind() })?);
+            let dns_owner = self
+                .dns_ingress
+                .start(
+                    &resolver,
+                    owned.platform.network_authority(),
+                    shared.cancellation.clone(),
+                )
+                .map_err(|error| CoreStartFailure::DnsListener { kind: error.kind() })?;
+            shared.register_accept_stop_hook(dns_owner.stop_accepting_handle());
+            owned.dns_ingress = Some(dns_owner);
         }
         Ok(())
     }

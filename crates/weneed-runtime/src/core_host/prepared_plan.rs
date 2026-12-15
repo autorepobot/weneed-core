@@ -34,6 +34,7 @@ pub struct PreparedCorePlan {
     pub(super) network_notifications: Option<Arc<dyn crate::NetworkChangeSource>>,
     pub(super) local_addrs: Box<[SocketAddr]>,
     pub(super) api_addrs: Box<[SocketAddr]>,
+    pub(super) bind_inventory: super::ReloadBindInventory,
     pub(super) network_starter: Option<Box<dyn CoreNetworkStarter>>,
     pub(super) rule_sets: Option<crate::rule_set_manager::PreparedRuleSets>,
     pub(super) cert_manager: Option<crate::cert_manager::PreparedCertificateManager>,
@@ -111,6 +112,7 @@ impl PreparedCorePlan {
             network_notifications: None,
             local_addrs: Box::new([]),
             api_addrs: Box::new([]),
+            bind_inventory: super::ReloadBindInventory::default(),
             network_starter: None,
             rule_sets: None,
             cert_manager: None,
@@ -375,6 +377,10 @@ impl PreparedCorePlan {
         &self.acme_addrs
     }
 
+    pub(crate) fn bind_inventory(&self) -> &super::ReloadBindInventory {
+        &self.bind_inventory
+    }
+
     /// Create another handle to the dependency-free lifecycle/report cell.
     #[must_use]
     pub fn control(&self) -> CoreControl {
@@ -444,6 +450,8 @@ impl PreparedCorePlan {
         self.shared.publish_running();
         supervisor_start.gate.release();
         if let Some(log) = logger {
+            log.commit_activated();
+            crate::log_runtime::set_active_log_runtime(&log);
             #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
             self.shared.resource_budgets.quic_memory.set_logger(&log);
             for (level, message) in &self.quic_diagnostics {
@@ -455,8 +463,41 @@ impl PreparedCorePlan {
             local_addrs: self.local_addrs.clone(),
             api_addrs: self.api_addrs.clone(),
             acme_addrs: self.acme_addrs.clone(),
+            bind_inventory: self.bind_inventory.clone(),
             owner_armed: true,
         })
+    }
+
+    fn finalize_native_bind_inventory(&mut self, owned: &CoreOwned) {
+        self.bind_inventory.tcp_stoppable.clear();
+        self.bind_inventory.tcp_stoppable_port_ranges.clear();
+        self.bind_inventory.udp_shared_fd.clear();
+        self.bind_inventory.udp_shared_port_ranges.clear();
+        self.bind_inventory.extend_tcp_stoppable(&self.acme_addrs);
+        if let Some(service) = owned.native_raw_socks.as_ref() {
+            self.bind_inventory.extend_tcp_stoppable(service.tcp_addrs());
+            self.bind_inventory.extend_udp_shared_fd(service.udp_addrs());
+        }
+        if let Some(dns) = owned.dns_ingress.as_ref() {
+            self.bind_inventory.extend_tcp_stoppable(dns.tcp_addrs());
+            self.bind_inventory.extend_udp_shared_fd(dns.udp_addrs());
+            self.bind_inventory
+                .extend_unix_stoppable(dns.unix_endpoints());
+        }
+        self.bind_inventory.replace_api_tcp(&self.api_addrs);
+    }
+
+    #[cfg(all(any(windows, unix), feature = "tun-tcp"))]
+    fn finalize_tun_bind_inventory(&mut self) {
+        self.bind_inventory.has_tun = true;
+        self.bind_inventory.replace_api_tcp(&self.api_addrs);
+        for &addr in &self.local_addrs {
+            if !self.bind_inventory.tcp_stoppable.contains(&addr)
+                && !self.bind_inventory.udp_shared_fd.contains(&addr)
+            {
+                self.bind_inventory.udp_shared_fd.push(addr);
+            }
+        }
     }
 
     pub(super) fn start_with_inner<SP>(
@@ -573,6 +614,7 @@ impl PreparedCorePlan {
         if let Err(failure) = self.start_system_proxy(&mut owned) {
             return Err(fail_start(&self.shared, &mut owned, failure));
         }
+        self.finalize_native_bind_inventory(&owned);
         self.publish_started_instance(owned, spawner, watchdog)
     }
 
@@ -640,6 +682,7 @@ impl PreparedCorePlan {
         };
         self.local_addrs = started.bound_listener_addrs;
         self.api_addrs = started.bound_api_addrs;
+        self.finalize_tun_bind_inventory();
         self.shared.set_api_addrs(&self.api_addrs);
         self.shared
             .install_api_bridge(Some(started.host_meta.api_bridge));
@@ -719,6 +762,7 @@ impl PreparedCorePlan {
             };
         self.local_addrs = bound_listener_addrs;
         self.api_addrs = bound_api_addrs;
+        self.finalize_tun_bind_inventory();
         self.shared.set_api_addrs(&self.api_addrs);
         self.shared.install_api_bridge(Some(api_bridge));
         self.shared.install_route_mode(Some(route_mode));
