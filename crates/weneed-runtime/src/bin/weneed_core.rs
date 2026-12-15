@@ -1246,6 +1246,9 @@ fn retirement_failure_json(failure: Option<&CoreRetirementFailure>) -> serde_jso
             "cleanupFailuresTruncated": report.cleanup_failures_truncated(),
             "shutdownBoundExceeded": report.shutdown_bound_exceeded(),
         }),
+        Some(CoreRetirementFailure::DrainHandoffFailed) => {
+            serde_json::json!({"kind": "drainHandoffFailed"})
+        }
         Some(CoreRetirementFailure::DrainSpawnFailed(kind)) => {
             serde_json::json!({"kind": "drainSpawnFailed", "errorKind": format!("{kind:?}")})
         }

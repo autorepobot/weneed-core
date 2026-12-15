@@ -1266,6 +1266,31 @@ fn vless_live_users_redaction_and_immediate_kick() {
 }
 
 #[test]
+fn failed_drain_spawn_keeps_the_instance_live_until_explicit_retirement() {
+    let dir = temp_dir("failed-drain-spawn");
+    let port = free_loopback_port();
+    let (prepared, _) = prepare_fake_ip_core(&dir, port).expect("prepare outgoing instance");
+    let instance = prepared.start().expect("start outgoing instance");
+    let control = instance.control();
+    let (owner, cause) = super::hand_off_retirement::<_, ()>(instance, |_receiver| {
+        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+    })
+    .expect_err("injected thread creation failure");
+    assert!(!control.status().terminal_report_available());
+    let (echo_port, _echo) = spawn_echo();
+    let _live = open_live_socks_tunnel(port, echo_port, b"before-inline-shutdown");
+    let mut tracker = super::RetirementTracker::default();
+    tracker.retire_inline(owner, cause);
+    assert!(control.status().terminal_report_available());
+    assert_eq!((tracker.completed, tracker.failed), (1, 1));
+    assert_eq!(
+        tracker.last_failure,
+        Some(super::CoreRetirementFailure::DrainSpawnFailed(std::io::ErrorKind::WouldBlock))
+    );
+    fs::remove_dir_all(&dir).expect("remove inline retirement test directory");
+}
+
+#[test]
 fn shutdown_interrupts_retired_reload_drain_and_joins_cleanly() {
     let dir = temp_dir("interrupt-drain");
     let state_dir = dir.join("state");

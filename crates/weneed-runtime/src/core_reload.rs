@@ -9,7 +9,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -43,6 +43,7 @@ pub enum CoreRetirementFailure {
     SupervisorJoinPanicked,
     UncleanReport(Arc<CoreRunReport>),
     DrainSpawnFailed(io::ErrorKind),
+    DrainHandoffFailed,
 }
 
 /// Immutable reload status snapshot exposed to management and CLI callers.
@@ -125,22 +126,24 @@ struct RetirementTracker {
 
 impl RetirementTracker {
     fn record(&mut self, result: RetiredJoinResult) {
+        self.record_result(result, None);
+    }
+
+    fn retire_inline(&mut self, instance: CoreInstance, cause: CoreRetirementFailure) {
+        instance.control().skip_shutdown_drain();
+        self.record_result(Ok(instance.shutdown()), Some(cause));
+    }
+
+    fn record_result(&mut self, result: RetiredJoinResult, fallback: Option<CoreRetirementFailure>) {
         self.completed = self.completed.saturating_add(1);
+        // Count the generation once. A failed cleanup takes precedence over
+        // the worker error that forced synchronous retirement.
         let failure = match result {
-            Ok(Ok(report)) if report.is_clean() => None,
+            Ok(Ok(report)) if report.is_clean() => fallback,
             Ok(Ok(report)) => Some(CoreRetirementFailure::UncleanReport(report)),
             Ok(Err(error)) => Some(CoreRetirementFailure::Wait(error)),
             Err(_) => Some(CoreRetirementFailure::SupervisorJoinPanicked),
         };
-        self.record_failure(failure);
-    }
-
-    fn record_spawn_failure(&mut self, kind: io::ErrorKind) {
-        self.completed = self.completed.saturating_add(1);
-        self.record_failure(Some(CoreRetirementFailure::DrainSpawnFailed(kind)));
-    }
-
-    fn record_failure(&mut self, failure: Option<CoreRetirementFailure>) {
         if let Some(failure) = failure {
             self.failed = self.failed.saturating_add(1);
             self.last_failure = Some(failure);
@@ -517,22 +520,23 @@ impl CoreReloadHost {
         let worker_cancel = Arc::clone(&cancel_grace);
         let control = old.control();
         let drain_grace = Duration::from_secs(old_lifecycle.reload_drain_secs);
-        match thread::Builder::new()
-            .name(format!(
-                "weneed-reload-drain-{}",
-                self.gen_state.config_gen().saturating_sub(1)
-            ))
-            .spawn(move || drain_retired_instance(old, drain_grace, &worker_cancel))
-        {
-            Ok(join) => {
-                self.draining.push(DrainingGeneration {
-                    cancel_grace,
-                    control,
-                    bind_inventory,
-                    join,
-                });
-            }
-            Err(error) => self.retirement.record_spawn_failure(error.kind()),
+        let generation = self.gen_state.config_gen().saturating_sub(1);
+        let dispatch = hand_off_retirement(old, |receiver| {
+            thread::Builder::new()
+                .name(format!("weneed-reload-drain-{generation}"))
+                .spawn(move || {
+                    let instance = receiver.recv().map_err(|_| CoreWaitError::OwnerDroppedBeforeStart)?;
+                    drain_retired_instance(instance, drain_grace, &worker_cancel)
+                })
+        });
+        match dispatch {
+            Ok(join) => self.draining.push(DrainingGeneration {
+                cancel_grace,
+                control,
+                bind_inventory,
+                join,
+            }),
+            Err((instance, cause)) => self.retirement.retire_inline(instance, cause),
         }
     }
 
@@ -565,6 +569,27 @@ impl Drop for CoreReloadHost {
             let _ = active.shutdown();
         }
     }
+}
+
+// Only the receiver enters the spawn closure. If spawning fails, dropping
+// that closure cannot run the outgoing instance's blocking destructor.
+fn hand_off_retirement<T, R>(
+    owner: T,
+    spawn: impl FnOnce(mpsc::Receiver<T>) -> io::Result<JoinHandle<R>>,
+) -> Result<JoinHandle<R>, (T, CoreRetirementFailure)> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let worker = match spawn(receiver) {
+        Ok(worker) => worker,
+        Err(error) => return Err((owner, CoreRetirementFailure::DrainSpawnFailed(error.kind()))),
+    };
+    if let Err(mpsc::SendError(owner)) = sender.send(owner) {
+        let cause = match worker.join() {
+            Ok(_) => CoreRetirementFailure::DrainHandoffFailed,
+            Err(_) => CoreRetirementFailure::SupervisorJoinPanicked,
+        };
+        return Err((owner, cause));
+    }
+    Ok(worker)
 }
 
 fn drain_retired_instance(
@@ -603,13 +628,30 @@ mod retirement_tests {
             Some(CoreRetirementFailure::SupervisorJoinPanicked)
         ));
 
-        tracker.record_spawn_failure(io::ErrorKind::Other);
+        tracker.record_result(
+            Ok(Err(CoreWaitError::OwnerDroppedBeforeStart)),
+            Some(CoreRetirementFailure::DrainHandoffFailed),
+        );
         assert_eq!(tracker.completed, 3);
         assert_eq!(tracker.failed, 3);
         assert!(matches!(
             tracker.last_failure,
-            Some(CoreRetirementFailure::DrainSpawnFailed(io::ErrorKind::Other))
+            Some(CoreRetirementFailure::Wait(CoreWaitError::OwnerDroppedBeforeStart))
         ));
+    }
+
+    #[test]
+    fn disconnected_worker_returns_the_owner_and_is_joined() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&finished);
+        let (returned, cause) = hand_off_retirement(Box::new(42), |receiver| {
+            drop(receiver);
+            thread::Builder::new().spawn(move || signal.store(true, Ordering::Release))
+        })
+        .expect_err("receiver was closed before the handoff");
+        assert_eq!(*returned, 42);
+        assert!(finished.load(Ordering::Acquire));
+        assert_eq!(cause, CoreRetirementFailure::DrainHandoffFailed);
     }
 }
 
