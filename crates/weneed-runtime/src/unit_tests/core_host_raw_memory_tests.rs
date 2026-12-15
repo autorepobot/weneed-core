@@ -281,6 +281,10 @@ fn individual_reads_share_the_exact_fifo_budget_with_batch_consumers() {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "non-power-of-two memory fixture checks every drained field and heap ownership transition"
+)]
 fn memory_non_power_of_two_limit_preserves_fields_and_drained_heap_ownership() {
     let observer = observer_for_capacity(3, 3);
     let initial = observer.memory_snapshot();

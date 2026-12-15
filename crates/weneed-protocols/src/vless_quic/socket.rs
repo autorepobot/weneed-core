@@ -1040,19 +1040,6 @@ fn wrap_hopping_udp_socket(
     Ok((wrap_abstract_udp_socket(wrapped, quic), lease))
 }
 
-/// Wraps a prepared platform UDP socket for Hysteria2 QUIC hopping and UDP noise emission.
-///
-/// # Errors
-/// Returns [`crate::PlatformNetworkError`] if registering the prepared socket fails.
-#[cfg(feature = "transport-hysteria2")]
-pub fn wrap_hysteria2_udp_socket(
-    prepared: crate::platform_network::PreparedUdpSocket,
-    authority: NetworkAuthority,
-    quic: weneed_config_adapter::NativeQuicGeneralPlan,
-) -> Result<(Arc<dyn AsyncUdpSocket>, PathLease), crate::PlatformNetworkError> {
-    wrap_hopping_udp_socket(prepared, authority, quic, None)
-}
-
 #[cfg(feature = "transport-hysteria2")]
 pub(crate) fn wrap_hysteria2_udp_socket_tracked(
     prepared: crate::platform_network::PreparedUdpSocket,
@@ -1061,19 +1048,6 @@ pub(crate) fn wrap_hysteria2_udp_socket_tracked(
     tracker: &SocketTracker,
 ) -> Result<(Arc<dyn AsyncUdpSocket>, PathLease), crate::PlatformNetworkError> {
     wrap_hopping_udp_socket(prepared, authority, quic, Some(tracker.guard()))
-}
-
-/// Wraps a prepared platform UDP socket for TUIC QUIC hopping and UDP noise emission.
-///
-/// # Errors
-/// Returns [`crate::PlatformNetworkError`] if registering the prepared socket fails.
-#[cfg(feature = "transport-tuic")]
-pub fn wrap_tuic_udp_socket(
-    prepared: crate::platform_network::PreparedUdpSocket,
-    authority: NetworkAuthority,
-    quic: weneed_config_adapter::NativeQuicGeneralPlan,
-) -> Result<(Arc<dyn AsyncUdpSocket>, PathLease), crate::PlatformNetworkError> {
-    wrap_hopping_udp_socket(prepared, authority, quic, None)
 }
 
 #[cfg(feature = "transport-tuic")]

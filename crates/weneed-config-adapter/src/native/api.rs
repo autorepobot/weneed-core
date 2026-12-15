@@ -6,7 +6,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use weneed_routing_core::DnsResolverId;
 use zeroize::Zeroizing;
 
@@ -1247,14 +1247,12 @@ fn parse_api_tls(
     let (entries, inplace_acme_tags) = server_entries(&mut settings, certificates)?;
     settings.finish()?;
 
-    let fields = Map::from_iter([("alpn".to_owned(), alpn)]);
     let err_path = path.clone();
     let plan = crate::TlsPlan::native_server_entries(
-        Value::Object(fields),
-        path,
+        crate::tls::parse_raw_alpn_value(Some(alpn), &alpn_path)?,
         entries,
         inplace_acme_tags,
-    )?
+    )
     .with_raw_options(options)
     .with_reject_unknown_sni(reject_unknown_sni);
     let raw_server = plan

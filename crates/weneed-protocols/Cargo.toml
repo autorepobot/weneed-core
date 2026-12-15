@@ -162,7 +162,7 @@ weneed-tun-tcp = { path = "../weneed-tun-tcp", features = ["test-support"] }
 weneed-xhttp = { path = "../weneed-xhttp", features = ["test-support"] }
 rcgen.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

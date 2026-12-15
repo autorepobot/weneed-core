@@ -410,6 +410,10 @@ async fn open_get(
     Ok((slot, ResponseReader::new(future)))
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "retirement fixture verifies sibling reuse, budget release, peer close, and driver accounting in causal order"
+)]
 async fn run_retirement(close: PeerClose) -> io::Result<()> {
     let (target_listener, target_address) = listener();
     let target = observation_peer(target_listener, false);
@@ -480,7 +484,7 @@ async fn run_retirement(close: PeerClose) -> io::Result<()> {
         .await
         .unwrap();
     outcome?;
-    let _ = tokio::time::timeout_at(deadline.into(), async {
+    tokio::time::timeout_at(deadline.into(), async {
         while budget.occupied() != 0 {
             tokio::task::yield_now().await;
         }

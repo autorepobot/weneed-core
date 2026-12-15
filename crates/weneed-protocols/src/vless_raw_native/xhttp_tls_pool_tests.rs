@@ -8,6 +8,7 @@ use crate::xhttp_h1_packet_outbound::Redial;
 use crate::xhttp_h2_outbound::{Dial, SlotKind};
 use crate::xhttp_tcp_tasks::XhttpTcpTasks;
 use crate::{CancellationToken, PlatformNetwork};
+use base64ct::Encoding as _;
 use bytes::Bytes;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +39,6 @@ fn material(alpn: &[&[u8]]) -> (Arc<rustls::ServerConfig>, String) {
     .unwrap();
     server.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     server.send_tls13_tickets = 0;
-    use base64ct::Encoding as _;
     let der = base64ct::Base64::encode_string(cert.cert.der().as_ref());
     (
         Arc::new(server),
@@ -183,6 +183,11 @@ async fn connect(
     Ok(io)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    clippy::large_futures,
+    reason = "full TLS pool fixture intentionally owns H1/H2, TFO, rotation, and exact receipt state"
+)]
 async fn run(version: &str, fingerprint: &str, tfo: bool) {
     let alpn = if version == "h1" {
         b"http/1.1".as_slice()
@@ -209,9 +214,9 @@ async fn run(version: &str, fingerprint: &str, tfo: bool) {
                 assert_eq!(stream.requested_server_name(), Some(NAME));
                 assert_eq!(stream.negotiated_server_alpn(), Some(alpn));
                 if alpn == b"h2" {
-                    serve_h2(stream, id, log).await
+                    serve_h2(stream, id, log).await;
                 } else {
-                    serve_h1(stream, id, log).await
+                    serve_h1(stream, id, log).await;
                 }
             });
         }
@@ -312,6 +317,10 @@ async fn run(version: &str, fingerprint: &str, tfo: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::large_futures,
+    reason = "test future intentionally includes the complete TLS pool matrix"
+)]
 async fn native_xhttp_tls_profiles_tfo_and_generation_rotation() {
     for version in ["h1", "h2"] {
         for fp in ["chrome", "firefox", "safari"] {
@@ -393,12 +402,12 @@ async fn explicit_h2_rejects_missing_or_h1_alpn_and_untrusted_tls_before_http() 
         assert_eq!(ep.platform.report().connects_completed(), 1);
         drop(ep);
         assert!(tasks.shutdown(WAIT).await);
-        assert!(
+        assert_eq!(
             tokio::time::timeout(WAIT, server)
                 .await
                 .unwrap()
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Vec::<u8>::new()
         );
     }
 }
@@ -460,10 +469,12 @@ async fn a_silent_xhttp_tls_handshake_ends_on_caller_stop_owner_stop_or_the_orig
             assert_eq!(failure.kind, Kind::Cancelled);
         }
         let mut tail = Vec::new();
-        let _end = tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut tail))
+        let read = tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut tail))
             .await
-            .unwrap();
-        assert!(tail.is_empty());
+            .expect("peer close read timed out")
+            .expect("peer close read failed");
+        assert_eq!(read, 0);
+        assert_eq!(tail, Vec::<u8>::new());
         assert_eq!(ep.counters.tls_handshakes.values().0, 0);
         assert_eq!(ep.platform.report().sockets_created(), 1);
         drop(ep);

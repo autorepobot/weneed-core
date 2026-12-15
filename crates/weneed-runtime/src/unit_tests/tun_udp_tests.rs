@@ -72,8 +72,9 @@ fn configuration(outbounds: Value, rules: Value) -> Value {
                 "icmp": {"forwarding": false}
             }
         }],
-        "route": {"rules": rules, "final": final_tag}
+        "route": {"final": final_tag}
     });
+    value["route"]["rules"] = rules;
     value["outbound"] = outbounds;
     value
 }
@@ -287,7 +288,7 @@ async fn normal_entry_ip_port_udp_blackhole_never_creates_or_sends_socket() {
     assert_eq!(report.udp.snapshot.sent_datagrams, 0);
     assert_eq!(report.udp.snapshot.received_datagrams, 0);
     assert_eq!(report.udp.snapshot.blocked_datagrams, 4);
-    assert!(report.udp.records.is_empty());
+    assert_eq!(report.udp.records, Vec::new());
     eprintln!(
         "UDP_NORMAL_ENTRY blackhole datagrams=4 physical_sockets=0 sends=0 outbound=1 clean=true"
     );

@@ -16,7 +16,7 @@ use super::super::crypto::{
 use super::super::protocol::{
     AmneziaWireConfig, CookieChecker, DecodedPacket, MSG_TYPE_COOKIE_REPLY, REJECT_AFTER_MESSAGES,
     WgPeerProtocol, build_initiation_datagrams, build_response_datagram,
-    consume_initiation_message, consume_response_message, decode_outer_packet, extract_ip_packet,
+    consume_response_message, decode_outer_packet, decrypt_initiation_message, extract_ip_packet,
     ip_cookie_bytes, seal_transport_packet, wrap_control_message,
 };
 use super::super::stack::WgVirtualStackHandle;
@@ -514,105 +514,16 @@ impl DeviceEngine {
                     return;
                 }
 
-                // Temporary flat view of active proto entries matching peer slots.
-                let mut active_indices = Vec::new();
-                let mut temp_protos = Vec::new();
-                for (slot, entry_opt) in self.peers.iter_mut().enumerate() {
-                    if let Some(entry) = entry_opt.take() {
-                        active_indices.push(slot);
-                        temp_protos.push(entry);
-                    }
-                }
-                let mut protos_only: Vec<WgPeerProtocol> = Vec::with_capacity(temp_protos.len());
-                let mut specs_hold = Vec::with_capacity(temp_protos.len());
-                for entry in temp_protos {
-                    protos_only.push(entry.proto);
-                    specs_hold.push((
-                        entry.peer_id,
-                        entry.spec,
-                        entry.endpoint_failover,
-                        entry.sticky_socket_idx,
-                        entry.staged_packets,
-                        entry.last_sent_pkt,
-                        entry.last_sent_auth_pkt,
-                        entry.last_recv_auth_pkt,
-                        entry.need_keepalive_reply,
-                        entry.keepalive_reply_timeout,
-                        entry.handshake_attempts,
-                        entry.next_handshake_deadline,
-                        entry.keepalive_interval,
-                        entry.next_keepalive_deadline,
-                        entry.last_noise_burst_at,
-                        entry.next_noise_reset,
-                    ));
-                }
-
-                let consumed = consume_initiation_message(
-                    &self.local_static,
-                    &self.local_public,
-                    &wire,
-                    &mut protos_only,
-                    self.amnezia.disable_cookies,
-                );
-
-                // Restore peers back to slots cleanly.
-                for ((slot, proto), (
-                    peer_id,
-                    spec,
-                    endpoint_failover,
-                    sticky_socket_idx,
-                    staged_packets,
-                    last_sent_pkt,
-                    last_sent_auth_pkt,
-                    last_recv_auth_pkt,
-                    need_keepalive_reply,
-                    keepalive_reply_timeout,
-                    handshake_attempts,
-                    next_handshake_deadline,
-                    keepalive_interval,
-                    next_keepalive_deadline,
-                    last_noise_burst_at,
-                    next_noise_reset,
-                )) in active_indices
-                    .into_iter()
-                    .zip(protos_only)
-                    .zip(specs_hold)
-                {
-                    if let Some(peer_slot) = self.peers.get_mut(slot) {
-                        *peer_slot = Some(PeerRuntimeEntry {
-                            peer_id,
-                            proto,
-                            spec,
-                            endpoint_failover,
-                            sticky_socket_idx,
-                            staged_packets,
-                            last_sent_pkt,
-                            last_sent_auth_pkt,
-                            last_recv_auth_pkt,
-                            need_keepalive_reply,
-                            keepalive_reply_timeout,
-                            handshake_attempts,
-                            next_handshake_deadline,
-                            keepalive_interval,
-                            next_keepalive_deadline,
-                            last_noise_burst_at,
-                            next_noise_reset,
-                        });
-                    }
-                }
-
-                let Some(consumed_init) = consumed else {
+                let Some(prepared) = decrypt_initiation_message(&self.local_static, &self.local_public, &wire) else {
                     return;
                 };
-                // `peer_idx` corresponds to active entry order; find the slot with that index.
-                let slot = self
-                    .peers
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, o)| o.is_some())
-                    .nth(consumed_init.peer_idx)
-                    .map(|(s, _)| s);
-                let Some(slot) = slot else {
+                let Some(&slot) = self.pubkey_to_slot.get(prepared.remote_public()) else {
+                    return;
+                };
+                let consumed = self.peers.get_mut(slot).and_then(Option::as_mut).and_then(|entry| {
+                    prepared.consume(&mut entry.proto, self.amnezia.disable_cookies)
+                });
+                let Some(consumed_init) = consumed else {
                     return;
                 };
 

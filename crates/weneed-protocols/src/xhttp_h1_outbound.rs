@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker, ready};
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderValue, Version, header::ACCEPT_ENCODING};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use weneed_config_adapter::{NativeXhttpHeaderLimits, StreamPlan, StreamSecurityPlan, XhttpHttpVersion, XhttpMode};
@@ -541,7 +541,7 @@ pub(super) struct H1ConnectionIo<I = RawIo> {
     method: String,
     response: ResponseState,
     informational: u8,
-    incoming: Vec<u8>,
+    incoming: BytesMut,
     decoded: Bytes,
     outgoing: Bytes,
     upload_closed: bool,
@@ -592,7 +592,7 @@ impl<I: AsyncRead + AsyncWrite + Unpin> H1ConnectionIo<I> {
             response: ResponseState::Head,
             status: StatusPolicy::RequireOk,
             informational: 0,
-            incoming: Vec::new(),
+            incoming: BytesMut::new(),
             decoded: Bytes::new(),
             outgoing: Bytes::new(),
             upload_closed: !streaming,
@@ -654,7 +654,7 @@ impl<I: AsyncRead + AsyncWrite + Unpin> H1ConnectionIo<I> {
                     let H1HeadDecode::Complete { head, consumed } = decoded else {
                         break;
                     };
-                    self.incoming.drain(..consumed);
+                    self.incoming.advance(consumed);
                     if (100..200).contains(&head.status()) {
                         self.informational = self.informational.saturating_add(1);
                         if self.informational > 16 {
@@ -692,7 +692,7 @@ impl<I: AsyncRead + AsyncWrite + Unpin> H1ConnectionIo<I> {
                     let progress = decoder
                         .decode(&self.incoming, &mut chunk)
                         .map_err(io::Error::other)?;
-                    self.incoming.drain(..progress.consumed());
+                    self.incoming.advance(progress.consumed());
                     self.decoded = Bytes::from(chunk);
                     if progress.is_complete() {
                         self.response = ResponseState::Complete;
@@ -701,7 +701,7 @@ impl<I: AsyncRead + AsyncWrite + Unpin> H1ConnectionIo<I> {
                 }
                 ResponseState::Length(remaining) => {
                     let bytes = (*remaining).min(self.incoming.len());
-                    self.decoded = Bytes::from(self.incoming.drain(..bytes).collect::<Vec<_>>());
+                    self.decoded = self.incoming.split_to(bytes).freeze();
                     *remaining -= bytes;
                     if *remaining == 0 {
                         self.response = ResponseState::Complete;
@@ -709,7 +709,7 @@ impl<I: AsyncRead + AsyncWrite + Unpin> H1ConnectionIo<I> {
                     break;
                 }
                 ResponseState::UntilEof => {
-                    self.decoded = Bytes::from(std::mem::take(&mut self.incoming));
+                    self.decoded = std::mem::take(&mut self.incoming).freeze();
                     break;
                 }
                 ResponseState::Complete => break,

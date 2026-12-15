@@ -224,6 +224,10 @@ fn prepare_core(config: &Value) -> weneed_runtime::PreparedCorePlan {
     .unwrap()
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one case verifies encryption, pipelining, response faults, exact payload ownership, and clean shutdown"
+)]
 fn run_case(encrypted: bool, pipelined: bool, fault: Response) {
     let reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let socks = reservation.local_addr().unwrap();

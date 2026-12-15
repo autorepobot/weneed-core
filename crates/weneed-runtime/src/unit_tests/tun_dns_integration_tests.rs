@@ -274,8 +274,7 @@ impl LocalDnsPeer {
                 let ips = entries
                     .iter()
                     .find(|(name, _)| *name == qname)
-                    .map(|(_, ips)| ips.as_slice())
-                    .unwrap_or(&[]);
+                    .map_or(&[][..], |(_, ips)| ips.as_slice());
                 if let Some(answer) = build_dns_a_reply(&buf[..count], ips) {
                     let _ = socket.send_to(&answer, peer).await;
                 }
@@ -408,7 +407,7 @@ async fn tun_dns_normal_entry_domain_identity_selects_direct_for_tcp_and_udp() {
         };
         let dns_peer = LocalDnsPeer::start(vec![(
             "direct.test",
-            vec![Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 2)],
+            vec![Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2)],
         )])
         .await;
         let value = dns_fake_ip_config(
@@ -600,13 +599,17 @@ async fn tun_dns_rule_order_preserves_three_domain_strategies() {
             assert_eq!(report.udp.records[0].outbound_index, Some(index));
         } else {
             assert_eq!(report.udp.snapshot.blocked_datagrams, 1);
-            assert!(report.udp.records.is_empty());
+            assert_eq!(report.udp.records, Vec::new());
         }
         assert_eq!(echo.finish().await.len(), usize::from(expected.is_some()));
     }
 }
 
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verified-domain fixture exercises actual TCP and UDP VLESS headers through one TUN/DNS lifecycle"
+)]
 async fn tun_dns_verified_domain_reaches_actual_tcp_and_udp_vless_headers() {
     use std::io::{Read, Write};
     use weneed_vless_session::{Account, AccountRegistry, InboundSession};

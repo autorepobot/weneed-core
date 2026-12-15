@@ -139,14 +139,21 @@ async fn wait_idle_since(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (*guard).max(floor)
         };
-        tokio::time::sleep_until(anchor + idle_timeout).await;
+        let Some(deadline) = anchor.checked_add(idle_timeout) else {
+            // A user-configured u64 timeout can exceed the platform clock's
+            // representable deadline. Treat it as an effectively unbounded
+            // idle timeout instead of panicking inside an established relay.
+            std::future::pending::<()>().await;
+            return;
+        };
+        tokio::time::sleep_until(deadline).await;
         let latest = {
             let guard = last_activity
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (*guard).max(floor)
         };
-        if tokio::time::Instant::now() >= latest + idle_timeout {
+        if latest.elapsed() >= idle_timeout {
             return;
         }
     }
@@ -1180,5 +1187,22 @@ mod tests {
         let zero = resolve_inbound_fallback_timeouts(&cfg, "in-zero");
         assert_eq!(zero.bidirectional_idle, None);
         assert_eq!(zero.post_backend_eof_idle, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unrepresentable_idle_deadline_remains_pending_without_overflow() {
+        let activity = std::sync::Mutex::new(tokio::time::Instant::now());
+        let wait = wait_idle_since(
+            &activity,
+            tokio::time::Instant::now(),
+            Duration::from_secs(u64::MAX),
+        );
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut wait)
+                .await
+                .is_err(),
+            "an unrepresentable idle deadline must remain pending rather than panic"
+        );
     }
 }

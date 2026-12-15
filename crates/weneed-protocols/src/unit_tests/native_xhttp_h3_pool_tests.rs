@@ -7,8 +7,10 @@ use crate::vless_quic::client::ClientRegistry;
 use crate::vless_raw_native::RawEndpoint;
 use crate::vless_raw_state::{RawCounters, RawSessionFacts};
 use crate::{AllowAllSocketPolicy, PlatformNetwork, PlatformNetworkCoverage};
+use base64ct::Encoding as _;
 use bytes::Bytes;
 use http::StatusCode;
+use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, mpsc};
@@ -66,7 +68,6 @@ impl TestServer {
     fn start(expected_peer_close: Option<ControlledClose>, final_payload: Option<&'static [u8]>) -> Self {
         let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])
             .expect("rcgen certificate");
-        use base64ct::Encoding as _;
         let encoded = base64ct::Base64::encode_string(certified.cert.der().as_ref());
         let ca_pem = format!("-----BEGIN CERTIFICATE-----\n{encoded}\n-----END CERTIFICATE-----\n");
         let certificate = CertificateDer::from(certified.cert);
@@ -286,7 +287,6 @@ impl NativeClient {
         assert!(crate::xhttp_h2_outbound::UploadPlan::prepare(stream).is_err());
         let counters = Arc::<RawCounters>::default();
         let registry = Arc::new(registry);
-        use rustls::pki_types::pem::PemObject as _;
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(CertificateDer::from_pem_slice(server.ca_pem.as_bytes()).unwrap())
@@ -344,7 +344,7 @@ impl NativeClient {
             panic!("expected an H3 VLESS session")
         };
         let id = writer.session_id().unwrap().to_owned();
-        assert!(!id.is_empty());
+        assert_ne!(id.as_str(), "");
         for &payload in payloads {
             assert_eq!(writer.write(payload).await.unwrap(), payload.len());
         }

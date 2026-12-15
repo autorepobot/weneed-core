@@ -9,6 +9,42 @@ use weneed_reality_server_flight::CancellationToken;
 
 use crate::RealityClientDeadlineError;
 
+/// Bounds a phase by an already representable outer deadline.
+///
+/// If the phase deadline overflows `Instant`, the outer deadline is necessarily
+/// the earlier bound and remains the correct result.
+#[must_use]
+pub fn constrain_deadline(outer: Instant, started: Instant, phase: Duration) -> Instant {
+    started
+        .checked_add(phase)
+        .map_or(outer, |candidate| outer.min(candidate))
+}
+
+/// Returns a deadline after `started`, saturating to the latest representable
+/// whole-second `Instant` when the requested duration exceeds that range.
+///
+/// This keeps long-lived waits cancellation-driven instead of panicking or
+/// turning an excessive duration into an immediate timeout.
+#[must_use]
+pub fn deadline_at_or_latest(started: Instant, timeout: Duration) -> Instant {
+    if let Some(deadline) = started.checked_add(timeout) {
+        return deadline;
+    }
+    let mut latest = started;
+    let mut low = 0_u64;
+    let mut high = u64::MAX;
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        if let Some(candidate) = started.checked_add(Duration::from_secs(middle)) {
+            latest = candidate;
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    latest
+}
+
 /// A bounded phase of one physical Reality client connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RealityClientPhase {
@@ -245,6 +281,52 @@ impl ClientPhaseBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outer_deadline_bounds_finite_and_overflowing_phase_durations() {
+        let started = Instant::now();
+        let outer = started
+            .checked_add(Duration::from_secs(5))
+            .expect("five-second test deadline must be representable");
+        let earlier = started
+            .checked_add(Duration::from_secs(1))
+            .expect("one-second test deadline must be representable");
+        assert!(started.checked_add(Duration::MAX).is_none());
+        assert_eq!(
+            constrain_deadline(outer, started, Duration::from_secs(1)),
+            earlier
+        );
+        assert_eq!(
+            constrain_deadline(outer, started, Duration::from_secs(10)),
+            outer
+        );
+        assert_eq!(constrain_deadline(outer, started, Duration::MAX), outer);
+    }
+
+    #[test]
+    fn excessive_duration_uses_the_latest_representable_whole_second() {
+        let started = Instant::now();
+        assert!(started.checked_add(Duration::MAX).is_none());
+        let ordinary = deadline_at_or_latest(started, Duration::from_secs(1));
+        assert_eq!(ordinary, started + Duration::from_secs(1));
+        let latest = deadline_at_or_latest(started, Duration::MAX);
+        assert!(latest >= started);
+        assert!(latest.checked_add(Duration::from_secs(1)).is_none());
+    }
+
+    #[tokio::test]
+    async fn latest_deadline_timer_is_cancellable_without_construction_panic() {
+        let deadline = deadline_at_or_latest(Instant::now(), Duration::MAX);
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {}
+            () = tokio::time::sleep_until(deadline.into()) => {
+                panic!("latest representable deadline must not win over cancellation")
+            }
+        }
+    }
 
     fn policy() -> RealityClientDeadlinePolicy {
         RealityClientDeadlinePolicy::new(

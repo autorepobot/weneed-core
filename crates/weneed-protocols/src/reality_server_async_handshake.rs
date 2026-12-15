@@ -35,62 +35,13 @@ use crate::reality_server_async_observe::{
 };
 use crate::server_network::ServerNetwork;
 
-/// TTL for cached dynamic DNS answers on REALITY domain `dest` targets.
-pub const REALITY_TARGET_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+mod dns;
 
-/// Minimum interval between forced DNS cache invalidations triggered by `dest`
-/// dial failures, preventing DNS lookup storms when `dest` is genuinely down.
-pub const REALITY_TARGET_DNS_REQUERY_DEBOUNCE: Duration = Duration::from_secs(2);
+pub use dns::{RealityTargetDnsCache, REALITY_TARGET_DNS_CACHE_TTL, REALITY_TARGET_DNS_REQUERY_DEBOUNCE};
 
 /// Upper bound on distinct IP attempts per REALITY dynamic `dest` dial so
 /// backup/dual-stack IPs and fresh DNS answers are tried without amplifying storms.
 pub const MAX_REALITY_TARGET_DIAL_ATTEMPTS: usize = 4;
-
-#[derive(Debug, Default)]
-pub struct RealityTargetDnsCache {
-    resolved_at: Option<Instant>,
-    last_invalidated_at: Option<Instant>,
-    addrs: Vec<IpAddr>,
-}
-
-impl RealityTargetDnsCache {
-    fn cached_addrs_at(&self, now: Instant, ttl: Duration) -> Option<Vec<IpAddr>> {
-        if self.addrs.is_empty() {
-            return None;
-        }
-        let resolved_at = self.resolved_at?;
-        (now.saturating_duration_since(resolved_at) < ttl).then(|| self.addrs.clone())
-    }
-
-    fn store_at(&mut self, now: Instant, addrs: Vec<IpAddr>) {
-        if !addrs.is_empty() {
-            self.resolved_at = Some(now);
-            self.addrs = addrs;
-        }
-    }
-
-    fn invalidate_on_dial_failure_at(&mut self, now: Instant, debounce: Duration) -> bool {
-        if self
-            .last_invalidated_at
-            .is_some_and(|prev| now.saturating_duration_since(prev) < debounce)
-        {
-            return false;
-        }
-        self.resolved_at = None;
-        self.last_invalidated_at = Some(now);
-        true
-    }
-
-    fn promote_addr(&mut self, winner: IpAddr) {
-        let canonical = winner.to_canonical();
-        if let Some(pos) = self.addrs.iter().position(|&ip| ip == canonical)
-            && pos > 0
-        {
-            self.addrs.remove(pos);
-            self.addrs.insert(0, canonical);
-        }
-    }
-}
 
 #[derive(Clone, Debug, Default)]
 pub enum RealityAsyncTargetEndpoint {
@@ -1219,21 +1170,10 @@ async fn resolve_cached_reality_domain(
     deadline: Instant,
     cancellation: &CancellationToken,
 ) -> io::Result<(Vec<IpAddr>, bool)> {
-    let now = Instant::now();
-    if let Some(cached) = dns_cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .cached_addrs_at(now, REALITY_TARGET_DNS_CACHE_TTL)
-    {
-        return Ok((cached, true));
-    }
-    let addrs =
-        resolve_reality_domain_blocking(network, host, resolver, deadline, cancellation).await?;
-    dns_cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .store_at(Instant::now(), addrs.clone());
-    Ok((addrs, false))
+    dns::resolve_cached_reality_domain_with(dns_cache, deadline, cancellation, || {
+        resolve_reality_domain_blocking(network, host, resolver, deadline, cancellation)
+    })
+    .await
 }
 
 async fn resolve_reality_domain_blocking(

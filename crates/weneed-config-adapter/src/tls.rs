@@ -8,7 +8,6 @@ use serde_json::Value;
 use weneed_routing_core::DnsResolverId;
 use zeroize::Zeroizing;
 
-use crate::json::JsonObject;
 use crate::{BrowserFingerprint, ConfigError, ConfigErrorKind};
 
 
@@ -1075,15 +1074,11 @@ impl TlsPlan {
     }
 
     pub(crate) fn native_server_entries(
-        value: Value,
-        path: String,
+        alpn: Box<[Box<str>]>,
         entries: Box<[ServerCertEntryPlan]>,
         inplace_acme_tags: Box<[Box<str>]>,
-    ) -> Result<Self, ConfigError> {
-        let mut object = JsonObject::from_value(value, path)?;
-        let alpn = take_raw_alpn(&mut object)?;
-        object.finish()?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             server_name: None,
             alpn: alpn.clone(),
             capabilities: Box::new([]),
@@ -1102,7 +1097,7 @@ impl TlsPlan {
                 ktls: KtlsPlan::default(),
                 key_log_file: None,
             })),
-        })
+        }
     }
 
     #[cfg(feature = "experimental-h3")]
@@ -1228,12 +1223,19 @@ impl H3OutboundSkeleton {
     }
 }
 
-fn take_raw_alpn(object: &mut JsonObject) -> Result<Box<[Box<str>]>, ConfigError> {
-    let path = object.field_path("alpn");
-    let values = match object.take("alpn")? {
+pub(crate) fn parse_raw_alpn_value(
+    value: Option<Value>,
+    path: &str,
+) -> Result<Box<[Box<str>]>, ConfigError> {
+    let values = match value {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(values)) if values.len() <= 16 => values,
-        _ => return Err(raw_invalid(path, "raw TLS ALPN requires at most 16 labels")),
+        _ => {
+            return Err(raw_invalid(
+                path.to_owned(),
+                "raw TLS ALPN requires at most 16 labels",
+            ));
+        }
     };
     let mut protocols: Vec<Box<str>> = Vec::with_capacity(values.len());
     for (index, value) in values.into_iter().enumerate() {

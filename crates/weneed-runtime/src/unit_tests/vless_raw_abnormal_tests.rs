@@ -152,7 +152,7 @@ fn child_stream(
     .map_err(failure)?;
     let outbound = &config.outbounds()[0];
     let Some(weneed_config_adapter::StreamSecurityPlan::Reality(RealityPlan::Client(plan))) =
-        outbound.stream().map(|s| s.security())
+        outbound.stream().map(weneed_config_adapter::StreamPlan::security)
     else {
         return Err("expected client Reality plan".into());
     };

@@ -145,6 +145,13 @@ struct CacheState {
     fifo: VecDeque<(SocketAddr, Vec<u8>)>,
 }
 
+impl CacheState {
+    fn remove_entry(&mut self, key: &(SocketAddr, Vec<u8>)) -> Option<InitialHelloEntry> {
+        self.fifo.retain(|candidate| candidate != key);
+        self.entries.remove(key)
+    }
+}
+
 /// Bounded per-endpoint cache of decrypted QUIC Initial `ClientHello` messages keyed by
 /// `(canonical_peer_addr, orig_dst_cid)`.
 #[derive(Default)]
@@ -199,7 +206,7 @@ impl QuicInitialHelloCache {
             return Ok(None);
         };
         if entry.complete_tls_records.is_some() {
-            let removed = st.entries.remove(&key);
+            let removed = st.remove_entry(&key);
             return Ok(removed.and_then(|e| e.complete_tls_records));
         }
         Err(Arc::clone(&entry.notify))
@@ -250,7 +257,7 @@ impl QuicInitialHelloCache {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.entries.remove(&key);
+        drop(st.remove_entry(&key));
     }
 }
 
@@ -637,6 +644,37 @@ mod tests {
             extract_outer_client_hello_ech_selector(&wrapped2),
             Some((0x7a, 0x0001, 0x0003))
         );
+    }
+
+    #[test]
+    fn completed_and_cancelled_hello_removal_keeps_fifo_coherent() {
+        let cache = QuicInitialHelloCache::default();
+        let peer: SocketAddr = "127.0.0.1:41236".parse().unwrap();
+        let dcid = [0x42_u8; 8];
+        let key = (peer, dcid.to_vec());
+        for _ in 0..MAX_TRACKED_HELLOS * 2 {
+            let mut state = cache.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.entries.insert(
+                key.clone(),
+                InitialHelloEntry {
+                    complete_tls_records: Some(Vec::new()),
+                    ..InitialHelloEntry::new()
+                },
+            );
+            state.fifo.push_back(key.clone());
+            drop(state);
+            assert!(matches!(cache.try_take_or_waiter(peer, &dcid), Ok(Some(_))));
+        }
+        let mut state = cache.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(state.entries.is_empty());
+        assert!(state.fifo.is_empty(), "completed takes left stale FIFO keys");
+        state.entries.insert(key.clone(), InitialHelloEntry::new());
+        state.fifo.push_back(key.clone());
+        drop(state);
+        cache.remove(peer, &dcid);
+        let state = cache.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(state.entries.is_empty());
+        assert!(state.fifo.is_empty(), "cancelled waits left stale FIFO keys");
     }
 
     #[tokio::test]

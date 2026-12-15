@@ -2,13 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::Duration;
 
 use weneed_reality_server_flight::CancellationToken;
-
-const CANCELLATION_LINK_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// A bounded set of cancellation authorities for one logical XHTTP request.
 ///
@@ -120,70 +115,6 @@ impl XhttpRequestCancellation {
 
 }
 
-struct CancellationLinkCompletion<'a>(&'a AtomicBool);
-
-impl Drop for CancellationLinkCompletion<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-/// Runs one blocking transport operation with a temporary token linked to
-/// both the physical endpoint and every logical request authority.
-///
-/// The scoped watcher is always joined before returning, so linking cannot
-/// leave a detached helper behind after a connect or handshake completes.
-pub fn with_linked_cancellation<T>(
-    cancellation: &CancellationToken,
-    request_cancellation: Option<&XhttpRequestCancellation>,
-    operation: impl FnOnce(CancellationToken) -> T,
-) -> T {
-    let Some(request_cancellation) = request_cancellation else {
-        return operation(cancellation.clone());
-    };
-
-    let linked = CancellationToken::new();
-    if cancellation.is_cancelled() || request_cancellation.is_cancelled() {
-        linked.cancel();
-    }
-    let completed = AtomicBool::new(false);
-    #[cfg(feature = "experimental-h1-async")]
-    let observation = crate::xhttp_h1_close_observation::current();
-    #[cfg(feature = "experimental-h1-async")]
-    crate::xhttp_h1_close_observation::record("link_scope_begin");
-    let result = thread::scope(|scope| {
-        let completed_for_watcher = &completed;
-        let linked_for_watcher = linked.clone();
-        scope.spawn(move || {
-            #[cfg(feature = "experimental-h1-async")]
-            let _observation = observation.as_ref().map(|trace| trace.inherit("link"));
-            #[cfg(feature = "experimental-h1-async")]
-            crate::xhttp_h1_close_observation::record("link_worker_begin");
-            while !completed_for_watcher.load(Ordering::Acquire) {
-                if cancellation.is_cancelled() || request_cancellation.is_cancelled() {
-                    linked_for_watcher.cancel();
-                    break;
-                }
-                #[cfg(feature = "experimental-h1-async")]
-                crate::xhttp_h1_close_observation::record("link_wait_begin");
-                thread::sleep(CANCELLATION_LINK_POLL_INTERVAL);
-                #[cfg(feature = "experimental-h1-async")]
-                crate::xhttp_h1_close_observation::record("link_wait_end");
-            }
-            #[cfg(feature = "experimental-h1-async")]
-            crate::xhttp_h1_close_observation::record("link_worker_exit");
-        });
-        let _completion = CancellationLinkCompletion(&completed);
-        let result = operation(linked);
-        #[cfg(feature = "experimental-h1-async")]
-        crate::xhttp_h1_close_observation::record("link_operation_end");
-        result
-    });
-    #[cfg(feature = "experimental-h1-async")]
-    crate::xhttp_h1_close_observation::record("link_scope_joined");
-    result
-}
-
 #[cfg(feature = "experimental-vless-raw-async")]
 impl weneed_platform_net::hooks::PlatformCancellation for XhttpRequestCancellation {
     fn first(&self) -> &CancellationToken {
@@ -247,87 +178,6 @@ impl weneed_platform_net::hooks::PlatformCancellation for XhttpRequestCancellati
                 t6.clone(),
                 t7.clone(),
             ]),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Instant;
-
-    use super::*;
-
-    #[test]
-    fn linked_completion_wait_returns_exact_value_and_joins_on_success_and_panic() {
-        for repeat in 0..3 {
-            for delay_ms in [0, 5, 10] {
-                let physical = CancellationToken::new();
-                let local = CancellationToken::new();
-                let request = XhttpRequestCancellation::single(local.clone());
-                let (value, operation_finished) =
-                    with_linked_cancellation(&physical, Some(&request), |linked| {
-                        thread::sleep(Duration::from_millis(delay_ms));
-                        assert!(!linked.is_cancelled());
-                        (b"exact operation result", Instant::now())
-                    });
-                assert_eq!(value, b"exact operation result");
-                assert!(!physical.is_cancelled());
-                assert!(!local.is_cancelled());
-                eprintln!(
-                    "H1_LINK_WAIT_CONTROL repeat={repeat} delay_ms={delay_ms} operation_to_join_us={} physical_cancelled=false result_exact=true",
-                    operation_finished.elapsed().as_micros()
-                );
-            }
-            let physical = CancellationToken::new();
-            let request = XhttpRequestCancellation::single(CancellationToken::new());
-            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                with_linked_cancellation(&physical, Some(&request), |_| {
-                    panic!("controlled operation panic")
-                });
-            }));
-            assert!(panic.is_err());
-            assert!(!physical.is_cancelled());
-        }
-    }
-
-    #[test]
-    fn linked_pre_and_inflight_cancel_stay_local_and_preserve_error_result() {
-        for _ in 0..3 {
-            let physical = CancellationToken::new();
-            let local = CancellationToken::new();
-            local.cancel();
-            let request = XhttpRequestCancellation::single(local);
-            assert_eq!(
-                with_linked_cancellation(&physical, Some(&request), |linked| {
-                    assert!(linked.is_cancelled());
-                    Err::<(), _>("pre-cancelled")
-                }),
-                Err("pre-cancelled")
-            );
-            let local = CancellationToken::new();
-            let request = XhttpRequestCancellation::single(local.clone());
-            thread::scope(|scope| {
-                scope.spawn(|| {
-                    thread::sleep(Duration::from_millis(5));
-                    local.cancel();
-                });
-                let outcome = with_linked_cancellation(&physical, Some(&request), |linked| {
-                    let deadline = Instant::now() + Duration::from_secs(1);
-                    while !linked.is_cancelled() && Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    assert!(linked.is_cancelled());
-                    Err::<(), _>("inflight-cancelled")
-                });
-                assert_eq!(outcome, Err("inflight-cancelled"));
-            });
-            let sibling = XhttpRequestCancellation::single(CancellationToken::new());
-            assert!(with_linked_cancellation(
-                &physical,
-                Some(&sibling),
-                |linked| { !linked.is_cancelled() }
-            ));
-            assert!(!physical.is_cancelled());
         }
     }
 }

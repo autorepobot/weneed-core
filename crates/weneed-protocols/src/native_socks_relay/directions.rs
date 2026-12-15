@@ -49,10 +49,13 @@ impl DirectionRelayError {
 
 /// Walks the error source chain for a typed transport cancellation marker.
 /// Plain text lookalikes or real I/O errors followed by cancellation return false.
-#[cfg(feature = "transport-ws")]
 pub(super) fn is_typed_transport_cancellation(error: &io::Error) -> bool {
     let mut source: &(dyn std::error::Error + 'static) = error;
     for _ in 0..16 {
+        if source.is::<crate::vless_raw_state::NetworkPathLeaseInvalidated>() {
+            return true;
+        }
+        #[cfg(feature = "transport-ws")]
         if source.is::<crate::ws_transport::WsCancelled>() {
             return true;
         }
@@ -71,11 +74,6 @@ pub(super) fn is_typed_transport_cancellation(error: &io::Error) -> bool {
         };
         source = next;
     }
-    false
-}
-
-#[cfg(not(feature = "transport-ws"))]
-pub(super) const fn is_typed_transport_cancellation(_error: &io::Error) -> bool {
     false
 }
 
@@ -624,5 +622,39 @@ pub fn observe_cancellation_at<
         admitted_at,
     ) {
         observer.observe(AsyncSocksSessionEvent::CancellationObserved, at);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vless_raw_state::NetworkPathLeaseInvalidated;
+
+    #[test]
+    fn path_lease_invalidation_is_cancellation_but_text_is_not_proof() {
+        let typed = io::Error::new(io::ErrorKind::ConnectionAborted, NetworkPathLeaseInvalidated);
+        let session_error = relay_error(
+            SocksRelayDirection::Downlink,
+            SocksRelayOperation::Read,
+            &typed,
+        );
+        assert!(matches!(
+            classify_upstream_error(&typed, session_error),
+            DirectionRelayError::Cancelled(_)
+        ));
+
+        let lookalike = io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "network path lease invalidated",
+        );
+        let session_error = relay_error(
+            SocksRelayDirection::Downlink,
+            SocksRelayOperation::Read,
+            &lookalike,
+        );
+        assert!(matches!(
+            classify_upstream_error(&lookalike, session_error),
+            DirectionRelayError::Session(_)
+        ));
     }
 }

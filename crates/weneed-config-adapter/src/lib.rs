@@ -52,7 +52,6 @@ mod vless;
 mod vmess;
 mod ws;
 mod xhttp;
-mod xmux;
 
 pub use anytls::AnyTlsOutboundPlan;
 pub use config::{
@@ -275,31 +274,3 @@ pub use xhttp::{
     StreamUpPlan, UplinkDataPlacement, UplinkPlan, XhttpMetadataPlan, XhttpMode, XhttpPlan,
     XhttpRequestHeaders, XhttpResponseHeaders,
 };
-pub use xmux::XmuxPlan;
-
-/// Distinguishes a field that was omitted from one explicitly set to a value.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub enum Presence<T> {
-    /// The field did not occur in the JSON object.
-    #[default]
-    Omitted,
-    /// The field occurred, including when its value is an explicit zero.
-    Present(T),
-}
-
-impl<T> Presence<T> {
-    /// Reports whether the field occurred in the source object.
-    #[must_use]
-    pub const fn is_present(&self) -> bool {
-        matches!(self, Self::Present(_))
-    }
-
-    /// Returns the present value, if any.
-    #[must_use]
-    pub const fn as_ref(&self) -> Option<&T> {
-        match self {
-            Self::Omitted => None,
-            Self::Present(value) => Some(value),
-        }
-    }
-}

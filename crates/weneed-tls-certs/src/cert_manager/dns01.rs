@@ -442,10 +442,11 @@ pub async fn wait_dns01_propagation(
     stop: &CancellationToken,
 ) -> Result<(), String> {
     if dns01.propagation_delay_secs > 0 {
+        let delay_deadline = dns01_deadline(dns01.propagation_delay_secs, "propagationDelaySecs")?;
         tokio::select! {
             biased;
             () = stop.cancelled() => return Err("cancelled waiting DNS-01 propagationDelay".to_owned()),
-            () = tokio::time::sleep(Duration::from_secs(dns01.propagation_delay_secs)) => {}
+            () = tokio::time::sleep_until(delay_deadline.into()) => {}
         }
     }
     if dns01.propagation_timeout_secs == 0 {
@@ -456,7 +457,7 @@ pub async fn wait_dns01_propagation(
     } else {
         dns01.resolvers.to_vec()
     };
-    let deadline = Instant::now() + Duration::from_secs(dns01.propagation_timeout_secs);
+    let deadline = dns01_deadline(dns01.propagation_timeout_secs, "propagationTimeoutSecs")?;
     loop {
         if stop.is_cancelled() {
             return Err("cancelled during DNS-01 propagation precheck".to_owned());
@@ -500,6 +501,25 @@ pub async fn wait_dns01_propagation(
             biased;
             () = stop.cancelled() => return Err("cancelled waiting DNS-01 TXT propagation".to_owned()),
             () = tokio::time::sleep(pause) => {}
+        }
+    }
+}
+
+fn dns01_deadline(seconds: u64, field: &str) -> Result<Instant, String> {
+    Instant::now()
+        .checked_add(Duration::from_secs(seconds))
+        .ok_or_else(|| format!("dns01.{field} exceeds the platform deadline range"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns01_deadlines_reject_unrepresentable_delays_and_timeouts() {
+        for field in ["propagationDelaySecs", "propagationTimeoutSecs"] {
+            assert!(dns01_deadline(u64::MAX, field).is_err());
+            assert!(dns01_deadline(1, field).is_ok());
         }
     }
 }

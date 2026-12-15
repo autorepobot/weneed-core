@@ -56,6 +56,7 @@ impl JsonObject {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn take(&mut self, canonical: &str) -> Result<Option<Value>, ConfigError> {
         let mut aliases = self
             .fields

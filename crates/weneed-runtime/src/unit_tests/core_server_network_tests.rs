@@ -312,7 +312,7 @@ fn core_reality_handshake_uses_configured_dns_after_listener_bind() {
     ))
     .expect("parse reality_server_json");
     value["inbound"][0]["security"]["settings"]["dest"] =
-        serde_json::json!(format!("observation.a9.test:{observation_port}"));
+        serde_json::json!(format!("observation.dynamic.test:{observation_port}"));
     value["dns"] = dns.config();
     let counting = CountingPolicy::new(None);
     let platform = counted_platform(&counting);
@@ -338,7 +338,7 @@ fn core_reality_handshake_uses_configured_dns_after_listener_bind() {
 
     let server_addr = core.listener_addrs()[0];
     let client_thread = thread::spawn(move || super::reality_async_core::client(server_addr));
-    dns.wait_query("observation.a9.test");
+    dns.wait_query("observation.dynamic.test");
     assert_no_target_connection(&observation);
     let observation_owner = observation_peer(observation);
     dns.release();

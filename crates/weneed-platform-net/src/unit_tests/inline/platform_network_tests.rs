@@ -646,7 +646,10 @@ fn experimental_failure_classes_preserve_totals_and_instance_isolation() {
     );
     assert_eq!(network.report().failures(), 224);
     assert_eq!(untouched.report(), PlatformNetworkReport::default());
-    assert!(untouched.experimental_failure_snapshot().is_empty());
+    assert_eq!(
+        untouched.experimental_failure_snapshot(),
+        Vec::<(&str, &str, usize)>::new()
+    );
 }
 
 struct LifetimeBoundaryPolicy {

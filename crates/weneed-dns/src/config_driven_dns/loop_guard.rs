@@ -150,6 +150,7 @@ struct InFlightKey {
 
 #[derive(Clone)]
 struct InFlightEntry {
+    id: u64,
     expires: Instant,
     dynamic_quarantine: Option<(Box<str>, u64)>,
     loop_hit: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -165,21 +166,32 @@ enum InboundLoopMatch {
 #[derive(Default)]
 struct InFlightFourTupleTable {
     entries: HashMap<InFlightKey, InFlightEntry>,
-    order: VecDeque<(InFlightKey, Instant)>,
+    order: VecDeque<(InFlightKey, u64, Instant)>,
+    next_id: u64,
 }
 
 impl InFlightFourTupleTable {
     fn prune(&mut self, now: Instant) {
-        while let Some((front_key, front_exp)) = self.order.front() {
-            if *front_exp > now && self.entries.len() <= MAX_INFLIGHT_FOUR_TUPLES {
+        while let Some((_, _, front_exp)) = self.order.front() {
+            if *front_exp > now
+                && self.entries.len() <= MAX_INFLIGHT_FOUR_TUPLES
+                && self.order.len() <= MAX_INFLIGHT_FOUR_TUPLES.saturating_mul(2)
+            {
                 break;
             }
-            let key = front_key.clone();
-            let exp = *front_exp;
-            self.order.pop_front();
-            if self.entries.get(&key).is_some_and(|e| e.expires == exp) {
+            let Some((key, id, exp)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&key).is_some_and(|entry| entry.id == id && entry.expires == exp) {
                 self.entries.remove(&key);
             }
+        }
+        if self.order.len() > MAX_INFLIGHT_FOUR_TUPLES.saturating_mul(2) {
+            // Compaction is amortized over a burst; old IDs cannot evict a new generation.
+            let entries = &self.entries;
+            self.order.retain(|(key, id, _)| {
+                entries.get(key).is_some_and(|entry| entry.id == *id)
+            });
         }
     }
 
@@ -191,36 +203,41 @@ impl InFlightFourTupleTable {
         upstream_addr: SocketAddr,
         dynamic_quarantine: Option<(Box<str>, u64)>,
         now: Instant,
-    ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    ) -> (u64, std::sync::Arc<std::sync::atomic::AtomicBool>) {
         let key = InFlightKey {
             capture_domain: Box::from(normalize_inflight_domain(capture_domain)),
             is_udp,
             local_addr: canonicalize_socket_addr(local_addr),
             upstream_addr: canonicalize_socket_addr(upstream_addr),
         };
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
         let expires = now + INFLIGHT_FOUR_TUPLE_TTL;
         let loop_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.entries.insert(
             key.clone(),
             InFlightEntry {
+                id,
                 expires,
                 dynamic_quarantine,
                 loop_hit: std::sync::Arc::clone(&loop_hit),
             },
         );
-        self.order.push_back((key, expires));
+        self.order.push_back((key, id, expires));
         self.prune(now);
-        loop_hit
+        (id, loop_hit)
     }
 
-    fn remove(&mut self, capture_domain: &str, is_udp: bool, local_addr: SocketAddr, upstream_addr: SocketAddr) {
+    fn remove(&mut self, capture_domain: &str, is_udp: bool, local_addr: SocketAddr, upstream_addr: SocketAddr, id: u64) {
         let key = InFlightKey {
             capture_domain: Box::from(normalize_inflight_domain(capture_domain)),
             is_udp,
             local_addr: canonicalize_socket_addr(local_addr),
             upstream_addr: canonicalize_socket_addr(upstream_addr),
         };
-        self.entries.remove(&key);
+        if self.entries.get(&key).is_some_and(|entry| entry.id == id) {
+            self.entries.remove(&key);
+        }
     }
 
     /// Checks whether an inbound DNS packet hits an active outbound 4-tuple, returning
@@ -348,8 +365,42 @@ impl EndpointQuarantine {
     }
 }
 
+#[cfg(test)]
+mod in_flight_table_tests {
+    use super::*;
+
+    fn endpoints() -> (SocketAddr, SocketAddr) {
+        ("127.0.0.1:53000".parse().unwrap(), "192.0.2.1:53".parse().unwrap())
+    }
+
+    #[test]
+    fn older_guard_drop_does_not_remove_new_generation() {
+        let now = Instant::now();
+        let (local, upstream) = endpoints();
+        let mut table = InFlightFourTupleTable::default();
+        let (first_id, _) = table.insert("example.com", true, local, upstream, None, now);
+        let (second_id, _) = table.insert("example.com", true, local, upstream, None, now);
+        assert_ne!(first_id, second_id);
+        table.remove("example.com", true, local, upstream, first_id);
+        assert_eq!(table.entries.values().next().map(|entry| entry.id), Some(second_id));
+    }
+
+    #[test]
+    fn expired_generations_leave_no_live_or_fifo_entries() {
+        let now = Instant::now();
+        let (local, upstream) = endpoints();
+        let mut table = InFlightFourTupleTable::default();
+        table.insert("example.com", true, local, upstream, None, now);
+        table.insert("example.com", true, local, upstream, None, now);
+        table.prune(now + INFLIGHT_FOUR_TUPLE_TTL);
+        assert!(table.entries.is_empty());
+        assert!(table.order.is_empty());
+    }
+}
+
 /// RAII guard removing an active outbound 4-tuple on drop.
 pub struct InFlightFourTupleGuard {
+    id: u64,
     registry: Option<std::sync::Weak<LocalDnsIngressRegistry>>,
     capture_domain: Box<str>,
     is_udp: bool,
@@ -371,7 +422,7 @@ impl Drop for InFlightFourTupleGuard {
         if let Some(reg) = self.registry.as_ref().and_then(std::sync::Weak::upgrade)
             && let Ok(mut table) = reg.in_flight.lock()
         {
-            table.remove(&self.capture_domain, self.is_udp, self.local_addr, self.upstream_addr);
+            table.remove(&self.capture_domain, self.is_udp, self.local_addr, self.upstream_addr, self.id);
         }
     }
 }
@@ -730,20 +781,22 @@ impl LocalDnsIngressRegistry {
         dynamic_quarantine: Option<(Box<str>, u64)>,
     ) -> InFlightFourTupleGuard {
         let now = Instant::now();
-        let loop_hit = if let Ok(mut table) = self.in_flight.lock() {
-            table.insert(
+        let (id, loop_hit, registry) = if let Ok(mut table) = self.in_flight.lock() {
+            let (id, loop_hit) = table.insert(
                 capture_domain,
                 is_udp,
                 local_addr,
                 upstream_addr,
                 dynamic_quarantine,
                 now,
-            )
+            );
+            (id, loop_hit, Some(std::sync::Arc::downgrade(self)))
         } else {
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+            (0, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), None)
         };
         InFlightFourTupleGuard {
-            registry: Some(std::sync::Arc::downgrade(self)),
+            id,
+            registry,
             capture_domain: Box::from(capture_domain),
             is_udp,
             local_addr,

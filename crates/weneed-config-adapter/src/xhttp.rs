@@ -4,11 +4,8 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
-use serde_json::Value;
-
-use crate::json::{JsonObject, field_path};
-use crate::xmux::parse_xmux_object;
-use crate::{ConfigError, ConfigErrorKind, Int32Range, XmuxPlan};
+use crate::json::field_path;
+use crate::{ConfigError, ConfigErrorKind, Int32Range};
 
 const MIN_SESSION_ID_ROOM: u128 = 2_147_483_648;
 
@@ -293,7 +290,6 @@ pub struct XhttpPlan {
     no_grpc_header: bool,
     no_sse_header: bool,
     server_max_header_bytes: i32,
-    xmux: XmuxPlan,
     native: Option<crate::NativeXhttpPlan>,
     inbound_hosts: Vec<String>,
     outbound_multi_headers: BTreeMap<String, Vec<String>>,
@@ -520,64 +516,49 @@ impl XhttpPlan {
     pub const fn server_max_header_bytes(&self) -> i32 {
         self.server_max_header_bytes
     }
-
-    #[must_use]
-    pub const fn xmux(&self) -> &XmuxPlan {
-        &self.xmux
-    }
 }
 
-pub(crate) fn parse_xhttp_value(value: Value, path: String) -> Result<XhttpPlan, ConfigError> {
-    parse_xhttp_object(JsonObject::from_value(value, path)?)
+pub(crate) fn validate_native_xhttp(raw: RawXhttp) -> Result<XhttpPlan, ConfigError> {
+    validate_xhttp(raw)
 }
 
-fn parse_xhttp_object(object: JsonObject) -> Result<XhttpPlan, ConfigError> {
-    let outer = parse_raw_xhttp(object)?;
-    validate_xhttp(apply_extra(outer)?)
-}
-
-struct RawXhttp {
-    source_path: String,
-    mode_path: String,
-    host: String,
-    path: String,
-    mode: String,
-    headers: BTreeMap<String, String>,
-    x_padding_bytes: Int32Range,
-    x_padding_obfs_mode: bool,
-    x_padding_key: String,
-    x_padding_header: String,
-    x_padding_placement: String,
-    x_padding_method: String,
-    uplink_http_method: String,
-    session_id_placement: String,
-    session_id_key: String,
-    session_id_table: String,
-    session_id_length: Int32Range,
-    seq_placement: String,
-    seq_key: String,
-    uplink_data_placement: String,
-    uplink_data_key: String,
-    uplink_chunk_size: Int32Range,
-    no_grpc_header: bool,
-    no_sse_header: bool,
-    sc_max_each_post_bytes: Int32Range,
-    sc_min_posts_interval_ms: Int32Range,
-    sc_max_buffered_posts: i64,
-    sc_stream_up_server_secs: Int32Range,
-    server_max_header_bytes: i32,
-    stable_egress_mode: String,
-    xmux: XmuxPlan,
-    xmux_path: String,
-    download_settings: Option<Value>,
-    extra: Option<Value>,
+pub(crate) struct RawXhttp {
+    pub(crate) source_path: String,
+    pub(crate) mode_path: String,
+    pub(crate) host: String,
+    pub(crate) path: String,
+    pub(crate) mode: String,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) x_padding_bytes: Int32Range,
+    pub(crate) x_padding_obfs_mode: bool,
+    pub(crate) x_padding_key: String,
+    pub(crate) x_padding_header: String,
+    pub(crate) x_padding_placement: String,
+    pub(crate) x_padding_method: String,
+    pub(crate) uplink_http_method: String,
+    pub(crate) session_id_placement: String,
+    pub(crate) session_id_key: String,
+    pub(crate) session_id_table: String,
+    pub(crate) session_id_length: Int32Range,
+    pub(crate) seq_placement: String,
+    pub(crate) seq_key: String,
+    pub(crate) uplink_data_placement: String,
+    pub(crate) uplink_data_key: String,
+    pub(crate) uplink_chunk_size: Int32Range,
+    pub(crate) no_grpc_header: bool,
+    pub(crate) no_sse_header: bool,
+    pub(crate) sc_max_each_post_bytes: Int32Range,
+    pub(crate) sc_min_posts_interval_ms: Int32Range,
+    pub(crate) sc_max_buffered_posts: i64,
+    pub(crate) sc_stream_up_server_secs: Int32Range,
+    pub(crate) server_max_header_bytes: i32,
+    pub(crate) stable_egress_mode: String,
 }
 
 impl RawXhttp {
-    fn empty(path: String) -> Self {
+    pub(crate) fn empty(path: String) -> Self {
         Self {
             mode_path: field_path(&path, "mode"),
-            xmux_path: field_path(&path, "xmux"),
             source_path: path,
             host: String::new(),
             path: String::new(),
@@ -607,76 +588,8 @@ impl RawXhttp {
             sc_stream_up_server_secs: Int32Range::default(),
             server_max_header_bytes: 0,
             stable_egress_mode: String::new(),
-            xmux: XmuxPlan::default(),
-            download_settings: None,
-            extra: None,
         }
     }
-}
-
-fn parse_raw_xhttp(mut object: JsonObject) -> Result<RawXhttp, ConfigError> {
-    let path = object.path().to_owned();
-    let mut raw = RawXhttp::empty(path);
-
-    raw.host = take_string_or_empty(&mut object, "host")?;
-    raw.path = take_string_or_empty(&mut object, "path")?;
-    raw.mode = take_string_or_empty(&mut object, "mode")?;
-    raw.headers = take_headers(&mut object, "headers")?;
-    raw.x_padding_bytes = take_range_or_zero(&mut object, "xPaddingBytes")?;
-    raw.x_padding_obfs_mode = take_bool_or_false(&mut object, "xPaddingObfsMode")?;
-    raw.x_padding_key = take_string_or_empty(&mut object, "xPaddingKey")?;
-    raw.x_padding_header = take_string_or_empty(&mut object, "xPaddingHeader")?;
-    raw.x_padding_placement = take_string_or_empty(&mut object, "xPaddingPlacement")?;
-    raw.x_padding_method = take_string_or_empty(&mut object, "xPaddingMethod")?;
-    raw.uplink_http_method = take_string_or_empty(&mut object, "uplinkHTTPMethod")?;
-    raw.session_id_placement = take_string_or_empty(&mut object, "sessionIDPlacement")?;
-    raw.session_id_key = take_string_or_empty(&mut object, "sessionIDKey")?;
-    raw.session_id_table = take_string_or_empty(&mut object, "sessionIDTable")?;
-    raw.session_id_length = take_range_or_zero(&mut object, "sessionIDLength")?;
-    raw.seq_placement = take_string_or_empty(&mut object, "seqPlacement")?;
-    raw.seq_key = take_string_or_empty(&mut object, "seqKey")?;
-    raw.uplink_data_placement = take_string_or_empty(&mut object, "uplinkDataPlacement")?;
-    raw.uplink_data_key = take_string_or_empty(&mut object, "uplinkDataKey")?;
-    raw.uplink_chunk_size = take_range_or_zero(&mut object, "uplinkChunkSize")?;
-    raw.no_grpc_header = take_bool_or_false(&mut object, "noGRPCHeader")?;
-    raw.no_sse_header = take_bool_or_false(&mut object, "noSSEHeader")?;
-    raw.sc_max_each_post_bytes = take_range_or_zero(&mut object, "scMaxEachPostBytes")?;
-    raw.sc_min_posts_interval_ms = take_range_or_zero(&mut object, "scMinPostsIntervalMs")?;
-    raw.sc_max_buffered_posts = take_i64_or_zero(&mut object, "scMaxBufferedPosts")?;
-    raw.sc_stream_up_server_secs = take_range_or_zero(&mut object, "scStreamUpServerSecs")?;
-    raw.server_max_header_bytes = take_i32_or_zero(&mut object, "serverMaxHeaderBytes")?;
-    raw.stable_egress_mode = take_string_or_empty(&mut object, "stableEgressMode")?;
-    raw.xmux = take_xmux_or_default(&mut object, "xmux")?;
-    raw.download_settings = take_object_or_null(&mut object, "downloadSettings")?;
-    raw.extra = object.take("extra")?;
-    object.finish()?;
-    Ok(raw)
-}
-
-fn apply_extra(mut outer: RawXhttp) -> Result<RawXhttp, ConfigError> {
-    let Some(extra) = outer.extra.take() else {
-        return Ok(outer);
-    };
-    let extra_path = field_path(&outer.source_path, "extra");
-    let mut effective = match extra {
-        Value::Null => RawXhttp::empty(extra_path),
-        value @ Value::Object(_) => {
-            parse_raw_xhttp(JsonObject::from_value(value, extra_path.clone())?)?
-        }
-        _ => {
-            return Err(ConfigError::new(
-                extra_path,
-                ConfigErrorKind::WrongType { expected: "object" },
-            ));
-        }
-    };
-
-    effective.host = outer.host;
-    effective.path = outer.path;
-    effective.mode = outer.mode;
-    effective.mode_path = outer.mode_path;
-    effective.extra = None;
-    Ok(effective)
 }
 
 fn validate_xhttp(mut raw: RawXhttp) -> Result<XhttpPlan, ConfigError> {
@@ -714,7 +627,6 @@ fn validate_xhttp(mut raw: RawXhttp) -> Result<XhttpPlan, ConfigError> {
         no_grpc_header: raw.no_grpc_header,
         no_sse_header: raw.no_sse_header,
         server_max_header_bytes: raw.server_max_header_bytes,
-        xmux: raw.xmux,
     })
 }
 
@@ -871,149 +783,7 @@ fn validate_transport_limits(raw: &RawXhttp) -> Result<(), ConfigError> {
             "serverMaxHeaderBytes cannot be negative",
         ));
     }
-    raw.xmux.validate_at(&raw.xmux_path)?;
-
-    if raw
-        .download_settings
-        .as_ref()
-        .is_some_and(|value| !value.is_null())
-    {
-        return Err(ConfigError::new(
-            field_path(&raw.source_path, "downloadSettings"),
-            ConfigErrorKind::UnsupportedField {
-                field: "downloadSettings".to_owned(),
-            },
-        ));
-    }
     Ok(())
-}
-
-fn take_string_or_empty(object: &mut JsonObject, field: &str) -> Result<String, ConfigError> {
-    let Some(value) = object.take(field)? else {
-        return Ok(String::new());
-    };
-    let path = object.field_path(field);
-    match value {
-        Value::Null => Ok(String::new()),
-        Value::String(value) => Ok(value),
-        _ => Err(ConfigError::new(
-            path,
-            ConfigErrorKind::WrongType { expected: "string" },
-        )),
-    }
-}
-
-fn take_bool_or_false(object: &mut JsonObject, field: &str) -> Result<bool, ConfigError> {
-    let Some(value) = object.take(field)? else {
-        return Ok(false);
-    };
-    let path = object.field_path(field);
-    match value {
-        Value::Null => Ok(false),
-        Value::Bool(value) => Ok(value),
-        _ => Err(ConfigError::new(
-            path,
-            ConfigErrorKind::WrongType {
-                expected: "boolean",
-            },
-        )),
-    }
-}
-
-fn take_range_or_zero(object: &mut JsonObject, field: &str) -> Result<Int32Range, ConfigError> {
-    let Some(value) = object.take(field)? else {
-        return Ok(Int32Range::default());
-    };
-    Int32Range::parse(&value, &object.field_path(field))
-}
-
-fn take_i64_or_zero(object: &mut JsonObject, field: &str) -> Result<i64, ConfigError> {
-    let Some(value) = object.take(field)? else {
-        return Ok(0);
-    };
-    let path = object.field_path(field);
-    match value {
-        Value::Null => Ok(0),
-        Value::Number(number) => number.as_i64().ok_or_else(|| {
-            ConfigError::new(path, ConfigErrorKind::IntegerOutOfRange { target: "i64" })
-        }),
-        _ => Err(ConfigError::new(
-            path,
-            ConfigErrorKind::WrongType {
-                expected: "integer",
-            },
-        )),
-    }
-}
-
-fn take_i32_or_zero(object: &mut JsonObject, field: &str) -> Result<i32, ConfigError> {
-    let value = take_i64_or_zero(object, field)?;
-    i32::try_from(value).map_err(|_| {
-        ConfigError::new(
-            object.field_path(field),
-            ConfigErrorKind::IntegerOutOfRange { target: "i32" },
-        )
-    })
-}
-
-fn take_headers(
-    object: &mut JsonObject,
-    field: &str,
-) -> Result<BTreeMap<String, String>, ConfigError> {
-    let Some(value) = object.take(field)? else {
-        return Ok(BTreeMap::new());
-    };
-    let path = object.field_path(field);
-    let Value::Object(fields) = value else {
-        if value.is_null() {
-            return Ok(BTreeMap::new());
-        }
-        return Err(ConfigError::new(
-            path,
-            ConfigErrorKind::WrongType { expected: "object" },
-        ));
-    };
-    fields
-        .into_iter()
-        .map(|(name, value)| {
-            let value = match value {
-                Value::Null => String::new(),
-                Value::String(value) => value,
-                _ => {
-                    return Err(ConfigError::new(
-                        field_path(&path, &name),
-                        ConfigErrorKind::WrongType { expected: "string" },
-                    ));
-                }
-            };
-            Ok((name, value))
-        })
-        .collect()
-}
-
-fn take_xmux_or_default(object: &mut JsonObject, field: &str) -> Result<XmuxPlan, ConfigError> {
-    let Some(value) = object.take(field)? else {
-        return Ok(XmuxPlan::default());
-    };
-    if value.is_null() {
-        return Ok(XmuxPlan::default());
-    }
-    let path = object.field_path(field);
-    parse_xmux_object(JsonObject::from_value(value, path)?)
-}
-
-fn take_object_or_null(object: &mut JsonObject, field: &str) -> Result<Option<Value>, ConfigError> {
-    let Some(value) = object.take(field)? else {
-        return Ok(None);
-    };
-    if value.is_null() || value.is_object() {
-        Ok(Some(value))
-    } else {
-        Err(ConfigError::new(
-            object.field_path(field),
-            ConfigErrorKind::WrongType { expected: "object" },
-        ))
-    }
 }
 
 fn parse_mode(value: &str, path: &str) -> Result<XhttpMode, ConfigError> {
@@ -1203,16 +973,22 @@ fn invalid_field(path: &str, field: &str, reason: &'static str) -> ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Presence;
 
-    fn parse_xhttp_doc(input: &str) -> Result<XhttpPlan, ConfigError> {
-        let value: Value = serde_json::from_str(input).unwrap();
-        parse_xhttp_value(value, "$".to_owned())
+    fn raw() -> RawXhttp {
+        RawXhttp::empty("$".to_owned())
+    }
+
+    fn validate(raw: RawXhttp) -> Result<XhttpPlan, ConfigError> {
+        validate_native_xhttp(raw)
+    }
+
+    fn range(left: u32, right: u32) -> Int32Range {
+        Int32Range::from_native_bounds(left, right, "$").expect("valid test range")
     }
 
     #[test]
     fn defaults_match_xhttp_defaults() {
-        let plan = parse_xhttp_doc("{}").unwrap();
+        let plan = validate(raw()).unwrap();
         assert_eq!(plan.mode(), XhttpMode::Auto);
         assert_eq!(plan.padding().key(), "x_padding");
         assert_eq!(plan.padding().header(), "X-Padding");
@@ -1227,43 +1003,42 @@ mod tests {
         );
         assert_eq!(plan.metadata().session().key(), "");
         assert_eq!(plan.metadata().session_id_table(), None);
-        assert_eq!(plan.xmux().max_concurrency(), &Presence::Omitted);
     }
 
     #[test]
     fn parses_full_packet_up_policy_and_fills_placement_keys() {
-        let plan = parse_xhttp_doc(
-            r#"{
-                "host": "example.com",
-                "path": "/api",
-                "mode": "packet-up",
-                "headers": {"User-Agent": "test"},
-                "xPaddingBytes": "100-1000",
-                "xPaddingObfsMode": true,
-                "xPaddingPlacement": "cookie",
-                "xPaddingMethod": "tokenish",
-                "uplinkHTTPMethod": "get",
-                "sessionIDPlacement": "header",
-                "sessionIDTable": "Base62",
-                "sessionIDLength": 6,
-                "seqPlacement": "query",
-                "uplinkDataPlacement": "cookie",
-                "uplinkChunkSize": "1024-2048",
-                "noGRPCHeader": true,
-                "noSSEHeader": true,
-                "scMaxEachPostBytes": 1000000,
-                "scMinPostsIntervalMs": "30-50",
-                "scMaxBufferedPosts": 8,
-                "scStreamUpServerSecs": "20-30",
-                "serverMaxHeaderBytes": 16384,
-                "xmux": {"maxConcurrency": "16-32"}
-            }"#,
-        )
-        .unwrap();
+        let mut input = raw();
+        input.host = "example.com".to_owned();
+        input.path = "/api".to_owned();
+        input.mode = "packet-up".to_owned();
+        input.headers = BTreeMap::from([("User-Agent".to_owned(), "test".to_owned())]);
+        input.x_padding_bytes = range(100, 1000);
+        input.x_padding_obfs_mode = true;
+        input.x_padding_placement = "cookie".to_owned();
+        input.x_padding_method = "tokenish".to_owned();
+        input.uplink_http_method = "get".to_owned();
+        input.session_id_placement = "header".to_owned();
+        input.session_id_table = "Base62".to_owned();
+        input.session_id_length = range(6, 6);
+        input.seq_placement = "query".to_owned();
+        input.uplink_data_placement = "cookie".to_owned();
+        input.uplink_chunk_size = range(1024, 2048);
+        input.no_grpc_header = true;
+        input.no_sse_header = true;
+        input.sc_max_each_post_bytes = range(1_000_000, 1_000_000);
+        input.sc_min_posts_interval_ms = range(30, 50);
+        input.sc_max_buffered_posts = 8;
+        input.sc_stream_up_server_secs = range(20, 30);
+        input.server_max_header_bytes = 16_384;
+        let plan = validate(input).unwrap();
 
         assert_eq!(plan.host(), "example.com");
         assert_eq!(plan.path(), "/api");
         assert_eq!(plan.mode(), XhttpMode::PacketUp);
+        assert_eq!(
+            plan.headers().get("User-Agent").map(String::as_str),
+            Some("test")
+        );
         assert_eq!(plan.padding().bytes().from(), 100);
         assert!(plan.padding().obfs_mode());
         assert_eq!(plan.padding().placement(), PaddingPlacement::Cookie);
@@ -1273,233 +1048,106 @@ mod tests {
         assert_eq!(plan.metadata().session_id_table().unwrap().len(), 62);
         assert_eq!(plan.uplink().data_key(), "x_data");
         assert_eq!(plan.stream_up().max_buffered_posts(), 8);
-        assert_eq!(plan.server_max_header_bytes(), 16384);
-        assert_eq!(
-            plan.xmux().max_concurrency(),
-            &Presence::Present(Int32Range::parse(&Value::String("16-32".into()), "$x").unwrap())
-        );
-    }
-
-    #[test]
-    fn extra_shadows_outer_policy_but_outer_endpoint_and_mode_win() {
-        let plan = parse_xhttp_doc(
-            r#"{
-                "host": "outer.example",
-                "path": "/outer",
-                "mode": "packet-up",
-                "headers": {"Host": "shadowed.example"},
-                "xmux": {"maxConcurrency": 16, "maxConnections": 6},
-                "downloadSettings": {},
-                "extra": {
-                    "host": "inner.example",
-                    "path": "/inner",
-                    "mode": "stream-one",
-                    "headers": {"X-Test": "inner"},
-                    "xmux": {"maxConcurrency": "16-32"},
-                    "extra": 17
-                }
-            }"#,
-        )
-        .unwrap();
-
-        assert_eq!(plan.host(), "outer.example");
-        assert_eq!(plan.path(), "/outer");
-        assert_eq!(plan.mode(), XhttpMode::PacketUp);
-        assert_eq!(
-            plan.headers().get("X-Test").map(String::as_str),
-            Some("inner")
-        );
-        assert_eq!(plan.xmux().max_connections(), &Presence::Omitted);
-    }
-
-    #[test]
-    fn null_extra_resets_everything_except_outer_endpoint_and_mode() {
-        let plan = parse_xhttp_doc(
-            r#"{
-                "host": "outer.example",
-                "path": "/outer",
-                "mode": "stream-up",
-                "headers": {"X-Ignored": "yes"},
-                "extra": null
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(plan.host(), "outer.example");
-        assert_eq!(plan.path(), "/outer");
-        assert_eq!(plan.mode(), XhttpMode::StreamUp);
-        assert!(plan.headers().is_empty());
-    }
-
-    #[test]
-    fn rejects_effective_download_settings_but_not_shadowed_outer_settings() {
-        let error = parse_xhttp_doc(r#"{"downloadSettings": {}}"#).unwrap_err();
-        assert_eq!(error.path(), "$.downloadSettings");
-        assert!(matches!(
-            error.kind(),
-            ConfigErrorKind::UnsupportedField { field } if field == "downloadSettings"
-        ));
-
-        parse_xhttp_doc(r#"{"downloadSettings": {}, "extra": {}}"#).unwrap();
+        assert_eq!(plan.server_max_header_bytes(), 16_384);
     }
 
     #[test]
     fn rejects_host_header_and_reports_the_nested_path() {
-        let error = parse_xhttp_doc(r#"{"headers": {"hOsT": "example.com"}}"#).unwrap_err();
+        let mut input = raw();
+        input.headers = BTreeMap::from([("hOsT".to_owned(), "example.com".to_owned())]);
+        let error = validate(input).unwrap_err();
         assert_eq!(error.path(), "$.headers.hOsT");
     }
 
     #[test]
     fn enforces_mode_specific_uplink_controls() {
-        let placement =
-            parse_xhttp_doc(r#"{"mode": "stream-up", "uplinkDataPlacement": "header"}"#)
-                .unwrap_err();
+        let mut placement_input = raw();
+        placement_input.mode = "stream-up".to_owned();
+        placement_input.uplink_data_placement = "header".to_owned();
+        let placement = validate(placement_input).unwrap_err();
         assert_eq!(placement.path(), "$.uplinkDataPlacement");
 
-        let method =
-            parse_xhttp_doc(r#"{"mode": "stream-one", "uplinkHTTPMethod": "GET"}"#).unwrap_err();
+        let mut method_input = raw();
+        method_input.mode = "stream-one".to_owned();
+        method_input.uplink_http_method = "GET".to_owned();
+        let method = validate(method_input).unwrap_err();
         assert_eq!(method.path(), "$.uplinkHTTPMethod");
     }
 
     #[test]
     fn validates_padding_and_server_limits() {
-        for source in [r#"{"xPaddingBytes": "0-10"}"#, r#"{"xPaddingBytes": -1}"#] {
-            assert_eq!(
-                parse_xhttp_doc(source).unwrap_err().path(),
-                "$.xPaddingBytes"
-            );
-        }
+        let mut input = raw();
+        input.x_padding_bytes = range(0, 10);
+        assert_eq!(validate(input).unwrap_err().path(), "$.xPaddingBytes");
+        let mut input = raw();
+        input.server_max_header_bytes = -1;
         assert_eq!(
-            parse_xhttp_doc(r#"{"serverMaxHeaderBytes": -1}"#)
-                .unwrap_err()
-                .path(),
+            validate(input).unwrap_err().path(),
             "$.serverMaxHeaderBytes"
         );
     }
 
     #[test]
     fn expands_predefined_tables_and_enforces_identifier_room() {
-        let plan = parse_xhttp_doc(r#"{"sessionIDTable": "number", "sessionIDLength": "10-12"}"#)
-            .unwrap();
+        let mut input = raw();
+        input.session_id_table = "number".to_owned();
+        input.session_id_length = range(10, 12);
+        let plan = validate(input).unwrap();
         assert_eq!(plan.metadata().session_id_table(), Some("0123456789"));
 
-        let small =
-            parse_xhttp_doc(r#"{"sessionIDTable": "number", "sessionIDLength": 3}"#).unwrap_err();
+        let mut small_input = raw();
+        small_input.session_id_table = "number".to_owned();
+        small_input.session_id_length = range(3, 3);
+        let small = validate(small_input).unwrap_err();
         assert_eq!(small.path(), "$.sessionIDTable");
 
-        let non_ascii =
-            parse_xhttp_doc(r#"{"sessionIDTable": "ascii-and-中文", "sessionIDLength": 16}"#)
-                .unwrap_err();
+        let mut non_ascii_input = raw();
+        non_ascii_input.session_id_table = "ascii-and-\u{4e2d}\u{6587}".to_owned();
+        non_ascii_input.session_id_length = range(16, 16);
+        let non_ascii = validate(non_ascii_input).unwrap_err();
         assert_eq!(non_ascii.path(), "$.sessionIDTable");
     }
 
     #[test]
-    fn nested_xmux_dual_positive_controls_survive_extra() {
-        let plan =
-            parse_xhttp_doc(r#"{"extra": {"xmux": {"maxConcurrency": 16, "maxConnections": 6}}}"#)
-                .unwrap();
-        assert!(
-            matches!(plan.xmux().max_concurrency(), crate::Presence::Present(range) if range.from() == 16)
-        );
-        assert!(
-            matches!(plan.xmux().max_connections(), crate::Presence::Present(range) if range.from() == 6)
-        );
-    }
-
-    #[test]
-    fn nulls_follow_go_zero_value_behavior() {
-        let plan = parse_xhttp_doc(
-            r#"{
-                "host": null,
-                "headers": null,
-                "xPaddingBytes": null,
-                "xPaddingObfsMode": null,
-                "serverMaxHeaderBytes": null,
-                "xmux": null,
-                "downloadSettings": null
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(plan.host(), "");
-        assert!(plan.headers().is_empty());
-        assert_eq!(plan.padding().bytes(), Int32Range::default());
-        assert!(!plan.padding().obfs_mode());
-        assert_eq!(plan.server_max_header_bytes(), 0);
-    }
-
-    #[test]
-    fn rejects_unknown_and_case_colliding_top_level_fields() {
-        let unknown = parse_xhttp_doc(r#"{"unexpected": "secret"}"#).unwrap_err();
-        assert_eq!(unknown.path(), "$.unexpected");
-        assert!(matches!(
-            unknown.kind(),
-            ConfigErrorKind::UnsupportedField { field } if field == "unexpected"
-        ));
-
-        let collision = parse_xhttp_doc(r#"{"mode": "auto", "MoDe": "packet-up"}"#).unwrap_err();
-        assert_eq!(collision.path(), "$");
-        assert!(matches!(
-            collision.kind(),
-            ConfigErrorKind::AmbiguousField { canonical, aliases }
-                if canonical == "mode"
-                    && aliases == &vec!["MoDe".to_owned(), "mode".to_owned()]
-        ));
-    }
-
-    #[test]
-    fn rejects_non_object_extra_at_its_exact_path() {
-        let error = parse_xhttp_doc(r#"{"extra": 17}"#).unwrap_err();
-        assert_eq!(error.path(), "$.extra");
-        assert!(matches!(
-            error.kind(),
-            ConfigErrorKind::WrongType { expected: "object" }
-        ));
-    }
-
-    #[test]
     fn stable_egress_off_matches_omission() {
-        let omitted = parse_xhttp_doc("{}").unwrap();
-        for source in [
-            r#"{"stableEgressMode":null}"#,
-            r#"{"stableEgressMode":""}"#,
-            r#"{"stableEgressMode":"off"}"#,
-            r#"{"extra":{"stableEgressMode":"off"}}"#,
-        ] {
-            assert_eq!(parse_xhttp_doc(source).unwrap(), omitted);
+        let omitted = validate(raw()).unwrap();
+        for value in ["", "off"] {
+            let mut input = raw();
+            input.stable_egress_mode = value.to_owned();
+            assert_eq!(validate(input).unwrap(), omitted);
         }
     }
 
     #[test]
-    fn owner_and_active_stable_egress_fields_fail_closed() {
-        for (source, path) in [
-            (
-                r#"{"sessionOwnerRoute":{"namespace":"n","routeId":"r"}}"#,
-                "$.sessionOwnerRoute",
-            ),
-            (r#"{"stableEgressMode":"auto"}"#, "$.stableEgressMode"),
-            (
-                r#"{"extra":{"stableEgressMode":"require"}}"#,
-                "$.extra.stableEgressMode",
-            ),
-        ] {
-            let error = parse_xhttp_doc(source)
+    fn unsupported_stable_egress_modes_fail_closed() {
+        for value in ["auto", "require"] {
+            let mut input = raw();
+            input.stable_egress_mode = value.to_owned();
+            let error = validate(input)
                 .expect_err("target-external multi-node fields must never be ignored");
-            assert_eq!(error.path(), path);
+            assert_eq!(error.path(), "$.stableEgressMode");
         }
     }
 
     #[test]
     fn explicit_zero_padding_preserves_the_disabled_policy() {
-        let numeric = parse_xhttp_doc(r#"{"xPaddingBytes": 0}"#).unwrap();
-        let range = parse_xhttp_doc(r#"{"xPaddingBytes": "0-0"}"#).unwrap();
+        let numeric = validate(raw()).unwrap();
+        let mut input = raw();
+        input.x_padding_bytes = range(0, 0);
+        let ranged = validate(input).unwrap();
         assert_eq!(numeric.padding().bytes(), Int32Range::default());
-        assert_eq!(range.padding().bytes(), Int32Range::default());
+        assert_eq!(ranged.padding().bytes(), Int32Range::default());
     }
 
     #[test]
     fn huge_session_length_uses_bounded_room_calculation() {
-        let plan =
-            parse_xhttp_doc(r#"{"sessionIDTable": "number", "sessionIDLength": 2147483647}"#)
-                .unwrap();
+        let mut input = raw();
+        input.session_id_table = "number".to_owned();
+        input.session_id_length = range(
+            u32::try_from(i32::MAX).expect("i32 maximum fits u32"),
+            u32::try_from(i32::MAX).expect("i32 maximum fits u32"),
+        );
+        let plan = validate(input).unwrap();
         assert_eq!(plan.metadata().session_id_length().from(), i32::MAX);
         assert_eq!(plan.metadata().session_id_length().to(), i32::MAX);
     }

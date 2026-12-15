@@ -3541,11 +3541,11 @@ mod wg_inbound_audit_tests {
         let tai_b = super::super::crypto::Tai64nClock::new();
         let amz = AmneziaWireConfig::default();
 
-        let mut peers_a = vec![
+        let mut peers_a = [
             super::super::protocol::WgPeerProtocol::new(1, &sk_a, pk_b, psk, [0; 3])
                 .expect("proto_a"),
         ];
-        let mut peers_b = vec![
+        let mut peers_b = [
             super::super::protocol::WgPeerProtocol::new(1, &sk_b, pk_a, psk, [0; 3])
                 .expect("proto_b"),
         ];
@@ -3584,14 +3584,19 @@ mod wg_inbound_audit_tests {
         };
 
         // Both peers act as responders while their own InitiationCreated is still in flight.
-        let consumed_b_on_a = super::super::protocol::consume_initiation_message(
-            &sk_a,
-            &pk_a,
-            &init_b_msg,
-            &mut peers_a,
-            true,
-        )
-        .expect("A consumes B initiation");
+        let mut wrong_peer = super::super::protocol::WgPeerProtocol::new(99, &sk_a, pk_a, psk, [0; 3])
+            .expect("mismatched peer");
+        let preflight = super::super::protocol::decrypt_initiation_message(&sk_a, &pk_a, &init_b_msg)
+            .expect("recover B public key");
+        assert!(preflight.consume(&mut wrong_peer, true).is_none());
+        assert_eq!(wrong_peer.handshake.last_timestamp, [0; 12]);
+        assert!(wrong_peer.handshake.last_initiation_consumed.is_none());
+
+        let preflight = super::super::protocol::decrypt_initiation_message(&sk_a, &pk_a, &init_b_msg)
+            .expect("recover B public key for A");
+        let consumed_b_on_a = preflight
+            .consume(&mut peers_a[0], true)
+            .expect("A consumes B initiation");
         let (resp_from_a, _kp_a_next) = super::super::protocol::build_response_datagram(
             &mut peers_a[0],
             consumed_b_on_a,
@@ -3600,14 +3605,11 @@ mod wg_inbound_audit_tests {
         )
         .expect("A builds response");
 
-        let consumed_a_on_b = super::super::protocol::consume_initiation_message(
-            &sk_b,
-            &pk_b,
-            &init_a_msg,
-            &mut peers_b,
-            true,
-        )
-        .expect("B consumes A initiation");
+        let preflight = super::super::protocol::decrypt_initiation_message(&sk_b, &pk_b, &init_a_msg)
+            .expect("recover A public key for B");
+        let consumed_a_on_b = preflight
+            .consume(&mut peers_b[0], true)
+            .expect("B consumes A initiation");
         let (resp_from_b, _kp_b_next) = super::super::protocol::build_response_datagram(
             &mut peers_b[0],
             consumed_a_on_b,

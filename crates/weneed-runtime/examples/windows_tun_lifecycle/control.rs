@@ -296,10 +296,13 @@ pub fn status_client(directory: &Path) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     fn directory() -> PathBuf {
-        std::env::current_dir().unwrap().join(format!(
-            ".lifecycle-control-{}-{}",
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        std::env::temp_dir().join(format!(
+            ".lifecycle-control-{}-{}-{}",
             std::process::id(),
-            now_nanos()
+            now_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ))
     }
     fn config(directory: &Path, generation: u64) -> ServiceConfig {
@@ -384,7 +387,7 @@ mod tests {
             directory
                 .canonicalize()
                 .unwrap()
-                .starts_with(std::env::current_dir().unwrap().canonicalize().unwrap())
+                .starts_with(std::env::temp_dir().canonicalize().expect("resolve test root"))
         );
         fs::remove_dir_all(directory).unwrap();
     }

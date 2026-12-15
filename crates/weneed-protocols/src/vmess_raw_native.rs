@@ -276,7 +276,9 @@ impl VmessRawEndpoint {
         let hs_deadline = self
             .platform
             .handshake_timeout()
-            .map_or(deadline, |hs| deadline.min(Instant::now() + hs));
+            .map_or(deadline, |hs| {
+                crate::deadline::constrain_deadline(deadline, Instant::now(), hs)
+            });
         let result = {
             let send = send_header(&mut io, &header, &facts, &self.counters);
             tokio::pin!(send);

@@ -8,7 +8,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use weneed_routing_core::DnsResolverId;
 use zeroize::Zeroizing;
 
@@ -1235,11 +1235,14 @@ fn parse_inbound_tls(
     let path = settings.path().to_owned();
     settings.finish()?;
 
-    let fields = Map::from_iter([("alpn".to_owned(), alpn_value)]);
     let err_path = path.clone();
-    let plan = crate::TlsPlan::native_server_entries(Value::Object(fields), path, entries, Box::new([]))?
-        .with_raw_options(options)
-        .with_client_auth(client_auth);
+    let plan = crate::TlsPlan::native_server_entries(
+        crate::tls::parse_raw_alpn_value(Some(alpn_value), &alpn_path)?,
+        entries,
+        Box::new([]),
+    )
+    .with_raw_options(options)
+    .with_client_auth(client_auth);
     let plan = server_extras.apply_to(plan);
     let raw_server = plan
         .raw_server()

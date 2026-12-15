@@ -301,19 +301,20 @@ async fn native_h1_seventh_post_delivers_exact_payload_and_releases_the_router_s
     )
     .unwrap();
     let session = send_seventh_packet(server.local_address()).await;
-    let requests = locked(&observations);
-    assert_eq!(requests.len(), 1);
-    assert_eq!(
-        requests[0]
-            .0
-            .split('?')
-            .next()
-            .unwrap()
-            .trim_end_matches('/'),
-        format!("/xhttp/{session}/7")
-    );
-    assert_eq!(requests[0].1, b"payload");
-    drop(requests);
+    {
+        let requests = locked(&observations);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]
+                .0
+                .split('?')
+                .next()
+                .unwrap()
+                .trim_end_matches('/'),
+            format!("/xhttp/{session}/7")
+        );
+        assert_eq!(requests[0].1, b"payload");
+    }
     let report = tokio::task::spawn_blocking(move || server.shutdown().unwrap().snapshot())
         .await
         .unwrap();

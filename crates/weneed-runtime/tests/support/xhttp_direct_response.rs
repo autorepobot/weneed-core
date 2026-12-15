@@ -24,6 +24,10 @@ async fn response_failures_after_payload_never_expose_headers_or_replay() {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "direct response fault fixture covers server orchestration, SOCKS traffic, and terminal cleanup"
+)]
 async fn direct_fault(fault: Response) {
     let mut cfg = config((Ipv4Addr::LOCALHOST, 1080).into(), &json!({"uuid":UUID}));
     let template = parse_native_config_json(&cfg.to_string()).unwrap();

@@ -165,11 +165,10 @@ fn select_load_balance_step(
                     key_str,
                     StickyEntry {
                         member_pos: pick,
-                        expires_at: now + Duration::from_secs(ttl_secs),
+                        started_at: now,
                         is_idle,
                         ttl: Duration::from_secs(ttl_secs),
                     },
-                    now,
                 );
                 pick
             }

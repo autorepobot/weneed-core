@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::IpAddr;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::certificates::Certificates;
@@ -903,7 +903,9 @@ fn parse_quic_packet_security(
 }
 
 pub(super) struct NativeHttpFields {
-    pub(super) fields: Map<String, Value>,
+    pub(super) host: String,
+    pub(super) path: String,
+    pub(super) headers: std::collections::BTreeMap<String, String>,
     pub(super) inbound_hosts: Vec<String>,
     pub(super) outbound_headers: std::collections::BTreeMap<String, Vec<String>>,
 }
@@ -917,7 +919,9 @@ pub(super) fn http_fields(
     inbound: bool,
     authority: Option<&str>,
 ) -> Result<NativeHttpFields, ConfigError> {
-    let mut fields = Map::new();
+    let mut host_value = String::new();
+    let mut path_value = String::new();
+    let mut headers = std::collections::BTreeMap::new();
     let mut inbound_hosts = Vec::new();
     let mut outbound_headers = std::collections::BTreeMap::new();
     if let Some(path) = optional_string(settings, "path")? {
@@ -927,7 +931,7 @@ pub(super) fn http_fields(
                 "expected an HTTP origin-form path",
             ));
         }
-        fields.insert("path".to_owned(), path.into());
+        path_value = path;
     }
     if inbound {
         if let Some(value) = settings.take_exact("host") {
@@ -972,7 +976,7 @@ pub(super) fn http_fields(
                 inbound_hosts.push(normalized);
             }
             if let Some(first) = inbound_hosts.first() {
-                fields.insert("host".to_owned(), first.clone().into());
+                host_value.clone_from(first);
             }
         } else if let Some(host) = authority {
             if host.is_empty() {
@@ -982,7 +986,7 @@ pub(super) fn http_fields(
                 ));
             }
             let normalized = normalize_authority(host, &settings.field_path("host"))?;
-            fields.insert("host".to_owned(), normalized.clone().into());
+            host_value.clone_from(&normalized);
             inbound_hosts.push(normalized);
         }
     } else if let Some(host) =
@@ -994,10 +998,7 @@ pub(super) fn http_fields(
                 "HTTP host must be non-empty",
             ));
         }
-        fields.insert(
-            "host".to_owned(),
-            normalize_authority(&host, &settings.field_path("host"))?.into(),
-        );
+        host_value = normalize_authority(&host, &settings.field_path("host"))?;
     }
     if !inbound && let Some(value) = settings.take_exact("headers") {
         let path = settings.field_path("headers");
@@ -1005,7 +1006,6 @@ pub(super) fn http_fields(
             return Err(invalid(&path, "expected a header object"));
         };
         let mut seen = HashSet::new();
-        let mut headers = Map::new();
         for (key, value) in values {
             let path = field_path(&path, &key);
             if key.is_empty()
@@ -1058,14 +1058,15 @@ pub(super) fn http_fields(
                 }
             }
             if let Some(first) = multi.first() {
-                headers.insert(key.clone(), first.clone().into());
+                headers.insert(key.clone(), first.clone());
             }
             outbound_headers.insert(key, multi);
         }
-        fields.insert("headers".to_owned(), headers.into());
     }
     Ok(NativeHttpFields {
-        fields,
+        host: host_value,
+        path: path_value,
+        headers,
         inbound_hosts,
         outbound_headers,
     })

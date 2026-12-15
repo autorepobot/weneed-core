@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use bytes::BytesMut;
 
 use crate::VmessError;
 use crate::crypto::{
@@ -435,7 +436,7 @@ pub struct BodyDecoder {
     auth_len_cfg: AuthLengthConfig,
     mask: ShakeMask,
     counter: u64,
-    buffer: Vec<u8>,
+    buffer: BytesMut,
     pending: Option<(usize, usize)>,
     terminated: bool,
 }
@@ -479,7 +480,7 @@ impl BodyDecoder {
             auth_len_cfg,
             mask: ShakeMask::new(&keys.body_iv),
             counter: 0,
-            buffer: Vec::new(),
+            buffer: BytesMut::new(),
             pending: None,
             terminated: false,
         }
@@ -501,7 +502,7 @@ impl BodyDecoder {
                 let Some(&encoded) = self.buffer.first_chunk::<2>() else {
                     return Ok(None);
                 };
-                self.buffer.drain(..2);
+                let _ = self.buffer.split_to(2);
                 let decoded = if self.options.chunk_masking {
                     self.mask.decode_size(encoded)
                 } else {
@@ -521,7 +522,7 @@ impl BodyDecoder {
                     &len_nonce,
                     token,
                 )?;
-                self.buffer.drain(..18);
+                let _ = self.buffer.split_to(18);
                 Ok(Some(usize::from(opened_len) + AEAD_OVERHEAD))
             }
         }
@@ -577,7 +578,7 @@ impl BodyDecoder {
                 break;
             }
             self.pending = None;
-            let frame: Vec<u8> = self.buffer.drain(..size).collect();
+            let frame = self.buffer.split_to(size);
             let payload_len = size - padding;
             let payload = frame
                 .get(..payload_len)

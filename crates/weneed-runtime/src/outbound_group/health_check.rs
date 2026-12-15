@@ -454,7 +454,7 @@ pub(super) struct GroupSchedule {
     pub(super) slot: Arc<GroupSlot>,
     pub(super) hc: NativeHealthCheckPlan,
     pub(super) parsed_url: ParsedProbeUrl,
-    pub(super) next_due: Instant,
+    pub(super) interval_started_at: Instant,
     pub(super) initial_run: bool,
 }
 
@@ -543,7 +543,7 @@ fn build_group_schedules(registry: &OutboundGroupRegistry, now: Instant) -> Vec<
                 slot: Arc::clone(slot),
                 hc,
                 parsed_url,
-                next_due: now,
+                interval_started_at: now,
                 initial_run: true,
             })
         })
@@ -575,7 +575,12 @@ async fn run_due_group_probes(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let wake_due = std::mem::replace(&mut st.idle_wake_due, false);
-            if !forced && !wake_from_net && !wake_due && now < sched.next_due {
+            if !forced
+                && !wake_from_net
+                && !wake_due
+                && !sched.initial_run
+                && remaining_interval(sched, now) > Duration::ZERO
+            {
                 (false, false)
             } else {
                 let idle_skip = sched.hc.idle_timeout_secs > 0
@@ -596,12 +601,12 @@ async fn run_due_group_probes(
         if !should_run {
             if skip_for_idle {
                 sched.initial_run = false;
-                sched.next_due = Instant::now() + Duration::from_secs(sched.hc.interval_secs);
+                sched.interval_started_at = Instant::now();
             }
             continue;
         }
         sched.initial_run = false;
-        sched.next_due = Instant::now() + Duration::from_secs(sched.hc.interval_secs);
+        sched.interval_started_at = Instant::now();
         probe_group(prepared, sched, stop, parent_cancel).await;
     }
     true
@@ -651,12 +656,13 @@ pub(super) async fn run_health_check_loop(
             return;
         }
 
-        let sleep_until = schedules
+        let now = Instant::now();
+        let sleep_for = schedules
             .iter()
-            .map(|s| s.next_due)
+            .map(|schedule| remaining_interval(schedule, now))
             .min()
-            .unwrap_or_else(|| Instant::now() + Duration::from_millis(HEALTH_LOOP_MAX_SLEEP_MS))
-            .min(Instant::now() + Duration::from_millis(HEALTH_LOOP_MAX_SLEEP_MS));
+            .unwrap_or_else(|| Duration::from_millis(HEALTH_LOOP_MAX_SLEEP_MS))
+            .min(Duration::from_millis(HEALTH_LOOP_MAX_SLEEP_MS));
         let debounce_sleep = async {
             if let Some(when) = pending_net_debounce_until {
                 tokio::time::sleep_until(when.into()).await;
@@ -696,9 +702,41 @@ pub(super) async fn run_health_check_loop(
                 pending_net_debounce_until = None;
                 net_change_due = true;
             }
-            () = tokio::time::sleep_until(sleep_until.into()) => {}
+            () = tokio::time::sleep(sleep_for) => {}
         }
     }
+}
+
+fn remaining_interval(schedule: &GroupSchedule, now: Instant) -> Duration {
+    interval_remaining(
+        Duration::from_secs(schedule.hc.interval_secs),
+        schedule.interval_started_at,
+        now,
+    )
+}
+
+fn interval_remaining(interval: Duration, started_at: Instant, now: Instant) -> Duration {
+    interval.saturating_sub(now.saturating_duration_since(started_at))
+}
+
+#[test]
+fn health_interval_uses_elapsed_time_without_deadline_overflow() {
+    let started = Instant::now();
+    let one_second = started
+        .checked_add(Duration::from_secs(1))
+        .expect("one-second test instant must be representable");
+    assert_eq!(
+        interval_remaining(Duration::MAX, started, one_second),
+        Duration::MAX.saturating_sub(Duration::from_secs(1))
+    );
+    assert_eq!(
+        interval_remaining(Duration::from_secs(2), started, one_second),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        interval_remaining(Duration::from_secs(1), started, one_second),
+        Duration::ZERO
+    );
 }
 
 struct CancelOnDrop(CancellationToken);
@@ -754,6 +792,16 @@ fn local_limit(error: &io::Error) -> bool {
     error.get_ref()
         .and_then(|cause| cause.downcast_ref::<PlatformNetworkError>())
         .is_some_and(|cause| cause.is_local_limit())
+}
+
+#[test]
+fn probe_url_rejects_invalid_ports_and_preserves_default_ports() {
+    let http = parse_probe_url("http://example.com/generate_204").expect("default HTTP port");
+    assert_eq!(http.port, 80);
+    let https = parse_probe_url("https://example.com/generate_204").expect("default HTTPS port");
+    assert_eq!(https.port, 443);
+    assert!(parse_probe_url("http://example.com:0/generate_204").is_none());
+    assert!(parse_probe_url("http://example.com:65536/generate_204").is_none());
 }
 
 #[allow(
@@ -980,7 +1028,7 @@ async fn execute_leaf_probe(
 ) -> ProbeOutcome {
     let timeout = Duration::from_secs(hc.timeout_secs);
     let started = Instant::now();
-    let deadline = started + timeout;
+    let deadline = crate::deadline::deadline_at_or_latest(started, timeout);
     let stream = match Box::pin(connect_leaf_probe_stream(
         prepared, leaf, url, deadline, cancel,
     )).await {
@@ -1101,7 +1149,8 @@ async fn connect_direct_probe_stream(
         }
         blocked_all = false;
         let src = direct.dial_sources.for_address(addr.ip()).or(direct.source);
-        let attempt_deadline = deadline.min(Instant::now() + direct.connect_timeout);
+        let attempt_deadline =
+            crate::deadline::constrain_deadline(deadline, Instant::now(), direct.connect_timeout);
         match direct
             .platform
             .connect_tcp_tokio(
@@ -1142,7 +1191,7 @@ async fn connect_direct_probe_stream(
         }
     }
     if !max_egress_delay.is_zero() {
-        let until = deadline.min(Instant::now() + max_egress_delay);
+        let until = crate::deadline::constrain_deadline(deadline, Instant::now(), max_egress_delay);
         tokio::select! {
             biased;
             () = cancel.cancelled() => {}

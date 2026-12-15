@@ -1117,30 +1117,6 @@ pub(super) fn validate_configured_network_start(
         .map_err(ConfiguredNetworkSpawnError::PlatformCoverage)
 }
 
-#[cfg(test)]
-#[allow(
-    dead_code,
-    reason = "legacy compatibility helper retained for transition"
-)]
-pub(super) fn spawn_configured_network_with_doh_pool(
-    plan: &PreparedDnsPlan,
-    doh_pool: Option<ConfiguredDohPool>,
-) -> Result<ConfiguredNetworkParts, ConfiguredNetworkSpawnError> {
-    let platform = doh_pool.as_ref().map_or_else(
-        PlatformNetwork::default,
-        ConfiguredDohPool::platform_network,
-    );
-    validate_configured_network_start(plan, &platform)?;
-    if plan.requires_doh_pool() != doh_pool.is_some() {
-        return Err(ConfiguredNetworkSpawnError::DohTlsProfile);
-    }
-    let network_cancellation = doh_pool.as_ref().map_or_else(
-        CancellationToken::new,
-        ConfiguredDohPool::network_cancellation,
-    );
-    spawn_configured_network_owned(plan, doh_pool, platform, network_cancellation)
-}
-
 fn open_native_state_and_cache(
     plan: &PreparedDnsPlan,
 ) -> Result<(Option<Arc<state_store::StateStore>>, Option<disk_cache::DiskCache>), ConfiguredNetworkSpawnError> {

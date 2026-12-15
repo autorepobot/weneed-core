@@ -234,8 +234,8 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let directory = std::env::current_dir().unwrap().join(unique);
-        std::fs::create_dir(&directory).unwrap();
+        let directory = std::env::temp_dir().join(unique);
+        std::fs::create_dir(&directory).expect("create isolated atomic replacement directory");
         let existing = directory.join("state.json");
         let replacement = directory.join("state.next");
         std::fs::write(&existing, b"old").unwrap();

@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn helper_version_is_checked_before_creating_control_storage() {
-        let directory = std::env::current_dir().unwrap().join(format!(
+        let directory = std::env::temp_dir().join(format!(
             ".lifecycle-helper-{}-{}",
             std::process::id(),
             now_nanos()
@@ -642,7 +642,7 @@ mod tests {
 
     #[test]
     fn terminal_state_uses_joined_report_and_marks_missing_observations() {
-        let directory = std::env::current_dir().unwrap().join(format!(
+        let directory = std::env::temp_dir().join(format!(
             ".lifecycle-state-{}-{}",
             std::process::id(),
             now_nanos()

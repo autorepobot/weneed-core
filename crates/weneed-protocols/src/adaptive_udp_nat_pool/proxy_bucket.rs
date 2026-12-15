@@ -225,6 +225,24 @@ struct ProxyBucketInner {
     tasks: JoinSet<(ProxyAssocKey, u64)>,
 }
 
+impl ProxyBucketInner {
+    fn purge_closed(&mut self) {
+        self.assocs.retain(|_, (_, tx)| !tx.is_closed());
+        self.order.retain(|key| self.assocs.contains_key(key));
+    }
+
+    fn remove_assoc(&mut self, key: &ProxyAssocKey) {
+        self.assocs.remove(key);
+        self.order.retain(|candidate| candidate != key);
+    }
+
+    fn insert_assoc(&mut self, key: ProxyAssocKey, generation: u64, tx: mpsc::Sender<ProxyAssocDatagram>) {
+        self.order.retain(|candidate| candidate != &key);
+        self.assocs.insert(key.clone(), (generation, tx));
+        self.order.push_back(key);
+    }
+}
+
 pub(super) struct ProxyBucket {
     bucket: UdpRouteBucket,
     supports_multi_target: bool,
@@ -362,7 +380,7 @@ impl ProxyBucket {
                         .get(&done_key)
                         .is_some_and(|(generation, _)| *generation == done_gen)
                 {
-                    inner.assocs.remove(&done_key);
+                    inner.remove_assoc(&done_key);
                 }
             }
             inner.assocs.get(&assoc_key).map(|(_, tx)| tx.clone())
@@ -390,6 +408,7 @@ impl ProxyBucket {
         scope: Option<ResolverScope>,
     ) -> Result<(), TunUdpError> {
         let mut inner = self.inner.lock().await;
+        inner.purge_closed();
         if inner.assocs.len() >= MAX_PROXY_ASSOCS_PER_BUCKET
             && let Some(evict) = inner.order.pop_front()
         {
@@ -399,8 +418,7 @@ impl ProxyBucket {
         inner.next_gen = task_gen;
         let (ptx, mut prx) = mpsc::channel::<ProxyAssocDatagram>(PROXY_ASSOC_CHANNEL_CAP);
         let _ = ptx.try_send(first);
-        inner.assocs.insert(assoc_key.clone(), (task_gen, ptx));
-        inner.order.push_back(assoc_key.clone());
+        inner.insert_assoc(assoc_key.clone(), task_gen, ptx);
 
         let dispatcher = Arc::clone(&self.dispatcher);
         let outbound_index = self.bucket.outbound_index;
@@ -644,6 +662,19 @@ struct FallbackInner {
     tasks: JoinSet<()>,
 }
 
+impl FallbackInner {
+    fn purge_closed(&mut self) {
+        self.entries.retain(|_, (_, tx)| !tx.is_closed());
+        self.order.retain(|key| self.entries.contains_key(key));
+    }
+
+    fn insert_entry(&mut self, key: LogicalDestKey, outbound_index: usize, tx: mpsc::Sender<Vec<u8>>) {
+        self.order.retain(|candidate| candidate != &key);
+        self.entries.insert(key.clone(), (outbound_index, tx));
+        self.order.push_back(key);
+    }
+}
+
 impl Drop for FallbackRelay {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -755,13 +786,13 @@ impl FallbackRelay {
         let guard = ProxyTaskGuard::new(Arc::clone(&counters));
 
         let mut inner = self.inner.lock().await;
+        inner.purge_closed();
         if inner.entries.len() >= MAX_PROXY_ASSOCS_PER_BUCKET
             && let Some(evict) = inner.order.pop_front()
         {
             inner.entries.remove(&evict);
         }
-        inner.order.push_back(key.clone());
-        inner.entries.insert(key, (outbound_index, tx));
+        inner.insert_entry(key, outbound_index, tx);
         inner.tasks.spawn(async move {
             let _task_guard = guard;
             let _stream = stream_permit;
@@ -818,5 +849,57 @@ impl FallbackRelay {
         inner.order.clear();
         inner.tasks.abort_all();
         while inner.tasks.join_next().await.is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod proxy_bucket_tests {
+    use super::*;
+
+    #[test]
+    fn replacement_assoc_does_not_leave_old_fifo_entries() {
+        let mut inner = ProxyBucketInner {
+            next_gen: 0,
+            assocs: HashMap::new(),
+            order: VecDeque::new(),
+            tasks: JoinSet::new(),
+        };
+        let (first_tx, _first_rx) = mpsc::channel(1);
+        inner.insert_assoc(ProxyAssocKey::Shared, 1, first_tx);
+        inner.remove_assoc(&ProxyAssocKey::Shared);
+        let (second_tx, _second_rx) = mpsc::channel(1);
+        inner.insert_assoc(ProxyAssocKey::Shared, 2, second_tx);
+        assert_eq!(inner.assocs.get(&ProxyAssocKey::Shared).map(|(generation, _)| *generation), Some(2));
+        assert_eq!(inner.order.len(), 1, "replacement left stale association FIFO entries");
+        let (closed_tx, closed_rx) = mpsc::channel(1);
+        inner.insert_assoc(ProxyAssocKey::Shared, 3, closed_tx);
+        drop(closed_rx);
+        inner.purge_closed();
+        assert!(inner.assocs.is_empty());
+        assert!(inner.order.is_empty());
+    }
+
+    #[test]
+    fn replacement_fallback_does_not_leave_old_fifo_entries() {
+        let key = LogicalDestKey {
+            host: LogicalHostKey::Domain("example.com".into()),
+            port: 443,
+        };
+        let mut inner = FallbackInner {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            tasks: JoinSet::new(),
+        };
+        let (first_tx, _first_rx) = mpsc::channel(1);
+        inner.insert_entry(key.clone(), 0, first_tx);
+        let (second_tx, _second_rx) = mpsc::channel(1);
+        inner.insert_entry(key.clone(), 1, second_tx);
+        assert_eq!(inner.order.len(), 1, "replacement left stale fallback FIFO entries");
+        let (closed_tx, closed_rx) = mpsc::channel(1);
+        inner.insert_entry(key, 2, closed_tx);
+        drop(closed_rx);
+        inner.purge_closed();
+        assert!(inner.entries.is_empty());
+        assert!(inner.order.is_empty());
     }
 }

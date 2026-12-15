@@ -87,8 +87,9 @@ fn config(outbounds: Value, rules: Value) -> Value {
                 "icmp": {"forwarding": false}
             }
         }],
-        "route": {"rules": rules, "final": final_tag}
+        "route": {"final": final_tag}
     });
+    value["route"]["rules"] = rules;
     value["outbound"] = outbounds;
     value
 }
@@ -267,6 +268,10 @@ fn raw_server() -> CoreInstance {
 }
 
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "mixed TUN packet fixture verifies direct/raw/blackhole routes and half-close in one causal sequence"
+)]
 async fn tun_packets_mixed_direct_raw_blackhole_large_payload_and_upload_half_close() {
     tokio::time::timeout(BOUND, async {
         let upload = payload(262_151, 13);

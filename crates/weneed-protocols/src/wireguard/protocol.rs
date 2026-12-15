@@ -915,7 +915,6 @@ pub fn build_initiation_datagrams(
 /// Kept separate from `PeerHandshakeState` so responding to a peer's initiation never
 /// clobbers a concurrent local initiator handshake (`InitiationCreated`) in flight.
 pub struct ConsumedInitiation {
-    pub peer_idx: usize,
     chain_key: [u8; 32],
     hash: [u8; 32],
     remote_index: u32,
@@ -930,15 +929,87 @@ impl Drop for ConsumedInitiation {
     }
 }
 
-/// Consumes an Initiation packet (after `mac1`/`mac2` validation) without overwriting
-/// any concurrent local initiator handshake state.
-pub fn consume_initiation_message(
+/// Peer-independent initiation state recovered before the remote public key can
+/// be used to select a peer.
+pub struct InitiationPreflight {
+    chain_key: [u8; 32],
+    hash: [u8; 32],
+    remote_ephemeral: [u8; 32],
+    remote_public: [u8; 32],
+    remote_index: u32,
+    timestamp_ciphertext: [u8; 28],
+}
+
+impl InitiationPreflight {
+    #[must_use]
+    pub fn remote_public(&self) -> &[u8; 32] {
+        &self.remote_public
+    }
+
+    /// Completes an initiation against the selected peer without overwriting
+    /// any concurrent local initiator handshake state.
+    #[must_use]
+    pub fn consume(
+        self,
+        peer: &mut WgPeerProtocol,
+        disable_cookies: bool,
+    ) -> Option<ConsumedInitiation> {
+        if !constant_time_eq(&peer.remote_public, &self.remote_public) {
+            return None;
+        }
+        let mut chain_key = self.chain_key;
+        let mut hash = self.hash;
+        if constant_time_is_zero(&peer.handshake.precomputed_static_static) {
+            return None;
+        }
+        let (next_ck2, mut key2) = kdf2(&chain_key, &peer.handshake.precomputed_static_static);
+        chain_key = next_ck2;
+
+        let mut ts_ct = self.timestamp_ciphertext;
+        let ts_slice = chacha20_poly1305_open_in_place(&key2, 0, &hash, &mut ts_ct).ok()?;
+        key2.zeroize();
+        let ts: [u8; 12] = ts_slice.try_into().ok()?;
+        hash = blake2s_256_two(&hash, &self.timestamp_ciphertext);
+
+        if ts <= peer.handshake.last_timestamp {
+            return None;
+        }
+        if !disable_cookies
+            && peer
+                .handshake
+                .last_initiation_consumed
+                .is_some_and(|t| t.elapsed() <= HANDSHAKE_INITIATION_RATE)
+        {
+            return None;
+        }
+        peer.handshake.last_timestamp = ts;
+        peer.handshake.last_initiation_consumed = Some(Instant::now());
+
+        Some(ConsumedInitiation {
+            chain_key,
+            hash,
+            remote_index: self.remote_index,
+            remote_ephemeral: self.remote_ephemeral,
+        })
+    }
+}
+
+impl Drop for InitiationPreflight {
+    fn drop(&mut self) {
+        self.chain_key.zeroize();
+        self.hash.zeroize();
+        self.remote_ephemeral.zeroize();
+    }
+}
+
+/// Recovers the remote public key and peer-independent Noise state from an
+/// Initiation packet after `mac1`/`mac2` validation.
+#[must_use]
+pub fn decrypt_initiation_message(
     local_static: &WgSecretKey,
     local_public: &[u8; 32],
     msg: &[u8; MESSAGE_INITIATION_SIZE],
-    peers: &mut [WgPeerProtocol],
-    disable_cookies: bool,
-) -> Option<ConsumedInitiation> {
+) -> Option<InitiationPreflight> {
     let ck0 = initial_chain_key();
     let mut hash = initial_hash(&ck0);
     let mut chain_key = ck0;
@@ -964,42 +1035,13 @@ pub fn consume_initiation_message(
     }
     hash = blake2s_256_two(&hash, &msg[40..88]);
 
-    let peer_idx = peers.iter().position(|p| constant_time_eq(&p.remote_public, &peer_pk))?;
-    let peer = peers.get_mut(peer_idx)?;
-    if constant_time_is_zero(&peer.handshake.precomputed_static_static) {
-        return None;
-    }
-    let (next_ck2, mut key2) = kdf2(&chain_key, &peer.handshake.precomputed_static_static);
-    chain_key = next_ck2;
-
-    let mut ts_ct = msg[88..116].to_vec();
-    let ts_slice = chacha20_poly1305_open_in_place(&key2, 0, &hash, &mut ts_ct).ok()?;
-    key2.zeroize();
-    let ts: [u8; 12] = ts_slice.try_into().ok()?;
-    hash = blake2s_256_two(&hash, &msg[88..116]);
-
-    if ts <= peer.handshake.last_timestamp {
-        return None;
-    }
-    if !disable_cookies
-        && peer
-            .handshake
-            .last_initiation_consumed
-            .is_some_and(|t| t.elapsed() <= HANDSHAKE_INITIATION_RATE)
-    {
-        return None;
-    }
-
-    let sender = u32::from_le_bytes(msg[4..8].try_into().ok()?);
-    peer.handshake.last_timestamp = ts;
-    peer.handshake.last_initiation_consumed = Some(Instant::now());
-
-    Some(ConsumedInitiation {
-        peer_idx,
+    Some(InitiationPreflight {
         chain_key,
         hash,
-        remote_index: sender,
         remote_ephemeral: eph_remote,
+        remote_public: peer_pk,
+        remote_index: u32::from_le_bytes(msg[4..8].try_into().ok()?),
+        timestamp_ciphertext: msg[88..116].try_into().ok()?,
     })
 }
 

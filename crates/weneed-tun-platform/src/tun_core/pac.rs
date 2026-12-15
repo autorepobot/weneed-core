@@ -3,8 +3,6 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use weneed_config_adapter::CoreConfigPlan;
@@ -122,57 +120,66 @@ pub fn resolve_tun_http_proxy_and_pac(
 /// Minimal loopback HTTP server serving the generated `/proxy.pac` script while TUN is running.
 pub struct TunLoopbackPacServer {
     url: String,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<io::Result<()>>>,
+}
+
+async fn serve_pac(listener: tokio::net::TcpListener, response: &[u8]) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    loop {
+        let (mut stream, _) = match listener.accept().await {
+            Ok(client) => client,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let mut request = [0u8; 1024];
+        let budget = Duration::from_millis(500);
+        match tokio::time::timeout(budget, stream.read(&mut request)).await {
+            Ok(Ok(0) | Err(_)) | Err(_) => continue,
+            Ok(Ok(_)) => {}
+        }
+        // No retry on a partial response: close this client on success, I/O
+        // failure or timeout and leave the listener available to other clients.
+        drop(tokio::time::timeout(budget, stream.write_all(response)).await);
+    }
 }
 
 impl TunLoopbackPacServer {
     /// Starts a loopback HTTP server serving `pac_script` on `/proxy.pac`.
     ///
     /// # Errors
-    /// Returns an `io::Error` if binding the loopback listener or spawning the server thread fails.
+    /// Returns an error if thread, runtime, or listener setup fails.
     pub fn start(pac_script: String) -> io::Result<Self> {
-        let listener =
-            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-        let port = listener.local_addr()?.port();
-        listener.set_nonblocking(true)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let body = pac_script.into_bytes();
-        let response = Arc::new({
-            let mut hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .into_bytes();
-            hdr.extend_from_slice(&body);
-            hdr
-        });
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
             .name("weneed-tun-pac".to_owned())
             .spawn(move || {
-                use std::io::{Read, Write};
-                while !stop_flag.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                            let mut req = [0u8; 1024];
-                            let _ = stream.read(&mut req);
-                            let _ = stream.write_all(&response);
-                            let _ = stream.flush();
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        Err(_) => break,
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                runtime.block_on(async move {
+                    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pac_script}",
+                        pac_script.len()
+                    );
+                    if ready.send(listener.local_addr()?).is_err() {
+                        return Ok(());
                     }
-                }
+                    tokio::select! {
+                        biased;
+                        _ = stopped => Ok(()),
+                        result = serve_pac(listener, response.as_bytes()) => result,
+                    }
+                })
             })?;
+        let Ok(address) = started.recv() else {
+            thread.join().map_err(|_| io::Error::other("PAC worker panicked during startup"))??;
+            return Err(io::Error::other("PAC worker stopped before startup"));
+        };
         Ok(Self {
-            url: format!("http://127.0.0.1:{port}/proxy.pac"),
-            stop,
+            url: format!("http://{address}/proxy.pac"),
+            stop: Some(stop),
             thread: Some(thread),
         })
     }
@@ -183,9 +190,14 @@ impl TunLoopbackPacServer {
     }
 
     pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        // Dropping the sender also interrupts an in-flight read or write.
+        drop(self.stop.take());
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("PAC listener stopped: {error}"),
+                Err(_) => eprintln!("PAC worker panicked"),
+            }
         }
     }
 }
@@ -193,5 +205,46 @@ impl TunLoopbackPacServer {
 impl Drop for TunLoopbackPacServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    use super::*;
+
+    #[test]
+    fn pac_server_serves_requests_and_all_shutdown_paths_join() {
+        for iteration in 0..12 {
+            let script = format!(
+                "function FindProxyForURL(url, host) {{ return \"DIRECT-{iteration}\"; }}"
+            );
+            let mut server = TunLoopbackPacServer::start(script.clone()).expect("start PAC server");
+            if iteration % 3 == 2 {
+                server.shutdown();
+                assert!(server.thread.is_none());
+                continue;
+            }
+            let address = server.url().strip_prefix("http://")
+                .and_then(|url| url.strip_suffix("/proxy.pac"))
+                .expect("loopback PAC URL");
+            let mut stream = TcpStream::connect(address).expect("connect to PAC listener");
+            stream.set_read_timeout(Some(Duration::from_secs(10))).expect("bound PAC read");
+            if iteration % 3 == 0 {
+                stream
+                    .write_all(b"GET /proxy.pac HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .expect("send PAC request");
+                let mut response = Vec::new();
+                stream.read_to_end(&mut response).expect("read PAC response");
+                let response = String::from_utf8(response).expect("UTF-8 PAC response");
+                assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+                assert!(response.ends_with(&script));
+            }
+            server.shutdown();
+            assert!(server.thread.is_none());
+            server.shutdown();
+        }
     }
 }

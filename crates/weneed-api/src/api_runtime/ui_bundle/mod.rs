@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -34,6 +34,7 @@ use crate::LogRuntime;
 pub(crate) const MAX_UI_ARCHIVE_ENTRIES: usize = 4096;
 const MAX_UI_REDIRECTS: usize = 5;
 const MAX_UI_HEADER_BYTES: usize = 32 * 1024;
+const MAX_UI_POINTER_BYTES: u64 = 256;
 static UI_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
@@ -336,7 +337,15 @@ fn emit_api_warn(log: Option<&Arc<LogRuntime>>, msg: &str) {
 }
 
 fn read_valid_current_id(base_dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(base_dir.join(".current")).ok()?;
+    let mut raw = String::new();
+    fs::File::open(base_dir.join(".current"))
+        .ok()?
+        .take(MAX_UI_POINTER_BYTES.saturating_add(1))
+        .read_to_string(&mut raw)
+        .ok()?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_UI_POINTER_BYTES {
+        return None;
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.contains("..")
@@ -702,6 +711,12 @@ async fn read_ui_http_200_body(
     }
 }
 
+fn ui_download_deadline(timeout_secs: u64) -> Result<Instant, String> {
+    Instant::now()
+        .checked_add(Duration::from_secs(timeout_secs.max(1)))
+        .ok_or_else(|| "ui.timeoutSecs exceeds the platform deadline range".to_owned())
+}
+
 async fn download_ui_bytes(
     ui: &NativeApiUiPlan,
     net: &ApiUiNetworkContext,
@@ -716,7 +731,7 @@ async fn download_ui_bytes(
     if !current.origin.https && !current.is_loopback_literal && !ui.allow_insecure_http {
         return Err("non-loopback http:// UI downloadUrl forbidden without allowInsecureHttp".to_owned());
     }
-    let deadline = Instant::now() + Duration::from_secs(ui.timeout_secs.max(1));
+    let deadline = ui_download_deadline(ui.timeout_secs)?;
     let dns = net.dns_slot.as_ref().and_then(|s| s.get().cloned());
 
     for hop in 0..=MAX_UI_REDIRECTS {
@@ -1046,3 +1061,43 @@ async fn read_chunked_bounded(
 
 mod archive;
 use archive::extract_archive_bytes;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_download_deadline_rejects_unrepresentable_timeout() {
+        assert!(ui_download_deadline(u64::MAX).is_err());
+        assert!(ui_download_deadline(1).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn current_pointer_accepts_a_release_id_and_rejects_oversized_content() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "weneed-ui-pointer-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create UI pointer fixture");
+        let pointer = dir.join(".current");
+        fs::write(&pointer, "release-123\n").expect("write normal UI pointer");
+        assert_eq!(read_valid_current_id(&dir).as_deref(), Some("release-123"));
+
+        let oversized = "x".repeat(
+            usize::try_from(MAX_UI_POINTER_BYTES + 1)
+                .expect("UI pointer test limit fits usize"),
+        );
+        fs::write(&pointer, oversized).expect("write oversized UI pointer");
+        assert_eq!(read_valid_current_id(&dir), None);
+        fs::remove_dir_all(&dir).expect("remove UI pointer fixture");
+    }
+}

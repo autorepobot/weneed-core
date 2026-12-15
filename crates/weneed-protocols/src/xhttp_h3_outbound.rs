@@ -181,11 +181,6 @@ impl ClientPlan {
         else {
             return Err(invalid("XHTTP/H3 requires ordinary TLS"));
         };
-        if xhttp.xmux() != &weneed_config_adapter::XmuxPlan::default() {
-            return Err(VlessRawPrepareError::Unsupported(
-                "custom XMUX policy for ordinary XHTTP/H3",
-            ));
-        }
         let skeleton = tls
             .clone()
             .into_h3_outbound()

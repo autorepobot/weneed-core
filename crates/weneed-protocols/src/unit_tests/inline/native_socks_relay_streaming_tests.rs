@@ -1073,8 +1073,11 @@ mod ws_budget_tests {
     struct ImmediateEofReader;
 
     impl NativeSocksRead for ImmediateEofReader {
-        async fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Ok(0)
+        fn read(
+            &mut self,
+            _: &mut [u8],
+        ) -> impl std::future::Future<Output = io::Result<usize>> {
+            std::future::ready(Ok(0))
         }
     }
 
@@ -1213,6 +1216,6 @@ async fn terminal_download_stops_a_prefix_or_socket_buffer_before_the_next_uploa
             (committed, counters.writes, counters.committed_bytes),
             (0, 0, 0)
         );
-        assert!(fixture.data.lock().unwrap().uploaded.is_empty());
+        assert_eq!(fixture.data.lock().unwrap().uploaded, Vec::<u8>::new());
     }
 }

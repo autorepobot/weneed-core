@@ -149,7 +149,6 @@ pub(super) fn parse_proxy_inbound_security(
         }
         "tls" => {
             let mut settings = settings.unwrap_or_else(|| empty_object(settings_path));
-            let path = settings.path().to_owned();
             let alpn_path = settings.field_path("alpn");
             let provided_alpn = settings.take_exact("alpn");
             let alpn_value = match kind {
@@ -211,13 +210,11 @@ pub(super) fn parse_proxy_inbound_security(
                 super::dns_client_auth::parse(&mut settings, certificates.directory(), warnings)?;
             let (entries, inplace_acme_tags) = server_entries(&mut settings, certificates)?;
             settings.finish()?;
-            let fields = Map::from_iter([("alpn".to_owned(), alpn_value)]);
             let plan = crate::TlsPlan::native_server_entries(
-                Value::Object(fields),
-                path,
+                crate::tls::parse_raw_alpn_value(Some(alpn_value), &alpn_path)?,
                 entries,
                 inplace_acme_tags,
-            )?
+            )
             .with_raw_options(options)
             .with_client_auth(client_auth);
             let plan = server_extras.apply_to(plan);
@@ -552,18 +549,17 @@ pub(super) fn dns_server_tls(
     let (entries, inplace_acme_tags) = server_entries(&mut settings, certificates)?;
     let path = settings.path().to_owned();
     settings.finish()?;
-    let fields = Map::from_iter([("alpn".to_owned(), alpn)]);
+    let alpn_path = format!("{path}.alpn");
     let effective_acme = if carrier == StreamNetwork::Tcp {
         inplace_acme_tags
     } else {
         Box::new([])
     };
     let plan = crate::TlsPlan::native_server_entries(
-        Value::Object(fields),
-        path,
+        crate::tls::parse_raw_alpn_value(Some(alpn), &alpn_path)?,
         entries,
         effective_acme,
-    )?
+    )
     .with_raw_options(options)
     .with_client_auth(client_auth);
     let plan = server_extras.apply_to(plan);
@@ -637,15 +633,12 @@ pub(super) fn parse_hysteria_realm_security(
             let client_auth =
                 super::dns_client_auth::parse(&mut settings, certificates.directory(), warnings)?;
             let (entries, inplace_acme_tags) = server_entries(&mut settings, certificates)?;
-            let path = settings.path().to_owned();
             settings.finish()?;
-            let fields = Map::from_iter([("alpn".to_owned(), alpn)]);
             let tls_plan = crate::TlsPlan::native_server_entries(
-                Value::Object(fields),
-                path,
+                crate::tls::parse_raw_alpn_value(Some(alpn), &alpn_path)?,
                 entries,
                 inplace_acme_tags,
-            )?
+            )
             .with_raw_options(options)
             .with_client_auth(client_auth);
             let tls_plan = server_extras.apply_to(tls_plan);
@@ -912,8 +905,12 @@ fn tls(
         } else {
             inplace_acme_tags
         };
-        crate::TlsPlan::native_server_entries(Value::Object(fields), path, entries, tcp_acme)?
-            .with_client_auth(client_auth)
+        crate::TlsPlan::native_server_entries(
+            crate::tls::parse_raw_alpn_value(fields.remove("alpn"), &alpn_path)?,
+            entries,
+            tcp_acme,
+        )
+        .with_client_auth(client_auth)
     } else {
         let (ver, fp) = live_client
             .ok_or_else(|| invalid(&path, "missing parsed client TLS verification fields"))?;

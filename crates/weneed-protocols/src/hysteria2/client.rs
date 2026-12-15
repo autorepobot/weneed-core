@@ -117,7 +117,9 @@ struct Hy2DirectDialContext<'a> {
 impl Hy2DirectDialContext<'_> {
     fn attempt_hs_deadline(&self) -> Instant {
         self.hs_timeout
-            .map_or(self.deadline, |dur| self.deadline.min(Instant::now() + dur))
+            .map_or(self.deadline, |dur| {
+                crate::deadline::constrain_deadline(self.deadline, Instant::now(), dur)
+            })
     }
 }
 
@@ -771,8 +773,9 @@ impl Hysteria2OutboundEndpoint {
                 driver_tasks.clone(),
             )
             .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
-            let realm_hs_deadline =
-                hs_timeout.map_or(deadline, |dur| deadline.min(Instant::now() + dur));
+            let realm_hs_deadline = hs_timeout.map_or(deadline, |dur| {
+                crate::deadline::constrain_deadline(deadline, Instant::now(), dur)
+            });
             let conn = self
                 .handshake_candidate_quic(
                     &endpoint,
@@ -801,7 +804,9 @@ impl Hysteria2OutboundEndpoint {
             };
             self.establish_direct_quic(&direct_ctx, cancel).await?
         };
-        let hs_deadline = hs_timeout.map_or(deadline, |dur| deadline.min(Instant::now() + dur));
+        let hs_deadline = hs_timeout.map_or(deadline, |dur| {
+            crate::deadline::constrain_deadline(deadline, Instant::now(), dur)
+        });
 
         let live_client_not_after = self.current_client_cert_not_after();
         let cert_not_after = AtomicI64::new(live_client_not_after.unwrap_or(i64::MAX));

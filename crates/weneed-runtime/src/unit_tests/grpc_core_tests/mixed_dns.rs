@@ -217,13 +217,13 @@ fn finish_outcomes(
     expected: usize,
 ) -> (Arc<CoreRunReport>, Vec<CoreNativeRawSocksSessionRecord>) {
     let release_probe = ListenerReleaseProbe::capture(core.listener_addrs()[0]);
-    finish_outcomes_with_probe(core, expected, release_probe)
+    finish_outcomes_with_probe(core, expected, &release_probe)
 }
 
 fn finish_outcomes_with_probe(
     core: CoreInstance,
     expected: usize,
-    release_probe: ListenerReleaseProbe,
+    release_probe: &ListenerReleaseProbe,
 ) -> (Arc<CoreRunReport>, Vec<CoreNativeRawSocksSessionRecord>) {
     let control = core.control();
     let report = core.shutdown().unwrap();
@@ -900,7 +900,7 @@ fn mixed_dns_configured_native_start_failure_rolls_back_and_repeated_stop_joins_
         let release_probe = ListenerReleaseProbe::capture(core.listener_addrs()[0]);
         control.request_shutdown();
         control.request_shutdown();
-        let (report, records) = finish_outcomes_with_probe(core, 1, release_probe);
+        let (report, records) = finish_outcomes_with_probe(core, 1, &release_probe);
         assert!(Arc::ptr_eq(&report, &control.shutdown_and_wait().unwrap()));
         assert_eq!(
             records[0].report.result,

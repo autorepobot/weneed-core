@@ -18,6 +18,10 @@ impl Resolver for LiteralResolver {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "memory TUN matrix verifies every XHTTP mode and independent flow identity through one lifecycle"
+)]
 fn memory_tun_dispatches_all_xhttp_modes_with_independent_flow_identity() {
     let dir = TempDirGuard::new("tun_xhttp");
     let pki = self_signed_pki(&["tun.test", "127.0.0.1"]);
@@ -98,7 +102,7 @@ fn memory_tun_dispatches_all_xhttp_modes_with_independent_flow_identity() {
                     stream.shutdown().await.unwrap();
                     let mut extra = Vec::new();
                     stream.read_to_end(&mut extra).await.unwrap();
-                    assert!(extra.is_empty());
+                    assert_eq!(extra, Vec::<u8>::new());
                     while core.snapshot().tasks_joined == 0 {
                         tokio::time::sleep(Duration::from_millis(2)).await;
                     }

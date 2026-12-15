@@ -236,7 +236,7 @@ fn assert_server_zero(control: &CoreControl) {
 fn close_client(
     core: CoreInstance,
     expected: usize,
-    release_probe: ListenerReleaseProbe,
+    release_probe: &ListenerReleaseProbe,
 ) -> (Vec<CoreNativeRawSocksSessionRecord>, GrpcClientSnapshot) {
     let control = core.control();
     let report = core.shutdown().unwrap();
@@ -406,7 +406,7 @@ fn grpc_core_coexistence_rpc_inbound_and_core_cancellation_keep_their_actual_sco
     raw_cancel_ready.recv_timeout(BOUND).unwrap();
     let client_release_probe = ListenerReleaseProbe::capture(client.listener_addrs()[0]);
     control.request_shutdown();
-    let (records, grpc) = close_client(client, 7, client_release_probe);
+    let (records, grpc) = close_client(client, 7, &client_release_probe);
     drop((pending_ws, pending_raw));
     ws_cancel.join();
     raw_cancel.join();

@@ -85,6 +85,50 @@ const MAX_REJECTED_STREAM_IDS: usize = 4096;
 const SESSION_WRITER_CHANNEL_CAP: usize = 256;
 const STREAM_RX_CHANNEL_CAP: usize = 512;
 
+#[derive(Default)]
+struct RejectedStreamIds {
+    order: VecDeque<u32>,
+    set: HashSet<u32>,
+}
+
+impl RejectedStreamIds {
+    fn contains(&self, sid: u32) -> bool {
+        self.set.contains(&sid)
+    }
+
+    fn insert(&mut self, sid: u32) {
+        if self.set.insert(sid) {
+            self.order.push_back(sid);
+            if self.order.len() > MAX_REJECTED_STREAM_IDS
+                && let Some(evicted) = self.order.pop_front()
+            {
+                self.set.remove(&evicted);
+            }
+        }
+    }
+
+    fn remove(&mut self, sid: u32) {
+        if self.set.remove(&sid) {
+            self.order.retain(|ordered| *ordered != sid);
+        }
+    }
+}
+
+#[cfg(test)]
+mod rejected_stream_ids_tests {
+    use super::*;
+
+    #[test]
+    fn finished_stream_id_does_not_alias_later_rejection_fifo() {
+        let mut rejected = RejectedStreamIds::default();
+        rejected.insert(7);
+        rejected.remove(7);
+        rejected.insert(7);
+        assert!(rejected.contains(7));
+        assert_eq!(rejected.order.len(), 1, "finished ID left an alias in rejection FIFO");
+    }
+}
+
 enum AnyTlsRealityTarget {
     Literal(SocketAddr),
     Placeholder,
@@ -1134,8 +1178,7 @@ where
     let active_streams_counter = Arc::new(AtomicUsize::new(0));
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<u32>();
     let mut stream_senders: HashMap<u32, mpsc::Sender<Vec<u8>>> = HashMap::new();
-    let mut rejected_order: VecDeque<u32> = VecDeque::new();
-    let mut rejected_set: HashSet<u32> = HashSet::new();
+    let mut rejected = RejectedStreamIds::default();
     let mut substream_tasks: JoinSet<()> = JoinSet::new();
 
     let mut received_settings = false;
@@ -1261,11 +1304,11 @@ where
                     }
                     Command::Fin => {
                         stream_senders.remove(&header.stream_id);
-                        rejected_set.remove(&header.stream_id);
+                        rejected.remove(header.stream_id);
                     }
                     Command::Psh => {
                         let sid = header.stream_id;
-                        if rejected_set.contains(&sid) {
+                        if rejected.contains(sid) {
                             continue;
                         }
                         if let Some(tx) = stream_senders.get(&sid).cloned() {
@@ -1291,7 +1334,7 @@ where
                             break;
                         }
                         let sid = header.stream_id;
-                        if stream_senders.contains_key(&sid) || rejected_set.contains(&sid) {
+                        if stream_senders.contains_key(&sid) || rejected.contains(sid) {
                             continue;
                         }
                         let per_conn_limit = services.max_streams_per_connection as usize;
@@ -1302,14 +1345,7 @@ where
                             streams.reserve().ok()
                         };
                         let Some(global_permit) = global_permit else {
-                            if rejected_set.insert(sid) {
-                                rejected_order.push_back(sid);
-                                if rejected_order.len() > MAX_REJECTED_STREAM_IDS
-                                    && let Some(evicted) = rejected_order.pop_front()
-                                {
-                                    rejected_set.remove(&evicted);
-                                }
-                            }
+                            rejected.insert(sid);
                             if peer_version >= 2 {
                                 let _ = frame_tx.send(ServerWireMsg::Control {
                                     cmd: Command::SynAck,

@@ -41,6 +41,7 @@ use crate::raw_tls_config::{
 use crate::tls_client_auth::ClientCertificateVerifier;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_DIR_ENTRIES: usize = 1024;
 const ECH_CONFIG_FILE_LIMIT: usize = 256 * 1024;
 const SESSION_CACHE_CAPACITY: usize = 256;
@@ -785,7 +786,8 @@ impl ResourceReloadManager {
                         if parent_stop.is_cancelled() || worker_stop.is_cancelled() {
                             return;
                         }
-                        thread::sleep(Duration::from_millis(25));
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        thread::park_timeout(CANCEL_POLL_INTERVAL.min(remaining));
                     }
                     if parent_stop.is_cancelled() || worker_stop.is_cancelled() {
                         break;
@@ -800,13 +802,20 @@ impl ResourceReloadManager {
         })
     }
 
-    pub fn cancel(&self) {
+    fn request_cancel(&self) {
         self.stop.cancel();
+        if let Some(join) = &self.join {
+            join.thread().unpark();
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.request_cancel();
     }
 
     #[must_use]
     pub fn finish(mut self) -> bool {
-        self.stop.cancel();
+        self.request_cancel();
         match self.join.take() {
             Some(join) => join.join().is_ok(),
             None => true,
@@ -816,7 +825,7 @@ impl ResourceReloadManager {
 
 impl Drop for ResourceReloadManager {
     fn drop(&mut self) {
-        self.stop.cancel();
+        self.request_cancel();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }

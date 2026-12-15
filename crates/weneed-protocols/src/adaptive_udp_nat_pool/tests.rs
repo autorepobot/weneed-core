@@ -1144,25 +1144,25 @@ async fn single_send_dual_target_first_packets_deliver_via_shared_proxy_and_dire
     assert_eq!(rep_b.payload, b"ack-b");
 
     // 2. Shared multi-target ProxyBucket (UoT v2 model): single send to A, then single send to B.
-    let dest_pa = domain_dest("proxy-a.test", 5301);
-    let dest_pb = domain_dest("proxy-b.test", 5302);
-    pool.send_to(dest_pa.clone(), b"proxy-first-a".to_vec())
+    let primary_proxy_destination = domain_dest("proxy-a.test", 5301);
+    let secondary_proxy_destination = domain_dest("proxy-b.test", 5302);
+    pool.send_to(primary_proxy_destination.clone(), b"proxy-first-a".to_vec())
         .await
         .unwrap();
-    let rep_pa = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+    let primary_proxy_reply = recv_reply_timeout(&mut rx, Duration::from_secs(2))
         .await
         .expect("single-send proxy target A reply");
-    assert_eq!(rep_pa.source, dest_pa);
-    assert_eq!(rep_pa.payload, b"proxy-first-a");
+    assert_eq!(primary_proxy_reply.source, primary_proxy_destination);
+    assert_eq!(primary_proxy_reply.payload, b"proxy-first-a");
 
-    pool.send_to(dest_pb.clone(), b"proxy-first-b".to_vec())
+    pool.send_to(secondary_proxy_destination.clone(), b"proxy-first-b".to_vec())
         .await
         .unwrap();
-    let rep_pb = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+    let secondary_proxy_reply = recv_reply_timeout(&mut rx, Duration::from_secs(2))
         .await
         .expect("single-send proxy target B reply");
-    assert_eq!(rep_pb.source, dest_pb);
-    assert_eq!(rep_pb.payload, b"proxy-first-b");
+    assert_eq!(secondary_proxy_reply.source, secondary_proxy_destination);
+    assert_eq!(secondary_proxy_reply.payload, b"proxy-first-b");
     assert_eq!(
         pool.active_proxy_tasks(),
         1,

@@ -828,6 +828,10 @@ mod tests {
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
+    #[allow(
+        clippy::unused_self,
+        reason = "guard-scoped methods preserve exclusive ownership of process-global test overrides"
+    )]
     impl HostEnvTestGuard {
         fn new() -> Self {
             let fixture = Self {
@@ -1097,7 +1101,11 @@ mod tests {
         };
 
         let baseline = provider.snapshot_with(clock, || probe("Base"));
-        elapsed.set(HOST_ENV_CACHE_TTL - Duration::from_millis(1));
+        elapsed.set(
+            HOST_ENV_CACHE_TTL
+                .checked_sub(Duration::from_millis(1))
+                .expect("host environment cache TTL must exceed one millisecond"),
+        );
         guard.set_override(HostNetworkAttributesOverride {
             network_type: Some(HostNetworkType::Cellular),
             wifi_ssid: Some("Override".into()),

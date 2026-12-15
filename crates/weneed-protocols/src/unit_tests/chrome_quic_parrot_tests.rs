@@ -545,6 +545,10 @@ fn assert_chrome_quic_initial_flight(flight: &DecodedInitialFlight, expected_alp
     );
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "byte-level Chrome QUIC flight parity checks form one cohesive vector table"
+)]
 fn assert_chrome_quic_initial_flight_with_aes(
     flight: &DecodedInitialFlight,
     expected_alpn: &[&[u8]],

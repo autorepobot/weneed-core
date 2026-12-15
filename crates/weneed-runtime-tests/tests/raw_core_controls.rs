@@ -1079,10 +1079,11 @@ fn raw_core_drop_cancels_silent_read_and_repeated_close_keeps_original_report() 
     let same = control.shutdown_and_wait().unwrap();
     assert!(Arc::ptr_eq(&report, &same));
     let raw = report.native_raw_socks().unwrap();
+    let records = control.drain_native_raw_socks_sessions();
     assert!(raw.resource_cleanup_clean, "{raw:?}");
-    assert_eq!(raw.snapshot.cancelled, 1);
-    assert_eq!(raw.snapshot.registry_entries, 0);
-    assert_eq!(control.drain_native_raw_socks_sessions().len(), 1);
+    assert_eq!(raw.snapshot.cancelled, 1, "{raw:?}; records={records:?}");
+    assert_eq!(raw.snapshot.registry_entries, 0, "{raw:?}; records={records:?}");
+    assert_eq!(records.len(), 1, "{raw:?}; records={records:?}");
 }
 
 #[test]

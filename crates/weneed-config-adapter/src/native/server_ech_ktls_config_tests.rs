@@ -944,6 +944,7 @@ fn fingerprint_ech_matrix_and_default_inheritance() {
     clippy::too_many_lines,
     reason = "D-6b config matrix covers Hysteria 2, TUIC, XHTTP/H3, VLESS QUIC, default inheritance, fail-closed non-Chrome rejection, and overridden quic warnings"
 )]
+#[cfg(feature = "transport-xhttp-h3")]
 fn chrome_quic_parrot_config_matrix_and_overridden_quic_warnings() {
     // 1) Explicit "chrome" succeeds across Hy2, TUIC, XHTTP/H3, VLESS QUIC and warns on overridden quic fields.
     let doc = json!({

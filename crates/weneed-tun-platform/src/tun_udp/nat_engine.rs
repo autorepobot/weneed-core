@@ -132,6 +132,19 @@ struct NatReply {
     delivered: tokio::sync::oneshot::Sender<()>,
 }
 
+fn idle_deadline(
+    last_active: tokio::time::Instant,
+    idle_timeout: Duration,
+) -> Option<tokio::time::Instant> {
+    if idle_timeout.is_zero() {
+        None
+    } else {
+        // Oversized configured intervals are equivalent to an unbounded idle
+        // timeout; never panic while calculating the next session wakeup.
+        last_active.checked_add(idle_timeout)
+    }
+}
+
 async fn sleep_idle_or_pending(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -614,13 +627,13 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
         let mut send_open = true;
 
         loop {
-            let next_idle = (!idle_timeout.is_zero()).then(|| {
+            let next_idle = idle_deadline(
                 last_active
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .0
-                    + idle_timeout
-            });
+                    .0,
+                idle_timeout,
+            );
             tokio::select! {
                 biased;
                 () = stop.cancelled() => break,

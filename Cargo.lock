@@ -2303,6 +2303,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "aws-lc-rs",
+ "bytes",
  "md-5",
  "shake",
  "zeroize",

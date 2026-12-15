@@ -174,10 +174,7 @@ fn run_with_browser(fault: Fault, fingerprint: Option<&str>) {
     let mut bad = verified.clone();
     bad["tag"] = json!("bad-identity");
     match fault {
-        Fault::TlsName => {
-            bad["security"]["settings"]["serverName"] = json!("wrong.grpc-core.invalid");
-        }
-        Fault::RealityName => {
+        Fault::TlsName | Fault::RealityName => {
             bad["security"]["settings"]["serverName"] = json!("wrong.grpc-core.invalid");
         }
         Fault::RealityKey => {

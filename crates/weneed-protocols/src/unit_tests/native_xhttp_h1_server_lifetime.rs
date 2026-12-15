@@ -59,6 +59,10 @@ async fn native_h1_read_distinguishes_server_lifetime_from_a_complete_chunked_bo
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one fixture covers chunk boundaries, ready/finish transitions, cancellation, and exact lifecycle receipts"
+)]
 async fn read_from_server(finish: bool) {
     let (events, body) = H1ServerResponseStream::channel(4);
     for chunk in [b"preface01".as_slice(), b"payload-frame-16"] {

@@ -28,8 +28,8 @@ use crate::vless::VlessRuntimeError;
 use crate::vless_raw_body::{BODY_FILL_BYTES, BodyFacadeRead, BodyFacadeWrite};
 use crate::vless_raw_codec::Response;
 use crate::vless_raw_state::{
-    LiveCounter, LiveGuard, RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind,
-    VlessRawPhase, VlessRawSecurity,
+    LiveCounter, LiveGuard, NetworkPathLeaseInvalidated, RawCounters, RawSessionFacts,
+    VlessRawFailure, VlessRawFailureKind, VlessRawPhase, VlessRawSecurity,
 };
 use weneed_vision_core::TlsClassification;
 
@@ -183,7 +183,7 @@ impl NetworkRawIo {
             self.lease.observe_cancellation(self.owner(operation));
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
-                "network path lease invalidated",
+                NetworkPathLeaseInvalidated,
             )));
         }
         Poll::Ready(Ok(()))

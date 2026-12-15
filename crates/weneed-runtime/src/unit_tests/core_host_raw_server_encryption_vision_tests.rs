@@ -641,6 +641,10 @@ fn encrypted_vision_core_reality_cancel_after_upload_eof_is_whole_session() {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "wrong-key rejection and same-core recovery must preserve owner, peer, and resource ordering"
+)]
 fn encrypted_vision_core_wrong_key_rejected_then_same_core_recovers() {
     for reality in [false, true] {
         let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

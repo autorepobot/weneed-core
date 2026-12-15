@@ -791,7 +791,7 @@ fn pure_udp_member_skips_tcp_probe_and_stays_eligible_for_udp_selection() {
             slot: Arc::clone(&slot),
             hc: hc.clone(),
             parsed_url: parse_probe_url(&hc.url).unwrap(),
-            next_due: Instant::now(),
+            interval_started_at: Instant::now(),
             initial_run: true,
         };
         let stop = CancellationToken::new();

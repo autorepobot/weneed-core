@@ -678,10 +678,10 @@ async fn held_shutdown_wait_then_repeated_close_preserves_original_completion() 
     assert_eq!(counters.shutdowns.values().0, 0);
     assert_eq!(counters.io.values().0, 0);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dropped_shutdown_wait_cannot_refresh_original_five_second_deadline() {
     let (reader, mut writer, peer, facts, counters, _send) = closing_gate().await;
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     {
         let mut waiting = Box::pin(writer.finish_upload());
         poll_fn(|cx| {
@@ -694,7 +694,7 @@ async fn dropped_shutdown_wait_cannot_refresh_original_five_second_deadline() {
     assert_eq!(counters.shutdowns.values().0, 0);
     tokio::time::sleep(Duration::from_secs(3)).await;
     let result = tokio::time::timeout_at(
-        (started + Duration::from_secs(6)).into(),
+        started + Duration::from_secs(6),
         writer.finish_upload(),
     )
     .await

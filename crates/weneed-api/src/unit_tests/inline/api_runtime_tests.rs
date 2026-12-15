@@ -582,16 +582,25 @@ fn windows_passwordless_writable_pipe_enforces_strict_dacl_and_serves_http() {
 
     let mut pipe_file = {
         let mut opened = None;
+        let mut last_error = None;
         for _ in 0..40 {
             match std::fs::OpenOptions::new().read(true).write(true).open(&pipe_device) {
                 Ok(f) => {
                     opened = Some(f);
                     break;
                 }
-                Err(_) => thread::sleep(Duration::from_millis(25)),
+                Err(error) => {
+                    last_error = Some(error);
+                    thread::sleep(Duration::from_millis(25));
+                }
             }
         }
-        opened.expect("open passwordless writable API named pipe")
+        match opened {
+            Some(file) => file,
+            None => panic!(
+                "open passwordless writable API named pipe {pipe_device}: last error: {last_error:?}"
+            ),
+        }
     };
     let report =
         weneed_network_source::inspect_pipe_dacl_allowed_sids(pipe_file.as_handle()).unwrap();

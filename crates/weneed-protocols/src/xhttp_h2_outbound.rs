@@ -1255,10 +1255,14 @@ impl AsyncRead for ResponseReader {
                     None => {
                         let trailers = ready!(body.poll_trailers(cx));
                         self.state = ReadState::End;
-                        let _trailers = trailers.map_err(io::Error::other)?;
+                        let trailers = trailers.map_err(io::Error::other)?;
                         #[cfg(test)]
                         {
-                            self.trailers = _trailers;
+                            self.trailers = trailers;
+                        }
+                        #[cfg(not(test))]
+                        {
+                            drop(trailers);
                         }
                     }
                 },

@@ -18,6 +18,19 @@ pub enum VlessRawSecurity {
     Tls,
 }
 
+/// Typed cancellation produced when the physical path lease governing raw IO
+/// is revoked. Its identity, not the display text, is the cancellation proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NetworkPathLeaseInvalidated;
+
+impl std::fmt::Display for NetworkPathLeaseInvalidated {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("network path lease invalidated")
+    }
+}
+
+impl std::error::Error for NetworkPathLeaseInvalidated {}
+
 /// Body wiring selected by the validated outbound configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VlessRawBodyMode {
@@ -139,6 +152,9 @@ impl VlessRawFailure {
             for _ in 0..16 {
                 if let Some(failure) = source.downcast_ref::<Self>() {
                     return *failure;
+                }
+                if source.is::<NetworkPathLeaseInvalidated>() {
+                    return Self::new(phase, VlessRawFailureKind::Cancelled);
                 }
                 if source.is::<crate::raw_server_async_session::RawAsyncServerCancelled>() {
                     return Self::new(phase, VlessRawFailureKind::Cancelled);
@@ -565,6 +581,28 @@ mod protocol_display_tests {
         assert_eq!(
             recorded.to_string(),
             "anytls Connect: Platform(Connect { kind: NetworkUnreachable })"
+        );
+    }
+
+    #[test]
+    fn path_lease_invalidation_maps_to_cancelled_without_matching_text() {
+        let typed = io::Error::new(io::ErrorKind::ConnectionAborted, NetworkPathLeaseInvalidated);
+        assert_eq!(
+            VlessRawFailure::io(VlessRawPhase::Read, &typed).kind,
+            VlessRawFailureKind::Cancelled
+        );
+        assert_eq!(
+            VlessRawFailure::tls(VlessRawPhase::Read, &typed).kind,
+            VlessRawFailureKind::Cancelled
+        );
+
+        let lookalike = io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "network path lease invalidated",
+        );
+        assert_eq!(
+            VlessRawFailure::io(VlessRawPhase::Read, &lookalike).kind,
+            VlessRawFailureKind::Io(io::ErrorKind::ConnectionAborted)
         );
     }
 

@@ -552,7 +552,7 @@ mod tests {
     }
     #[test]
     fn journal_preserves_intent_and_recovery_retry() {
-        let directory = std::env::current_dir().unwrap().join(format!(
+        let directory = std::env::temp_dir().join(format!(
             ".lifecycle-journal-{}-{}",
             std::process::id(),
             now_nanos()

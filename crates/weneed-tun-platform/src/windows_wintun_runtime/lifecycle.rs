@@ -280,7 +280,7 @@ impl<M: Send + 'static> PreparedWindowsSystemTun<M> {
                         idx,
                         tun: dev.tun.clone(),
                         created: owned_adapter.created.clone(),
-                        last_versions: initial_versions,
+                        last_versions: RouteSyncVersions::new(initial_versions),
                     });
                 }
             }
@@ -378,11 +378,121 @@ impl<M: Send + 'static> PreparedWindowsSystemTun<M> {
     }
 }
 
+const ROUTE_SYNC_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_ROUTE_SYNC_RETRIES: u32 = 3;
+
+#[derive(Clone, Debug)]
+struct RouteSyncVersions {
+    last: Vec<u64>,
+    retry_after: Option<Instant>,
+    failures: u32,
+}
+
+impl RouteSyncVersions {
+    fn new(last: Vec<u64>) -> Self {
+        Self { last, retry_after: None, failures: 0 }
+    }
+
+    fn should_sync(&self, next: &[u64], now: Instant) -> bool {
+        if next != self.last {
+            return true;
+        }
+        if self.retry_after.is_some_and(|deadline| now < deadline) {
+            return false;
+        }
+        self.retry_after.is_some() && self.failures < MAX_ROUTE_SYNC_RETRIES
+    }
+
+    fn note_success(&mut self, next: Vec<u64>) {
+        self.last = next;
+        self.retry_after = None;
+        self.failures = 0;
+    }
+
+    fn note_failure(&mut self, next: Vec<u64>, now: Instant) {
+        if self.last != next {
+            self.failures = 0;
+        }
+        self.last = next;
+        self.failures = self.failures.saturating_add(1);
+        self.retry_after = Some(now + ROUTE_SYNC_RETRY_DELAY);
+    }
+}
+
+#[cfg(test)]
+mod route_sync_version_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_failures_are_bounded() {
+        let now = Instant::now();
+        let mut versions = RouteSyncVersions::new(vec![1]);
+        assert!(versions.should_sync(&[2], now));
+        for attempt in 1..=MAX_ROUTE_SYNC_RETRIES {
+            let at = now + ROUTE_SYNC_RETRY_DELAY * attempt;
+            assert!(versions.should_sync(&[2], at), "retry {attempt} must be allowed");
+            versions.note_failure(vec![2], at);
+        }
+        assert!(
+            !versions.should_sync(&[2], now + ROUTE_SYNC_RETRY_DELAY * (MAX_ROUTE_SYNC_RETRIES + 1)),
+            "retrying the same version must stop after the cap"
+        );
+        let changed = now + ROUTE_SYNC_RETRY_DELAY * (MAX_ROUTE_SYNC_RETRIES + 1);
+        assert!(versions.should_sync(&[3], changed));
+        versions.note_failure(vec![3], changed);
+        assert!(!versions.should_sync(&[3], changed));
+        assert!(versions.should_sync(&[3], changed + ROUTE_SYNC_RETRY_DELAY));
+    }
+
+    #[test]
+    fn failed_route_update_preserves_undo_without_claiming_success() {
+        // Invalid paths fail before any helper can run or change host routes.
+        let mut journal = TxnJournal {
+            helper_script: PathBuf::new(),
+            txn_dir: PathBuf::from("invalid\0transaction"),
+            lock_path: PathBuf::new(),
+            next_seq: 1,
+            base_ops: Vec::new(),
+            per_tun_route_ops: vec![None],
+            per_tun_routes: vec![Vec::new()],
+        };
+        let created = CreationReceipt {
+            name: "test".into(),
+            guid: weneed_windows_tun::AdapterGuid([1; 16]),
+            luid: 1,
+            interface_index: 1,
+            mtu: 1500,
+            ring_capacity: 65_536,
+        };
+        let routes = vec!["192.0.2.0/24".to_owned()];
+        assert!(journal.apply_routes(0, &created, &routes).is_err());
+        assert!(journal.per_tun_routes.first().is_some_and(Vec::is_empty));
+        assert!(journal.restore_routes(0).is_err());
+        assert_eq!(
+            journal.per_tun_route_ops.first().and_then(Option::as_ref).map(|op| op.seq),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn failed_sync_is_retried_with_backoff() {
+        let now = Instant::now();
+        let mut versions = RouteSyncVersions::new(vec![1]);
+        assert!(!versions.should_sync(&[1], now));
+        assert!(versions.should_sync(&[2], now));
+        versions.note_failure(vec![2], now);
+        assert!(!versions.should_sync(&[2], now + Duration::from_millis(500)));
+        assert!(versions.should_sync(&[2], now + ROUTE_SYNC_RETRY_DELAY));
+        versions.note_success(vec![2]);
+        assert!(!versions.should_sync(&[2], now + ROUTE_SYNC_RETRY_DELAY));
+    }
+}
+
 struct LiveRouteSyncTarget {
     idx: usize,
     tun: NativeTunPlan,
     created: CreationReceipt,
-    last_versions: Vec<u64>,
+    last_versions: RouteSyncVersions,
 }
 
 fn run_live_route_sync_loop(
@@ -402,14 +512,14 @@ fn run_live_route_sync_loop(
         }
         for target in &mut targets {
             let next_versions = route_rule_set_versions(&target.tun);
-            if next_versions == target.last_versions {
+            if !target.last_versions.should_sync(&next_versions, Instant::now()) {
                 continue;
             }
-            target.last_versions = next_versions;
 
             let new_routes = match compute_windows_tun_routes_materialized(&target.tun) {
                 Ok(routes) => routes.prefixes,
                 Err(err) => {
+                    target.last_versions.note_failure(next_versions, Instant::now());
                     let msg = err.to_string();
                     publish_tun_route_warning(log_runtime, event_bus, target.tun.tag(), &msg);
                     continue;
@@ -423,7 +533,10 @@ fn run_live_route_sync_loop(
                 .per_tun_routes
                 .get(target.idx)
                 .is_some_and(|existing| *existing == new_routes)
+                && (!new_routes.is_empty()
+                    || guard.per_tun_route_ops.get(target.idx).is_some_and(Option::is_none))
             {
+                target.last_versions.note_success(next_versions);
                 continue;
             }
             let old_routes = guard
@@ -431,50 +544,38 @@ fn run_live_route_sync_loop(
                 .get(target.idx)
                 .cloned()
                 .unwrap_or_default();
-            let old_op = guard
-                .per_tun_route_ops
-                .get_mut(target.idx)
-                .and_then(Option::take);
-            if let Some(op) = old_op.as_ref()
-                && let Err(err) = guard.restore_one(op)
-            {
+            if let Err(err) = guard.restore_routes(target.idx) {
                 let msg = format!(
                     "failed to remove previous TUN routes for '{}': {err}",
                     target.tun.tag()
                 );
                 publish_tun_route_warning(log_runtime, event_bus, target.tun.tag(), &msg);
-                if let Some(slot) = guard.per_tun_route_ops.get_mut(target.idx) {
-                    *slot = old_op;
-                }
+                target.last_versions.note_failure(next_versions, Instant::now());
                 continue;
             }
             if new_routes.is_empty() {
-                if let Some(slot) = guard.per_tun_routes.get_mut(target.idx) {
-                    slot.clear();
-                }
+                target.last_versions.note_success(next_versions);
                 continue;
             }
             if let Err(err) = guard.apply_routes(target.idx, &target.created, &new_routes) {
+                target.last_versions.note_failure(next_versions, Instant::now());
                 let msg = format!(
                     "failed to apply updated TUN routes for '{}': {err}",
                     target.tun.tag()
                 );
                 publish_tun_route_warning(log_runtime, event_bus, target.tun.tag(), &msg);
-                if let Some(failed_op) = guard
-                    .per_tun_route_ops
-                    .get_mut(target.idx)
-                    .and_then(Option::take)
+                if let Err(rollback) = guard.restore_routes(target.idx) {
+                    let msg = format!("failed to undo partial TUN route update: {rollback}");
+                    publish_tun_route_warning(log_runtime, event_bus, target.tun.tag(), &msg);
+                } else if !old_routes.is_empty()
+                    && let Err(reapply) = guard.apply_routes(target.idx, &target.created, &old_routes)
                 {
-                    let _ = guard.restore_one(&failed_op);
+                    let msg = format!("failed to reapply previous TUN routes: {reapply}");
+                    publish_tun_route_warning(log_runtime, event_bus, target.tun.tag(), &msg);
                 }
-                if old_routes.is_empty() {
-                    if let Some(slot) = guard.per_tun_routes.get_mut(target.idx) {
-                        slot.clear();
-                    }
-                } else {
-                    let _ = guard.apply_routes(target.idx, &target.created, &old_routes);
-                }
+                continue;
             }
+            target.last_versions.note_success(next_versions);
         }
     }
 }
@@ -611,6 +712,72 @@ struct HelperInvocation<'a> {
     extra_args: &'a [&'a str],
 }
 
+struct HelperExecution {
+    status: std::process::ExitStatus,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+}
+
+fn helper_output_path(receipt_path: &Path, stream: &str) -> PathBuf {
+    let mut path = receipt_path.as_os_str().to_os_string();
+    path.push(format!(".{stream}.log"));
+    PathBuf::from(path)
+}
+
+fn run_helper_command(
+    command: &mut Command,
+    action: &str,
+    receipt_path: &Path,
+    timeout: Duration,
+) -> io::Result<HelperExecution> {
+    let stdout_path = helper_output_path(receipt_path, "stdout");
+    let stderr_path = helper_output_path(receipt_path, "stderr");
+    let stdout = fs::File::create(&stdout_path)?;
+    let stderr = fs::File::create(&stderr_path)?;
+    command.stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
+    let mut child = command.spawn()?;
+    let started = Instant::now();
+    let status = loop {
+        let failure = match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Ok(None) => io::Error::new(io::ErrorKind::TimedOut, "timed out"),
+            Err(error) => error,
+        };
+        let context = format!(
+            "Windows TUN helper {action} {failure} (stdout={}, stderr={})",
+            stdout_path.display(),
+            stderr_path.display()
+        );
+        if let Err(cleanup) = terminate_helper(&mut child) {
+            return Err(io::Error::new(cleanup.kind(), format!("{context}; cleanup failed: {cleanup}")));
+        }
+        return Err(io::Error::new(failure.kind(), context));
+    };
+    Ok(HelperExecution { status, stdout_path, stderr_path })
+}
+
+fn terminate_helper(child: &mut std::process::Child) -> io::Result<()> {
+    if let Err(error) = child.kill() {
+        // An exit between the last poll and termination is harmless.
+        if child.try_wait()?.is_none() {
+            return Err(error);
+        }
+        return Ok(());
+    }
+    let started = Instant::now();
+    while child.try_wait()?.is_none() {
+        if started.elapsed() >= Duration::from_secs(5) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "helper did not exit after termination"));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
+
 impl TxnJournal {
     fn alloc_seq(&mut self) -> u64 {
         let seq = self.next_seq;
@@ -726,6 +893,22 @@ impl TxnJournal {
         )
     }
 
+    // Keep the undo record until the helper confirms restoration. A failed
+    // update must remain recoverable on the next sync or during shutdown.
+    fn restore_routes(&mut self, idx: usize) -> io::Result<()> {
+        // Even a failed restore can partially remove the installed routes.
+        if let Some(routes) = self.per_tun_routes.get_mut(idx) {
+            routes.clear();
+        }
+        if let Some(Some(op)) = self.per_tun_route_ops.get(idx) {
+            self.restore_one(op)?;
+            if let Some(slot) = self.per_tun_route_ops.get_mut(idx) {
+                *slot = None;
+            }
+        }
+        Ok(())
+    }
+
     fn apply_routes(
         &mut self,
         tun_idx: usize,
@@ -747,9 +930,6 @@ impl TxnJournal {
                 receipt_path: receipt_path.clone(),
             });
         }
-        if let Some(route_slot) = self.per_tun_routes.get_mut(tun_idx) {
-            *route_slot = routes.to_vec();
-        }
         self.run_helper(
             created,
             HelperInvocation {
@@ -760,7 +940,11 @@ impl TxnJournal {
                 allow_missing_adapter: false,
                 extra_args: &["-RoutesJson", &routes_json],
             },
-        )
+        )?;
+        if let Some(route_slot) = self.per_tun_routes.get_mut(tun_idx) {
+            *route_slot = routes.to_vec();
+        }
+        Ok(())
     }
 
     fn apply_dns(&mut self, created: &CreationReceipt, servers: &[String]) -> io::Result<()> {
@@ -833,8 +1017,6 @@ impl TxnJournal {
         let guid_str = created.guid.to_string();
         let mut cmd = Command::new(POWERSHELL_EXE);
         cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .arg("-NoLogo")
             .arg("-NoProfile")
             .arg("-ExecutionPolicy")
@@ -864,32 +1046,23 @@ impl TxnJournal {
         }
         cmd.args(extra_args);
 
-        let mut child = cmd.spawn()?;
-        let deadline = Instant::now() + HELPER_TIMEOUT;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("Windows TUN helper {action} timed out"),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        };
+        let execution = run_helper_command(&mut cmd, action, receipt_path, HELPER_TIMEOUT)?;
+        let status = execution.status;
         let receipt_ok = fs::read_to_string(receipt_path)
             .ok()
             .and_then(|text| json_top_level_bool(&text, "success"))
             == Some(true);
         if !status.success() || !receipt_ok {
             return Err(io::Error::other(format!(
-                "Windows TUN helper {action} failed (exit={:?}, receipt_ok={receipt_ok})",
-                status.code()
+                "Windows TUN helper {action} failed (exit={:?}, receipt_ok={receipt_ok}, stdout={}, stderr={})",
+                status.code(),
+                execution.stdout_path.display(),
+                execution.stderr_path.display()
             )));
         }
+        // Logs are diagnostic only; cleanup failure must not roll back a successful mutation.
+        let _ = fs::remove_file(execution.stdout_path);
+        let _ = fs::remove_file(execution.stderr_path);
         Ok(())
     }
 }
@@ -954,6 +1127,62 @@ fn random_v4_guid() -> io::Result<AdapterGuid> {
         bytes[0] = 1;
     }
     Ok(AdapterGuid(bytes))
+}
+
+#[cfg(test)]
+mod helper_process_tests {
+    use super::*;
+
+    #[test]
+    fn helper_timeout_reaps_the_process_and_preserves_diagnostics() {
+        let root = std::env::temp_dir().join(format!("weneed-helper-timeout-{}", std::process::id()));
+        fs::create_dir(&root).expect("create helper timeout directory");
+        let receipt = root.join("receipt.json");
+        let mut command = Command::new(POWERSHELL_EXE);
+        command.args(["-NoLogo", "-NoProfile", "-Command", "Start-Sleep -Seconds 60"]);
+        let Err(error) = run_helper_command(&mut command, "timeout-test", &receipt, Duration::ZERO) else {
+            panic!("helper unexpectedly completed before timeout");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(error.to_string().contains("timeout-test timed out"), "{error}");
+        assert!(!error.to_string().contains("cleanup failed"), "{error}");
+        drop(command);
+        for stream in ["stdout", "stderr"] {
+            fs::remove_file(helper_output_path(&receipt, stream)).expect("remove helper diagnostics");
+        }
+        fs::remove_dir(&root).expect("remove helper timeout directory");
+    }
+
+    #[test]
+    fn large_helper_output_does_not_deadlock_wait() {
+        let root = std::env::temp_dir().join(format!(
+            "weneed-helper-output-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create helper output test directory");
+        let receipt_path = root.join("receipt.json");
+        let mut command = Command::new(POWERSHELL_EXE);
+        command.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-Command",
+            "$payload = 'x' * 262144; [Console]::Out.Write($payload); [Console]::Error.Write($payload)",
+        ]);
+        let execution = run_helper_command(
+            &mut command,
+            "large-output-test",
+            &receipt_path,
+            Duration::from_secs(10),
+        )
+        .expect("large helper output must not block process exit");
+        assert!(execution.status.success());
+        for path in [&execution.stdout_path, &execution.stderr_path] {
+            let length = fs::metadata(path).expect("read helper output metadata").len();
+            assert!(length >= 262_144, "incomplete helper output in {path:?}: {length}");
+            fs::remove_file(path).expect("remove helper output test log");
+        }
+        fs::remove_dir(&root).expect("remove helper output test directory");
+    }
 }
 
 #[cfg(test)]

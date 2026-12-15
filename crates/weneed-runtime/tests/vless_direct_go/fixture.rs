@@ -928,7 +928,7 @@ impl ConfigDrivenTcpDialer for LocalTargetDialer {
     }
 }
 enum RustOwner {
-    Core(CoreInstance),
+    Core(Box<CoreInstance>),
     H2Api(Box<ConfigDrivenRealityH2Runtime>),
     SyncRawApi,
 }
@@ -1509,7 +1509,7 @@ fn run_case(directory: &Path) -> Result<Value, String> {
             } else {
                 server_address
             };
-            (RustOwner::Core(core), None, Some(listener))
+            (RustOwner::Core(Box::new(core)), None, Some(listener))
         };
     let app_capture = Arc::new(Mutex::new(Capture {
         first_flight_receiver: first_flight.clone(),

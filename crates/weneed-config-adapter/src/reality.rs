@@ -3,13 +3,11 @@
 
 use std::{fmt, time::Duration};
 
-use serde_json::Value;
 use weneed_routing_core::DnsResolverId;
 use zeroize::Zeroizing;
 
-use crate::fingerprint::parse_native_browser_fingerprint;
-use crate::json::{JsonObject, field_path};
-use crate::{ConfigError, ConfigErrorKind};
+use crate::json::field_path;
+use crate::{BrowserFingerprint, ConfigError, ConfigErrorKind};
 
 const X25519_KEY_LEN: usize = 32;
 const MLDSA65_VERIFY_LEN: usize = 1_952;
@@ -272,12 +270,6 @@ impl RealityServerPlan {
     }
 
     #[must_use]
-    pub(crate) fn with_target(mut self, target: RealityTargetPlan) -> Self {
-        self.target = target;
-        self
-    }
-
-    #[must_use]
     pub const fn with_proxy_protocol(mut self, proxy_protocol: u8) -> Self {
         self.proxy_protocol = proxy_protocol;
         self
@@ -397,25 +389,33 @@ pub enum RealityPlan {
     Server(RealityServerPlan),
 }
 
-pub(crate) fn parse_reality_value(value: Value, path: String) -> Result<RealityPlan, ConfigError> {
-    parse_reality_object(JsonObject::from_value(value, path)?)
+pub(crate) struct NativeRealityServer {
+    pub source_path: String,
+    pub target: RealityTargetPlan,
+    pub proxy_protocol: u64,
+    pub server_names: Vec<String>,
+    pub private_key: Zeroizing<String>,
+    pub minimum_client_version: String,
+    pub maximum_client_version: String,
+    pub maximum_time_difference_ms: u64,
+    pub short_ids: Vec<String>,
+    pub mldsa65_seed: Zeroizing<String>,
+}
+
+pub(crate) struct NativeRealityClient {
+    pub source_path: String,
+    pub fingerprint: Option<BrowserFingerprint>,
+    pub server_name: String,
+    pub public_key: String,
+    pub short_id: Option<String>,
+    pub mldsa65_verify: Option<String>,
+    pub spider_x: Option<String>,
 }
 
 #[derive(Default)]
-struct LimitFallback {
-    after_bytes: u64,
-    bytes_per_sec: u64,
-    burst_bytes_per_sec: u64,
-}
-
 struct RawReality {
     source_path: String,
-    master_key_log: String,
-    show: bool,
-    target: Option<LocatedValue>,
-    dest: Option<LocatedValue>,
-    target_type: String,
-    xver: u64,
+    proxy_protocol: u64,
     server_names: Vec<String>,
     private_key: Zeroizing<String>,
     min_client_ver: String,
@@ -423,73 +423,25 @@ struct RawReality {
     max_time_diff: u64,
     short_ids: Vec<String>,
     mldsa65_seed: Zeroizing<String>,
-    limit_fallback_upload: LimitFallback,
-    limit_fallback_download: LimitFallback,
-    fingerprint: String,
     server_name: String,
-    password: String,
     public_key: String,
     short_id: String,
     mldsa65_verify: String,
     spider_x: String,
 }
 
-struct LocatedValue {
-    path: String,
-    value: Value,
-}
-
-fn parse_reality_object(mut object: JsonObject) -> Result<RealityPlan, ConfigError> {
-    let source_path = object.path().to_owned();
-    let raw = RawReality {
-        source_path,
-        master_key_log: take_string_or_empty(&mut object, "masterKeyLog")?,
-        show: take_bool_or_false(&mut object, "show")?,
-        target: take_optional_value(&mut object, "target")?,
-        dest: take_optional_value(&mut object, "dest")?,
-        target_type: take_string_or_empty(&mut object, "type")?,
-        xver: take_u64_or_zero(&mut object, "xver")?,
-        server_names: take_string_array_or_empty(&mut object, "serverNames")?,
-        private_key: Zeroizing::new(take_string_or_empty(&mut object, "privateKey")?),
-        min_client_ver: take_string_or_empty(&mut object, "minClientVer")?,
-        max_client_ver: take_string_or_empty(&mut object, "maxClientVer")?,
-        max_time_diff: take_u64_or_zero(&mut object, "maxTimeDiff")?,
-        short_ids: take_string_array_or_empty(&mut object, "shortIds")?,
-        mldsa65_seed: Zeroizing::new(take_string_or_empty(&mut object, "mldsa65Seed")?),
-        limit_fallback_upload: take_limit_fallback(&mut object, "limitFallbackUpload")?,
-        limit_fallback_download: take_limit_fallback(&mut object, "limitFallbackDownload")?,
-        fingerprint: take_string_or_empty(&mut object, "fingerprint")?,
-        server_name: take_string_or_empty(&mut object, "serverName")?,
-        password: take_string_or_empty(&mut object, "password")?,
-        public_key: take_string_or_empty(&mut object, "publicKey")?,
-        short_id: take_string_or_empty(&mut object, "shortId")?,
-        mldsa65_verify: take_string_or_empty(&mut object, "mldsa65Verify")?,
-        spider_x: take_string_or_empty(&mut object, "spiderX")?,
-    };
-    object.finish()?;
-
-    if raw.target.is_some() || raw.dest.is_some() {
-        validate_server(raw)
-    } else {
-        validate_client(raw)
-    }
-}
-
 #[allow(
     clippy::too_many_lines,
-    reason = "REALITY server validation checks role separation, key material, targets, and version constraints cohesively"
+    reason = "REALITY server validation checks key material, targets, and version constraints cohesively"
 )]
-fn validate_server(mut raw: RawReality) -> Result<RealityPlan, ConfigError> {
-    reject_common_unsupported(&raw)?;
-    reject_client_fields(&raw)?;
-
-    let proxy_protocol = u8::try_from(raw.xver)
+fn validate_server(
+    raw: RawReality,
+    target: RealityTargetPlan,
+) -> Result<RealityServerPlan, ConfigError> {
+    let proxy_protocol = u8::try_from(raw.proxy_protocol)
         .ok()
         .filter(|&v| v <= 2)
-        .ok_or_else(|| invalid_field(&raw.source_path, "xver", "xver must be 0, 1, or 2"))?;
-    if !raw.target_type.is_empty() && !raw.target_type.eq_ignore_ascii_case("tcp") {
-        return Err(unsupported_field(&raw.source_path, "type"));
-    }
+        .ok_or_else(|| invalid_field(&raw.source_path, "proxyProtocol", "proxyProtocol must be 0, 1, or 2"))?;
     if raw.server_names.is_empty() {
         return Err(missing_field(&raw.source_path, "serverNames"));
     }
@@ -503,23 +455,6 @@ fn validate_server(mut raw: RawReality) -> Result<RealityPlan, ConfigError> {
     if raw.private_key.is_empty() {
         return Err(missing_field(&raw.source_path, "privateKey"));
     }
-    reject_limit_fallback(
-        &raw.source_path,
-        "limitFallbackUpload",
-        &raw.limit_fallback_upload,
-    )?;
-    reject_limit_fallback(
-        &raw.source_path,
-        "limitFallbackDownload",
-        &raw.limit_fallback_download,
-    )?;
-
-    let target_value = raw
-        .target
-        .take()
-        .or(raw.dest.take())
-        .ok_or_else(|| missing_field(&raw.source_path, "target"))?;
-    let target = parse_target(target_value.value, &target_value.path)?;
     let private_key = decode_secret_fixed_base64url::<X25519_KEY_LEN>(
         &raw.private_key,
         &field_path(&raw.source_path, "privateKey"),
@@ -568,7 +503,7 @@ fn validate_server(mut raw: RawReality) -> Result<RealityPlan, ConfigError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    Ok(RealityPlan::Server(RealityServerPlan {
+    Ok(RealityServerPlan {
         target,
         minimum_client_version,
         maximum_client_version,
@@ -590,7 +525,7 @@ fn validate_server(mut raw: RawReality) -> Result<RealityPlan, ConfigError> {
             domain_resolver_tag: None,
             key_log_file: None,
         }),
-    }))
+    })
 }
 
 fn decode_optional_mldsa65_seed(
@@ -603,39 +538,19 @@ fn decode_optional_mldsa65_seed(
     decode_secret_fixed_base64url(encoded_seed, &field_path(source_path, "mldsa65Seed")).map(Some)
 }
 
-fn validate_client(raw: RawReality) -> Result<RealityPlan, ConfigError> {
-    reject_common_unsupported(&raw)?;
-    reject_server_fields(&raw)?;
-
-    let fingerprint = if raw.fingerprint.is_empty() {
-        None
-    } else {
-        parse_native_browser_fingerprint(
-            &raw.fingerprint,
-            field_path(&raw.source_path, "fingerprint"),
-        )?
-    };
+fn validate_client(
+    raw: RawReality,
+    fingerprint: Option<BrowserFingerprint>,
+) -> Result<RealityClientPlan, ConfigError> {
     if raw.server_name.is_empty() {
         return Err(missing_field(&raw.source_path, "serverName"));
     }
-    let effective_public_key = if raw.password.is_empty() {
-        &raw.public_key
-    } else {
-        &raw.password
-    };
-    if effective_public_key.is_empty() {
-        return Err(missing_field(&raw.source_path, "password"));
+    if raw.public_key.is_empty() {
+        return Err(missing_field(&raw.source_path, "publicKey"));
     }
     let public_key = decode_fixed_base64url::<X25519_KEY_LEN>(
-        effective_public_key,
-        &field_path(
-            &raw.source_path,
-            if raw.password.is_empty() {
-                "publicKey"
-            } else {
-                "password"
-            },
-        ),
+        &raw.public_key,
+        &field_path(&raw.source_path, "publicKey"),
     )?;
     let short_id = decode_short_id(&raw.short_id, &field_path(&raw.source_path, "shortId"))?;
     let mldsa65_verify = if raw.mldsa65_verify.is_empty() {
@@ -662,7 +577,7 @@ fn validate_client(raw: RawReality) -> Result<RealityPlan, ConfigError> {
         ));
     };
 
-    Ok(RealityPlan::Client(RealityClientPlan {
+    Ok(RealityClientPlan {
         fingerprint,
         disable_pq_key_exchange: false,
         server_name: raw.server_name,
@@ -674,83 +589,71 @@ fn validate_client(raw: RawReality) -> Result<RealityPlan, ConfigError> {
         client_version: None,
         ktls: crate::tls::KtlsPlan::default(),
         key_log_file: None,
-    }))
+    })
 }
 
-fn reject_common_unsupported(raw: &RawReality) -> Result<(), ConfigError> {
-    if !raw.master_key_log.is_empty() {
-        return Err(unsupported_field(&raw.source_path, "masterKeyLog"));
-    }
-    if raw.show {
-        return Err(unsupported_field(&raw.source_path, "show"));
-    }
-    Ok(())
-}
-
-fn reject_client_fields(raw: &RawReality) -> Result<(), ConfigError> {
-    for (field, is_effective) in [
-        ("fingerprint", !raw.fingerprint.is_empty()),
-        ("serverName", !raw.server_name.is_empty()),
-        ("password", !raw.password.is_empty()),
-        ("publicKey", !raw.public_key.is_empty()),
-        ("shortId", !raw.short_id.is_empty()),
-        ("mldsa65Verify", !raw.mldsa65_verify.is_empty()),
-        ("spiderX", !raw.spider_x.is_empty()),
-    ] {
-        if is_effective {
-            return Err(unsupported_field(&raw.source_path, field));
-        }
-    }
-    Ok(())
-}
-
-fn reject_server_fields(raw: &RawReality) -> Result<(), ConfigError> {
-    for (field, is_effective) in [
-        ("type", !raw.target_type.is_empty()),
-        ("xver", raw.xver != 0),
-        ("serverNames", !raw.server_names.is_empty()),
-        ("privateKey", !raw.private_key.is_empty()),
-        ("minClientVer", !raw.min_client_ver.is_empty()),
-        ("maxClientVer", !raw.max_client_ver.is_empty()),
-        ("maxTimeDiff", raw.max_time_diff != 0),
-        ("shortIds", !raw.short_ids.is_empty()),
-        ("mldsa65Seed", !raw.mldsa65_seed.is_empty()),
-    ] {
-        if is_effective {
-            return Err(unsupported_field(&raw.source_path, field));
-        }
-    }
-    reject_limit_fallback(
-        &raw.source_path,
-        "limitFallbackUpload",
-        &raw.limit_fallback_upload,
-    )?;
-    reject_limit_fallback(
-        &raw.source_path,
-        "limitFallbackDownload",
-        &raw.limit_fallback_download,
+pub(crate) fn validate_native_server(
+    input: NativeRealityServer,
+) -> Result<RealityServerPlan, ConfigError> {
+    let NativeRealityServer {
+        source_path,
+        target,
+        proxy_protocol,
+        server_names,
+        private_key,
+        minimum_client_version,
+        maximum_client_version,
+        maximum_time_difference_ms,
+        short_ids,
+        mldsa65_seed,
+    } = input;
+    validate_server(
+        RawReality {
+            source_path,
+            proxy_protocol,
+            server_names,
+            private_key,
+            min_client_ver: minimum_client_version,
+            max_client_ver: maximum_client_version,
+            max_time_diff: maximum_time_difference_ms,
+            short_ids,
+            mldsa65_seed,
+            ..RawReality::default()
+        },
+        target,
     )
 }
 
-fn parse_target(value: Value, path: &str) -> Result<RealityTargetPlan, ConfigError> {
-    let source = match value {
-        Value::String(value) => value,
-        Value::Number(value) => value
-            .as_u64()
-            .and_then(|value| u16::try_from(value).ok())
-            .map(|value| value.to_string())
-            .ok_or_else(|| {
-                ConfigError::new(path, ConfigErrorKind::IntegerOutOfRange { target: "u16" })
-            })?,
-        _ => {
-            return Err(ConfigError::new(
-                path,
-                ConfigErrorKind::WrongType {
-                    expected: "string or unsigned 16-bit integer",
-                },
-            ));
-        }
-    };
+pub(crate) fn validate_native_client(
+    input: NativeRealityClient,
+) -> Result<RealityClientPlan, ConfigError> {
+    let NativeRealityClient {
+        source_path,
+        fingerprint,
+        server_name,
+        public_key,
+        short_id,
+        mldsa65_verify,
+        spider_x,
+    } = input;
+    validate_client(
+        RawReality {
+            source_path,
+            server_name,
+            public_key,
+            short_id: short_id.unwrap_or_default(),
+            mldsa65_verify: mldsa65_verify.unwrap_or_default(),
+            spider_x: spider_x.unwrap_or_default(),
+            ..RawReality::default()
+        },
+        fingerprint,
+    )
+}
+
+pub(crate) fn parse_reality_target(
+    source: &str,
+    path: &str,
+) -> Result<RealityTargetPlan, ConfigError> {
     if source.starts_with(['@', '/']) {
         return Err(ConfigError::new(
             path,
@@ -961,142 +864,10 @@ const fn hex_value(value: u8) -> Option<u8> {
     }
 }
 
-fn take_optional_value(
-    object: &mut JsonObject,
-    field: &str,
-) -> Result<Option<LocatedValue>, ConfigError> {
-    let path = object.field_path(field);
-    Ok(object
-        .take(field)?
-        .filter(|value| !value.is_null())
-        .map(|value| LocatedValue { path, value }))
-}
-
-fn take_string_or_empty(object: &mut JsonObject, field: &str) -> Result<String, ConfigError> {
-    let path = object.field_path(field);
-    match object.take(field)? {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(value)) => Ok(value),
-        Some(_) => Err(ConfigError::new(
-            path,
-            ConfigErrorKind::WrongType { expected: "string" },
-        )),
-    }
-}
-
-fn take_bool_or_false(object: &mut JsonObject, field: &str) -> Result<bool, ConfigError> {
-    let path = object.field_path(field);
-    match object.take(field)? {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(value)) => Ok(value),
-        Some(_) => Err(ConfigError::new(
-            path,
-            ConfigErrorKind::WrongType {
-                expected: "boolean",
-            },
-        )),
-    }
-}
-
-fn take_u64_or_zero(object: &mut JsonObject, field: &str) -> Result<u64, ConfigError> {
-    let path = object.field_path(field);
-    match object.take(field)? {
-        None | Some(Value::Null) => Ok(0),
-        Some(Value::Number(value)) => value.as_u64().ok_or_else(|| {
-            ConfigError::new(path, ConfigErrorKind::IntegerOutOfRange { target: "u64" })
-        }),
-        Some(_) => Err(ConfigError::new(
-            path,
-            ConfigErrorKind::WrongType {
-                expected: "unsigned integer",
-            },
-        )),
-    }
-}
-
-fn take_string_array_or_empty(
-    object: &mut JsonObject,
-    field: &str,
-) -> Result<Vec<String>, ConfigError> {
-    let path = object.field_path(field);
-    let Some(value) = object.take(field)? else {
-        return Ok(Vec::new());
-    };
-    let Value::Array(values) = value else {
-        if value.is_null() {
-            return Ok(Vec::new());
-        }
-        return Err(ConfigError::new(
-            path,
-            ConfigErrorKind::WrongType { expected: "array" },
-        ));
-    };
-    values
-        .into_iter()
-        .enumerate()
-        .map(|(index, value)| match value {
-            Value::String(value) => Ok(value),
-            _ => Err(ConfigError::new(
-                format!("{path}[{index}]"),
-                ConfigErrorKind::WrongType { expected: "string" },
-            )),
-        })
-        .collect()
-}
-
-fn take_limit_fallback(object: &mut JsonObject, field: &str) -> Result<LimitFallback, ConfigError> {
-    let path = object.field_path(field);
-    let Some(value) = object.take(field)? else {
-        return Ok(LimitFallback::default());
-    };
-    if value.is_null() {
-        return Ok(LimitFallback::default());
-    }
-    let mut nested = JsonObject::from_value(value, path)?;
-    let limit = LimitFallback {
-        after_bytes: take_u64_or_zero(&mut nested, "afterBytes")?,
-        bytes_per_sec: take_u64_or_zero(&mut nested, "bytesPerSec")?,
-        burst_bytes_per_sec: take_u64_or_zero(&mut nested, "burstBytesPerSec")?,
-    };
-    nested.finish()?;
-    Ok(limit)
-}
-
-fn reject_limit_fallback(
-    parent: &str,
-    field: &str,
-    limit: &LimitFallback,
-) -> Result<(), ConfigError> {
-    for (nested, is_effective) in [
-        ("afterBytes", limit.after_bytes != 0),
-        ("bytesPerSec", limit.bytes_per_sec != 0),
-        ("burstBytesPerSec", limit.burst_bytes_per_sec != 0),
-    ] {
-        if is_effective {
-            return Err(ConfigError::new(
-                field_path(&field_path(parent, field), nested),
-                ConfigErrorKind::UnsupportedField {
-                    field: nested.to_owned(),
-                },
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn missing_field(parent: &str, field: &str) -> ConfigError {
     ConfigError::new(
         field_path(parent, field),
         ConfigErrorKind::MissingField {
-            field: field.to_owned(),
-        },
-    )
-}
-
-fn unsupported_field(parent: &str, field: &str) -> ConfigError {
-    ConfigError::new(
-        field_path(parent, field),
-        ConfigErrorKind::UnsupportedField {
             field: field.to_owned(),
         },
     )
@@ -1117,27 +888,39 @@ mod tests {
     const ZERO_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const ONE_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
 
-    fn parse_reality_doc(input: &str) -> Result<RealityPlan, ConfigError> {
-        let value: Value = serde_json::from_str(input).unwrap();
-        parse_reality_value(value, "$".to_owned())
+    fn server_input() -> NativeRealityServer {
+        NativeRealityServer {
+            source_path: "$".to_owned(),
+            target: RealityTargetPlan::Tcp {
+                host: "origin.example".to_owned(),
+                port: 443,
+            },
+            proxy_protocol: 0,
+            server_names: vec!["origin.example".to_owned()],
+            private_key: Zeroizing::new(ZERO_KEY.to_owned()),
+            minimum_client_version: String::new(),
+            maximum_client_version: String::new(),
+            maximum_time_difference_ms: 0,
+            short_ids: vec![String::new()],
+            mldsa65_seed: Zeroizing::new(String::new()),
+        }
+    }
+
+    fn client_input() -> NativeRealityClient {
+        NativeRealityClient {
+            source_path: "$".to_owned(),
+            fingerprint: Some(RealityFingerprint::Chrome133),
+            server_name: "example.com".to_owned(),
+            public_key: ZERO_KEY.to_owned(),
+            short_id: Some("01aB".to_owned()),
+            mldsa65_verify: None,
+            spider_x: Some("/".to_owned()),
+        }
     }
 
     #[test]
-    fn parses_client_aliases_and_redacts_no_secrets() {
-        let plan = parse_reality_doc(&format!(
-            r#"{{
-                "fingerprint":"chrome",
-                "serverName":"example.com",
-                "publicKey":"ignored",
-                "password":"{ZERO_KEY}",
-                "shortId":"01aB",
-                "spiderX":"/"
-            }}"#
-        ))
-        .unwrap();
-        let RealityPlan::Client(plan) = plan else {
-            panic!("expected client plan");
-        };
+    fn native_client_plan_redacts_secret_material() {
+        let plan = validate_native_client(client_input()).unwrap();
         assert_eq!(plan.fingerprint(), Some(RealityFingerprint::Chrome133));
         assert_eq!(plan.server_name(), "example.com");
         assert_eq!(plan.public_key(), &[0; X25519_KEY_LEN]);
@@ -1150,129 +933,66 @@ mod tests {
     }
 
     #[test]
-    fn parses_server_target_versions_and_short_ids() {
-        let plan = parse_reality_doc(&format!(
-            r#"{{
-                "target":"origin.example:443",
-                "serverNames":["origin.example"],
-                "privateKey":"{ZERO_KEY}",
-                "minClientVer":"26.6.27",
-                "maxClientVer":"26.6.30",
-                "maxTimeDiff":60,
-                "shortIds":["","0102"]
-            }}"#
-        ))
-        .unwrap();
-        let RealityPlan::Server(plan) = plan else {
-            panic!("expected server plan");
-        };
+    fn native_server_plan_preserves_target_versions_and_short_ids() {
+        let mut input = server_input();
+        input.minimum_client_version = "26.6.27".to_owned();
+        input.maximum_client_version = "26.6.30".to_owned();
+        input.maximum_time_difference_ms = 60;
+        input.short_ids = vec![String::new(), "0102".to_owned()];
+        let plan = validate_native_server(input).unwrap();
         assert_eq!(
             plan.target(),
             &RealityTargetPlan::Tcp {
                 host: "origin.example".to_owned(),
-                port: 443
+                port: 443,
             }
         );
         assert_eq!(plan.minimum_client_version(), Some([26, 6, 27]));
         assert_eq!(plan.maximum_client_version(), Some([26, 6, 30]));
-        assert_eq!(
-            plan.maximum_time_difference(),
-            Some(Duration::from_millis(60))
-        );
+        assert_eq!(plan.maximum_time_difference(), Some(Duration::from_millis(60)));
         assert_eq!(plan.short_ids(), &[[0; 8], [1, 2, 0, 0, 0, 0, 0, 0]]);
-        assert!(format!("{plan:?}").contains("[redacted]"));
-        assert!(!format!("{plan:?}").contains(ZERO_KEY));
-        assert!(!format!("{plan:?}").contains("short_ids: [["));
+        let debug = format!("{plan:?}");
+        assert!(debug.contains("[redacted]"));
+        assert!(!debug.contains(ZERO_KEY));
+        assert!(!debug.contains("short_ids: [["));
     }
 
     #[test]
     fn parses_bracketed_ipv6_server_target() {
-        let plan = parse_reality_doc(&format!(
-            r#"{{
-                "target":"[2001:db8::1]:443",
-                "serverNames":["origin.example"],
-                "privateKey":"{ZERO_KEY}",
-                "shortIds":[""]
-            }}"#
-        ))
-        .unwrap();
-        let RealityPlan::Server(plan) = plan else {
-            panic!("expected server plan");
-        };
+        let mut input = server_input();
+        input.target = parse_reality_target("[2001:db8::1]:443", "$.dest").unwrap();
+        let plan = validate_native_server(input).unwrap();
         assert_eq!(
             plan.target(),
             &RealityTargetPlan::Tcp {
                 host: "2001:db8::1".to_owned(),
-                port: 443
+                port: 443,
             }
         );
     }
 
     #[test]
-    fn reports_dest_validation_at_the_dest_field() {
-        let error = parse_reality_doc(&format!(
-            r#"{{
-                "dest":{{}},
-                "serverNames":["origin.example"],
-                "privateKey":"{ZERO_KEY}",
-                "shortIds":[""]
-            }}"#
-        ))
-        .unwrap_err();
+    fn reports_target_syntax_at_the_dest_field() {
+        let error = parse_reality_target("not-an-authority", "$.dest").unwrap_err();
         assert_eq!(error.path(), "$.dest");
-        assert!(matches!(error.kind(), ConfigErrorKind::WrongType { .. }));
-    }
-
-    #[test]
-    fn reports_unsupported_target_type_at_the_type_field() {
-        let error = parse_reality_doc(&format!(
-            r#"{{
-                "target":"origin.example:443",
-                "type":"unix",
-                "serverNames":["origin.example"],
-                "privateKey":"{ZERO_KEY}",
-                "shortIds":[""]
-            }}"#
-        ))
-        .unwrap_err();
-        assert_eq!(error.path(), "$.type");
-        assert!(matches!(
-            error.kind(),
-            ConfigErrorKind::UnsupportedField { field } if field == "type"
-        ));
+        assert!(matches!(error.kind(), ConfigErrorKind::InvalidValue { .. }));
     }
 
     #[test]
     fn rejects_inverted_version_range() {
-        let error = parse_reality_doc(&format!(
-            r#"{{
-                "target":443,
-                "serverNames":["origin.example"],
-                "privateKey":"{ZERO_KEY}",
-                "minClientVer":"26.6.30",
-                "maxClientVer":"26.6.27",
-                "shortIds":[""]
-            }}"#
-        ))
-        .unwrap_err();
+        let mut input = server_input();
+        input.minimum_client_version = "26.6.30".to_owned();
+        input.maximum_client_version = "26.6.27".to_owned();
+        let error = validate_native_server(input).unwrap_err();
         assert_eq!(error.path(), "$.maxClientVer");
         assert!(matches!(error.kind(), ConfigErrorKind::InvalidValue { .. }));
     }
 
     #[test]
     fn accepts_exact_length_server_mldsa_seed() {
-        let RealityPlan::Server(plan) = parse_reality_doc(&format!(
-            r#"{{
-                "target":"origin.example:443",
-                "serverNames":["origin.example"],
-                "privateKey":"{ZERO_KEY}",
-                "shortIds":[""],
-                "mldsa65Seed":"{ONE_KEY}"
-            }}"#
-        ))
-        .unwrap() else {
-            panic!("expected server plan");
-        };
+        let mut input = server_input();
+        input.mldsa65_seed = Zeroizing::new(ONE_KEY.to_owned());
+        let plan = validate_native_server(input).unwrap();
         let debug = format!("{plan:?}");
         assert!(debug.contains("mldsa65_seed: true"));
         assert!(!debug.contains(ONE_KEY));
@@ -1280,32 +1000,18 @@ mod tests {
 
     #[test]
     fn rejects_server_mldsa_seed_identical_to_private_key_encoding() {
-        let error = parse_reality_doc(&format!(
-            r#"{{
-                "target":"origin.example:443",
-                "serverNames":["origin.example"],
-                "privateKey":"{ZERO_KEY}",
-                "shortIds":[""],
-                "mldsa65Seed":"{ZERO_KEY}"
-            }}"#
-        ))
-        .unwrap_err();
+        let mut input = server_input();
+        input.mldsa65_seed = Zeroizing::new(ZERO_KEY.to_owned());
+        let error = validate_native_server(input).unwrap_err();
         assert_eq!(error.path(), "$.mldsa65Seed");
         assert!(matches!(error.kind(), ConfigErrorKind::InvalidValue { .. }));
     }
 
     #[test]
     fn rejects_wrong_length_server_mldsa_seed() {
-        let error = parse_reality_doc(&format!(
-            r#"{{
-                "target":"origin.example:443",
-                "serverNames":["origin.example"],
-                "privateKey":"{ZERO_KEY}",
-                "shortIds":[""],
-                "mldsa65Seed":"AQE"
-            }}"#
-        ))
-        .unwrap_err();
+        let mut input = server_input();
+        input.mldsa65_seed = Zeroizing::new("AQE".to_owned());
+        let error = validate_native_server(input).unwrap_err();
         assert_eq!(error.path(), "$.mldsa65Seed");
         assert!(matches!(error.kind(), ConfigErrorKind::InvalidValue { .. }));
     }
@@ -1313,16 +1019,9 @@ mod tests {
     #[test]
     fn server_mldsa_seed_errors_are_redacted() {
         let secret = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ*";
-        let error = parse_reality_doc(&format!(
-            r#"{{
-                "target":"origin.example:443",
-                "serverNames":["origin.example"],
-                "privateKey":"{ZERO_KEY}",
-                "shortIds":[""],
-                "mldsa65Seed":"{secret}"
-            }}"#
-        ))
-        .unwrap_err();
+        let mut input = server_input();
+        input.mldsa65_seed = Zeroizing::new(secret.to_owned());
+        let error = validate_native_server(input).unwrap_err();
         assert_eq!(error.path(), "$.mldsa65Seed");
         assert!(matches!(error.kind(), ConfigErrorKind::InvalidValue { .. }));
         assert!(!format!("{error}").contains(secret));
@@ -1332,33 +1031,10 @@ mod tests {
     #[test]
     fn accepts_exact_length_mldsa_client_verifier() {
         let encoded = "A".repeat((MLDSA65_VERIFY_LEN / 3) * 4 + 3);
-        let plan = parse_reality_doc(&format!(
-            r#"{{
-                "serverName":"example.com",
-                "password":"{ZERO_KEY}",
-                "shortId":"",
-                "mldsa65Verify":"{encoded}"
-            }}"#
-        ))
-        .unwrap();
-        let RealityPlan::Client(plan) = plan else {
-            panic!("expected client plan");
-        };
+        let mut input = client_input();
+        input.short_id = Some(String::new());
+        input.mldsa65_verify = Some(encoded);
+        let plan = validate_native_client(input).unwrap();
         assert_eq!(plan.mldsa65_verify().map(<[u8]>::len), Some(1_952));
-    }
-
-    #[test]
-    fn rejects_effective_fields_from_the_other_role() {
-        let error = parse_reality_doc(&format!(
-            r#"{{
-                "target":"origin.example:443",
-                "serverNames":["origin.example"],
-                "privateKey":"{ZERO_KEY}",
-                "shortIds":[""],
-                "serverName":"wrong-role.example"
-            }}"#
-        ))
-        .unwrap_err();
-        assert_eq!(error.path(), "$.serverName");
     }
 }

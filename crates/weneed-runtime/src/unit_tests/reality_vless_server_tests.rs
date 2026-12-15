@@ -879,16 +879,7 @@ fn reality_server_cancellation_stops_before_start_and_during_handshake_lookup() 
             .set(prepared.control())
             .expect("store core control");
         assert_no_resolver_socket(&probe, &calls);
-        if !cancel_during_lookup {
-            cancellation
-                .get()
-                .expect("core control present")
-                .request_shutdown();
-            let error = prepared.start().unwrap_err();
-            assert_eq!(error.failure(), crate::CoreStartFailure::Cancelled);
-            assert_eq!(error.report().cleanup_failures(), []);
-            assert_no_resolver_socket(&probe, &calls);
-        } else {
+        if cancel_during_lookup {
             let core = prepared
                 .start()
                 .expect("start REALITY core before handshake lookup cancellation");
@@ -900,6 +891,15 @@ fn reality_server_cancellation_stops_before_start_and_during_handshake_lookup() 
                 .shutdown()
                 .expect("shutdown after mid-lookup cancellation");
             assert!(report.cleanup_failures().is_empty(), "{report:?}");
+        } else {
+            cancellation
+                .get()
+                .expect("core control present")
+                .request_shutdown();
+            let error = prepared.start().unwrap_err();
+            assert_eq!(error.failure(), crate::CoreStartFailure::Cancelled);
+            assert_eq!(error.report().cleanup_failures(), []);
+            assert_no_resolver_socket(&probe, &calls);
         }
         drop(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("rebind port after cancel"));
     }

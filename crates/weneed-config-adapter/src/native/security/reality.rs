@@ -6,9 +6,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
+use zeroize::Zeroizing;
 
-use super::ech::{hostname, native_fingerprint_name, parse_key_log_file, parse_ktls};
+use super::ech::{hostname, parse_key_log_file, parse_ktls};
 use super::{Role, take_native_fingerprint};
 use super::super::dns::DnsReferences;
 use super::super::rules::{array_entries, string};
@@ -16,7 +17,10 @@ use super::super::{
     integer, invalid, optional_bool, optional_string, required, required_string, take_object,
 };
 use crate::json::JsonObject;
-use crate::reality::{decode_short_id, parse_reality_value};
+use crate::reality::{
+    NativeRealityClient, NativeRealityServer, decode_short_id, parse_reality_target,
+    validate_native_client, validate_native_server,
+};
 use crate::{BrowserFingerprint, ConfigError, ConfigWarning};
 
 const DEFAULT_NATIVE_REALITY_CLIENT_VERSION: [u8; 3] = [1, 8, 1];
@@ -69,18 +73,16 @@ pub(super) fn reality_with_default(
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<crate::RealityPlan, ConfigError> {
     let path = settings.path().to_owned();
-    let mut fields = Map::new();
     let mut client_version = None;
     let mut disable_pq_key_exchange = false;
     let mut require_pq_key_exchange = false;
-    let mut unix_target: Option<crate::RealityTargetPlan> = None;
     let mut fallback_limits = crate::RealityFallbackLimits::default();
     let mut server_detour: Option<(Box<str>, String)> = None;
     let mut server_domain_resolver: Option<(Box<str>, String)> = None;
     let is_unix_client = matches!(role, Role::Client(_, 0));
     let ktls = parse_ktls(&mut settings, has_detour, is_unix_client, warnings)?;
     let key_log_file = parse_key_log_file(&mut settings, directory, warnings)?;
-    match role {
+    let native = match role {
         Role::Server => {
             if settings.take_exact("clientVer").is_some() {
                 return Err(invalid(
@@ -105,17 +107,16 @@ pub(super) fn reality_with_default(
             let address_path = settings.field_path("dest");
             let dest = required_string(&mut settings, "dest")?;
             let is_unix_dest = looks_like_unix_or_fs_target(&dest);
-            if is_unix_dest {
+            let target = if is_unix_dest {
                 let is_abstract = super::super::server_plan::validate_outbound_unix_path(
                     &dest,
                     &address_path,
                     tun_platform,
                 )?;
-                unix_target = Some(crate::RealityTargetPlan::Unix {
+                crate::RealityTargetPlan::Unix {
                     path: dest.into_boxed_str(),
                     is_abstract,
-                });
-                fields.insert("dest".to_owned(), Value::String("127.0.0.1:443".to_owned()));
+                }
             } else {
                 if !dest.contains(':') {
                     return Err(invalid(
@@ -135,11 +136,11 @@ pub(super) fn reality_with_default(
                         "expected an explicit host:port, [IPv6]:port, or Unix socket path",
                     ));
                 }
-                fields.insert("dest".to_owned(), Value::String(normalized));
-            }
+                parse_reality_target(&normalized, &address_path)?
+            };
             let server_names_path = settings.field_path("serverNames");
             let mut seen = HashSet::new();
-            let names = array_entries(
+            let server_names = array_entries(
                 required(&mut settings, "serverNames")?,
                 &server_names_path,
                 |value, path| {
@@ -147,14 +148,11 @@ pub(super) fn reality_with_default(
                     if !seen.insert(name.clone()) {
                         return Err(invalid(path, "duplicate REALITY server name"));
                     }
-                    Ok(Value::String(name))
+                    Ok(name)
                 },
-            )?;
-            fields.insert("serverNames".to_owned(), Value::Array(names.into_vec()));
-            fields.insert(
-                "privateKey".to_owned(),
-                Value::String(required_string(&mut settings, "privateKey")?),
-            );
+            )?
+            .into_vec();
+            let private_key = Zeroizing::new(required_string(&mut settings, "privateKey")?);
             let short_ids_path = settings.field_path("shortIds");
             let mut ids = HashSet::new();
             let short_ids = array_entries(
@@ -174,24 +172,24 @@ pub(super) fn reality_with_default(
                             message: "REALITY accepts an all-zero short ID".into(),
                         });
                     }
-                    Ok(Value::String(text))
+                    Ok(text)
                 },
-            )?;
-            fields.insert("shortIds".to_owned(), Value::Array(short_ids.into_vec()));
+            )?
+            .into_vec();
+            let mut maximum_time_difference_ms = 0;
             if let Some(value) = settings.take_exact("maxTimeDiffSecs") {
                 let path = settings.field_path("maxTimeDiffSecs");
-                let millis = integer(&path, &value)?
+                maximum_time_difference_ms = integer(&path, &value)?
                     .checked_mul(1_000)
                     .ok_or_else(|| invalid(&path, "REALITY time tolerance is too large"))?;
-                fields.insert("maxTimeDiff".to_owned(), millis.into());
             }
+            let mut proxy_protocol = 0;
             if let Some(value) = settings.take_exact("proxyProtocol") {
                 let pp_path = settings.field_path("proxyProtocol");
-                let pp = integer(&pp_path, &value)?;
-                if pp > 2 {
+                proxy_protocol = integer(&pp_path, &value)?;
+                if proxy_protocol > 2 {
                     return Err(invalid(pp_path, "REALITY proxyProtocol must be 0, 1, or 2"));
                 }
-                fields.insert("xver".to_owned(), pp.into());
             }
             fallback_limits = parse_reality_fallback_limits(&mut settings)?;
             if let Some(detour) = optional_string(&mut settings, "detour")? {
@@ -223,14 +221,31 @@ pub(super) fn reality_with_default(
                 }
                 server_domain_resolver = Some((resolver.into_boxed_str(), resolver_path));
             }
-            for key in ["minClientVer", "maxClientVer"] {
-                if let Some(raw_ver) = optional_string(&mut settings, key)? {
-                    let field_path = settings.field_path(key);
-                    let _ = parse_strict_reality_version(&raw_ver, &field_path)?;
-                    fields.insert(key.to_owned(), raw_ver.into());
-                }
+            let mut minimum_client_version = String::new();
+            if let Some(raw) = optional_string(&mut settings, "minClientVer")? {
+                let _ = parse_strict_reality_version(&raw, &settings.field_path("minClientVer"))?;
+                minimum_client_version = raw;
             }
-            optional_nonempty(&mut settings, &mut fields, "mldsa65Seed")?;
+            let mut maximum_client_version = String::new();
+            if let Some(raw) = optional_string(&mut settings, "maxClientVer")? {
+                let _ = parse_strict_reality_version(&raw, &settings.field_path("maxClientVer"))?;
+                maximum_client_version = raw;
+            }
+            let mldsa65_seed = Zeroizing::new(
+                optional_nonempty(&mut settings, "mldsa65Seed")?.unwrap_or_default(),
+            );
+            NativeRealityRole::Server(NativeRealityServer {
+                source_path: path,
+                target,
+                proxy_protocol,
+                server_names,
+                private_key,
+                minimum_client_version,
+                maximum_client_version,
+                maximum_time_difference_ms,
+                short_ids,
+                mldsa65_seed,
+            })
         }
         Role::Client(_, _) => {
             for key in ["minClientVer", "maxClientVer"] {
@@ -254,17 +269,9 @@ pub(super) fn reality_with_default(
                 ));
             }
             let server_name = required_string(&mut settings, "serverName")?;
-            fields.insert(
-                "serverName".to_owned(),
-                hostname(&server_name, &settings.field_path("serverName"))?.into(),
-            );
-            fields.insert(
-                "publicKey".to_owned(),
-                required_string(&mut settings, "publicKey")?.into(),
-            );
-            if let Some(short_id) = optional_string(&mut settings, "shortId")? {
-                fields.insert("shortId".to_owned(), short_id.into());
-            }
+            let server_name = hostname(&server_name, &settings.field_path("serverName"))?;
+            let public_key = required_string(&mut settings, "publicKey")?;
+            let short_id = optional_string(&mut settings, "shortId")?;
             let parsed_ver = match optional_string(&mut settings, "clientVer")? {
                 Some(raw_ver) => {
                     parse_strict_reality_version(&raw_ver, &settings.field_path("clientVer"))?
@@ -272,49 +279,53 @@ pub(super) fn reality_with_default(
                 None => DEFAULT_NATIVE_REALITY_CLIENT_VERSION,
             };
             client_version = Some(parsed_ver);
-            optional_nonempty(&mut settings, &mut fields, "spiderX")?;
-            optional_nonempty(&mut settings, &mut fields, "mldsa65Verify")?;
-            disable_pq_key_exchange =
-                optional_bool(&mut settings, "disablePqKeyExchange")?.unwrap_or(false);
-            let fp = take_native_fingerprint(&mut settings, default_fingerprint)?;
-            if disable_pq_key_exchange && fp == Some(BrowserFingerprint::RandomizedStrongShare) {
+            let spider_x = optional_nonempty(&mut settings, "spiderX")?;
+            let mldsa65_verify = optional_nonempty(&mut settings, "mldsa65Verify")?;
+            disable_pq_key_exchange = optional_bool(&mut settings, "disablePqKeyExchange")?.unwrap_or(false);
+            let fingerprint = take_native_fingerprint(&mut settings, default_fingerprint)?;
+            if disable_pq_key_exchange
+                && fingerprint == Some(BrowserFingerprint::RandomizedStrongShare)
+            {
                 return Err(invalid(
                     settings.field_path("disablePqKeyExchange"),
                     "randomizedStrongShare cannot be combined with disablePqKeyExchange: true on REALITY",
                 ));
             }
-            if let Some(fp) = fp {
-                fields.insert(
-                    "fingerprint".to_owned(),
-                    native_fingerprint_name(fp).into(),
-                );
-            }
+            NativeRealityRole::Client(NativeRealityClient {
+                source_path: path,
+                fingerprint,
+                server_name,
+                public_key,
+                short_id,
+                mldsa65_verify,
+                spider_x,
+            })
         }
-    }
+    };
     settings.finish()?;
-    parse_reality_value(Value::Object(fields), path).map(|plan| match plan {
-        crate::RealityPlan::Client(client) => crate::RealityPlan::Client(
-            client
+    match native {
+        NativeRealityRole::Server(input) => Ok(crate::RealityPlan::Server(
+            validate_native_server(input)?
+                .with_fallback_limits(fallback_limits)
+                .with_native_routing(server_detour, server_domain_resolver)
+                .with_ktls(ktls)
+                .with_require_pq_key_exchange(require_pq_key_exchange)
+                .with_key_log_file(key_log_file),
+        )),
+        NativeRealityRole::Client(input) => Ok(crate::RealityPlan::Client(
+            validate_native_client(input)?
                 .with_crawl_webpki_fallback(true)
                 .with_client_version(client_version)
                 .with_disable_pq_key_exchange(disable_pq_key_exchange)
                 .with_ktls(ktls)
                 .with_key_log_file(key_log_file),
-        ),
-        crate::RealityPlan::Server(mut server) => {
-            if let Some(unix) = unix_target {
-                server = server.with_target(unix);
-            }
-            crate::RealityPlan::Server(
-                server
-                    .with_fallback_limits(fallback_limits)
-                    .with_native_routing(server_detour, server_domain_resolver)
-                    .with_ktls(ktls)
-                    .with_require_pq_key_exchange(require_pq_key_exchange)
-                    .with_key_log_file(key_log_file),
-            )
-        }
-    })
+        )),
+    }
+}
+
+enum NativeRealityRole {
+    Server(NativeRealityServer),
+    Client(NativeRealityClient),
 }
 
 fn looks_like_unix_or_fs_target(dest: &str) -> bool {
@@ -474,11 +485,10 @@ pub(in crate::native) fn validate_reality_server_post_compile(
     Ok(())
 }
 
-pub(super) fn optional_nonempty(
+fn optional_nonempty(
     object: &mut JsonObject,
-    fields: &mut Map<String, Value>,
     key: &str,
-) -> Result<(), ConfigError> {
+) -> Result<Option<String>, ConfigError> {
     if let Some(text) = optional_string(object, key)? {
         if text.is_empty() {
             return Err(invalid(
@@ -486,8 +496,8 @@ pub(super) fn optional_nonempty(
                 "expected a non-empty string",
             ));
         }
-        fields.insert(key.to_owned(), text.into());
+        return Ok(Some(text));
     }
-    Ok(())
+    Ok(None)
 }
 

@@ -193,7 +193,7 @@ fn build_server(
         FirstAddress,
         policy,
     )
-    .and_then(|prepared| prepared.bind_ephemeral_for_test())
+    .and_then(super::plain_vless_server::PreparedPlainVlessServer::bind_ephemeral_for_test)
     .unwrap()
 }
 

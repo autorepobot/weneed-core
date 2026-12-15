@@ -45,7 +45,7 @@ fn free_loopback_port() -> u16 {
     crate::test_ports::free_v4_tcp_port()
 }
 
-fn socks_round_trip(proxy_port: u16, target_port: u16, msg: &[u8]) -> Vec<u8> {
+fn open_socks_stream(proxy_port: u16, target_port: u16) -> TcpStream {
     let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy_port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -60,6 +60,11 @@ fn socks_round_trip(proxy_port: u16, target_port: u16, msg: &[u8]) -> Vec<u8> {
     let mut reply = [0u8; 10];
     s.read_exact(&mut reply).unwrap();
     assert_eq!(reply[1], 0);
+    s
+}
+
+fn socks_round_trip(proxy_port: u16, target_port: u16, msg: &[u8]) -> Vec<u8> {
+    let mut s = open_socks_stream(proxy_port, target_port);
     s.write_all(msg).unwrap();
     let mut out = vec![0u8; msg.len()];
     s.read_exact(&mut out).unwrap();
@@ -1261,6 +1266,57 @@ fn vless_live_users_redaction_and_immediate_kick() {
 }
 
 #[test]
+fn shutdown_interrupts_retired_reload_drain_and_joins_cleanly() {
+    let dir = temp_dir("interrupt-drain");
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let (echo_port, _echo) = spawn_echo();
+    let first_port = free_loopback_port();
+    let second_port = free_loopback_port();
+    let prepare = |cfg_text: &str| {
+        let plan = load_core_config_json_at(cfg_text, &dir)
+            .map_err(|_| crate::CorePrepareError::NoInbounds)?;
+        let lifecycle = plan.lifecycle();
+        let platform = PlatformNetwork::new(
+            Arc::new(AllowAllSocketPolicy),
+            PlatformNetworkCoverage::all(),
+        );
+        ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
+            .prepare()
+            .map(|prepared| (prepared, lifecycle))
+    };
+
+    let (prepared, lifecycle) = prepare(&make_config(first_port, &state_dir, 30)).unwrap();
+    let instance = prepared.start().unwrap();
+    let mut host = CoreReloadHost::new(instance, lifecycle);
+    let mut old_stream = open_socks_stream(first_port, echo_port);
+    old_stream.write_all(b"active-before-reload").unwrap();
+    let mut echoed = [0_u8; 20];
+    old_stream.read_exact(&mut echoed).unwrap();
+    assert_eq!(&echoed, b"active-before-reload");
+
+    let snapshot = host
+        .reload_with(CoreReloadOptions::default(), || {
+            prepare(&make_config(second_port, &state_dir, 30))
+        })
+        .unwrap();
+    assert_eq!(snapshot.draining_generations, 1);
+
+    // This is a shutdown watchdog, not a latency benchmark: interrupting the
+    // retired generation must bypass its configured 30-second grace period.
+    let started = std::time::Instant::now();
+    let (_control, wait) = host.shutdown_and_take_control();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "retired generation was not interrupted before its 30-second grace"
+    );
+    drop(old_stream);
+    let report = wait.unwrap().unwrap();
+    assert!(report.is_clean(), "cleanup failures: {:?}", report.cleanup_failures());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 #[allow(
     clippy::too_many_lines,
     reason = "end-to-end same-port reload preserving in-flight SOCKS stream during reloadDrainSecs"
@@ -1994,6 +2050,48 @@ fn wait_for_active_session(host: &CoreReloadHost) {
     panic!("timed out waiting for active session visibility before reload");
 }
 
+fn udp_reload_config(
+    log_path: &std::path::Path,
+    socks_port: u16,
+    dns_udp_port: u16,
+    resolved_ip: &str,
+) -> String {
+    format!(
+        r#"{{
+            "general": {{
+                "schema": {{"major": 1, "minor": 0}},
+                "lifecycle": {{"startupTimeoutSecs": 15, "shutdownDrainSecs": 1, "reloadDrainSecs": 30}},
+                "log": {{
+                    "runtime": {{
+                        "level": "warn",
+                        "outputs": [{{"type": "file", "path": "{}", "format": "text", "timestamp": false}}]
+                    }}
+                }}
+            }},
+            "dns": {{
+                "resolvers": [{{"tag": "h", "type": "hosts", "settings": {{"entries": {{"host.test": "{resolved_ip}"}}}}}}],
+                "final": "h"
+            }},
+            "inbound": [
+                {{
+                    "tag": "socks",
+                    "protocol": "socks",
+                    "listen": {{"address": "127.0.0.1", "port": {socks_port}}},
+                    "settings": {{"versions": ["5"], "udpRelay": false}}
+                }},
+                {{
+                    "tag": "dns-udp",
+                    "protocol": "dns",
+                    "listen": {{"address": "127.0.0.1", "port": {dns_udp_port}, "networks": ["udp"]}}
+                }}
+            ],
+            "outbound": [{{"tag": "d", "protocol": "direct"}}],
+            "route": {{"final": "d"}}
+        }}"#,
+        log_path.to_string_lossy().replace('\\', "\\\\")
+    )
+}
+
 #[test]
 fn same_port_dns_udp_reload_with_drain_secs_cuts_over_cleanly_without_addr_in_use() {
     let dir = temp_dir("udp-drain-cutover");
@@ -2002,42 +2100,7 @@ fn same_port_dns_udp_reload_with_drain_secs_cuts_over_cleanly_without_addr_in_us
     let socks_port = free_loopback_port();
     let dns_udp_port = free_loopback_udp_port();
 
-    let make_cfg = |resolved_ip: &str| {
-        format!(
-            r#"{{
-                "general": {{
-                    "schema": {{"major": 1, "minor": 0}},
-                    "lifecycle": {{"startupTimeoutSecs": 15, "shutdownDrainSecs": 1, "reloadDrainSecs": 30}},
-                    "log": {{
-                        "runtime": {{
-                            "level": "warn",
-                            "outputs": [{{"type": "file", "path": "{}", "format": "text", "timestamp": false}}]
-                        }}
-                    }}
-                }},
-                "dns": {{
-                    "resolvers": [{{"tag": "h", "type": "hosts", "settings": {{"entries": {{"host.test": "{resolved_ip}"}}}}}}],
-                    "final": "h"
-                }},
-                "inbound": [
-                    {{
-                        "tag": "socks",
-                        "protocol": "socks",
-                        "listen": {{"address": "127.0.0.1", "port": {socks_port}}},
-                        "settings": {{"versions": ["5"], "udpRelay": false}}
-                    }},
-                    {{
-                        "tag": "dns-udp",
-                        "protocol": "dns",
-                        "listen": {{"address": "127.0.0.1", "port": {dns_udp_port}, "networks": ["udp"]}}
-                    }}
-                ],
-                "outbound": [{{"tag": "d", "protocol": "direct"}}],
-                "route": {{"final": "d"}}
-            }}"#,
-            log_path.to_string_lossy().replace('\\', "\\\\")
-        )
-    };
+    let make_cfg = |ip: &str| udp_reload_config(&log_path, socks_port, dns_udp_port, ip);
 
     let prepare = |cfg_text: &str| {
         let plan = load_core_config_json_at(cfg_text, &dir).expect("parse udp reload config");
@@ -2056,7 +2119,7 @@ fn same_port_dns_udp_reload_with_drain_secs_cuts_over_cleanly_without_addr_in_us
 
     assert_eq!(
         query_dns_udp_a_record(dns_udp_port, 0x1101),
-        Ipv4Addr::new(127, 0, 0, 1)
+        Ipv4Addr::LOCALHOST
     );
     let _gen1_tunnel = open_live_socks_tunnel(socks_port, echo_port, b"udp-gen1");
     wait_for_active_session(&host);
@@ -2066,7 +2129,10 @@ fn same_port_dns_udp_reload_with_drain_secs_cuts_over_cleanly_without_addr_in_us
     // entering stop_accepting_listeners() and failing with AddrInUse.
     let snap = host
         .reload_with(CoreReloadOptions::default(), || {
-            prepare(&make_cfg("127.0.0.2"))
+            let (prepared, mut lifecycle) = prepare(&make_cfg("127.0.0.2"))?;
+            // The next drain must remain interruptible even for the largest grace.
+            lifecycle.reload_drain_secs = u64::MAX;
+            Ok((prepared, lifecycle))
         })
         .expect("same-port UDP reload must succeed cleanly");
     assert_eq!(snap.config_gen, 2);
@@ -2075,6 +2141,28 @@ fn same_port_dns_udp_reload_with_drain_secs_cuts_over_cleanly_without_addr_in_us
         Ipv4Addr::new(127, 0, 0, 2)
     );
     assert_eq!(socks_round_trip(socks_port, echo_port, b"udp-gen2"), b"udp-gen2");
+    assert_eq!(snap.retired_generations, 1);
+    assert_eq!(snap.retired_failed_generations, 0);
+
+    // Move away with a live session, then reclaim the UDP socket from the drain.
+    let _live = open_live_socks_tunnel(socks_port, echo_port, b"udp-drain");
+    wait_for_active_session(&host);
+    let other = make_config(free_loopback_port(), &dir.join("state"), 30);
+    let away = host
+        .reload_with(CoreReloadOptions::default(), || prepare(&other))
+        .expect("move to a disjoint listener");
+    assert_eq!(away.draining_generations, 1);
+    assert_eq!(away.retired_generations, 1);
+    let back = host
+        .reload_with(CoreReloadOptions::default(), || prepare(&make_cfg("127.0.0.4")))
+        .expect("reclaim UDP socket from draining generation");
+    assert_eq!(back.retired_generations + back.draining_generations, 3);
+    assert!(back.retired_generations >= 2);
+    assert_eq!(back.retired_failed_generations, 0);
+    assert_eq!(
+        query_dns_udp_a_record(dns_udp_port, 0x1104),
+        Ipv4Addr::new(127, 0, 0, 4)
+    );
 
     let (_ctrl, wait_res) = host.shutdown_and_take_control();
     let report = wait_res.expect("wait report").expect("active report");

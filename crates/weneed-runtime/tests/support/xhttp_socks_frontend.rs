@@ -168,6 +168,10 @@ fn password_fragmentation_and_combined_pipeline_preserve_one_native_xhttp_sessio
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "authentication, command, and route rejection cases share one dial-observation fixture"
+)]
 fn auth_command_and_route_rejections_never_submit_a_prefix_or_dial() {
     for version in ["h1", "h2"] {
         let sentinel = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -468,7 +472,7 @@ fn xhttp_establishment_deadline_remains_anchored_to_socks_admission() {
                 match remote.accept() {
                     Ok(pair) => break pair,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
-                        thread::sleep(Duration::from_millis(2))
+                        thread::sleep(Duration::from_millis(2));
                     }
                     other => panic!("client never reached the handshake: {other:?}"),
                 }
@@ -517,6 +521,10 @@ fn xhttp_establishment_deadline_remains_anchored_to_socks_admission() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "unknown-account fixture verifies SOCKS success bytes, zero target dials, EOF, and clean teardown"
+)]
 async fn an_unknown_vless_account_after_socks_success_never_emits_a_second_reply() {
     use weneed_routing_core::{Destination, DialError, Dialer};
     struct CountDial(Arc<AtomicUsize>);
@@ -556,7 +564,7 @@ async fn an_unknown_vless_account_after_socks_success_never_emits_a_second_reply
             .unwrap();
         let mut suffix = Vec::new();
         socket.read_to_end(&mut suffix).unwrap();
-        assert!(suffix.is_empty());
+        assert_eq!(suffix, Vec::<u8>::new());
         Instant::now()
     });
     let app = tokio::time::timeout(WAIT, async {

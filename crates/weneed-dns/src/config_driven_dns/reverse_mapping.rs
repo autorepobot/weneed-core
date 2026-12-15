@@ -3,7 +3,8 @@
 
 //! Unambiguous same-view DNS reverse-mapping table (`dns.reverseMapping`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -125,6 +126,7 @@ pub struct ReverseMappingView {
 
 #[derive(Clone, Debug)]
 struct ReverseEntry {
+    id: u64,
     ip: IpAddr,
     domain: Box<str>,
     expires_at: Instant,
@@ -134,59 +136,119 @@ struct ReverseEntry {
 #[derive(Default)]
 struct ReverseMappingInner {
     by_ip: HashMap<IpAddr, Vec<ReverseEntry>>,
-    fifo: VecDeque<(IpAddr, Instant)>,
+    expiry: BinaryHeap<Reverse<(Instant, u64, IpAddr)>>,
+    fifo: VecDeque<(IpAddr, u64)>,
+    next_id: u64,
     total_entries: usize,
 }
 
 impl ReverseMappingInner {
     fn prune_expired(&mut self, now: Instant) {
-        let mut evicted = 0usize;
-        self.by_ip.retain(|_, list| {
-            let before = list.len();
-            list.retain(|entry| entry.expires_at > now);
-            evicted += before.saturating_sub(list.len());
-            !list.is_empty()
-        });
-        self.total_entries = self.total_entries.saturating_sub(evicted);
-        while let Some((_, exp)) = self.fifo.front() {
-            if *exp > now && self.total_entries <= DEFAULT_REVERSE_MAPPING_CAPACITY {
+        while self
+            .expiry
+            .peek()
+            .is_some_and(|Reverse((expires_at, _, _))| *expires_at <= now)
+        {
+            let Some(Reverse((_, id, ip))) = self.expiry.pop() else {
                 break;
-            }
-            self.fifo.pop_front();
+            };
+            let _removed = self.remove_current(ip, id);
         }
+    }
+
+    fn next_entry_id(&mut self) -> u64 {
+        if let Some(id) = self.next_id.checked_add(1) {
+            self.next_id = id;
+            return id;
+        }
+        // Do not let wrapped IDs alias stale queue entries. This exhaustion path
+        // is unreachable in practice, but resetting is safer than mismatched eviction.
+        self.by_ip.clear();
+        self.expiry.clear();
+        self.fifo.clear();
+        self.total_entries = 0;
+        self.next_id = 1;
+        1
+    }
+
+    fn remove_current(&mut self, ip: IpAddr, id: u64) -> bool {
+        let mut remove_ip = false;
+        let removed = self.by_ip.get_mut(&ip).is_some_and(|list| {
+            let Some(index) = list.iter().position(|entry| entry.id == id) else {
+                return false;
+            };
+            list.remove(index);
+            remove_ip = list.is_empty();
+            true
+        });
+        if remove_ip {
+            self.by_ip.remove(&ip);
+        }
+        if removed {
+            self.total_entries = self.total_entries.saturating_sub(1);
+        }
+        removed
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        while let Some((ip, id)) = self.fifo.pop_front() {
+            if self.remove_current(ip, id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn compact_queues_if_needed(&mut self) {
+        let limit = DEFAULT_REVERSE_MAPPING_CAPACITY * 2;
+        if self.fifo.len() <= limit && self.expiry.len() <= limit {
+            return;
+        }
+        let live_ids = self
+            .by_ip
+            .values()
+            .flat_map(|list| list.iter().map(|entry| entry.id))
+            .collect::<HashSet<_>>();
+        self.fifo.retain(|(_, id)| live_ids.contains(id));
+        self.expiry
+            .retain(|Reverse((_, id, _))| live_ids.contains(id));
     }
 
     fn insert(&mut self, entry: ReverseEntry, now: Instant) {
         self.prune_expired(now);
-        while self.total_entries >= DEFAULT_REVERSE_MAPPING_CAPACITY {
-            let Some((old_ip, _)) = self.fifo.pop_front() else {
-                self.by_ip.clear();
-                self.total_entries = 0;
-                break;
-            };
-            if let Some(list) = self.by_ip.get_mut(&old_ip)
-                && !list.is_empty()
-            {
-                list.remove(0);
-                self.total_entries = self.total_entries.saturating_sub(1);
-                if list.is_empty() {
-                    self.by_ip.remove(&old_ip);
-                }
-            }
-        }
+        let id = self.next_entry_id();
         let ip = entry.ip;
-        let exp = entry.expires_at;
-        let list = self.by_ip.entry(ip).or_default();
-        if let Some(existing) = list
-            .iter_mut()
-            .find(|item| item.domain.eq_ignore_ascii_case(&entry.domain) && item.view == entry.view)
+        let requested_expiry = entry.expires_at;
+        if let Some(list) = self.by_ip.get_mut(&ip)
+            && let Some(existing) = list
+                .iter_mut()
+                .find(|item| item.domain.eq_ignore_ascii_case(&entry.domain) && item.view == entry.view)
         {
-            existing.expires_at = existing.expires_at.max(entry.expires_at);
-        } else {
-            list.push(entry);
-            self.total_entries += 1;
+            let effective_expiry = existing.expires_at.max(requested_expiry);
+            existing.expires_at = effective_expiry;
+            existing.id = id;
+            self.fifo.push_back((ip, id));
+            self.expiry.push(Reverse((effective_expiry, id, ip)));
+            self.compact_queues_if_needed();
+            return;
         }
-        self.fifo.push_back((ip, exp));
+
+        while self.total_entries >= DEFAULT_REVERSE_MAPPING_CAPACITY {
+            if self.evict_oldest() {
+                continue;
+            }
+            // Preserve the memory bound even if internal accounting was corrupted.
+            self.by_ip.clear();
+            self.expiry.clear();
+            self.fifo.clear();
+            self.total_entries = 0;
+            break;
+        }
+        self.by_ip.entry(ip).or_default().push(ReverseEntry { id, ..entry });
+        self.total_entries += 1;
+        self.fifo.push_back((ip, id));
+        self.expiry.push(Reverse((requested_expiry, id, ip)));
+        self.compact_queues_if_needed();
     }
 
     fn lookup_unambiguous(
@@ -322,6 +384,7 @@ impl ReverseMappingRegistry {
         for ip in rest_ips {
             inner.insert(
                 ReverseEntry {
+                    id: 0,
                     ip: ip.to_canonical(),
                     domain: Box::from(parsed_domain.as_str()),
                     expires_at,
@@ -332,6 +395,7 @@ impl ReverseMappingRegistry {
         }
         inner.insert(
             ReverseEntry {
+                id: 0,
                 ip: last_ip.to_canonical(),
                 domain: Box::from(parsed_domain.as_str()),
                 expires_at,
@@ -365,5 +429,137 @@ impl ReverseMappingRegistry {
         } else {
             Vec::new()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    fn ip(index: usize) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::from(
+            u32::try_from(index).expect("test address index fits u32"),
+        ))
+    }
+
+    fn entry(ip: IpAddr, domain: &str, expires_at: Instant) -> ReverseEntry {
+        ReverseEntry {
+            id: 0,
+            ip,
+            domain: Box::from(domain),
+            expires_at,
+            view: ReverseMappingView::default(),
+        }
+    }
+
+    #[test]
+    fn refreshing_an_entry_at_capacity_preserves_unrelated_mappings() {
+        let now = Instant::now();
+        let mut inner = ReverseMappingInner::default();
+        for index in 0..DEFAULT_REVERSE_MAPPING_CAPACITY {
+            inner.insert(entry(ip(index), "example.com", now + Duration::from_secs(60)), now);
+        }
+
+        inner.insert(
+            entry(ip(42), "example.com", now + Duration::from_secs(120)),
+            now,
+        );
+
+        assert_eq!(inner.total_entries, DEFAULT_REVERSE_MAPPING_CAPACITY);
+        assert_eq!(inner.diagnose(ip(0), now), [Box::from("example.com")]);
+
+        inner.insert(
+            entry(
+                ip(DEFAULT_REVERSE_MAPPING_CAPACITY),
+                "new.example",
+                now + Duration::from_secs(60),
+            ),
+            now,
+        );
+        assert_eq!(inner.total_entries, DEFAULT_REVERSE_MAPPING_CAPACITY);
+        assert_eq!(inner.diagnose(ip(0), now), Vec::<Box<str>>::new());
+        assert_eq!(inner.diagnose(ip(42), now), [Box::from("example.com")]);
+        assert_eq!(
+            inner.diagnose(ip(DEFAULT_REVERSE_MAPPING_CAPACITY), now),
+            [Box::from("new.example")]
+        );
+    }
+
+    #[test]
+    fn stale_fifo_refreshes_cannot_evict_the_refreshed_mapping() {
+        let now = Instant::now();
+        let mut inner = ReverseMappingInner::default();
+        inner.insert(entry(ip(0), "refresh.example", now + Duration::from_secs(60)), now);
+        inner.insert(entry(ip(1), "next.example", now + Duration::from_secs(60)), now);
+        inner.insert(
+            entry(ip(0), "refresh.example", now + Duration::from_secs(120)),
+            now,
+        );
+        for index in 2..DEFAULT_REVERSE_MAPPING_CAPACITY {
+            inner.insert(entry(ip(index), "example.com", now + Duration::from_secs(60)), now);
+        }
+
+        inner.insert(
+            entry(
+                ip(DEFAULT_REVERSE_MAPPING_CAPACITY),
+                "new.example",
+                now + Duration::from_secs(60),
+            ),
+            now,
+        );
+
+        assert_eq!(inner.total_entries, DEFAULT_REVERSE_MAPPING_CAPACITY);
+        assert_eq!(inner.diagnose(ip(0), now), [Box::from("refresh.example")]);
+        assert_eq!(inner.diagnose(ip(1), now), Vec::<Box<str>>::new());
+        assert_eq!(
+            inner.diagnose(ip(DEFAULT_REVERSE_MAPPING_CAPACITY), now),
+            [Box::from("new.example")]
+        );
+    }
+
+    #[test]
+    fn refreshing_one_mapping_bounds_stale_fifo_storage() {
+        let now = Instant::now();
+        let mut inner = ReverseMappingInner::default();
+        for _ in 0..=DEFAULT_REVERSE_MAPPING_CAPACITY * 2 {
+            inner.insert(
+                entry(ip(0), "refresh.example", now + Duration::from_secs(60)),
+                now,
+            );
+        }
+
+        assert_eq!(inner.total_entries, 1);
+        assert!(inner.fifo.len() <= DEFAULT_REVERSE_MAPPING_CAPACITY * 2);
+        assert!(inner.expiry.len() <= DEFAULT_REVERSE_MAPPING_CAPACITY * 2);
+    }
+
+    #[test]
+    fn refreshed_expiry_ignores_stale_deadlines() {
+        let now = Instant::now();
+        let mut inner = ReverseMappingInner::default();
+        inner.insert(
+            entry(ip(0), "refresh.example", now + Duration::from_secs(20)),
+            now,
+        );
+        inner.insert(
+            entry(ip(0), "refresh.example", now + Duration::from_secs(60)),
+            now,
+        );
+
+        inner.prune_expired(now + Duration::from_secs(30));
+        assert_eq!(inner.total_entries, 1);
+        assert_eq!(
+            inner.diagnose(ip(0), now + Duration::from_secs(30)),
+            [Box::from("refresh.example")]
+        );
+
+        inner.prune_expired(now + Duration::from_secs(61));
+        assert_eq!(inner.total_entries, 0);
+        assert_eq!(
+            inner.diagnose(ip(0), now + Duration::from_secs(61)),
+            Vec::<Box<str>>::new()
+        );
     }
 }

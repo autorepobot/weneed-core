@@ -385,7 +385,7 @@ pub(crate) mod raw_tls_config {
 pub use weneed_tls_certs::ktls_fallback_warning_count;
 mod core_reload;
 pub use core_reload::{
-    CoreReloadError, CoreReloadHost, CoreReloadOptions, CoreReloadSnapshot,
+    CoreReloadError, CoreReloadHost, CoreReloadOptions, CoreReloadSnapshot, CoreRetirementFailure,
 };
 pub(crate) use weneed_tls_certs::live_reload;
 pub(crate) use weneed_tls_certs::ech_client;

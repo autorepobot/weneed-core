@@ -7,6 +7,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,12 +35,25 @@ pub struct CoreReloadOptions {
     pub is_signal_reload: bool,
 }
 
+/// Last failed retirement observed by a [`CoreReloadHost`]. Panic payloads are
+/// deliberately excluded; an unclean report is bounded to the latest one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CoreRetirementFailure {
+    Wait(CoreWaitError),
+    SupervisorJoinPanicked,
+    UncleanReport(Arc<CoreRunReport>),
+    DrainSpawnFailed(io::ErrorKind),
+}
+
 /// Immutable reload status snapshot exposed to management and CLI callers.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CoreReloadSnapshot {
     pub config_gen: u64,
     pub has_runtime_mutations: bool,
     pub draining_generations: usize,
+    pub retired_generations: usize,
+    pub retired_failed_generations: usize,
+    pub last_retired_failure: Option<CoreRetirementFailure>,
     pub listener_addrs: Box<[SocketAddr]>,
     pub api_listener_addrs: Box<[SocketAddr]>,
     pub resource_reload: ResourceReloadSnapshot,
@@ -91,6 +105,49 @@ struct DrainingGeneration {
     join: JoinHandle<Result<Arc<CoreRunReport>, CoreWaitError>>,
 }
 
+impl DrainingGeneration {
+    fn interrupt(&self) {
+        self.cancel_grace.store(true, Ordering::Release);
+        self.control.skip_shutdown_drain();
+        self.control.request_shutdown();
+        self.join.thread().unpark();
+    }
+}
+
+type RetiredJoinResult = thread::Result<Result<Arc<CoreRunReport>, CoreWaitError>>;
+
+#[derive(Default)]
+struct RetirementTracker {
+    completed: usize,
+    failed: usize,
+    last_failure: Option<CoreRetirementFailure>,
+}
+
+impl RetirementTracker {
+    fn record(&mut self, result: RetiredJoinResult) {
+        self.completed = self.completed.saturating_add(1);
+        let failure = match result {
+            Ok(Ok(report)) if report.is_clean() => None,
+            Ok(Ok(report)) => Some(CoreRetirementFailure::UncleanReport(report)),
+            Ok(Err(error)) => Some(CoreRetirementFailure::Wait(error)),
+            Err(_) => Some(CoreRetirementFailure::SupervisorJoinPanicked),
+        };
+        self.record_failure(failure);
+    }
+
+    fn record_spawn_failure(&mut self, kind: io::ErrorKind) {
+        self.completed = self.completed.saturating_add(1);
+        self.record_failure(Some(CoreRetirementFailure::DrainSpawnFailed(kind)));
+    }
+
+    fn record_failure(&mut self, failure: Option<CoreRetirementFailure>) {
+        if let Some(failure) = failure {
+            self.failed = self.failed.saturating_add(1);
+            self.last_failure = Some(failure);
+        }
+    }
+}
+
 /// Owns the active `CoreInstance`, shared generation state (`configGen` / `hasRuntimeMutations`),
 /// and retired draining generations across atomic configuration reloads.
 pub struct CoreReloadHost {
@@ -98,6 +155,7 @@ pub struct CoreReloadHost {
     active_lifecycle: NativeLifecyclePlan,
     gen_state: Arc<RuntimeGenerationState>,
     draining: Vec<DrainingGeneration>,
+    retirement: RetirementTracker,
 }
 
 impl CoreReloadHost {
@@ -112,6 +170,7 @@ impl CoreReloadHost {
             active_lifecycle: lifecycle,
             gen_state,
             draining: Vec::new(),
+            retirement: RetirementTracker::default(),
         }
     }
 
@@ -123,7 +182,7 @@ impl CoreReloadHost {
             };
             if entry.join.is_finished() {
                 let entry = self.draining.swap_remove(idx);
-                let _ = entry.join.join();
+                self.retirement.record(entry.join.join());
             } else {
                 idx += 1;
             }
@@ -177,6 +236,9 @@ impl CoreReloadHost {
             config_gen,
             has_runtime_mutations,
             draining_generations: self.draining.len(),
+            retired_generations: self.retirement.completed,
+            retired_failed_generations: self.retirement.failed,
+            last_retired_failure: self.retirement.last_failure.clone(),
             listener_addrs,
             api_listener_addrs,
             resource_reload,
@@ -336,7 +398,7 @@ impl CoreReloadHost {
                         Ok(instance) => instance,
                         Err(err) => {
                             if let Some(old) = self.active.take() {
-                                let _ = old.shutdown();
+                                self.retirement.record(Ok(old.shutdown()));
                             }
                             return Err(CoreReloadError::Start(err));
                         }
@@ -352,7 +414,7 @@ impl CoreReloadHost {
                 let old = self.active.take().ok_or(CoreReloadError::ActiveStopped)?;
                 netns_handoff.mark_old_stopped();
                 old.control().skip_shutdown_drain();
-                let _ = old.shutdown();
+                self.retirement.record(Ok(old.shutdown()));
                 let new_instance = candidate.start().map_err(CoreReloadError::Start)?;
                 reverse_handoff.mark_adopted();
                 netns_handoff.set_candidate(new_instance.control().linux_netns_handoff_handle());
@@ -380,7 +442,7 @@ impl CoreReloadHost {
                 let old = self.active.take().ok_or(CoreReloadError::ActiveStopped)?;
                 netns_handoff.mark_old_stopped();
                 old.control().skip_shutdown_drain();
-                let _ = old.shutdown();
+                self.retirement.record(Ok(old.shutdown()));
                 let new_instance = candidate.start().map_err(CoreReloadError::Start)?;
                 reverse_handoff.mark_adopted();
                 netns_handoff.set_candidate(new_instance.control().linux_netns_handoff_handle());
@@ -428,10 +490,8 @@ impl CoreReloadHost {
                 }
                 ReloadOverlapKind::StoppableOnly | ReloadOverlapKind::RequiresFullCutover => {
                     let entry = self.draining.swap_remove(idx);
-                    entry.cancel_grace.store(true, Ordering::Release);
-                    entry.control.skip_shutdown_drain();
-                    entry.control.request_shutdown();
-                    let _ = entry.join.join();
+                    entry.interrupt();
+                    self.retirement.record(entry.join.join());
                 }
             }
         }
@@ -457,26 +517,29 @@ impl CoreReloadHost {
         let worker_cancel = Arc::clone(&cancel_grace);
         let control = old.control();
         let drain_grace = Duration::from_secs(old_lifecycle.reload_drain_secs);
-        if let Ok(join) = thread::Builder::new()
+        match thread::Builder::new()
             .name(format!(
                 "weneed-reload-drain-{}",
                 self.gen_state.config_gen().saturating_sub(1)
             ))
             .spawn(move || drain_retired_instance(old, drain_grace, &worker_cancel))
         {
-            self.draining.push(DrainingGeneration {
-                cancel_grace,
-                control,
-                bind_inventory,
-                join,
-            });
+            Ok(join) => {
+                self.draining.push(DrainingGeneration {
+                    cancel_grace,
+                    control,
+                    bind_inventory,
+                    join,
+                });
+            }
+            Err(error) => self.retirement.record_spawn_failure(error.kind()),
         }
     }
 
     pub fn shutdown_and_take_control(
         mut self,
     ) -> (Option<CoreControl>, Result<Option<Arc<CoreRunReport>>, CoreWaitError>) {
-        self.drain_all_retired(true);
+        self.drain_all_retired();
         let Some(active) = self.active.take() else {
             return (None, Ok(None));
         };
@@ -485,23 +548,19 @@ impl CoreReloadHost {
         (Some(control), res.map(Some))
     }
 
-    fn drain_all_retired(&mut self, interrupt_grace: bool) {
-        if interrupt_grace {
-            for entry in &self.draining {
-                entry.cancel_grace.store(true, Ordering::Release);
-                entry.control.skip_shutdown_drain();
-                entry.control.request_shutdown();
-            }
+    fn drain_all_retired(&mut self) {
+        for entry in &self.draining {
+            entry.interrupt();
         }
         while let Some(entry) = self.draining.pop() {
-            let _ = entry.join.join();
+            self.retirement.record(entry.join.join());
         }
     }
 }
 
 impl Drop for CoreReloadHost {
     fn drop(&mut self) {
-        self.drain_all_retired(true);
+        self.drain_all_retired();
         if let Some(active) = self.active.take() {
             let _ = active.shutdown();
         }
@@ -515,17 +574,43 @@ fn drain_retired_instance(
 ) -> Result<Arc<CoreRunReport>, CoreWaitError> {
     if !grace.is_zero() {
         let control = old.control();
-        let deadline = Instant::now() + grace;
+        let started = Instant::now();
         while !cancel_grace.load(Ordering::Acquire)
-            && Instant::now() < deadline
+            && started.elapsed() < grace
             && !control.status().terminal_report_available()
             && control.has_active_sessions()
         {
-            thread::sleep(DRAIN_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+            thread::park_timeout(DRAIN_POLL_INTERVAL.min(grace.saturating_sub(started.elapsed())));
         }
     }
     old.control().skip_shutdown_drain();
     old.shutdown()
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    #[test]
+    fn retirement_tracker_preserves_failures_without_panic_payloads() {
+        let mut tracker = RetirementTracker::default();
+        tracker.record(Ok(Err(CoreWaitError::OwnerDroppedBeforeStart)));
+        tracker.record(Err(Box::new("unretained panic payload")));
+        assert_eq!(tracker.completed, 2);
+        assert_eq!(tracker.failed, 2);
+        assert!(matches!(
+            tracker.last_failure,
+            Some(CoreRetirementFailure::SupervisorJoinPanicked)
+        ));
+
+        tracker.record_spawn_failure(io::ErrorKind::Other);
+        assert_eq!(tracker.completed, 3);
+        assert_eq!(tracker.failed, 3);
+        assert!(matches!(
+            tracker.last_failure,
+            Some(CoreRetirementFailure::DrainSpawnFailed(io::ErrorKind::Other))
+        ));
+    }
 }
 
 #[cfg(test)]

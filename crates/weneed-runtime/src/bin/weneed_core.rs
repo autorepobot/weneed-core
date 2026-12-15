@@ -30,7 +30,7 @@ use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, 
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreControl, CoreHostPolicy,
     CoreInstanceBuilder, CorePrepareError, CoreReloadError, CoreReloadHost, CoreReloadOptions,
-    CoreRunReport, CoreVlessClientConfig, GrpcCorePolicy,
+    CoreRetirementFailure, CoreRunReport, CoreVlessClientConfig, GrpcCorePolicy,
     GrpcResponsePolicy, PlatformNetwork, PlatformNetworkCoverage,
     PlatformNetworkPurpose, PreparedCorePlan, SocksHandshakePolicy, SocksListenerPolicy,
     SocksSessionPolicy, VlessServerCoreReport,
@@ -965,23 +965,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     run_cli_host(&shared, core_started_at)
 }
 
+const MAX_CLI_COMMAND_LINE_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CliCommandLineRead {
+    Line,
+    Overlong,
+    Eof,
+}
+
+fn read_bounded_command_line<R: BufRead>(
+    reader: &mut R,
+    raw_line: &mut Vec<u8>,
+) -> io::Result<CliCommandLineRead> {
+    raw_line.clear();
+    let read = reader
+        .by_ref()
+        .take((MAX_CLI_COMMAND_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', raw_line)?;
+    if read == 0 {
+        return Ok(CliCommandLineRead::Eof);
+    }
+    if raw_line.len() <= MAX_CLI_COMMAND_LINE_BYTES {
+        return Ok(CliCommandLineRead::Line);
+    }
+
+    if !raw_line.ends_with(b"\n") {
+        // Discard only the remainder of this overlong line. `fill_buf`/`consume`
+        // avoids both unbounded allocation and consuming bytes from the next command.
+        loop {
+            let (consumed, found_newline) = {
+                let available = reader.fill_buf()?;
+                if let Some(position) = available.iter().position(|&byte| byte == b'\n') {
+                    (position + 1, true)
+                } else {
+                    (available.len(), false)
+                }
+            };
+            reader.consume(consumed);
+            if found_newline || consumed == 0 {
+                break;
+            }
+        }
+    }
+    Ok(CliCommandLineRead::Overlong)
+}
+
+fn report_command_input_error(out: &mut dyn io::Write, error: &str) -> io::Result<bool> {
+    writeln!(
+        out,
+        "{}",
+        serde_json::json!({
+            "event": "CLI_COMMAND",
+            "ok": false,
+            "error": error
+        })
+    )?;
+    out.flush()?;
+    Ok(true)
+}
+
 fn dispatch_raw_command_bytes(
     shared: &Arc<SharedCliHost>,
     raw_line: &[u8],
     out: &mut dyn io::Write,
 ) -> io::Result<bool> {
     let Ok(line) = std::str::from_utf8(raw_line) else {
-        writeln!(
-            out,
-            "{}",
-            serde_json::json!({
-                "event": "CLI_COMMAND",
-                "ok": false,
-                "error": "command input must be valid UTF-8"
-            })
-        )?;
-        out.flush()?;
-        return Ok(true);
+        return report_command_input_error(out, "command input must be valid UTF-8");
     };
     handle_command(shared, line.trim())
 }
@@ -991,8 +1041,7 @@ fn read_commands(shared: &Arc<SharedCliHost>, input_error: &Mutex<Option<io::Err
     let mut reader = stdin.lock();
     let mut raw_line = Vec::new();
     loop {
-        raw_line.clear();
-        let read = reader.read_until(b'\n', &mut raw_line);
+        let read = read_bounded_command_line(&mut reader, &mut raw_line);
         let mut error = input_error
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1007,8 +1056,12 @@ fn read_commands(shared: &Arc<SharedCliHost>, input_error: &Mutex<Option<io::Err
             return;
         }
         let outcome = match read {
-            Ok(0) => Ok(false),
-            Ok(_) => {
+            Ok(CliCommandLineRead::Eof) => Ok(false),
+            Ok(CliCommandLineRead::Overlong) => {
+                let mut stdout = io::stdout();
+                report_command_input_error(&mut stdout, "command input exceeds 64 KiB")
+            }
+            Ok(CliCommandLineRead::Line) => {
                 let mut stdout = io::stdout();
                 dispatch_raw_command_bytes(shared, &raw_line, &mut stdout)
             }
@@ -1177,6 +1230,28 @@ fn build_snapshot_servers(control: &CoreControl) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn retirement_failure_json(failure: Option<&CoreRetirementFailure>) -> serde_json::Value {
+    match failure {
+        None => serde_json::Value::Null,
+        Some(CoreRetirementFailure::Wait(error)) => {
+            serde_json::json!({"kind": "wait", "error": error.to_string()})
+        }
+        Some(CoreRetirementFailure::SupervisorJoinPanicked) => {
+            serde_json::json!({"kind": "supervisorJoinPanicked"})
+        }
+        Some(CoreRetirementFailure::UncleanReport(report)) => serde_json::json!({
+            "kind": "uncleanReport",
+            "runtimeFailure": report.runtime_failure().map(|failure| format!("{failure:?}")),
+            "cleanupFailures": report.cleanup_failures().len(),
+            "cleanupFailuresTruncated": report.cleanup_failures_truncated(),
+            "shutdownBoundExceeded": report.shutdown_bound_exceeded(),
+        }),
+        Some(CoreRetirementFailure::DrainSpawnFailed(kind)) => {
+            serde_json::json!({"kind": "drainSpawnFailed", "errorKind": format!("{kind:?}")})
+        }
+    }
+}
+
 fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
     let (control, reload_snap) = {
         let mut guard = shared
@@ -1231,6 +1306,7 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
     let api_listener_addrs = addresses(&reload_snap.api_listener_addrs);
     let ntp = control.ntp_snapshot();
     let route_mode = control.route_mode_snapshot();
+    let retired_failure = retirement_failure_json(reload_snap.last_retired_failure.as_ref());
     writeln!(
         io::stdout(),
         "{}",
@@ -1239,6 +1315,7 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
             "configGen": reload_snap.config_gen,
             "hasRuntimeMutations": reload_snap.has_runtime_mutations,
             "drainingGenerations": reload_snap.draining_generations,
+            "retiredGenerations": reload_snap.retired_generations, "retiredFailedGenerations": reload_snap.retired_failed_generations, "lastRetiredFailure": retired_failure,
             "listenerAddrs": listener_addrs,
             "apiListenerAddrs": api_listener_addrs,
             "groups": groups,
@@ -1791,6 +1868,9 @@ fn execute_core_reload(
                     "configGen": snap.config_gen,
                     "hasRuntimeMutations": snap.has_runtime_mutations,
                     "drainingGenerations": snap.draining_generations,
+                    "retiredGenerations": snap.retired_generations,
+                    "retiredFailedGenerations": snap.retired_failed_generations,
+                    "lastRetiredFailure": retirement_failure_json(snap.last_retired_failure.as_ref()),
                     "listenerAddrs": addrs,
                     "apiListenerAddrs": api_addrs
                 })
@@ -1821,6 +1901,26 @@ fn execute_core_reload(
 #[cfg(test)]
 mod cli_signal_reload_tests {
     use super::*;
+
+    #[test]
+    fn retirement_failure_json_is_typed_and_omits_panic_payloads() {
+        let wait = CoreRetirementFailure::Wait(
+            weneed_runtime::CoreWaitError::SupervisorJoinPanicked,
+        );
+        assert_eq!(
+            retirement_failure_json(Some(&wait)),
+            serde_json::json!({
+                "kind": "wait",
+                "error": "Core supervisor join observed a panic"
+            })
+        );
+        let panic = CoreRetirementFailure::SupervisorJoinPanicked;
+        assert_eq!(
+            retirement_failure_json(Some(&panic)),
+            serde_json::json!({"kind": "supervisorJoinPanicked"})
+        );
+        assert_eq!(retirement_failure_json(None), serde_json::Value::Null);
+    }
 
     #[test]
     fn check_accepts_one_flag_and_rejects_unknown_options() {
@@ -2279,6 +2379,77 @@ mod cli_signal_reload_tests {
             serde_json::from_slice(&out).expect("CLI_COMMAND error JSON output");
         assert_eq!(ev["event"], "CLI_COMMAND");
         assert_eq!(ev["ok"], false);
+    }
+
+    #[test]
+    fn cli_command_lines_are_bounded_and_recover_after_overlong_input() {
+        let mut input = vec![b'x'; MAX_CLI_COMMAND_LINE_BYTES + 257];
+        input.extend_from_slice(b"\n\n");
+        let mut reader = io::Cursor::new(input);
+        let mut line = Vec::new();
+        assert_eq!(
+            read_bounded_command_line(&mut reader, &mut line).expect("read overlong command"),
+            CliCommandLineRead::Overlong
+        );
+        assert!(line.len() <= MAX_CLI_COMMAND_LINE_BYTES + 1);
+        assert_eq!(
+            read_bounded_command_line(&mut reader, &mut line).expect("read following empty line"),
+            CliCommandLineRead::Line
+        );
+        assert_eq!(line, b"\n");
+        assert_eq!(
+            read_bounded_command_line(&mut reader, &mut line).expect("read EOF"),
+            CliCommandLineRead::Eof
+        );
+
+        let mut out = Vec::new();
+        assert!(
+            report_command_input_error(&mut out, "command input exceeds 64 KiB")
+                .expect("report overlong command")
+        );
+        let event: serde_json::Value =
+            serde_json::from_slice(&out).expect("overlong CLI_COMMAND error JSON");
+        assert_eq!(event["event"], "CLI_COMMAND");
+        assert_eq!(event["ok"], false);
+    }
+
+    #[test]
+    fn cli_overlong_unterminated_input_is_discarded_to_eof_without_growth() {
+        let mut reader = io::Cursor::new(vec![b'x'; MAX_CLI_COMMAND_LINE_BYTES + 17]);
+        let mut line = Vec::new();
+        assert_eq!(
+            read_bounded_command_line(&mut reader, &mut line)
+                .expect("read unterminated overlong command"),
+            CliCommandLineRead::Overlong
+        );
+        assert!(line.len() <= MAX_CLI_COMMAND_LINE_BYTES + 1);
+        assert_eq!(
+            read_bounded_command_line(&mut reader, &mut line).expect("read EOF"),
+            CliCommandLineRead::Eof
+        );
+    }
+
+    #[test]
+    fn cli_overlong_line_with_newline_does_not_consume_the_next_command() {
+        let mut input = vec![b'x'; MAX_CLI_COMMAND_LINE_BYTES];
+        input.extend_from_slice(b"\n\n");
+        let mut reader = io::Cursor::new(input);
+        let mut line = Vec::new();
+        assert_eq!(
+            read_bounded_command_line(&mut reader, &mut line)
+                .expect("read newline-terminated overlong command"),
+            CliCommandLineRead::Overlong
+        );
+        assert!(line.ends_with(b"\n"));
+        assert_eq!(
+            read_bounded_command_line(&mut reader, &mut line).expect("read next empty command"),
+            CliCommandLineRead::Line
+        );
+        assert_eq!(line, b"\n");
+        assert_eq!(
+            read_bounded_command_line(&mut reader, &mut line).expect("read EOF"),
+            CliCommandLineRead::Eof
+        );
     }
 
     #[cfg(unix)]

@@ -91,7 +91,7 @@ struct MemberHealth {
 #[derive(Clone, Debug)]
 struct StickyEntry {
     member_pos: usize,
-    expires_at: Instant,
+    started_at: Instant,
     is_idle: bool,
     ttl: Duration,
 }
@@ -117,24 +117,22 @@ impl StickyCache {
         is_eligible: impl Fn(usize) -> bool,
     ) -> Option<usize> {
         let entry = self.map.get_mut(key)?;
-        if now >= entry.expires_at || !is_eligible(entry.member_pos) {
+        if now.saturating_duration_since(entry.started_at) >= entry.ttl || !is_eligible(entry.member_pos) {
             self.map.remove(key);
+            // Expiry and ineligibility also retire the key from FIFO eviction.
+            self.order.retain(|ordered| ordered.as_str() != key);
             return None;
         }
         if entry.is_idle {
-            entry.expires_at = now + entry.ttl;
+            entry.started_at = now;
         }
         Some(entry.member_pos)
     }
 
-    fn insert(&mut self, key: String, entry: StickyEntry, now: Instant) {
+    fn insert(&mut self, key: String, entry: StickyEntry) {
         if self.map.len() >= STICKY_CACHE_CAPACITY && !self.map.contains_key(&key) {
             while let Some(front) = self.order.pop_front() {
-                if (self.map.get(&front).is_some_and(|e| now >= e.expires_at)
-                    || self.map.len() >= STICKY_CACHE_CAPACITY)
-                    && self.map.remove(&front).is_some()
-                    && self.map.len() < STICKY_CACHE_CAPACITY
-                {
+                if self.map.remove(&front).is_some() {
                     break;
                 }
             }
@@ -143,6 +141,55 @@ impl StickyCache {
             self.order.push_back(key.clone());
         }
         self.map.insert(key, entry);
+    }
+}
+
+#[cfg(test)]
+mod sticky_cache_tests {
+    use super::*;
+
+    #[test]
+    fn expired_sticky_entries_do_not_leave_stale_fifo_keys() {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(60);
+        let mut cache = StickyCache::new();
+        let entry = |member_pos, ttl| StickyEntry {
+            member_pos,
+            started_at: now,
+            is_idle: false,
+            ttl,
+        };
+        cache.insert("live".to_owned(), entry(0, Duration::MAX));
+        for index in 0..512 {
+            let key = format!("expired-{index}");
+            cache.insert(key.clone(), entry(1, ttl));
+            assert_eq!(cache.get_valid(&key, now + ttl, |_| true), None);
+        }
+        assert_eq!(cache.map.len(), 1);
+        assert_eq!(cache.order.len(), 1, "expired sticky lookups left stale FIFO keys");
+        assert_eq!(cache.order.front().map(String::as_str), Some("live"));
+        assert_eq!(cache.get_valid("live", now + ttl, |_| true), Some(0));
+    }
+
+    #[test]
+    fn idle_sticky_entries_refresh_without_adding_unbounded_durations() {
+        let now = Instant::now();
+        let mut cache = StickyCache::new();
+        for ttl in [Duration::from_secs(60), Duration::MAX] {
+            cache.insert("idle".to_owned(), StickyEntry {
+                member_pos: 2,
+                started_at: now,
+                is_idle: true,
+                ttl,
+            });
+            for seconds in [40, 80] {
+                let tick = now + Duration::from_secs(seconds);
+                assert_eq!(cache.get_valid("idle", tick, |_| true), Some(2));
+            }
+            let end = now + Duration::from_secs(140);
+            let expected = (ttl == Duration::MAX).then_some(2);
+            assert_eq!(cache.get_valid("idle", end, |_| true), expected);
+        }
     }
 }
 

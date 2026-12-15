@@ -1032,7 +1032,7 @@ mod tests {
         let (h2, prefix) = read_reality_preface(&mut input, None, true, true).await.unwrap();
         assert!(h2);
         assert_eq!(prefix, H2);
-        assert!(input.is_empty());
+        assert_eq!(input, b"".as_slice());
         assert!(!accepts_reality_alpn(Some(b"http/1.1"), false, true));
         assert!(accepts_reality_alpn(Some(b"h2"), false, true));
         assert!(accepts_reality_alpn(None, false, true));

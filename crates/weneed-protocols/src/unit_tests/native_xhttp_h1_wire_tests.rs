@@ -219,7 +219,7 @@ async fn h1_stream_keeps_body_errors_and_commits_exactly_one_upload_terminator()
         zero.write(b"a").await.unwrap_err().kind(),
         io::ErrorKind::WriteZero
     );
-    assert!(zero.io.writes.is_empty());
+    assert_eq!(zero.io.writes, Vec::<u8>::new());
     let mut status = H1ConnectionIo::new(
         Script::new([Step::Data(
             b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n",

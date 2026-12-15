@@ -23,6 +23,21 @@ const MAX_DRAINING: usize = 4096;
 const DRAINING_CAP: Duration = Duration::from_secs(30);
 const MAX_DISK_BYTES: u64 = 16 * 1024 * 1024;
 
+fn read_bounded<R: std::io::Read>(reader: &mut R, maximum: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(maximum.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > maximum {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "input exceeds the configured byte limit",
+        ));
+    }
+    Ok(bytes)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FakeIpReverseLookup {
     Mapped(DomainName),
@@ -437,10 +452,9 @@ impl FakeIpPoolState {
         let Ok(mut file) = File::open(path) else {
             return;
         };
-        let mut bytes = Vec::new();
-        if file.read_to_end(&mut bytes).is_err() {
+        let Ok(bytes) = read_bounded(&mut file, MAX_DISK_BYTES) else {
             return;
-        }
+        };
         let Some(loaded) = decode_disk_pool(&bytes, &self.plan, now) else {
             let _ = fs::remove_file(path);
             return;
@@ -929,4 +943,25 @@ fn decode_disk_pool(
         cursor_v6,
         entries,
     })
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn bounded_reader_accepts_the_exact_limit() {
+        let mut input = Cursor::new(vec![7_u8; 32]);
+        let bytes = read_bounded(&mut input, 32).expect("exact-limit input must be accepted");
+        assert_eq!(bytes, vec![7_u8; 32]);
+    }
+
+    #[test]
+    fn bounded_reader_rejects_content_past_the_limit() {
+        let mut input = Cursor::new(vec![7_u8; 33]);
+        let error = read_bounded(&mut input, 32).expect_err("oversized input must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
 }

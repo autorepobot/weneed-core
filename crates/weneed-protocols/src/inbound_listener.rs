@@ -224,6 +224,7 @@ impl<'a> TcpAdmission<'a> {
     }
 
     /// Release a prechecked connection before acknowledging a listener stop.
+    #[cfg(feature = "experimental-vless-raw-async")]
     pub(crate) fn discard_pending(&mut self) {
         self.vetted = None;
     }

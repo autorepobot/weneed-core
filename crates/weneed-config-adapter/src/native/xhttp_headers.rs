@@ -3,16 +3,17 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::invalid;
 use crate::json::{JsonObject, field_path};
+use crate::xhttp::RawXhttp;
 use crate::ws::{is_protected_header, is_token};
 use crate::{ConfigError, MetadataPlacement, XhttpRequestHeaders, XhttpResponseHeaders};
 
 pub(super) fn parse_request_headers(
     settings: &mut JsonObject,
-    fields: &Map<String, Value>,
+    fields: &RawXhttp,
     mode: &str,
 ) -> Result<XhttpRequestHeaders, ConfigError> {
     let Some(headers) = settings.take_exact("requestHeaders") else {
@@ -68,7 +69,7 @@ pub(super) fn parse_request_headers(
 
 pub(super) fn parse_response_headers(
     settings: &mut JsonObject,
-    fields: &Map<String, Value>,
+    fields: &RawXhttp,
 ) -> Result<XhttpResponseHeaders, ConfigError> {
     let Some(headers) = settings.take_exact("responseHeaders") else {
         return Ok(XhttpResponseHeaders::default());
@@ -79,7 +80,7 @@ pub(super) fn parse_response_headers(
     };
     let mut seen = HashSet::new();
     let mut response = BTreeMap::new();
-    let sse = fields.get("noSSEHeader").and_then(Value::as_bool) != Some(true);
+    let sse = !fields.no_sse_header;
     for (name, configured) in headers {
         let path = field_path(&path, &name);
         let canonical = name.to_ascii_lowercase();
@@ -131,7 +132,7 @@ fn alternatives(configured: Value, path: &str) -> Result<Vec<String>, ConfigErro
 
 fn parse_cookie_group(
     group: &str,
-    fields: &Map<String, Value>,
+    fields: &RawXhttp,
     mode: &str,
     path: &str,
 ) -> Result<BTreeMap<String, String>, ConfigError> {
@@ -175,7 +176,7 @@ fn parse_cookie_group(
     Ok(pairs)
 }
 
-fn overlaps(fields: &Map<String, Value>, location: MetadataPlacement, name: &str) -> bool {
+fn overlaps(fields: &RawXhttp, location: MetadataPlacement, name: &str) -> bool {
     let header = location == MetadataPlacement::Header;
     let placement = if header { "header" } else { "cookie" };
     let same_name = |key: &str| {
@@ -187,16 +188,6 @@ fn overlaps(fields: &Map<String, Value>, location: MetadataPlacement, name: &str
     };
     let (padding_location, padding) = super::xhttp_placement::padding_key(fields);
     (padding_location == location && same_name(padding))
-        || [
-            ("sessionIDPlacement", "sessionIDKey"),
-            ("seqPlacement", "seqKey"),
-        ]
-        .iter()
-        .any(|(channel, key)| {
-            fields.get(*channel).and_then(Value::as_str) == Some(placement)
-                && fields
-                    .get(*key)
-                    .and_then(Value::as_str)
-                    .is_some_and(same_name)
-        })
+        || (fields.session_id_placement == placement && same_name(&fields.session_id_key))
+        || (fields.seq_placement == placement && same_name(&fields.seq_key))
 }

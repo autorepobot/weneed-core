@@ -1036,7 +1036,7 @@ mod direct_inbound_edge_tests {
         ))
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn direct_udp_tightens_with_outbound_only_when_inbound_and_route_omit_timeout() {
         let policy_enforcer = Arc::new(PolicyEnforcer::new(
             weneed_config_adapter::NativeConnectionPolicyPlan::default(),
@@ -1061,9 +1061,8 @@ mod direct_inbound_edge_tests {
             let peer = sock.local_addr().unwrap();
             let (_tx, rx) = mpsc::channel(4);
             let stop = CancellationToken::new();
-            let started = Instant::now();
             tokio::time::timeout(
-                Duration::from_secs(2),
+                Duration::from_secs(1),
                 run_udp_session(
                     b"q".to_vec(),
                     rx,
@@ -1085,7 +1084,6 @@ mod direct_inbound_edge_tests {
             .expect("outbound-tightened direct UDP session must exit quickly");
             assert!(opened.load(Ordering::SeqCst));
             assert_eq!(tighten_called.load(Ordering::SeqCst), 1);
-            assert!(started.elapsed() < Duration::from_secs(1));
         }
 
         // Negative/Precedence: explicit Level 3 `direct.settings.udpTimeoutSecs` MUST NOT be tightened by Level 4 outbound.
@@ -1104,13 +1102,7 @@ mod direct_inbound_edge_tests {
             let peer = sock.local_addr().unwrap();
             let (_tx, rx) = mpsc::channel(4);
             let stop = CancellationToken::new();
-            let stop_c = stop.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(160)).await;
-                stop_c.cancel();
-            });
-            let started = Instant::now();
-            run_udp_session(
+            let session = run_udp_session(
                 b"q".to_vec(),
                 rx,
                 dest,
@@ -1124,19 +1116,32 @@ mod direct_inbound_edge_tests {
                 outbound_tags,
                 Duration::from_secs(2),
                 Some(Duration::from_secs(10)),
-                stop,
-            )
-            .await;
+                stop.clone(),
+            );
+            tokio::pin!(session);
+
+            // Virtual time crosses the incorrect 50ms outbound timeout while
+            // remaining far below the explicit 10s inbound timeout.
+            let expired_early = tokio::select! {
+                biased;
+                () = &mut session => true,
+                () = tokio::time::sleep(Duration::from_millis(60)) => false,
+            };
+            assert!(
+                !expired_early,
+                "session must not expire at the 50ms outbound timeout"
+            );
             assert!(opened.load(Ordering::SeqCst));
             assert_eq!(
                 tighten_called.load(Ordering::SeqCst),
                 0,
                 "Level 3 direct.settings.udpTimeoutSecs must bypass Level 4 outbound tightening"
             );
-            assert!(
-                started.elapsed() >= Duration::from_millis(130),
-                "session must not expire early at 50ms outbound timeout"
-            );
+
+            stop.cancel();
+            tokio::time::timeout(Duration::from_secs(1), session)
+                .await
+                .expect("explicitly cancelled direct UDP session must exit promptly");
         }
     }
 }

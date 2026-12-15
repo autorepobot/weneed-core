@@ -130,9 +130,7 @@ pub async fn resolve_server(
 #[must_use]
 pub fn effective_connect_deadline(platform: &PlatformNetwork, deadline: Instant) -> Instant {
     match platform.connect_timeout() {
-        Some(timeout) => Instant::now()
-            .checked_add(timeout)
-            .map_or(deadline, |capped| deadline.min(capped)),
+        Some(timeout) => crate::deadline::constrain_deadline(deadline, Instant::now(), timeout),
         None => deadline,
     }
 }

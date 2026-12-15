@@ -3,13 +3,14 @@
 
 use std::num::{NonZeroU32, NonZeroU64};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use super::transport::http_fields;
+use super::transport::{NativeHttpFields, http_fields};
 use super::{integer, invalid, optional_bool, optional_string, required, take_object};
 use crate::config::GeneralLimits;
 use crate::json::JsonObject;
-use crate::{ConfigError, ConfigWarning, XhttpPlan};
+use crate::xhttp::RawXhttp;
+use crate::{ConfigError, ConfigWarning, Int32Range, XhttpPlan};
 
 /// A native integer range with inclusive bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -330,11 +331,18 @@ pub(super) fn parse(
             ));
         }
     };
-    let http = http_fields(&mut settings, inbound, authority)?;
-    let mut fields = http.fields;
-    let inbound_hosts = http.inbound_hosts;
-    let outbound_headers = http.outbound_headers;
-    fields.insert("mode".to_owned(), mode.into());
+    let NativeHttpFields {
+        host,
+        path,
+        headers,
+        inbound_hosts,
+        outbound_headers,
+    } = http_fields(&mut settings, inbound, authority)?;
+    let mut fields = RawXhttp::empty(settings_path.clone());
+    fields.host = host;
+    fields.path = path;
+    fields.headers = headers;
+    mode.clone_into(&mut fields.mode);
     if let Some(padding) = take_object(&mut settings, "padding")? {
         parse_padding(padding, &mut fields, warnings)?;
     }
@@ -346,7 +354,7 @@ pub(super) fn parse(
             ));
         }
         if let Some(value) = optional_bool(&mut settings, "noSseHeader")? {
-            fields.insert("noSSEHeader".to_owned(), value.into());
+            fields.no_sse_header = value;
         }
     } else {
         if settings.get_exact("noSseHeader").is_some() {
@@ -356,7 +364,7 @@ pub(super) fn parse(
             ));
         }
         if let Some(value) = optional_bool(&mut settings, "noGrpcHeader")? {
-            fields.insert("noGRPCHeader".to_owned(), value.into());
+            fields.no_grpc_header = value;
         }
     }
     let outbound_header_limits = if inbound {
@@ -380,10 +388,11 @@ pub(super) fn parse(
         } else {
             NativeXmuxRange::bounded(20, 80)
         };
-        fields.insert(
-            "scStreamUpServerSecs".to_owned(),
-            format!("{}-{}", su.min, su.max).into(),
-        );
+        fields.sc_stream_up_server_secs = Int32Range::from_native_bounds(
+            su.min,
+            su.max,
+            &settings.field_path("streamUpKeepAliveSecs"),
+        )?;
         Some(su)
     } else {
         None
@@ -463,10 +472,8 @@ pub(super) fn parse(
                 let path = packet_up.field_path("maxEachPostBytes");
                 let (min, max) = interval_or_scalar(value, &path, 1)?;
                 validate_post_bytes(min, max, &path)?;
-                fields.insert(
-                    "scMaxEachPostBytes".to_owned(),
-                    format!("{min}-{max}").into(),
-                );
+                fields.sc_max_each_post_bytes =
+                    Int32Range::from_native_bounds(min, max, &path)?;
             }
             if let Some(value) = packet_up.take_exact("minPostsIntervalMs") {
                 let path = packet_up.field_path("minPostsIntervalMs");
@@ -493,10 +500,11 @@ pub(super) fn parse(
         }
         if mode == "packet-up" && leg != Leg::IndependentDownload {
             let (min, max) = interval;
-            fields.insert(
-                "scMinPostsIntervalMs".to_owned(),
-                format!("{min}-{max}").into(),
-            );
+            fields.sc_min_posts_interval_ms = Int32Range::from_native_bounds(
+                min,
+                max,
+                &settings.field_path("packetUp.minPostsIntervalMs"),
+            )?;
         }
         let xmux = take_object(&mut settings, "xmux")?
             .unwrap_or_else(|| super::empty_object(settings.field_path("xmux")));
@@ -559,7 +567,7 @@ pub(super) fn parse(
         }
     };
     settings.finish()?;
-    crate::xhttp::parse_xhttp_value(Value::Object(fields), settings_path)
+    crate::xhttp::validate_native_xhttp(fields)
         .map(|plan| {
             plan.with_native(native)
                 .with_native_hosts(inbound_hosts)
@@ -653,7 +661,7 @@ fn normalize_uplink_method(method: String, path: &str) -> Result<String, ConfigE
 
 fn inbound_limits(
     mut limits: JsonObject,
-    fields: &mut Map<String, Value>,
+    fields: &mut RawXhttp,
     versions: XhttpVersions,
     mode: &str,
     stream_up_keep_alive_secs: NativeXmuxRange,
@@ -674,7 +682,8 @@ fn inbound_limits(
     if let Some(bytes) = each_post_bytes {
         let path = limits.field_path("maxEachPostBytes");
         validate_post_bytes(bytes, bytes, &path)?;
-        fields.insert("scMaxEachPostBytes".to_owned(), bytes.into());
+        fields.sc_max_each_post_bytes =
+            Int32Range::from_native_bounds(bytes, bytes, &path)?;
     }
     let eff_each_post = u64::from(each_post_bytes.unwrap_or(1_000_000));
     let allows_packet_up = matches!(mode, "auto" | "packet-up");
@@ -685,7 +694,7 @@ fn inbound_limits(
                 "buffered post limit must be positive",
             ));
         }
-        fields.insert("scMaxBufferedPosts".to_owned(), posts.into());
+        fields.sc_max_buffered_posts = i64::from(posts);
     }
     let pending_path = limits.field_path("maxPendingSessions");
     let max_pending_sessions = NonZeroU32::new(
@@ -789,7 +798,7 @@ fn header_limits(limits: &mut JsonObject) -> Result<NativeXhttpHeaderLimits, Con
 
 fn parse_padding(
     mut padding: JsonObject,
-    fields: &mut Map<String, Value>,
+    fields: &mut RawXhttp,
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<(), ConfigError> {
     if let Some(value) = padding.take_exact("bytes") {
@@ -798,10 +807,10 @@ fn parse_padding(
         if min == 0 || max > 65_536 {
             return Err(invalid(&path, "XHTTP padding bytes must be in 1..=65536"));
         }
-        fields.insert("xPaddingBytes".to_owned(), format!("{min}-{max}").into());
+        fields.x_padding_bytes = Int32Range::from_native_bounds(min, max, &path)?;
     }
     let obfs = optional_bool(&mut padding, "obfsMode")?.unwrap_or(false);
-    fields.insert("xPaddingObfsMode".to_owned(), obfs.into());
+    fields.x_padding_obfs_mode = obfs;
     if let Some(method) = optional_string(&mut padding, "method")? {
         match method.as_str() {
             "repeat-x" => {}
@@ -819,7 +828,7 @@ fn parse_padding(
                 ));
             }
         }
-        fields.insert("xPaddingMethod".to_owned(), method.into());
+        fields.x_padding_method = method;
     }
     for (field, legacy) in [
         ("placement", "xPaddingPlacement"),
@@ -843,7 +852,12 @@ fn parse_padding(
             {
                 return Err(invalid(path, "XHTTP padding names must be HTTP tokens"));
             }
-            fields.insert(legacy.to_owned(), value.into());
+            match legacy {
+                "xPaddingPlacement" => fields.x_padding_placement = value,
+                "xPaddingKey" => fields.x_padding_key = value,
+                "xPaddingHeader" => fields.x_padding_header = value,
+                _ => return Err(invalid(path, "unknown XHTTP padding field")),
+            }
         } else {
             warnings.push(ConfigWarning {
                 path,

@@ -183,7 +183,7 @@ fn chrome_h1_without_alps_fits_real_target_record_lengths_and_bounds_mldsa65() {
                 break;
             }
         }
-        assert!(!lengths.is_empty());
+        assert_ne!(lengths, Vec::<usize>::new());
         assert_eq!(
             prepared.observation_progress(&observation).unwrap(),
             expected,

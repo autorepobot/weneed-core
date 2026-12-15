@@ -115,7 +115,9 @@ struct TuicDirectDialContext<'a> {
 impl TuicDirectDialContext<'_> {
     fn attempt_hs_deadline(&self) -> Instant {
         self.hs_timeout
-            .map_or(self.deadline, |dur| self.deadline.min(Instant::now() + dur))
+            .map_or(self.deadline, |dur| {
+                crate::deadline::constrain_deadline(self.deadline, Instant::now(), dur)
+            })
     }
 }
 

@@ -759,29 +759,6 @@ impl OwnerState {
         }
     }
 
-    #[cfg(test)]
-    #[allow(
-        dead_code,
-        reason = "legacy compatibility helper retained for transition"
-    )]
-    pub(super) async fn lookup(
-        &mut self,
-        domain: &str,
-        query: ResolveQuery,
-        deadline: Instant,
-        cancellation: watch::Receiver<bool>,
-    ) -> LookupOutcome {
-        self.lookup_scoped(
-            domain,
-            query,
-            LookupRoute::default(),
-            deadline,
-            None,
-            cancellation,
-        )
-        .await
-    }
-
     pub(super) async fn lookup_scoped(
         &mut self,
         domain: &str,

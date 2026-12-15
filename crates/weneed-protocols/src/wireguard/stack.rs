@@ -2460,7 +2460,11 @@ mod dial_deadline_tests {
         let (h, stop, mut cmds) = handle();
         let began = DialInstant::now();
         let mut dial = std::pin::pin!(h.dial_tcp(dst(), Duration::from_secs(9)));
-        std::future::poll_fn(|cx| Poll::Ready(assert!(dial.as_mut().poll(cx).is_pending()))).await;
+        std::future::poll_fn(|cx| {
+            assert!(dial.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
         let StackCmd::DialTcp {
             deadline, reply_tx, ..
         } = cmds.try_recv().unwrap()
@@ -2487,8 +2491,11 @@ mod dial_deadline_tests {
         for stopped in [false, true] {
             let (h, _stop, mut cmds) = handle();
             let mut dial = std::pin::pin!(h.dial_tcp(dst(), Duration::from_secs(5)));
-            std::future::poll_fn(|cx| Poll::Ready(assert!(dial.as_mut().poll(cx).is_pending())))
-                .await;
+            std::future::poll_fn(|cx| {
+                assert!(dial.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
             let pending = cmds.try_recv().unwrap();
             if stopped {
                 cmds.close();

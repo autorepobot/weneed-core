@@ -56,8 +56,9 @@ fn bundle(
             "listen": {"address": "127.0.0.1", "port": 10899},
             "settings": {"versions": ["5"], "udpRelay": false}
         }],
-        "route": {"rules": rules, "final": final_tag}
+        "route": {"final": final_tag}
     });
+    value["route"]["rules"] = rules;
     value["outbound"] = outbounds;
     let config = parse_native_config_json(&value.to_string()).unwrap();
     crate::tcp_outbound::raw::prepare_tun(

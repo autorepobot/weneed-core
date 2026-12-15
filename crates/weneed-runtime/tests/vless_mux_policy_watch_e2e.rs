@@ -825,22 +825,27 @@ fn vless_reverse_tunnel_holds_max_user_connections_and_closes_on_expires_at() {
     wait_until_wall_time(expires_wall);
     let grace_end = expires_wall + Duration::from_secs(5);
     let mut rejected = false;
+    let mut after_echo = true;
     while SystemTime::now() < grace_end {
-        if !probe_socks_tcp_echo(
+        after_echo = probe_socks_tcp_echo(
             portal_socks_port,
             echo_v4,
             echo.addr.port(),
             b"rev-expired",
             Duration::from_millis(800),
-        ) {
+        );
+        if !after_echo {
             rejected = true;
             break;
         }
         thread::sleep(Duration::from_millis(100));
     }
+    let after_snapshot = portal.control().native_vless_server_snapshot();
+    // A successful CONNECT reply alone is only an optimistic acknowledgment.
+    // The expired reverse worker must also be unable to relay the echo payload.
     assert!(
         rejected,
-        "portal must tear down expired reverse tunnel worker and reject traffic after expiresAt"
+        "portal must tear down expired reverse tunnel worker and reject traffic after expiresAt: after_echo={after_echo}, snapshot={after_snapshot:?}"
     );
 
     bridge.control().shutdown_and_wait().unwrap();

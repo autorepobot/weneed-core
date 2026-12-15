@@ -77,6 +77,26 @@ fn drive_handshake(client: &mut ClientConnection, server: &mut ServerConnection)
 }
 
 #[test]
+fn resource_reload_manager_stop_variants_join_without_detached_workers() {
+    let registry = LiveReloadRegistry::new(&NativeTrustPlan::default()).unwrap();
+    for iteration in 0..12 {
+        let parent = CancellationToken::new();
+        let manager = ResourceReloadManager::start(Arc::clone(&registry), parent.clone()).unwrap();
+        match iteration % 3 {
+            0 => {
+                manager.cancel();
+                assert!(manager.finish());
+            }
+            1 => drop(manager),
+            _ => {
+                parent.cancel();
+                assert!(manager.finish());
+            }
+        }
+    }
+}
+
+#[test]
 fn live_hosts_table_reloads_and_preserves_old_on_bad_edit() {
     let dir = temp_dir("hosts");
     let hosts_path = dir.join("hosts.txt");

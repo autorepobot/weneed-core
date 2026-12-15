@@ -695,7 +695,7 @@ struct OwnedRealityServer(weneed_config_adapter::CoreConfigPlan);
 impl std::ops::Deref for OwnedRealityServer {
     type Target = weneed_config_adapter::RealityServerPlan;
     fn deref(&self) -> &Self::Target {
-        match self.0.inbounds()[0].stream().map(|s| s.security()) {
+        match self.0.inbounds()[0].stream().map(weneed_config_adapter::StreamPlan::security) {
             Some(weneed_config_adapter::StreamSecurityPlan::Reality(RealityPlan::Server(plan))) => plan,
             _ => panic!("expected server plan"),
         }

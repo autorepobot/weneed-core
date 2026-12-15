@@ -1549,7 +1549,11 @@ impl ClientRegistry {
                 stop: self.stop.clone(),
                 shutdown_deadline: Arc::clone(&self.shutdown_deadline),
                 cancel: dial.cancel.clone(),
-                deadline: dial.deadline.min(Instant::now() + hs_timeout),
+                deadline: crate::deadline::constrain_deadline(
+                    dial.deadline,
+                    Instant::now(),
+                    hs_timeout,
+                ),
                 authority,
                 lease,
                 port,

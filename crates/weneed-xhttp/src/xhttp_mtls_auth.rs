@@ -201,6 +201,8 @@ impl RetiredSessionTombstones {
         let record = self.entries.get(&key).copied()?;
         if record.expires_at <= now {
             self.entries.remove(&key);
+            // Keep lazy expiry coherent with FIFO eviction and later reinsertion of the same key.
+            self.order.retain(|ordered| *ordered != key);
             return None;
         }
         Some(record)
@@ -437,6 +439,27 @@ mod tests {
             })
             .await;
         });
+    }
+
+    #[test]
+    fn expired_tombstone_lookups_remove_stale_fifo_entries() {
+        let now = Instant::now();
+        let mut table = RetiredSessionTombstones::new(1_024);
+        let record = |expires_at| RetiredSessionRecord {
+            retired_auth_gen: 1,
+            principal: None,
+            expires_at,
+        };
+        table.insert("live", record(now + Duration::from_secs(60)), now);
+        for index in 0..512 {
+            let key = format!("expired-{index}");
+            table.insert(&key, record(now), now);
+            assert_eq!(table.lookup_active(&key, now), None);
+        }
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.order.len(), 1, "expired lookups left stale FIFO entries");
+        assert_eq!(table.order.front(), Some(&RetiredSessionTombstones::session_id_digest("live")));
+        assert!(table.lookup_active("live", now).is_some());
     }
 
     #[test]

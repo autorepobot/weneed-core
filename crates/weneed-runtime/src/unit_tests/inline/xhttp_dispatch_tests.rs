@@ -105,13 +105,13 @@ fn select(
 ) -> Result<(Destination, usize), TcpDispatchError> {
     check_dispatch_lifetime(deadline, cancellation)?;
     let target = destination(request.host().clone(), request.port())?;
-    let routed = routes.route_target_with_resolver(
+    let route_decision = routes.route_target_with_resolver(
         &target,
         &routes.resolver,
         cancellation,
         &weneed_routing_core::IngressContext::default(),
     )?;
-    Ok((routed.target, routed.outbound_index))
+    Ok((route_decision.target, route_decision.outbound_index))
 }
 
 fn platform() -> PlatformNetwork {

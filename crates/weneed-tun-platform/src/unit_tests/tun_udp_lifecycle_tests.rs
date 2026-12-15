@@ -11,6 +11,15 @@ use tokio::task::JoinSet;
 use weneed_tun_tcp::test_support::encode_udp_packet;
 use weneed_tun_tcp::{MemoryPacketIo, PacketIo, TunTcpConfig, TunUdpPacketConfig, UdpDatagram};
 
+#[test]
+fn nat_idle_deadline_disables_zero_and_handles_unrepresentable_intervals() {
+    let now = tokio::time::Instant::now();
+    assert_eq!(idle_deadline(now, Duration::ZERO), None);
+    let interval = Duration::from_secs(30);
+    assert_eq!(idle_deadline(now, interval), now.checked_add(interval));
+    assert_eq!(idle_deadline(now, Duration::from_secs(u64::MAX)), None);
+}
+
 fn outgoing_queue() -> (weneed_tun_tcp::TunTcpHandle, TunUdpSender) {
     let (io, _peer) = MemoryPacketIo::pair(1500, 8).unwrap();
     let (stack, _tcp, port) =

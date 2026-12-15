@@ -362,9 +362,9 @@ fn config_with_inbound(
             "trust": {"caCertFiles": [root().join("reference/certs/ca.crt")]}
         }
     });
-    json!({
+    let mut value = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
-        "inbound": [inbound],
+        "inbound": [],
         "outbound": [
             {
                 "tag": "anytls",
@@ -405,7 +405,9 @@ fn config_with_inbound(
             ],
             "final": "anytls"
         }
-    })
+    });
+    value["inbound"] = Value::Array(vec![inbound]);
+    value
 }
 
 fn socks_config(ports: [u16; 3], tcp: [SocketAddrV4; 3], udp: [SocketAddrV4; 2]) -> Value {

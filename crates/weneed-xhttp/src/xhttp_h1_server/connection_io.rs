@@ -382,29 +382,29 @@ pub(super) async fn read_server_bytes(
     if remaining.is_zero() {
         return Err(timeout_end);
     }
-    let mut scratch = vec![0_u8; SERVER_IO_CHUNK_BYTES];
+    buffer
+        .try_reserve(SERVER_IO_CHUNK_BYTES)
+        .map_err(|_| H1ServerConnectionEnd::Framing(H1CodecError::AllocationFailed))?;
+    let mut limited = (&mut *io).take(SERVER_IO_CHUNK_BYTES as u64);
+    let read = limited.read_buf(buffer);
     let read = match draining {
         Some(draining) => {
             tokio::select! {
                 () = forced.cancelled() => return Err(H1ServerConnectionEnd::Cancelled),
                 () = draining.cancelled() => return Err(H1ServerConnectionEnd::Draining),
-                result = timeout(remaining, io.read(&mut scratch)) => result,
+                result = timeout(remaining, read) => result,
             }
         }
         None => {
             tokio::select! {
                 () = forced.cancelled() => return Err(H1ServerConnectionEnd::Cancelled),
-                result = timeout(remaining, io.read(&mut scratch)) => result,
+                result = timeout(remaining, read) => result,
             }
         }
     };
     let read = read
         .map_err(|_| timeout_end)?
         .map_err(|_| H1ServerConnectionEnd::Io)?;
-    buffer
-        .try_reserve(read)
-        .map_err(|_| H1ServerConnectionEnd::Framing(H1CodecError::AllocationFailed))?;
-    buffer.extend_from_slice(scratch.get(..read).unwrap_or(&scratch));
     *bytes_read = bytes_read.saturating_add(read as u64);
     #[cfg(any(test, feature = "test-support"))]
     if let Some(diagnostic) = diagnostic {

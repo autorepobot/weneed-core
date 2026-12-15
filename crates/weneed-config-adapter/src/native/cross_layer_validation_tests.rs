@@ -479,6 +479,7 @@ fn vless_udp_encoding_and_xudp_mux_validation_and_warning() {
     clippy::too_many_lines,
     reason = "covers hopping.ips ipStrategy conflicts and TLS verifyServerNames/insecure matrix across protocols"
 )]
+#[cfg(feature = "transport-xhttp-h3")]
 fn hopping_ip_strategy_conflict_and_tls_verify_server_names_or_insecure() {
     // Negative 1: Hysteria2 IPv4 hopping.ips + dial.ipStrategy: "ipv6Only" rejected.
     let hy2_conflict = base_doc(
