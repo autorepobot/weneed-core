@@ -285,11 +285,13 @@ fn service_binding(priority: &str, target: &str, params: &[String]) -> Option<Ve
     }
     let mut values = BTreeMap::new();
     for param in params {
-        let (key, value) = param
+        let (key_text, value) = param
             .split_once('=')
             .map_or((param.as_str(), None), |(key, value)| (key, Some(value)));
-        let key = param_key(key)?;
+        let key = param_key(key_text)?;
         let data = match (key, value) {
+            // RFC 9460 §2.1: numeric keys already carry the wire value.
+            (_, value) if key_text.starts_with("key") => decode_text(value.unwrap_or(""))?,
             (0, Some(value)) => {
                 let mut keys = value
                     .split(',')
@@ -393,7 +395,7 @@ fn valid_rdata(kind: u16, data: &[u8]) -> bool {
             .and_then(|end| raw_name_end(data, end))
             .is_some_and(|end| end + 20 == data.len()),
         24 | 46 => raw_name_end(data, 18).is_some_and(|end| end < data.len()),
-        64 | 65 => super::DnsSvcbRecord::parse(data).is_some(),
+        64 | 65 => super::DnsSvcbRecord::parse_predefined(data).is_some(),
         13 | 16 | 99 => {
             let mut cursor = 0;
             let mut strings = 0;
@@ -552,4 +554,87 @@ fn hex(text: &str) -> Option<Vec<u8>> {
                 .and_then(|s| u8::from_str_radix(s, 16).ok())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Value, parse_record};
+
+    #[test]
+    fn numeric_svcparams_preserve_wire_bytes_and_validate_known_keys() {
+        let parse = |params: &str| {
+            parse_record(
+                Value::String(format!("example.test. 60 IN HTTPS 1 . {params}")),
+                "$",
+            )
+        };
+        let numeric = parse(r"key3=\001\187 key667=hello").unwrap();
+        let named = parse("port=443 key667=hello").unwrap();
+        assert_eq!(numeric.rdata, named.rdata);
+        assert_eq!(
+            &*numeric.rdata,
+            &[
+                0, 1, 0, 0, 3, 0, 2, 1, 187, 2, 155, 0, 5, b'h', b'e', b'l', b'l', b'o'
+            ],
+        );
+        assert!(parse(r"key0=\000\003 key3=\001\187").is_ok());
+        assert!(parse(r"key1=\002h2 key2").is_ok());
+        for invalid in [
+            "key3=443",
+            r"key3=\001",
+            r"key3=\001\187 port=443",
+            "key2",
+            r"key0=\000\003",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn ech_svcparam_validates_the_same_wire_format_for_both_spellings() {
+        use super::{Base64, Encoding};
+        use std::fmt::Write as _;
+
+        let parse = |param: &str| {
+            parse_record(
+                Value::String(format!("example.test. 60 IN HTTPS 1 . {param}")),
+                "$",
+            )
+        };
+        let named = |wire: &[u8]| format!("ech={}", Base64::encode_string(wire));
+        let numeric = |wire: &[u8]| {
+            let mut text = String::from("key5=");
+            for byte in wire {
+                write!(text, "\\{byte:03}").unwrap();
+            }
+            text
+        };
+
+        let mut contents = vec![1, 0, 32, 0, 32, 9];
+        contents.extend([0; 31]);
+        contents.extend([0, 4, 0, 1, 0, 1, 0, 12]);
+        contents.extend(b"example.test");
+        contents.extend([0, 0]);
+        let length = u16::try_from(contents.len()).unwrap();
+        let mut list = (length + 4).to_be_bytes().to_vec();
+        list.extend([0xfe, 0x0d]);
+        list.extend(length.to_be_bytes());
+        list.extend(contents);
+        for valid in [list.as_slice(), &[0, 4, 0x12, 0x34, 0, 0]] {
+            assert_eq!(
+                parse(&named(valid)).unwrap().rdata,
+                parse(&numeric(valid)).unwrap().rdata,
+            );
+        }
+        for invalid in [
+            &[][..],
+            &[0, 0],
+            &list[..list.len() - 1],
+            &[0, 4, 0xfe, 0x0d, 0, 0],
+            &[0, 4, 0x12, 0x34, 0, 1],
+        ] {
+            assert!(parse(&named(invalid)).is_err(), "{invalid:?}");
+            assert!(parse(&numeric(invalid)).is_err(), "{invalid:?}");
+        }
+    }
 }

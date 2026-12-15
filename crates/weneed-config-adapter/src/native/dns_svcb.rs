@@ -19,6 +19,14 @@ impl<'a> DnsSvcbRecord<'a> {
     /// Parses uncompressed RDATA and validates the ordered `SvcParam` list.
     #[must_use]
     pub fn parse(wire: &'a [u8]) -> Option<Self> {
+        Self::parse_inner(wire, false)
+    }
+
+    pub(super) fn parse_predefined(wire: &'a [u8]) -> Option<Self> {
+        Self::parse_inner(wire, true)
+    }
+
+    fn parse_inner(wire: &'a [u8], validate_ech: bool) -> Option<Self> {
         let service_mode = word(wire, 0)? != 0;
         let mut offset = target_end(wire)?;
         let mut mandatory = &[][..];
@@ -40,6 +48,7 @@ impl<'a> DnsSvcbRecord<'a> {
                 3 if length == 2 => {}
                 4 if length > 0 && length % 4 == 0 => ipv4_hint = Some(offset..end),
                 6 if length > 0 && length % 16 == 0 => ipv6_hint = Some(offset..end),
+                5 if validate_ech && !valid_ech_config_list(value) => return None,
                 0..=4 | 6 => return None,
                 _ => {}
             }
@@ -97,6 +106,62 @@ impl<'a> DnsSvcbRecord<'a> {
         projected.extend_from_slice(suffix);
         Some(Cow::Owned(projected))
     }
+}
+
+// RFC 9848 §3: the ech SvcParam carries a length-prefixed ECHConfigList.
+fn valid_ech_config_list(mut wire: &[u8]) -> bool {
+    let Some(mut configs) = ech_vector(&mut wire) else {
+        return false;
+    };
+    if !wire.is_empty() || configs.is_empty() {
+        return false;
+    }
+    while let Some((version, rest)) = configs.split_first_chunk::<2>() {
+        configs = rest;
+        let Some(contents) = ech_vector(&mut configs) else {
+            return false;
+        };
+        // RFC 9849 §4: unknown versions remain opaque.
+        if *version == [0xfe, 0x0d] && valid_ech_contents(contents).is_none() {
+            return false;
+        }
+    }
+    configs.is_empty()
+}
+
+fn valid_ech_contents(mut contents: &[u8]) -> Option<()> {
+    contents = contents.get(3..)?; // config_id and kem_id
+    if ech_vector(&mut contents)?.is_empty() {
+        return None;
+    }
+    let suites = ech_vector(&mut contents)?;
+    if suites.is_empty() || !suites.len().is_multiple_of(4) {
+        return None;
+    }
+    let [_, name_len, rest @ ..] = contents else {
+        return None;
+    };
+    if *name_len == 0 {
+        return None;
+    }
+    contents = rest.get(usize::from(*name_len)..)?;
+    let mut extensions = ech_vector(&mut contents)?;
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some((kind, rest)) = extensions.split_first_chunk::<2>() {
+        extensions = rest;
+        ech_vector(&mut extensions)?;
+        if !seen.insert(*kind) {
+            return None;
+        }
+    }
+    (contents.is_empty() && extensions.is_empty()).then_some(())
+}
+
+fn ech_vector<'a>(wire: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (length, rest) = wire.split_first_chunk::<2>()?;
+    let (value, tail) = rest.split_at_checked(usize::from(u16::from_be_bytes(*length)))?;
+    *wire = tail;
+    Some(value)
 }
 
 fn word(wire: &[u8], index: usize) -> Option<u16> {
