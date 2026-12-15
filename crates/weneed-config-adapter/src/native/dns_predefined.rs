@@ -306,14 +306,19 @@ fn service_binding(priority: &str, target: &str, params: &[String]) -> Option<Ve
                 keys.into_iter().flat_map(u16::to_be_bytes).collect()
             }
             (1, Some(value)) => {
+                let value = decode_text(value)?;
+                // RFC 9460 §7.1.1 permits rejecting list escapes in named ALPN;
+                // use the opaque key1 form to encode commas or backslashes.
+                if value.contains(&b'\\') {
+                    return None;
+                }
                 let mut data = Vec::new();
-                for alpn in value.split(',') {
-                    let value = decode_text(alpn)?;
-                    if value.is_empty() {
+                for alpn in value.split(|&byte| byte == b',') {
+                    if alpn.is_empty() {
                         return None;
                     }
-                    data.push(u8::try_from(value.len()).ok()?);
-                    data.extend(value);
+                    data.push(u8::try_from(alpn.len()).ok()?);
+                    data.extend_from_slice(alpn);
                 }
                 data
             }
@@ -636,5 +641,30 @@ mod tests {
             assert!(parse(&named(invalid)).is_err(), "{invalid:?}");
             assert!(parse(&numeric(invalid)).is_err(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn alpn_decodes_zone_escapes_before_splitting_and_rejects_list_escapes() {
+        let parse = |param: &str| {
+            parse_record(
+                Value::String(format!("example.test. 60 IN HTTPS 16 . {param}")),
+                "$",
+            )
+        };
+        let plain = parse("alpn=h2,h3").unwrap();
+        let escaped = parse(r"alpn=\1042\044h3").unwrap();
+        assert_eq!(plain.rdata, escaped.rdata);
+        assert_eq!(&plain.rdata[7..], b"\x02h2\x02h3");
+
+        for invalid in [
+            r#"alpn="f\\\\oo\\,bar,h2""#,
+            r"alpn=f\\\092oo\092,bar,h2",
+            "alpn=h2,,h3",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+
+        let raw = parse(r"key1=\008f\092oo\044bar\002h2").unwrap();
+        assert_eq!(&raw.rdata[7..], b"\x08f\\oo,bar\x02h2");
     }
 }
