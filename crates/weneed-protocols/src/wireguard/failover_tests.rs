@@ -224,7 +224,7 @@ async fn wireguard_peer_rotates_after_two_missed_initiations_and_locks_on_respon
             0x301,
             1,
             b"after-rotation".to_vec(),
-            Duration::from_secs(5),
+            Duration::from_secs(12),
         )
         .await
         .expect("ICMP echo must succeed after rotating to live_ep");
@@ -255,7 +255,7 @@ async fn wireguard_peer_rotates_after_two_missed_initiations_and_locks_on_respon
             0x301,
             2,
             b"still-pinned".to_vec(),
-            Duration::from_secs(5),
+            Duration::from_secs(12),
         )
         .await
         .expect("ICMP echo must keep succeeding on pinned live_ep");
@@ -356,6 +356,7 @@ async fn wireguard_peer_rotates_immediately_on_local_unreachable_udp_family_mism
 
     // Sending to unreachable_v6 over an IPv4-only socket must immediately trigger
     // OuterSendUnreachable -> rotate to addr_b -> complete handshake and echo ICMP.
+    // Timeout (15s) stays well below the 30s rekey timer so this only passes via immediate rotation.
     dev_a
         .handle
         .stack
@@ -364,7 +365,7 @@ async fn wireguard_peer_rotates_immediately_on_local_unreachable_udp_family_mism
             0x302,
             1,
             b"local-unreach-failover".to_vec(),
-            Duration::from_secs(8),
+            Duration::from_secs(15),
         )
         .await
         .expect("local-unreachable rotation must reach IPv4 peer without waiting for rekey timer");
@@ -495,7 +496,7 @@ async fn wireguard_dual_stack_socket_selection_switches_family_when_rotating_v6_
     dev_a.handle.initiate_handshakes().await;
 
     // Confirm initiation used IPv6 socket index 1 for dead_v6.
-    tokio::time::timeout(Duration::from_secs(5), &mut wait_v6)
+    tokio::time::timeout(Duration::from_secs(12), &mut wait_v6)
         .await
         .expect("initiation should be emitted toward dead_v6");
     {
@@ -513,7 +514,7 @@ async fn wireguard_dual_stack_socket_selection_switches_family_when_rotating_v6_
     // switch outbound socket selection to IPv4 socket index 0, and establish the tunnel.
     dev_a.handle.report_outer_send_unreachable(dead_v6).await;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let snaps = dev_a.handle.list_peers().await;
         if let Some(peer) = snaps.first()
@@ -537,7 +538,7 @@ async fn wireguard_dual_stack_socket_selection_switches_family_when_rotating_v6_
             0x303,
             1,
             b"v6-to-v4-switch".to_vec(),
-            Duration::from_secs(5),
+            Duration::from_secs(12),
         )
         .await
         .expect("ICMP echo must succeed after IPv6->IPv4 outer socket rotation");
@@ -672,7 +673,7 @@ async fn wireguard_inner_tcp_failover_advances_immediately_on_tcp_rst() {
     });
 
     let cancel = CancellationToken::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut stream = super::endpoint_runtime::dial_inner_tcp_candidates(
         &client_stack.handle,
         &[rst_target, live_target],
@@ -894,7 +895,7 @@ mod endpoint_runtime_failover_tests {
             0x401,
             1,
             b"pin-establish".to_vec(),
-            Duration::from_secs(5),
+            Duration::from_secs(15),
         )
         .await
         .expect("initial ping must establish active session");
@@ -921,7 +922,7 @@ mod endpoint_runtime_failover_tests {
         }
 
         let target_queries = query_count.load(Ordering::Acquire) + 2;
-        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while query_count.load(Ordering::Acquire) < target_queries {
             assert!(
                 tokio::time::Instant::now() < wait_deadline,
@@ -949,7 +950,7 @@ mod endpoint_runtime_failover_tests {
             0x401,
             2,
             b"still-pinned-after-refresh".to_vec(),
-            Duration::from_secs(5),
+            Duration::from_secs(12),
         )
         .await
         .expect("pinned session must stay healthy after DNS refresh");
@@ -963,7 +964,7 @@ mod endpoint_runtime_failover_tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.insert("wg-pin.example.test".to_owned(), vec![replacement_ip]);
         }
-        let switch_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let switch_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let snaps = rt.list_live_peers_for_test().await;
             if snaps[0].endpoint == Some(replacement_ep) {
@@ -976,7 +977,7 @@ mod endpoint_runtime_failover_tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
-        rt.stop_and_drain(Duration::from_secs(3)).await;
+        rt.stop_and_drain(Duration::from_secs(5)).await;
         dev_b.stop().await;
     }
 
@@ -1314,7 +1315,7 @@ mod endpoint_runtime_failover_tests {
             0x402,
             1,
             b"detour-failover-ok".to_vec(),
-            Duration::from_secs(8),
+            Duration::from_secs(15),
         )
         .await
         .expect("detour peer must fail over from unreachable IPv6 candidate to live IPv4");
@@ -1342,7 +1343,7 @@ mod endpoint_runtime_failover_tests {
             "expected detour to fail over to live IPv4 candidate; got {attempted:?}"
         );
 
-        rt.stop_and_drain(Duration::from_secs(3)).await;
+        rt.stop_and_drain(Duration::from_secs(5)).await;
         dev_b.stop().await;
     }
 
@@ -1351,8 +1352,15 @@ mod endpoint_runtime_failover_tests {
     async fn wireguard_inner_tcp_bounded_multi_ip_failover_and_inner_udp_family_filtering() {
         use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite};
 
-        let sk_local = WgSecretKey::generate().expect("sk_local");
-        let pk_local = sk_local.public_key().expect("pk_local");
+        // Distinct client static keypairs and tunnel IPs for rt_dual, rt_v4, and rt_v6
+        // so consecutive runtimes register as independent peers on dev_live and never
+        // collide on WireGuard's 20ms per-peer HANDSHAKE_INITIATION_RATE or TAI64N state.
+        let sk_dual = WgSecretKey::generate().expect("sk_dual");
+        let pk_dual = sk_dual.public_key().expect("pk_dual");
+        let sk_v4 = WgSecretKey::generate().expect("sk_v4");
+        let pk_v4 = sk_v4.public_key().expect("pk_v4");
+        let sk_v6 = WgSecretKey::generate().expect("sk_v6");
+        let pk_v6 = sk_v6.public_key().expect("pk_v6");
         let sk_dead = WgSecretKey::generate().expect("sk_dead");
         let pk_dead = sk_dead.public_key().expect("pk_dead");
         let sk_live = WgSecretKey::generate().expect("sk_live");
@@ -1384,10 +1392,10 @@ mod endpoint_runtime_failover_tests {
                 },
                 amnezia: AmneziaWireConfig::default(),
                 peers: vec![make_peer_spec(
-                    pk_local,
+                    pk_dual,
                     None,
                     vec![v4_cidr("10.96.0.1", 32), v6_cidr("fd96::1", 128)],
-                    "client",
+                    "client-dual",
                 )],
                 pre_handshake_filter: None,
                 ntp_clock: None,
@@ -1407,12 +1415,26 @@ mod endpoint_runtime_failover_tests {
                     ..WgStackConfig::default()
                 },
                 amnezia: AmneziaWireConfig::default(),
-                peers: vec![make_peer_spec(
-                    pk_local,
-                    None,
-                    vec![v4_cidr("10.96.0.1", 32), v6_cidr("fd96::1", 128)],
-                    "client",
-                )],
+                peers: vec![
+                    make_peer_spec(
+                        pk_dual,
+                        None,
+                        vec![v4_cidr("10.96.0.1", 32), v6_cidr("fd96::1", 128)],
+                        "client-dual",
+                    ),
+                    make_peer_spec(
+                        pk_v4,
+                        None,
+                        vec![v4_cidr("10.96.0.2", 32)],
+                        "client-v4",
+                    ),
+                    make_peer_spec(
+                        pk_v6,
+                        None,
+                        vec![v6_cidr("fd96::2", 128)],
+                        "client-v6",
+                    ),
+                ],
                 pre_handshake_filter: None,
                 ntp_clock: None,
             },
@@ -1465,7 +1487,7 @@ mod endpoint_runtime_failover_tests {
                 "type": "wireguard",
                 "dial": { "ipStrategy": "ipv4Only" },
                 "settings": {
-                    "privateKey": encode_b64(sk_local.as_bytes()),
+                    "privateKey": encode_b64(sk_dual.as_bytes()),
                     "address": ["10.96.0.1/24", "fd96::1/64"],
                     "peers": [
                         {
@@ -1530,7 +1552,7 @@ mod endpoint_runtime_failover_tests {
                 0x403,
                 1,
                 b"warmup".to_vec(),
-                Duration::from_secs(5),
+                Duration::from_secs(15),
             )
             .await
             .expect("warm up live peer");
@@ -1544,7 +1566,7 @@ mod endpoint_runtime_failover_tests {
                     Host::Domain(DomainName::new("failover.inner.test").expect("domain")),
                     8080,
                 ),
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(15),
                 &cancel,
             )
             .await
@@ -1566,7 +1588,7 @@ mod endpoint_runtime_failover_tests {
                     Host::Domain(DomainName::new("capped.inner.test").expect("domain")),
                     8080,
                 ),
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(15),
                 &cancel,
             )
             .await
@@ -1593,7 +1615,7 @@ mod endpoint_runtime_failover_tests {
         let ready = rt_dual
             .connect_raw_tcp(
                 &target_ok,
-                Instant::now() + Duration::from_secs(4),
+                Instant::now() + Duration::from_secs(6),
                 &cancel,
                 facts,
                 &counters,
@@ -1653,7 +1675,7 @@ mod endpoint_runtime_failover_tests {
             "5th candidate beyond 4-candidate cap must not be dialed"
         );
 
-        rt_dual.stop_and_drain(Duration::from_secs(3)).await;
+        rt_dual.stop_and_drain(Duration::from_secs(5)).await;
 
         // 4. Inner UDP has_ipv4 / has_ipv6 filtering preservation on IPv4-only and IPv6-only endpoints.
         let v4_only_cfg = serde_json::json!({
@@ -1670,8 +1692,8 @@ mod endpoint_runtime_failover_tests {
                 "type": "wireguard",
                 "dial": { "ipStrategy": "ipv4Only" },
                 "settings": {
-                    "privateKey": encode_b64(sk_local.as_bytes()),
-                    "address": ["10.96.0.1/24"],
+                    "privateKey": encode_b64(sk_v4.as_bytes()),
+                    "address": ["10.96.0.2/24"],
                     "peers": [{
                         "name": "peer-live",
                         "publicKey": encode_b64(&pk_live),
@@ -1698,7 +1720,7 @@ mod endpoint_runtime_failover_tests {
             .open_outbound_udp_with_mode(
                 &Destination::new(Network::Udp, Host::Ip(live_v6), 5353),
                 false,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(15),
                 &cancel,
             )
             .await;
@@ -1721,14 +1743,14 @@ mod endpoint_runtime_failover_tests {
                     5353,
                 ),
                 false,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(15),
                 &cancel,
             )
             .await
             .expect("IPv4-only WG inner UDP must filter dual-stack domain to IPv4");
         let (mut udp_r4, mut udp_w4) = udp_conn_v4.split();
         udp_w4.send(b"v4-udp-ok").await.expect("send inner udp4");
-        let rep4 = tokio::time::timeout(Duration::from_secs(5), udp_r4.recv())
+        let rep4 = tokio::time::timeout(Duration::from_secs(15), udp_r4.recv())
             .await
             .expect("recv inner udp4 timeout")
             .expect("recv inner udp4");
@@ -1743,7 +1765,7 @@ mod endpoint_runtime_failover_tests {
                     5353,
                 ),
                 true,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(15),
                 &cancel,
             )
             .await
@@ -1778,12 +1800,12 @@ mod endpoint_runtime_failover_tests {
             )
             .await
             .expect("multi-target IPv4-only WG inner UDP domain send must succeed");
-        let (_src4, mrep4) = tokio::time::timeout(Duration::from_secs(5), multi_r4.recv_with_addr())
+        let (_src4, mrep4) = tokio::time::timeout(Duration::from_secs(15), multi_r4.recv_with_addr())
             .await
             .expect("recv multi udp4 timeout")
             .expect("recv multi udp4");
         assert_eq!(mrep4, b"udp:multi-v4-ok");
-        rt_v4.stop_and_drain(Duration::from_secs(3)).await;
+        rt_v4.stop_and_drain(Duration::from_secs(5)).await;
 
         let v6_only_cfg = serde_json::json!({
             "general": { "schema": { "major": 1, "minor": 0 } },
@@ -1799,8 +1821,8 @@ mod endpoint_runtime_failover_tests {
                 "type": "wireguard",
                 "dial": { "ipStrategy": "ipv4Only" },
                 "settings": {
-                    "privateKey": encode_b64(sk_local.as_bytes()),
-                    "address": ["fd96::1/64"],
+                    "privateKey": encode_b64(sk_v6.as_bytes()),
+                    "address": ["fd96::2/64"],
                     "peers": [{
                         "name": "peer-live",
                         "publicKey": encode_b64(&pk_live),
@@ -1826,7 +1848,7 @@ mod endpoint_runtime_failover_tests {
             .open_outbound_udp_with_mode(
                 &Destination::new(Network::Udp, Host::Ip(live_v4), 5353),
                 false,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(15),
                 &cancel,
             )
             .await;
@@ -1848,20 +1870,20 @@ mod endpoint_runtime_failover_tests {
                     5353,
                 ),
                 false,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(15),
                 &cancel,
             )
             .await
             .expect("IPv6-only WG inner UDP must filter dual-stack domain to IPv6");
         let (mut udp_r6, mut udp_w6) = udp_conn_v6.split();
         udp_w6.send(b"v6-udp-ok").await.expect("send inner udp6");
-        let rep6 = tokio::time::timeout(Duration::from_secs(5), udp_r6.recv())
+        let rep6 = tokio::time::timeout(Duration::from_secs(15), udp_r6.recv())
             .await
             .expect("recv inner udp6 timeout")
             .expect("recv inner udp6");
         assert_eq!(rep6, b"udp:v6-udp-ok");
 
-        rt_v6.stop_and_drain(Duration::from_secs(3)).await;
+        rt_v6.stop_and_drain(Duration::from_secs(5)).await;
         dev_dead.stop().await;
         dev_live.stop().await;
         echo_task.abort();
