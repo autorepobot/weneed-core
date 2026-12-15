@@ -18,6 +18,96 @@ fn write_temp_dir(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn selector_commit_preserves_connections_and_snapshot_on_failure() {
+    use std::fs;
+
+    let root = write_temp_dir("selector-commit");
+    let config = serde_json::json!({
+        "general": {"schema": {"major": 1, "minor": 0},
+            "state": {"enabled": true, "dir": root, "storeSelected": true}},
+        "inbound": [{"tag": "in", "protocol": "socks",
+            "listen": {"address": "127.0.0.1", "port": 10910},
+            "settings": {"versions": ["5"], "udpRelay": false}}],
+        "outbound": [
+            {"tag": "a", "protocol": "direct"},
+            {"tag": "b", "protocol": "direct"},
+            {"tag": "first", "group": "selector", "settings": {
+                "members": ["a", "b"], "default": "a", "interruptExisting": true}},
+            {"tag": "second", "group": "selector", "settings": {
+                "members": ["a", "b"], "default": "a"}}
+        ],
+        "route": {"final": "first"}
+    });
+    let plan = parse_native_config_json(&config.to_string()).expect("two selectors");
+    let store = crate::config_driven_dns::state_store::open_or_reuse(
+        plan.state().expect("state enabled"),
+    ).expect("open selector state");
+    let registry = OutboundGroupRegistry::from_config(&plan);
+    registry.attach_state_store(Arc::clone(&store));
+    let bus = Arc::new(crate::EventBus::new());
+    registry.set_event_bus(Arc::clone(&bus));
+    assert_eq!(registry.select_member("first", "b"), Ok(true));
+    let tokens = [Network::Tcp, Network::Udp].map(|network| {
+        let target = Destination::new(network, Host::Ip(Ipv4Addr::LOCALHOST.into()), 80);
+        let (index, token) = registry.resolve_outbound(2, &target, &IngressContext::default())
+            .expect("resolve selected member");
+        assert_eq!(index, 1);
+        token.expect("interruptible generation")
+    });
+    let epoch = registry.selection_epoch();
+    let seq = bus.current_seq();
+    let file = store.directory().join("selected-groups.bin");
+    let saved = store.directory().join("saved");
+    fs::rename(&file, &saved).expect("preserve committed state");
+    fs::create_dir(&file).expect("block replacement");
+    assert_eq!(registry.select_member("first", "a"), Err(OutboundGroupSelectError::PersistenceFailed));
+    assert_eq!(registry.selection_epoch(), epoch);
+    assert_eq!(bus.current_seq(), seq);
+    assert!(tokens.iter().all(|token| !token.is_cancelled()));
+    assert!(registry.snapshots().iter().any(|s| s.tag == "first" && s.selected == "b"));
+    fs::remove_dir(&file).expect("unblock replacement");
+    fs::rename(saved, &file).expect("restore committed state");
+    assert_eq!(registry.select_member("second", "b"), Ok(true));
+    let disk = load_selected_groups(store.directory());
+    assert_eq!(disk["first"], "b");
+    assert_eq!(disk["second"], "b");
+    assert_eq!(registry.select_member("first", "a"), Ok(true));
+    assert!(tokens.iter().all(GroupCancellation::is_cancelled));
+    assert_concurrent_selections(&registry, &store, &bus);
+    drop(registry);
+    drop(store);
+    fs::remove_dir_all(root).expect("remove selector fixture");
+}
+
+fn assert_concurrent_selections(registry: &OutboundGroupRegistry, store: &StateStore, bus: &Arc<crate::EventBus>) {
+    let mut events = bus.subscribe(None);
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for (tag, member) in [("first", "a"), ("first", "b"), ("second", "a"), ("second", "b")] {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                registry.select_member(tag, member).expect("concurrent selector commit");
+            });
+        }
+    });
+    let mut published = BTreeMap::new();
+    for _ in 0..4 {
+        let Some(crate::EventDelivery::Event(event)) = events.try_next() else {
+            panic!("missing selector event");
+        };
+        let data: serde_json::Value = serde_json::from_str(&event.data_json).expect("selection event");
+        published.insert(data["group"].as_str().expect("group").to_owned(),
+            data["selected"].as_str().expect("selection").to_owned());
+    }
+    let disk = load_selected_groups(store.directory());
+    assert_eq!(disk, published);
+    for active in registry.snapshots() {
+        assert_eq!(disk[&active.tag], active.selected);
+    }
+}
+
+#[test]
 fn selector_persistence_and_interrupt() {
     let state_dir = write_temp_dir("selector");
     let json = serde_json::json!({

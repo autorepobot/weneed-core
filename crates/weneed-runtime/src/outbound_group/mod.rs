@@ -455,14 +455,19 @@ impl GroupSlot {
     }
 }
 
+#[derive(Default)]
+struct SelectorState {
+    store: Option<Arc<StateStore>>,
+    committed: BTreeMap<String, String>,
+}
+
 /// Runtime state and routing coordinator for all `outbound[].group` entries in a `CoreConfigPlan`.
 pub struct OutboundGroupRegistry {
     outbounds: Box<[OutboundMeta]>,
     slots: Box<[Option<Arc<GroupSlot>>]>,
     tag_to_slot: HashMap<Box<str>, Arc<GroupSlot>>,
-    state_store: Mutex<Option<Arc<StateStore>>>,
     store_selected: bool,
-    persisted_selections: Mutex<BTreeMap<String, String>>,
+    selections: Mutex<SelectorState>,
     wake_tx: watch::Sender<u64>,
     force_all_wake: AtomicBool,
     last_unhealthy_wake_ms: AtomicU64,
@@ -569,9 +574,8 @@ impl OutboundGroupRegistry {
             outbounds,
             slots: slots.into_boxed_slice(),
             tag_to_slot,
-            state_store: Mutex::new(None),
             store_selected,
-            persisted_selections: Mutex::new(BTreeMap::new()),
+            selections: Mutex::default(),
             wake_tx,
             force_all_wake: AtomicBool::new(false),
             last_unhealthy_wake_ms: AtomicU64::new(0),
@@ -606,6 +610,7 @@ impl OutboundGroupRegistry {
     }
 
     pub(crate) fn attach_state_store(&self, store: Arc<StateStore>) {
+        let mut selections = self.selections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.store_selected {
             let loaded = load_selected_groups(store.directory());
             let mut merged = BTreeMap::new();
@@ -625,15 +630,9 @@ impl OutboundGroupRegistry {
                     merged.insert(slot.tag.to_string(), member.clone());
                 }
             }
-            *self
-                .persisted_selections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = merged;
+            selections.committed = merged;
         }
-        *self
-            .state_store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+        selections.store = Some(store);
     }
 
     /// Manually switch a `selector` group's active member, enforcing `interruptExisting`
@@ -656,6 +655,16 @@ impl OutboundGroupRegistry {
         let Some(new_pos) = slot.plan.members().iter().position(|m| m == member_tag) else {
             return Err(OutboundGroupSelectError::MemberNotFound);
         };
+        // Serialize the entire snapshot through event publication. Packet dispatch only
+        // takes the slot lock, which must never cover filesystem I/O.
+        let mut selections = self.selections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.store_selected && let Some(store) = &selections.store {
+            let mut candidate = selections.committed.clone();
+            candidate.insert(group_tag.to_owned(), member_tag.to_owned());
+            save_selected_groups(store.directory(), &candidate)
+                .map_err(|_| OutboundGroupSelectError::PersistenceFailed)?;
+            selections.committed = candidate;
+        }
         let changed = {
             let mut st = slot
                 .state
@@ -669,25 +678,6 @@ impl OutboundGroupRegistry {
             }
             changed
         };
-        if self.store_selected {
-            let maybe_store = self
-                .state_store
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(store) = maybe_store {
-                let snapshot = {
-                    let mut guard = self
-                        .persisted_selections
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.insert(group_tag.to_owned(), member_tag.to_owned());
-                    guard.clone()
-                };
-                save_selected_groups(store.directory(), &snapshot)
-                    .map_err(|_| OutboundGroupSelectError::PersistenceFailed)?;
-            }
-        }
         let bus = self
             .event_bus
             .lock()
@@ -696,6 +686,7 @@ impl OutboundGroupRegistry {
         if let Some(bus) = bus {
             bus.publish_group_select(group_tag, member_tag, changed);
         }
+        drop(selections);
         Ok(changed)
     }
 

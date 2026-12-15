@@ -478,6 +478,9 @@ pub(super) fn save_selected_groups(dir: &Path, map: &BTreeMap<String, String>) -
         buf.extend_from_slice(&v_len.to_le_bytes());
         buf.extend_from_slice(vb);
     }
+    if buf.len() > MAX_PERSISTED_FILE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "selector state exceeds read limit"));
+    }
     write_atomic_file(&dir.join(SELECTED_GROUPS_FILE), &buf, true)
 }
 
