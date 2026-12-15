@@ -681,6 +681,24 @@ impl PreparedTunCore {
         Ok((platform, bundle, dns_escape_platform))
     }
 
+    fn build_tun_reload_binds(
+        config: &CoreConfigPlan,
+        cohosted_inbounds: Option<&crate::core_host_raw_native::PreparedNativeRawCore>,
+        dns_ingress: Option<&crate::dns_inbound::PreparedDnsIngress>,
+        cert_manager: &crate::cert_manager::PreparedCertificateManager,
+    ) -> crate::core_host::ReloadBindInventory {
+        let mut binds = cohosted_inbounds
+            .map_or_default(crate::core_host_raw_native::PreparedNativeRawCore::planned_reload_binds);
+        binds.has_tun = true;
+        if let Some(dns) = dns_ingress {
+            binds.extend_from_dns_planned(&dns.planned_bind_endpoints());
+        }
+        binds.extend_tcp_stoppable(cert_manager.planned_challenge_addrs());
+        binds.extend_from_api_plan(config);
+        binds.extend_from_wireguard_config(config);
+        binds
+    }
+
     fn prepare_inner<R, S>(
         config: &CoreConfigPlan,
         shared_config: Option<&Arc<CoreConfigPlan>>,
@@ -754,16 +772,12 @@ impl PreparedTunCore {
             std::time::Duration::from_secs(4),
             crate::PreparedDnsPlan::query_timeout,
         );
-        let mut planned_reload_binds = cohosted_inbounds
-            .as_ref()
-            .map_or_default(crate::core_host_raw_native::PreparedNativeRawCore::planned_reload_binds);
-        planned_reload_binds.has_tun = true;
-        if let Some(dns) = dns_ingress.as_ref() {
-            planned_reload_binds.extend_from_dns_planned(&dns.planned_bind_endpoints());
-        }
-        planned_reload_binds.extend_tcp_stoppable(cert_manager.planned_challenge_addrs());
-        planned_reload_binds.extend_from_api_plan(config);
-        planned_reload_binds.extend_from_wireguard_config(config);
+        let planned_reload_binds = Self::build_tun_reload_binds(
+            config,
+            cohosted_inbounds.as_ref(),
+            dns_ingress.as_ref(),
+            &cert_manager,
+        );
         Ok(Self {
             bundle,
             authority,

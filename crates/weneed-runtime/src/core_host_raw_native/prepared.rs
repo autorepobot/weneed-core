@@ -370,6 +370,28 @@ impl Drop for RawWorkerExitGuard {
     }
 }
 
+fn rollback_raw_start_failure(
+    stop: &CancellationToken,
+    session_stop: &CancellationToken,
+    observer: &CoreNativeRawSocksObserver,
+    worker: thread::JoinHandle<super::CoreNativeRawSocksReport>,
+    kind: io::ErrorKind,
+) -> CoreNativeRawSocksStartError {
+    session_stop.cancel();
+    stop.cancel();
+    let shutdown_started_at = observer.stopping();
+    let report = worker.join().unwrap_or_else(|_| {
+        observer.update(|s| s.owner_panics += 1);
+        empty_report(observer)
+    });
+    CoreNativeRawSocksStartError {
+        kind,
+        report: Box::new(report),
+        shutdown_started_at,
+        physical_resolution: None,
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RawCoreTestFault {
@@ -1267,25 +1289,20 @@ impl PreparedNativeRawCore {
                 udp_addrs,
                 worker: Some(worker),
             }),
-            outcome => {
-                session_stop.cancel();
-                stop.cancel();
-                let shutdown_started_at = observer.stopping();
-                let kind = match outcome {
-                    Ok(Err(kind)) => kind,
-                    _ => io::ErrorKind::Other,
-                };
-                let report = worker.join().unwrap_or_else(|_| {
-                    observer.update(|s| s.owner_panics += 1);
-                    empty_report(&observer)
-                });
-                Err(CoreNativeRawSocksStartError {
-                    kind,
-                    report: Box::new(report),
-                    shutdown_started_at,
-                    physical_resolution: None,
-                })
-            }
+            Ok(Err(kind)) => Err(rollback_raw_start_failure(
+                &stop,
+                &session_stop,
+                &observer,
+                worker,
+                kind,
+            )),
+            Err(_) => Err(rollback_raw_start_failure(
+                &stop,
+                &session_stop,
+                &observer,
+                worker,
+                io::ErrorKind::Other,
+            )),
         }
     }
 }
