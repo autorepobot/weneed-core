@@ -20,22 +20,32 @@ pub fn constrain_deadline(outer: Instant, started: Instant, phase: Duration) -> 
         .map_or(outer, |candidate| outer.min(candidate))
 }
 
-/// Returns a deadline after `started`, saturating to the latest representable
-/// whole-second `Instant` when the requested duration exceeds that range.
-///
-/// This keeps long-lived waits cancellation-driven instead of panicking or
-/// turning an excessive duration into an immediate timeout.
+// Tokio rounds a deadline up by up to 999,999 ns before converting it to
+// ticks. Reserve one whole second on both the exact and saturated paths.
+const TIMER_HEADROOM: Duration = Duration::from_secs(1);
+
+/// Preserves the requested duration if safe for timer registration, otherwise
+/// caps it at the last safe whole-second offset from the start.
 #[must_use]
 pub fn deadline_at_or_latest(started: Instant, timeout: Duration) -> Instant {
-    if let Some(deadline) = started.checked_add(timeout) {
+    let safe_deadline = |offset| {
+        started
+            .checked_add(offset)
+            .filter(|candidate| candidate.checked_add(TIMER_HEADROOM).is_some())
+    };
+    if let Some(deadline) = safe_deadline(timeout) {
         return deadline;
+    }
+    // A synthetic start inside the reserved margin has no safe future deadline.
+    if started.checked_add(TIMER_HEADROOM).is_none() {
+        return started.checked_sub(TIMER_HEADROOM).unwrap_or(started);
     }
     let mut latest = started;
     let mut low = 0_u64;
-    let mut high = u64::MAX;
+    let mut high = timeout.as_secs();
     while low < high {
         let middle = low + (high - low).div_ceil(2);
-        if let Some(candidate) = started.checked_add(Duration::from_secs(middle)) {
+        if let Some(candidate) = safe_deadline(Duration::from_secs(middle)) {
             latest = candidate;
             low = middle;
         } else {
@@ -304,27 +314,34 @@ mod tests {
     }
 
     #[test]
-    fn excessive_duration_uses_the_latest_representable_whole_second() {
+    fn timer_headroom_applies_to_exact_and_overflowing_additions() {
         let started = Instant::now();
-        assert!(started.checked_add(Duration::MAX).is_none());
-        let ordinary = deadline_at_or_latest(started, Duration::from_secs(1));
-        assert_eq!(ordinary, started + Duration::from_secs(1));
+        let ordinary = Duration::from_nanos(123_456_789);
+        assert_eq!(deadline_at_or_latest(started, ordinary), started + ordinary);
         let latest = deadline_at_or_latest(started, Duration::MAX);
-        assert!(latest >= started);
-        assert!(latest.checked_add(Duration::from_secs(1)).is_none());
+        assert!(latest > started);
+        let edge = latest.checked_add(TIMER_HEADROOM).expect("reserved timer margin");
+        assert!(edge.checked_add(TIMER_HEADROOM).is_none());
+        assert_eq!(deadline_at_or_latest(started, edge - started), latest);
+        assert_eq!(deadline_at_or_latest(edge, Duration::ZERO), latest);
     }
 
     #[tokio::test]
-    async fn latest_deadline_timer_is_cancellable_without_construction_panic() {
+    async fn saturated_timer_registers_before_cancellation() {
         let deadline = deadline_at_or_latest(Instant::now(), Duration::MAX);
+        let timer = tokio::time::sleep_until(deadline.into());
+        tokio::pin!(timer);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(timer.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         tokio::select! {
             biased;
             () = cancellation.cancelled() => {}
-            () = tokio::time::sleep_until(deadline.into()) => {
-                panic!("latest representable deadline must not win over cancellation")
-            }
+            () = &mut timer => panic!("registered timer must remain pending"),
         }
     }
 
