@@ -57,6 +57,32 @@ fn network(policy: impl PlatformSocketPolicy) -> PlatformNetwork {
     .with_network_authority(NetworkAuthority::from_snapshot(snapshot(1, 1, 1, true)).unwrap())
 }
 
+async fn queue_pending_datagram_before_revocation(
+    peer: &tokio::net::UdpSocket,
+    local: std::net::SocketAddr,
+    socket: &tokio::net::UdpSocket,
+    payload: &[u8],
+) {
+    let mut probe = [0_u8; 32];
+    assert_eq!(
+        socket
+            .try_recv(&mut probe)
+            .expect_err("clear cached Tokio readability before sending pending datagram")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    peer.send_to(payload, local)
+        .await
+        .expect("send pending datagram");
+    // Wait via `peek` so `payload` is provably queued in the kernel receive buffer
+    // before revocation, immune to stale cached readiness or spurious wakeups.
+    let peeked = socket
+        .peek(&mut probe)
+        .await
+        .expect("pending datagram must arrive before revocation");
+    assert_eq!(&probe[..peeked], payload);
+}
+
 #[tokio::test]
 async fn leased_udp_keeps_the_established_binding_and_fences_each_revoked_io_step() {
     tokio::time::timeout(BOUND, async {
@@ -123,8 +149,8 @@ async fn leased_udp_keeps_the_established_binding_and_fences_each_revoked_io_ste
         let n = socket.recv(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"retained");
 
-        peer.send_to(b"pending", local).await.unwrap();
-        socket.socket.readable().await.unwrap();
+        queue_pending_datagram_before_revocation(&peer, local, &socket.socket, b"pending").await;
+        buf.fill(0);
         authority.apply_snapshot(snapshot(3, 2, 2, false)).unwrap();
 
         // Enter the I/O gate itself after revocation, even if the relay's
@@ -147,12 +173,8 @@ async fn leased_udp_keeps_the_established_binding_and_fences_each_revoked_io_ste
         }
         assert!(socket.send(b"denied").await.is_err());
         assert!(socket.recv(&mut buf).await.is_err());
-        let n = socket.socket.try_recv(&mut buf).unwrap();
-        assert_eq!(
-            &buf[..n],
-            b"pending",
-            "gated receive must leave the datagram untouched"
-        );
+        let n = socket.socket.recv(&mut buf).await.expect("receive untouched pending datagram");
+        assert_eq!(&buf[..n], b"pending", "gated receive must leave the datagram untouched");
         assert_eq!(
             peer.try_recv(&mut buf).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
