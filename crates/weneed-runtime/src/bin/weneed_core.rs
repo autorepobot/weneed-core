@@ -1600,21 +1600,36 @@ fn tokenize_reload_args(rest: &str) -> Result<Vec<String>, ()> {
             continue;
         }
         if ch == '"' || ch == '\'' {
-            let quote = ch;
+            let mut quote = ch;
             let _ = chars.next();
             let mut token = String::new();
-            let mut closed = false;
-            for next_ch in chars.by_ref() {
-                if next_ch == quote {
-                    closed = true;
-                    break;
+            let mut segment_start = 0;
+            let mut joined = false;
+            loop {
+                let next_ch = chars.next().ok_or(())?;
+                if next_ch != quote {
+                    token.push(next_ch);
+                    continue;
                 }
-                token.push(next_ch);
+                if token.len() == segment_start {
+                    return Err(());
+                }
+                match chars.peek().copied() {
+                    Some(next) if matches!(next, '\'' | '"') && next != quote => {
+                        let _ = chars.next();
+                        quote = next;
+                        segment_start = token.len();
+                        joined = true;
+                    }
+                    Some(next) if !next.is_whitespace() => return Err(()),
+                    _ => break,
+                }
             }
-            if !closed || token.is_empty() {
-                return Err(());
-            }
-            if chars.peek().is_some_and(|next| !next.is_whitespace()) {
+            // Extended quoting is only for paths, not reload control arguments.
+            if joined
+                && (matches!(token.as_str(), "signal" | "discardMutations")
+                    || token.starts_with("expectedGen="))
+            {
                 return Err(());
             }
             tokens.push(token);
