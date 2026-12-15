@@ -37,6 +37,11 @@ fn socket_test_path(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     }
 }
 
+/// Creates a private directory with a short path for Unix socket tests.
+///
+/// # Errors
+/// Returns the directory creation error unless the path already exists, in
+/// which case a fresh name is tried.
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub fn create_socket_test_dir() -> io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;

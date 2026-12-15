@@ -1374,61 +1374,6 @@ async fn serve_tcp(
 }
 
 #[cfg(unix)]
-struct UnixDnsSessionSpawn {
-    stream: tokio::net::UnixStream,
-    socket_local: SocketAddr,
-    verified_fs: bool,
-    unix_acl: Option<Arc<UnixAclAnchor>>,
-    unix_acl_path: Option<std::path::PathBuf>,
-    accept_proxy: bool,
-    outer_permit: Option<crate::connection_budget::InboundSessionPermit>,
-    service: TunDns,
-    carrier: Arc<TcpCarrier>,
-    local_ingress: Option<Arc<LocalDnsIngressRegistry>>,
-    stop: CancellationToken,
-}
-
-#[cfg(unix)]
-fn spawn_unix_dns_session(sessions: &mut JoinSet<()>, args: UnixDnsSessionSpawn) {
-    let UnixDnsSessionSpawn {
-        mut stream,
-        socket_local,
-        verified_fs,
-        unix_acl,
-        unix_acl_path,
-        accept_proxy,
-        outer_permit,
-        service,
-        carrier,
-        local_ingress,
-        stop,
-    } = args;
-    sessions.spawn(async move {
-        let _outer_permit = outer_permit;
-        let mut endpoint = InboundEndpointContext::unix_local(socket_local, verified_fs);
-        if let (Some(acl), Some(acl_path)) = (unix_acl, unix_acl_path) {
-            endpoint = endpoint.with_unix_live_acl(acl, acl_path);
-        }
-        if accept_proxy {
-            let deadline = Instant::now() + carrier.handshake_timeout();
-            let Ok(hdr) = read_proxy_protocol_header(&mut stream, deadline, &stop).await else {
-                return;
-            };
-            endpoint = endpoint.with_proxy_header(hdr);
-        }
-        Box::pin(serve_stream_with_carrier(
-            stream,
-            endpoint,
-            service,
-            &carrier,
-            local_ingress,
-            &stop,
-        ))
-        .await;
-    });
-}
-
-#[cfg(unix)]
 #[allow(
     clippy::too_many_arguments,
     reason = "Unix DNS accept loop requires listener, ACL anchor, socket options, carrier, loop registry, and budget handles"
@@ -1475,7 +1420,7 @@ async fn serve_unix(
                     None => std::future::pending().await,
                 }
             }, if listener.is_some() && sessions.len() < limit => {
-                let (stream, _) = match accepted {
+                let (mut stream, _) = match accepted {
                     Ok(conn) => conn,
                     Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => continue,
                     Err(error) => {
@@ -1508,27 +1453,39 @@ async fn serve_unix(
                     }
                     _ => None,
                 };
+                let accept_proxy = unix_opts.accept_proxy_protocol;
+                let service = service.clone();
+                let stop = stop.clone();
+                let carrier = Arc::clone(&carrier);
+                let local_ingress = local_ingress.clone();
                 let unix_acl = verified_fs
                     .then(|| anchor.as_ref().map(Arc::clone))
                     .flatten();
                 let unix_acl_path =
                     unix_acl.is_some().then(|| std::path::PathBuf::from(&*path));
-                spawn_unix_dns_session(
-                    &mut sessions,
-                    UnixDnsSessionSpawn {
+                sessions.spawn(async move {
+                    let _outer_permit = outer_permit;
+                    let mut endpoint = InboundEndpointContext::unix_local(socket_local, verified_fs);
+                    if let (Some(acl), Some(acl_path)) = (unix_acl, unix_acl_path) {
+                        endpoint = endpoint.with_unix_live_acl(acl, acl_path);
+                    }
+                    if accept_proxy {
+                        let deadline = Instant::now() + carrier.handshake_timeout();
+                        let Ok(hdr) = read_proxy_protocol_header(&mut stream, deadline, &stop).await else {
+                            return;
+                        };
+                        endpoint = endpoint.with_proxy_header(hdr);
+                    }
+                    Box::pin(serve_stream_with_carrier(
                         stream,
-                        socket_local,
-                        verified_fs,
-                        unix_acl,
-                        unix_acl_path,
-                        accept_proxy: unix_opts.accept_proxy_protocol,
-                        outer_permit,
-                        service: service.clone(),
-                        carrier: Arc::clone(&carrier),
-                        local_ingress: local_ingress.clone(),
-                        stop: stop.clone(),
-                    },
-                );
+                        endpoint,
+                        service,
+                        &carrier,
+                        local_ingress,
+                        &stop,
+                    ))
+                    .await;
+                });
             }
         }
     }
