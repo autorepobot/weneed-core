@@ -604,7 +604,7 @@ fn run_tun_probe(
         let port_b = parse_tagged_port(&reply_b, "B", "hello-b");
 
         let report = core.stop().await.unwrap();
-        assert!(report.cleanup_clean, "{label}: TUN cleanup not clean");
+        assert!(report.cleanup_clean, "{label}: TUN cleanup not clean: {report:?}");
         (port_a, port_b)
     })
 }

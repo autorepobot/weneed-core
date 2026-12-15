@@ -761,7 +761,7 @@ async fn stale_session_admits_no_new_stream_but_keeps_existing_stream_alive() {
     let mut first = open_scoped(&client, initial_scope).await;
     let _first_peer = peers.recv().await.unwrap();
     let old_session = any_session(&client);
-    let old_lease = old_session.network.as_ref().unwrap().lease.clone();
+    let old_lease = old_session.network.test_lease().expect("live session lease");
     authority.apply_snapshot(network_snapshot(2, 2, 2)).unwrap();
     let current_scope = authority.resolver_scope();
     assert_ne!(current_scope, initial_scope);
@@ -957,9 +957,103 @@ async fn open_and_idle_cleanup_never_publish_a_retired_ready_stream() {
     client.shutdown().await;
 }
 
+// Join the idle worker independently before testing pending shutdown. Its
+// own lifetime ticket must not mask a missing connection or supervisor ticket.
+async fn assert_shutdown_waits(
+    client: &AnyTlsClient,
+    release: &tokio::sync::Notify,
+    authority: &crate::NetworkAuthority,
+) {
+    let idle = client.inner.idle_task.lock().expect("idle task slot").take()
+        .expect("opening a stream starts the idle worker");
+    let first = client.shutdown();
+    let second = client.shutdown();
+    tokio::pin!(first, second);
+    std::future::poll_fn(|cx| {
+        assert!(first.as_mut().poll(cx).is_pending());
+        assert!(client.inner.closing.is_cancelled());
+        Poll::Ready(())
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(15), idle)
+        .await
+        .expect("idle worker must observe shutdown")
+        .expect("idle worker must exit normally");
+    std::future::poll_fn(|cx| {
+        assert!(first.as_mut().poll(cx).is_pending());
+        assert!(second.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(authority.snapshot().active_leases, 1);
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            async {
+                first.await;
+                assert_eq!(authority.snapshot().active_leases, 0);
+            },
+            async {
+                second.await;
+                assert_eq!(authority.snapshot().active_leases, 0);
+            }
+        );
+    })
+    .await
+    .expect("both shutdown callers must finish after release");
+    assert_eq!(
+        client.inner.next_session.load(Ordering::Acquire),
+        client.inner.physical_io_joined.load(Ordering::Acquire)
+    );
+}
+
+#[tokio::test]
+async fn removed_session_releases_its_lease_before_shutdown_even_with_retained_streams() {
+    let (mut fixture, authority) = scoped_fixture();
+    let client = &fixture.client;
+    let scope = authority.resolver_scope();
+    let stream = open_scoped(client, scope).await;
+    let peer = fixture.peers.recv().await.expect("physical peer");
+    let session = any_session(client);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *client.inner.retiring_probe.lock().expect("retirement gate") =
+        Some((Arc::clone(&entered), Arc::clone(&release)));
+    drop(peer);
+    tokio::time::timeout(Duration::from_secs(15), entered.notified())
+        .await
+        .expect("supervisor must reach retirement gate after peer EOF");
+    assert!(client.inner.sessions.lock().expect("session map").is_empty());
+    assert_eq!(authority.snapshot().active_leases, 1);
+    assert_shutdown_waits(client, &release, &authority).await;
+    assert_eq!(
+        session.with_scope(Some(scope), || ()),
+        Err(crate::NetworkAdmissionError::Stopped)
+    );
+    #[cfg(feature = "tun-tcp")]
+    assert_eq!(session.snapshot().scope, Some(scope));
+    drop(stream);
+}
+
+#[tokio::test]
+async fn shutdown_releases_active_lease_without_waiting_for_stream_drop() {
+    let (fixture, authority) = scoped_fixture();
+    let client = &fixture.client;
+    let stream = open_scoped(client, authority.resolver_scope()).await;
+    let session = any_session(client);
+    assert_eq!(authority.snapshot().active_leases, 1);
+    tokio::time::timeout(Duration::from_secs(15), client.shutdown())
+        .await
+        .expect("logical stream must not pin the physical connection");
+    assert_eq!(authority.snapshot().active_leases, 0);
+    assert_eq!(session.with_scope(None, || ()), Err(crate::NetworkAdmissionError::Stopped));
+    assert_eq!(client.inner.physical_io_joined.load(Ordering::Acquire), 1);
+    drop(stream);
+}
+
 #[tokio::test]
 async fn connection_finishing_after_shutdown_snapshot_is_not_published() {
-    let (fixture, _) = test_client();
+    let (fixture, authority) = scoped_fixture();
     let client = fixture.client.clone();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -981,10 +1075,12 @@ async fn connection_finishing_after_shutdown_snapshot_is_not_published() {
             )
             .await
     });
-    entered.notified().await;
-    client.shutdown().await;
-    release.notify_one();
-    let Err(failure) = opening.await.unwrap() else {
+    tokio::time::timeout(Duration::from_secs(15), entered.notified())
+        .await
+        .expect("authentication reached publication barrier");
+    assert_eq!(authority.snapshot().active_leases, 1);
+    assert_shutdown_waits(&client, &release, &authority).await;
+    let Err(failure) = opening.await.expect("join pending open") else {
         panic!("late connection was published after shutdown")
     };
     assert_eq!(failure.kind, Kind::Cancelled);

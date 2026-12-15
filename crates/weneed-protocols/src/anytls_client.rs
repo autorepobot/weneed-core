@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use weneed_reality_server_flight::CancellationToken;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use weneed_anytls_session::{
     Command, FRAME_HEADER_LEN, FrameHeader, PaddingScheme, ServerSettings, Settings, SystemRandom,
@@ -29,6 +29,9 @@ use crate::vless_raw_state::{
     RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind, VlessRawIoSnapshot,
     VlessRawPhase as Phase,
 };
+
+mod lifetime;
+use lifetime::{PhysicalOwner, SessionNetwork};
 
 const COMMAND_CAPACITY: usize = 64;
 const CONTROL_CAPACITY: usize = 64;
@@ -154,6 +157,10 @@ struct AnyTlsClientInner {
     max_idle: Option<usize>,
     ntp_clock: Mutex<Option<Arc<crate::ntp_sync::NtpClock>>>,
     idle_task: Mutex<Option<JoinHandle<()>>>,
+    // Each admitted operation owns a receiver until its resources are released.
+    work: watch::Sender<()>,
+    #[cfg(test)]
+    retiring_probe: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     #[cfg(test)]
     publish_probe: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
@@ -422,6 +429,9 @@ impl AnyTlsClient {
                 max_idle: options.max_idle,
                 ntp_clock: Mutex::new(options.ntp_clock),
                 idle_task: Mutex::new(None),
+                work: watch::Sender::new(()),
+                #[cfg(test)]
+                retiring_probe: Mutex::new(None),
                 #[cfg(test)]
                 publish_probe: Mutex::new(None),
             }),
@@ -457,7 +467,11 @@ impl AnyTlsClient {
             return;
         }
         let weak = Arc::downgrade(&self.inner);
-        *task = Some(tokio::spawn(async move { idle_cleanup_loop(weak).await }));
+        let ticket = self.inner.work.subscribe();
+        *task = Some(tokio::spawn(async move {
+            idle_cleanup_loop(weak).await;
+            drop(ticket);
+        }));
     }
 
     /// Opens a new logical `AnyTLS` stream to `target`.
@@ -545,6 +559,15 @@ impl AnyTlsClient {
         facts: &Arc<RawSessionFacts>,
         expected_scope: Option<crate::ResolverScope>,
     ) -> Result<Arc<AnyTlsSessionInner>, VlessRawFailure> {
+        // The connector may acquire a lease synchronously, before its first poll.
+        // Serialize admission with the shutdown snapshot, never across await.
+        let ticket = {
+            let _sessions = self.inner.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.inner.closing.is_cancelled() {
+                return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
+            }
+            self.inner.work.subscribe()
+        };
         let connector = Arc::clone(&self.inner.connector);
         let connect = connector(deadline, cancel.clone(), Arc::clone(facts), expected_scope);
         tokio::pin!(connect);
@@ -611,6 +634,11 @@ impl AnyTlsClient {
             release.notified().await;
         }
 
+        // Publish the handle and session in one synchronous transaction.
+        let mut sessions = self.inner.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.inner.closing.is_cancelled() {
+            return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
+        }
         let seq = self
             .inner
             .next_session
@@ -640,7 +668,7 @@ impl AnyTlsClient {
             peer_version: AtomicU8::new(1),
             parent: facts.snapshot(),
             network_lease_id: connection.network_lease_id,
-            network: connection.network,
+            network: SessionNetwork::new(connection.network),
             tls_auth_gen: connection.tls_auth_gen,
             client_cert_gen: connection.client_cert_gen,
             cert_not_after_unix_secs: connection.cert_not_after_unix_secs,
@@ -652,36 +680,12 @@ impl AnyTlsClient {
             writer_probe: Mutex::new(None),
         });
         let (reader, writer) = tokio::io::split(connection.io);
+        let owner = PhysicalOwner::new(Arc::clone(&session), ticket.clone());
         let task = tokio::spawn(supervise_session(
-            Arc::clone(&session),
-            reader,
-            writer,
-            receiver,
-            control_receiver,
-            connection.admission,
+            owner, reader, writer, receiver, control_receiver, connection.admission,
         ));
-        *session
-            .task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
-        let published = {
-            let mut sessions = self
-                .inner
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.inner.closing.is_cancelled() || session.is_closed() {
-                false
-            } else {
-                sessions.insert(seq, Arc::clone(&session));
-                true
-            }
-        };
-        if !published {
-            session.poison(Phase::Connect, Kind::Cancelled);
-            session.join().await;
-            return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
-        }
+        *session.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
+        sessions.insert(seq, Arc::clone(&session));
         Ok(session)
     }
 
@@ -701,6 +705,9 @@ impl AnyTlsClient {
         for session in sessions {
             session.join().await;
         }
+        // Includes pending connections, naturally removed sessions and workers
+        // whose handles were already taken by a concurrent shutdown caller.
+        self.inner.work.closed().await;
     }
 }
 
@@ -804,7 +811,7 @@ pub struct AnyTlsSessionInner {
     peer_version: AtomicU8,
     parent: VlessRawIoSnapshot,
     network_lease_id: Option<u64>,
-    network: Option<AnyTlsSessionNetwork>,
+    network: SessionNetwork,
     tls_auth_gen: Option<(Arc<AtomicU64>, u64)>,
     client_cert_gen: Option<(Arc<AtomicU64>, u64)>,
     cert_not_after_unix_secs: Option<i64>,
@@ -823,7 +830,7 @@ impl AnyTlsSessionInner {
         AnyTlsSessionSnapshot {
             session_id: self.seq,
             lease_id: self.network_lease_id,
-            scope: self.network.as_ref().map(|network| network.lease.scope()),
+            scope: self.network.scope(),
             stream_id: state.borrowed,
             active_streams: state.active,
             accepting_new: state.accepting_new,
@@ -858,15 +865,7 @@ impl AnyTlsSessionInner {
         expected: Option<crate::ResolverScope>,
         operation: impl FnOnce() -> T,
     ) -> Result<T, crate::NetworkAdmissionError> {
-        if let Some(network) = &self.network {
-            network.authority.with_establishment_admission(
-                Some(&network.lease),
-                expected,
-                operation,
-            )
-        } else {
-            Ok(operation())
-        }
+        self.network.with_scope(expected, operation)
     }
 
     fn scope_result<T>(
@@ -1666,21 +1665,23 @@ struct ReceivedFrame {
 }
 
 async fn supervise_session(
-    session: Arc<AnyTlsSessionInner>,
+    owner: Arc<PhysicalOwner>,
     reader: ReadHalf<BoxAnyTlsIo>,
     writer: WriteHalf<BoxAnyTlsIo>,
     commands: mpsc::Receiver<SessionCommand>,
     controls: mpsc::Receiver<ControlCommand>,
     admission: Option<EstablishmentAdmission>,
 ) {
-    let mut read_task = tokio::spawn(run_reader(Arc::clone(&session), reader));
-    let mut write_task = tokio::spawn(run_writer(
-        Arc::clone(&session),
+    let session = owner.session();
+    let _stop_workers = lifetime::StopWorkers(session.closed.clone());
+    let mut read_task = tokio::spawn(Arc::clone(&owner).run(run_reader(Arc::clone(session), reader)));
+    let mut write_task = tokio::spawn(Arc::clone(&owner).run(run_writer(
+        Arc::clone(session),
         writer,
         commands,
         controls,
         admission,
-    ));
+    )));
     let (read_consumed, write_consumed) = tokio::select! {
         biased;
         () = session.closed.cancelled() => (false, false),
@@ -1707,13 +1708,17 @@ async fn supervise_session(
         client.physical_io_joined.fetch_add(1, Ordering::Release);
         client.remove_session(session.seq);
     }
-    // Break the intentional live-task cycle. Shutdown may already have taken
-    // the handle, in which case that owner performs the join.
-    session
-        .task
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    #[cfg(test)]
+    if let Some(client) = session.client.upgrade() {
+        let probe = client.retiring_probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some((entered, release)) = probe {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+    // Only joiners take the handle. A completed future releases its references
+    // even when a logical stream still retains the session.
+    drop(owner);
 }
 
 async fn run_reader(session: Arc<AnyTlsSessionInner>, mut reader: ReadHalf<BoxAnyTlsIo>) {
