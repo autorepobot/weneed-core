@@ -7,9 +7,8 @@ use std::io;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -41,6 +40,9 @@ use crate::raw_tls_config::PreparedServerTls;
 use crate::reality_async::RustlsAsyncStream;
 use crate::tun_dns::{MAX_MESSAGE, TunDns, TunDnsConfig};
 use crate::{NetworkAuthority, SocksListenerPolicy};
+
+mod worker;
+use worker::{Worker, WorkerStop};
 
 /// Preparation error returned when configuring a DNS inbound listener.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -781,53 +783,23 @@ impl PreparedDnsIngress {
             })
             .collect();
         let (activate, ready) = oneshot::channel();
-        #[cfg(feature = "tun-tcp")]
-        let (finished_tx, completion) = oneshot::channel::<()>();
-        let accept_stop = crate::policy_types::AcceptStopSignal::new();
-        let worker_accept_stop = accept_stop.clone();
-        let finished = Arc::new(AtomicBool::new(false));
-        let worker_finished = Arc::clone(&finished);
-        let worker_stop = stop.clone();
-        let worker = thread::Builder::new()
-            .name("weneed-dns-ingress".into())
-            .spawn(move || {
-                struct ExitGuard(Arc<AtomicBool>, crate::policy_types::AcceptStopSignal);
-                impl Drop for ExitGuard {
-                    fn drop(&mut self) {
-                        self.0.store(true, Ordering::Release);
-                        self.1.mark_stopped();
-                    }
+        let worker = Worker::spawn(stop, move |worker_stop, accept_stop| {
+            runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    () = worker_stop.cancelled() => return Ok(()),
+                    released = ready => released.map_err(|_| io::Error::other("DNS activation lost"))?,
                 }
-                let _exit_guard = ExitGuard(worker_finished, worker_accept_stop.clone());
-                #[cfg(feature = "tun-tcp")]
-                let _finished = finished_tx;
-                runtime.block_on(async {
-                    tokio::select! {
-                        biased;
-                        () = worker_stop.cancelled() => return Ok(()),
-                        released = ready => if released.is_err() { return Ok(()); },
-                    }
-                    run_listeners(
-                        listeners,
-                        &worker_stop,
-                        &worker_accept_stop,
-                        self.shutdown_timeout,
-                    )
-                    .await
-                })
-            })?;
+                run_listeners(listeners, &worker_stop, accept_stop, self.shutdown_timeout).await
+            })
+        })?;
         Ok(DnsIngressOwner {
-            stop,
-            accept_stop,
-            finished,
-            worker: Some(worker),
+            worker,
             activate: Some(activate),
             local_addrs,
             tcp_addrs,
             udp_addrs,
             unix_endpoints,
-            #[cfg(feature = "tun-tcp")]
-            completion,
             #[cfg(target_os = "linux")]
             owned_netns_map: owned_netns_guard
                 .as_mut()
@@ -994,17 +966,12 @@ fn prepare_quic_sockets(
 }
 
 pub struct DnsIngressOwner {
-    stop: CancellationToken,
-    accept_stop: crate::policy_types::AcceptStopSignal,
-    finished: Arc<AtomicBool>,
-    worker: Option<JoinHandle<io::Result<()>>>,
+    worker: Worker,
     activate: Option<oneshot::Sender<()>>,
     local_addrs: Vec<SocketAddr>,
     tcp_addrs: Vec<SocketAddr>,
     udp_addrs: Vec<SocketAddr>,
     unix_endpoints: Vec<(Box<str>, bool)>,
-    #[cfg(feature = "tun-tcp")]
-    completion: oneshot::Receiver<()>,
     #[cfg(target_os = "linux")]
     owned_netns_map: Option<crate::netns_runtime::LinuxNetnsMap>,
 }
@@ -1033,11 +1000,7 @@ impl DnsIngressOwner {
     /// Returns a handle that closes all TCP and Unix DNS listening sockets while
     /// allowing already-accepted stream DNS sessions to finish draining.
     pub fn stop_accepting_handle(&self) -> impl Fn() + Send + Sync + 'static {
-        let signal = self.accept_stop.clone();
-        let finished = Arc::clone(&self.finished);
-        move || {
-            signal.trigger_and_wait(|| finished.load(Ordering::Acquire));
-        }
+        self.worker.stop_accepting_handle()
     }
 
     pub fn activate(&mut self) {
@@ -1046,23 +1009,18 @@ impl DnsIngressOwner {
         }
     }
 
-    pub fn is_finished(&self) -> bool {
-        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.worker.failed()
     }
 
     #[cfg(feature = "tun-tcp")]
     pub async fn wait_finished(&mut self) {
-        let _ = (&mut self.completion).await;
+        self.worker.wait_finished().await;
     }
 
     fn join(&mut self) -> io::Result<()> {
-        self.stop.cancel();
-        let result = match self.worker.take() {
-            Some(worker) => worker
-                .join()
-                .map_err(|_| io::Error::other("DNS listener thread panicked"))?,
-            None => Ok(()),
-        };
+        let result = self.worker.join();
         #[cfg(target_os = "linux")]
         if let Some(map) = self.owned_netns_map.take() {
             map.cleanup_all();
@@ -1231,7 +1189,7 @@ fn spawn_bound_listener(
 
 async fn run_listeners(
     listeners: Vec<BoundListener>,
-    stop: &CancellationToken,
+    stop: &WorkerStop,
     accept_stop: &crate::policy_types::AcceptStopSignal,
     drain_timeout: Duration,
 ) -> io::Result<()> {
@@ -1254,13 +1212,23 @@ async fn run_listeners(
             &remaining_stoppable,
         );
     }
+    supervise_listeners(tasks, stop, closing, drain_timeout).await
+}
+
+async fn supervise_listeners(
+    mut tasks: JoinSet<io::Result<()>>,
+    stop: &WorkerStop,
+    closing: CancellationToken,
+    drain_timeout: Duration,
+) -> io::Result<()> {
+    // A listener that has already terminated before closing was requested is unexpected.
     let result = tokio::select! {
         biased;
-        () = stop.cancelled() => Ok(()),
         completed = tasks.join_next() => match completed {
             Some(Ok(Err(error))) => Err(error),
             _ => Err(io::Error::other("DNS listener stopped unexpectedly")),
         },
+        () = stop.cancelled() => Ok(()),
     };
     closing.cancel();
     let drain = async {

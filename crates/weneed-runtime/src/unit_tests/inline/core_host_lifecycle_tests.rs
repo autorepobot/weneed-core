@@ -498,6 +498,74 @@ fn browser_tls_core_prepares_native_h1_h2_from_formal_json() {
     assert_eq!(platform.report(), PlatformNetworkReport::default());
 }
 
+#[cfg(feature = "tun-tcp")]
+#[test]
+fn dns_worker_completion_distinguishes_shutdown_from_early_exit() {
+    use super::plan_raw_and_dispatch::EmptyCoreDispatcherReportSource;
+    use crate::config_driven_dns::{
+        prepare_dns_plan_with_remote_and_quic_limits, spawn_configured_network_with_platform,
+    };
+    use crate::dns_inbound::PreparedDnsIngress;
+
+    let (reservation, address) = dynamic_listener();
+    let config = configured_hosts_config(
+        address,
+        r#"{"protocol":"direct","tag":"direct"}"#,
+        r#"{"final":"direct"}"#,
+        "dns-worker.test",
+    );
+    let plan = prepare_dns_plan_with_remote_and_quic_limits(
+        config.dns(), config.quic(), config.quic_limits(),
+    ).expect("prepare local DNS resolver");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("DNS completion waiter");
+    let bound = Duration::from_secs(30);
+    for (activate, request_after_exit) in [(false, false), (true, false), (true, true)] {
+        let shared = CoreShared::new();
+        super::lock_recover(&shared.state).lifecycle = CoreLifecycleState::Running;
+        let platform = PlatformNetwork::default();
+        let parts = spawn_configured_network_with_platform(&plan, platform.clone())
+            .expect("start local DNS resolver");
+        let mut owned = super::CoreOwned::new(
+            Arc::new(EmptyCoreDispatcherReportSource), platform, bound, TEST_POLL,
+        );
+        // An empty listener set completes unexpectedly on activation. Before activation
+        // only cancellation may release the worker, without a socket or timing race.
+        let mut ingress = PreparedDnsIngress::new(&[], listener_policy(), plan.query_timeout())
+            .expect("prepare empty ingress")
+            .start(&parts.resolver, &NetworkAuthority::default(), shared.cancellation.clone())
+            .expect("start DNS worker");
+        assert!(!shared.cancellation.is_cancelled());
+        if activate {
+            ingress.activate();
+        } else {
+            shared.request_shutdown();
+        }
+        runtime.block_on(async {
+            tokio::time::timeout(bound, ingress.wait_finished())
+                .await
+                .expect("DNS completion must follow activation or shutdown");
+        });
+        assert_eq!(ingress.failed(), activate);
+        owned.dns_ingress = Some(ingress);
+        owned.configured_network = Some(parts.owner);
+        if request_after_exit {
+            shared.request_shutdown();
+        }
+        let report = super::supervisor::run_supervisor(&shared, &mut owned);
+        assert_eq!(
+            report.runtime_failure(),
+            activate.then_some(super::CoreRuntimeFailure::DnsListenerExited),
+            "{report:?}",
+        );
+        assert_eq!(report.is_clean(), !activate, "{report:?}");
+        assert_eq!(shared.cancellation.is_cancelled(), !activate || request_after_exit);
+    }
+    drop(reservation);
+}
+
 #[test]
 fn native_rollback_preserves_the_first_authoritative_shutdown_instant() {
     let shared = CoreShared::new();

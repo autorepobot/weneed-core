@@ -56,7 +56,6 @@ pub async fn run_owner(
     let mut flows = JoinSet::new();
     let mut dns_flows = JoinSet::new();
     let mut dns_owner_failed = false;
-    let mut dns_ingress_exited = false;
     let mut udp_owner = JoinSet::new();
     let mut udp_owner_panicked = false;
     let mut icmp_workers = JoinSet::new();
@@ -167,10 +166,8 @@ pub async fn run_owner(
     loop {
         tokio::select! { biased;
             () = stop.cancelled() => break,
-            () = services.wait_dns_ingress_finished(), if has_dns_ingress => {
-                dns_ingress_exited = true;
-                break;
-            },
+            // Completion wakes the owner. Joining the DNS worker determines success.
+            () = services.wait_dns_ingress_finished(), if has_dns_ingress => break,
             result = udp_owner.join_next(), if !udp_owner.is_empty() => {
                 udp_owner_panicked |= result.is_none_or(|result| result.is_err());
                 if udp_owner.is_empty() {
@@ -332,7 +329,7 @@ pub async fn run_owner(
         }
     }
     let aux = services
-        .finish_auxiliary(dns_ingress_exited, shutdown_started, policy)
+        .finish_auxiliary(shutdown_started, policy)
         .await;
     for dev in &active_devices {
         if let Some(dns) = dev.dns.as_ref() {

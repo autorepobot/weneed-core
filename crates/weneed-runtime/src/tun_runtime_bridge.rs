@@ -112,7 +112,6 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
     )]
     fn finish_auxiliary(
         self: Box<Self>,
-        dns_ingress_exited: bool,
         shutdown_started: Instant,
         policy: CoreHostPolicy,
     ) -> NativeFuture<'static, TunAuxiliaryShutdownReport> {
@@ -145,7 +144,7 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
             };
             let dns_ingress_clean = if let Some(ingress) = dns_ingress {
                 let joined = tokio::task::spawn_blocking(move || ingress.shutdown()).await;
-                !dns_ingress_exited && matches!(joined, Ok(Ok(())))
+                matches!(joined, Ok(Ok(())))
             } else {
                 true
             };

@@ -167,14 +167,15 @@ fn poll_tun_failure(owned: &CoreOwned) -> Option<CoreRuntimeFailure> {
 
 pub(super) fn run_supervisor(shared: &CoreShared, owned: &mut CoreOwned) -> CoreRunReport {
     let runtime_failure = loop {
-        if shared.cancellation.is_cancelled() {
-            break None;
+        if shared.status().shutdown_requested() || shared.cancellation.is_cancelled() {
+            // A published worker failure survives a later shutdown request.
+            break dns_failure(owned);
         }
         if let Some(inbound_index) = shared.unexpected_vless_exit() {
             break Some(CoreRuntimeFailure::NativeInboundExited { inbound_index });
         }
-        if owned.dns_ingress.as_ref().is_some_and(crate::dns_inbound::DnsIngressOwner::is_finished) {
-            break Some(CoreRuntimeFailure::DnsListenerExited);
+        if let Some(failure) = dns_failure(owned) {
+            break Some(failure);
         }
         if owned
             .native_raw_socks
@@ -206,4 +207,12 @@ pub(super) fn run_supervisor(shared: &CoreShared, owned: &mut CoreOwned) -> Core
         runtime_failure,
         shutdown_started_at,
     )
+}
+
+fn dns_failure(owned: &CoreOwned) -> Option<CoreRuntimeFailure> {
+    owned
+        .dns_ingress
+        .as_ref()
+        .is_some_and(crate::dns_inbound::DnsIngressOwner::failed)
+        .then_some(CoreRuntimeFailure::DnsListenerExited)
 }

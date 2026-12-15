@@ -327,6 +327,49 @@ async fn dropping_pending_start_future_cancels_owner_and_closes_backend_once() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn tun_shutdown_joins_dns_ingress_and_releases_udp_listener() {
+    let reservation = crate::test_ports::reserve_v4_udp();
+    let address = reservation.local_addr().expect("reserved DNS address");
+    let input = serde_json::json!({
+        "general": {"schema": {"major": 1, "minor": 0}},
+        "inbound": [
+            {"tag": "tun-in", "protocol": "tun", "settings": {
+                "address": ["198.18.0.1/16"], "mtu": 1500, "stack": "weneed",
+                "route": {"autoRoute": false}, "dns": {"mode": "hijackOnly"},
+                "icmp": {"forwarding": false}
+            }},
+            {"tag": "dns-in", "protocol": "dns", "listen": {
+                "address": "127.0.0.1", "port": address.port(), "networks": ["udp"]
+            }}
+        ],
+        "dns": {
+            "ipStrategy": "ipv4Only", "reverseMapping": true,
+            "resolvers": [{"tag": "hosts", "type": "hosts",
+                "settings": {"entries": {"start.test": "127.0.0.1"}}}],
+            "final": "hosts"
+        },
+        "outbound": [{"tag": "direct", "protocol": "direct"}],
+        "route": {"rules": [], "final": "direct"}
+    });
+    let prepared = prepare_input(&input.to_string());
+    let closed = Arc::new(AtomicUsize::new(0));
+    drop(reservation);
+    let core = prepared
+        .start(EmptyPacketIo(closed.clone()), TunTcpConfig::default())
+        .await
+        .expect("start TUN with DNS ingress");
+    assert!(core.listener_addrs().contains(&address));
+    let report = tokio::time::timeout(Duration::from_secs(30), core.stop())
+        .await
+        .expect("TUN shutdown deadline")
+        .expect("join TUN owner");
+    assert!(report.dns_ingress_clean && report.cleanup_clean, "{report:#?}");
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    let rebound = std::net::UdpSocket::bind(address).expect("DNS socket released before stop returns");
+    drop(rebound);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn tun_dns_configured_owner_start_failure_unpolled_polled_cancel_and_stop() {
     let prepared = prepare_dns();
     let authority = prepared.network_authority();

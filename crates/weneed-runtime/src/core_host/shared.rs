@@ -411,7 +411,6 @@ impl CoreShared {
                 | CoreLifecycleState::Stopped
                 | CoreLifecycleState::StartFailedRolledBack => {}
             }
-            self.changed.notify_all();
             (
                 state
                     .network_cancellation
@@ -430,6 +429,7 @@ impl CoreShared {
         if cancel_services_now {
             self.cancel_services();
         }
+        self.changed.notify_all();
         if let Some((handle, deadline)) = network_cancellation {
             handle.cancel_with_deadline(deadline);
         }

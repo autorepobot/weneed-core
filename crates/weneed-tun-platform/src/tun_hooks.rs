@@ -224,7 +224,6 @@ pub trait TunRuntimeOwnerServices: Send + 'static {
     }
     fn finish_auxiliary(
         self: Box<Self>,
-        dns_ingress_exited: bool,
         shutdown_started: Instant,
         policy: CoreHostPolicy,
     ) -> NativeFuture<'static, TunAuxiliaryShutdownReport>;
