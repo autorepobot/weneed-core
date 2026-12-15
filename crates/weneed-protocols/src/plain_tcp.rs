@@ -848,11 +848,8 @@ mod multi_ip_happy_eyeballs_tests {
             .await
             .unwrap();
         let live_addr = live.local_addr().unwrap();
-        let dead = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let dead_addr = dead.local_addr().unwrap();
-        drop(dead);
+        let dead = weneed_platform_net::test_support::ReservedClosedTcpEndpoint::reserve_loopback_ipv4();
+        let dead_addr = dead.addr();
 
         let platform = PlatformNetwork::new(
             std::sync::Arc::new(crate::AllowAllSocketPolicy),
@@ -877,11 +874,9 @@ mod multi_ip_happy_eyeballs_tests {
         drop(stream);
 
         // Negative: all candidates refused returns Err.
-        let refused_secondary = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let refused_secondary_addr = refused_secondary.local_addr().unwrap();
-        drop(refused_secondary);
+        let refused_secondary =
+            weneed_platform_net::test_support::ReservedClosedTcpEndpoint::reserve_loopback_ipv4();
+        let refused_secondary_addr = refused_secondary.addr();
         let err = connect_plain_tcp_candidates(
             &platform,
             PlatformNetworkPurpose::VlessRawTcp,
@@ -893,6 +888,8 @@ mod multi_ip_happy_eyeballs_tests {
         )
         .await;
         assert!(err.is_err(), "all dead candidates must fail");
+        drop(refused_secondary);
+        drop(dead);
     }
 
     #[test]
@@ -1086,11 +1083,8 @@ mod multi_ip_happy_eyeballs_tests {
 
         // 2. Multi-IP candidate list with TFO enabled suppresses deferred TFO so Happy Eyeballs
         //    races past dead primary to live secondary.
-        let dead = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let dead_addr = dead.local_addr().unwrap();
-        drop(dead);
+        let dead = weneed_platform_net::test_support::ReservedClosedTcpEndpoint::reserve_loopback_ipv4();
+        let dead_addr = dead.addr();
         let live = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -1112,5 +1106,6 @@ mod multi_ip_happy_eyeballs_tests {
             "multi-candidate race must suppress deferred TFO"
         );
         assert_eq!(he_stream.peer_addr().unwrap(), live_addr);
+        drop(dead);
     }
 }

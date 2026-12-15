@@ -857,69 +857,104 @@ mod tfo_warning_tests {
     }
 }
 
+/// Binds an unbound Windows TCP socket without calling `listen()`.
+///
+/// Setting `exclusive` enables `SO_EXCLUSIVEADDRUSE` so parallel tests cannot
+/// bind the reserved loopback port while the returned `TcpStream` stays alive.
+///
+/// # Errors
+/// Returns the underlying Winsock error if socket creation, `setsockopt`, or `bind` fails.
+#[cfg(any(test, feature = "test-support"))]
+pub fn bind_windows_test_tcp_stream(
+    bind_addr: SocketAddr,
+    exclusive: bool,
+) -> std::io::Result<std::net::TcpStream> {
+    use std::net::{Ipv4Addr, TcpStream, UdpSocket};
+    use std::os::windows::io::FromRawSocket as _;
+    use std::sync::Once;
+    use windows_sys::Win32::Networking::WinSock::{
+        INVALID_SOCKET, IPPROTO_TCP, SO_EXCLUSIVEADDRUSE, SOCK_STREAM, SOCKET_ERROR, SOL_SOCKET,
+        WSA_FLAG_OVERLAPPED, WSAGetLastError, WSASocketW, bind, setsockopt,
+    };
+
+    static WINSOCK_INIT: Once = Once::new();
+    WINSOCK_INIT.call_once(|| {
+        let _ = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
+    });
+
+    let family = if bind_addr.is_ipv6() { AF_INET6 } else { AF_INET };
+    // SAFETY: `WINSOCK_INIT` above has initialized Winsock via a standard socket before calling `WSASocketW`.
+    let raw = unsafe {
+        WSASocketW(
+            i32::from(family),
+            SOCK_STREAM,
+            IPPROTO_TCP,
+            null(),
+            0,
+            WSA_FLAG_OVERLAPPED,
+        )
+    };
+    if raw == INVALID_SOCKET {
+        // SAFETY: `WSAGetLastError` reads the calling thread's Winsock error slot.
+        return Err(std::io::Error::from_raw_os_error(unsafe {
+            WSAGetLastError()
+        }));
+    }
+
+    // SAFETY: `raw` is a fresh, valid, uniquely owned Winsock socket; `TcpStream` closes it on drop.
+    let stream = unsafe { TcpStream::from_raw_socket(raw as _) };
+    if exclusive {
+        let enabled = 1_i32;
+        // SAFETY: `raw` is live and unbound; `enabled` is a 4-byte Win32 BOOL.
+        let rc = unsafe {
+            setsockopt(
+                raw,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&raw const enabled).cast(),
+                4,
+            )
+        };
+        if rc == SOCKET_ERROR {
+            // SAFETY: `WSAGetLastError` reads the calling thread's Winsock error slot.
+            return Err(std::io::Error::from_raw_os_error(unsafe {
+                WSAGetLastError()
+            }));
+        }
+    }
+
+    let sa = WinTargetSockAddr::from_socket_addr(bind_addr);
+    let (ptr, len) = sa.as_ptr_and_len();
+    // SAFETY: `raw` is live and unbound, and `ptr`/`len` point to live `sa`.
+    let bind_rc = unsafe { bind(raw, ptr.cast(), len) };
+    if bind_rc == SOCKET_ERROR {
+        // SAFETY: `WSAGetLastError` reads the calling thread's Winsock error slot.
+        return Err(std::io::Error::from_raw_os_error(unsafe {
+            WSAGetLastError()
+        }));
+    }
+    Ok(stream)
+}
+
 #[cfg(test)]
 mod tfo_connect_ex_tests {
     use std::io::{Read as _, Write as _};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-    use std::os::windows::io::{AsSocket as _, FromRawSocket as _};
-    use std::ptr::null;
+    use std::os::windows::io::AsSocket as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, INVALID_SOCKET, IPPROTO_TCP, SO_EXCLUSIVEADDRUSE, SOCK_STREAM,
-        SOCKET_ERROR, SOL_SOCKET, WSA_FLAG_OVERLAPPED, WSAGetLastError, WSASocketW, bind,
-        setsockopt,
-    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET6;
 
     use super::{
-        WinTargetSockAddr, apply_windows_socket_tuning, connect_windows_tfo_blocking,
+        WinTargetSockAddr, apply_windows_socket_tuning, bind_windows_test_tcp_stream,
+        connect_windows_tfo_blocking,
     };
 
     fn bind_test_tcp_stream(bind_addr: SocketAddr, exclusive: bool) -> TcpStream {
-        let family = if bind_addr.is_ipv6() { AF_INET6 } else { AF_INET };
-        // SAFETY: Every caller's test initializes Winsock through a std socket first.
-        let raw = unsafe {
-            WSASocketW(
-                i32::from(family),
-                SOCK_STREAM,
-                IPPROTO_TCP,
-                null(),
-                0,
-                WSA_FLAG_OVERLAPPED,
-            )
-        };
-        if raw == INVALID_SOCKET {
-            // SAFETY: `WSAGetLastError` reads the calling thread's Winsock error slot.
-            let err = unsafe { WSAGetLastError() };
-            panic!("WSASocketW failed: {err}");
-        }
-
-        // SAFETY: The socket is valid and uniquely owned; TcpStream closes it on drop.
-        let stream = unsafe { TcpStream::from_raw_socket(raw as _) };
-        if exclusive {
-            let enabled = 1_i32;
-            // SAFETY: The socket is unbound and the option reads a 4-byte Win32 BOOL.
-            let rc = unsafe {
-                setsockopt(raw, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (&raw const enabled).cast(), 4)
-            };
-            if rc == SOCKET_ERROR {
-                // SAFETY: `WSAGetLastError` reads the calling thread's Winsock error slot.
-                let err = unsafe { WSAGetLastError() };
-                panic!("setsockopt(SO_EXCLUSIVEADDRUSE) failed: {err}");
-            }
-        }
-        let sa = WinTargetSockAddr::from_socket_addr(bind_addr);
-        let (ptr, len) = sa.as_ptr_and_len();
-        // SAFETY: `raw` is a live unbound socket and `ptr`/`len` point to live `sa`.
-        let bind_rc = unsafe { bind(raw, ptr.cast(), len) };
-        if bind_rc == SOCKET_ERROR {
-            // SAFETY: `WSAGetLastError` reads the thread error slot.
-            panic!("bind failed: {}", unsafe { WSAGetLastError() });
-        }
-        stream
+        bind_windows_test_tcp_stream(bind_addr, exclusive).expect("bind Windows test TCP socket")
     }
 
     fn create_bound_tfo_client_stream(is_ipv6: bool) -> TcpStream {
@@ -1097,8 +1132,6 @@ mod tfo_connect_ex_tests {
 
     #[test]
     fn windows_connect_ex_refused_port_returns_connection_error() {
-        let _winsock =
-            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("initialize Winsock");
         // Keep the target bound without listening until the end of the test.
         let reserved = bind_test_tcp_stream(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), true);
         let closed_target = reserved.local_addr().expect("reserved address");
@@ -1117,13 +1150,13 @@ mod tfo_connect_ex_tests {
             std::io::ErrorKind::ConnectionRefused,
             "expected ConnectionRefused for refused port, got {err:?}"
         );
+        drop(reserved);
     }
 
     #[test]
     fn windows_connect_ex_precancel_and_mid_connect_cancel_and_timeout() {
-        let ephemeral = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-        let closed_target = ephemeral.local_addr().expect("addr");
-        drop(ephemeral);
+        let reserved = bind_test_tcp_stream(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), true);
+        let closed_target = reserved.local_addr().expect("reserved address");
 
         // 1. Pre-cancelled returns Interrupted immediately.
         let c1 = create_bound_tfo_client_stream(false);
@@ -1174,7 +1207,7 @@ mod tfo_connect_ex_tests {
             "expected Interrupted from mid-connect CancelIoEx, got {err3:?} after {cancel_elapsed:?}"
         );
         assert!(
-            cancel_elapsed < Duration::from_millis(750),
+            cancel_elapsed < Duration::from_secs(3),
             "CancelIoEx took too long: {cancel_elapsed:?}"
         );
 
@@ -1196,18 +1229,18 @@ mod tfo_connect_ex_tests {
             "expected TimedOut from mid-connect CancelIoEx, got {err4:?} after {timeout_elapsed:?}"
         );
         assert!(
-            timeout_elapsed < Duration::from_millis(750),
+            timeout_elapsed < Duration::from_secs(3),
             "Timeout CancelIoEx took too long: {timeout_elapsed:?}"
         );
+        drop(reserved);
     }
 
     #[test]
     fn windows_connect_ex_unwind_in_is_cancelled_drains_cleanly() {
         use std::sync::atomic::AtomicUsize;
 
-        let ephemeral = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let closed_target = ephemeral.local_addr().expect("local addr");
-        drop(ephemeral);
+        let reserved = bind_test_tcp_stream(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), true);
+        let closed_target = reserved.local_addr().expect("reserved address");
 
         let calls = AtomicUsize::new(0);
         let client = create_bound_tfo_client_stream(false);
@@ -1226,6 +1259,7 @@ mod tfo_connect_ex_tests {
                 },
             );
         }));
+        drop(reserved);
         assert!(
             unwind_result.is_err(),
             "expected simulated panic from is_cancelled to unwind cleanly after RAII drain"

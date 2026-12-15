@@ -651,7 +651,7 @@ async fn race_happy_eyeballs_filtered(
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use super::*;
 
@@ -702,9 +702,8 @@ mod tests {
 
     #[tokio::test]
     async fn race_happy_eyeballs_falls_back_over_loopback_and_propagates_inbound_context() {
-        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead_addr = dead.local_addr().unwrap();
-        drop(dead);
+        let dead = weneed_platform_net::test_support::ReservedClosedTcpEndpoint::reserve_loopback_ipv4();
+        let dead_addr = dead.addr();
 
         let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live_addr = live.local_addr().unwrap();
@@ -858,9 +857,8 @@ mod tests {
         };
         let platform = PlatformNetwork::default().with_outbound_dial(dial_cfg);
 
-        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead_addr = dead.local_addr().unwrap();
-        drop(dead);
+        let dead = weneed_platform_net::test_support::ReservedClosedTcpEndpoint::reserve_loopback_ipv4();
+        let dead_addr = dead.addr();
         let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live_addr = live.local_addr().unwrap();
         let multi_attempts = vec![

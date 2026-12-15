@@ -116,6 +116,8 @@ pub use windows::{
     query_windows_host_interfaces, validate_fixed_ipv4, validate_fixed_ipv6,
     verify_strict_pipe_dacl,
 };
+#[cfg(all(windows, any(test, feature = "test-support")))]
+pub use windows::bind_windows_test_tcp_stream;
 
 /// Cross-platform socket tuning options shared by inbound listeners and outbound dials.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

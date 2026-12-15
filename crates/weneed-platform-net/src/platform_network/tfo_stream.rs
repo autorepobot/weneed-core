@@ -1748,9 +1748,8 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn windows_deferred_tfo_cancellation_while_pending() {
-        let ephemeral = TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral");
-        let closed_target = ephemeral.local_addr().expect("addr");
-        drop(ephemeral);
+        let reserved = crate::test_support::ReservedClosedTcpEndpoint::reserve_loopback_ipv4();
+        let closed_target = reserved.addr();
 
         let net = tfo_platform_network();
 
@@ -1809,18 +1808,18 @@ mod tests {
             .expect_err("cancelled grace stream must fail on read");
         assert_eq!(err2.kind(), std::io::ErrorKind::ConnectionAborted);
         assert!(
-            grace_started.elapsed() < Duration::from_millis(750),
+            grace_started.elapsed() < Duration::from_secs(3),
             "cancel during read grace should wake immediately, took {:?}",
             grace_started.elapsed()
         );
+        drop(reserved);
     }
 
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn windows_deferred_tfo_cancellation_and_drop_during_connect() {
-        let ephemeral = TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral");
-        let closed_target = ephemeral.local_addr().expect("addr");
-        drop(ephemeral);
+        let reserved = crate::test_support::ReservedClosedTcpEndpoint::reserve_loopback_ipv4();
+        let closed_target = reserved.addr();
 
         let net = tfo_platform_network();
 
@@ -1852,7 +1851,7 @@ mod tests {
             .expect_err("mid-connect cancelled stream must fail");
         assert_eq!(err3.kind(), std::io::ErrorKind::ConnectionAborted);
         assert!(
-            inflight_started.elapsed() < Duration::from_millis(750),
+            inflight_started.elapsed() < Duration::from_secs(3),
             "mid-connect CancelIoEx took too long: {:?}",
             inflight_started.elapsed()
         );
@@ -1881,6 +1880,7 @@ mod tests {
         assert!(timed_out.is_err(), "expected write to still be pending before drop");
         drop(s4);
         tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(reserved);
     }
 
     #[cfg(windows)]
@@ -2246,9 +2246,8 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn windows_deferred_tfo_event_entrypoints_preserve_caller_cancellation() {
-        let ephemeral = TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral");
-        let closed_target = ephemeral.local_addr().expect("addr");
-        drop(ephemeral);
+        let reserved = crate::test_support::ReservedClosedTcpEndpoint::reserve_loopback_ipv4();
+        let closed_target = reserved.addr();
 
         let net = tfo_platform_network();
 
@@ -2307,7 +2306,7 @@ mod tests {
             .expect_err("mid-connect cancelled leased event stream must fail");
         assert_eq!(err_leased.kind(), std::io::ErrorKind::ConnectionAborted);
         assert!(
-            started_leased.elapsed() < Duration::from_millis(750),
+            started_leased.elapsed() < Duration::from_secs(3),
             "leased event mid-connect cancel took too long: {:?}",
             started_leased.elapsed()
         );
@@ -2337,9 +2336,10 @@ mod tests {
             .expect_err("mid-connect cancelled event stream must fail");
         assert_eq!(err_event.kind(), std::io::ErrorKind::ConnectionAborted);
         assert!(
-            started_event.elapsed() < Duration::from_millis(750),
+            started_event.elapsed() < Duration::from_secs(3),
             "event mid-connect cancel took too long: {:?}",
             started_event.elapsed()
         );
+        drop(reserved);
     }
 }

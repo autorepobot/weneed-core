@@ -210,6 +210,78 @@ impl UdpEchoServer {
     }
 }
 
+/// Loopback TCP endpoint guaranteed not to be listening while this guard stays alive.
+///
+/// On Windows, keeps an unbound-to-listen `SO_EXCLUSIVEADDRUSE` TCP socket alive so parallel
+/// tests cannot steal the port. On Linux and other non-BSD Unix systems, keeps a bound-only
+/// `socket2::Socket` alive. On macOS and FreeBSD, connecting to a bound non-listening TCP socket
+/// silently drops SYNs instead of returning immediate `ECONNREFUSED`, so this falls back to
+/// binding and immediately releasing an ephemeral `TcpListener`.
+pub struct ReservedClosedTcpEndpoint {
+    addr: SocketAddr,
+    #[cfg(windows)]
+    _guard: std::net::TcpStream,
+    #[cfg(not(any(windows, target_os = "macos", target_os = "freebsd")))]
+    _guard: socket2::Socket,
+}
+
+impl ReservedClosedTcpEndpoint {
+    /// Reserves an IPv4 loopback TCP port that refuses connection attempts until dropped.
+    ///
+    /// # Panics
+    /// Panics if the OS refuses to allocate a loopback ephemeral TCP port.
+    #[must_use]
+    pub fn reserve_loopback_ipv4() -> Self {
+        #[cfg(windows)]
+        {
+            let guard = weneed_network_source::bind_windows_test_tcp_stream(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                true,
+            )
+            .expect("reserve exclusive Windows closed loopback TCP endpoint");
+            let addr = guard.local_addr().expect("reserved closed TCP address");
+            Self {
+                addr,
+                _guard: guard,
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .expect("bind ephemeral BSD/Darwin loopback TCP listener");
+            let addr = listener.local_addr().expect("ephemeral loopback TCP address");
+            drop(listener);
+            Self { addr }
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "freebsd")))]
+        {
+            let socket = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )
+            .expect("create non-listening loopback TCP reservation socket");
+            socket
+                .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+                .expect("bind non-listening loopback TCP reservation socket");
+            let addr = socket
+                .local_addr()
+                .expect("reserved closed TCP local_addr")
+                .as_socket()
+                .expect("IPv4 loopback socket address");
+            Self {
+                addr,
+                _guard: socket,
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,5 +314,26 @@ mod tests {
             result.unwrap_err().downcast_ref::<&str>(),
             Some(&"worker error")
         );
+    }
+
+    #[test]
+    fn reserved_closed_tcp_endpoint_refuses_connect_and_blocks_port_theft() {
+        let reserved = ReservedClosedTcpEndpoint::reserve_loopback_ipv4();
+        let addr = reserved.addr();
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+        {
+            assert!(
+                std::net::TcpListener::bind(addr).is_err(),
+                "reserved closed TCP endpoint {addr} must block concurrent rebind while held"
+            );
+        }
+        let err = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+            .expect_err("connecting to reserved closed TCP endpoint must fail");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::ConnectionRefused,
+            "expected ConnectionRefused for {addr}, got {err:?}"
+        );
+        drop(reserved);
     }
 }

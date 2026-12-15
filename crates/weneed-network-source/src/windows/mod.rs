@@ -21,6 +21,8 @@ pub use socket_tuning::{
     apply_windows_socket_tuning, bind_windows_unicast_if, connect_windows_tfo_blocking,
     query_windows_host_interfaces,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use socket_tuning::bind_windows_test_tcp_stream;
 
 use crate::{Completeness, FactScope, FixedIpv4ValidationError, Observation, ScopeSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
