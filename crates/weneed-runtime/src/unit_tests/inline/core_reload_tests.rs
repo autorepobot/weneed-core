@@ -1965,14 +1965,6 @@ fn reload_addrs_overlap_detects_cross_family_dual_stack_ipv6_wildcard_vs_ipv4() 
     assert!(!tcp_overlap(&[v6_any], &[v4_other]));
 }
 
-fn free_loopback_udp_port() -> u16 {
-    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind ephemeral loopback UDP port")
-        .local_addr()
-        .expect("read bound UDP local addr")
-        .port()
-}
-
 fn build_dns_a_query_host_test(txid: u16) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(32);
     pkt.extend_from_slice(&txid.to_be_bytes());
@@ -2117,92 +2109,162 @@ fn udp_reload_config(
     )
 }
 
-#[test]
-fn same_port_dns_udp_reload_with_drain_secs_cuts_over_cleanly_without_addr_in_use() {
-    let dir = temp_dir("udp-drain-cutover");
-    let log_path = dir.join("runtime.log");
-    let (echo_port, _echo) = spawn_echo();
-    let socks_port = free_loopback_port();
-    let dns_udp_port = free_loopback_udp_port();
+struct UdpReloadFixture {
+    dir: PathBuf,
+    log_path: PathBuf,
+    socks_port: u16,
+    dns_port: u16,
+    target: TcpListener,
+}
 
-    let make_cfg = |ip: &str| udp_reload_config(&log_path, socks_port, dns_udp_port, ip);
+impl UdpReloadFixture {
+    fn new(label: &str) -> Self {
+        let dir = temp_dir(label);
+        let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback target");
+        target.set_nonblocking(true).expect("bound target accept");
+        Self {
+            log_path: dir.join("runtime.log"),
+            dir,
+            socks_port: free_loopback_port(),
+            dns_port: crate::test_ports::free_v4_udp_port(),
+            target,
+        }
+    }
 
-    let prepare = |cfg_text: &str| {
-        let plan = load_core_config_json_at(cfg_text, &dir).expect("parse udp reload config");
-        let lc = plan.lifecycle();
+    fn config(&self, ip: &str) -> String {
+        udp_reload_config(&self.log_path, self.socks_port, self.dns_port, ip)
+    }
+
+    fn prepare(
+        &self,
+        text: &str,
+    ) -> Result<(crate::PreparedCorePlan, weneed_config_adapter::NativeLifecyclePlan), crate::CorePrepareError> {
+        let plan = load_core_config_json_at(text, &self.dir).expect("parse UDP reload config");
+        let lifecycle = plan.lifecycle();
         let platform = PlatformNetwork::new(
             Arc::new(AllowAllSocketPolicy),
             PlatformNetworkCoverage::all(),
         );
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
             .prepare()
-            .map(|p| (p, lc))
-    };
+            .map(|prepared| (prepared, lifecycle))
+    }
 
-    let (prep1, lc1) = prepare(&make_cfg("127.0.0.1")).expect("prepare gen1");
-    let mut host = CoreReloadHost::new(prep1.start().expect("start gen1"), lc1);
+    // Own both ends in the test. There is no detached accept loop waiting for
+    // additional connections after a two-generation or four-generation run.
+    fn live_tunnel(&self, payload: &[u8]) -> (TcpStream, TcpStream) {
+        let port = self.target.local_addr().expect("loopback target address").port();
+        let mut client = open_socks_stream(self.socks_port, port);
+        client.write_all(payload).expect("write tunnel payload");
+        let limit = Duration::from_secs(10);
+        let started = std::time::Instant::now();
+        let mut peer = loop {
+            match self.target.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && started.elapsed() < limit => {
+                    std::thread::park_timeout(Duration::from_millis(5));
+                }
+                Err(error) => panic!("target accept failed after {:?}: {error}", started.elapsed()),
+            }
+        };
+        peer.set_nonblocking(false).expect("normalize accepted stream mode");
+        peer.set_read_timeout(Some(limit)).expect("bound target read");
+        peer.set_write_timeout(Some(limit)).expect("bound target write");
+        let mut bytes = vec![0; payload.len()];
+        peer.read_exact(&mut bytes).expect("read tunnel payload");
+        assert_eq!(bytes, payload);
+        peer.write_all(&bytes).expect("echo tunnel payload");
+        client.read_exact(&mut bytes).expect("read tunnel echo");
+        assert_eq!(bytes, payload);
+        (client, peer)
+    }
 
-    assert_eq!(
-        query_dns_udp_a_record(dns_udp_port, 0x1101),
-        Ipv4Addr::LOCALHOST
-    );
-    let _gen1_tunnel = open_live_socks_tunnel(socks_port, echo_port, b"udp-gen1");
+    fn cut_over(
+        &self,
+        grace: Option<u64>,
+    ) -> (CoreReloadHost, super::CoreReloadSnapshot, (TcpStream, TcpStream)) {
+        let (first, lifecycle) = self.prepare(&self.config("127.0.0.1")).expect("prepare gen1");
+        let mut host = CoreReloadHost::new(first.start().expect("start gen1"), lifecycle);
+        assert_eq!(query_dns_udp_a_record(self.dns_port, 0x1101), Ipv4Addr::LOCALHOST);
+        let tunnel = self.live_tunnel(b"udp-gen1");
+        wait_for_active_session(&host);
+
+        // The shared UDP socket must be released before gen2 can bind it.
+        let snap = host.reload_with(CoreReloadOptions::default(), || {
+            let (prepared, mut next) = self.prepare(&self.config("127.0.0.2"))?;
+            if let Some(seconds) = grace {
+                next.reload_drain_secs = seconds;
+            }
+            Ok((prepared, next))
+        }).expect("same-port UDP reload must succeed cleanly");
+        assert_eq!(snap.config_gen, 2, "{snap:?}");
+        assert_eq!(snap.retired_generations, 1, "{snap:?}");
+        assert_eq!(snap.retired_failed_generations, 0, "{snap:?}");
+        assert_eq!(query_dns_udp_a_record(self.dns_port, 0x1102), Ipv4Addr::new(127, 0, 0, 2));
+        drop(self.live_tunnel(b"udp-gen2"));
+        (host, snap, tunnel)
+    }
+
+    fn stop(self, host: CoreReloadHost, before: &super::CoreReloadSnapshot) {
+        // Reuse the reload result. A fresh snapshot here would also reap drains.
+        let generation = before.config_gen;
+        let started = std::time::Instant::now();
+        let (control, result) = host.shutdown_and_take_control();
+        let elapsed = started.elapsed();
+        let Ok(Some(report)) = &result else {
+            panic!("missing gen{generation} report after {elapsed:?}: {result:?}, {before:?}");
+        };
+        assert!(
+            report.is_clean(),
+            "gen{generation} UDP stop failed after {elapsed:?}, policy bound {:?}, before={before:?}, report={report:?}",
+            test_policy().shutdown_timeout()
+        );
+        assert_eq!(before.retired_failed_generations, 0, "{before:?}");
+        drop(control);
+        let log = fs::read_to_string(&self.log_path).expect("read runtime log");
+        assert!(
+            log.contains("shared-FD UDP/QUIC/WireGuard"),
+            "missing full-cutover warning for gen{generation}: {log}"
+        );
+        fs::remove_dir_all(&self.dir).expect("remove UDP reload fixture");
+    }
+}
+
+#[test]
+fn same_port_dns_udp_reload_with_drain_secs_cuts_over_cleanly_without_addr_in_use() {
+    let fixture = UdpReloadFixture::new("udp-immediate-stop");
+    let (host, snapshot, _gen1) = fixture.cut_over(None);
+    // Stop immediately after the first successful DNS and SOCKS probes on gen2.
+    fixture.stop(host, &snapshot);
+}
+
+#[test]
+fn dns_udp_reload_reclaims_draining_socket_with_maximum_grace() {
+    let fixture = UdpReloadFixture::new("udp-drain-reclaim");
+    let (mut host, _, _gen1) = fixture.cut_over(Some(u64::MAX));
+    let _live = fixture.live_tunnel(b"udp-drain");
     wait_for_active_session(&host);
-
-    // Same-port reload with reloadDrainSecs=30 and an active session must detect
-    // the shared-FD DNS UDP overlap and perform a clean full cutover instead of
-    // entering stop_accepting_listeners() and failing with AddrInUse.
-    let snap = host
-        .reload_with(CoreReloadOptions::default(), || {
-            let (prepared, mut lifecycle) = prepare(&make_cfg("127.0.0.2"))?;
-            // The next drain must remain interruptible even for the largest grace.
-            lifecycle.reload_drain_secs = u64::MAX;
-            Ok((prepared, lifecycle))
-        })
-        .expect("same-port UDP reload must succeed cleanly");
-    assert_eq!(snap.config_gen, 2);
-    assert_eq!(
-        query_dns_udp_a_record(dns_udp_port, 0x1102),
-        Ipv4Addr::new(127, 0, 0, 2)
-    );
-    assert_eq!(socks_round_trip(socks_port, echo_port, b"udp-gen2"), b"udp-gen2");
-    assert_eq!(snap.retired_generations, 1);
-    assert_eq!(snap.retired_failed_generations, 0);
-
-    // Move away with a live session, then reclaim the UDP socket from the drain.
-    let _live = open_live_socks_tunnel(socks_port, echo_port, b"udp-drain");
-    wait_for_active_session(&host);
-    let other = make_config(free_loopback_port(), &dir.join("state"), 30);
+    let other = make_config(free_loopback_port(), &fixture.dir.join("state"), 30);
     let away = host
-        .reload_with(CoreReloadOptions::default(), || prepare(&other))
+        .reload_with(CoreReloadOptions::default(), || fixture.prepare(&other))
         .expect("move to a disjoint listener");
-    assert_eq!(away.draining_generations, 1);
-    assert_eq!(away.retired_generations, 1);
+    assert_eq!(away.config_gen, 3, "{away:?}");
+    assert_eq!(away.draining_generations, 1, "{away:?}");
+    assert_eq!(away.retired_generations, 1, "{away:?}");
+    let third = host.active_control().expect("gen3 control");
     let back = host
-        .reload_with(CoreReloadOptions::default(), || prepare(&make_cfg("127.0.0.4")))
+        .reload_with(CoreReloadOptions::default(), || fixture.prepare(&fixture.config("127.0.0.4")))
         .expect("reclaim UDP socket from draining generation");
-    assert_eq!(back.retired_generations + back.draining_generations, 3);
-    assert!(back.retired_generations >= 2);
-    assert_eq!(back.retired_failed_generations, 0);
-    assert_eq!(
-        query_dns_udp_a_record(dns_udp_port, 0x1104),
-        Ipv4Addr::new(127, 0, 0, 4)
-    );
-
-    let (_ctrl, wait_res) = host.shutdown_and_take_control();
-    let report = wait_res.expect("wait report").expect("active report");
-    assert!(
-        report.is_clean(),
-        "cleanup failures: {:?}",
-        report.cleanup_failures()
-    );
-
-    let log_text = fs::read_to_string(&log_path).expect("read runtime log");
-    assert!(
-        log_text.contains("shared-FD UDP/QUIC/WireGuard"),
-        "expected warning explaining full cutover for shared-FD UDP overlap: {log_text}"
-    );
-    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(back.config_gen, 4, "{back:?}");
+    assert_eq!(back.retired_generations + back.draining_generations, 3, "{back:?}");
+    assert!(back.retired_generations >= 2, "{back:?}");
+    assert_eq!(back.retired_failed_generations, 0, "{back:?}");
+    assert_eq!(query_dns_udp_a_record(fixture.dns_port, 0x1104), Ipv4Addr::new(127, 0, 0, 4));
+    fixture.stop(host, &back);
+    // Gen3 may have been reaped either before the snapshot or during stop.
+    assert!(third.status().terminal_report_available(), "gen3 still running: {back:?}");
+    let retired = third.wait().expect("gen3 terminal report");
+    assert!(retired.is_clean(), "gen3 failed: {retired:?}, {back:?}");
 }
 
 #[test]
