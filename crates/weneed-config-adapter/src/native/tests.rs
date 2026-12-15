@@ -1348,9 +1348,12 @@ fn general_log_defaults_rotation_warnings_and_conflicts() {
         "general": {
             "schema": {"major": 1, "minor": 0},
             "log": {
-                "runtime": {"level": "off", "ipMask": "full", "modules": {"route": "trace"}},
-                "access": {"enabled": false, "outputs": [{"type": "stderr"}]},
-                "dnsQuery": {"enabled": false, "domainMask": "full"}
+                "runtime": {"level": "off", "ipMask": "full", "modules": {"route": "trace"},
+                    "outputs": [{"type": "file", "path": "logs/disabled.log", "format": "text"}]},
+                "access": {"enabled": false,
+                    "outputs": [{"type": "file", "path": "logs/disabled.log", "format": "json"}]},
+                "dnsQuery": {"enabled": false, "domainMask": "full",
+                    "outputs": [{"type": "file", "path": "logs/disabled.log", "rotation": {"maxBytes": 128}}]}
             }
         },
         "inbound": [{"tag": "s", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": 10917}, "settings": {"versions": ["5"], "udpRelay": false}}],
@@ -1360,6 +1363,18 @@ fn general_log_defaults_rotation_warnings_and_conflicts() {
     let warn_plan = parse_native_config_json(&warn_cfg.to_string()).unwrap();
     assert_eq!(warn_plan.log().runtime.effective_level_for("route"), NativeLogLevel::Off);
     assert_eq!(warn_plan.warnings().len(), 3, "{:?}", warn_plan.warnings());
+
+    // A disabled sink does not conflict with the single active writer of the same path.
+    for (channel, flag, value) in [
+        ("runtime", "level", json!("info")),
+        ("access", "enabled", json!(true)),
+        ("dnsQuery", "enabled", json!(true)),
+    ] {
+        let mut single_active_cfg = warn_cfg.clone();
+        single_active_cfg["general"]["log"][channel][flag] = value;
+        let plan = load_core_config_json_at(&single_active_cfg.to_string(), &base_dir).unwrap();
+        assert_eq!(plan.warnings().len(), 2, "{:?}", plan.warnings());
+    }
 
     // 4. Rejections: empty outputs, stderr with path/rotation, mismatched same-file format/rotation, zero rotation bounds.
     let base_inbound = json!([{"tag": "s", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": 10917}, "settings": {"versions": ["5"], "udpRelay": false}}]);
@@ -1374,6 +1389,7 @@ fn general_log_defaults_rotation_warnings_and_conflicts() {
         json!({"runtime": {"outputs": [{"type": "file", "path": "a.log", "format": "text"}]}, "access": {"enabled": true, "outputs": [{"type": "file", "path": "./a.log", "format": "json"}]}}),
         json!({"runtime": {"outputs": [{"type": "file", "path": "a.log", "rotation": {"maxBytes": 100}}]}, "access": {"enabled": true, "outputs": [{"type": "file", "path": "./a.log", "rotation": {"maxBytes": 200}}]}}),
         json!({"dnsQuery": {"domainMask": "partial"}}),
+        json!({"access": {"enabled": false, "outputs": [{"type": "file", "path": "a.log", "format": "invalid"}]}}),
     ];
     for log_obj in bad_logs {
         let cfg = json!({

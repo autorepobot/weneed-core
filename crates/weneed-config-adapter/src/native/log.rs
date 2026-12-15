@@ -297,7 +297,11 @@ fn parse_runtime(
     }
 
     let outputs_explicit = obj.get_exact("outputs").is_some();
-    let outputs = parse_outputs(&mut obj, directory, signatures)?;
+    let outputs = parse_outputs(
+        &mut obj,
+        directory,
+        (level != NativeLogLevel::Off).then_some(signatures),
+    )?;
     obj.finish()?;
 
     if level == NativeLogLevel::Off && (ip_mask_explicit || modules_explicit || outputs_explicit) {
@@ -325,7 +329,7 @@ fn parse_access(
     let enabled = optional_bool(&mut obj, "enabled")?.unwrap_or(false);
     let has_siblings = obj.get_exact("ipMask").is_some() || obj.get_exact("outputs").is_some();
     let ip_mask = parse_ip_mask(&mut obj)?;
-    let outputs = parse_outputs(&mut obj, directory, signatures)?;
+    let outputs = parse_outputs(&mut obj, directory, enabled.then_some(signatures))?;
     obj.finish()?;
 
     if !enabled && has_siblings {
@@ -368,7 +372,7 @@ fn parse_dns_query(
         },
         None => NativeDomainMask::None,
     };
-    let outputs = parse_outputs(&mut obj, directory, signatures)?;
+    let outputs = parse_outputs(&mut obj, directory, enabled.then_some(signatures))?;
     obj.finish()?;
 
     if !enabled && has_siblings {
@@ -425,7 +429,7 @@ fn is_known_module(module: &str) -> bool {
 fn parse_outputs(
     channel: &mut JsonObject,
     directory: Option<&Path>,
-    signatures: &mut HashMap<String, FileWriterSignature>,
+    mut signatures: Option<&mut HashMap<String, FileWriterSignature>>,
 ) -> Result<Box<[NativeLogOutputPlan]>, ConfigError> {
     let outputs_path = channel.field_path("outputs");
     let Some(raw) = channel.take_exact("outputs") else {
@@ -497,16 +501,18 @@ fn parse_outputs(
                     None
                 };
                 let (resolved, canonical_key) = resolve_log_path(&raw_path, directory, &file_path_field)?;
-                let sig = FileWriterSignature { format, rotation };
-                if let Some(existing) = signatures.get(&canonical_key) {
-                    if *existing != sig {
-                        return Err(invalid(
-                            &file_path_field,
-                            "multiple log outputs targeting the same file must use identical format and rotation",
-                        ));
+                if let Some(signatures) = signatures.as_deref_mut() {
+                    let sig = FileWriterSignature { format, rotation };
+                    if let Some(existing) = signatures.get(&canonical_key) {
+                        if *existing != sig {
+                            return Err(invalid(
+                                &file_path_field,
+                                "multiple log outputs targeting the same file must use identical format and rotation",
+                            ));
+                        }
+                    } else {
+                        signatures.insert(canonical_key.clone(), sig);
                     }
-                } else {
-                    signatures.insert(canonical_key.clone(), sig);
                 }
                 NativeLogOutputTarget::File {
                     path: resolved,
