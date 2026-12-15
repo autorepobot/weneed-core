@@ -512,9 +512,8 @@ fn parse_file_output_target(
         || raw_path == "."
         || raw_path == ".."
         || raw_path.ends_with('/')
-        || raw_path.ends_with('\\')
         || raw_path.ends_with("/.")
-        || raw_path.ends_with("\\.")
+        || (cfg!(windows) && (raw_path.ends_with('\\') || raw_path.ends_with("\\.")))
     {
         return Err(invalid(
             &file_path_field,
