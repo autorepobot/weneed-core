@@ -124,13 +124,20 @@ pub struct TunLoopbackPacServer {
     thread: Option<std::thread::JoinHandle<io::Result<()>>>,
 }
 
+fn retry_accept(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+    )
+}
+
 async fn serve_pac(listener: tokio::net::TcpListener, response: &[u8]) -> io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     loop {
         let (mut stream, _) = match listener.accept().await {
             Ok(client) => client,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if retry_accept(error.kind()) => continue,
             Err(error) => return Err(error),
         };
         let mut request = [0u8; 1024];
@@ -214,6 +221,20 @@ mod tests {
     use std::net::TcpStream;
 
     use super::*;
+
+    #[test]
+    fn accept_retries_client_disconnects_but_propagates_listener_failures() {
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            assert!(retry_accept(kind), "{kind:?}");
+        }
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidInput] {
+            assert!(!retry_accept(kind), "{kind:?}");
+        }
+    }
 
     #[test]
     fn pac_server_serves_requests_and_all_shutdown_paths_join() {
