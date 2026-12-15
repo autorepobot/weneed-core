@@ -479,46 +479,7 @@ fn parse_outputs(
                 }
             }
             "file" => {
-                let file_path_field = obj.field_path("path");
-                let raw_path = required_string(&mut obj, "path")?;
-                if raw_path.is_empty()
-                    || raw_path.contains('\0')
-                    || raw_path == "."
-                    || raw_path == ".."
-                    || raw_path.ends_with('/')
-                    || raw_path.ends_with('\\')
-                    || raw_path.ends_with("/.")
-                    || raw_path.ends_with("\\.")
-                {
-                    return Err(invalid(
-                        &file_path_field,
-                        "log file path must be a non-empty file path",
-                    ));
-                }
-                let rotation = if let Some(rot_obj) = take_object(&mut obj, "rotation")? {
-                    Some(parse_rotation(rot_obj)?)
-                } else {
-                    None
-                };
-                let (resolved, canonical_key) = resolve_log_path(&raw_path, directory, &file_path_field)?;
-                if let Some(signatures) = signatures.as_deref_mut() {
-                    let sig = FileWriterSignature { format, rotation };
-                    if let Some(existing) = signatures.get(&canonical_key) {
-                        if *existing != sig {
-                            return Err(invalid(
-                                &file_path_field,
-                                "multiple log outputs targeting the same file must use identical format and rotation",
-                            ));
-                        }
-                    } else {
-                        signatures.insert(canonical_key.clone(), sig);
-                    }
-                }
-                NativeLogOutputTarget::File {
-                    path: resolved,
-                    canonical_key,
-                    rotation,
-                }
+                parse_file_output_target(&mut obj, directory, format, signatures.as_deref_mut())?
             }
             _ => {
                 return Err(invalid(
@@ -536,6 +497,54 @@ fn parse_outputs(
         });
     }
     Ok(out.into_boxed_slice())
+}
+
+fn parse_file_output_target(
+    obj: &mut JsonObject,
+    directory: Option<&Path>,
+    format: NativeLogFormat,
+    signatures: Option<&mut HashMap<String, FileWriterSignature>>,
+) -> Result<NativeLogOutputTarget, ConfigError> {
+    let file_path_field = obj.field_path("path");
+    let raw_path = required_string(obj, "path")?;
+    if raw_path.is_empty()
+        || raw_path.contains('\0')
+        || raw_path == "."
+        || raw_path == ".."
+        || raw_path.ends_with('/')
+        || raw_path.ends_with('\\')
+        || raw_path.ends_with("/.")
+        || raw_path.ends_with("\\.")
+    {
+        return Err(invalid(
+            &file_path_field,
+            "log file path must be a non-empty file path",
+        ));
+    }
+    let rotation = if let Some(rot_obj) = take_object(obj, "rotation")? {
+        Some(parse_rotation(rot_obj)?)
+    } else {
+        None
+    };
+    let (resolved, canonical_key) = resolve_log_path(&raw_path, directory, &file_path_field)?;
+    if let Some(signatures) = signatures {
+        let sig = FileWriterSignature { format, rotation };
+        if let Some(existing) = signatures.get(&canonical_key) {
+            if *existing != sig {
+                return Err(invalid(
+                    &file_path_field,
+                    "multiple log outputs targeting the same file must use identical format and rotation",
+                ));
+            }
+        } else {
+            signatures.insert(canonical_key.clone(), sig);
+        }
+    }
+    Ok(NativeLogOutputTarget::File {
+        path: resolved,
+        canonical_key,
+        rotation,
+    })
 }
 
 fn parse_rotation(mut obj: JsonObject) -> Result<NativeLogRotationPlan, ConfigError> {
