@@ -686,8 +686,8 @@ mod tests {
                 "$",
             )
         };
-        let plain = parse("alpn=h2,h3").unwrap();
-        let escaped = parse(r"alpn=\1042\044h3").unwrap();
+        let plain = parse("alpn=h2,h3").expect("parse plain ALPN list");
+        let escaped = parse(r"alpn=\1042\044h3").expect("decode ALPN identifiers and separator");
         assert_eq!(plain.rdata, escaped.rdata);
         assert_eq!(&plain.rdata[7..], b"\x02h2\x02h3");
 
@@ -695,11 +695,35 @@ mod tests {
             r#"alpn="f\\\\oo\\,bar,h2""#,
             r"alpn=f\\\092oo\092,bar,h2",
             "alpn=h2,,h3",
+            "alpn=,h2",
+            "alpn=h2,",
+            r"alpn=\044h2",
+            r"alpn=h2\044",
+            r"alpn=h2\044\044h3",
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
 
-        let raw = parse(r"key1=\008f\092oo\044bar\002h2").unwrap();
+        let raw = parse(r"key1=\008f\092oo\044bar\002h2")
+            .expect("preserve literal backslash and comma in wire ALPN identifiers");
         assert_eq!(&raw.rdata[7..], b"\x08f\\oo,bar\x02h2");
+    }
+
+    #[test]
+    fn alpn_length_limit_applies_to_each_decoded_identifier() {
+        let parse = |id: &str| {
+            parse_record(
+                Value::String(format!("example.test. 60 IN SVCB 1 . alpn={id},h2")),
+                "$",
+            )
+        };
+        // The final escape occupies four presentation bytes but only one wire octet.
+        let longest = format!(r"{}\255", "a".repeat(254));
+        let record = parse(&longest).expect("accept a 255-octet identifier followed by h2");
+        let mut expected = vec![255];
+        expected.extend([b'a'; 254]);
+        expected.extend_from_slice(b"\xff\x02h2");
+        assert_eq!(&record.rdata[7..], expected.as_slice());
+        assert!(parse(&format!("{longest}b")).is_err(), "reject a 256-octet ALPN identifier");
     }
 }
