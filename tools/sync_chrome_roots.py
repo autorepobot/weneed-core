@@ -333,7 +333,7 @@ def parse_webpki_roots(lib_rs_path: Path) -> dict[str, dict[str, object]]:
 def strip_textproto_comments(text: str) -> str:
     """Strip `#` comments outside double-quoted strings while preserving newlines."""
     out_lines: list[str] = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         in_str = False
         escaped = False
         cut = len(line)
@@ -393,6 +393,14 @@ def validate_x509_der_outer(der: bytes) -> None:
         )
 
 
+TEXTPROTO_WHITESPACE = " \t\n\r\v\f"
+VERSION_MAJOR_RE = re.compile(
+    r"(-[ \t\n\r\v\f]*)?"
+    r"(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)"
+    r"(?=[ \t\n\r\v\f;,]|\Z)"
+)
+
+
 def parse_chrome_root_store(
     textproto: str, certs_map: dict[str, tuple[bytes, str]]
 ) -> tuple[int, dict[str, tuple[bytes, str]]]:
@@ -432,25 +440,51 @@ def parse_chrome_root_store(
     active_anchors: dict[str, tuple[bytes, str]] = {}
 
     while i < n:
-        while i < n and src[i].isspace():
+        while i < n and src[i] in TEXTPROTO_WHITESPACE:
             i += 1
         if i >= n:
             break
-        m = re.match(r"([a-zA-Z0-9_]+)\s*", src[i:])
+        m = re.match(r"([a-zA-Z0-9_]+)[ \t\n\r\v\f]*", src[i:])
         if not m:
             raise ValueError(f"unexpected token in textproto at offset {i}: {src[i:i+40]!r}")
         key = m.group(1)
         i += m.end()
+        if key == "version_major" and (i == n or src[i] != ":"):
+            raise ValueError(f"expected ':' after version_major at offset {i}")
         if i < n and src[i] == ":":
             i += 1
+            if key == "version_major":
+                if version_major is not None:
+                    raise ValueError("duplicate version_major in root_store.textproto")
+                while i < n and src[i] in TEXTPROTO_WHITESPACE:
+                    i += 1
+                version = VERSION_MAJOR_RE.match(src, i)
+                if version is None:
+                    raise ValueError(f"invalid version_major at offset {i}")
+                digits = version[2]
+                base = (
+                    16 if digits.startswith(("0x", "0X"))
+                    else 8 if digits.startswith("0")
+                    else 10
+                )
+                value = int(digits, base)
+                if version[1]:
+                    value = -value
+                # Chromium uses int64; the generated Rust constant is u64.
+                if not 0 <= value < (1 << 63):
+                    raise ValueError("version_major must be between 0 and 2^63 - 1")
+                version_major = value
+                i = version.end()
+                while i < n and src[i] in TEXTPROTO_WHITESPACE:
+                    i += 1
+                if i < n and src[i] in ",;":
+                    i += 1
+                continue
             while i < n and src[i] in (" ", "\t"):
                 i += 1
             if i < n and src[i] != "{":
                 nl = src.find("\n", i)
-                val = src[i:] if nl == -1 else src[i:nl]
                 i = n if nl == -1 else nl + 1
-                if key == "version_major":
-                    version_major = int(val.strip())
                 continue
         if i < n and src[i] == "{":
             depth = 1
