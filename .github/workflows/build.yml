@@ -25,6 +25,68 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
 
 jobs:
+  mobile-crates:
+    name: Mobile platform crates / ${{ matrix.target }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-linux-android
+          - x86_64-linux-android
+          - aarch64-apple-ios
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+      - name: Check platform-owned crates
+        run: cargo check --locked -p weneed-network-source -p weneed-routing-core -p weneed-netstack-proto --target "$TARGET"
+
+  windows-lint:
+    name: Windows / workspace Clippy
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ env.TARGET }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-workspace-lint
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            'C:\Program Files\NASM' >> $env:GITHUB_PATH
+          }
+      - name: Check workspace and production lint policies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --workspace --all-targets --all-features --keep-going --locked --target $env:TARGET -- -D warnings
+          cargo clippy --workspace --all-targets --keep-going --locked --target $env:TARGET -- -D warnings
+          cargo clippy --workspace --lib --keep-going --locked --target $env:TARGET -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::todo -D clippy::unimplemented -D clippy::undocumented_unsafe_blocks -D clippy::missing_safety_doc
+
   windows:
     name: Windows / ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
