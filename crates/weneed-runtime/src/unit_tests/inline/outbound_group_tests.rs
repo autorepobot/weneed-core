@@ -2216,3 +2216,47 @@ fn shutdown_drains_inflight_raw_health_probe_before_native_raw_cleanup_audit() {
         assert_eq!(raw.snapshot.raw_reads_pending, 0, "iter={iter} raw={raw:?}");
     }
 }
+
+#[test]
+fn parse_probe_url_enforces_scheme_userinfo_ipv6_and_ports() {
+    let plain = parse_probe_url("http://example.com/generate_204").expect("plain http");
+    assert!(!plain.https);
+    assert_eq!(plain.host, "example.com");
+    assert_eq!(plain.port, 80);
+    assert_eq!(plain.host_header, "example.com");
+
+    let tls_v6 = parse_probe_url("HTTPS://[::1]:8443/check?a=1").expect("https ipv6");
+    assert!(tls_v6.https);
+    assert_eq!(tls_v6.host, "::1");
+    assert_eq!(tls_v6.port, 8443);
+    assert_eq!(tls_v6.host_header, "[::1]:8443");
+    assert_eq!(tls_v6.path_and_query, "/check?a=1");
+
+    let default_v6 = parse_probe_url("https://[2001:db8::1]").expect("default port ipv6");
+    assert_eq!(default_v6.host, "2001:db8::1");
+    assert_eq!(default_v6.port, 443);
+    assert_eq!(default_v6.path_and_query, "/");
+
+    for invalid in [
+        "ftp://example.com/file",
+        "http://user@example.com/generate_204",
+        "http://user@example.com:80/generate_204",
+        "http://example.com:0/generate_204",
+        "http://example.com:65536/generate_204",
+        "http://example.com:abc/generate_204",
+        "http://example.com:+80/generate_204",
+        "http://example.com:/generate_204",
+        "http://[::1]:0/generate_204",
+        "http://[::1]:99999/generate_204",
+        "http://[::1]:+80/generate_204",
+        "http://[::1]garbage/generate_204",
+        "http://[::1]garbage:80/generate_204",
+        "http://[not-ipv6]/generate_204",
+        "http://:80/generate_204",
+    ] {
+        assert!(
+            parse_probe_url(invalid).is_none(),
+            "expected parse_probe_url to reject {invalid:?}"
+        );
+    }
+}

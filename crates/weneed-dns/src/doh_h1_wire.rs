@@ -801,15 +801,46 @@ const fn is_token_byte(byte: u8) -> bool {
     )
 }
 
+fn parse_nonzero_ascii_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port_str.parse::<u16>().ok().filter(|&port| port != 0)
+}
+
 fn validate_host_value(value: &[u8]) -> Result<(), H1CodecError> {
     let Ok(value) = std::str::from_utf8(value) else {
         return Err(H1CodecError::InvalidHost);
     };
     if value.is_empty() || value.contains('@') || value.parse::<Authority>().is_err() {
-        Err(H1CodecError::InvalidHost)
-    } else {
-        Ok(())
+        return Err(H1CodecError::InvalidHost);
     }
+    if let Some(after_open) = value.strip_prefix('[') {
+        let Some((ip_text, tail)) = after_open.split_once(']') else {
+            return Err(H1CodecError::InvalidHost);
+        };
+        if ip_text.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(H1CodecError::InvalidHost);
+        }
+        if !tail.is_empty()
+            && tail
+                .strip_prefix(':')
+                .and_then(parse_nonzero_ascii_port)
+                .is_none()
+        {
+            return Err(H1CodecError::InvalidHost);
+        }
+        return Ok(());
+    }
+    if value.contains(['[', ']']) {
+        return Err(H1CodecError::InvalidHost);
+    }
+    if let Some((host, port_str)) = value.split_once(':')
+        && (host.is_empty() || parse_nonzero_ascii_port(port_str).is_none())
+    {
+        return Err(H1CodecError::InvalidHost);
+    }
+    Ok(())
 }
 
 fn resolve_framing(
@@ -1002,4 +1033,47 @@ fn trim_ows(mut input: &[u8]) -> &[u8] {
         input = rest;
     }
     input
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_host_value;
+
+    #[test]
+    fn validate_host_value_enforces_strict_ports_and_ipv6() {
+        for ok in [
+            b"dns.example".as_slice(),
+            b"dns.example:443",
+            b"1.1.1.1:443",
+            b"[::1]",
+            b"[2001:db8::1]:8443",
+        ] {
+            assert!(
+                validate_host_value(ok).is_ok(),
+                "expected valid host {:?}",
+                std::str::from_utf8(ok)
+            );
+        }
+        for bad in [
+            b"".as_slice(),
+            b":443",
+            b"user@dns.example",
+            b"dns.example:0",
+            b"dns.example:65536",
+            b"dns.example:abc",
+            b"dns.example:+443",
+            b"dns.example:",
+            b"[::1]:0",
+            b"[::1]:65536",
+            b"[::1]garbage",
+            b"[::1]garbage:443",
+            b"[not-ipv6]",
+        ] {
+            assert!(
+                validate_host_value(bad).is_err(),
+                "expected invalid host {:?}",
+                std::str::from_utf8(bad)
+            );
+        }
+    }
 }

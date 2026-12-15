@@ -608,19 +608,35 @@ fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     xml.get(start..end)
 }
 
+fn parse_nonzero_ascii_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port_str.parse::<u16>().ok().filter(|&port| port != 0)
+}
+
 fn parse_upnp_host_port(host_port: &str) -> Option<(&str, u16)> {
+    if host_port.is_empty() || host_port.contains('@') {
+        return None;
+    }
     if let Some(rest) = host_port.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
-        let port = tail
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(80);
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if tail.is_empty() {
+            80
+        } else {
+            parse_nonzero_ascii_port(tail.strip_prefix(':')?)?
+        };
         return Some((host, port));
     }
-    if let Some((host, port_str)) = host_port.rsplit_once(':')
-        && !host.contains(':')
-        && let Ok(port) = port_str.parse::<u16>()
-    {
+    if host_port.contains(['[', ']']) {
+        return None;
+    }
+    if let Some((host, port_str)) = host_port.split_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        let port = parse_nonzero_ascii_port(port_str)?;
         return Some((host, port));
     }
     Some((host_port, 80))
@@ -792,5 +808,39 @@ mod tests {
         });
         assert_eq!(timeout_big, Duration::from_secs(25));
         assert_eq!(lifetime_big, 172_800);
+    }
+
+    #[test]
+    fn parse_upnp_host_port_rejects_malformed_ports_and_ipv6_suffixes() {
+        assert_eq!(parse_upnp_host_port("192.168.1.1"), Some(("192.168.1.1", 80)));
+        assert_eq!(
+            parse_upnp_host_port("192.168.1.1:5000"),
+            Some(("192.168.1.1", 5000))
+        );
+        assert_eq!(parse_upnp_host_port("[::1]"), Some(("::1", 80)));
+        assert_eq!(parse_upnp_host_port("[::1]:5000"), Some(("::1", 5000)));
+        for bad in [
+            "",
+            ":5000",
+            "user@192.168.1.1:5000",
+            "192.168.1.1:0",
+            "192.168.1.1:65536",
+            "192.168.1.1:abc",
+            "192.168.1.1:+5000",
+            "192.168.1.1:",
+            "[::1]:0",
+            "[::1]:65536",
+            "[::1]:abc",
+            "[::1]:+5000",
+            "[::1]garbage",
+            "[::1]garbage:5000",
+            "[not-ipv6]",
+        ] {
+            assert_eq!(
+                parse_upnp_host_port(bad),
+                None,
+                "expected parse_upnp_host_port to reject {bad:?}"
+            );
+        }
     }
 }

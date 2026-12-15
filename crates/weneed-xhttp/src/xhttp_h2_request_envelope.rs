@@ -1036,38 +1036,7 @@ fn request_host<T>(request: &Request<T>) -> Option<&str> {
 }
 
 fn parse_host_and_port(raw: &str, allow_unbracketed_ipv6: bool) -> Option<(&str, Option<u16>)> {
-    if raw.is_empty() {
-        return None;
-    }
-    if allow_unbracketed_ipv6 && raw.parse::<std::net::Ipv6Addr>().is_ok() {
-        return Some((raw, None));
-    }
-    if let Some(after_bracket) = raw.strip_prefix('[') {
-        let (inside, tail) = after_bracket.split_once(']')?;
-        if inside.is_empty() || (!tail.is_empty() && !tail.starts_with(':')) || tail == ":" {
-            return None;
-        }
-        let authority = raw.parse::<http::uri::Authority>().ok()?;
-        let _ = authority
-            .host()
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))?;
-        return Some((inside, authority.port_u16()));
-    }
-    let authority = raw.parse::<http::uri::Authority>().ok()?;
-    let port = authority.port_u16();
-    if raw.contains(':') && port.is_none() {
-        return None;
-    }
-    let host = if port.is_some() {
-        raw.rsplit_once(':')?.0
-    } else {
-        raw
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some((host, port))
+    crate::http_authority::parse_host_authority_with_options(raw, allow_unbracketed_ipv6)
 }
 
 fn hosts_equal(request_host: &str, configured_host: &str) -> bool {

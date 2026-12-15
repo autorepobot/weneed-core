@@ -467,16 +467,57 @@ pub(super) struct ParsedProbeUrl {
     pub(super) host_header: String,
 }
 
+fn parse_nonzero_ascii_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port_str.parse::<u16>().ok().filter(|&port| port != 0)
+}
+
+fn parse_probe_authority(auth: &http::uri::Authority, default_port: u16) -> Option<(String, u16)> {
+    let raw = auth.as_str();
+    if raw.is_empty() || raw.contains('@') || auth.host().is_empty() {
+        return None;
+    }
+    if let Some(after_open) = raw.strip_prefix('[') {
+        let (ip_text, tail) = after_open.split_once(']')?;
+        ip_text.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            parse_nonzero_ascii_port(tail.strip_prefix(':')?)?
+        };
+        return Some((ip_text.to_owned(), port));
+    }
+    if raw.contains(['[', ']']) {
+        return None;
+    }
+    if let Some((host, port_str)) = raw.split_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        let port = parse_nonzero_ascii_port(port_str)?;
+        return Some((host.to_owned(), port));
+    }
+    Some((raw.to_owned(), default_port))
+}
+
 pub(super) fn parse_probe_url(raw: &str) -> Option<ParsedProbeUrl> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
     let uri: Uri = raw.parse().ok()?;
-    let https = uri.scheme_str()?.eq_ignore_ascii_case("https");
-    let auth = uri.authority()?;
-    let host = auth.host().trim_start_matches('[').trim_end_matches(']').to_owned();
-    let port = if auth.as_str() == auth.host() {
-        if https { 443 } else { 80 }
+    let scheme = uri.scheme_str()?;
+    let https = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
     } else {
-        auth.port_u16().filter(|port| *port != 0)?
+        return None;
     };
+    let default_port = if https { 443 } else { 80 };
+    let auth = uri.authority()?;
+    let (host, port) = parse_probe_authority(auth, default_port)?;
     let path_and_query = uri
         .path_and_query()
         .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());

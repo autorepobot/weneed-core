@@ -3,6 +3,8 @@
 
 //! Authority matching shared by legacy HTTP and HTTP Upgrade.
 
+use std::net::{IpAddr, Ipv6Addr};
+
 use http::uri::Authority;
 
 /// Compares host names or IP literals, requiring a port only when configured.
@@ -17,39 +19,60 @@ pub fn host_matches_authority(expected: &str, actual: &str) -> bool {
     if expected_port.is_some() && expected_port != actual_port {
         return false;
     }
-    match (
-        expected_host.parse::<std::net::IpAddr>(),
-        actual_host.parse::<std::net::IpAddr>(),
-    ) {
+    match (expected_host.parse::<IpAddr>(), actual_host.parse::<IpAddr>()) {
         (Ok(expected), Ok(actual)) => expected == actual,
-        _ => expected_host.eq_ignore_ascii_case(&actual_host),
+        _ => expected_host.eq_ignore_ascii_case(actual_host),
     }
 }
 
-fn parse_host_authority(value: &str) -> Option<(String, Option<u16>)> {
+fn parse_nonzero_ascii_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port_str.parse::<u16>().ok().filter(|&port| port != 0)
+}
+
+pub(crate) fn parse_host_authority(value: &str) -> Option<(&str, Option<u16>)> {
+    parse_host_authority_with_options(value, false)
+}
+
+pub(crate) fn parse_host_authority_with_options(
+    value: &str,
+    allow_unbracketed_ipv6: bool,
+) -> Option<(&str, Option<u16>)> {
     if value.is_empty() || value.contains('@') {
         return None;
     }
-    let authority = value.parse::<Authority>().ok()?;
-    let host = authority.host().trim_matches(['[', ']']);
-    if host.is_empty() {
+    if allow_unbracketed_ipv6 && value.parse::<Ipv6Addr>().is_ok() {
+        return Some((value, None));
+    }
+    let _ = value.parse::<Authority>().ok()?;
+    if let Some(after_open) = value.strip_prefix('[') {
+        let (inside, tail) = after_open.split_once(']')?;
+        inside.parse::<Ipv6Addr>().ok()?;
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(parse_nonzero_ascii_port(tail.strip_prefix(':')?)?)
+        };
+        return Some((inside, port));
+    }
+    if value.contains(['[', ']']) {
         return None;
     }
-    let has_port = if value.starts_with('[') {
-        value.split_once(']')?.1.starts_with(':')
-    } else {
-        value.contains(':')
-    };
-    let port = authority.port_u16();
-    if has_port && port.is_none() {
-        return None;
+    if let Some((host, port_str)) = value.split_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        let port = parse_nonzero_ascii_port(port_str)?;
+        return Some((host, Some(port)));
     }
-    Some((host.to_owned(), port))
+    Some((value, None))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::host_matches_authority;
+    use super::{host_matches_authority, parse_host_authority, parse_host_authority_with_options};
 
     #[test]
     fn authority_matches_names_addresses_and_explicit_ports() {
@@ -62,13 +85,47 @@ mod tests {
             "stream.test",
             "stream.test:80",
             "stream.test:bad",
+            "stream.test:0",
+            "stream.test:+443",
+            "stream.test:",
             "user@stream.test:443",
+            "[::1]garbage",
+            "[::1]garbage:443",
+            "[::1]:0",
+            "[::1]:65536",
+            "[::1]:+443",
+            "[::1]:bad",
+            "[not-ipv6]:443",
         ] {
             assert!(
                 !host_matches_authority("stream.test:443", actual),
                 "{actual}"
             );
         }
+        for invalid in [
+            "stream.test:65536",
+            "stream.test:0",
+            "stream.test:+443",
+            "stream.test:",
+            "[::1]garbage",
+            "[::1]garbage:443",
+            "[::1]:65536",
+            "[::1]:bad",
+            "[::1]:0",
+            "[not-ipv6]",
+            "user@stream.test",
+            ":443",
+        ] {
+            assert!(
+                parse_host_authority(invalid).is_none(),
+                "expected parse_host_authority to reject {invalid:?}"
+            );
+        }
+        assert_eq!(
+            parse_host_authority_with_options("::1", true),
+            Some(("::1", None))
+        );
+        assert!(parse_host_authority_with_options("::1", false).is_none());
         assert!(!host_matches_authority("stream.test", "stream.test:65536"));
         assert!(!host_matches_authority("", "stream.test"));
     }

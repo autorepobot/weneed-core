@@ -792,14 +792,19 @@ fn parse_group_ui(mut ui: JsonObject) -> Result<NativeGroupUi, ConfigError> {
                         "ui.icon must be a valid http:// or https:// URI",
                     )
                 })?;
-                if !matches!(uri.scheme_str(), Some("http" | "https"))
-                    || uri.host().is_none_or(str::is_empty)
-                {
+                if !matches!(uri.scheme_str(), Some("http" | "https")) {
                     return Err(invalid(
                         &icon_path,
                         "ui.icon http:// or https:// URI must include a valid host",
                     ));
                 }
+                let Some(authority) = uri.authority() else {
+                    return Err(invalid(
+                        &icon_path,
+                        "ui.icon http:// or https:// URI must include a valid host",
+                    ));
+                };
+                validate_strict_http_authority(authority, &icon_path)?;
             }
             Some(value)
         }
@@ -980,16 +985,54 @@ fn validate_health_check_url(path: &str, raw: &str) -> Result<(), ConfigError> {
     let Some(authority) = uri.authority() else {
         return Err(invalid(path, "healthCheck.url must include a host"));
     };
-    if authority.as_str().contains('@') || authority.host().is_empty() {
+    validate_strict_http_authority(authority, path)
+}
+
+fn parse_nonzero_ascii_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port_str.parse::<u16>().ok().filter(|&port| port != 0)
+}
+
+fn validate_strict_http_authority(
+    authority: &http::uri::Authority,
+    path: &str,
+) -> Result<(), ConfigError> {
+    let raw = authority.as_str();
+    if raw.contains('@') || authority.host().is_empty() {
         return Err(invalid(
             path,
-            "healthCheck.url must have a valid host and must not embed userinfo",
+            "URI must have a valid host and must not embed userinfo",
         ));
     }
-    if authority.as_str() != authority.host()
-        && !matches!(authority.port_u16(), Some(1..=u16::MAX))
-    {
-        return Err(invalid(path, "healthCheck.url contains an invalid port"));
+    if let Some(after_open) = raw.strip_prefix('[') {
+        let Some((ip_text, tail)) = after_open.split_once(']') else {
+            return Err(invalid(path, "URI contains a malformed IPv6 host"));
+        };
+        if ip_text.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid(path, "URI contains an invalid IPv6 host"));
+        }
+        if !tail.is_empty() {
+            let Some(port_str) = tail.strip_prefix(':') else {
+                return Err(invalid(path, "URI contains an invalid host suffix"));
+            };
+            if parse_nonzero_ascii_port(port_str).is_none() {
+                return Err(invalid(path, "URI contains an invalid port"));
+            }
+        }
+        return Ok(());
+    }
+    if raw.contains(['[', ']']) {
+        return Err(invalid(path, "URI contains a malformed host"));
+    }
+    if let Some((host, port_str)) = raw.split_once(':') {
+        if host.is_empty() {
+            return Err(invalid(path, "URI must include a valid host"));
+        }
+        if parse_nonzero_ascii_port(port_str).is_none() {
+            return Err(invalid(path, "URI contains an invalid port"));
+        }
     }
     Ok(())
 }
@@ -1744,6 +1787,8 @@ mod tests {
         for ok_icon in [
             "https://example.com/icon.png",
             "http://127.0.0.1:8080/a.svg",
+            "https://[::1]:8443/icon.png",
+            "https://[2001:db8::1]/icon.png",
             "data:image/png;base64,iVBOR",
         ] {
             let doc = lb_config_doc(&json!({
@@ -1764,6 +1809,14 @@ mod tests {
             "https://example.com/has space.png",
             "http://example.com/has\tspace.png",
             "https://[invalid-host/icon.png",
+            "https://[not-ipv6]/icon.png",
+            "https://[::1]garbage:443/icon.png",
+            "https://example.com:0/icon.png",
+            "https://example.com:65536/icon.png",
+            "https://example.com:abc/icon.png",
+            "https://example.com:+443/icon.png",
+            "https://example.com:/icon.png",
+            "https://user:pass@example.com/icon.png",
         ] {
             let doc = lb_config_doc(&json!({
                 "tag": "g",
@@ -1775,6 +1828,58 @@ mod tests {
             assert!(
                 err.to_string().contains("ui.icon"),
                 "expected ui.icon error for {bad_icon:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn health_check_url_validates_strict_ports_ipv6_and_userinfo() {
+        for ok_url in [
+            "http://example.com/generate_204",
+            "https://example.com:8443/generate_204",
+            "http://127.0.0.1:8080/ping",
+            "https://[::1]/generate_204",
+            "http://[2001:db8::1]:8080/ping",
+        ] {
+            let doc = lb_config_doc(&json!({
+                "tag": "g",
+                "group": "urlTest",
+                "settings": {
+                    "members": ["d0"],
+                    "healthCheck": {"url": ok_url}
+                }
+            }));
+            parse_native_config_json(&doc)
+                .unwrap_or_else(|e| panic!("expected valid healthCheck.url {ok_url:?}, got: {e}"));
+        }
+
+        for bad_url in [
+            "http://example.com:0/ping",
+            "http://example.com:65536/ping",
+            "http://example.com:abc/ping",
+            "http://example.com:+80/ping",
+            "http://example.com:/ping",
+            "http://[::1]:0/ping",
+            "http://[::1]:65536/ping",
+            "http://[::1]:+80/ping",
+            "http://[::1]garbage/ping",
+            "http://[::1]garbage:80/ping",
+            "http://[not-ipv6]/ping",
+            "http://user@example.com/ping",
+            "http://user@example.com:80/ping",
+        ] {
+            let doc = lb_config_doc(&json!({
+                "tag": "g",
+                "group": "urlTest",
+                "settings": {
+                    "members": ["d0"],
+                    "healthCheck": {"url": bad_url}
+                }
+            }));
+            let err = parse_native_config_json(&doc).unwrap_err();
+            assert!(
+                err.to_string().contains("healthCheck.url"),
+                "expected healthCheck.url error for {bad_url:?}, got: {err}"
             );
         }
     }

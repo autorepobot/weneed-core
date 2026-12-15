@@ -9,7 +9,7 @@ use std::io;
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use base64ct::{Base64, Base64Url, Base64UrlUnpadded, Encoding};
 use bytes::Bytes;
-use http::uri::{Authority, PathAndQuery};
+use http::uri::PathAndQuery;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use weneed_config_adapter::{HttpUpgradeEarlyData, HttpUpgradeEarlyDataPlacement, HttpUpgradePlan};
 
@@ -203,7 +203,7 @@ fn validate_request(
     let host = header
         .one("host")?
         .ok_or_else(|| invalid("missing HTTPUpgrade Host"))?;
-    if host.contains('@') || host.parse::<Authority>().is_err() {
+    if crate::http_authority::parse_host_authority(host).is_none() {
         return Err(invalid("HTTPUpgrade Host mismatch"));
     }
     let host_ok = if plan.is_native() {

@@ -627,25 +627,39 @@ pub(super) fn valid_host(value: &str) -> bool {
     host_authority(value).is_some()
 }
 
+fn parse_nonzero_ascii_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port_str.parse::<u16>().ok().filter(|&port| port != 0)
+}
+
 fn host_authority(value: &str) -> Option<(String, Option<u16>)> {
     if value.is_empty() || value.contains('@') {
         return None;
     }
-    let authority = value.parse::<http::uri::Authority>().ok()?;
-    let host = authority.host().trim_matches(['[', ']']);
-    if host.is_empty() {
+    let _ = value.parse::<http::uri::Authority>().ok()?;
+    if let Some(after_open) = value.strip_prefix('[') {
+        let (inside, tail) = after_open.split_once(']')?;
+        inside.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(parse_nonzero_ascii_port(tail.strip_prefix(':')?)?)
+        };
+        return Some((inside.to_owned(), port));
+    }
+    if value.contains(['[', ']']) {
         return None;
     }
-    let has_port = if value.starts_with('[') {
-        value.split_once(']')?.1.starts_with(':')
-    } else {
-        value.contains(':')
-    };
-    let port = authority.port_u16();
-    if has_port && port.is_none() {
-        return None;
+    if let Some((host, port_str)) = value.split_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        let port = parse_nonzero_ascii_port(port_str)?;
+        return Some((host.to_owned(), Some(port)));
     }
-    Some((host.to_owned(), port))
+    Some((value.to_owned(), None))
 }
 
 fn accept(key: &str) -> String {
@@ -868,5 +882,37 @@ mod tests {
             negotiate_server_early_data(&hdr2, &opts_small, "/ws").is_err(),
             "oversized custom-header early data must be rejected even when subprotocol matches"
         );
+    }
+
+    #[test]
+    fn valid_host_rejects_malformed_ports_ipv6_suffixes_and_userinfo() {
+        for ok in [
+            "example.com",
+            "example.com:443",
+            "127.0.0.1:8080",
+            "[::1]",
+            "[::1]:8443",
+        ] {
+            assert!(valid_host(ok), "expected valid_host({ok:?}) == true");
+        }
+        for bad in [
+            "",
+            ":443",
+            "user@example.com",
+            "user@example.com:443",
+            "example.com:0",
+            "example.com:65536",
+            "example.com:abc",
+            "example.com:+443",
+            "example.com:",
+            "[::1]:0",
+            "[::1]:65536",
+            "[::1]:+443",
+            "[::1]garbage",
+            "[::1]garbage:443",
+            "[not-ipv6]",
+        ] {
+            assert!(!valid_host(bad), "expected valid_host({bad:?}) == false");
+        }
     }
 }

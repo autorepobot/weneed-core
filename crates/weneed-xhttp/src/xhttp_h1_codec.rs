@@ -5,7 +5,7 @@ use std::error::Error;
 use std::fmt;
 use std::mem;
 
-use http::uri::Authority;
+use crate::http_authority::parse_host_authority;
 
 const DEFAULT_MAX_HEAD_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_HEADERS: usize = 128;
@@ -1322,7 +1322,7 @@ fn validate_host_value(value: &[u8]) -> Result<(), H1CodecError> {
     let Ok(value) = std::str::from_utf8(value) else {
         return Err(H1CodecError::InvalidHost);
     };
-    if value.is_empty() || value.contains('@') || value.parse::<Authority>().is_err() {
+    if parse_host_authority(value).is_none() {
         Err(H1CodecError::InvalidHost)
     } else {
         Ok(())

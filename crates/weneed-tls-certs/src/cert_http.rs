@@ -334,29 +334,72 @@ struct ParsedCertUrl {
     path_and_query: String,
 }
 
+fn parse_nonzero_ascii_port(port_str: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid URL port '{port_str}'"));
+    }
+    port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&port| port != 0)
+        .ok_or_else(|| format!("URL port out of range 1..=65535: '{port_str}'"))
+}
+
 impl ParsedCertUrl {
     fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(format!("invalid HTTP URL '{raw}'"));
+        }
         let parsed: http::Uri = raw
             .parse()
             .map_err(|_| format!("invalid HTTP URL '{raw}'"))?;
         let scheme = parsed.scheme_str().unwrap_or("");
-        let (https, default_port) = match scheme {
-            "https" => (true, 443u16),
-            "http" => (false, 80u16),
-            other => return Err(format!("unsupported URL scheme '{other}'")),
+        let (https, default_port) = if scheme.eq_ignore_ascii_case("https") {
+            (true, 443u16)
+        } else if scheme.eq_ignore_ascii_case("http") {
+            (false, 80u16)
+        } else {
+            return Err(format!("unsupported URL scheme '{scheme}'"));
         };
         let auth = parsed
             .authority()
             .ok_or_else(|| format!("URL missing authority: '{raw}'"))?;
-        let host_raw = auth.host();
-        let host = host_raw
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(host_raw)
-            .to_owned();
-        let port = auth.port_u16().unwrap_or(default_port);
+        let auth_str = auth.as_str();
+        if auth_str.is_empty() || auth_str.contains('@') || auth.host().is_empty() {
+            return Err(format!("invalid URL authority in '{raw}'"));
+        }
+        let (host, host_raw, port) = if let Some(after_open) = auth_str.strip_prefix('[') {
+            let Some((ip_text, tail)) = after_open.split_once(']') else {
+                return Err(format!("malformed IPv6 host in '{raw}'"));
+            };
+            if ip_text.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(format!("invalid IPv6 host in '{raw}'"));
+            }
+            let port = if tail.is_empty() {
+                default_port
+            } else {
+                let port_str = tail
+                    .strip_prefix(':')
+                    .ok_or_else(|| format!("invalid host suffix in '{raw}'"))?;
+                parse_nonzero_ascii_port(port_str)?
+            };
+            (ip_text.to_owned(), format!("[{ip_text}]"), port)
+        } else {
+            if auth_str.contains(['[', ']']) {
+                return Err(format!("malformed host in '{raw}'"));
+            }
+            if let Some((host_part, port_str)) = auth_str.split_once(':') {
+                if host_part.is_empty() {
+                    return Err(format!("URL missing host: '{raw}'"));
+                }
+                let port = parse_nonzero_ascii_port(port_str)?;
+                (host_part.to_owned(), host_part.to_owned(), port)
+            } else {
+                (auth_str.to_owned(), auth_str.to_owned(), default_port)
+            }
+        };
         let host_header = if port == default_port {
-            host_raw.to_owned()
+            host_raw
         } else {
             format!("{host_raw}:{port}")
         };
@@ -944,4 +987,52 @@ fn parse_dns_txt_response(expected_txid: u16, msg: &[u8]) -> Result<Vec<String>,
         off += rdlength;
     }
     Ok(txts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ParsedCertUrl;
+
+    #[test]
+    fn parsed_cert_url_validates_ports_userinfo_and_ipv6_strictly() {
+        let https = ParsedCertUrl::parse("https://acme.example/directory").expect("default https");
+        assert!(https.https);
+        assert_eq!(https.host, "acme.example");
+        assert_eq!(https.port, 443);
+        assert_eq!(https.host_header, "acme.example");
+
+        let v6 = ParsedCertUrl::parse("http://[::1]:14000/dir").expect("ipv6 explicit port");
+        assert!(!v6.https);
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 14000);
+        assert_eq!(v6.host_header, "[::1]:14000");
+
+        let v6_default = ParsedCertUrl::parse("HTTPS://[2001:db8::1]/dir").expect("ipv6 default");
+        assert!(v6_default.https);
+        assert_eq!(v6_default.host, "2001:db8::1");
+        assert_eq!(v6_default.port, 443);
+        assert_eq!(v6_default.host_header, "[2001:db8::1]");
+
+        for bad in [
+            "https://acme.example:0/dir",
+            "https://acme.example:65536/dir",
+            "https://acme.example:abc/dir",
+            "https://acme.example:+443/dir",
+            "https://acme.example:/dir",
+            "https://[::1]:0/dir",
+            "https://[::1]:99999/dir",
+            "https://[::1]:+443/dir",
+            "https://[::1]garbage/dir",
+            "https://[::1]garbage:443/dir",
+            "https://[not-ipv6]/dir",
+            "https://user:pass@acme.example/dir",
+            "https://:443/dir",
+            "ftp://acme.example/dir",
+        ] {
+            assert!(
+                ParsedCertUrl::parse(bad).is_err(),
+                "expected ParsedCertUrl::parse to reject {bad:?}"
+            );
+        }
+    }
 }
