@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
+use std::cell::Cell;
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -11,11 +12,12 @@ use weneed_protocols::native_socks_transport::{
 };
 use weneed_protocols::socks_raw_async_session::RawUploadReady;
 use weneed_protocols::vless_raw_native::RawEndpoint;
-use weneed_protocols::vless_raw_state::{RawCounters, RawSessionFacts};
+use weneed_protocols::vless_raw_state::{RawCounters, RawSessionFacts, VlessRawFailureKind};
 use weneed_protocols::xhttp_tcp_tasks::XhttpTcpTasks;
 use weneed_routing_core::{Destination, FirstAddress, Host, Network};
 use weneed_runtime::{
-    PlatformPolicyError, PlatformSocketDescriptor, PlatformSocketPolicy, PlatformSocketRef,
+    PlatformNetworkError, PlatformPolicyError, PlatformSocketDescriptor, PlatformSocketPolicy,
+    PlatformSocketRef,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,7 +40,7 @@ impl PlatformSocketPolicy for Gate {
         _: PlatformSocketDescriptor,
         _: PlatformSocketRef<'_>,
     ) -> Result<(), PlatformPolicyError> {
-        let mut gate = self.remaining.lock().unwrap();
+        let mut gate = self.remaining.lock().expect("socket gate lock");
         if let Some(count) = gate.as_mut() {
             if *count == 0 {
                 self.denied.fetch_add(1, Ordering::AcqRel);
@@ -63,18 +65,29 @@ struct ExpectedUpload {
     consumed: tokio::sync::oneshot::Sender<()>,
 }
 
-struct CountingWire {
+struct CountingWire<'a> {
     wire: Wire,
-    received: Arc<AtomicUsize>,
+    received: &'a Cell<Option<usize>>,
+    partial: Option<ExpectedUpload>,
 }
-impl Read for CountingWire {
+impl Read for CountingWire<'_> {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
         let n = self.wire.read(data)?;
-        self.received.fetch_add(n, Ordering::AcqRel);
+        if let Some(before) = self.received.get() {
+            let total = before + n;
+            self.received.set(Some(total));
+            // A truncated record never yields plaintext. Observe its bytes below decryption.
+            if let Some(expected) = self.partial.take_if(|upload| total >= upload.bytes) {
+                expected
+                    .consumed
+                    .send(())
+                    .expect("live ciphertext observer");
+            }
+        }
         Ok(n)
     }
 }
-impl Write for CountingWire {
+impl Write for CountingWire<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.wire.write(data)
     }
@@ -85,14 +98,15 @@ impl Write for CountingWire {
 
 fn observe(
     mut io: impl Read + Write,
-    count: &AtomicUsize,
+    count: &Cell<Option<usize>>,
     expected: Option<ExpectedUpload>,
 ) -> (Vec<u8>, Option<io::ErrorKind>, usize) {
     weneed_vless_wire::decode_request(&mut io).unwrap();
     let mut first = [0; 3];
     io.read_exact(&mut first).unwrap();
     assert_eq!(&first, b"one");
-    let before = count.load(Ordering::Acquire);
+    // Exclude the handshake and first record. The client waits for OK before writing again.
+    count.set(Some(0));
     io.write_all(&[0, 0, b'O', b'K']).unwrap();
     io.flush().unwrap();
     let mut app = Vec::new();
@@ -104,7 +118,7 @@ fn observe(
     }
     // Also read through the terminal condition to reject trailing bytes.
     let terminal = io.read_to_end(&mut app).err().map(|e| e.kind());
-    (app, terminal, count.load(Ordering::Acquire) - before)
+    (app, terminal, count.get().expect("upload counter armed"))
 }
 
 struct PacketFixture {
@@ -195,7 +209,6 @@ async fn check_upload(
     encrypted: bool,
     outcome: Outcome,
     limit: usize,
-    receipt: tokio::sync::oneshot::Receiver<()>,
 ) -> Vec<u8> {
     assert_eq!(ready.writer.write(b"one").await.unwrap(), 3);
     let mut check = [0; 2];
@@ -209,16 +222,17 @@ async fn check_upload(
     assert_eq!(facts.snapshot().payload_write_accepted_bytes, 3);
 
     let offered = vec![0x6d; limit + if encrypted { 17 } else { 3 }];
-    match outcome {
-        Outcome::Success => {}
-        Outcome::Cancel => {
-            facts.cancellation.cancel();
-        }
-        Outcome::NoPost => *gate.remaining.lock().unwrap() = Some(0),
-        Outcome::OnePost | Outcome::OneCipherByte => *gate.remaining.lock().unwrap() = Some(1),
+    *gate.remaining.lock().expect("socket gate lock") = match outcome {
+        Outcome::Success => None,
+        Outcome::Cancel | Outcome::NoPost => Some(0),
+        Outcome::OnePost | Outcome::OneCipherByte => Some(1),
+    };
+    if outcome == Outcome::Cancel {
+        facts.cancellation.cancel();
     }
     let result = ready.writer.write(&offered).await;
     let observation = facts.snapshot();
+    let denials = gate.denied.load(Ordering::Acquire);
     if outcome == Outcome::Success {
         assert_eq!(result.unwrap(), limit);
         assert_eq!(observation.payload_write_accepted_bytes, 3 + limit as u64);
@@ -226,7 +240,25 @@ async fn check_upload(
         let end = ready.writer.finish_upload().await.unwrap();
         assert_eq!(ready.writer.finish_upload().await.unwrap(), end);
     } else {
-        assert!(result.is_err(), "{outcome:?} unexpectedly accepted payload");
+        let error = result.expect_err("failed upload unexpectedly accepted payload");
+        if outcome == Outcome::Cancel {
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(denials, 0, "cancelled upload reached the gate: {error:?}");
+        } else {
+            assert_eq!(
+                denials, 1,
+                "{outcome:?} expected one socket denial: {error:?}"
+            );
+            assert_eq!(
+                observation.first_failure.map(|failure| failure.kind),
+                Some(VlessRawFailureKind::Platform(
+                    PlatformNetworkError::PolicyDenied {
+                        reason: PlatformPolicyError::Denied,
+                    }
+                )),
+                "{outcome:?} failed outside the socket gate: {error:?}"
+            );
+        }
         assert_eq!(
             observation.payload_write_accepted_bytes, 3,
             "{outcome:?} counted a failed write"
@@ -236,24 +268,15 @@ async fn check_upload(
             matches!(outcome, Outcome::OnePost | Outcome::OneCipherByte).then_some(limit),
             "{outcome:?}"
         );
-        let denials = gate.denied.load(Ordering::Acquire);
         assert!(ready.writer.write(&offered).await.is_err());
         assert!(ready.writer.finish_upload().await.is_err());
-        assert_eq!(
-            gate.denied.load(Ordering::Acquire),
-            denials,
-            "later write or close retried the failed operation"
-        );
     }
     assert!(ready.writer.write(b"late").await.is_err());
-    if outcome == Outcome::Success {
-        // HTTP POST completion can precede the application read. Dropping the
-        // download side closes the packet inbox, including any unread bytes.
-        tokio::time::timeout(WAIT, receipt)
-            .await
-            .unwrap_or_else(|_| panic!("peer did not consume {limit} bytes, encrypted={encrypted}"))
-            .expect("packet-up reader exited before confirming the upload");
-    }
+    assert_eq!(
+        gate.denied.load(Ordering::Acquire),
+        denials,
+        "{outcome:?} later write or close retried the failed operation"
+    );
     offered
 }
 
@@ -269,10 +292,16 @@ async fn run(encrypted: bool, outcome: Outcome) {
         limit,
     } = packet_fixture(encrypted, outcome);
     let (consumed, receipt) = tokio::sync::oneshot::channel();
-    let expected = (outcome == Outcome::Success).then_some(ExpectedUpload {
-        bytes: limit,
-        consumed,
-    });
+    let confirm = |bytes| Some(ExpectedUpload { bytes, consumed });
+    let (application, partial) = match outcome {
+        Outcome::Success => (confirm(limit), None),
+        Outcome::OnePost | Outcome::OneCipherByte => (None, confirm(maximum)),
+        Outcome::Cancel | Outcome::NoPost => (None, None),
+    };
+    let receipt = application
+        .as_ref()
+        .or(partial.as_ref())
+        .map(|upload| (upload.bytes, receipt));
     let listener = Arc::clone(&peer);
     let (control_tx, control_rx) = tokio::sync::oneshot::channel();
     let server = tokio::task::spawn_blocking(move || {
@@ -286,18 +315,19 @@ async fn run(encrypted: bool, outcome: Outcome) {
         };
         let (upload, download, control) = app.into_duplex().into_parts();
         assert!(control_tx.send(control).is_ok());
-        let count = Arc::<AtomicUsize>::default();
+        let count = Cell::new(None);
         let wire = CountingWire {
             wire: Wire {
                 upload,
                 download: Some(download),
             },
-            received: Arc::clone(&count),
+            received: &count,
+            partial,
         };
         if let Some(crypto) = crypto {
-            observe(crypto.handshake(wire).unwrap(), &count, expected)
+            observe(crypto.handshake(wire).unwrap(), &count, application)
         } else {
-            observe(wire, &count, expected)
+            observe(wire, &count, application)
         }
     });
     let facts = Arc::new(RawSessionFacts::new());
@@ -321,10 +351,18 @@ async fn run(encrypted: bool, outcome: Outcome) {
     };
     let server_control = control_rx.await.unwrap();
     let peer_guard = ReleasePeer(server_control);
-    let offered = check_upload(
-        &mut ready, &gate, &facts, encrypted, outcome, limit, receipt,
-    )
-    .await;
+    let offered = check_upload(&mut ready, &gate, &facts, encrypted, outcome, limit).await;
+    if let Some((bytes, receipt)) = receipt {
+        // POST admission can precede consumption. Closing the download discards unread bytes.
+        let confirmation = tokio::time::timeout(WAIT, receipt).await;
+        assert!(
+            matches!(confirmation, Ok(Ok(()))),
+            "missing receipt for {bytes} bytes: {confirmation:?}, encrypted={encrypted}, \
+             outcome={outcome:?}, denials={}, first failure={:?}",
+            gate.denied.load(Ordering::Acquire),
+            facts.snapshot().first_failure,
+        );
+    }
     drop(ready);
     drop(endpoint);
     assert!(tasks.shutdown(WAIT).await);
