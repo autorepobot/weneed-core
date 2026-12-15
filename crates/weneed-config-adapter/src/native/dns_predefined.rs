@@ -288,14 +288,14 @@ fn service_binding(priority: &str, target: &str, params: &[String]) -> Option<Ve
         let (key_text, value) = param
             .split_once('=')
             .map_or((param.as_str(), None), |(key, value)| (key, Some(value)));
-        let key = param_key(key_text)?;
+        let (key, encoding) = param_key(key_text)?;
         let data = match (key, value) {
             // RFC 9460 §2.1: numeric keys already carry the wire value.
-            (_, value) if key_text.starts_with("key") => decode_text(value.unwrap_or(""))?,
+            (_, value) if matches!(encoding, SvcParamEncoding::Wire) => decode_text(value.unwrap_or(""))?,
             (0, Some(value)) => {
                 let mut keys = value
                     .split(',')
-                    .map(param_key)
+                    .map(|text| param_key(text).map(|(code, _)| code))
                     .collect::<Option<Vec<_>>>()?;
                 keys.sort_unstable();
                 if keys.contains(&0)
@@ -369,8 +369,13 @@ fn service_binding(priority: &str, target: &str, params: &[String]) -> Option<Ve
     Some(bytes)
 }
 
-fn param_key(text: &str) -> Option<u16> {
-    Some(match text {
+enum SvcParamEncoding {
+    Named,
+    Wire,
+}
+
+fn param_key(text: &str) -> Option<(u16, SvcParamEncoding)> {
+    let code = match text {
         "mandatory" => 0,
         "alpn" => 1,
         "no-default-alpn" => 2,
@@ -380,12 +385,18 @@ fn param_key(text: &str) -> Option<u16> {
         "ipv6hint" => 6,
         "dohpath" => 7,
         "ohttp" => 8,
-        _ => text
-            .strip_prefix("key")?
-            .parse::<u16>()
-            .ok()
-            .filter(|value| *value != u16::MAX)?,
-    })
+        _ => {
+            let digits = text.strip_prefix("key")?;
+            if (digits.len() > 1 && digits.starts_with('0'))
+                || !digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            let code = digits.parse::<u16>().ok()?;
+            return (code != u16::MAX).then_some((code, SvcParamEncoding::Wire));
+        }
+    };
+    Some((code, SvcParamEncoding::Named))
 }
 
 fn valid_rdata(kind: u16, data: &[u8]) -> bool {
@@ -573,8 +584,8 @@ mod tests {
                 "$",
             )
         };
-        let numeric = parse(r"key3=\001\187 key667=hello").unwrap();
-        let named = parse("port=443 key667=hello").unwrap();
+        let numeric = parse(r"key3=\001\187 key667=hello").expect("numeric port");
+        let named = parse("port=443 key667=hello").expect("named port");
         assert_eq!(numeric.rdata, named.rdata);
         assert_eq!(
             &*numeric.rdata,
@@ -584,7 +595,31 @@ mod tests {
         );
         assert!(parse(r"key0=\000\003 key3=\001\187").is_ok());
         assert!(parse(r"key1=\002h2 key2").is_ok());
+        assert_eq!(
+            parse("mandatory=key3 port=443").expect("numeric reference").rdata,
+            parse("mandatory=port port=443").expect("named reference").rdata,
+        );
+        assert!(parse("key65534").is_ok());
+        assert_eq!(
+            parse(r"key4=\001\002\003\004 key6=\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001")
+                .expect("wire address hints").rdata,
+            parse("ipv4hint=1.2.3.4 ipv6hint=::1").expect("named address hints").rdata,
+        );
         for invalid in [
+            r"key03=\001\187",
+            r"key+3=\001\187",
+            r"KEY3=\001\187",
+            r"key00=\000\003 port=443",
+            "key65535",
+            "key65536",
+            "key",
+            "mandatory=key03 port=443",
+            "mandatory=key+3 port=443",
+            "mandatory=key3,port port=443",
+            r"key4=\001\002\003",
+            r"key6=\001\002\003\004",
+            "key4",
+            "key6",
             "key3=443",
             r"key3=\001",
             r"key3=\001\187 port=443",
@@ -610,7 +645,7 @@ mod tests {
         let numeric = |wire: &[u8]| {
             let mut text = String::from("key5=");
             for byte in wire {
-                write!(text, "\\{byte:03}").unwrap();
+                write!(text, "\\{byte:03}").expect("write decimal escape");
             }
             text
         };
@@ -620,15 +655,15 @@ mod tests {
         contents.extend([0, 4, 0, 1, 0, 1, 0, 12]);
         contents.extend(b"example.test");
         contents.extend([0, 0]);
-        let length = u16::try_from(contents.len()).unwrap();
+        let length = u16::try_from(contents.len()).expect("fixture fits ECHConfig");
         let mut list = (length + 4).to_be_bytes().to_vec();
         list.extend([0xfe, 0x0d]);
         list.extend(length.to_be_bytes());
         list.extend(contents);
         for valid in [list.as_slice(), &[0, 4, 0x12, 0x34, 0, 0]] {
             assert_eq!(
-                parse(&named(valid)).unwrap().rdata,
-                parse(&numeric(valid)).unwrap().rdata,
+                parse(&named(valid)).expect("named ECH").rdata,
+                parse(&numeric(valid)).expect("numeric ECH").rdata,
             );
         }
         for invalid in [

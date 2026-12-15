@@ -200,3 +200,56 @@ fn valid_alpn(mut wire: &[u8]) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::DnsSvcbRecord;
+
+    fn vector(bytes: &[u8]) -> Vec<u8> {
+        let mut wire = u16::try_from(bytes.len()).expect("fixture vector length").to_be_bytes().to_vec();
+        wire.extend_from_slice(bytes);
+        wire
+    }
+
+    fn record(contents: &[u8]) -> Vec<u8> {
+        // An unknown version followed by a known ECHConfig.
+        let mut configs = vec![0x12, 0x34, 0, 0, 0xfe, 0x0d];
+        configs.extend(vector(contents));
+        let mut wire = vec![0, 1, 0, 0, 5];
+        wire.extend(vector(&vector(&configs)));
+        wire
+    }
+
+    #[test]
+    fn only_predefined_records_require_structurally_valid_ech_contents() {
+        let contents = |key: &[u8], suites: &[u8], name: &[u8], extensions: &[u8]| {
+            let mut bytes = vec![1, 0, 32];
+            bytes.extend(vector(key));
+            bytes.extend(vector(suites));
+            bytes.extend([0, u8::try_from(name.len()).expect("fixture name length")]);
+            bytes.extend(name);
+            bytes.extend(vector(extensions));
+            bytes
+        };
+        let key = &[9; 32];
+        let suites = &[0, 1, 0, 1];
+        let name = b"example.test";
+        let valid = contents(key, suites, name, &[0, 1, 0, 0]);
+        assert!(DnsSvcbRecord::parse_predefined(&record(&valid)).is_some());
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        for malformed in [
+            contents(&[], suites, name, &[]),
+            contents(key, &[0, 1], name, &[]),
+            contents(key, suites, &[], &[]),
+            contents(key, suites, name, &[0, 1, 0, 0, 0, 1, 0, 0]),
+            contents(key, suites, name, &[0, 1, 0, 1]),
+            valid[..valid.len() - 1].to_vec(),
+            trailing,
+        ] {
+            let wire = record(&malformed);
+            assert!(DnsSvcbRecord::parse_predefined(&wire).is_none(), "{wire:?}");
+            assert!(DnsSvcbRecord::parse(&wire).is_some(), "{wire:?}");
+        }
+    }
+}
