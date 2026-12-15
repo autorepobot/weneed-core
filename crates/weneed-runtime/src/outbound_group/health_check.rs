@@ -472,7 +472,11 @@ pub(super) fn parse_probe_url(raw: &str) -> Option<ParsedProbeUrl> {
     let https = uri.scheme_str()?.eq_ignore_ascii_case("https");
     let auth = uri.authority()?;
     let host = auth.host().trim_start_matches('[').trim_end_matches(']').to_owned();
-    let port = auth.port_u16().unwrap_or(if https { 443 } else { 80 });
+    let port = if auth.as_str() == auth.host() {
+        if https { 443 } else { 80 }
+    } else {
+        auth.port_u16().filter(|port| *port != 0)?
+    };
     let path_and_query = uri
         .path_and_query()
         .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());

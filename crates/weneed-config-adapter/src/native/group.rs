@@ -986,6 +986,11 @@ fn validate_health_check_url(path: &str, raw: &str) -> Result<(), ConfigError> {
             "healthCheck.url must have a valid host and must not embed userinfo",
         ));
     }
+    if authority.as_str() != authority.host()
+        && !matches!(authority.port_u16(), Some(1..=u16::MAX))
+    {
+        return Err(invalid(path, "healthCheck.url contains an invalid port"));
+    }
     Ok(())
 }
 
