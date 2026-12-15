@@ -89,7 +89,11 @@ pub struct StateStoreHandoffGuard {
 impl StateStoreHandoffGuard {
     fn take_stores(&mut self) -> Option<(Arc<StateStore>, Arc<StateStore>)> {
         let (previous, candidate) = self.stores.take()?;
-        HANDOFF_STACK.with(|stack| stack.borrow_mut().retain(|s| !Arc::ptr_eq(s, &candidate)));
+        // During thread teardown the stack may already be gone. The writer rollback
+        // must still run using the two strong references held by this guard.
+        let _stack_cleanup = HANDOFF_STACK.try_with(|stack| {
+            stack.borrow_mut().retain(|s| !Arc::ptr_eq(s, &candidate));
+        });
         Some((previous, candidate))
     }
 

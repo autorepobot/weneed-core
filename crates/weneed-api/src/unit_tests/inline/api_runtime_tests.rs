@@ -16,6 +16,141 @@ use super::http_wire::{ParsedHttpRequest, validate_loopback_host};
 use super::listener_io::{check_write_csrf_gate, evaluate_origin_and_cors};
 use super::*;
 
+#[derive(Default)]
+struct SelectionCounter(AtomicU64);
+
+impl crate::ApiOutboundGroupController for SelectionCounter {
+    fn snapshots(&self) -> Vec<crate::OutboundGroupSnapshot> {
+        Vec::new()
+    }
+
+    fn select_member(&self, _: &str, _: &str) -> Result<bool, crate::OutboundGroupSelectError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    }
+}
+
+impl crate::ApiRouteModeController for SelectionCounter {
+    fn snapshot(&self) -> crate::RouteModeSnapshot {
+        crate::RouteModeSnapshot::default()
+    }
+
+    fn select(&self, mode: &str) -> Result<(String, bool), crate::RouteModeSelectError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok((mode.to_owned(), true))
+    }
+}
+
+fn selection_status(outcome: handlers::DispatchOutcome) -> Option<StatusCode> {
+    match outcome {
+        handlers::DispatchOutcome::Immediate(response) => Some(response.status),
+        handlers::DispatchOutcome::Stream(..) => None,
+    }
+}
+
+async fn queued_selection_case(expected: StatusCode) {
+    let state = test_state(false, Some("selection-test-only-0123"), &[]);
+    let old = Arc::new(SelectionCounter::default());
+    let current = Arc::new(SelectionCounter::default());
+    let mut handles = state.bridge.handles();
+    handles.outbound_groups = Some(old.clone());
+    handles.route_mode = Some(old.clone());
+    state.bridge.update_handles(handles);
+
+    let bound = Duration::from_secs(30);
+    let bridge = Arc::clone(&state.bridge);
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let first_request = tokio::spawn(async move {
+        bridge.run_selection(&CancellationToken::new(), move |_| {
+            started.send(()).expect("notify permit acquired");
+            blocked.recv_timeout(bound).expect("release first selection");
+        }).await
+    });
+    tokio::time::timeout(bound, ready).await.expect("worker deadline").expect("worker started");
+    let group = handlers::handle_group_select(&state, "sel", "a", true, Vec::new());
+    let mode = handlers::handle_mode_select(&state, "Rule", true, Vec::new());
+    tokio::pin!(group, mode);
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(group.as_mut(), cx).is_pending());
+        assert!(std::future::Future::poll(mode.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    }).await;
+    let mut handles = state.bridge.handles();
+    handles.outbound_groups = None;
+    handles.route_mode = None;
+    if expected != StatusCode::NOT_FOUND {
+        handles.outbound_groups = Some(current.clone());
+        handles.route_mode = Some(current.clone());
+    }
+    if expected == StatusCode::UNAUTHORIZED {
+        state.auth_revoke.cancel();
+    }
+    state.bridge.update_handles(handles);
+    if expected != StatusCode::UNAUTHORIZED {
+        release.send(()).expect("unblock selection queue");
+    }
+    let outcomes = tokio::time::timeout(bound, async { [group.await, mode.await] })
+        .await.expect("queued selections must complete");
+    if expected == StatusCode::UNAUTHORIZED {
+        // Revoked callers must complete while the original job still owns the permit.
+        release.send(()).expect("release blocker after revocation");
+    }
+    first_request.await.expect("join blocker").expect("first selection");
+    for outcome in outcomes {
+        assert_eq!(selection_status(outcome), Some(expected));
+    }
+    assert_eq!(old.0.load(Ordering::SeqCst), 0);
+    assert_eq!(current.0.load(Ordering::SeqCst), if expected == StatusCode::OK { 2 } else { 0 });
+}
+
+#[tokio::test]
+async fn queued_selections_follow_the_current_backend() {
+    queued_selection_case(StatusCode::OK).await;
+    queued_selection_case(StatusCode::NOT_FOUND).await;
+}
+
+#[tokio::test]
+async fn queued_selections_respect_revocation() {
+    queued_selection_case(StatusCode::UNAUTHORIZED).await;
+}
+
+#[test]
+fn selection_rechecks_revocation_after_blocking_pool_admission() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("single blocking worker runtime");
+    rt.block_on(async {
+        let state = test_state(false, Some("selection-test-only-0123"), &[]);
+        let counter = Arc::new(SelectionCounter::default());
+        let mut handles = state.bridge.handles();
+        handles.route_mode = Some(counter.clone());
+        state.bridge.update_handles(handles);
+        let bound = Duration::from_secs(30);
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let pool_job = tokio::task::spawn_blocking(move || {
+            started.send(()).expect("occupy blocking pool");
+            blocked.recv_timeout(bound).expect("blocking pool release");
+        });
+        tokio::time::timeout(bound, ready).await.expect("pool deadline").expect("pool occupied");
+        let request = handlers::handle_mode_select(&state, "Rule", true, Vec::new());
+        tokio::pin!(request);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(request.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+        state.auth_revoke.cancel();
+        release.send(()).expect("release blocking pool");
+        pool_job.await.expect("join blocking worker");
+        let outcome = tokio::time::timeout(bound, request).await.expect("revocation deadline");
+        assert_eq!(selection_status(outcome), Some(StatusCode::UNAUTHORIZED));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+    });
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn selection_job_outlives_disconnected_waiter_without_blocking_api_thread() {
     let state = test_state(false, Some("selection-test-only-0123"), &[]);
@@ -30,7 +165,7 @@ async fn selection_job_outlives_disconnected_waiter_without_blocking_api_thread(
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let completion = Arc::clone(&finished);
     let request = tokio::spawn(async move {
-        bridge.run_selection(move || {
+        bridge.run_selection(&CancellationToken::new(), move |_| {
             started.send(std::thread::current().id()).expect("notify API thread");
             blocked.recv_timeout(bound).expect("release selection job");
             completion.store(true, std::sync::atomic::Ordering::Release);
@@ -41,7 +176,8 @@ async fn selection_job_outlives_disconnected_waiter_without_blocking_api_thread(
     assert_ne!(worker, std::thread::current().id());
     request.abort();
     assert!(request.await.expect_err("waiter aborted").is_cancelled());
-    let next = inherited.run_selection(move || finished.load(std::sync::atomic::Ordering::Acquire));
+    let revoke = CancellationToken::new();
+    let next = inherited.run_selection(&revoke, move |_| finished.load(std::sync::atomic::Ordering::Acquire));
     tokio::pin!(next);
     std::future::poll_fn(|cx| {
         assert!(std::future::Future::poll(next.as_mut(), cx).is_pending());

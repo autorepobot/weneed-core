@@ -97,12 +97,16 @@ fn prepare_dns() -> PreparedTunCore {
     )
 }
 
-fn prepare_input(input: &str) -> PreparedTunCore {
+fn test_host_policy() -> CoreHostPolicy {
     let poll = Duration::from_millis(5);
     let handshake = SocksHandshakePolicy::new(Duration::from_secs(5), poll).unwrap();
     let session = SocksSessionPolicy::new(handshake, Duration::from_secs(10), poll).unwrap();
     let listener = SocksListenerPolicy::new(4, 4, poll, Duration::from_secs(3), session).unwrap();
-    let policy = CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(5)).unwrap();
+    CoreHostPolicy::new(1, listener, poll, poll, Duration::from_secs(5)).expect("test host policy")
+}
+
+fn prepare_input(input: &str) -> PreparedTunCore {
+    let policy = test_host_policy();
     let config = parse_native_config_json(input).unwrap();
     let platform = PlatformNetwork::new(
         Arc::new(AllowAllSocketPolicy),
@@ -324,6 +328,88 @@ async fn dropping_pending_start_future_cancels_owner_and_closes_backend_once() {
     // once, rather than accepting the first close observation alone.
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(closed.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn tun_rules_without_explicit_dns_reuse_handed_off_profile() -> io::Result<()> {
+    use crate::config_driven_dns::state_store::enter_handoff;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("weneed-tun-profile-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create isolated TUN profile");
+    let rules = dir.join("local.txt");
+    fs::write(&rules, "198.51.100.0/24\n").expect("write local rules");
+    let input = serde_json::json!({
+        "general": {"schema": {"major": 1, "minor": 0},
+            "state": {"enabled": true, "dir": dir, "profileId": "tun-handoff"}},
+        "ruleSets": [{"tag": "local", "type": "local", "settings": {
+            "path": rules, "format": "textIp", "autoReload": true
+        }}],
+        "inbound": [{"tag": "tun-in", "protocol": "tun", "settings": {
+            "address": ["198.18.0.1/16"], "mtu": 1500, "stack": "weneed",
+            "route": {"autoRoute": false}, "dns": {"mode": "disabled"},
+            "icmp": {"forwarding": false}
+        }}],
+        "outbound": [{"tag": "direct", "protocol": "direct"}],
+        "route": {"modes": ["Rule", "Global"], "defaultMode": "Rule", "final": "direct",
+            "rules": [{"when": {"ruleSet": ["local"]}, "action": {"type": "route", "outbound": "direct"}}]}
+    }).to_string();
+    let plan = parse_native_config_json(&input).expect("TUN with implicit DNS");
+    assert!(!plan.dns().expect("implicit native DNS plan").is_explicit_config());
+    assert!(plan.rule_sets().is_some());
+    let mut native_config: serde_json::Value = serde_json::from_str(&input).expect("native fixture");
+    native_config["inbound"] = serde_json::json!([{
+        "tag": "socks", "protocol": "socks",
+        "listen": {"address": "127.0.0.1", "port": crate::test_ports::free_v4_tcp_port()},
+        "settings": {"versions": ["5"], "udpRelay": false}
+    }]);
+    let config = parse_native_config_json(&native_config.to_string()).expect("native profile");
+    let native = crate::ConfiguredCoreInstanceBuilder::new(
+        config, FirstAddress, PlatformNetwork::default(), test_host_policy(),
+    ).prepare().expect("prepare native predecessor").start().expect("start native predecessor");
+    let mut previous = native.control().state_store().expect("active native store");
+    native.control().select_route_mode("Global").expect("persist native selection");
+    let mut predecessor = Some(native);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let closed = Arc::new(AtomicUsize::new(0));
+    for (generation, expected, next) in [(1, "Global", "Rule"), (2, "Rule", "Global")] {
+        let mut prepared = prepare_input(&input);
+        if generation == 2 {
+            prepared.omit_dns_plan_for_test();
+        }
+        let modes = prepared.route_mode_arc();
+        let handoff = enter_handoff(Some(Arc::clone(&previous)));
+        if let Some(instance) = predecessor.take() {
+            let report = instance.shutdown().expect("stop native predecessor");
+            assert!(report.is_clean(), "{report:?}");
+        }
+        let started = runtime.block_on(async {
+            prepared.start(EmptyPacketIo(Arc::clone(&closed)), TunTcpConfig::default()).await
+        });
+        let core = match started {
+            Ok(core) => core,
+            Err(error) => {
+                drop((handoff, previous, modes));
+                fs::remove_dir_all(&dir).expect("remove failed TUN fixture");
+                return Err(error);
+            }
+        };
+        let candidate = modes.attached_store().expect("TUN profile attached");
+        assert_eq!(candidate.directory(), previous.directory());
+        assert!(candidate.begin_selection().is_err());
+        handoff.commit();
+        assert!(previous.begin_selection().is_err());
+        assert_eq!(core.route_mode_snapshot().active_mode.as_deref(), Some(expected));
+        assert_eq!(core.select_route_mode(next), Ok((next.to_owned(), true)));
+        let report = runtime.block_on(core.stop()).expect("stop in-memory TUN");
+        assert!(report.cleanup_clean, "{report:?}");
+        assert_eq!(closed.load(Ordering::SeqCst), generation);
+        previous = candidate;
+    }
+    drop(previous);
+    fs::remove_dir_all(dir).expect("remove TUN fixture");
+    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]

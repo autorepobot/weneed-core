@@ -615,6 +615,21 @@ async fn handle_mgmt_reload(
     map_dispatch_to_grpc_json(outcome)
 }
 
+#[test]
+fn selection_errors_keep_distinct_grpc_statuses() {
+    for (status, expected) in [
+        (StatusCode::UNAUTHORIZED, GRPC_UNAUTHENTICATED),
+        (StatusCode::CONFLICT, GRPC_ABORTED),
+        (StatusCode::NOT_FOUND, GRPC_NOT_FOUND),
+        (StatusCode::INTERNAL_SERVER_ERROR, GRPC_INTERNAL),
+    ] {
+        let response = crate::api_runtime::handlers::error_response(status, "selection", Vec::new());
+        let (code, _) = map_dispatch_to_grpc_json(DispatchOutcome::Immediate(response))
+            .expect_err("map failed selection");
+        assert_eq!(code, expected);
+    }
+}
+
 fn map_dispatch_to_grpc_json(
     outcome: DispatchOutcome,
 ) -> Result<Vec<u8>, (&'static str, &'static str)> {
@@ -637,6 +652,7 @@ fn map_dispatch_to_grpc_json(
                 };
                 let leaked_static: &'static str = match grpc_code {
                     GRPC_ABORTED => "generation conflict",
+                    GRPC_UNAUTHENTICATED => "unauthenticated",
                     GRPC_INVALID_ARGUMENT => "invalid request argument",
                     GRPC_NOT_FOUND => "resource not found",
                     GRPC_PERMISSION_DENIED => "permission denied",

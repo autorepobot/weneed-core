@@ -162,8 +162,8 @@ fn selection_handoff_restores_failed_candidates_and_fences_retired_controls() {
     assert_eq!(current.outbound_group_snapshots()[0].selected, "b");
     assert_eq!(current.route_mode_snapshot().active_mode.as_deref(), Some("Global"));
     let seq = current.event_bus().current_seq();
-    assert_eq!(old.select_outbound_group("sel", "a"), Err(crate::OutboundGroupSelectError::PersistenceFailed));
-    assert_eq!(old.select_route_mode("rule"), Err(crate::RouteModeSelectError::PersistenceFailed));
+    assert_eq!(old.select_outbound_group("sel", "a"), Err(crate::OutboundGroupSelectError::GenerationInactive));
+    assert_eq!(old.select_route_mode("rule"), Err(crate::RouteModeSelectError::GenerationInactive));
     assert_eq!(current.event_bus().current_seq(), seq);
     host.reload_with(CoreReloadOptions::default(), || prepare(port))
         .expect("same-port handoff");
@@ -175,7 +175,7 @@ fn selection_handoff_restores_failed_candidates_and_fences_retired_controls() {
     let (control, result) = host.shutdown_and_take_control();
     let report = result.expect("join host").expect("active generation");
     assert!(report.is_clean(), "{report:?}");
-    assert_eq!(newest.select_route_mode("global"), Err(crate::RouteModeSelectError::PersistenceFailed));
+    assert_eq!(newest.select_route_mode("global"), Err(crate::RouteModeSelectError::GenerationInactive));
     drop((control, newest, current, old));
     fs::remove_dir_all(root).expect("remove handoff fixture");
 }
@@ -211,6 +211,9 @@ fn selection_api_reports_failed_persistence_without_switching() {
         ("mode", "route-mode.txt", r#"{"mode":"global"}"#, r#"{"mode":"rule"}"#),
     ] {
         assert_eq!(put(path, initial), 200);
+        let handoff = crate::config_driven_dns::state_store::enter_handoff(Some(Arc::clone(&store)));
+        assert_eq!(put(path, rejected), 409, "{path}");
+        drop(handoff);
         let target = store.directory().join(file);
         let backup = target.with_extension("saved");
         fs::rename(&target, &backup).expect("preserve initial value");

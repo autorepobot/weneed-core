@@ -815,6 +815,14 @@ impl PreparedTunCore {
         self
     }
 
+    // Native parsing supplies implicit DNS even when the input omits the section.
+    // Exercise the independent rules-only startup branch without changing the parser.
+    #[cfg(all(test, any(windows, unix)))]
+    pub(crate) fn omit_dns_plan_for_test(&mut self) {
+        assert!(self.dns_ingress.is_none() && self.rule_sets.is_some());
+        self.dns_plan = None;
+    }
+
     /// Select the explicit intercepted DNS IPv4 destination and resource limits.
     /// # Errors
     /// Rejects a frontend without a configured resolver or invalid limits.
@@ -1155,6 +1163,15 @@ impl PreparedTunCore {
                 } else {
                     (None, None, None, None)
                 };
+            // Handoff is thread-local. Resolve the profile here, before transferring
+            // rule-set startup to a blocking worker that cannot see the handoff.
+            let shared_state_store = match (shared_state_store, self.state_plan.as_ref()) {
+                (None, Some(plan)) => Some(
+                    crate::config_driven_dns::state_store::open_or_reuse(plan)
+                        .map_err(io::Error::other)?,
+                ),
+                (existing, _) => existing,
+            };
             let rule_sets = if let Some(prepared_rs) = self.rule_sets {
                 let rs_cancel = stop.cancellation.clone();
                 let rs_state_store = shared_state_store.clone();
@@ -1171,22 +1188,6 @@ impl PreparedTunCore {
                 Some(mgr)
             } else {
                 None
-            };
-            let shared_state_store = match shared_state_store {
-                Some(existing) => Some(existing),
-                None => match rule_sets
-                    .as_ref()
-                    .and_then(crate::rule_set_manager::RuleSetManager::state_store)
-                {
-                    Some(from_rs) => Some(from_rs),
-                    None => match self.state_plan.as_ref() {
-                        Some(plan) => Some(
-                            crate::config_driven_dns::state_store::open_or_reuse(plan)
-                                .map_err(io::Error::other)?,
-                        ),
-                        None => None,
-                    },
-                },
             };
             let configured_dns_observer = configured_owner
                 .as_ref()

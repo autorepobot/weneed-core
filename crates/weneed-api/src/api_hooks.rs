@@ -52,6 +52,7 @@ pub enum OutboundGroupSelectError {
     GroupNotFound,
     NotSelectable,
     MemberNotFound,
+    GenerationInactive,
     PersistenceFailed,
 }
 
@@ -61,6 +62,7 @@ impl fmt::Display for OutboundGroupSelectError {
             Self::GroupNotFound => "outbound group tag not found",
             Self::NotSelectable => "outbound group does not support manual selection",
             Self::MemberNotFound => "member tag is not a direct member of this group",
+            Self::GenerationInactive => "outbound group generation is inactive",
             Self::PersistenceFailed => "failed to persist group selection state",
         })
     }
@@ -100,6 +102,7 @@ pub struct RouteModeSnapshot {
 pub enum RouteModeSelectError {
     NotConfigured,
     UnknownMode,
+    GenerationInactive,
     PersistenceFailed,
 }
 
@@ -108,6 +111,7 @@ impl fmt::Display for RouteModeSelectError {
         match self {
             Self::NotConfigured => formatter.write_str("route.modes is not configured"),
             Self::UnknownMode => formatter.write_str("unknown route mode"),
+            Self::GenerationInactive => formatter.write_str("route mode generation is inactive"),
             Self::PersistenceFailed => formatter.write_str("failed to persist route mode"),
         }
     }

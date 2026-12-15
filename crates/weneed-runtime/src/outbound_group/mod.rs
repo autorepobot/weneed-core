@@ -660,7 +660,7 @@ impl OutboundGroupRegistry {
         let mut selections = self.selections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let store = selections.store.clone();
         let _permit = store.as_deref().map(StateStore::begin_selection).transpose()
-            .map_err(|_| OutboundGroupSelectError::PersistenceFailed)?;
+            .map_err(|_| OutboundGroupSelectError::GenerationInactive)?;
         if self.store_selected && let Some(store) = &store {
             let mut candidate = selections.committed.clone();
             candidate.insert(group_tag.to_owned(), member_tag.to_owned());
@@ -689,7 +689,6 @@ impl OutboundGroupRegistry {
         if let Some(bus) = bus {
             bus.publish_group_select(group_tag, member_tag, changed);
         }
-        drop(selections);
         Ok(changed)
     }
 

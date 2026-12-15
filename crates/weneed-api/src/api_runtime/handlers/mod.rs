@@ -954,6 +954,19 @@ fn parse_events_resume(req: &ParsedHttpRequest) -> Option<(Option<String>, u64)>
     None
 }
 
+fn selection_job_error(
+    error: super::bridge::SelectionJobError,
+    cors_headers: Vec<(String, String)>,
+) -> DispatchOutcome {
+    use super::bridge::SelectionJobError;
+
+    let (status, message) = match error {
+        SelectionJobError::Revoked => (StatusCode::UNAUTHORIZED, "authorization revoked"),
+        SelectionJobError::WorkerUnavailable => (StatusCode::INTERNAL_SERVER_ERROR, "selection worker failed"),
+    };
+    DispatchOutcome::json_err(status, message, cors_headers)
+}
+
 pub(super) async fn handle_group_select(
     state: &ApiEndpointState,
     group_tag: &str,
@@ -961,20 +974,16 @@ pub(super) async fn handle_group_select(
     weneed_shape: bool,
     cors_headers: Vec<(String, String)>,
 ) -> DispatchOutcome {
-    let handles = state.bridge.handles();
-    let Some(groups) = handles.outbound_groups else {
-        return DispatchOutcome::json_err(
-            StatusCode::NOT_FOUND,
-            "outbound group not found",
-            cors_headers,
-        );
-    };
     let group = group_tag.to_owned();
     let member = member_tag.to_owned();
-    let result = state.bridge.run_selection(move || groups.select_member(&group, &member)).await;
+    let result = state.bridge.run_selection(&state.auth_revoke, move |handles| {
+        handles.outbound_groups
+            .ok_or(crate::OutboundGroupSelectError::GroupNotFound)?
+            .select_member(&group, &member)
+    }).await;
     let result = match result {
         Ok(result) => result,
-        Err(message) => return DispatchOutcome::json_err(StatusCode::INTERNAL_SERVER_ERROR, message, cors_headers),
+        Err(error) => return selection_job_error(error, cors_headers),
     };
     match result {
         Ok(changed) => {
@@ -1000,6 +1009,9 @@ pub(super) async fn handle_group_select(
         Err(crate::OutboundGroupSelectError::NotSelectable) => {
             DispatchOutcome::json_err(StatusCode::BAD_REQUEST, "group is not selector", cors_headers)
         }
+        Err(crate::OutboundGroupSelectError::GenerationInactive) => {
+            DispatchOutcome::json_err(StatusCode::CONFLICT, "selection generation is inactive", cors_headers)
+        }
         Err(crate::OutboundGroupSelectError::PersistenceFailed) => {
             DispatchOutcome::json_err(StatusCode::INTERNAL_SERVER_ERROR, "failed to persist group selection", cors_headers)
         }
@@ -1012,19 +1024,15 @@ pub(super) async fn handle_mode_select(
     weneed_shape: bool,
     cors_headers: Vec<(String, String)>,
 ) -> DispatchOutcome {
-    let handles = state.bridge.handles();
-    let Some(route_mode) = handles.route_mode else {
-        return DispatchOutcome::json_err(
-            StatusCode::NOT_FOUND,
-            "route.modes is not configured",
-            cors_headers,
-        );
-    };
     let candidate = mode.to_owned();
-    let result = state.bridge.run_selection(move || route_mode.select(&candidate)).await;
+    let result = state.bridge.run_selection(&state.auth_revoke, move |handles| {
+        handles.route_mode
+            .ok_or(crate::RouteModeSelectError::NotConfigured)?
+            .select(&candidate)
+    }).await;
     let result = match result {
         Ok(result) => result,
-        Err(message) => return DispatchOutcome::json_err(StatusCode::INTERNAL_SERVER_ERROR, message, cors_headers),
+        Err(error) => return selection_job_error(error, cors_headers),
     };
     match result {
         Ok((canonical, changed)) => {
@@ -1047,6 +1055,9 @@ pub(super) async fn handle_mode_select(
         }
         Err(crate::RouteModeSelectError::UnknownMode) => {
             DispatchOutcome::json_err(StatusCode::BAD_REQUEST, "unknown route mode", cors_headers)
+        }
+        Err(crate::RouteModeSelectError::GenerationInactive) => {
+            DispatchOutcome::json_err(StatusCode::CONFLICT, "selection generation is inactive", cors_headers)
         }
         Err(crate::RouteModeSelectError::PersistenceFailed) => {
             DispatchOutcome::json_err(StatusCode::INTERNAL_SERVER_ERROR, "failed to persist route mode", cors_headers)

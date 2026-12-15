@@ -83,7 +83,7 @@ impl RouteModeController {
         // Serialize restoration, persistence and event order without blocking mode readers.
         let attached = self.state_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _permit = attached.as_deref().map(StateStore::begin_selection).transpose()
-            .map_err(|_| RouteModeSelectError::PersistenceFailed)?;
+            .map_err(|_| RouteModeSelectError::GenerationInactive)?;
         if self.store_mode && let Some(store) = attached.as_ref() {
             if canonical.len() > MAX_MODE_FILE_BYTES {
                 return Err(RouteModeSelectError::PersistenceFailed);

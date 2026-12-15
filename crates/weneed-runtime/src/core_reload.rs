@@ -351,16 +351,16 @@ impl CoreReloadHost {
             crate::system_proxy::enter_system_proxy_handoff(prev_sysproxy_handoff.as_ref());
 
         let finish_reload_generation = |host: &mut Self, new_inst: &CoreInstance| {
+            let new_handles = new_inst.control().api_bridge().map(|bridge| bridge.handles());
+            let new_accounts = new_handles
+                .as_ref()
+                .and_then(|handles| handles.inbound_accounts.clone());
             let new_gen = host.gen_state.commit_reload();
             state_handoff.commit();
-            prev_budgets.apply_limits(&new_inst.control().configured_limits());
-            let new_bridge = new_inst.control().api_bridge();
-            let new_accounts = new_bridge
-                .as_ref()
-                .and_then(|nb| nb.handles().inbound_accounts);
-            if let (Some(nb), Some(pb)) = (&new_bridge, &prev_bridge) {
-                pb.update_handles(nb.handles());
+            if let (Some(handles), Some(pb)) = (new_handles, &prev_bridge) {
+                pb.update_handles(handles);
             }
+            prev_budgets.apply_limits(&new_inst.control().configured_limits());
             let warning_msg = if options.is_signal_reload && had_mutations {
                 let msg = InboundAccountManager::format_signal_reload_diff_warning(
                     prev_accounts.as_deref(),

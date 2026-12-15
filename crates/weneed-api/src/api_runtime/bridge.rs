@@ -429,6 +429,12 @@ pub struct ApiBackendHandles {
     pub resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SelectionJobError {
+    Revoked,
+    WorkerUnavailable,
+}
+
 /// Shared management-plane control bridge surviving Core hot reloads via [`EventBus`] inheritance.
 pub struct ApiControlBridge {
     selection_permit: Arc<tokio::sync::Semaphore>,
@@ -560,17 +566,34 @@ impl ApiControlBridge {
     // Keep at most one blocking job per management plane, even across handoff or
     // a disconnected client. The permit lives until the synchronous commit ends.
     pub(super) async fn run_selection<T: Send + 'static>(
-        &self,
-        commit: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<T, &'static str> {
-        let permit = Arc::clone(&self.selection_permit)
-            .acquire_owned().await.map_err(|_| "selection worker unavailable")?;
+        self: &Arc<Self>,
+        revoked: &super::CancellationToken,
+        commit: impl FnOnce(ApiBackendHandles) -> T + Send + 'static,
+    ) -> Result<T, SelectionJobError> {
+        let permit = tokio::select! {
+            biased;
+            () = revoked.cancelled() => return Err(SelectionJobError::Revoked),
+            permit = Arc::clone(&self.selection_permit).acquire_owned() => {
+                permit.map_err(|_| SelectionJobError::WorkerUnavailable)?
+            }
+        };
+        if revoked.is_cancelled() {
+            return Err(SelectionJobError::Revoked);
+        }
+        let bridge = Arc::clone(self);
+        let revoked = revoked.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            commit()
+            // Both the selection queue and the blocking pool may span a reload.
+            // Check the original admission after taking the current backend snapshot.
+            let handles = bridge.handles();
+            if revoked.is_cancelled() {
+                return Err(SelectionJobError::Revoked);
+            }
+            Ok(commit(handles))
         })
         .await
-        .map_err(|_| "selection worker failed")
+        .map_err(|_| SelectionJobError::WorkerUnavailable)?
     }
 
     #[must_use]
