@@ -16,7 +16,7 @@ fn reality_core_stop_joins_pending_dns_and_discards_late_answer_before_business_
     let port = free_port();
     let mut value: serde_json::Value = serde_json::from_str(&reality_server_json(
         port, observation_address)).unwrap();
-    value["dns"] = dns.config();
+    value["dns"] = dns.config(HELD_DNS_TIMEOUT_SECS);
     let counting = CountingPolicy::new(None);
     let prepared = configured_server(&value, counted_platform(&counting));
     assert!(counting.purposes().is_empty(), "expected no recorded socket purposes");
@@ -42,17 +42,13 @@ fn reality_core_stop_joins_pending_dns_and_discards_late_answer_before_business_
     assert_eq!((during.handshakes, during.bridge_inflight, during.bridge_active), (0, 1, 1));
     assert_no_target_connection(&target);
     let stopped = Instant::now();
-    let report = core.shutdown().unwrap();
-    assert!(stopped.elapsed() < Duration::from_secs(2));
+    let report = core.shutdown().expect("stop REALITY core with held DNS");
+    let elapsed = stopped.elapsed();
     dns.release();
     assert!(pending.read_response().is_err());
     observation_owner.join().unwrap();
     assert_no_target_connection(&target);
-    assert!(report.cleanup_failures().is_empty(), "{report:?}");
-    assert!(!report.shutdown_bound_exceeded());
-    let network = report.configured_network().unwrap();
-    assert!(network.cancelled() >= 1);
-    assert_eq!((network.cache_inserts(), network.lookups_succeeded()), (0, 0));
+    assert_held_dns_cancelled(&report, elapsed);
     assert_eq!(counting.purposes(), vec![PlatformNetworkPurpose::RealityTcp,
         PlatformNetworkPurpose::DnsClassicUdp]);
     // One observed connection belongs to the Reality observation target. There

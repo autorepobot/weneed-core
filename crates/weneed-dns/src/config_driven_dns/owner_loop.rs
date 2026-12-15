@@ -323,6 +323,10 @@ fn record_native_lookup_side_effects(
     }
 }
 
+#[cfg(test)]
+#[path = "../unit_tests/configured_dns_terminal_tests.rs"]
+mod terminal_tests;
+
 struct AbortedNativeLookupGuard {
     state: Arc<RequestState>,
     shared: Arc<SharedOwner>,
@@ -330,8 +334,8 @@ struct AbortedNativeLookupGuard {
 
 impl Drop for AbortedNativeLookupGuard {
     fn drop(&mut self) {
-        if self.shared.is_cancelled() && self.state.abandon() {
-            saturating_increment(&self.shared.counters.cancelled);
+        if let Some(failure) = request_failure(&self.shared, &self.state) {
+            self.state.abandon(failure, &self.shared.counters);
         }
     }
 }
@@ -380,11 +384,13 @@ fn spawn_native_lookup_task(
             cancellation: stopped,
         },
     );
+    // Registration must survive shutdown even if the spawned future is
+    // aborted before its first poll.
+    let abort_guard = AbortedNativeLookupGuard {
+        state: Arc::clone(&state),
+        shared: Arc::clone(&shared_for_leaf),
+    };
     lookups.spawn(async move {
-        let abort_guard = AbortedNativeLookupGuard {
-            state: Arc::clone(&state),
-            shared: Arc::clone(&shared_for_leaf),
-        };
         let (mut outcome, failure, request_stop) = match (&state.context, stop) {
             (Some(context), Some(stop)) => {
                 let (outcome, failure, stop) = monitor_request(context, shutdown, stop, work).await;
@@ -708,11 +714,11 @@ pub(super) fn request_network_failure(
             .network_authority()
             .publish_resolution(scope, ())
             .err()
-            .map(|_| LookupFailure::NetworkScope)
+            .map(|error| map_platform_failure(PlatformNetworkError::NetworkAdmission(error)))
     })
 }
 pub(super) fn request_failure(shared: &SharedOwner, state: &RequestState) -> Option<LookupFailure> {
-    if shared.is_cancelled() {
+    if shared.cancellation_requested() {
         Some(LookupFailure::Cancelled)
     } else {
         state.context_failure()

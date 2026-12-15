@@ -295,14 +295,23 @@ impl ConfiguredDnsResolver {
             };
             let mut owner_cancellation = self.shared.cancellation.subscribe();
             if *owner_cancellation.borrow() {
-                return Err(guard.fail(LookupFailure::Cancelled, &self.shared.counters));
+                return Err(guard.fail(LookupFailure::Cancelled));
             }
             tokio::select! {
                 biased;
-                result = receiver.recv() => result.unwrap_or_else(|| Err(guard.fail(LookupFailure::OwnerClosed, &self.shared.counters))),
-                () = cancellation.cancelled() => Err(guard.fail(LookupFailure::Cancelled, &self.shared.counters)),
-                _ = owner_cancellation.changed() => Err(guard.fail(LookupFailure::Cancelled, &self.shared.counters)),
-                () = tokio::time::sleep_until(deadline.into()) => Err(guard.fail(LookupFailure::DeadlineExceeded, &self.shared.counters)),
+                result = receiver.recv() => result.unwrap_or_else(|| {
+                    // A response, if present, wins. A closed channel alone
+                    // must not hide a simultaneous caller or owner cancellation.
+                    let failure = if cancellation.is_cancelled() {
+                        LookupFailure::Cancelled
+                    } else {
+                        request_failure(&self.shared, &guard.state).unwrap_or(LookupFailure::OwnerClosed)
+                    };
+                    Err(guard.fail(failure))
+                }),
+                () = cancellation.cancelled() => Err(guard.fail(LookupFailure::Cancelled)),
+                _ = owner_cancellation.changed() => Err(guard.fail(LookupFailure::Cancelled)),
+                () = tokio::time::sleep_until(deadline.into()) => Err(guard.fail(LookupFailure::DeadlineExceeded)),
             }
         }
         .await;

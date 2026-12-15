@@ -1285,7 +1285,8 @@ impl OwnerState {
             Err(LookupFailure::ResponseCode(code)) => *code,
             Err(_) => 255,
         };
-        let delivered = state.complete() && {
+        let completed = state.complete(failure, &self.counters);
+        let delivered = completed && {
             if !outcome.metadata.dependency_failure {
                 state.record_delivery(
                     outcome.metadata.source,
@@ -1308,7 +1309,6 @@ impl OwnerState {
             retained_published = retained.is_some_and(|scope| {
                 self.bootstrap_cache.generation(scope.server_index) == Some(scope.generation)
             });
-            record_terminal_failure(failure, &counters);
             saturating_increment(if succeeded {
                 &counters.lookups_succeeded
             } else {
@@ -1379,19 +1379,22 @@ impl OwnerState {
                 Ok(commit())
             };
             drop(publication);
-            let Ok((delivered, retained_published)) = committed else {
-                let Some(rejected) = pending.take() else {
-                    if let Some(scope) = retained {
-                        self.retire_doh_generation(scope.server_index, scope.generation)
-                            .await;
-                    }
-                    return;
-                };
-                outcome = rejected;
-                outcome.result = Err(LookupFailure::NetworkScope);
-                outcome.cache_actions.clear();
-                outcome.bootstrap_actions.clear();
-                continue;
+            let (delivered, retained_published) = match committed {
+                Ok(result) => result,
+                Err(error) => {
+                    let Some(rejected) = pending.take() else {
+                        if let Some(scope) = retained {
+                            self.retire_doh_generation(scope.server_index, scope.generation)
+                                .await;
+                        }
+                        return;
+                    };
+                    outcome = rejected;
+                    outcome.result = Err(map_platform_failure(PlatformNetworkError::NetworkAdmission(error)));
+                    outcome.cache_actions.clear();
+                    outcome.bootstrap_actions.clear();
+                    continue;
+                }
             };
             if let Some(scope) = retained.filter(|_| !delivered || !retained_published) {
                 self.retire_doh_generation(scope.server_index, scope.generation)
@@ -1452,7 +1455,8 @@ impl OwnerState {
                 };
                 let succeeded = outcome.result.is_ok();
                 let failure = outcome.result.as_ref().err().copied();
-                let delivered = state.complete() && response.try_send(outcome.result).is_ok();
+                let completed = state.complete(failure, &self.counters);
+                let delivered = completed && response.try_send(outcome.result).is_ok();
                 let mut retained_published = false;
                 if delivered {
                     let counters = Arc::clone(&self.counters);
@@ -1461,7 +1465,6 @@ impl OwnerState {
                     retained_published = retained.is_some_and(|scope| {
                         self.bootstrap_cache.generation(scope.server_index) == Some(scope.generation)
                     });
-                    record_terminal_failure(failure, &counters);
                     saturating_increment(if succeeded { &counters.dials_succeeded } else { &counters.dials_failed });
                 }
                 (delivered, retained_published)
@@ -1472,19 +1475,22 @@ impl OwnerState {
                 Ok(commit())
             };
             drop(publication);
-            let Ok((delivered, retained_published)) = committed else {
-                let Some(rejected) = pending.take() else {
-                    if let Some(scope) = retained {
-                        self.retire_doh_generation(scope.server_index, scope.generation)
-                            .await;
-                    }
-                    return;
-                };
-                outcome = rejected;
-                outcome.result = Err(LookupFailure::NetworkScope);
-                outcome.cache_actions.clear();
-                outcome.bootstrap_actions.clear();
-                continue;
+            let (delivered, retained_published) = match committed {
+                Ok(result) => result,
+                Err(error) => {
+                    let Some(rejected) = pending.take() else {
+                        if let Some(scope) = retained {
+                            self.retire_doh_generation(scope.server_index, scope.generation)
+                                .await;
+                        }
+                        return;
+                    };
+                    outcome = rejected;
+                    outcome.result = Err(map_platform_failure(PlatformNetworkError::NetworkAdmission(error)));
+                    outcome.cache_actions.clear();
+                    outcome.bootstrap_actions.clear();
+                    continue;
+                }
             };
             if let Some(scope) = retained.filter(|_| !delivered || !retained_published) {
                 self.retire_doh_generation(scope.server_index, scope.generation)

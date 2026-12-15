@@ -215,14 +215,14 @@ impl HeldDns {
         }
     }
 
-    fn config(&self) -> serde_json::Value {
+    fn config(&self, timeout_secs: u64) -> serde_json::Value {
         serde_json::json!({
             "ipStrategy": "ipv4Only",
             "resolvers": [{
                 "tag": "held",
                 "type": "udp",
                 "server": {"address": "127.0.0.1", "port": self.address.port()},
-                "timeoutSecs": 3
+                "timeoutSecs": timeout_secs
             }],
             "final": "held"
         })
@@ -259,13 +259,30 @@ impl Drop for HeldDns {
     }
 }
 
+// Keep the held resolver alive well past the shutdown watchdog. Cancellation
+// must win without waiting for either the DNS deadline or the late answer.
+const HELD_DNS_TIMEOUT_SECS: u64 = 12;
+
+fn assert_held_dns_cancelled(report: &CoreRunReport, elapsed: Duration) {
+    assert!(report.is_clean(), "unclean stop after {elapsed:?}: {report:?}");
+    let network = report.configured_network().expect("configured DNS owner report");
+    assert!(
+        elapsed < Duration::from_secs(8)
+            && network.cancelled() >= 1
+            && network.timeouts() == 0
+            && network.cache_inserts() == 0
+            && network.lookups_succeeded() == 0,
+        "pending DNS must be cancelled, not timed out or published: {elapsed:?}, {network:?}, {report:?}"
+    );
+}
+
 #[test]
 fn core_stop_cancels_configured_dns_and_late_answer_cannot_dial() {
     let mut dns = HeldDns::new();
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = free_port();
     let mut value: serde_json::Value = serde_json::from_str(&plain_server_json(port)).unwrap();
-    value["dns"] = dns.config();
+    value["dns"] = dns.config(HELD_DNS_TIMEOUT_SECS);
     value["outbound"][0]["dial"] = serde_json::json!({"domainResolver": "held"});
     let counting = CountingPolicy::new(None);
     let core = configured_server(&value, counted_platform(&counting))
@@ -278,17 +295,12 @@ fn core_stop_cancels_configured_dns_and_late_answer_cannot_dial() {
     );
     dns.wait_query("cancel.a9.test");
     let stopped = Instant::now();
-    let report = core.shutdown().unwrap();
-    assert!(stopped.elapsed() < Duration::from_secs(2));
+    let report = core.shutdown().expect("stop core with held DNS");
+    let elapsed = stopped.elapsed();
     dns.release();
     assert!(pending.read_response().is_err());
     assert_no_target_connection(&target);
-    assert!(report.cleanup_failures().is_empty(), "{report:?}");
-    assert!(!report.shutdown_bound_exceeded());
-    let network = report.configured_network().unwrap();
-    assert!(network.cancelled() >= 1);
-    assert_eq!(network.cache_inserts(), 0);
-    assert_eq!(network.lookups_succeeded(), 0);
+    assert_held_dns_cancelled(&report, elapsed);
     assert_eq!(
         counting.purposes(),
         vec![PlatformNetworkPurpose::DnsClassicUdp]
@@ -313,7 +325,7 @@ fn core_reality_handshake_uses_configured_dns_after_listener_bind() {
     .expect("parse reality_server_json");
     value["inbound"][0]["security"]["settings"]["dest"] =
         serde_json::json!(format!("observation.dynamic.test:{observation_port}"));
-    value["dns"] = dns.config();
+    value["dns"] = dns.config(3);
     let counting = CountingPolicy::new(None);
     let platform = counted_platform(&counting);
     let prepared = configured_server(&value, platform.clone());

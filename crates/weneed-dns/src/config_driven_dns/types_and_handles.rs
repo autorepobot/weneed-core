@@ -457,26 +457,24 @@ impl RequestState {
         self.context.as_ref().and_then(LookupContext::failure)
     }
 
-    pub(super) fn abandon(&self) -> bool {
-        self.status
-            .compare_exchange(
-                REQUEST_PENDING,
-                REQUEST_ABANDONED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+    // Only the winner of this transition owns terminal accounting. Whether
+    // the response can still be delivered is a separate publication decision.
+    fn finish(&self, status: u8, failure: Option<LookupFailure>, counters: &SharedCounters) -> bool {
+        if self.status.compare_exchange(
+            REQUEST_PENDING, status, Ordering::AcqRel, Ordering::Acquire,
+        ).is_err() {
+            return false;
+        }
+        record_terminal_failure(failure, counters);
+        true
     }
 
-    pub(super) fn complete(&self) -> bool {
-        self.status
-            .compare_exchange(
-                REQUEST_PENDING,
-                REQUEST_COMPLETED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+    pub(super) fn abandon(&self, failure: LookupFailure, counters: &SharedCounters) -> bool {
+        self.finish(REQUEST_ABANDONED, Some(failure), counters)
+    }
+
+    pub(super) fn complete(&self, failure: Option<LookupFailure>, counters: &SharedCounters) -> bool {
+        self.finish(REQUEST_COMPLETED, failure, counters)
     }
 
     pub(super) fn completed(&self) -> bool {
@@ -698,10 +696,8 @@ pub(super) struct FrontendRequestGuard {
 }
 
 impl FrontendRequestGuard {
-    pub(super) fn fail(&self, failure: LookupFailure, counters: &SharedCounters) -> LookupFailure {
-        if self.state.abandon() {
-            record_terminal_failure(Some(failure), counters);
-        }
+    pub(super) fn fail(&self, failure: LookupFailure) -> LookupFailure {
+        self.state.abandon(failure, &self.counters);
         failure
     }
 }
@@ -711,9 +707,7 @@ impl Drop for FrontendRequestGuard {
         // This token belongs to this command, never the Core/caller's shared
         // token. Dropping a frontend future also wakes its real owner I/O.
         self.cancellation.cancel();
-        if self.state.abandon() {
-            record_terminal_failure(Some(LookupFailure::Cancelled), &self.counters);
-        }
+        self.state.abandon(LookupFailure::Cancelled, &self.counters);
     }
 }
 pub(super) type DialResponse = std_mpsc::SyncSender<Result<TcpStream, LookupFailure>>;
@@ -812,6 +806,12 @@ impl SharedOwner {
 
     pub(super) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    // Cancellation wakes the owner before the fast-path proof is stored.
+    // Observers of a disconnected channel may run in that interval.
+    pub(super) fn cancellation_requested(&self) -> bool {
+        self.is_cancelled() || *self.cancellation.borrow()
     }
 
     #[cfg(test)]
@@ -1018,7 +1018,8 @@ impl SharedOwner {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 saturating_increment(&self.counters.commands_rejected);
-                if self.is_cancelled() {
+                if self.cancellation_requested() {
+                    saturating_increment(&self.counters.cancelled);
                     Err(LookupFailure::Cancelled)
                 } else {
                     Err(LookupFailure::OwnerClosed)
@@ -1040,28 +1041,23 @@ pub(super) fn receive_until<T>(
     // socket operation.
     let publication_deadline = deadline.checked_add(CANCELLATION_BOUND).unwrap_or(deadline);
     loop {
-        if let Some(failure) = state.context_failure()
-            && state.abandon()
+        if let Some(failure) = request_failure(shared, state)
+            && state.abandon(failure, &shared.counters)
         {
-            record_terminal_failure(Some(failure), &shared.counters);
             return Err(failure);
-        }
-        if shared.is_cancelled() && state.abandon() {
-            saturating_increment(&shared.counters.cancelled);
-            return Err(LookupFailure::Cancelled);
         }
         let now = Instant::now();
         if now >= publication_deadline {
-            if state.abandon() {
-                saturating_increment(&shared.counters.timeouts);
-                return Err(LookupFailure::DeadlineExceeded);
+            let failure = request_failure(shared, state).unwrap_or(LookupFailure::DeadlineExceeded);
+            if state.abandon(failure, &shared.counters) {
+                return Err(failure);
             }
             if state.completed() {
                 return receiver
                     .recv_timeout(CANCELLATION_BOUND)
                     .unwrap_or(Err(LookupFailure::OwnerClosed));
             }
-            return Err(LookupFailure::OwnerClosed);
+            return Err(request_failure(shared, state).unwrap_or(LookupFailure::OwnerClosed));
         }
         let phase_deadline = if now < deadline {
             deadline
@@ -1081,14 +1077,9 @@ pub(super) fn receive_until<T>(
                 }
             }
             Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(if shared.is_cancelled() {
-                    if state.abandon() {
-                        saturating_increment(&shared.counters.cancelled);
-                    }
-                    LookupFailure::Cancelled
-                } else {
-                    LookupFailure::OwnerClosed
-                });
+                let failure = request_failure(shared, state).unwrap_or(LookupFailure::OwnerClosed);
+                state.abandon(failure, &shared.counters);
+                return Err(failure);
             }
         }
     }
