@@ -18,6 +18,13 @@
 
 mod prepare;
 mod carriers;
+#[cfg(any(
+    feature = "transport-legacy-http",
+    feature = "transport-grpc",
+    feature = "transport-xhttp",
+    feature = "transport-mkcp",
+    feature = "transport-quic"
+))]
 mod transports;
 mod wire_session;
 mod udp_mux;

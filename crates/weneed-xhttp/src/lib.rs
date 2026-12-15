@@ -119,7 +119,6 @@ pub mod xhttp_mtls_auth;
 pub mod native_frontend_owner;
 #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
 pub mod quic_shared;
-#[cfg(any(feature = "transport-legacy-http", feature = "transport-httpupgrade"))]
 pub mod http_authority;
 #[cfg(feature = "transport-httpupgrade")]
 pub mod http_upgrade;

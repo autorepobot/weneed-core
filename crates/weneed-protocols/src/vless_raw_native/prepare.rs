@@ -279,9 +279,10 @@ impl RawEndpoint {
             resolution_backend,
             selector,
             ws_domain_mode,
-            quic_general,
-            quic_limits,
+            ..
         } = ctx;
+        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+        let (quic_general, quic_limits) = (ctx.quic_general, ctx.quic_limits);
         let unsupported = VlessRawPrepareError::Unsupported;
         #[cfg(not(feature = "transport-xhttp"))]
         let _ = download_platform;

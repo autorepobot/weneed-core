@@ -6,7 +6,9 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc as sync_mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "transport-xhttp")]
+use std::time::Instant;
 
 use bytes::Bytes;
 use h2::RecvStream;
@@ -25,10 +27,13 @@ use weneed_config_adapter::{
     parse_native_config_json,
 };
 use weneed_routing_core::{
-    DialError, Dialer, DomainName, FirstAddress, Host, Network, ResolveError, ResolveQuery,
+    DialError, Dialer, DomainName, FirstAddress, ResolveError, ResolveQuery,
     Resolver,
 };
+#[cfg(feature = "transport-xhttp")]
+use weneed_routing_core::{Host, Network};
 use weneed_transport_core::RealityClientConnectionFactory;
+#[cfg(feature = "transport-xhttp")]
 use weneed_vless_encryption::{X25519_KEY_LEN, x25519_public_key};
 use weneed_vless_wire::{Address, Destination};
 
@@ -38,14 +43,20 @@ use crate::reality_h2_peer::{
     RealityXhttpH2Endpoint, RealityXhttpH2EndpointPolicy, RealityXhttpH2EndpointReport,
 };
 use crate::{
-    AllowAllSocketPolicy, CancellationToken, EstablishedRealityClient, H1BodyFraming,
+    CancellationToken, EstablishedRealityClient, H1BodyFraming,
     H1CodecLimits, H1HeadDecode, H1ServerPolicy, H1ServerTimeouts,
-    PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose, RealityClientConnector,
-    RealityClientDeadlinePolicy, RealityClientStream, RealityServer, RealityServerAlpnProfile,
+    RealityClientConnector,
+    RealityClientDeadlinePolicy, RealityClientStream, RealityServer,
     RealityServerExecutionLimits, RealityServerRunReport,
     VlessOutboundRuntime,
     XhttpH1PacketApplicationRouter, XhttpH2ConnectionReport, XhttpSessionRegistry,
     decode_h1_response_head,
+};
+
+#[cfg(feature = "transport-xhttp")]
+use crate::{
+    AllowAllSocketPolicy, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose,
+    RealityServerAlpnProfile,
 };
 
 #[cfg(feature = "transport-xhttp")]
@@ -67,6 +78,7 @@ const REALITY_SERVER_PRIVATE_KEY: [u8; 32] = [
 ];
 const REALITY_SERVER_PRIVATE_KEY_BASE64URL: &str = "EDJUdpi63P4BI0VniavN7_7cuph2VDIQDx4tPEtaaXg";
 const REALITY_SHORT_ID: [u8; 8] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+#[cfg(feature = "transport-xhttp")]
 const MLDSA65_SEED_BYTES: [u8; 32] = [0x4d; 32];
 
 struct NeverResolver;
@@ -146,6 +158,7 @@ fn reality_target_server_config() -> Arc<ServerConfig> {
     Arc::new(config)
 }
 
+#[cfg(feature = "transport-xhttp")]
 fn ordinary_h1_server_config(alpn_protocols: Vec<Vec<u8>>) -> Arc<ServerConfig> {
     let mut config = ServerConfig::builder_with_provider(reality_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -164,6 +177,7 @@ fn spawn_reality_observation_target(listener: TcpListener) -> thread::JoinHandle
     spawn_reality_observation_targets(listener, 1)
 }
 
+#[cfg(feature = "transport-xhttp")]
 fn spawn_reality_observation_target_until_stopped()
 -> (SocketAddr, Arc<AtomicBool>, thread::JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -224,6 +238,7 @@ fn spawn_reality_observation_targets(
     spawn_reality_observation_targets_with_capacity(listener, connection_count, false)
 }
 
+#[cfg(feature = "transport-xhttp")]
 fn spawn_mldsa65_reality_observation_target(listener: TcpListener) -> thread::JoinHandle<()> {
     spawn_reality_observation_targets_with_capacity(listener, 1, true)
 }
@@ -380,6 +395,7 @@ fn reality_server_plan(target: SocketAddr) -> OwnedRealityServer {
     )
 }
 
+#[cfg(feature = "transport-xhttp")]
 fn mldsa65_reality_server_plan(target: SocketAddr) -> OwnedRealityServer {
     let seed = base64url_no_pad(&MLDSA65_SEED_BYTES);
     OwnedRealityServer(
@@ -973,6 +989,7 @@ fn core(flow: Option<&str>, outbound_protocol: &str) -> weneed_config_adapter::C
     .unwrap()
 }
 
+#[cfg(feature = "transport-xhttp")]
 fn encrypted_core(secret: &str) -> weneed_config_adapter::CoreConfigPlan {
     parse_native_config_json(
         &serde_json::json!({
@@ -1188,6 +1205,7 @@ fn reality_h1_xhttp_outbound(
     )
 }
 
+#[cfg(feature = "transport-xhttp")]
 fn encrypted_h1_xhttp_outbound(
     server: SocketAddr,
     encryption_public: &str,
@@ -1252,6 +1270,7 @@ fn h1_xhttp_server_policy() -> H1ServerPolicy {
     .unwrap()
 }
 
+#[cfg(feature = "transport-xhttp")]
 fn base64url_no_pad(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut output = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -1385,6 +1404,7 @@ fn spawn_target_after_uplink_half_close(
     (address, worker)
 }
 
+#[cfg(feature = "transport-xhttp")]
 fn spawn_blocked_target(
     expected: &'static [u8],
 ) -> (SocketAddr, oneshot::Receiver<()>, thread::JoinHandle<()>) {

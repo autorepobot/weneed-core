@@ -9,8 +9,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
-#[cfg(any(feature = "tun-tcp", feature = "transport-xhttp"))]
-use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 #[cfg(feature = "transport-xhttp")]
@@ -1107,7 +1105,7 @@ fn spawn_shadowsocks_xhttp_app_loop(
                         let prefix_slice = first_byte.get(..first_read).unwrap_or(&first_byte);
                         let prefixed = crate::prefixed_io::PrefixedIo {
                             io,
-                            prefix: Bytes::copy_from_slice(prefix_slice),
+                            prefix: bytes::Bytes::copy_from_slice(prefix_slice),
                         };
                         let obs = RegisteredShadowsocksObserver(
                             crate::outbound_mux_pool::MuxRegistryGuard::register(&svcs_c.registry),

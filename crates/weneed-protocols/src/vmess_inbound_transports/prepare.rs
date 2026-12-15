@@ -85,7 +85,18 @@ pub fn prepare_transport_and_security_with_options(
     )
     .and_then(|l| l.with_handshake_timeout(policy.listener().session().establishment_timeout()))
     .map_err(|_| "invalid VMess inbound server policy limits")?;
+    #[cfg(any(feature = "transport-grpc", feature = "transport-mkcp", feature = "transport-quic"))]
     let drain_budget = policy.listener().shutdown_timeout();
+    // Keep policy validation identical for TCP-only builds. These are validated
+    // values, not fallible operations, and only optional carriers consume them.
+    #[cfg(not(any(
+        feature = "transport-grpc", feature = "transport-mkcp",
+        feature = "transport-quic", feature = "transport-xhttp"
+    )))]
+    let _ = limits;
+    #[cfg(not(any(feature = "transport-xhttp", feature = "transport-quic")))]
+    let _ = quic;
+    #[cfg(not(feature = "transport-xhttp"))]
     let _ = quic_limits;
 
     match stream.network() {

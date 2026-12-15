@@ -35,17 +35,16 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
 use weneed_reality_server_flight::CancellationToken;
 use crate::connection_budget::StreamBudget;
-use crate::native_socks_transport::{NativeFrontendReport, NativeSocksDispatcher};
+use crate::native_socks_transport::NativeSocksDispatcher;
 #[cfg(feature = "transport-xhttp")]
 use crate::prefixed_io::PrefixedIo;
 use crate::raw_server_async_session::select_establishment;
 use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionObserver};
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawUploadReady};
-use crate::socks_session::{SocksSessionError, SocksSessionPolicy};
+use crate::socks_session::SocksSessionPolicy;
 use crate::sni_router::{HandshakeDropGuard, SniRouterServices};
 use crate::vmess_inbound::{
-    PreparedVmessInbound, VmessDynSessionContext, VmessProtocolSessionContext, handshake_read_err,
-    observe_cancel, serve_vmess_protocol_io,
+    PreparedVmessInbound, VmessDynSessionContext, handshake_read_err, observe_cancel,
 };
 #[cfg(any(
 feature = "transport-grpc",
@@ -53,7 +52,7 @@ feature = "transport-xhttp",
 feature = "transport-mkcp",
 feature = "transport-quic"
 ))]
-use crate::TcpDispatchError;
+use crate::{TcpDispatchError, socks_session::SocksSessionError};
 #[cfg(any(feature = "transport-mkcp", feature = "transport-quic"))]
 use super::types::UdpCarrierListenerContext;
 use super::types::VmessInboundTransport;
@@ -63,6 +62,17 @@ feature = "transport-grpc",
 feature = "transport-xhttp",
 feature = "transport-mkcp",
 feature = "transport-quic"
+))]
+use crate::{
+    native_socks_transport::NativeFrontendReport,
+    vmess_inbound::{VmessProtocolSessionContext, serve_vmess_protocol_io},
+};
+#[cfg(any(
+    feature = "transport-legacy-http",
+    feature = "transport-grpc",
+    feature = "transport-xhttp",
+    feature = "transport-mkcp",
+    feature = "transport-quic"
 ))]
 use super::types::VmessStreamObserver;
 #[cfg(feature = "transport-quic")]

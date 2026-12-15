@@ -896,15 +896,17 @@ impl RawEndpoint {
             _ => TunUdpError::Wire,
         };
         #[cfg(feature = "transport-ws")]
-        let (mut io, admission, maintenance) = self
+        let (io, admission, maintenance) = self
             .establish_raw_carrier(deadline, cancel, &facts, expected_scope)
             .await
             .map_err(map_fail)?;
         #[cfg(not(feature = "transport-ws"))]
-        let (mut io, admission) = self
+        let (io, admission) = self
             .establish_raw_carrier(deadline, cancel, &facts, expected_scope)
             .await
             .map_err(map_fail)?;
+        #[cfg(feature = "transport-httpupgrade")]
+        let mut io = io;
         let lease = io.network_lease().cloned();
         #[cfg(feature = "transport-mkcp")]
         let mkcp_peer_close = io.mkcp_peer_close();

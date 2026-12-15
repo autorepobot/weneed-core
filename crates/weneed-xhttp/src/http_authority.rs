@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Authority matching shared by legacy HTTP and HTTP Upgrade.
+//! Authority parsing shared by XHTTP, legacy HTTP and HTTP Upgrade.
 
 use std::net::{IpAddr, Ipv6Addr};
 

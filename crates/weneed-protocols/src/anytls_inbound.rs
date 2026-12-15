@@ -41,6 +41,7 @@ use weneed_routing_core::{
 };
 
 use crate::anytls_accounts::{AnyTlsAuthOutcome, AnyTlsAuthenticatedUser, AnyTlsInboundRuntime};
+#[cfg(feature = "tun-tcp")]
 use crate::anytls_uot::{TokioUotIo, UotLengthReader, UotMultiReader, decode_socks5_addr_async, encode_addr_parser_dest};
 use crate::connection_budget::{StreamBudget, StreamPermit};
 use crate::connection_policy::AdmittedPolicySession;
@@ -78,6 +79,7 @@ use crate::socks_session::{SocksSessionError, SocksSessionPolicy};
 use crate::stats_runtime::NewConnectionMetadata;
 use crate::{PlatformNetworkPurpose, TcpDispatchError};
 
+#[cfg(feature = "tun-tcp")]
 const MAX_ANYTLS_UDP_FRAME: usize = u16::MAX as usize;
 
 const MAX_PADDING0_BYTES: usize = u16::MAX as usize;
@@ -1188,7 +1190,9 @@ where
     let ctx = Arc::new(AnyTlsSessionContext {
         inbound_tag: prepared.tag.clone(),
         identity: Arc::clone(&prepared.identity),
+        #[cfg(feature = "tun-tcp")]
         udp_relay: prepared.plan.udp_relay(),
+        #[cfg(feature = "tun-tcp")]
         udp_nat: prepared.plan.udp_nat(),
         verified_peer,
         local_addr,
@@ -1201,6 +1205,7 @@ where
         stats: Arc::clone(&services.stats),
         outbound_tags: Arc::clone(&services.outbound_tags),
         establishment_timeout: services.establishment_timeout,
+        #[cfg(feature = "tun-tcp")]
         resource_budgets: Arc::clone(&services.resource_budgets),
         frame_tx: frame_tx.clone(),
     });
@@ -1423,7 +1428,9 @@ async fn read_next_frame<R: AsyncRead + Unpin>(
 struct AnyTlsSessionContext {
     inbound_tag: Box<str>,
     identity: Arc<InboundIdentity>,
+    #[cfg(feature = "tun-tcp")]
     udp_relay: bool,
+    #[cfg(feature = "tun-tcp")]
     udp_nat: weneed_config_adapter::NativeTunUdpNatPlan,
     verified_peer: Option<SocketAddr>,
     local_addr: SocketAddr,
@@ -1436,6 +1443,7 @@ struct AnyTlsSessionContext {
     stats: Arc<crate::stats_runtime::StatsCollector>,
     outbound_tags: Arc<[Box<str>]>,
     establishment_timeout: Duration,
+    #[cfg(feature = "tun-tcp")]
     resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
     frame_tx: mpsc::Sender<ServerWireMsg>,
 }
