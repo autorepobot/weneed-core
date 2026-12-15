@@ -41,13 +41,26 @@ impl RouteModeController {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bus);
     }
 
+    #[cfg(all(feature = "tun-tcp", any(windows, unix)))]
+    pub(crate) fn attached_store(&self) -> Option<Arc<StateStore>> {
+        self.state_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
     pub(crate) fn attach_state_store(&self, store: Arc<StateStore>) {
         let mut attached = self.state_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.store_mode
             && let Some(mode_state) = &self.state
             && let Some(saved) = load_saved_mode(store.directory())
         {
-            let _ = mode_state.select_by_name(&saved);
+            // Prefer the exact declared name, including any significant whitespace.
+            // Also accept a manually edited text file with a trailing line ending.
+            let name = if mode_state.find_index(&saved).is_some() {
+                saved.as_str()
+            } else {
+                saved.trim()
+            };
+            // A removed mode deliberately leaves the configured default active.
+            let _restored = mode_state.select_by_name(name);
         }
         *attached = Some(store);
     }
@@ -69,6 +82,8 @@ impl RouteModeController {
         };
         // Serialize restoration, persistence and event order without blocking mode readers.
         let attached = self.state_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _permit = attached.as_deref().map(StateStore::begin_selection).transpose()
+            .map_err(|_| RouteModeSelectError::PersistenceFailed)?;
         if self.store_mode && let Some(store) = attached.as_ref() {
             if canonical.len() > MAX_MODE_FILE_BYTES {
                 return Err(RouteModeSelectError::PersistenceFailed);
@@ -91,7 +106,6 @@ impl RouteModeController {
         if let Some(bus) = bus {
             bus.publish_mode_change(&canonical, changed);
         }
-        drop(attached);
         Ok((canonical, changed))
     }
 
@@ -126,11 +140,8 @@ fn load_saved_mode(dir: &Path) -> Option<String> {
     if bytes.len() > MAX_MODE_FILE_BYTES {
         return None;
     }
-    let text = std::str::from_utf8(&bytes).ok()?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    Some(text.to_owned())
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.is_empty()).then_some(text)
 }
 
 #[cfg(test)]
@@ -209,6 +220,21 @@ mod tests {
         let ctrl2 = RouteModeController::from_config(&cfg2);
         ctrl2.attach_state_store(Arc::clone(&store));
         assert_eq!(ctrl2.snapshot().active_mode.as_deref(), Some("Global"));
+
+        let oversized = "x".repeat(MAX_MODE_FILE_BYTES + 1);
+        let names = make_cfg(&["Rule", "Global", " Global ", &oversized], "Rule").to_string();
+        let config = load_core_config_json_at(&names, &temp_root).expect("exact mode config");
+        let exact = RouteModeController::from_config(&config);
+        exact.attach_state_store(Arc::clone(&store));
+        assert_eq!(exact.select(" global "), Ok((" Global ".to_owned(), true)));
+        assert_eq!(exact.select(&oversized), Err(RouteModeSelectError::PersistenceFailed));
+        assert_eq!(exact.snapshot().active_mode.as_deref(), Some(" Global "));
+        let next = load_core_config_json_at(&names, &temp_root).expect("fresh mode state");
+        let restored = RouteModeController::from_config(&next);
+        restored.attach_state_store(Arc::clone(&store));
+        assert_eq!(restored.snapshot().active_mode.as_deref(), Some(" Global "));
+        restored.select("Global").expect("restore original selection");
+        drop((exact, restored));
 
         // Reloaded config dropping "Global" falls back to defaultMode ("Direct").
         let cfg3 = load_core_config_json_at(&make_cfg(&["Rule", "Direct"], "Direct").to_string(), &temp_root).unwrap();

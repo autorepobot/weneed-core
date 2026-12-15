@@ -431,6 +431,7 @@ pub struct ApiBackendHandles {
 
 /// Shared management-plane control bridge surviving Core hot reloads via [`EventBus`] inheritance.
 pub struct ApiControlBridge {
+    selection_permit: Arc<tokio::sync::Semaphore>,
     pub(super) started_at: Instant,
     pub event_bus: Arc<EventBus>,
     gen_state: Arc<RuntimeGenerationState>,
@@ -531,6 +532,7 @@ pub fn api_rule_set_entries(config: &CoreConfigPlan) -> Box<[ApiRuleSetEntry]> {
 impl ApiControlBridge {
     pub fn new(event_bus: Arc<EventBus>, handles: ApiBackendHandles) -> Arc<Self> {
         Arc::new(Self {
+            selection_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             started_at: Instant::now(),
             event_bus,
             gen_state: Arc::new(RuntimeGenerationState::new()),
@@ -544,6 +546,7 @@ impl ApiControlBridge {
         if let Some(prev) = prev {
             Arc::new(Self {
                 started_at: prev.started_at,
+                selection_permit: Arc::clone(&prev.selection_permit),
                 event_bus,
                 gen_state: Arc::clone(&prev.gen_state),
                 handles: RwLock::new(handles),
@@ -552,6 +555,22 @@ impl ApiControlBridge {
         } else {
             Self::new(event_bus, handles)
         }
+    }
+
+    // Keep at most one blocking job per management plane, even across handoff or
+    // a disconnected client. The permit lives until the synchronous commit ends.
+    pub(super) async fn run_selection<T: Send + 'static>(
+        &self,
+        commit: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, &'static str> {
+        let permit = Arc::clone(&self.selection_permit)
+            .acquire_owned().await.map_err(|_| "selection worker unavailable")?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            commit()
+        })
+        .await
+        .map_err(|_| "selection worker failed")
     }
 
     #[must_use]

@@ -89,11 +89,11 @@ async fn dispatch_unary_grpc_rpc(
         "/weneed.api.v1.ManagementService/GetGroups" => {
             Ok(encode_proto_string_msg(1, &render_weneed_groups(st)))
         }
-        "/weneed.api.v1.ManagementService/SelectGroup" => handle_mgmt_select_group(st, payload),
+        "/weneed.api.v1.ManagementService/SelectGroup" => handle_mgmt_select_group(st, payload).await,
         "/weneed.api.v1.ManagementService/GetMode" => {
             Ok(encode_proto_string_msg(1, &render_weneed_mode(st)))
         }
-        "/weneed.api.v1.ManagementService/SetMode" => handle_mgmt_set_mode(st, payload),
+        "/weneed.api.v1.ManagementService/SetMode" => handle_mgmt_set_mode(st, payload).await,
         "/weneed.api.v1.ManagementService/Reload" => handle_mgmt_reload(st, payload).await,
         _ => Err((GRPC_UNIMPLEMENTED, "unknown gRPC method")),
     }
@@ -531,7 +531,7 @@ fn handle_mgmt_close_all(st: &ApiEndpointState) -> Result<Vec<u8>, (&'static str
     }
 }
 
-fn handle_mgmt_select_group(
+async fn handle_mgmt_select_group(
     st: &ApiEndpointState,
     payload: &[u8],
 ) -> Result<Vec<u8>, (&'static str, &'static str)> {
@@ -555,10 +555,10 @@ fn handle_mgmt_select_group(
     if group.is_empty() || selected.is_empty() {
         return Err((GRPC_INVALID_ARGUMENT, "group and selected are required"));
     }
-    map_dispatch_to_grpc_json(handle_group_select(st, &group, &selected, true, Vec::new()))
+    map_dispatch_to_grpc_json(handle_group_select(st, &group, &selected, true, Vec::new()).await)
 }
 
-fn handle_mgmt_set_mode(
+async fn handle_mgmt_set_mode(
     st: &ApiEndpointState,
     payload: &[u8],
 ) -> Result<Vec<u8>, (&'static str, &'static str)> {
@@ -577,7 +577,7 @@ fn handle_mgmt_set_mode(
     if mode.is_empty() {
         return Err((GRPC_INVALID_ARGUMENT, "mode is required"));
     }
-    map_dispatch_to_grpc_json(handle_mode_select(st, &mode, true, Vec::new()))
+    map_dispatch_to_grpc_json(handle_mode_select(st, &mode, true, Vec::new()).await)
 }
 
 async fn handle_mgmt_reload(

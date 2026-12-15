@@ -658,7 +658,10 @@ impl OutboundGroupRegistry {
         // Serialize the entire snapshot through event publication. Packet dispatch only
         // takes the slot lock, which must never cover filesystem I/O.
         let mut selections = self.selections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.store_selected && let Some(store) = &selections.store {
+        let store = selections.store.clone();
+        let _permit = store.as_deref().map(StateStore::begin_selection).transpose()
+            .map_err(|_| OutboundGroupSelectError::PersistenceFailed)?;
+        if self.store_selected && let Some(store) = &store {
             let mut candidate = selections.committed.clone();
             candidate.insert(group_tag.to_owned(), member_tag.to_owned());
             save_selected_groups(store.directory(), &candidate)

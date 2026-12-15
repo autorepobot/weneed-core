@@ -327,6 +327,9 @@ impl CoreOwned {
         runtime_failure: Option<CoreRuntimeFailure>,
         shutdown_started_at: Instant,
     ) -> CoreRunReport {
+        if let Some(store) = &self.state_store {
+            store.retire_selections();
+        }
         if start_failure.is_none() {
             // Phase 1: reject new inbound & management API connections first.
             if let Some(shared) = shared {
@@ -719,6 +722,9 @@ impl CoreOwned {
     }
 
     pub(super) fn cleanup_without_report(&mut self) {
+        if let Some(store) = &self.state_store {
+            store.retire_selections();
+        }
         self.request_auxiliary_owners_stop();
         if let Some(hc) = self.health_check.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| hc.finish()));

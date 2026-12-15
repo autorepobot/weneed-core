@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::hmac;
@@ -26,13 +26,53 @@ const MAX_ANCHOR_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct StateStore {
     directory: PathBuf,
-    _lock: File,
+    // Generations share the profile lock, but never the right to publish selections.
+    profile_lock: Arc<File>,
+    writer: RwLock<WriterState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriterState {
+    Active,
+    Suspended,
+    Pending,
+    Retired,
+}
+
+/// Held through selection persistence and notification, never by packet readers.
+#[must_use]
+pub struct SelectionPermit<'a> {
+    _guard: RwLockReadGuard<'a, WriterState>,
 }
 
 impl StateStore {
     #[must_use]
     pub fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    /// # Errors
+    /// Returns an error if this generation cannot commit a selection during or after handoff.
+    pub fn begin_selection(&self) -> io::Result<SelectionPermit<'_>> {
+        let guard = self.writer.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard != WriterState::Active {
+            return Err(io::Error::other("inactive state writer"));
+        }
+        Ok(SelectionPermit { _guard: guard })
+    }
+
+    fn transition(&self, from: WriterState, to: WriterState) -> bool {
+        let mut writer = self.writer.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *writer != from {
+            return false;
+        }
+        *writer = to;
+        true
+    }
+
+    /// Drain any admitted commits and fence retained control handles on shutdown.
+    pub fn retire_selections(&self) {
+        *self.writer.write().unwrap_or_else(std::sync::PoisonError::into_inner) = WriterState::Retired;
     }
 }
 
@@ -41,32 +81,59 @@ thread_local! {
 }
 
 pub struct StateStoreHandoffGuard {
-    pushed: bool,
+    stores: Option<(Arc<StateStore>, Arc<StateStore>)>,
+    // The thread-local handoff must be popped on the thread that entered it.
+    _local: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl StateStoreHandoffGuard {
+    fn take_stores(&mut self) -> Option<(Arc<StateStore>, Arc<StateStore>)> {
+        let (previous, candidate) = self.stores.take()?;
+        HANDOFF_STACK.with(|stack| stack.borrow_mut().retain(|s| !Arc::ptr_eq(s, &candidate)));
+        Some((previous, candidate))
+    }
+
+    /// Promote only after the candidate has successfully started.
+    pub fn commit(mut self) {
+        if let Some((previous, candidate)) = self.take_stores() {
+            previous.retire_selections();
+            candidate.transition(WriterState::Pending, WriterState::Active);
+        }
+    }
 }
 
 impl Drop for StateStoreHandoffGuard {
     fn drop(&mut self) {
-        if self.pushed {
-            let _ = HANDOFF_STACK.try_with(|stack| {
-                let _ = stack.borrow_mut().pop();
-            });
+        if let Some((previous, candidate)) = self.take_stores() {
+            // A failed candidate never gained write access. A stopped predecessor
+            // stays retired even if startup failed after a full cutover.
+            candidate.transition(WriterState::Pending, WriterState::Retired);
+            previous.transition(WriterState::Suspended, WriterState::Active);
         }
     }
 }
 
 #[must_use]
 pub fn enter_handoff(store: Option<Arc<StateStore>>) -> StateStoreHandoffGuard {
-    match store {
-        Some(store) => {
-            HANDOFF_STACK.with(|stack| stack.borrow_mut().push(store));
-            StateStoreHandoffGuard { pushed: true }
+    let stores = store.and_then(|previous| {
+        let candidate = Arc::new(StateStore {
+            directory: previous.directory.clone(),
+            profile_lock: Arc::clone(&previous.profile_lock),
+            writer: RwLock::new(WriterState::Pending),
+        });
+        // Drain old writes before the candidate loads either file. No lock is
+        // held across startup, which may need to join the old API runtime.
+        if !previous.transition(WriterState::Active, WriterState::Suspended) {
+            return None;
         }
-        None => StateStoreHandoffGuard { pushed: false },
-    }
+        HANDOFF_STACK.with(|stack| stack.borrow_mut().push(Arc::clone(&candidate)));
+        Some((previous, candidate))
+    });
+    StateStoreHandoffGuard { stores, _local: std::marker::PhantomData }
 }
 
-/// Reuses an in-flight handed-off [`StateStore`] for `plan` on the current thread
-/// when its canonical profile directory matches, or opens and locks a new store.
+/// Reuses the candidate generation's [`StateStore`] on the handoff thread when
+/// its canonical profile directory matches, or opens and locks a new store.
 ///
 /// # Errors
 /// Returns [`ConfiguredNetworkSpawnError`] if creating, validating, or locking
@@ -252,7 +319,8 @@ pub fn open(plan: &NativeStatePlan) -> Result<StateStore, ConfiguredNetworkSpawn
     })?;
     Ok(StateStore {
         directory,
-        _lock: file,
+        profile_lock: Arc::new(file),
+        writer: RwLock::new(WriterState::Active),
     })
 }
 
@@ -723,6 +791,42 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
     use weneed_routing_core::IpInterval;
+
+    #[test]
+    fn only_the_committed_generation_can_publish_selections() {
+        let mut nonce = [0; 8];
+        rand::fill(&mut nonce).expect("handoff fixture nonce");
+        let dir = std::env::temp_dir().join(format!("state-handoff-{}", hex_encode(&nonce)));
+        fs::create_dir(&dir).expect("create isolated profile");
+        let active = Arc::new(StateStore {
+            directory: dir.clone(),
+            profile_lock: Arc::new(File::create_new(dir.join("owner.lock")).expect("fixture lock")),
+            writer: RwLock::new(WriterState::Active),
+        });
+        let candidate = || HANDOFF_STACK.with(|stack| {
+            Arc::clone(stack.borrow().last().expect("pending candidate"))
+        });
+        let handoff = enter_handoff(Some(Arc::clone(&active)));
+        let failed = candidate();
+        assert!(active.begin_selection().is_err());
+        assert!(failed.begin_selection().is_err());
+        drop(handoff);
+        assert!(active.begin_selection().is_ok());
+        assert!(failed.begin_selection().is_err());
+        let handoff = enter_handoff(Some(Arc::clone(&active)));
+        let next = candidate();
+        handoff.commit();
+        assert!(active.begin_selection().is_err());
+        assert!(next.begin_selection().is_ok());
+        let cutover = enter_handoff(Some(Arc::clone(&next)));
+        next.retire_selections();
+        drop(cutover);
+        assert!(next.begin_selection().is_err(), "rollback revived a stopped writer");
+        assert!(HANDOFF_STACK.with(|stack| stack.borrow().is_empty()));
+        drop((active, failed, next));
+        fs::remove_file(dir.join("owner.lock")).expect("release fixture lock");
+        fs::remove_dir(dir).expect("remove profile");
+    }
 
     #[test]
     fn atomic_replacement_preserves_previous_value_and_cleans_failed_staging() {

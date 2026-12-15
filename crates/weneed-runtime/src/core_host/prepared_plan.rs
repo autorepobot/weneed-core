@@ -686,6 +686,8 @@ impl PreparedCorePlan {
         self.shared.set_api_addrs(&self.api_addrs);
         self.shared
             .install_api_bridge(Some(started.host_meta.api_bridge));
+        owned.state_store = started.host_meta.route_mode.attached_store();
+        self.shared.install_state_store(owned.state_store.clone());
         self.shared
             .install_route_mode(Some(started.host_meta.route_mode));
         owned.log_runtime = Some(started.log_runtime);
@@ -765,6 +767,8 @@ impl PreparedCorePlan {
         self.finalize_tun_bind_inventory();
         self.shared.set_api_addrs(&self.api_addrs);
         self.shared.install_api_bridge(Some(api_bridge));
+        owned.state_store = route_mode.attached_store();
+        self.shared.install_state_store(owned.state_store.clone());
         self.shared.install_route_mode(Some(route_mode));
         owned.log_runtime = Some(log_runtime);
         install_owner(&mut owned, tun_owner);

@@ -16,6 +16,42 @@ use super::http_wire::{ParsedHttpRequest, validate_loopback_host};
 use super::listener_io::{check_write_csrf_gate, evaluate_origin_and_cors};
 use super::*;
 
+#[tokio::test(flavor = "current_thread")]
+async fn selection_job_outlives_disconnected_waiter_without_blocking_api_thread() {
+    let state = test_state(false, Some("selection-test-only-0123"), &[]);
+    let bridge = Arc::clone(&state.bridge);
+    let inherited = {
+        let _scope = enter_reload_prepare_scope(None, Some(Arc::clone(&bridge)));
+        ApiControlBridge::new_inheriting(Arc::clone(&bridge.event_bus), bridge.handles())
+    };
+    let bound = Duration::from_secs(30);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let completion = Arc::clone(&finished);
+    let request = tokio::spawn(async move {
+        bridge.run_selection(move || {
+            started.send(std::thread::current().id()).expect("notify API thread");
+            blocked.recv_timeout(bound).expect("release selection job");
+            completion.store(true, std::sync::atomic::Ordering::Release);
+        }).await
+    });
+    let worker = tokio::time::timeout(bound, ready).await.expect("selection start deadline")
+        .expect("selection job started");
+    assert_ne!(worker, std::thread::current().id());
+    request.abort();
+    assert!(request.await.expect_err("waiter aborted").is_cancelled());
+    let next = inherited.run_selection(move || finished.load(std::sync::atomic::Ordering::Acquire));
+    tokio::pin!(next);
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(next.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    }).await;
+    release.send(()).expect("release first selection");
+    assert!(tokio::time::timeout(bound, next).await.expect("selection completion deadline")
+        .expect("second selection"));
+}
+
 fn test_state(read_only: bool, secret: Option<&str>, allow_origins: &[&str]) -> Arc<ApiEndpointState> {
     let origins_json: Vec<String> = allow_origins.iter().map(|o| format!("\"{o}\"")).collect();
     let secret_part = match secret {

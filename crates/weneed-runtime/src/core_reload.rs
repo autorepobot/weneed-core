@@ -335,7 +335,7 @@ impl CoreReloadHost {
         );
         self.clear_conflicting_draining_generations(candidate.bind_inventory());
 
-        let _handoff = enter_handoff(existing_state);
+        let state_handoff = enter_handoff(existing_state);
         let _fake_ip_handoff =
             crate::config_driven_dns::fake_ip::enter_handoff(active_ctrl.fake_ip_registry());
         let _api_handoff = if assessment.api_handoff_incompatible {
@@ -352,6 +352,7 @@ impl CoreReloadHost {
 
         let finish_reload_generation = |host: &mut Self, new_inst: &CoreInstance| {
             let new_gen = host.gen_state.commit_reload();
+            state_handoff.commit();
             prev_budgets.apply_limits(&new_inst.control().configured_limits());
             let new_bridge = new_inst.control().api_bridge();
             let new_accounts = new_bridge

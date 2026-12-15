@@ -119,6 +119,114 @@ fn make_config(
     )
 }
 
+fn selection_config(port: u16, state: &std::path::Path) -> serde_json::Value {
+    let mut config: serde_json::Value = serde_json::from_str(&make_config(port, state, 0))
+        .expect("reload fixture");
+    config["outbound"] = serde_json::json!([
+        {"tag":"a","protocol":"direct"},
+        {"tag":"b","protocol":"direct"},
+        {"tag":"sel","group":"selector","settings":{"members":["a","b"],"default":"a"}}
+    ]);
+    config["route"] = serde_json::json!({
+        "modes":["Rule", "Global"], "defaultMode":"Rule", "final":"sel"
+    });
+    config
+}
+
+#[test]
+fn selection_handoff_restores_failed_candidates_and_fences_retired_controls() {
+    let root = temp_dir("selection-handoff");
+    let state = root.join("state");
+    fs::create_dir(&state).expect("create profile root");
+    let prepare = |port| {
+        let config = selection_config(port, &state);
+        let plan = load_core_config_json_at(&config.to_string(), &root).expect("selection config");
+        let lifecycle = plan.lifecycle();
+        ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, PlatformNetwork::default(), test_policy())
+            .prepare().map(|prepared| (prepared, lifecycle))
+    };
+    let (first, lifecycle) = prepare(free_loopback_port()).expect("prepare first generation");
+    let mut host = CoreReloadHost::new(first.start().expect("start first generation"), lifecycle);
+    let old = host.active_control().expect("first control");
+    let blocker = crate::test_ports::reserve_v4_tcp().expect("block candidate listener");
+    let port = blocker.local_addr().expect("reserved address").port();
+    let failure = host.reload_with(CoreReloadOptions::default(), || prepare(port));
+    assert!(matches!(failure, Err(CoreReloadError::Start(_))), "{failure:?}");
+    assert_eq!(host.current_config_gen(), 1);
+    assert_eq!(old.select_outbound_group("sel", "b"), Ok(true));
+    assert_eq!(old.select_route_mode("global"), Ok(("Global".to_owned(), true)));
+    drop(blocker);
+    host.reload_with(CoreReloadOptions::default(), || prepare(port))
+        .expect("candidate adopts selections written after rollback");
+    let current = host.active_control().expect("second control");
+    assert_eq!(current.outbound_group_snapshots()[0].selected, "b");
+    assert_eq!(current.route_mode_snapshot().active_mode.as_deref(), Some("Global"));
+    let seq = current.event_bus().current_seq();
+    assert_eq!(old.select_outbound_group("sel", "a"), Err(crate::OutboundGroupSelectError::PersistenceFailed));
+    assert_eq!(old.select_route_mode("rule"), Err(crate::RouteModeSelectError::PersistenceFailed));
+    assert_eq!(current.event_bus().current_seq(), seq);
+    host.reload_with(CoreReloadOptions::default(), || prepare(port))
+        .expect("same-port handoff");
+    let newest = host.active_control().expect("third control");
+    assert_eq!(newest.outbound_group_snapshots()[0].selected, "b");
+    assert_eq!(newest.route_mode_snapshot().active_mode.as_deref(), Some("Global"));
+    assert_eq!(newest.select_outbound_group("sel", "a"), Ok(true));
+    assert_eq!(newest.select_route_mode("rule"), Ok(("Rule".to_owned(), true)));
+    let (control, result) = host.shutdown_and_take_control();
+    let report = result.expect("join host").expect("active generation");
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(newest.select_route_mode("global"), Err(crate::RouteModeSelectError::PersistenceFailed));
+    drop((control, newest, current, old));
+    fs::remove_dir_all(root).expect("remove handoff fixture");
+}
+
+#[test]
+fn selection_api_reports_failed_persistence_without_switching() {
+    let root = temp_dir("selection-api");
+    let state = root.join("state");
+    fs::create_dir(&state).expect("create profile root");
+    let api = crate::test_ports::reserve_v4_tcp().expect("reserve management port");
+    let port = api.local_addr().expect("API address").port();
+    let mut config = selection_config(free_loopback_port(), &state);
+    config["general"]["api"] = serde_json::json!({
+        "enabled": true, "secret": "selection-test-only-0123", "protocols": ["weneedHttp"],
+        "listen": {"address":"127.0.0.1", "port":port}
+    });
+    let plan = load_core_config_json_at(&config.to_string(), &root).expect("API selection config");
+    let prepared = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, PlatformNetwork::default(), test_policy())
+        .prepare().expect("prepare selection API");
+    drop(api);
+    let core = prepared.start().expect("start selection API");
+    let control = core.control();
+    let store = control.state_store().expect("selection store");
+    let put = |path: &str, body: &str| {
+        let req = format!(
+            "PUT /api/v1/{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer selection-test-only-0123\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        http_exchange(port, req.as_bytes()).0
+    };
+    for (path, file, initial, rejected) in [
+        ("groups/sel", "selected-groups.bin", r#"{"selected":"b"}"#, r#"{"selected":"a"}"#),
+        ("mode", "route-mode.txt", r#"{"mode":"global"}"#, r#"{"mode":"rule"}"#),
+    ] {
+        assert_eq!(put(path, initial), 200);
+        let target = store.directory().join(file);
+        let backup = target.with_extension("saved");
+        fs::rename(&target, &backup).expect("preserve initial value");
+        fs::create_dir(&target).expect("block state replacement");
+        assert_eq!(put(path, rejected), 500, "{path}");
+        fs::remove_dir(&target).expect("remove blocker");
+        fs::rename(backup, target).expect("restore initial value");
+    }
+    assert_eq!(control.outbound_group_snapshots()[0].selected, "b");
+    assert_eq!(control.route_mode_snapshot().active_mode.as_deref(), Some("Global"));
+    let report = core.shutdown().expect("join selection API");
+    assert!(report.is_clean(), "{report:?}");
+    drop((control, store));
+    fs::remove_dir_all(root).expect("remove API fixture");
+}
+
 #[test]
 fn reload_preserves_state_store_across_disjoint_and_same_ports_while_blocking_external_instance() {
     let dir = temp_dir("state");

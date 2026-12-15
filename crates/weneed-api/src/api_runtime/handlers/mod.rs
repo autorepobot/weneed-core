@@ -361,7 +361,7 @@ pub(super) async fn dispatch_request(
                         );
                     }
                 };
-                return handle_group_select(&state, &tag, &selected, true, cors_headers);
+                return handle_group_select(&state, &tag, &selected, true, cors_headers).await;
             }
             (Method::GET | Method::HEAD, "/api/v1/mode") => {
                 return DispatchOutcome::json(
@@ -388,7 +388,7 @@ pub(super) async fn dispatch_request(
                         );
                     }
                 };
-                return handle_mode_select(&state, &mode, true, cors_headers);
+                return handle_mode_select(&state, &mode, true, cors_headers).await;
             }
             (Method::GET | Method::HEAD, "/api/v1/rulesets") => {
                 return DispatchOutcome::json(
@@ -491,7 +491,7 @@ pub(super) async fn dispatch_request(
                     }
                 };
                 if let Some(mode) = mode_opt {
-                    return handle_mode_select(&state, &mode, false, cors_headers);
+                    return handle_mode_select(&state, &mode, false, cors_headers).await;
                 }
                 return DispatchOutcome::Immediate(ImmediateResponse {
                     status: StatusCode::NO_CONTENT,
@@ -551,7 +551,7 @@ pub(super) async fn dispatch_request(
                         );
                     }
                 };
-                return handle_group_select(&state, &group_name, &selected, false, cors_headers);
+                return handle_group_select(&state, &group_name, &selected, false, cors_headers).await;
             }
             (Method::GET | Method::HEAD, "/connections") => {
                 return DispatchOutcome::json(
@@ -954,7 +954,7 @@ fn parse_events_resume(req: &ParsedHttpRequest) -> Option<(Option<String>, u64)>
     None
 }
 
-pub(super) fn handle_group_select(
+pub(super) async fn handle_group_select(
     state: &ApiEndpointState,
     group_tag: &str,
     member_tag: &str,
@@ -969,7 +969,14 @@ pub(super) fn handle_group_select(
             cors_headers,
         );
     };
-    match groups.select_member(group_tag, member_tag) {
+    let group = group_tag.to_owned();
+    let member = member_tag.to_owned();
+    let result = state.bridge.run_selection(move || groups.select_member(&group, &member)).await;
+    let result = match result {
+        Ok(result) => result,
+        Err(message) => return DispatchOutcome::json_err(StatusCode::INTERNAL_SERVER_ERROR, message, cors_headers),
+    };
+    match result {
         Ok(changed) => {
             if weneed_shape {
                 let mut body = String::from("{\"ok\":true,\"group\":");
@@ -999,7 +1006,7 @@ pub(super) fn handle_group_select(
     }
 }
 
-pub(super) fn handle_mode_select(
+pub(super) async fn handle_mode_select(
     state: &ApiEndpointState,
     mode: &str,
     weneed_shape: bool,
@@ -1013,7 +1020,13 @@ pub(super) fn handle_mode_select(
             cors_headers,
         );
     };
-    match route_mode.select(mode) {
+    let candidate = mode.to_owned();
+    let result = state.bridge.run_selection(move || route_mode.select(&candidate)).await;
+    let result = match result {
+        Ok(result) => result,
+        Err(message) => return DispatchOutcome::json_err(StatusCode::INTERNAL_SERVER_ERROR, message, cors_headers),
+    };
+    match result {
         Ok((canonical, changed)) => {
             if weneed_shape {
                 let mut body = String::from("{\"ok\":true,\"mode\":");
