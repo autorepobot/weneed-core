@@ -42,16 +42,14 @@ impl RouteModeController {
     }
 
     pub(crate) fn attach_state_store(&self, store: Arc<StateStore>) {
+        let mut attached = self.state_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.store_mode
             && let Some(mode_state) = &self.state
             && let Some(saved) = load_saved_mode(store.directory())
         {
             let _ = mode_state.select_by_name(&saved);
         }
-        *self
-            .state_store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+        *attached = Some(store);
     }
 
     /// Select a declared mode (ASCII case-insensitive), returning `(canonical_name, changed)`.
@@ -63,27 +61,28 @@ impl RouteModeController {
         let Some(mode_state) = &self.state else {
             return Err(RouteModeSelectError::NotConfigured);
         };
-        let Some((index, changed)) = mode_state.select_by_name(candidate) else {
+        let Some(index) = mode_state.find_index(candidate) else {
             return Err(RouteModeSelectError::UnknownMode);
         };
         let Some(canonical) = mode_state.modes().get(index).map(ToString::to_string) else {
             return Err(RouteModeSelectError::UnknownMode);
         };
-        if self.store_mode {
-            let maybe_store = self
-                .state_store
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(store) = maybe_store {
-                write_atomic_file(
-                    &store.directory().join(ROUTE_MODE_FILE),
-                    canonical.as_bytes(),
-                    true,
-                )
-                .map_err(|_| RouteModeSelectError::PersistenceFailed)?;
+        // Serialize restoration, persistence and event order without blocking mode readers.
+        let attached = self.state_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.store_mode && let Some(store) = attached.as_ref() {
+            if canonical.len() > MAX_MODE_FILE_BYTES {
+                return Err(RouteModeSelectError::PersistenceFailed);
             }
+            write_atomic_file(
+                &store.directory().join(ROUTE_MODE_FILE),
+                canonical.as_bytes(),
+                true,
+            )
+            .map_err(|_| RouteModeSelectError::PersistenceFailed)?;
         }
+        // The declaration list is immutable, so the canonical name remains valid.
+        let (_, changed) = mode_state.select_by_name(&canonical)
+            .ok_or(RouteModeSelectError::UnknownMode)?;
         let bus = self
             .event_bus
             .lock()
@@ -92,6 +91,7 @@ impl RouteModeController {
         if let Some(bus) = bus {
             bus.publish_mode_change(&canonical, changed);
         }
+        drop(attached);
         Ok((canonical, changed))
     }
 
@@ -189,6 +189,21 @@ mod tests {
         assert_eq!(ctrl1.select("GLOBAL"), Ok(("Global".to_owned(), false)));
         assert_eq!(ctrl1.select("missing"), Err(RouteModeSelectError::UnknownMode));
 
+        let bus = Arc::new(crate::EventBus::new());
+        ctrl1.set_event_bus(Arc::clone(&bus));
+        let seq = bus.current_seq();
+        let file = store.directory().join(ROUTE_MODE_FILE);
+        let saved = store.directory().join("saved-mode");
+        fs::rename(&file, &saved).expect("preserve committed route mode");
+        fs::create_dir(&file).expect("block mode file replacement");
+        assert_eq!(ctrl1.select("rule"), Err(RouteModeSelectError::PersistenceFailed));
+        assert_eq!(ctrl1.snapshot().active_mode.as_deref(), Some("Global"));
+        assert_eq!(bus.current_seq(), seq);
+        fs::remove_dir(&file).expect("unblock mode file replacement");
+        fs::rename(saved, &file).expect("restore mode file");
+        assert_concurrent_modes(&ctrl1, &store, &bus);
+        ctrl1.select("global").expect("restore canonical mode");
+
         // Fresh generation with same modes restores persisted "Global".
         let cfg2 = load_core_config_json_at(&make_cfg(&["Rule", "Global", "Direct"], "rule").to_string(), &temp_root).unwrap();
         let ctrl2 = RouteModeController::from_config(&cfg2);
@@ -201,7 +216,33 @@ mod tests {
         ctrl3.attach_state_store(Arc::clone(&store));
         assert_eq!(ctrl3.snapshot().active_mode.as_deref(), Some("Direct"));
 
-        drop(store);
-        let _ = fs::remove_dir_all(&temp_root);
+        drop((ctrl1, ctrl2, ctrl3, store));
+        fs::remove_dir_all(&temp_root).expect("remove route mode fixture");
+    }
+
+    fn assert_concurrent_modes(ctrl: &RouteModeController, store: &StateStore, bus: &Arc<crate::EventBus>) {
+        let mut events = bus.subscribe(None);
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for mode in ["rule", "GLOBAL", "direct"] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    ctrl.select(mode).expect("concurrent mode selection");
+                });
+            }
+        });
+        let mut previous = "Global".to_owned();
+        for _ in 0..3 {
+            let Some(crate::EventDelivery::Event(record)) = events.try_next() else {
+                panic!("missing route mode event");
+            };
+            let data: serde_json::Value = serde_json::from_str(&record.data_json).expect("mode event");
+            let mode = data["mode"].as_str().expect("canonical mode");
+            assert_eq!(data["changed"], previous != mode);
+            previous = mode.to_owned();
+        }
+        assert_eq!(ctrl.snapshot().active_mode, Some(previous.clone()));
+        assert_eq!(load_saved_mode(store.directory()), Some(previous));
     }
 }
