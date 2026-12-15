@@ -1917,6 +1917,10 @@ fn execute_core_reload(
 }
 
 #[cfg(test)]
+#[path = "weneed_core/reload_command_tests.rs"]
+mod reload_command_tests;
+
+#[cfg(test)]
 mod cli_signal_reload_tests {
     use super::*;
 
