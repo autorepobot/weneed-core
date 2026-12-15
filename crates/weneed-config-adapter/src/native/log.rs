@@ -507,14 +507,12 @@ fn parse_file_output_target(
 ) -> Result<NativeLogOutputTarget, ConfigError> {
     let file_path_field = obj.field_path("path");
     let raw_path = required_string(obj, "path")?;
-    if raw_path.is_empty()
-        || raw_path.contains('\0')
-        || raw_path == "."
-        || raw_path == ".."
-        || raw_path.ends_with('/')
-        || raw_path.ends_with("/.")
-        || (cfg!(windows) && (raw_path.ends_with('\\') || raw_path.ends_with("\\.")))
-    {
+    // Check the original suffix before normalization can turn a directory into a file name.
+    let leaf = raw_path
+        .rsplit(std::path::is_separator)
+        .next()
+        .unwrap_or_default();
+    if raw_path.contains('\0') || matches!(leaf, "" | "." | "..") {
         return Err(invalid(
             &file_path_field,
             "log file path must be a non-empty file path",
@@ -630,10 +628,9 @@ fn resolve_log_path(
         input
     };
     let normalized = normalize_lexical(&combined);
-    let Some(file_name) = normalized.file_name().filter(|n| !n.is_empty()) else {
+    if normalized.file_name().is_none_or(std::ffi::OsStr::is_empty) {
         return Err(invalid(field_path, "log file path must end with a file name"));
-    };
-    let _ = file_name;
+    }
 
     let canonical = best_effort_canonicalize(&normalized);
     #[cfg(any(windows, target_os = "macos"))]
@@ -667,4 +664,68 @@ fn best_effort_canonicalize(path: &Path) -> PathBuf {
         cur = parent;
     }
     path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ConfigError, JsonObject, NativeLogFormat, NativeLogOutputTarget, parse_file_output_target,
+    };
+    use std::ffi::OsStr;
+
+    fn parse_file(raw: &str) -> Result<NativeLogOutputTarget, ConfigError> {
+        let mut output = JsonObject::from_value(
+            serde_json::json!({ "path": raw }),
+            "$.general.log.runtime.outputs[0]".to_owned(),
+        )?;
+        parse_file_output_target(&mut output, None, NativeLogFormat::Text, None)
+    }
+
+    fn reject(raw: &str) {
+        let Err(error) = parse_file(raw) else {
+            panic!("unexpectedly accepted log path {raw:?}");
+        };
+        assert_eq!(error.path(), "$.general.log.runtime.outputs[0].path", "{raw:?}");
+    }
+
+    fn accept(raw: &str, name: &str) {
+        let target = parse_file(raw).expect("valid log file path");
+        let NativeLogOutputTarget::File { path, .. } = target else {
+            panic!("expected a file output for {raw:?}");
+        };
+        assert_eq!(path.file_name(), Some(OsStr::new(name)), "{raw:?}");
+    }
+
+    #[test]
+    fn log_file_requires_a_name_before_normalization() {
+        for raw in [
+            "", ".", "..", "bad\0file", "logs/", "logs//", "logs/.", "logs/..",
+            "logs/sub/..", "logs/sub//..", "logs/../.", "/tmp/logs/..",
+        ] {
+            reject(raw);
+        }
+        accept("logs/../out/app.log", "app.log");
+        accept("logs/./.hidden", ".hidden");
+        accept("logs/foo..log", "foo..log");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn log_file_rejects_windows_directory_suffixes_and_roots() {
+        for raw in [
+            r"logs\", r"logs\.", r"logs\..", r"logs/sub\..", r"logs\sub/..",
+            "C:", "C:.", "C:..", r"C:\", r"\\server\share", r"\\server\share\",
+        ] {
+            reject(raw);
+        }
+        accept(r"logs\..\out/app.log", "app.log");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_file_preserves_unix_backslashes_and_trailing_dots() {
+        for name in [r"logs\", r"logs\.", r"logs\..", "foo.."] {
+            accept(&format!("a/b/{name}"), name);
+        }
+    }
 }
