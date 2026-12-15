@@ -331,23 +331,23 @@ def parse_webpki_roots(lib_rs_path: Path) -> dict[str, dict[str, object]]:
 
 
 def strip_textproto_comments(text: str) -> str:
-    """Strip `#` comments outside double-quoted strings while preserving newlines."""
+    """Strip `#` comments outside single- or double-quoted strings while preserving LF newlines."""
     out_lines: list[str] = []
     for line in text.split("\n"):
-        in_str = False
+        quote: str | None = None
         escaped = False
         cut = len(line)
         for idx, ch in enumerate(line):
-            if in_str:
+            if quote is not None:
                 if escaped:
                     escaped = False
                 elif ch == "\\":
                     escaped = True
-                elif ch == '"':
-                    in_str = False
+                elif ch == quote:
+                    quote = None
             else:
-                if ch == '"':
-                    in_str = True
+                if ch in ('"', "'"):
+                    quote = ch
                 elif ch == "#":
                     cut = idx
                     break
@@ -394,11 +394,272 @@ def validate_x509_der_outer(der: bytes) -> None:
 
 
 TEXTPROTO_WHITESPACE = " \t\n\r\v\f"
-VERSION_MAJOR_RE = re.compile(
-    r"(-[ \t\n\r\v\f]*)?"
+TEXTPROTO_IDENT_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
+TEXTPROTO_INT_RE = re.compile(
     r"(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)"
-    r"(?=[ \t\n\r\v\f;,]|\Z)"
 )
+TEXTPROTO_SCALAR_DELIMS = set(TEXTPROTO_WHITESPACE) | {"#", ",", ";", "}", ">", "]"}
+
+_TEXTPROTO_SIMPLE_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "?": "?",
+    "'": "'",
+    '"': '"',
+}
+
+
+class _TextprotoMessage:
+    """Structured Protobuf text-format message storing ordered (field, value) pairs."""
+
+    __slots__ = ("fields",)
+
+    def __init__(self, fields: list[tuple[str, object]]) -> None:
+        self.fields = fields
+
+
+class _TextprotoScalar:
+    """Unquoted Protobuf text-format scalar token (number, bool, enum identifier)."""
+
+    __slots__ = ("raw",)
+
+    def __init__(self, raw: str) -> None:
+        self.raw = raw
+
+
+class _TextprotoParser:
+    """Spec-compliant recursive-descent parser for Protobuf Text Format."""
+
+    def __init__(self, text: str) -> None:
+        self.src = text
+        self.n = len(text)
+        self.i = 0
+
+    def _skip_ws_and_comments(self) -> None:
+        while self.i < self.n:
+            ch = self.src[self.i]
+            if ch in TEXTPROTO_WHITESPACE:
+                self.i += 1
+            elif ch == "#":
+                nl = self.src.find("\n", self.i + 1)
+                self.i = self.n if nl == -1 else nl + 1
+            else:
+                break
+
+    def _parse_single_string_literal(self) -> str:
+        quote = self.src[self.i]
+        self.i += 1
+        out: list[str] = []
+        while self.i < self.n:
+            ch = self.src[self.i]
+            if ch == quote:
+                self.i += 1
+                return "".join(out)
+            if ch == "\n":
+                raise ValueError(f"unterminated string literal at offset {self.i}")
+            if ch != "\\":
+                out.append(ch)
+                self.i += 1
+                continue
+            self.i += 1
+            if self.i >= self.n:
+                raise ValueError(f"dangling escape in string literal at offset {self.i}")
+            esc = self.src[self.i]
+            if esc in _TEXTPROTO_SIMPLE_ESCAPES:
+                out.append(_TEXTPROTO_SIMPLE_ESCAPES[esc])
+                self.i += 1
+            elif esc in "01234567":
+                end = min(self.i + 3, self.n)
+                oct_digits = []
+                while self.i < end and self.src[self.i] in "01234567":
+                    oct_digits.append(self.src[self.i])
+                    self.i += 1
+                out.append(chr(int("".join(oct_digits), 8)))
+            elif esc in ("x", "X"):
+                self.i += 1
+                hex_digits = []
+                while (
+                    self.i < self.n
+                    and len(hex_digits) < 2
+                    and self.src[self.i] in "0123456789abcdefABCDEF"
+                ):
+                    hex_digits.append(self.src[self.i])
+                    self.i += 1
+                if not hex_digits:
+                    raise ValueError(f"invalid hex escape at offset {self.i}")
+                out.append(chr(int("".join(hex_digits), 16)))
+            elif esc == "u":
+                hex_str = self.src[self.i + 1 : self.i + 5]
+                if len(hex_str) != 4 or not all(
+                    c in "0123456789abcdefABCDEF" for c in hex_str
+                ):
+                    raise ValueError(f"invalid \\u escape at offset {self.i}")
+                out.append(chr(int(hex_str, 16)))
+                self.i += 5
+            elif esc == "U":
+                hex_str = self.src[self.i + 1 : self.i + 9]
+                if len(hex_str) != 8 or not all(
+                    c in "0123456789abcdefABCDEF" for c in hex_str
+                ):
+                    raise ValueError(f"invalid \\U escape at offset {self.i}")
+                out.append(chr(int(hex_str, 16)))
+                self.i += 9
+            else:
+                raise ValueError(f"unsupported string escape \\{esc!r} at offset {self.i}")
+        raise ValueError("unterminated string literal at EOF")
+
+    def _parse_string(self) -> str:
+        parts = [self._parse_single_string_literal()]
+        while True:
+            self._skip_ws_and_comments()
+            if self.i < self.n and self.src[self.i] in ('"', "'"):
+                parts.append(self._parse_single_string_literal())
+            else:
+                break
+        return "".join(parts)
+
+    def _parse_scalar(self) -> _TextprotoScalar:
+        start = self.i
+        prefix = ""
+        if self.src[self.i] == "-":
+            self.i += 1
+            self._skip_ws_and_comments()
+            if self.i >= self.n or self.src[self.i] in TEXTPROTO_SCALAR_DELIMS:
+                raise ValueError(f"unexpected '-' without value at offset {start}")
+            prefix = "-"
+        tok_start = self.i
+        while self.i < self.n and self.src[self.i] not in TEXTPROTO_SCALAR_DELIMS:
+            if self.src[self.i] in ('"', "'", "{", "<", "[", ":"):
+                raise ValueError(
+                    f"unexpected character {self.src[self.i]!r} in scalar at offset {self.i}"
+                )
+            self.i += 1
+        token = self.src[tok_start : self.i]
+        if not token:
+            raise ValueError(f"empty scalar token at offset {start}")
+        return _TextprotoScalar(prefix + token)
+
+    def _parse_message_body(self, closing: str | None) -> _TextprotoMessage:
+        fields: list[tuple[str, object]] = []
+        while True:
+            self._skip_ws_and_comments()
+            if self.i >= self.n:
+                if closing is not None:
+                    raise ValueError("unterminated block in root_store.textproto")
+                return _TextprotoMessage(fields)
+            if closing is not None and self.src[self.i] == closing:
+                self.i += 1
+                return _TextprotoMessage(fields)
+
+            m = TEXTPROTO_IDENT_RE.match(self.src, self.i)
+            if not m:
+                raise ValueError(
+                    f"unexpected token in textproto at offset {self.i}: {self.src[self.i : self.i + 40]!r}"
+                )
+            key = m.group(0)
+            self.i = m.end()
+            self._skip_ws_and_comments()
+
+            if self.i < self.n and self.src[self.i] == ":":
+                self.i += 1
+                self._skip_ws_and_comments()
+                if self.i >= self.n:
+                    raise ValueError(f"missing value after {key!r} at offset {self.i}")
+                ch = self.src[self.i]
+                if ch == "[":
+                    values = self._parse_list()
+                    for item in values:
+                        fields.append((key, item))
+                else:
+                    fields.append((key, self._parse_value()))
+            elif self.i < self.n and self.src[self.i] in ("{", "<"):
+                fields.append((key, self._parse_message()))
+            else:
+                raise ValueError(f"expected ':' or message block after {key!r} at offset {self.i}")
+
+            self._skip_ws_and_comments()
+            if self.i < self.n and self.src[self.i] in (",", ";"):
+                self.i += 1
+
+    def _parse_message(self) -> _TextprotoMessage:
+        opener = self.src[self.i]
+        closing = "}" if opener == "{" else ">"
+        self.i += 1
+        return self._parse_message_body(closing)
+
+    def _parse_list(self) -> list[object]:
+        self.i += 1  # consume '['
+        items: list[object] = []
+        while True:
+            self._skip_ws_and_comments()
+            if self.i >= self.n:
+                raise ValueError("unterminated list in root_store.textproto")
+            if self.src[self.i] == "]":
+                self.i += 1
+                return items
+            items.append(self._parse_value())
+            self._skip_ws_and_comments()
+            if self.i >= self.n:
+                raise ValueError("unterminated list in root_store.textproto")
+            if self.src[self.i] == ",":
+                self.i += 1
+                continue
+            if self.src[self.i] == "]":
+                self.i += 1
+                return items
+            raise ValueError(
+                f"expected ',' or ']' in list at offset {self.i}: {self.src[self.i : self.i + 20]!r}"
+            )
+
+    def _parse_value(self) -> object:
+        ch = self.src[self.i]
+        if ch in ("{", "<"):
+            return self._parse_message()
+        if ch in ('"', "'"):
+            return self._parse_string()
+        return self._parse_scalar()
+
+    def parse_root(self) -> _TextprotoMessage:
+        return self._parse_message_body(None)
+
+
+def _parse_textproto_int64_nonneg(value: object, field_name: str) -> int:
+    if not isinstance(value, _TextprotoScalar):
+        raise ValueError(f"invalid {field_name}: expected integer scalar")
+    raw = value.raw
+    negative = raw.startswith("-")
+    digits = raw[1:] if negative else raw
+    m = TEXTPROTO_INT_RE.fullmatch(digits)
+    if m is None:
+        raise ValueError(f"invalid {field_name}: {raw!r}")
+    base = (
+        16 if digits.startswith(("0x", "0X"))
+        else 8 if digits.startswith("0")
+        else 10
+    )
+    parsed = int(digits, base)
+    if negative:
+        parsed = -parsed
+    # Chromium uses int64; the generated Rust constant is u64.
+    if not 0 <= parsed < (1 << 63):
+        raise ValueError(f"{field_name} must be between 0 and 2^63 - 1")
+    return parsed
+
+
+def _parse_textproto_bool(value: object, field_name: str) -> bool:
+    if not isinstance(value, _TextprotoScalar):
+        raise ValueError(f"invalid boolean field {field_name}: expected scalar")
+    if value.raw in ("true", "True", "t", "1"):
+        return True
+    if value.raw in ("false", "False", "f", "0"):
+        return False
+    raise ValueError(f"invalid boolean literal for {field_name}: {value.raw!r}")
 
 
 def parse_chrome_root_store(
@@ -415,7 +676,7 @@ def parse_chrome_root_store(
     - Any `trust_anchors` entry explicitly marked `tls_trust_anchor: false`,
       `distrusted: true`, `removed: true`, or `test_only: true` is excluded.
     """
-    raw_lines = textproto.splitlines()
+    raw_lines = textproto.split("\n")
     # Map sha256_hex -> preceding comment line for readable diagnostics
     comment_hints: dict[str, str] = {}
     recent_comments: list[str] = []
@@ -426,114 +687,57 @@ def parse_chrome_root_store(
             if text_c and not text_c.startswith("http") and not text_c.startswith("Constraint date"):
                 recent_comments.append(text_c)
         elif "sha256_hex" in stripped:
-            hm = re.search(r'sha256_hex\s*:\s*"([0-9a-fA-F]{64})"', stripped)
+            hm = re.search(r'sha256_hex\s*:\s*["\']([0-9a-fA-F]{64})["\']', stripped)
             if hm and recent_comments:
                 comment_hints[hm.group(1).lower()] = recent_comments[-1]
             recent_comments.clear()
-        elif stripped == "}":
+        elif stripped in ("}", ">", "};", ">,"):
             recent_comments.clear()
 
-    src = strip_textproto_comments(textproto)
-    i = 0
-    n = len(src)
+    root = _TextprotoParser(textproto).parse_root()
     version_major: int | None = None
     active_anchors: dict[str, tuple[bytes, str]] = {}
 
-    while i < n:
-        while i < n and src[i] in TEXTPROTO_WHITESPACE:
-            i += 1
-        if i >= n:
-            break
-        m = re.match(r"([a-zA-Z0-9_]+)[ \t\n\r\v\f]*", src[i:])
-        if not m:
-            raise ValueError(f"unexpected token in textproto at offset {i}: {src[i:i+40]!r}")
-        key = m.group(1)
-        i += m.end()
-        if key == "version_major" and (i == n or src[i] != ":"):
-            raise ValueError(f"expected ':' after version_major at offset {i}")
-        if i < n and src[i] == ":":
-            i += 1
-            if key == "version_major":
-                if version_major is not None:
-                    raise ValueError("duplicate version_major in root_store.textproto")
-                while i < n and src[i] in TEXTPROTO_WHITESPACE:
-                    i += 1
-                version = VERSION_MAJOR_RE.match(src, i)
-                if version is None:
-                    raise ValueError(f"invalid version_major at offset {i}")
-                digits = version[2]
-                base = (
-                    16 if digits.startswith(("0x", "0X"))
-                    else 8 if digits.startswith("0")
-                    else 10
-                )
-                value = int(digits, base)
-                if version[1]:
-                    value = -value
-                # Chromium uses int64; the generated Rust constant is u64.
-                if not 0 <= value < (1 << 63):
-                    raise ValueError("version_major must be between 0 and 2^63 - 1")
-                version_major = value
-                i = version.end()
-                while i < n and src[i] in TEXTPROTO_WHITESPACE:
-                    i += 1
-                if i < n and src[i] in ",;":
-                    i += 1
-                continue
-            while i < n and src[i] in (" ", "\t"):
-                i += 1
-            if i < n and src[i] != "{":
-                nl = src.find("\n", i)
-                i = n if nl == -1 else nl + 1
-                continue
-        if i < n and src[i] == "{":
-            depth = 1
-            start = i + 1
-            i += 1
-            in_str = False
-            escaped = False
-            while i < n and depth > 0:
-                ch = src[i]
-                if in_str:
-                    if escaped:
-                        escaped = False
-                    elif ch == "\\":
-                        escaped = True
-                    elif ch == '"':
-                        in_str = False
-                else:
-                    if ch == '"':
-                        in_str = True
-                    elif ch == "{":
-                        depth += 1
-                    elif ch == "}":
-                        depth -= 1
-                i += 1
-            if depth != 0:
-                raise ValueError("unterminated block in root_store.textproto")
-            body = src[start : i - 1]
-            if key != "trust_anchors":
-                continue
+    for key, value in root.fields:
+        if key == "version_major":
+            if version_major is not None:
+                raise ValueError("duplicate version_major in root_store.textproto")
+            version_major = _parse_textproto_int64_nonneg(value, "version_major")
+            continue
+        if key != "trust_anchors":
+            continue
+        if not isinstance(value, _TextprotoMessage):
+            raise ValueError("trust_anchors entry must be a message block")
 
-            # Exclude explicitly non-TLS, distrusted, removed, or test-only anchors.
-            if re.search(r"\btls_trust_anchor\s*:\s*false\b", body):
-                continue
-            if re.search(r"\b(distrusted|removed|test_only)\s*:\s*true\b", body):
-                continue
+        excluded = False
+        sha256_hex: str | None = None
+        for field_name, field_value in value.fields:
+            if field_name == "tls_trust_anchor":
+                if not _parse_textproto_bool(field_value, field_name):
+                    excluded = True
+            elif field_name in ("distrusted", "removed", "test_only"):
+                if _parse_textproto_bool(field_value, field_name):
+                    excluded = True
+            elif field_name == "sha256_hex":
+                if not isinstance(field_value, str) or not re.fullmatch(
+                    r"[0-9a-fA-F]{64}", field_value
+                ):
+                    raise ValueError(
+                        f"trust_anchors block has invalid sha256_hex: {field_value!r}"
+                    )
+                sha256_hex = field_value.lower()
 
-            sha_match = re.search(r'\bsha256_hex\s*:\s*"([0-9a-fA-F]{64})"', body)
-            if not sha_match:
-                raise ValueError(f"trust_anchors block missing sha256_hex: {body[:120]!r}")
-            sha256_hex = sha_match.group(1).lower()
-            if sha256_hex not in certs_map:
-                raise KeyError(
-                    f"Chrome Root Store anchor {sha256_hex} missing from certs bundle"
-                )
-            der, subj_hint = certs_map[sha256_hex]
-            label = subj_hint or comment_hints.get(sha256_hex, sha256_hex)
-            active_anchors[sha256_hex] = (der, label)
-        else:
-            raise ValueError(f"unexpected syntax after {key!r} at offset {i}")
+        if excluded:
+            continue
+        if sha256_hex is None:
+            raise ValueError("trust_anchors block missing sha256_hex")
+        if sha256_hex not in certs_map:
+            raise KeyError(
+                f"Chrome Root Store anchor {sha256_hex} missing from certs bundle"
+            )
+        der, subj_hint = certs_map[sha256_hex]
+        label = subj_hint or comment_hints.get(sha256_hex, sha256_hex)
+        active_anchors[sha256_hex] = (der, label)
 
     if version_major is None:
         raise ValueError("version_major missing from root_store.textproto")
@@ -810,9 +1014,101 @@ def render_chrome_roots_rs(
     return "\n".join(lines)
 
 
+def run_self_test() -> None:
+    """Verify textproto parsing and Chrome Root Store exclusion semantics."""
+    h1 = "a" * 64
+    h2 = "b" * 64
+    certs = {
+        h1: (b"\x30\x02\x00\x00", "CN=Anchor One"),
+        h2: (b"\x30\x02\x00\x01", "CN=Anchor Two"),
+    }
+
+    # Positive: hex/octal/zero/-0/CRLF/comments with VT/FF/CR/semicolons/newlines/lists/angle brackets/single quotes/concat.
+    assert parse_chrome_root_store(
+        f'version_major: 0x10; trust_anchors {{ sha256_hex: "{h1}" }};', certs
+    )[0] == 16
+    assert parse_chrome_root_store(
+        f'version_major: 010\ntrust_anchors:\n{{ sha256_hex: "{h1}" }}', certs
+    )[0] == 8
+    assert parse_chrome_root_store(
+        f'version_major: -0\r\ntrust_anchors < sha256_hex: \'{h1[:32]}\' "{h1[32:]}" >,\r\n',
+        certs,
+    )[0] == 0
+    assert parse_chrome_root_store(
+        f'# comment\x0bversion_major: 999\x0c\r\nother_scalar: 1; version_major: 99\n'
+        f'trust_anchors: [{{ note: \'a # }} > b\' sha256_hex: "{h1}" }}]',
+        certs,
+    )[0] == 99
+
+    # Positive: nested submessage `removed: true` must NOT exclude parent anchor; bool aliases DO exclude.
+    ver, anchors = parse_chrome_root_store(
+        f"""
+        version_major: 42
+        trust_anchors {{
+          sha256_hex: "{h1}"
+          ev_policy_oids: ["1.2.3", "4.5.6"]
+          constraints {{
+            removed: true
+            sct_not_after_sec: 12345
+          }}
+        }}
+        trust_anchors {{
+          sha256_hex: "{h2}"
+          tls_trust_anchor: False
+        }}
+        trust_anchors {{
+          sha256_hex: "{h2}"
+          distrusted: 1
+        }}
+        trust_anchors {{
+          sha256_hex: "{h2}"
+          removed: t
+        }}
+        trust_anchors {{
+          sha256_hex: "{h2}"
+          test_only: True
+        }}
+        additional_certs {{
+          sha256_hex: "{h2}"
+        }}
+        """,
+        certs,
+    )
+    assert ver == 42 and list(anchors.keys()) == [h1], (ver, anchors)
+
+    # Positive: strip_textproto_comments preserves `#` inside both single and double quotes.
+    assert strip_textproto_comments("a: 'x # y' # tail\nb: \"p # q\" # tail2") == (
+        "a: 'x # y' \nb: \"p # q\" "
+    )
+
+    # Negative: invalid version_major, duplicates, missing colon, bad bool, invalid octal/sign/overflow.
+    for bad in [
+        f'version_major: -1\ntrust_anchors {{ sha256_hex: "{h1}" }}',
+        f'version_major: {1 << 63}\ntrust_anchors {{ sha256_hex: "{h1}" }}',
+        f'version_major: +5\ntrust_anchors {{ sha256_hex: "{h1}" }}',
+        f'version_major: 08\ntrust_anchors {{ sha256_hex: "{h1}" }}',
+        f'version_major: 1_000\ntrust_anchors {{ sha256_hex: "{h1}" }}',
+        f'version_major {{ }}\ntrust_anchors {{ sha256_hex: "{h1}" }}',
+        f'version_major: 1\nversion_major: 2\ntrust_anchors {{ sha256_hex: "{h1}" }}',
+        f'version_major: 1\ntrust_anchors {{ sha256_hex: "{h1}" distrusted: maybe }}',
+        f'version_major: 1\ntrust_anchors {{ sha256_hex: "{h1}"',
+    ]:
+        try:
+            parse_chrome_root_store(bad, certs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for invalid textproto: {bad!r}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Sync chrome_roots.rs against the official Chromium Root Store."
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in textproto parser self-tests and exit.",
     )
     parser.add_argument(
         "--repo-root",
@@ -874,6 +1170,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Verify output file is in exact sync; exit 0 on match, non-zero on drift.",
     )
     args = parser.parse_args(argv)
+    if args.self_test:
+        run_self_test()
+        print("SELF-TEST PASSED: tools/sync_chrome_roots.py")
+        return 0
 
     repo_root = args.repo_root.resolve()
     output_path = (
