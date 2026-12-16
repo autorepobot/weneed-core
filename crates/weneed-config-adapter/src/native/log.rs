@@ -226,6 +226,8 @@ struct FileWriterSignature {
     rotation: Option<NativeLogRotationPlan>,
 }
 
+type FileWriters = HashMap<String, (FileWriterSignature, PathBuf, String)>;
+
 pub(super) fn parse(
     general: &mut JsonObject,
     directory: Option<&Path>,
@@ -234,7 +236,7 @@ pub(super) fn parse(
     let Some(mut obj) = take_object(general, "log")? else {
         return Ok(NativeLogPlan::default());
     };
-    let mut file_signatures: HashMap<String, FileWriterSignature> = HashMap::new();
+    let mut file_signatures = FileWriters::new();
 
     let runtime = if let Some(rt_obj) = take_object(&mut obj, "runtime")? {
         parse_runtime(rt_obj, directory, &mut file_signatures, warnings)?
@@ -255,6 +257,7 @@ pub(super) fn parse(
     };
 
     obj.finish()?;
+    validate_rotation_paths(&file_signatures)?;
     Ok(NativeLogPlan {
         runtime,
         access,
@@ -262,10 +265,55 @@ pub(super) fn parse(
     })
 }
 
+fn validate_rotation_paths(writers: &FileWriters) -> Result<(), ConfigError> {
+    let entry_key = |path: &Path| {
+        let parent = best_effort_canonicalize(path.parent().unwrap_or_else(|| Path::new("")));
+        log_path_key(&parent.join(path.file_name().unwrap_or_default()))
+    };
+    let archives: HashMap<_, _> = writers
+        .values()
+        .filter_map(|(sig, path, _)| {
+            // Rotation also cleans up maxFiles through maxFiles + 4.
+            sig.rotation
+                .map(|r| (entry_key(path), r.max_files.get().saturating_add(4)))
+        })
+        .collect();
+    if archives.is_empty() {
+        return Ok(());
+    }
+    for (key, (_, path, field)) in writers {
+        // A normal new file is fine; an unresolved link is not safe to classify.
+        if path
+            .ancestors()
+            .find(|p| p.symlink_metadata().is_ok())
+            .is_some_and(|p| p.is_symlink() && p.canonicalize().is_err())
+        {
+            return Err(invalid(
+                field,
+                "unresolved log symlink with rotation enabled",
+            ));
+        }
+        let entry = entry_key(path);
+        for candidate in [entry.as_str(), key] {
+            if let Some((base, suffix)) = candidate.rsplit_once('.')
+                && matches!(suffix.as_bytes().first(), Some(b'1'..=b'9'))
+                && let Ok(n) = suffix.parse::<usize>()
+                && archives.get(base).is_some_and(|&last| n <= last)
+            {
+                return Err(invalid(
+                    field,
+                    "log file path conflicts with a rotation archive",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_runtime(
     mut obj: JsonObject,
     directory: Option<&Path>,
-    signatures: &mut HashMap<String, FileWriterSignature>,
+    signatures: &mut FileWriters,
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<NativeRuntimeLogPlan, ConfigError> {
     let level_path = obj.field_path("level");
@@ -322,7 +370,7 @@ fn parse_runtime(
 fn parse_access(
     mut obj: JsonObject,
     directory: Option<&Path>,
-    signatures: &mut HashMap<String, FileWriterSignature>,
+    signatures: &mut FileWriters,
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<NativeAccessLogPlan, ConfigError> {
     let enabled_path = obj.field_path("enabled");
@@ -349,7 +397,7 @@ fn parse_access(
 fn parse_dns_query(
     mut obj: JsonObject,
     directory: Option<&Path>,
-    signatures: &mut HashMap<String, FileWriterSignature>,
+    signatures: &mut FileWriters,
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<NativeDnsQueryLogPlan, ConfigError> {
     let enabled_path = obj.field_path("enabled");
@@ -429,7 +477,7 @@ fn is_known_module(module: &str) -> bool {
 fn parse_outputs(
     channel: &mut JsonObject,
     directory: Option<&Path>,
-    mut signatures: Option<&mut HashMap<String, FileWriterSignature>>,
+    mut signatures: Option<&mut FileWriters>,
 ) -> Result<Box<[NativeLogOutputPlan]>, ConfigError> {
     let outputs_path = channel.field_path("outputs");
     let Some(raw) = channel.take_exact("outputs") else {
@@ -503,7 +551,7 @@ fn parse_file_output_target(
     obj: &mut JsonObject,
     directory: Option<&Path>,
     format: NativeLogFormat,
-    signatures: Option<&mut HashMap<String, FileWriterSignature>>,
+    signatures: Option<&mut FileWriters>,
 ) -> Result<NativeLogOutputTarget, ConfigError> {
     let file_path_field = obj.field_path("path");
     let raw_path = required_string(obj, "path")?;
@@ -526,7 +574,7 @@ fn parse_file_output_target(
     let (resolved, canonical_key) = resolve_log_path(&raw_path, directory, &file_path_field)?;
     if let Some(signatures) = signatures {
         let sig = FileWriterSignature { format, rotation };
-        if let Some(existing) = signatures.get(&canonical_key) {
+        if let Some((existing, ..)) = signatures.get(&canonical_key) {
             if *existing != sig {
                 return Err(invalid(
                     &file_path_field,
@@ -534,7 +582,10 @@ fn parse_file_output_target(
                 ));
             }
         } else {
-            signatures.insert(canonical_key.clone(), sig);
+            signatures.insert(
+                canonical_key.clone(),
+                (sig, resolved.clone(), file_path_field),
+            );
         }
     }
     Ok(NativeLogOutputTarget::File {
@@ -632,12 +683,17 @@ fn resolve_log_path(
         return Err(invalid(field_path, "log file path must end with a file name"));
     }
 
-    let canonical = best_effort_canonicalize(&normalized);
-    #[cfg(any(windows, target_os = "macos"))]
-    let key = canonical.to_string_lossy().to_lowercase();
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let key = canonical.to_string_lossy().into_owned();
+    let key = log_path_key(&best_effort_canonicalize(&normalized));
     Ok((normalized, key))
+}
+
+fn log_path_key(path: &Path) -> String {
+    let key = path.to_string_lossy();
+    if cfg!(any(windows, target_os = "macos")) {
+        key.to_lowercase()
+    } else {
+        key.into_owned()
+    }
 }
 
 fn best_effort_canonicalize(path: &Path) -> PathBuf {
@@ -707,6 +763,74 @@ mod tests {
         accept("logs/../out/app.log", "app.log");
         accept("logs/./.hidden", ".hidden");
         accept("logs/foo..log", "foo..log");
+    }
+
+    fn parse_archive_log(
+        path: &str,
+        directory: Option<&std::path::Path>,
+        enabled: bool,
+    ) -> Result<super::NativeLogPlan, ConfigError> {
+        let mut general = JsonObject::from_value(
+            serde_json::json!({"log": {
+                "runtime": {"outputs": [{"type": "file", "path": path}]},
+                "access": {"enabled": enabled, "outputs": [{"type": "file", "path": "app.log", "rotation": {"maxFiles": 1}}]}
+            }}),
+            "$.general".to_owned(),
+        )?;
+        super::parse(&mut general, directory, &mut Vec::new())
+    }
+
+    #[test]
+    fn log_rotation_reserves_only_active_archive_names() {
+        for (path, allowed) in [
+            ("app.log.1", false),
+            ("./app.log.5", false),
+            ("app.log.6", true),
+            ("app.log.01", true),
+            ("other.log", true),
+        ] {
+            assert_eq!(
+                parse_archive_log(path, None, true).is_ok(),
+                allowed,
+                "{path}"
+            );
+        }
+        assert!(parse_archive_log("app.log.1", None, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_rotation_rejects_unresolved_symlinks_but_not_missing_files() {
+        use std::{fs, os::unix::fs::symlink, time::SystemTime};
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("weneed-log-{nonce}"));
+        fs::create_dir(&dir).unwrap();
+        symlink("app.log.1", dir.join("alias.log")).unwrap();
+        fs::write(dir.join("existing.log"), b"").unwrap();
+        symlink("existing.log", dir.join("valid.log")).unwrap();
+        let valid = parse_archive_log("valid.log", Some(&dir), true);
+        let dangling = parse_archive_log("alias.log", Some(&dir), true);
+        let unused_rotation = parse_archive_log("alias.log", Some(&dir), false);
+        let ordinary = parse_archive_log("new.log", Some(&dir), true);
+        assert!(!dir.join("app.log.1").exists());
+        fs::write(dir.join("app.log.1"), b"existing log").unwrap();
+        symlink("app.log.1", dir.join("app.log")).unwrap();
+        let own_archive = parse_archive_log("new.log", Some(&dir), true);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            dangling.unwrap_err().path(),
+            "$.general.log.runtime.outputs[0].path"
+        );
+        assert_eq!(
+            own_archive.unwrap_err().path(),
+            "$.general.log.access.outputs[0].path"
+        );
+        assert!(valid.is_ok());
+        assert!(unused_rotation.is_ok());
+        assert!(ordinary.is_ok());
     }
 
     #[cfg(windows)]
