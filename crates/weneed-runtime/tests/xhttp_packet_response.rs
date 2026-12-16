@@ -66,7 +66,8 @@ impl Write for Wire {
 
 fn config(socks: SocketAddr, settings: &Value) -> Value {
     json!({
-        "general":{"schema":{"major":1,"minor":0},"connectionPolicy":{"connectTimeoutSecs":1,"handshakeTimeoutSecs":1}},
+        "general":{"schema":{"major":1,"minor":0},"trust":{"store":"mozilla"},
+            "connectionPolicy":{"connectTimeoutSecs":1,"handshakeTimeoutSecs":1}},
         "inbound":[{"tag":"socks","protocol":"socks","listen":{"address":"127.0.0.1","port":socks.port()},
             "settings":{"versions":["5"],"udpRelay":false}}],
         "outbound":[{"tag":"packet","protocol":"vless","server":{"address":"127.0.0.1","port":1},

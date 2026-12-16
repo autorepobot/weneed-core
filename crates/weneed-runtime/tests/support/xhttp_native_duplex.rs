@@ -49,7 +49,7 @@ pub(super) fn server(version: &str) -> (weneed_runtime::CoreInstance, SocketAddr
     let reservation = weneed_protocols::test_ports::reserve_v4_tcp().unwrap();
     let address = reservation.local_addr().unwrap();
     let cfg = json!({
-        "general":{"schema":{"major":1,"minor":0}},
+        "general":{"schema":{"major":1,"minor":0},"trust":{"store":"mozilla"}},
         "inbound":[{"tag":"xhttp","protocol":"vless","listen":{"address":"127.0.0.1","port":address.port()},
             "settings":{"users":[{"uuid":UUID}]}, "security":{"type":"none"}, "transport":{"type":"xhttp",
             "settings":{"httpVersions":[version],"mode":"packet-up","path":"/xhttp/"}}}],
