@@ -378,33 +378,7 @@ impl CoreOwned {
         // classify shutdown as cancellation rather than transport/DNS failure.
         let mut cleanup_failures = Vec::new();
         let mut cleanup_failures_truncated = false;
-        if let Some(api) = &self.api_server {
-            api.cancel_sessions();
-        }
-        if let Some(rule_sets) = &self.rule_sets {
-            rule_sets.cancel();
-        }
-        if let Some(cert_mgr) = &self.cert_manager {
-            cert_mgr.cancel();
-        }
-        if let Some(reload) = &self.resource_reload {
-            reload.cancel();
-        }
-        if let Some(ntp) = &self.ntp_sync {
-            ntp.cancel();
-        }
-        if let Some(worker) = self.local_time.take()
-            && worker.finish().is_err()
-        {
-            push_cleanup_failure(
-                &mut cleanup_failures,
-                &mut cleanup_failures_truncated,
-                CoreCleanupFailure::LocalTimeZonePanicked,
-            );
-        }
-        if let Some(hc) = &self.health_check {
-            hc.cancel();
-        }
+        self.request_auxiliary_owners_stop();
         if let Some(hc) = self.health_check.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| hc.finish()));
         }
@@ -419,6 +393,15 @@ impl CoreOwned {
         }
         if let Some(ntp) = self.ntp_sync.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| ntp.finish()));
+        }
+        if let Some(worker) = self.local_time.take()
+            && worker.finish().is_err()
+        {
+            push_cleanup_failure(
+                &mut cleanup_failures,
+                &mut cleanup_failures_truncated,
+                CoreCleanupFailure::LocalTimeZonePanicked,
+            );
         }
         if let Some(api) = self.api_server.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| api.shutdown()));
@@ -736,7 +719,6 @@ impl CoreOwned {
     }
 
     pub(super) fn cleanup_without_report(&mut self) {
-        drop(self.local_time.take());
         if let Some(store) = &self.state_store {
             store.retire_selections();
         }
@@ -756,6 +738,7 @@ impl CoreOwned {
         if let Some(ntp) = self.ntp_sync.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| ntp.finish()));
         }
+        drop(self.local_time.take());
         if let Some(api) = self.api_server.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| api.shutdown()));
         }

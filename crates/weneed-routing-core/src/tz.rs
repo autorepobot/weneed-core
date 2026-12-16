@@ -53,7 +53,7 @@ impl RouteTime {
     pub fn new(unix_ms: i64, zone: Option<&CompiledTimeZone>) -> Self {
         Self {
             unix_ms,
-            local_offset: zone.and_then(|zone| zone.offset_secs_at(unix_ms.div_euclid(1000))),
+            local_offset: zone.and_then(|zone| zone.offset_secs_at_ms(unix_ms)),
         }
     }
 }
@@ -237,7 +237,7 @@ impl TimeZoneSpec {
         match self {
             Self::Local => time.local_offset,
             Self::Fixed { offset_secs, .. } => Some(*offset_secs),
-            Self::Compiled { zone, .. } => zone.offset_secs_at(time.unix_ms.div_euclid(1000)),
+            Self::Compiled { zone, .. } => zone.offset_secs_at_ms(time.unix_ms),
         }
     }
 }

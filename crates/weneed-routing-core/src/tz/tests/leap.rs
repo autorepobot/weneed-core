@@ -97,6 +97,57 @@ fn records(values: &[(i64, i32)]) -> Vec<u8> {
 }
 
 #[test]
+fn v4_zero_first_correction_is_a_truncated_negative_leap() {
+    let midnight = 78_796_800;
+    let first = records(&[(midnight, 0)]);
+    let mut transitions = [midnight + 60];
+    let coverage = normalize(&mut transitions, b'4', &first, true).expect("v4 zero correction");
+    assert_eq!(coverage.start, Some(midnight));
+    assert_eq!(coverage.end, None);
+    assert_eq!(transitions, [midnight + 60]);
+    assert!(normalize(&mut [midnight - 1], b'4', &first, true).is_err());
+    for version in [0, b'2', b'3'] {
+        assert!(normalize(&mut [], version, &first, true).is_err());
+    }
+    let expires = records(&[(midnight, 0), (midnight + 3600, 0)]);
+    let bounds = normalize(&mut [], b'4', &expires, true).expect("v4 zero and expiration");
+    assert_eq!(bounds.start, Some(midnight));
+    assert_eq!(bounds.end, Some(midnight + 3600));
+    assert!(normalize(&mut [], b'4', &records(&[(midnight + 1, 0)]), true).is_err());
+}
+
+#[test]
+fn truncated_v4_file_distinguishes_an_initial_zero_from_zero_expiration() {
+    // The first retained leap deletes a second, returning the cumulative
+    // correction to zero. A later zero is an expiration marker.
+    let start = 78_796_800_i64;
+    let mut data = b"TZif4".to_vec();
+    data.resize(20, 0);
+    for count in [0_u32, 0, 0, 0, 1, 1] {
+        data.extend_from_slice(&count.to_be_bytes());
+    }
+    data.extend_from_slice(&[0; 7]);
+    data.extend_from_slice(b"TZif4");
+    data.extend_from_slice(&[0; 15]);
+    for count in [0_u32, 0, 2, 1, 2, 8] {
+        data.extend_from_slice(&count.to_be_bytes());
+    }
+    data.extend_from_slice(&(start + 60).to_be_bytes());
+    data.push(1);
+    data.extend_from_slice(&[0; 6]);
+    data.extend_from_slice(&[0, 0, 0, 0, 0, 4]);
+    data.extend_from_slice(b"-00\0UTC\0");
+    data.extend_from_slice(&records(&[(start, 0), (start + 3600, 0)]));
+    data.extend_from_slice(b"\nUTC0\n");
+    let zone = CompiledTimeZone::from_tzif(&data, None).expect("v4 truncated data");
+    assert_eq!(zone.offset_secs_at(start - 1), None);
+    assert_eq!(zone.offset_secs_at(start + 59), None);
+    assert_eq!(zone.offset_secs_at(start + 60), Some(0));
+    assert_eq!(zone.offset_secs_at(start + 3599), Some(0));
+    assert_eq!(zone.offset_secs_at(start + 3600), None);
+}
+
+#[test]
 fn signed_corrections_truncation_and_invalid_order() {
     let boundary = 78_796_800;
     let negative = records(&[(boundary - 1, -1)]);

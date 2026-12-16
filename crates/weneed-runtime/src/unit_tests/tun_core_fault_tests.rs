@@ -6,6 +6,47 @@ use super::*;
 use crate::{NetworkAdmissionError, PlatformNetworkError, TcpDispatchError};
 
 #[tokio::test]
+async fn tun_local_time_is_joined_before_shutdown_or_start_failure_returns() {
+    use weneed_routing_core::NativeRouteRule;
+
+    for rollback in [false, true] {
+        let mut value = direct_config();
+        value["route"]["rules"] = json!([{
+            "when": {"timeWindow": [{"start": "09:00", "end": "10:00"}]},
+            "action": {"type": "reject"}
+        }]);
+        let config = parse_native_config_json(&value.to_string()).expect("local time rule");
+        let rules = config.routing().and_then(weneed_config_adapter::RoutingPlan::native_rules)
+            .expect("TUN routing rules");
+        let env = NativeRouteRule::find_shared_route_env(rules).expect("routing environment");
+        let slot = env.local_time().expect("local timezone slot");
+        let mut prepared = PreparedTunCore::prepare(
+            &config, NoDns, FirstAddress, platform(), policy(), None,
+        ).expect("prepare TUN services");
+        let authority = prepared.network_authority();
+        assert_eq!(Arc::strong_count(slot), 2, "environment and prewarmed owner");
+        if rollback {
+            prepared.fail_after_local_time_start_for_test();
+        }
+        let (packets, _peer) = MemoryPacketIo::pair(MTU, 2).expect("packet channel");
+        let result = tokio::time::timeout(BOUND, prepared.start(packets, TunTcpConfig::default()))
+            .await.expect("bounded TUN startup and rollback");
+        if rollback {
+            let error = result.err().expect("injected startup failure");
+            assert_eq!(error.to_string(), "injected failure after timezone startup");
+        } else {
+            let core = result.expect("TUN owner ready");
+            assert_eq!(Arc::strong_count(slot), 2, "running owner holds publisher");
+            let report = tokio::time::timeout(BOUND, core.stop()).await
+                .expect("bounded shutdown").expect("join TUN owner");
+            assert!(report.cleanup_clean, "{report:?}");
+        }
+        assert!(authority.snapshot().stopped);
+        assert_eq!(Arc::strong_count(slot), 1, "no worker outlives the TUN owner");
+    }
+}
+
+#[tokio::test]
 async fn tun_late_physical_node_dns_cannot_dial_after_resolver_view_change() {
     tokio::time::timeout(BOUND, async {
         let raw = raw_server();

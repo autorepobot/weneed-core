@@ -11,13 +11,26 @@ use std::ops::Range;
 enum Rules {
     Posix(PosixTzRule),
     Tzif(TzifZone),
-    Calendar {
-        range: Range<i64>,
-        entries: Box<[(i64, i32)]>,
-    },
+    Calendar(HostCalendar),
 }
 
-/// An immutable timezone. Every input is a POSIX second, excluding leap seconds.
+#[derive(Debug, Eq, PartialEq)]
+struct HostCalendar {
+    range_ms: Range<i64>,
+    entries: Box<[(i64, i32)]>,
+}
+
+impl HostCalendar {
+    fn offset_secs_at_ms(&self, unix_ms: i64) -> Option<i32> {
+        if !self.range_ms.contains(&unix_ms) {
+            return None;
+        }
+        let index = self.entries.partition_point(|&(at_ms, _)| at_ms <= unix_ms);
+        Some(self.entries[index.checked_sub(1)?].1)
+    }
+}
+
+/// An immutable timezone evaluated against the POSIX clock, excluding leap seconds.
 #[derive(Debug, Eq, PartialEq)]
 pub struct CompiledTimeZone {
     primary: Rules,
@@ -56,27 +69,40 @@ impl CompiledTimeZone {
         })
     }
 
-    /// Build a bounded host calendar with an initial entry at the range start.
+    /// Build a bounded calendar of (POSIX millisecond, seconds east of UTC)
+    /// pairs with an initial entry at the start of the millisecond range.
     ///
     /// # Errors
     /// Rejects unordered, empty and out-of-range input.
-    pub fn from_transitions(range: Range<i64>, entries: Vec<(i64, i32)>) -> Result<Self, String> {
-        if entries.first().map(|entry| entry.0) != Some(range.start)
-            || entries.last().is_none_or(|entry| entry.0 >= range.end)
+    pub fn from_transitions_ms(
+        range_ms: Range<i64>,
+        entries: Vec<(i64, i32)>,
+    ) -> Result<Self, String> {
+        if entries.first().map(|entry| entry.0) != Some(range_ms.start)
+            || entries.last().is_none_or(|entry| entry.0 >= range_ms.end)
             || entries.windows(2).any(|pair| pair[0].0 >= pair[1].0)
         {
             return Err("invalid host calendar boundaries".into());
         }
         Ok(Self {
-            primary: Rules::Calendar {
-                range,
+            primary: Rules::Calendar(HostCalendar {
+                range_ms,
                 entries: entries.into_boxed_slice(),
-            },
+            }),
             supplement: None,
         })
     }
 
-    /// Return seconds east of UTC, or no offset outside known coverage.
+    /// Look up a POSIX millisecond without rounding host calendar changes.
+    #[must_use]
+    pub fn offset_secs_at_ms(&self, unix_ms: i64) -> Option<i32> {
+        match &self.primary {
+            Rules::Calendar(calendar) => calendar.offset_secs_at_ms(unix_ms),
+            Rules::Posix(_) | Rules::Tzif(_) => self.offset_secs_at(unix_ms.div_euclid(1000)),
+        }
+    }
+
+    /// Return seconds east of UTC at a whole POSIX second, or no offset outside coverage.
     #[must_use]
     pub fn offset_secs_at(&self, posix: i64) -> Option<i32> {
         match &self.primary {
@@ -84,13 +110,7 @@ impl CompiledTimeZone {
             Rules::Tzif(zone) => zone
                 .offset_secs_at(posix)
                 .or_else(|| self.supplement.as_ref()?.offset_secs_at(posix)),
-            Rules::Calendar { range, entries } => {
-                if !range.contains(&posix) {
-                    return None;
-                }
-                let index = entries.partition_point(|entry| entry.0 <= posix);
-                Some(entries[index.checked_sub(1)?].1)
-            }
+            Rules::Calendar(calendar) => calendar.offset_secs_at_ms(posix.checked_mul(1000)?),
         }
     }
 }

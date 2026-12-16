@@ -40,7 +40,10 @@ pub(super) fn normalize(
             coverage.end = Some(to_posix(occurrence, correction)?);
             break;
         }
-        let truncated = index == 0 && version == b'4' && next != 0 && delta.abs() > 1;
+        // RFC 9636 sections 3.2 and 6.1: only an initial +/-1 establishes
+        // zero correction before the first leap. A truncated table may
+        // start with a negative leap that brings the correction back to zero.
+        let truncated = index == 0 && version == b'4' && !matches!(next, -1 | 1);
         if truncated {
             coverage.start = Some(to_posix(occurrence, next)?);
             if pending.peek().is_some_and(|time| **time < occurrence) {

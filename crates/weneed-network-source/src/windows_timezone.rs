@@ -21,6 +21,7 @@ pub struct ChangeDate {
     pub hour: u16,
     pub minute: u16,
     pub second: u16,
+    pub millisecond: u16,
 }
 
 impl From<SYSTEMTIME> for ChangeDate {
@@ -33,6 +34,7 @@ impl From<SYSTEMTIME> for ChangeDate {
             hour: value.wHour,
             minute: value.wMinute,
             second: value.wSecond,
+            millisecond: value.wMilliseconds,
         }
     }
 }
@@ -84,5 +86,27 @@ impl WindowsTimeZone {
             standard_date: info.StandardDate.into(),
             daylight_date: info.DaylightDate.into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_time_conversion_keeps_the_fractional_second() {
+        for fraction in [0, 1, 499, 999] {
+            let date = ChangeDate::from(SYSTEMTIME {
+                wHour: 23,
+                wMinute: 59,
+                wSecond: 59,
+                wMilliseconds: fraction,
+                ..SYSTEMTIME::default()
+            });
+            assert_eq!(
+                (date.hour, date.minute, date.second, date.millisecond),
+                (23, 59, 59, fraction)
+            );
+        }
     }
 }

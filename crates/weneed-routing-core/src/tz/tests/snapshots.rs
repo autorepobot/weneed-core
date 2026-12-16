@@ -83,6 +83,32 @@ fn local_unknown_is_preserved_and_decision_time_is_immutable() {
 }
 
 #[test]
+fn calendar_accepts_millisecond_bounds_and_preserves_whole_second_queries() {
+    let zone = CompiledTimeZone::from_transitions_ms(
+        -2000..1000,
+        vec![(-2000, 3600), (-1, 0), (999, 7200)],
+    )
+    .expect("known offsets");
+    for (ms, offset) in [
+        (-2001, None),
+        (-2000, Some(3600)),
+        (-2, Some(3600)),
+        (-1, Some(0)),
+        (998, Some(0)),
+        (999, Some(7200)),
+        (1000, None),
+    ] {
+        assert_eq!(zone.offset_secs_at_ms(ms), offset, "{ms}");
+    }
+    assert_eq!(zone.offset_secs_at(-1), Some(3600));
+    assert_eq!(zone.offset_secs_at(0), Some(0));
+    assert_eq!(zone.offset_secs_at(i64::MAX), None);
+    assert_eq!(zone.offset_secs_at(i64::MIN), None);
+    assert!(CompiledTimeZone::from_transitions_ms(0..1, vec![(0, 0), (1, 1)]).is_err());
+    assert!(CompiledTimeZone::from_transitions_ms(0..2, vec![(0, 0), (0, 1)]).is_err());
+}
+
+#[test]
 fn publication_recovers_from_an_interrupted_writer() {
     let slot = LocalTimeZone::default();
     slot.publish(Arc::new(CompiledTimeZone::from_posix("UTC0").expect("UTC")));

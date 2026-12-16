@@ -62,6 +62,26 @@ struct RuntimeTunOwnerServices {
     cohosted_service: Option<crate::core_host_raw_native::NativeRawCoreService>,
 }
 
+impl RuntimeTunOwnerServices {
+    /// Start only once the owner can drain every service on a failed handoff.
+    async fn start_local_time(
+        &mut self,
+        prepared: Option<crate::local_timezone::PreparedLocalTime>,
+        parent: crate::CancellationToken,
+    ) -> io::Result<()> {
+        if let Some(prepared) = prepared {
+            let clock = Arc::clone(&self.bundle.ntp_clock);
+            let log = Arc::clone(&self.bundle.log_runtime);
+            self.local_time = Some(
+                tokio::task::spawn_blocking(move || prepared.start(parent, Some(clock), Some(log)))
+                    .await
+                    .map_err(io::Error::other)??,
+            );
+        }
+        Ok(())
+    }
+}
+
 impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
     fn has_dns_ingress(&self) -> bool {
         self.dns_ingress.is_some()
@@ -310,6 +330,8 @@ pub struct PreparedTunCore {
     live_reload: Arc<crate::live_reload::LiveReloadRegistry>,
     ntp_sync: Option<crate::ntp_sync::PreparedNtpSync>,
     local_time: Option<crate::local_timezone::PreparedLocalTime>,
+    #[cfg(test)]
+    fail_after_local_time_start: bool,
     api_bridge: Arc<crate::api_runtime::ApiControlBridge>,
     api_server: Option<crate::api_runtime::PreparedApiServer>,
     cohosted_inbounds: Option<crate::core_host_raw_native::PreparedNativeRawCore>,
@@ -806,6 +828,8 @@ impl PreparedTunCore {
             live_reload,
             ntp_sync,
             local_time: crate::local_timezone::PreparedLocalTime::prepare(config),
+            #[cfg(test)]
+            fail_after_local_time_start: false,
             api_bridge,
             api_server: Some(api_server),
             cohosted_inbounds,
@@ -823,6 +847,12 @@ impl PreparedTunCore {
     ) -> Self {
         self.runtime_tun_geometry = Some((addresses, mtu));
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_after_local_time_start_for_test(&mut self) {
+        assert!(self.local_time.is_some(), "test requires a prepared timezone");
+        self.fail_after_local_time_start = true;
     }
 
     // Native parsing supplies implicit DNS even when the input omits the section.
@@ -1217,11 +1247,6 @@ impl PreparedTunCore {
             } else {
                 None
             };
-            let local_time = self.local_time.map(|local| local.start(
-                stop.cancellation.clone(),
-                Some(Arc::clone(&bundle.ntp_clock)),
-                Some(Arc::clone(&bundle.log_runtime)),
-            )).transpose()?;
             let ntp_sync = self
                 .ntp_sync
                 .map(|ntp| crate::ntp_sync::NtpSyncManager::start(ntp, stop.cancellation.clone()))
@@ -1403,9 +1428,6 @@ impl PreparedTunCore {
                         if let Some(ntp) = ntp_sync.as_ref() {
                             ntp.cancel();
                         }
-                        if let Some(worker) = &local_time {
-                            worker.cancel();
-                        }
                         if let Some(mut mon) = monitor {
                             mon.stop();
                         }
@@ -1466,26 +1488,40 @@ impl PreparedTunCore {
                 registry: Arc::clone(&bundle.registry),
                 resource_budgets: Arc::clone(&bundle.resource_budgets),
             };
-            let mut owner_services: Box<dyn TunRuntimeOwnerServices> =
-                Box::new(RuntimeTunOwnerServices {
-                    bundle,
-                    configured_owner,
-                    state_store: shared_state_store,
-                    rule_sets,
-                    cert_manager,
-                    resource_reload,
-                    health_check,
-                    ntp_sync,
-                    local_time,
-                    dns_ingress,
-                    api_server,
-                    cohosted_service,
-                });
+            let mut owner_services = Box::new(RuntimeTunOwnerServices {
+                bundle,
+                configured_owner,
+                state_store: shared_state_store,
+                rule_sets,
+                cert_manager,
+                resource_reload,
+                health_check,
+                ntp_sync,
+                local_time: None,
+                dns_ingress,
+                api_server,
+                cohosted_service,
+            });
             let (ready, started) = tokio::sync::oneshot::channel();
             let owner_state = Arc::clone(&core.state);
             let owner_udp_state = Arc::clone(&core.udp_state);
             core.owner = Some(tokio::spawn(async move {
-                if ready.send(()).is_err() {
+                // Earlier fallible setup owns only the prewarmed snapshot. Once
+                // started, the refresher always goes through run_owner cleanup,
+                // including when the caller drops its startup future.
+                let activation = owner_services
+                    .start_local_time(self.local_time, owner_stop.cancellation.clone())
+                    .await;
+                #[cfg(test)]
+                let activation = activation.and_then(|()| {
+                    if self.fail_after_local_time_start && owner_services.local_time.is_some() {
+                        Err(io::Error::other("injected failure after timezone startup"))
+                    } else {
+                        Ok(())
+                    }
+                });
+                let activated = activation.is_ok();
+                if ready.send(activation).is_err() || !activated {
                     owner_stop.request();
                 } else {
                     owner_services.activate_dns_ingress();
@@ -1507,7 +1543,17 @@ impl PreparedTunCore {
                 ))
                 .await
             }));
-            started.await.map_err(io::Error::other)?;
+            let activation = started.await.unwrap_or_else(|err| Err(io::Error::other(err)));
+            if let Err(error) = activation {
+                if !matches!(core.stop().await, Ok(report) if report.cleanup_clean) {
+                    log_runtime.emit_runtime(
+                        weneed_config_adapter::NativeLogLevel::Warn,
+                        "route.timezone",
+                        "TUN cleanup did not finish cleanly after owner startup failed",
+                    );
+                }
+                return Err(error);
+            }
             log_runtime.emit_runtime(
                 weneed_config_adapter::NativeLogLevel::Info,
                 "core",

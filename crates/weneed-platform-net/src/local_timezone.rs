@@ -3,7 +3,7 @@
 
 //! Platform detection is run only by the preparing thread and refresh owner.
 //! Explicit names are resolved afresh on every probe, including a new TZDIR.
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::{PoisonError, RwLock};
 use weneed_routing_core::{CompiledTimeZone, TimeZoneDatabase, read_local_time_zone};
 
@@ -44,7 +44,7 @@ pub fn probe_local_time_zone(unix_ms: i64) -> Result<CompiledTimeZone, String> {
             Err(std::env::VarError::NotUnicode(_)) => return Err("non-UTF8 TZ setting".into()),
         }
     };
-    if zone.offset_secs_at(unix_ms.div_euclid(1000)).is_none() {
+    if zone.offset_secs_at_ms(unix_ms).is_none() {
         return Err("local timezone does not cover the current instant".into());
     }
     Ok(zone)
@@ -71,12 +71,24 @@ fn from_file(path: &Path, hint: Option<&str>) -> Result<Option<CompiledTimeZone>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    let zone_id = resolved
-        .to_str()
-        .and_then(|s| s.rsplit_once("/zoneinfo/").map(|(_, id)| id))
-        .or_else(|| path.to_str()?.rsplit_once("/zoneinfo/").map(|(_, id)| id))
-        .or(hint);
-    read_local_time_zone(&resolved, zone_id)
+    let zone_id = zoneinfo_name(&resolved).or_else(|| zoneinfo_name(path));
+    read_local_time_zone(&resolved, zone_id.as_deref().or(hint))
+}
+
+fn zoneinfo_name(path: &Path) -> Option<String> {
+    let mut suffix = Vec::new();
+    for part in path.components().rev() {
+        let Component::Normal(part) = part else {
+            return None;
+        };
+        let name = part.to_str()?;
+        if name == "zoneinfo" || (cfg!(windows) && name.eq_ignore_ascii_case("zoneinfo")) {
+            suffix.reverse();
+            return (!suffix.is_empty()).then(|| suffix.join("/"));
+        }
+        suffix.push(name);
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -117,6 +129,34 @@ fn platform_zone(database: &TimeZoneDatabase, _: i64) -> Result<CompiledTimeZone
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoneinfo_directory_yields_only_a_normalized_suffix() {
+        assert_eq!(
+            zoneinfo_name(Path::new("/usr/share/zoneinfo/right/America/New_York")).as_deref(),
+            Some("right/America/New_York")
+        );
+        for path in [
+            "/zoneinfo",
+            "/other-zoneinfo/Asia/Tokyo",
+            "/zoneinfo/../Asia/Tokyo",
+        ] {
+            assert_eq!(zoneinfo_name(Path::new(path)), None, "{path}");
+        }
+        #[cfg(windows)]
+        for path in [
+            r"C:\zoneinfo\Asia\Tokyo",
+            r"\\?\D:\tz\ZoneInfo\Asia\Tokyo",
+            r"\\server\share\zoneinfo\Asia/Tokyo",
+        ] {
+            assert_eq!(
+                zoneinfo_name(Path::new(path)).as_deref(),
+                Some("Asia/Tokyo"),
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn host_settings_accept_installation_prefixes_and_posix_expressions() {
         let db = TimeZoneDatabase::default();
