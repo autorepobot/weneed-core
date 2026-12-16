@@ -113,6 +113,44 @@ pub(super) enum Endpoint {
     Unsupported,
 }
 
+impl Endpoint {
+    /// Eligibility after preparation. The request's association policy can still
+    /// require a private target even for a capable transport.
+    fn multi_target_candidate(&self, protocol: &OutboundProtocolPlan) -> bool {
+        match (self, protocol) {
+            (Endpoint::Trojan(_), _) => true,
+            (Endpoint::NativeTrojan { .. }, _) => true,
+            (Endpoint::NativeShadowsocks { .. }, OutboundProtocolPlan::Shadowsocks(ss)) => {
+                matches!(
+                    ss.udp_encoding(),
+                    ShadowsocksUdpEncoding::Native
+                        | ShadowsocksUdpEncoding::SingUotV1
+                        | ShadowsocksUdpEncoding::SingUotV2
+                )
+            }
+            (Endpoint::Socks(_), OutboundProtocolPlan::Socks(socks)) => matches!(
+                socks.udp_encoding(),
+                None | Some(
+                    SocksUdpEncoding::Native
+                        | SocksUdpEncoding::SingUotV1
+                        | SocksUdpEncoding::SingUotV2
+                )
+            ),
+            #[cfg(feature = "transport-anytls")]
+            (Endpoint::AnyTls(_), OutboundProtocolPlan::AnyTls(_)) => true,
+            #[cfg(feature = "transport-hysteria2")]
+            (Endpoint::Hysteria2(_), OutboundProtocolPlan::Hysteria2(_)) => true,
+            #[cfg(feature = "transport-tuic")]
+            (Endpoint::Tuic(_), OutboundProtocolPlan::Tuic(_)) => true,
+            (Endpoint::VlessMux(_), _) => true,
+            (Endpoint::NativeVless { packet_addr: true, .. }, _) => true,
+            (Endpoint::NativeVmess { packet_addr: true, .. }, _) => true,
+            (Endpoint::Wireguard(_), OutboundProtocolPlan::Wireguard(_)) => true,
+            _ => false,
+        }
+    }
+}
+
 type ServerGroupCancelCache = Mutex<
     HashMap<
         (usize, Option<SocketAddr>),
@@ -368,14 +406,16 @@ impl<R, S> Dispatcher<R, S> {
             .map(|(index, outbound)| match outbound.protocol() {
                 OutboundProtocolPlan::Freedom(_) => Endpoint::Direct,
                 OutboundProtocolPlan::Blackhole => Endpoint::Blackhole,
+                // A relay switch is a configuration constraint. Availability still depends
+                // on the compiled transport and on a prepared endpoint below.
+                plan if !plan.relay_capabilities().udp => Endpoint::Unsupported,
                 OutboundProtocolPlan::Http(_) | OutboundProtocolPlan::Group(_) => {
                     Endpoint::Unsupported
                 }
                 #[cfg(feature = "transport-anytls")]
-                OutboundProtocolPlan::AnyTls(anytls) => {
-                    if anytls.udp_relay()
-                        && let Some(crate::raw_native::RawNativeEndpoint::AnyTls(ep)) =
-                            native.get(&index)
+                OutboundProtocolPlan::AnyTls(_) => {
+                    if let Some(crate::raw_native::RawNativeEndpoint::AnyTls(ep)) =
+                        native.get(&index)
                         && ep.supports_udp()
                     {
                         Endpoint::AnyTls(ep.clone())
@@ -386,10 +426,9 @@ impl<R, S> Dispatcher<R, S> {
                 #[cfg(not(feature = "transport-anytls"))]
                 OutboundProtocolPlan::AnyTls(_) => Endpoint::Unsupported,
                 #[cfg(feature = "transport-hysteria2")]
-                OutboundProtocolPlan::Hysteria2(hy2) => {
-                    if hy2.udp_relay()
-                        && let Some(crate::raw_native::RawNativeEndpoint::Hysteria2(ep)) =
-                            native.get(&index)
+                OutboundProtocolPlan::Hysteria2(_) => {
+                    if let Some(crate::raw_native::RawNativeEndpoint::Hysteria2(ep)) =
+                        native.get(&index)
                         && ep.supports_udp()
                     {
                         Endpoint::Hysteria2(ep.clone())
@@ -400,10 +439,9 @@ impl<R, S> Dispatcher<R, S> {
                 #[cfg(not(feature = "transport-hysteria2"))]
                 OutboundProtocolPlan::Hysteria2(_) => Endpoint::Unsupported,
                 #[cfg(feature = "transport-tuic")]
-                OutboundProtocolPlan::Tuic(tuic) => {
-                    if tuic.udp_relay()
-                        && let Some(crate::raw_native::RawNativeEndpoint::Tuic(ep)) =
-                            native.get(&index)
+                OutboundProtocolPlan::Tuic(_) => {
+                    if let Some(crate::raw_native::RawNativeEndpoint::Tuic(ep)) =
+                        native.get(&index)
                         && ep.supports_udp()
                     {
                         Endpoint::Tuic(ep.clone())
@@ -413,10 +451,9 @@ impl<R, S> Dispatcher<R, S> {
                 }
                 #[cfg(not(feature = "transport-tuic"))]
                 OutboundProtocolPlan::Tuic(_) => Endpoint::Unsupported,
-                OutboundProtocolPlan::Socks(socks) => {
-                    if socks.udp_relay()
-                        && let Some(crate::raw_native::RawNativeEndpoint::Socks(ep)) =
-                            native.get(&index)
+                OutboundProtocolPlan::Socks(_) => {
+                    if let Some(crate::raw_native::RawNativeEndpoint::Socks(ep)) =
+                        native.get(&index)
                         && ep.supports_udp()
                     {
                         Endpoint::Socks(ep.clone())
@@ -424,20 +461,18 @@ impl<R, S> Dispatcher<R, S> {
                         Endpoint::Unsupported
                     }
                 }
-                OutboundProtocolPlan::VlessReverse(rev) => {
-                    if rev.udp_relay()
-                        && let Some(crate::raw_native::RawNativeEndpoint::VlessReverse(ep)) =
-                            native.get(&index)
+                OutboundProtocolPlan::VlessReverse(_) => {
+                    if let Some(crate::raw_native::RawNativeEndpoint::VlessReverse(ep)) =
+                        native.get(&index)
                     {
                         Endpoint::VlessReverse((**ep).clone())
                     } else {
                         Endpoint::Unsupported
                     }
                 }
-                OutboundProtocolPlan::Wireguard(wg) => {
-                    if wg.settings.udp_relay
-                        && let Some(crate::raw_native::RawNativeEndpoint::Wireguard(ep)) =
-                            native.get(&index)
+                OutboundProtocolPlan::Wireguard(_) => {
+                    if let Some(crate::raw_native::RawNativeEndpoint::Wireguard(ep)) =
+                        native.get(&index)
                     {
                         Endpoint::Wireguard(Arc::clone(ep))
                     } else {
@@ -446,10 +481,9 @@ impl<R, S> Dispatcher<R, S> {
                 }
                 OutboundProtocolPlan::Trojan(plan) => {
                     if let Some(native_trojan) = plan.native() {
-                        if !native_trojan.udp_relay()
-                            || outbound
-                                .mux()
-                                .is_some_and(weneed_config_adapter::SessionMuxPlan::enabled)
+                        if outbound
+                            .mux()
+                            .is_some_and(weneed_config_adapter::SessionMuxPlan::enabled)
                         {
                             return Endpoint::Unsupported;
                         }
@@ -477,9 +511,6 @@ impl<R, S> Dispatcher<R, S> {
                     }
                 }
                 OutboundProtocolPlan::Shadowsocks(ss) => {
-                    if !ss.udp_relay() {
-                        return Endpoint::Unsupported;
-                    }
                     if ss.multiplex().is_some_and(|m| m.enabled && !m.only_tcp) {
                         return match native.get(&index) {
                             Some(crate::raw_native::RawNativeEndpoint::Vless(endpoint)) => {
@@ -506,10 +537,9 @@ impl<R, S> Dispatcher<R, S> {
                     }
                 }
                 OutboundProtocolPlan::Vless(vless) => {
-                    if !vless.udp_relay()
-                        || outbound
-                            .mux()
-                            .is_some_and(weneed_config_adapter::SessionMuxPlan::enabled)
+                    if outbound
+                        .mux()
+                        .is_some_and(weneed_config_adapter::SessionMuxPlan::enabled)
                     {
                         return Endpoint::Unsupported;
                     }
@@ -604,9 +634,6 @@ impl<R, S> Dispatcher<R, S> {
                 }
                 OutboundProtocolPlan::Vmess(vmess) => {
                     if let Some(native_vmess) = vmess.native() {
-                        if !native_vmess.udp_relay() {
-                            return Endpoint::Unsupported;
-                        }
                         {
                             let Some(crate::raw_native::RawNativeEndpoint::Vless(endpoint)) =
                                 native.get(&index)
@@ -701,37 +728,7 @@ impl<R, S> Dispatcher<R, S> {
         let outbound_supports_multi_target_udp = endpoints
             .iter()
             .zip(config.outbounds().iter())
-            .map(|(ep, o)| match (ep, o.protocol()) {
-                (Endpoint::Trojan(_), _) => true,
-                (Endpoint::NativeTrojan { .. }, _) => true,
-                (Endpoint::NativeShadowsocks { .. }, OutboundProtocolPlan::Shadowsocks(ss)) => {
-                    matches!(
-                        ss.udp_encoding(),
-                        ShadowsocksUdpEncoding::Native
-                            | ShadowsocksUdpEncoding::SingUotV1
-                            | ShadowsocksUdpEncoding::SingUotV2
-                    )
-                }
-                (Endpoint::Socks(_), OutboundProtocolPlan::Socks(socks)) => matches!(
-                    socks.udp_encoding(),
-                    None | Some(
-                        SocksUdpEncoding::Native
-                            | SocksUdpEncoding::SingUotV1
-                            | SocksUdpEncoding::SingUotV2
-                    )
-                ),
-                #[cfg(feature = "transport-anytls")]
-                (Endpoint::AnyTls(_), OutboundProtocolPlan::AnyTls(_)) => true,
-                #[cfg(feature = "transport-hysteria2")]
-                (Endpoint::Hysteria2(_), OutboundProtocolPlan::Hysteria2(_)) => true,
-                #[cfg(feature = "transport-tuic")]
-                (Endpoint::Tuic(_), OutboundProtocolPlan::Tuic(_)) => true,
-                (Endpoint::VlessMux(_), _) => true,
-                (Endpoint::NativeVless { packet_addr: true, .. }, _) => true,
-                (Endpoint::NativeVmess { packet_addr: true, .. }, _) => true,
-                (Endpoint::Wireguard(_), OutboundProtocolPlan::Wireguard(_)) => true,
-                _ => false,
-            })
+            .map(|(endpoint, outbound)| endpoint.multi_target_candidate(outbound.protocol()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let outbound_netns = config

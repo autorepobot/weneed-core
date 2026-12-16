@@ -7,6 +7,10 @@ use std::time::Duration;
 use http::StatusCode;
 use tokio::net::TcpStream;
 
+#[cfg(all(feature = "transport-anytls", feature = "transport-tuic"))]
+#[path = "outbound_capability_tests.rs"]
+mod outbound_capability_tests;
+
 fn test_pem(label: &str, der: &[u8]) -> String {
     use base64ct::{Base64, Encoding};
     use std::fmt::Write as _;

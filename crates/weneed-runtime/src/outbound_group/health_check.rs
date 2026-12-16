@@ -235,27 +235,6 @@ pub(crate) fn build_escape_platform(
     Ok(platform)
 }
 
-fn raw_endpoint_supports_tcp_probe(protocol: &OutboundProtocolPlan) -> bool {
-    match protocol {
-        OutboundProtocolPlan::Vless(vless) => vless.tcp_relay(),
-        OutboundProtocolPlan::Http(_) => true,
-        OutboundProtocolPlan::Trojan(trojan) => trojan
-            .native()
-            .is_none_or(weneed_config_adapter::NativeTrojanOutboundPlan::tcp_relay),
-        OutboundProtocolPlan::Vmess(vmess) => vmess.tcp_relay(),
-        OutboundProtocolPlan::Shadowsocks(ss) => ss.tcp_relay(),
-        OutboundProtocolPlan::AnyTls(anytls) => anytls.tcp_relay(),
-        #[cfg(feature = "transport-hysteria2")]
-        OutboundProtocolPlan::Hysteria2(hy2) => hy2.tcp_relay(),
-        #[cfg(feature = "transport-tuic")]
-        OutboundProtocolPlan::Tuic(tuic) => tuic.tcp_relay(),
-        OutboundProtocolPlan::Socks(socks) => socks.tcp_relay(),
-        OutboundProtocolPlan::VlessReverse(rev) => rev.tcp_relay(),
-        OutboundProtocolPlan::Wireguard(wg) => wg.settings.tcp_relay,
-        _ => false,
-    }
-}
-
 fn build_health_check_leaf(
     config: &CoreConfigPlan,
     platform: &PlatformNetwork,
@@ -292,7 +271,7 @@ fn build_health_check_leaf(
             prepare_error,
         }));
     }
-    if raw_endpoint_supports_tcp_probe(outbound.protocol()) {
+    if outbound.group().is_none() && outbound.protocol().relay_capabilities().tcp {
         return raw_endpoints
             .get(&index)
             .cloned()
@@ -300,7 +279,6 @@ fn build_health_check_leaf(
                 HealthCheckLeaf::Raw(Box::new(ep))
             });
     }
-    let _ = index;
     HealthCheckLeaf::Unsupported
 }
 

@@ -29,6 +29,7 @@ mod grpc_wire;
 mod handlers;
 mod http_wire;
 mod listener_io;
+mod outbounds;
 mod server;
 pub mod ui_bundle;
 mod ws_wire;
@@ -39,6 +40,7 @@ pub use bridge::{
     ReloadPrepareGuard, RuntimeGenerationState, RuntimeMutationError, api_rule_set_entries,
     current_or_new_event_bus, enter_reload_prepare_scope,
 };
+pub use outbounds::ApiOutboundCatalog;
 pub use server::{
     ApiHandoffGuard, ApiHandoffHandle, ApiHandoffSet, ApiPhysicalListener,
     ApiServerOwner, PreparedApiServer, enter_api_handoff,

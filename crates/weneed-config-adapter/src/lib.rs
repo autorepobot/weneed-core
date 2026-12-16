@@ -21,6 +21,7 @@
 //! reporting end here; later crates consume only validated typed plans.
 
 mod anytls;
+mod capabilities;
 mod config;
 mod dns;
 mod error;
@@ -62,6 +63,7 @@ pub use dns::{
     DnsDomainKind, DnsDomainRulePlan, DnsHostMappingPlan, DnsIpRulePlan, DnsNameServerPlan,
     DnsPlan, DnsQueryStrategy,
 };
+pub use capabilities::RelayCapabilities;
 pub use error::{ConfigError, ConfigErrorKind, ConfigWarning};
 pub use fingerprint::BrowserFingerprint;
 pub use grpc::{GrpcMode, GrpcPlan, GrpcPoolPlan};

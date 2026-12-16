@@ -3,19 +3,16 @@
 
 use std::sync::{Arc, OnceLock};
 
-use weneed_config_adapter::CoreConfigPlan;
+use weneed_config_adapter::{CoreConfigPlan, StreamNetwork};
 use weneed_routing_core::{DomainName, ResolveError, ResolveQuery, Resolver};
 
+use crate::protocol_availability::ProtocolFeature;
 use crate::{ConfiguredDnsResolver, CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork};
 
 use super::plan_raw_and_dispatch::validate_inbound_tags;
 use super::CorePrepareError;
 
 /// Validate protocol feature gates and resource bounds before allocating owners.
-#[allow(
-    clippy::too_many_lines,
-    reason = "Check all compiled transport capabilities before binding any listener"
-)]
 pub(super) fn validate_transports(
     config: &CoreConfigPlan,
     policy: CoreHostPolicy,
@@ -23,63 +20,18 @@ pub(super) fn validate_transports(
     if config.tun().is_some() {
         return Err(CorePrepareError::ExternalTunPacketChannelRequired);
     }
-    let inbound_anytls = config.inbounds().iter().any(|inbound| {
-        matches!(
-            inbound.protocol(),
-            weneed_config_adapter::InboundProtocolPlan::AnyTls(_)
-        )
-    });
-    let outbound_anytls = config.outbounds().iter().any(|outbound| {
-        matches!(
-            outbound.protocol(),
-            weneed_config_adapter::OutboundProtocolPlan::AnyTls(_)
-        )
-    });
-    let inbound_hysteria2 = config.inbounds().iter().any(|inbound| {
-        matches!(
-            inbound.protocol(),
-            weneed_config_adapter::InboundProtocolPlan::Hysteria2(_)
-                | weneed_config_adapter::InboundProtocolPlan::HysteriaRealm(_)
-        )
-    });
-    let outbound_hysteria2 = config.outbounds().iter().any(|outbound| {
-        matches!(
-            outbound.protocol(),
-            weneed_config_adapter::OutboundProtocolPlan::Hysteria2(_)
-        )
-    });
-    let inbound_tuic = config.inbounds().iter().any(|inbound| {
-        matches!(
-            inbound.protocol(),
-            weneed_config_adapter::InboundProtocolPlan::Tuic(_)
-        )
-    });
-    let outbound_tuic = config.outbounds().iter().any(|outbound| {
-        matches!(
-            outbound.protocol(),
-            weneed_config_adapter::OutboundProtocolPlan::Tuic(_)
-        )
-    });
-    if (inbound_anytls || outbound_anytls) && !cfg!(feature = "transport-anytls") {
-        return Err(CorePrepareError::AnyTlsFeatureUnavailable);
+    if let Some(feature) = ProtocolFeature::first_missing(config) {
+        return Err(match feature {
+            ProtocolFeature::AnyTls => CorePrepareError::AnyTlsFeatureUnavailable,
+            ProtocolFeature::Hysteria2 => CorePrepareError::Hysteria2FeatureUnavailable,
+            ProtocolFeature::Tuic => CorePrepareError::TuicFeatureUnavailable,
+        });
     }
-    if (inbound_hysteria2 || outbound_hysteria2) && !cfg!(feature = "transport-hysteria2") {
-        return Err(CorePrepareError::Hysteria2FeatureUnavailable);
-    }
-    if (inbound_tuic || outbound_tuic) && !cfg!(feature = "transport-tuic") {
-        return Err(CorePrepareError::TuicFeatureUnavailable);
-    }
-    let inbound_grpc = config.inbounds().iter().any(|inbound| {
-        inbound
-            .stream()
-            .is_some_and(|stream| stream.network() == weneed_config_adapter::StreamNetwork::Grpc)
-    });
-    let outbound_grpc = config.outbounds().iter().any(|outbound| {
-        outbound
-            .stream()
-            .is_some_and(|stream| stream.network() == weneed_config_adapter::StreamNetwork::Grpc)
-    });
-    if inbound_grpc || outbound_grpc {
+    let inbound_streams = || config.inbounds().iter().filter_map(|node| node.stream());
+    let streams = || {
+        inbound_streams().chain(config.outbounds().iter().filter_map(|node| node.stream()))
+    };
+    if streams().any(|stream| stream.network() == StreamNetwork::Grpc) {
         if !cfg!(feature = "transport-grpc") {
             return Err(CorePrepareError::GrpcFeatureUnavailable);
         }
@@ -104,80 +56,26 @@ pub(super) fn validate_transports(
             ));
         }
     }
-    let inbound_ws = config.inbounds().iter().any(|inbound| {
-        inbound
-            .stream()
-            .is_some_and(|stream| stream.network() == weneed_config_adapter::StreamNetwork::Ws)
-    });
-    let outbound_ws = config.outbounds().iter().any(|outbound| {
-        outbound
-            .stream()
-            .is_some_and(|stream| stream.network() == weneed_config_adapter::StreamNetwork::Ws)
-    });
-    let http_upgrade = |stream: Option<&weneed_config_adapter::StreamPlan>| {
-        stream.is_some_and(|stream| {
-            stream.network() == weneed_config_adapter::StreamNetwork::HttpUpgrade
-        })
-    };
-    let inbound_http_upgrade = config
-        .inbounds()
-        .iter()
-        .any(|inbound| http_upgrade(inbound.stream()));
-    let outbound_http_upgrade = config
-        .outbounds()
-        .iter()
-        .any(|outbound| http_upgrade(outbound.stream()));
-    if (inbound_http_upgrade || outbound_http_upgrade) && !cfg!(feature = "transport-httpupgrade") {
+    if !cfg!(feature = "transport-httpupgrade")
+        && streams().any(|stream| stream.network() == StreamNetwork::HttpUpgrade)
+    {
         return Err(CorePrepareError::HttpUpgradeFeatureUnavailable);
     }
-    let inbound_http = config.inbounds().iter().any(|inbound| {
-        inbound
-            .stream()
-            .is_some_and(|stream| stream.network().is_legacy_http())
-    });
-    let outbound_http = config.outbounds().iter().any(|outbound| {
-        outbound
-            .stream()
-            .is_some_and(|stream| stream.network().is_legacy_http())
-    });
-    if (inbound_http || outbound_http) && !cfg!(feature = "transport-legacy-http") {
+    if !cfg!(feature = "transport-legacy-http")
+        && streams().any(|stream| stream.network().is_legacy_http())
+    {
         return Err(CorePrepareError::LegacyHttpFeatureUnavailable);
     }
-    let inbound_mkcp = config.inbounds().iter().any(|inbound| {
-        inbound
-            .stream()
-            .and_then(weneed_config_adapter::StreamPlan::mkcp)
-            .is_some()
-    });
-    let outbound_mkcp = config.outbounds().iter().any(|outbound| {
-        outbound
-            .stream()
-            .and_then(weneed_config_adapter::StreamPlan::mkcp)
-            .is_some()
-    });
-    let has_mkcp = inbound_mkcp || outbound_mkcp;
-    if has_mkcp && !cfg!(feature = "transport-mkcp") {
+    if !cfg!(feature = "transport-mkcp") && streams().any(|stream| stream.mkcp().is_some()) {
         return Err(CorePrepareError::MkcpFeatureUnavailable);
     }
-    let has_xhttp_inbound = config.inbounds().iter().any(|inbound| {
-        inbound
-            .stream()
-            .is_some_and(|stream| stream.xhttp().is_some())
-    });
-    if has_xhttp_inbound && !cfg!(feature = "transport-xhttp") {
+    if !cfg!(feature = "transport-xhttp") && inbound_streams().any(|stream| stream.xhttp().is_some()) {
         return Err(CorePrepareError::XhttpInboundFeatureUnavailable);
     }
-    let inbound_quic_transport = config.inbounds().iter().any(|inbound| {
-        inbound.stream().and_then(weneed_config_adapter::StreamPlan::quic).is_some()
-    });
-    let outbound_quic_transport = config.outbounds().iter().any(|outbound| {
-        outbound.stream().and_then(weneed_config_adapter::StreamPlan::quic).is_some()
-    });
-    let has_quic = inbound_quic_transport || outbound_quic_transport;
-    if has_quic && !cfg!(feature = "transport-quic") {
+    if !cfg!(feature = "transport-quic") && streams().any(|stream| stream.quic().is_some()) {
         return Err(CorePrepareError::QuicFeatureUnavailable);
     }
-    if (inbound_ws || outbound_ws) && !cfg!(feature = "transport-ws") {
+    if !cfg!(feature = "transport-ws") && streams().any(|stream| stream.network() == StreamNetwork::Ws) {
         return Err(CorePrepareError::WebSocketFeatureUnavailable);
     }
     Ok(())
@@ -283,6 +181,7 @@ pub(super) fn prepare_core_api_plane(
         live_reload: inputs.live_reload,
         rule_sets: crate::api_runtime::api_rule_set_entries(inputs.config),
         inbound_accounts,
+        outbounds: crate::api_runtime::ApiOutboundCatalog::from_config(inputs.config),
         clash_summary: crate::api_runtime::ApiClashConfigSummary::from_config(inputs.config),
         dns_observer: Arc::new(std::sync::OnceLock::new()),
         log_runtime: inputs.log_runtime,

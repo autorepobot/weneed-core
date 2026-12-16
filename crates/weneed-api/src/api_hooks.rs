@@ -322,6 +322,7 @@ mod seam_tests {
                 live_reload: None,
                 rule_sets: Box::new([]),
                 inbound_accounts: None,
+                outbounds: crate::api_runtime::ApiOutboundCatalog::default(),
                 clash_summary: ApiClashConfigSummary::default(),
                 dns_observer: Arc::new(OnceLock::new()),
                 log_runtime: None,

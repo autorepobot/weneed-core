@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod outbounds;
+
 // ---------- gRPC Server Dispatch ----------
 
 pub(super) async fn dispatch_grpc_rpc(
@@ -86,6 +88,12 @@ async fn dispatch_unary_grpc_rpc(
         }
         "/weneed.api.v1.ManagementService/CloseConnection" => handle_mgmt_close_conn(st, payload),
         "/weneed.api.v1.ManagementService/CloseAllConnections" => handle_mgmt_close_all(st),
+        "/weneed.api.v1.ManagementService/ListOutbounds" => {
+            outbounds::list(&st.bridge.outbound_catalog(), payload)
+        }
+        "/weneed.api.v1.ManagementService/GetOutbound" => {
+            outbounds::get(&st.bridge.outbound_catalog(), payload)
+        }
         "/weneed.api.v1.ManagementService/GetGroups" => {
             Ok(encode_proto_string_msg(1, &render_weneed_groups(st)))
         }

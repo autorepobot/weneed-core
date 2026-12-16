@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use http::Uri;
 
-use crate::{ConfigError, ConfigWarning, OutboundHandlerPlan, OutboundProtocolPlan};
+use crate::{ConfigError, ConfigWarning, OutboundHandlerPlan, OutboundProtocolPlan, RelayCapabilities};
 
 use super::{
     JsonObject, integer, invalid, optional_bool, optional_string, take_array, take_object,
@@ -227,41 +227,19 @@ pub enum NativeOutboundGroupVariant {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct GroupRelayCaps(u8);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GroupRelayCaps {
+    tcp_relay: bool,
+    udp_relay: bool,
+    effective: RelayCapabilities,
+}
 
 impl GroupRelayCaps {
-    const TCP_RELAY: u8 = 1 << 0;
-    const UDP_RELAY: u8 = 1 << 1;
-    const PROJECTED_TCP: u8 = 1 << 2;
-    const PROJECTED_UDP: u8 = 1 << 3;
-    const PROJECTED_ICMP: u8 = 1 << 4;
-
     const fn new(tcp_relay: bool, udp_relay: bool) -> Self {
-        let mut bits = 0u8;
-        if tcp_relay {
-            bits |= Self::TCP_RELAY | Self::PROJECTED_TCP;
-        }
-        if udp_relay {
-            bits |= Self::UDP_RELAY | Self::PROJECTED_UDP;
-        }
-        Self(bits)
-    }
-
-    const fn has(self, bit: u8) -> bool {
-        (self.0 & bit) != 0
-    }
-
-    const fn set_projected(&mut self, tcp: bool, udp: bool, icmp: bool) {
-        self.0 &= !(Self::PROJECTED_TCP | Self::PROJECTED_UDP | Self::PROJECTED_ICMP);
-        if tcp {
-            self.0 |= Self::PROJECTED_TCP;
-        }
-        if udp {
-            self.0 |= Self::PROJECTED_UDP;
-        }
-        if icmp {
-            self.0 |= Self::PROJECTED_ICMP;
+        Self {
+            tcp_relay,
+            udp_relay,
+            effective: RelayCapabilities::transport(tcp_relay, udp_relay),
         }
     }
 }
@@ -309,27 +287,31 @@ impl NativeOutboundGroupPlan {
 
     #[must_use]
     pub const fn tcp_relay(&self) -> bool {
-        self.caps.has(GroupRelayCaps::TCP_RELAY)
+        self.caps.tcp_relay
     }
 
     #[must_use]
     pub const fn udp_relay(&self) -> bool {
-        self.caps.has(GroupRelayCaps::UDP_RELAY)
+        self.caps.udp_relay
     }
 
     #[must_use]
     pub const fn supports_tcp(&self) -> bool {
-        self.caps.has(GroupRelayCaps::PROJECTED_TCP)
+        self.caps.effective.tcp
     }
 
     #[must_use]
     pub const fn supports_udp(&self) -> bool {
-        self.caps.has(GroupRelayCaps::PROJECTED_UDP)
+        self.caps.effective.udp
     }
 
     #[must_use]
     pub const fn supports_icmp(&self) -> bool {
-        self.caps.has(GroupRelayCaps::PROJECTED_ICMP)
+        self.caps.effective.icmp
+    }
+
+    pub(crate) const fn relay_capabilities(&self) -> RelayCapabilities {
+        self.caps.effective
     }
 
     #[must_use]
@@ -1210,11 +1192,9 @@ pub(super) fn resolve_and_validate_groups(
             .get_mut(idx)
             .and_then(OutboundHandlerPlan::group_mut)
         {
-            group_mut
-                .caps
-                .set_projected(projected.tcp(), projected.udp(), projected.icmp());
+            group_mut.caps.effective = projected.effective;
             if group_mut.kind == NativeOutboundGroupKind::UrlTest
-                && (!group_mut.tcp_relay() || !projected.members_tcp())
+                && (!group_mut.tcp_relay() || !projected.members_tcp)
             {
                 warnings.push(ConfigWarning {
                     path: group_mut.settings_path.clone(),
@@ -1307,44 +1287,10 @@ fn dfs_cycle_check(
 }
 
 #[derive(Clone, Copy, Default)]
-struct ProjectedCaps(u8);
-
-impl ProjectedCaps {
-    const TCP: u8 = 1 << 0;
-    const UDP: u8 = 1 << 1;
-    const ICMP: u8 = 1 << 2;
-    const MEMBERS_TCP: u8 = 1 << 3;
-
-    const fn with(mut self, bit: u8, enabled: bool) -> Self {
-        if enabled {
-            self.0 |= bit;
-        }
-        self
-    }
-
-    const fn leaf(tcp: bool, udp: bool, icmp: bool) -> Self {
-        Self(0)
-            .with(Self::TCP, tcp)
-            .with(Self::UDP, udp)
-            .with(Self::ICMP, icmp)
-            .with(Self::MEMBERS_TCP, tcp)
-    }
-
-    const fn tcp(self) -> bool {
-        (self.0 & Self::TCP) != 0
-    }
-
-    const fn udp(self) -> bool {
-        (self.0 & Self::UDP) != 0
-    }
-
-    const fn icmp(self) -> bool {
-        (self.0 & Self::ICMP) != 0
-    }
-
-    const fn members_tcp(self) -> bool {
-        (self.0 & Self::MEMBERS_TCP) != 0
-    }
+struct ProjectedCaps {
+    effective: RelayCapabilities,
+    // Fallback reachability must not make an otherwise UDP-only group probe its members.
+    members_tcp: bool,
 }
 
 fn compute_caps(
@@ -1358,62 +1304,26 @@ fn compute_caps(
     let Some(outbound) = outbounds.get(node) else {
         return ProjectedCaps::default();
     };
-    let projected = match outbound.protocol() {
-        OutboundProtocolPlan::Freedom(_) => ProjectedCaps::leaf(true, true, true),
-        OutboundProtocolPlan::Vless(vless) => {
-            ProjectedCaps::leaf(vless.tcp_relay(), vless.udp_relay(), false)
+    let projected = if let Some(group) = outbound.group() {
+        let mut members = RelayCapabilities::default();
+        for &member in group.member_indices() {
+            members = members.union(compute_caps(member, outbounds, memo).effective);
         }
-        OutboundProtocolPlan::Trojan(trojan) => {
-            ProjectedCaps::leaf(trojan.tcp_relay(), trojan.udp_relay(), false)
+        let mut effective = members;
+        if let Some(fallback) = group.fallback_outbound_index() {
+            effective = effective.union(compute_caps(fallback, outbounds, memo).effective);
         }
-        OutboundProtocolPlan::Vmess(vmess) => {
-            ProjectedCaps::leaf(vmess.tcp_relay(), vmess.udp_relay(), false)
+        effective.tcp &= group.tcp_relay();
+        effective.udp &= group.udp_relay();
+        ProjectedCaps {
+            effective,
+            members_tcp: members.tcp,
         }
-        OutboundProtocolPlan::Shadowsocks(ss) => {
-            ProjectedCaps::leaf(ss.tcp_relay(), ss.udp_relay(), false)
-        }
-        OutboundProtocolPlan::AnyTls(anytls) => {
-            ProjectedCaps::leaf(anytls.tcp_relay(), anytls.udp_relay(), false)
-        }
-        OutboundProtocolPlan::Hysteria2(hy2) => {
-            ProjectedCaps::leaf(hy2.tcp_relay(), hy2.udp_relay(), false)
-        }
-        OutboundProtocolPlan::Tuic(tuic) => {
-            ProjectedCaps::leaf(tuic.tcp_relay(), tuic.udp_relay(), false)
-        }
-        OutboundProtocolPlan::Http(_) => ProjectedCaps::leaf(true, false, false),
-        OutboundProtocolPlan::Socks(socks) => {
-            ProjectedCaps::leaf(socks.tcp_relay(), socks.udp_relay(), false)
-        }
-        OutboundProtocolPlan::Blackhole => ProjectedCaps::default(),
-        OutboundProtocolPlan::VlessReverse(rev) => {
-            ProjectedCaps::leaf(rev.tcp_relay(), rev.udp_relay(), false)
-        }
-        OutboundProtocolPlan::Wireguard(wg) => {
-            ProjectedCaps::leaf(wg.settings.tcp_relay, wg.settings.udp_relay, wg.settings.icmp_relay)
-        }
-        OutboundProtocolPlan::Group(group) => {
-            let mut m_tcp = false;
-            let mut m_udp = false;
-            let mut m_icmp = false;
-            for &m in &group.member_indices {
-                let c = compute_caps(m, outbounds, memo);
-                m_tcp |= c.tcp();
-                m_udp |= c.udp();
-                m_icmp |= c.icmp();
-            }
-            let (fb_tcp, fb_udp, fb_icmp) = match group.fallback_outbound_index() {
-                Some(fb) => {
-                    let f = compute_caps(fb, outbounds, memo);
-                    (f.tcp(), f.udp(), f.icmp())
-                }
-                None => (false, false, false),
-            };
-            ProjectedCaps::default()
-                .with(ProjectedCaps::TCP, group.tcp_relay() && (m_tcp || fb_tcp))
-                .with(ProjectedCaps::UDP, group.udp_relay() && (m_udp || fb_udp))
-                .with(ProjectedCaps::ICMP, m_icmp || fb_icmp)
-                .with(ProjectedCaps::MEMBERS_TCP, m_tcp)
+    } else {
+        let effective = outbound.protocol().relay_capabilities();
+        ProjectedCaps {
+            effective,
+            members_tcp: effective.tcp,
         }
     };
     if let Some(slot) = memo.get_mut(node) {
@@ -1422,52 +1332,25 @@ fn compute_caps(
     projected
 }
 
+fn capabilities_at(index: usize, outbounds: &[OutboundHandlerPlan]) -> RelayCapabilities {
+    outbounds
+        .get(index)
+        .map_or_default(|outbound| outbound.protocol().relay_capabilities())
+}
+
 #[must_use]
 pub fn outbound_supports_tcp(index: usize, outbounds: &[OutboundHandlerPlan]) -> bool {
-    match outbounds.get(index).map(OutboundHandlerPlan::protocol) {
-        Some(OutboundProtocolPlan::Blackhole) | None => false,
-        Some(OutboundProtocolPlan::AnyTls(anytls)) => anytls.tcp_relay(),
-        Some(OutboundProtocolPlan::Hysteria2(hy2)) => hy2.tcp_relay(),
-        Some(OutboundProtocolPlan::Tuic(tuic)) => tuic.tcp_relay(),
-        Some(OutboundProtocolPlan::Trojan(trojan)) => trojan.tcp_relay(),
-        Some(OutboundProtocolPlan::Vmess(vmess)) => vmess.tcp_relay(),
-        Some(OutboundProtocolPlan::Shadowsocks(ss)) => ss.tcp_relay(),
-        Some(OutboundProtocolPlan::Socks(socks)) => socks.tcp_relay(),
-        Some(OutboundProtocolPlan::VlessReverse(rev)) => rev.tcp_relay(),
-        Some(OutboundProtocolPlan::Wireguard(wg)) => wg.settings.tcp_relay,
-        Some(OutboundProtocolPlan::Vless(vless)) => vless.tcp_relay(),
-        Some(OutboundProtocolPlan::Group(group)) => group.supports_tcp(),
-        Some(_) => true,
-    }
+    capabilities_at(index, outbounds).tcp
 }
 
 #[must_use]
 pub fn outbound_supports_udp(index: usize, outbounds: &[OutboundHandlerPlan]) -> bool {
-    match outbounds.get(index).map(OutboundHandlerPlan::protocol) {
-        Some(OutboundProtocolPlan::Freedom(_)) => true,
-        Some(OutboundProtocolPlan::Trojan(trojan)) => trojan.udp_relay(),
-        Some(OutboundProtocolPlan::Vmess(vmess)) => vmess.udp_relay(),
-        Some(OutboundProtocolPlan::Shadowsocks(ss)) => ss.udp_relay(),
-        Some(OutboundProtocolPlan::Vless(vless)) => vless.udp_relay(),
-        Some(OutboundProtocolPlan::AnyTls(anytls)) => anytls.udp_relay(),
-        Some(OutboundProtocolPlan::Hysteria2(hy2)) => hy2.udp_relay(),
-        Some(OutboundProtocolPlan::Tuic(tuic)) => tuic.udp_relay(),
-        Some(OutboundProtocolPlan::Socks(socks)) => socks.udp_relay(),
-        Some(OutboundProtocolPlan::VlessReverse(rev)) => rev.udp_relay(),
-        Some(OutboundProtocolPlan::Wireguard(wg)) => wg.settings.udp_relay,
-        Some(OutboundProtocolPlan::Http(_) | OutboundProtocolPlan::Blackhole) | None => false,
-        Some(OutboundProtocolPlan::Group(group)) => group.supports_udp(),
-    }
+    capabilities_at(index, outbounds).udp
 }
 
 #[must_use]
 pub fn outbound_supports_icmp(index: usize, outbounds: &[OutboundHandlerPlan]) -> bool {
-    match outbounds.get(index).map(OutboundHandlerPlan::protocol) {
-        Some(OutboundProtocolPlan::Freedom(_)) => true,
-        Some(OutboundProtocolPlan::Wireguard(wg)) => wg.settings.icmp_relay,
-        Some(OutboundProtocolPlan::Group(group)) => group.supports_icmp(),
-        _ => false,
-    }
+    capabilities_at(index, outbounds).icmp
 }
 
 /// Collects all outbound indices reachable from `root_index` (including `root_index` itself),

@@ -5,7 +5,7 @@ use super::*;
 use std::net::Ipv4Addr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use weneed_config_adapter::parse_native_config_json;
+use weneed_config_adapter::{outbound_supports_icmp, parse_native_config_json};
 
 fn write_temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -895,12 +895,12 @@ fn pure_udp_member_skips_tcp_probe_and_stays_eligible_for_udp_selection() {
             assert_eq!(
                 slot.member_caps.as_ref(),
                 &[
-                    MemberCaps {
+                    RelayCapabilities {
                         tcp: false,
                         udp: true,
                         icmp: false,
                     },
-                    MemberCaps {
+                    RelayCapabilities {
                         tcp: true,
                         udp: true,
                         icmp: true,

@@ -253,26 +253,12 @@ where
             OutboundProtocolPlan::Blackhole => {
                 blackholes.insert(index);
             }
-            OutboundProtocolPlan::Vless(_)
-            | OutboundProtocolPlan::Trojan(_)
-            | OutboundProtocolPlan::Shadowsocks(_)
-            | OutboundProtocolPlan::Vmess(_)
-            | OutboundProtocolPlan::Http(_)
-            | OutboundProtocolPlan::Socks(_)
-            | OutboundProtocolPlan::VlessReverse(_)
-            | OutboundProtocolPlan::Wireguard(_)
-            | OutboundProtocolPlan::Group(_) => {}
-            OutboundProtocolPlan::AnyTls(_) => {
-                #[cfg(not(feature = "transport-anytls"))]
-                return Err(unsupported("AnyTLS transport is disabled"));
-            }
-            OutboundProtocolPlan::Hysteria2(_) => {
-                #[cfg(not(feature = "transport-hysteria2"))]
-                return Err(unsupported("Hysteria 2 transport is disabled"));
-            }
-            OutboundProtocolPlan::Tuic(_) => {
-                #[cfg(not(feature = "transport-tuic"))]
-                return Err(unsupported("TUIC transport is disabled"));
+            protocol => {
+                if let Some(feature) =
+                    crate::protocol_availability::ProtocolFeature::missing_outbound(protocol)
+                {
+                    return Err(unsupported(feature.disabled_message()));
+                }
             }
         }
     }

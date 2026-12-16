@@ -19,6 +19,7 @@ use crate::live_reload::LiveReloadRegistry;
 use crate::ntp_sync::NtpClock;
 use crate::stats_runtime::StatsCollector;
 
+use super::outbounds::ApiOutboundCatalog;
 use super::ui_bundle::ApiUiNetworkContext;
 
 #[derive(Clone)]
@@ -147,28 +148,26 @@ impl ApiClashConfigSummary {
 
         let mut leaf_outbounds = Vec::new();
         for out in config.outbounds() {
-            let (clash_type, udp) = match out.protocol() {
+            let clash_type = match out.protocol() {
                 OutboundProtocolPlan::Group(_) => continue,
-                OutboundProtocolPlan::Freedom(_) => ("Direct", true),
-                OutboundProtocolPlan::Blackhole => ("Reject", false),
-                OutboundProtocolPlan::Vless(_) => ("VLESS", true),
-                OutboundProtocolPlan::Vmess(_) => ("VMess", true),
-                OutboundProtocolPlan::Trojan(_) => ("Trojan", true),
-                OutboundProtocolPlan::Shadowsocks(_) => ("Shadowsocks", true),
-                OutboundProtocolPlan::Hysteria2(_) => ("Hysteria2", true),
-                OutboundProtocolPlan::Tuic(_) => ("TUIC", true),
-                OutboundProtocolPlan::Wireguard(_) => ("WireGuard", true),
-                OutboundProtocolPlan::Socks(s) => ("Socks5", s.udp_relay()),
-                OutboundProtocolPlan::Http(_) => ("Http", false),
-                OutboundProtocolPlan::AnyTls(_) => ("AnyTLS", false),
-                OutboundProtocolPlan::VlessReverse(rev) => {
-                    ("VlessReverse", rev.udp_relay())
-                }
+                OutboundProtocolPlan::Freedom(_) => "Direct",
+                OutboundProtocolPlan::Blackhole => "Reject",
+                OutboundProtocolPlan::Vless(_) => "VLESS",
+                OutboundProtocolPlan::Vmess(_) => "VMess",
+                OutboundProtocolPlan::Trojan(_) => "Trojan",
+                OutboundProtocolPlan::Shadowsocks(_) => "Shadowsocks",
+                OutboundProtocolPlan::Hysteria2(_) => "Hysteria2",
+                OutboundProtocolPlan::Tuic(_) => "TUIC",
+                OutboundProtocolPlan::Wireguard(_) => "WireGuard",
+                OutboundProtocolPlan::Socks(_) => "Socks5",
+                OutboundProtocolPlan::Http(_) => "Http",
+                OutboundProtocolPlan::AnyTls(_) => "AnyTLS",
+                OutboundProtocolPlan::VlessReverse(_) => "VlessReverse",
             };
             leaf_outbounds.push(ApiClashLeafProxy {
                 tag: out.tag().into(),
                 clash_type,
-                udp,
+                udp: out.protocol().relay_capabilities().udp,
             });
         }
 
@@ -422,6 +421,7 @@ pub struct ApiBackendHandles {
     pub live_reload: Option<Arc<LiveReloadRegistry>>,
     pub rule_sets: Box<[ApiRuleSetEntry]>,
     pub inbound_accounts: Option<Arc<crate::inbound_accounts::InboundAccountManager>>,
+    pub outbounds: ApiOutboundCatalog,
     pub clash_summary: ApiClashConfigSummary,
     pub dns_observer: Arc<OnceLock<crate::config_driven_dns::ConfiguredNetworkObserver>>,
     pub log_runtime: Option<Arc<crate::LogRuntime>>,
@@ -614,6 +614,14 @@ impl ApiControlBridge {
     #[must_use]
     pub fn outbound_groups(&self) -> Option<Arc<dyn ApiOutboundGroupController>> {
         self.handles().outbound_groups
+    }
+
+    pub(super) fn outbound_catalog(&self) -> ApiOutboundCatalog {
+        self.handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outbounds
+            .clone()
     }
 
     pub fn handles(&self) -> ApiBackendHandles {

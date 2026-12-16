@@ -216,6 +216,7 @@ pub(crate) use weneed_protocols::inbound_detour;
 ))]
 pub(crate) use weneed_tun_platform::transparent_inbound;
 mod outbound_mux_pool;
+mod protocol_availability;
 mod proxy_outbound;
 mod raw_native;
 mod routing_resolution;

@@ -127,6 +127,37 @@ fn peer<F: FnOnce(std::net::TcpStream) + Send + 'static>(
     (address, thread)
 }
 
+#[cfg(any(feature = "transport-anytls", feature = "transport-tuic"))]
+#[tokio::test]
+async fn tcp_only_outbound_refuses_datagrams_before_network_io() {
+    let cases = [
+        #[cfg(feature = "transport-anytls")]
+        ("anytls", json!({"password":"fixture","udpRelay":false})),
+        #[cfg(feature = "transport-tuic")]
+        ("tuic", json!({"uuid":"12345678-aaaa-4000-8000-000000000001","udpRelay":false})),
+    ];
+    for (protocol, settings) in cases {
+        let network = platform();
+        let audit = network.clone();
+        let node = json!({
+            "tag":"tcp-only","protocol":protocol,
+            "server":{"address":"127.0.0.1","port":crate::test_ports::free_v4_tcp_port()},
+            "security":{"type":"tls","settings":{"serverName":"relay.example"}},
+            "settings":settings
+        });
+        let prepared = bundle(json!([node]), json!([]), network);
+        let before = audit.report().sockets_created();
+        let result = open_result(&prepared, target()).await;
+        let err = result.err().expect("disabled UDP must be refused");
+        let cause = match &err {
+            TunUdpError::Selected { error, .. } => error.as_ref(),
+            other => other,
+        };
+        assert_eq!(cause, &TunUdpError::Unsupported, "{protocol}: {err:?}");
+        assert_eq!(audit.report().sockets_created(), before, "{protocol}");
+    }
+}
+
 #[tokio::test]
 async fn udp_protocol_port_ip_routes_and_blackhole_create_zero_sockets() {
     let network = platform();

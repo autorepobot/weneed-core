@@ -514,6 +514,7 @@ impl PreparedTunCore {
                     wireguard_endpoints: bundle.wireguard_endpoints.clone(),
                 },
             )),
+            outbounds: crate::api_runtime::ApiOutboundCatalog::from_config(config),
             clash_summary: crate::api_runtime::ApiClashConfigSummary::from_config(config),
             dns_observer: Arc::clone(&dns_observer_cell),
             log_runtime: Some(Arc::clone(&bundle.log_runtime)),

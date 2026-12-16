@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use weneed_config_adapter::{
     CoreConfigPlan, NativeOutboundGroupKind, NativeOutboundGroupPlan, NativeOutboundGroupVariant,
-    outbound_supports_icmp, outbound_supports_tcp, outbound_supports_udp,
+    RelayCapabilities,
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, IngressContext, Network, RouteNetwork};
@@ -37,14 +37,7 @@ pub use weneed_api::api_hooks::{
 #[derive(Clone, Debug)]
 struct OutboundMeta {
     is_group: bool,
-    caps: MemberCaps,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct MemberCaps {
-    tcp: bool,
-    udp: bool,
-    icmp: bool,
+    caps: RelayCapabilities,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -209,7 +202,7 @@ struct GroupRuntimeState {
 struct GroupSlot {
     tag: Box<str>,
     plan: NativeOutboundGroupPlan,
-    member_caps: Box<[MemberCaps]>,
+    member_caps: Box<[RelayCapabilities]>,
     state: Mutex<GroupRuntimeState>,
 }
 
@@ -516,14 +509,9 @@ impl OutboundGroupRegistry {
         let plan_outbounds = config.outbounds();
         let outbounds: Box<[OutboundMeta]> = plan_outbounds
             .iter()
-            .enumerate()
-            .map(|(index, outbound)| OutboundMeta {
+            .map(|outbound| OutboundMeta {
                 is_group: outbound.group().is_some(),
-                caps: MemberCaps {
-                    tcp: outbound_supports_tcp(index, plan_outbounds),
-                    udp: outbound_supports_udp(index, plan_outbounds),
-                    icmp: outbound_supports_icmp(index, plan_outbounds),
-                },
+                caps: outbound.protocol().relay_capabilities(),
             })
             .collect();
 
@@ -532,10 +520,10 @@ impl OutboundGroupRegistry {
         let mut tag_to_slot = HashMap::new();
         for outbound in plan_outbounds {
             if let Some(group) = outbound.group() {
-                let member_caps: Box<[MemberCaps]> = group
+                let member_caps: Box<[RelayCapabilities]> = group
                     .member_indices()
                     .iter()
-                    .map(|&idx| outbounds.get(idx).map_or(MemberCaps::default(), |m| m.caps))
+                    .map(|&idx| outbounds.get(idx).map_or_default(|meta| meta.caps))
                     .collect();
                 let initial_pos = match group.variant() {
                     NativeOutboundGroupVariant::Selector { default_member, .. } => group

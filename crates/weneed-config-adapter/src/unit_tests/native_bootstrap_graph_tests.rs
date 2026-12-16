@@ -10,6 +10,38 @@ fn dummy_inbound() -> serde_json::Value {
 }
 
 #[test]
+fn quic_carriers_still_require_udp_for_tcp_only_relays() {
+    let server = json!({"address":"192.0.2.1","port":443});
+    let tls = json!({"type":"tls","settings":{"serverName":"test.example"}});
+    let config = json!({
+        "general":{"schema":{"major":1,"minor":0}},
+        "inbound":dummy_inbound(),
+        "outbound":[
+            {"tag":"a","protocol":"anytls","server":server,"security":tls,
+             "settings":{"password":"fixture","udpRelay":false}},
+            {"tag":"h","protocol":"hysteria2","server":server,"security":tls,
+             "settings":{"password":"fixture","udpRelay":false}},
+            {"tag":"t","protocol":"tuic","server":server,"security":tls,
+             "settings":{"uuid":"12345678-aaaa-4000-8000-000000000001","udpRelay":false}}
+        ],
+        "route":{"final":"a"}
+    });
+    let plan = load_core_config_json(&config.to_string()).expect("valid TCP-only relays");
+    let nodes = plan.outbounds();
+    assert_eq!(nodes.len(), 3);
+    for node in nodes {
+        let caps = node.protocol().relay_capabilities();
+        assert!(caps.tcp && !caps.udp && !caps.icmp, "{}", node.tag());
+        let transport = match node.tag() {
+            "a" => super::L4Need::Tcp,
+            "h" | "t" => super::L4Need::Udp,
+            unexpected => panic!("unexpected outbound {unexpected}"),
+        };
+        assert_eq!(super::outbound_outer_l4(node), transport, "{}", node.tag());
+    }
+}
+
+#[test]
 fn dynamic_ech_without_detour_requires_domain_resolver() {
     let missing = json!({
         "general": {"schema": {"major": 1, "minor": 0}},

@@ -328,6 +328,11 @@ pub(super) async fn dispatch_request(
                     }
                 }
             }
+            (Method::GET | Method::HEAD, path)
+                if path == "/api/v1/outbounds" || path.starts_with("/api/v1/outbounds/") =>
+            {
+                return outbounds::query(&state.bridge.outbound_catalog(), path, cors_headers);
+            }
             (Method::GET | Method::HEAD, "/api/v1/groups") => {
                 return DispatchOutcome::json(
                     StatusCode::OK,
@@ -1067,6 +1072,7 @@ pub(super) async fn handle_mode_select(
 
 mod endpoints_reload;
 mod inbounds;
+mod outbounds;
 mod renderers;
 use endpoints_reload::{handle_endpoint_subroute, handle_list_endpoints};
 pub(super) use endpoints_reload::{execute_reload_op, handle_reload};
