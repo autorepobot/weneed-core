@@ -710,7 +710,7 @@ fn decode_network_type(raw: u32) -> AbiResult<Option<weneed_runtime::HostNetwork
     }
 }
 
-/// Supply the device timezone ID, or clear it with a zero length.
+/// Publish the device timezone ID, or wake OS detection with a zero length.
 ///
 /// # Safety
 /// For nonzero length, the pointer must be readable for `len` bytes and

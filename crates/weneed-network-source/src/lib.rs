@@ -101,6 +101,8 @@ pub mod unix_protect;
 pub mod pf_natlook;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod darwin;
+#[cfg(target_os = "ios")]
+pub mod ios_timezone;
 #[cfg(target_os = "freebsd")]
 pub mod freebsd;
 #[cfg(any(target_os = "freebsd", test))]

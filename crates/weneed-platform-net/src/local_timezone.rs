@@ -1,29 +1,22 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Platform detection is run only by the preparing thread and refresh owner.
+//! Platform detection runs on the preparing thread and refresh owner.
+//! A host push validates the supplied ID before publishing it to live slots.
 //! Explicit names are resolved afresh on every probe, including a new TZDIR.
 use std::path::{Component, Path};
-use std::sync::{PoisonError, RwLock};
 use weneed_routing_core::{CompiledTimeZone, TimeZoneDatabase, read_local_time_zone};
 
+mod host;
+#[cfg(any(test, feature = "test-support"))]
+pub use host::HostTimeZones;
+pub use host::{TimeZoneSubscription, TimeZoneUpdate, set_host_time_zone};
+#[cfg(any(test, not(any(windows, target_os = "android"))))]
+mod openwrt;
+#[cfg(any(test, not(any(windows, target_os = "android"))))]
+mod unix;
 #[cfg(windows)]
 mod windows;
-
-static HOST_ZONE: RwLock<Option<Box<str>>> = RwLock::new(None);
-
-/// Supply the host device's IANA zone ID, e.g. from Android's timezone change
-/// notification. Applies to the next local refresh. None restores OS detection.
-///
-/// # Errors
-/// Rejects invalid and unavailable named zones without changing the prior value.
-pub fn set_host_time_zone(name: Option<&str>) -> Result<(), String> {
-    if let Some(name) = name {
-        TimeZoneDatabase::default().named(name)?;
-    }
-    *HOST_ZONE.write().unwrap_or_else(PoisonError::into_inner) = name.map(Box::from);
-    Ok(())
-}
 
 /// Snapshot the current host timezone with no process-global result cache.
 ///
@@ -31,14 +24,13 @@ pub fn set_host_time_zone(name: Option<&str>) -> Result<(), String> {
 /// Fails instead of substituting UTC when a probe or parse fails.
 pub fn probe_local_time_zone(unix_ms: i64) -> Result<CompiledTimeZone, String> {
     let database = TimeZoneDatabase::default();
-    let supplied = HOST_ZONE
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    let supplied = host::current();
     let zone = if let Some(id) = supplied {
         database.host_zone(&id)?
     } else {
         match std::env::var("TZ") {
+            #[cfg(target_os = "linux")]
+            Ok(setting) if setting.is_empty() => unix::probe(&database, true)?,
             Ok(setting) => from_setting(&database, &setting)?,
             Err(std::env::VarError::NotPresent) => platform_zone(&database, unix_ms)?,
             Err(std::env::VarError::NotUnicode(_)) => return Err("non-UTF8 TZ setting".into()),
@@ -59,6 +51,10 @@ fn from_setting(database: &TimeZoneDatabase, setting: &str) -> Result<CompiledTi
     if path.is_absolute() || name.starts_with("./") || name.starts_with("../") {
         return from_file(path, None)?.ok_or_else(|| "TZ file unavailable".into());
     }
+    named_or_posix(database, name)
+}
+
+fn named_or_posix(database: &TimeZoneDatabase, name: &str) -> Result<CompiledTimeZone, String> {
     match database.host_zone(name) {
         Ok(zone) => Ok(zone),
         Err(reason) => CompiledTimeZone::from_posix(name).map_err(|_| reason),
@@ -104,27 +100,11 @@ fn platform_zone(database: &TimeZoneDatabase, _: i64) -> Result<CompiledTimeZone
 
 #[cfg(not(any(windows, target_os = "android")))]
 fn platform_zone(database: &TimeZoneDatabase, _: i64) -> Result<CompiledTimeZone, String> {
-    use std::io::Read;
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut hint = String::new();
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-    if let Ok(file) = options.open("/etc/timezone")
-        && file.metadata().is_ok_and(|meta| meta.is_file())
-        && file.take(256).read_to_string(&mut hint).is_err()
-    {
-        // The optional hint must not suppress an otherwise usable localtime file.
-        hint.clear();
-    }
-    let name = (!hint.trim().is_empty()).then(|| hint.trim());
-    if let Some(zone) = from_file(Path::new("/etc/localtime"), name)? {
-        return Ok(zone);
-    }
-    database.host_zone(name.ok_or("no local timezone source")?)
+    unix::probe(database, false)
 }
+
+#[cfg(test)]
+mod sources_tests;
 
 #[cfg(test)]
 mod tests {

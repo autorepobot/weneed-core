@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Per-generation local timezone lifecycle. The worker is the only refresher.
+//! Per-generation local timezone lifecycle. Each owner serializes platform
+//! probes with immediate, versioned host notifications.
 //! The initial sample is ready before listeners start. No executor is required
 //! for routing, and no owner or timer is created for named/fixed-only rules.
 
@@ -11,8 +12,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use weneed_config_adapter::{CoreConfigPlan, NativeLogLevel};
-use weneed_platform_net::local_timezone::probe_local_time_zone;
-use weneed_routing_core::{CompiledTimeZone, LocalTimeZone, NativeRouteRule};
+use weneed_platform_net::local_timezone::{
+    TimeZoneSubscription, TimeZoneUpdate, probe_local_time_zone,
+};
+use weneed_routing_core::{CompiledTimeZone, NativeRouteRule};
 
 use crate::ntp_sync::{NtpClock, system_now_unix_ms};
 use crate::{CancellationToken, LogRuntime};
@@ -20,8 +23,12 @@ use crate::{CancellationToken, LogRuntime};
 const REFRESH: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(10);
 
+fn next_refresh(failure: Option<&str>) -> Instant {
+    Instant::now() + if failure.is_some() { RETRY } else { REFRESH }
+}
+
 pub(crate) struct PreparedLocalTime {
-    slot: Arc<LocalTimeZone>,
+    subscription: TimeZoneSubscription,
     refresh_at: Instant,
     failure: Option<String>,
 }
@@ -30,23 +37,19 @@ impl PreparedLocalTime {
     pub(crate) fn prepare(config: &CoreConfigPlan) -> Option<Self> {
         let env = NativeRouteRule::find_shared_route_env(config.routing()?.native_rules()?)?;
         let slot = Arc::clone(env.local_time()?);
-        Some(Self::sample(
-            slot,
-            probe_local_time_zone(system_now_unix_ms()),
-        ))
+        Some(Self::prewarm(TimeZoneSubscription::new(slot), || {
+            probe_local_time_zone(system_now_unix_ms())
+        }))
     }
 
-    fn sample(slot: Arc<LocalTimeZone>, outcome: Result<CompiledTimeZone, String>) -> Self {
-        let failure = match outcome {
-            Ok(zone) => {
-                slot.publish(Arc::new(zone));
-                None
-            }
-            Err(reason) => Some(reason),
-        };
+    fn prewarm(
+        mut subscription: TimeZoneSubscription,
+        probe: impl FnOnce() -> Result<CompiledTimeZone, String>,
+    ) -> Self {
+        let failure = subscription.refresh(probe).and_then(Result::err);
         Self {
-            slot,
-            refresh_at: Instant::now() + if failure.is_some() { RETRY } else { REFRESH },
+            subscription,
+            refresh_at: next_refresh(failure.as_deref()),
             failure,
         }
     }
@@ -117,7 +120,7 @@ impl PreparedLocalTime {
             if let Some(reason) = &self.failure
                 && warned.is_none_or(|at| at.elapsed() >= REFRESH)
             {
-                let status = if self.slot.snapshot().is_some() {
+                let status = if self.subscription.slot().snapshot().is_some() {
                     "retaining the last good timezone"
                 } else {
                     "local time windows are UNKNOWN"
@@ -129,23 +132,46 @@ impl PreparedLocalTime {
                 warned = Some(Instant::now());
             }
             let delay = self.refresh_at.saturating_duration_since(Instant::now());
-            let due = timer.block_on(async {
+            let update = timer.block_on(async {
                 tokio::select! {
                     biased;
-                    () = stop.cancelled() => false,
-                    () = parent.cancelled() => false,
-                    () = tokio::time::sleep(delay) => true,
+                    () = stop.cancelled() => None,
+                    () = parent.cancelled() => None,
+                    change = self.subscription.changed() => Some(change),
+                    () = tokio::time::sleep(delay) => Some(Ok(TimeZoneUpdate::Probe)),
                 }
             });
-            if !due {
-                break;
+            match update {
+                None => break,
+                Some(Err(_)) => {
+                    warn(log, "timezone notification channel closed");
+                    break;
+                }
+                Some(Ok(TimeZoneUpdate::Published)) => {
+                    // The setter already published this zone to every slot.
+                    self.failure = None;
+                    self.refresh_at = next_refresh(None);
+                    continue;
+                }
+                Some(Ok(TimeZoneUpdate::Probe)) => {}
             }
             // Synchronous OS work stays on this private thread outside block_on.
-            let result = probe();
+            let outcome = self.subscription.refresh(|| {
+                let result = probe();
+                if stop.is_cancelled() || parent.is_cancelled() {
+                    return Err("timezone refresh cancelled".into());
+                }
+                result
+            });
             if stop.is_cancelled() || parent.is_cancelled() {
                 break;
             }
-            self = Self::sample(self.slot, result);
+            if let Some(result) = outcome {
+                self.failure = result.err();
+                self.refresh_at = next_refresh(self.failure.as_deref());
+            } else {
+                self.failure = None;
+            }
         }
     }
 }
