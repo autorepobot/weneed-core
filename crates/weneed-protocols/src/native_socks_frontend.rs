@@ -27,7 +27,7 @@ use crate::proxy_protocol::{InboundEndpointContext, read_proxy_protocol_header};
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::sni_router::{SniRouterServices, dispatch_stream_to_slot};
 use crate::native_socks_transport::{
-    NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady,
+    NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
 use crate::socks_async_auth::SocksAsyncAuthHandle;
 use crate::socks_async_session::{AsyncSocksSessionEvent, AsyncSocksSessionObserver};
@@ -223,7 +223,7 @@ pub async fn accept_native_sessions<D, O>(
     frontend: &mut NativeFrontendTaskOwner<()>,
 ) -> io::Result<()>
 where
-    D: NativeSocksDispatcher + ?Sized + 'static,
+    D: NativeTcpDispatcher + ?Sized + 'static,
     O: NativeFrontendAccounting<Report = <D::Session as NativeUploadReady>::Report>,
 {
     accept_native_sessions_with_netns(
@@ -277,7 +277,7 @@ pub async fn accept_native_sessions_with_netns<D, O>(
     frontend: &mut NativeFrontendTaskOwner<()>,
 ) -> io::Result<()>
 where
-    D: NativeSocksDispatcher + ?Sized + 'static,
+    D: NativeTcpDispatcher + ?Sized + 'static,
     O: NativeFrontendAccounting<Report = <D::Session as NativeUploadReady>::Report>,
 {
     let Some(primary_inbound) = config.inbounds().first() else {
@@ -477,7 +477,7 @@ pub async fn accept_native_inbound_listeners<D, O>(
     frontend: &mut NativeFrontendTaskOwner<()>,
 ) -> io::Result<()>
 where
-    D: NativeSocksDispatcher<Session = crate::socks_raw_async_session::RawUploadReady>
+    D: NativeTcpDispatcher<Session = crate::socks_raw_async_session::RawUploadReady>
         + ?Sized
         + 'static,
     O: NativeFrontendAccounting<Report = <D::Session as NativeUploadReady>::Report>,
@@ -699,10 +699,10 @@ static LAST_FAST_PATH_NODELAY: std::sync::atomic::AtomicU8 = std::sync::atomic::
 mod fast_path_tcp_options_tests {
     use super::*;
     use crate::native_socks_transport::{
-        NativeDispatch, NativeFuture, NativeSocksDispatcher, NativeUploadReady,
+        NativeDispatch, NativeFuture, NativeTcpDispatcher, NativeUploadReady,
     };
     use crate::socks_async_session::AsyncSocksSessionObserver;
-    use crate::socks_handshake::{PendingSocksConnect, SocksReplyVersion};
+    use crate::socks_handshake::SocksReplyVersion;
     use crate::socks_raw_async_session::{
         AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination,
     };
@@ -735,14 +735,11 @@ mod fast_path_tcp_options_tests {
             std::future::ready(Ok(AsyncRawSocksSessionTermination::Blocked))
         }
     }
-    impl NativeSocksDispatcher for RejectDispatcher {
+    impl NativeTcpDispatcher for RejectDispatcher {
         type Session = DummySession;
-        fn dispatch_socks<'a>(
+        fn dispatch_tcp<'a>(
             &'a self,
-            _pending: &'a PendingSocksConnect,
-            _core_session: Option<usize>,
-            _deadline: Instant,
-            _cancellation: &'a CancellationToken,
+            _request: crate::native_socks_transport::TcpDispatchRequest<'a>,
         ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
             Box::pin(async { Ok(NativeDispatch::Blocked) })
         }

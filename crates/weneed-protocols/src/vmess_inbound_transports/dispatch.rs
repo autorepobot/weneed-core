@@ -35,7 +35,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
 use weneed_reality_server_flight::CancellationToken;
 use crate::connection_budget::StreamBudget;
-use crate::native_socks_transport::NativeSocksDispatcher;
+use crate::native_socks_transport::NativeTcpDispatcher;
 #[cfg(feature = "transport-xhttp")]
 use crate::prefixed_io::PrefixedIo;
 use crate::raw_server_async_session::select_establishment;
@@ -103,7 +103,7 @@ pub(super) struct VmessDynCarrierContext<'a> {
     deadline: Instant,
     prepared: &'a PreparedVmessInbound,
     services: &'a SniRouterServices,
-    dispatcher: &'a dyn NativeSocksDispatcher<Session = RawUploadReady>,
+    dispatcher: &'a dyn NativeTcpDispatcher<Session = RawUploadReady>,
     admitted_at: Instant,
     #[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
     policy: SocksSessionPolicy,
@@ -146,7 +146,7 @@ pub fn dispatch_transport_carrier<'a, IO, D, O>(
 >
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized + 'a,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
     let carrier: Box<dyn crate::hooks::BoxedAsyncIo> = Box::new(carrier);

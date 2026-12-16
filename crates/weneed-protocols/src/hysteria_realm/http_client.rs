@@ -5,7 +5,7 @@
 //!
 //! Supports `http://` and `https://` (`h2` + `http/1.1` ALPN via `build_remote_tls_client_config`),
 //! dialing either directly via `PlatformNetwork` (+ `domainResolver`) or through
-//! `realm.detour` (`NativeSocksDispatcher::dispatch_outbound_index` + `serve_ready_split_io`),
+//! `realm.detour` (`NativeTcpDispatcher::dispatch_outbound_index` + `serve_ready_split_io`),
 //! plus streaming SSE `GET /v1/{id}/events` with full H1 chunked-transfer decoding.
 
 use std::fmt::Write as _;
@@ -30,7 +30,7 @@ use weneed_routing_core::{
 };
 
 use crate::connection_budget::ConnectionPermit;
-use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeSocksDispatcher};
+use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeTcpDispatcher};
 use crate::outbound_mux_pool::{MuxRegistryGuard, NullMuxObserver};
 use crate::raw_native::connect_plain_tcp;
 use crate::reality_async::RustlsAsyncStream;
@@ -537,7 +537,7 @@ pub struct RealmHttpClient {
     resolution_backend: Option<ServerResolutionBackend>,
     selector: Arc<dyn AddressSelector>,
     tls_config: Option<Arc<rustls::ClientConfig>>,
-    dispatcher: Option<Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>>>,
+    dispatcher: Option<Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>>,
     h2_pool: AsyncMutex<Option<PooledH2>>,
 }
 
@@ -551,7 +551,7 @@ impl RealmHttpClient {
         platform: PlatformNetwork,
         resolution_backend: Option<ServerResolutionBackend>,
         selector: Arc<dyn AddressSelector>,
-        dispatcher: Option<Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>>>,
+        dispatcher: Option<Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>>,
     ) -> Result<Self, &'static str> {
         let tls_config = if plan.server_origin().https {
             Some(

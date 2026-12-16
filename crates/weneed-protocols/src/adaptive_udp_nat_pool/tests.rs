@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::net::UdpSocket;
 use tokio::sync::{Barrier, mpsc};
@@ -13,7 +13,7 @@ use weneed_config_adapter::{
     NativeTunUdpNatPlan, NativeTunUdpNatPolicy, UdpAssociationMode,
 };
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{Destination, DomainName, Host, Network};
+use weneed_routing_core::{Destination, DomainName, Host, InboundPrincipal, Network};
 
 use super::{
     AdaptiveUdpNatConfig, AdaptiveUdpNatPool, AdaptiveUdpReply,
@@ -22,7 +22,7 @@ use super::{
 use crate::connection_budget::CoreResourceBudgets;
 use crate::native_socks_transport::NativeFuture;
 use crate::udp_hooks::{
-    BoundServerDirectUdpSocket, InboundUdpUser, ProtocolMultiTargetUdpReader,
+    BoundServerDirectUdpSocket, ProtocolMultiTargetUdpReader,
     ProtocolMultiTargetUdpWriter, ServerDirectUdpBindRequest, ServerProxyUdpAssociation,
     ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest, TunUdpDispatcher,
     TunUdpError, TunUdpOpen, UdpRouteBucket,
@@ -116,10 +116,9 @@ impl ProtocolMultiTargetUdpWriter for EchoMultiWriter {
 }
 
 impl TunUdpDispatcher for LocalAdaptiveTestDispatcher {
-    fn open<'a>(
+    fn open_destination<'a>(
         &'a self,
-        _target: SocketAddr,
-        _deadline: Instant,
+        _req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
         _cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
         Box::pin(async { Err(TunUdpError::Unsupported) })
@@ -231,7 +230,7 @@ impl TunUdpDispatcher for LocalAdaptiveTestDispatcher {
 
     fn open_server_proxy_udp_association<'a>(
         &'a self,
-        req: crate::udp_hooks::ServerProxyUdpOpenRequest,
+        req: crate::udp_hooks::UdpOutboundOpenRequest,
         _cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<ServerProxyUdpAssociation, TunUdpError>> {
         self.proxy_open_modes
@@ -278,7 +277,7 @@ async fn eim_shared_egress_port_and_eif_data_unmapped() {
         None,
         None,
         None,
-        InboundUdpUser::None,
+        InboundPrincipal::default(),
         NativeTunUdpNatPlan::default(),
         cancel,
     ));
@@ -339,7 +338,7 @@ async fn filtering_matrix_adf_and_apdf() {
         None,
         None,
         None,
-        InboundUdpUser::None,
+        InboundPrincipal::default(),
         NativeTunUdpNatPlan {
             mapping: NativeTunUdpNatPolicy::EndpointIndependent,
             filtering: NativeTunUdpNatPolicy::AddressDependent,
@@ -389,7 +388,7 @@ async fn filtering_matrix_adf_and_apdf() {
         None,
         None,
         None,
-        InboundUdpUser::None,
+        InboundPrincipal::default(),
         NativeTunUdpNatPlan {
             mapping: NativeTunUdpNatPolicy::EndpointIndependent,
             filtering: NativeTunUdpNatPolicy::AddressAndPortDependent,
@@ -443,7 +442,7 @@ async fn mapping_matrix_adm_and_apdm() {
         None,
         None,
         None,
-        InboundUdpUser::None,
+        InboundPrincipal::default(),
         NativeTunUdpNatPlan {
             mapping: NativeTunUdpNatPolicy::AddressDependent,
             filtering: NativeTunUdpNatPolicy::EndpointIndependent,
@@ -485,7 +484,7 @@ async fn mapping_matrix_adm_and_apdm() {
         None,
         None,
         None,
-        InboundUdpUser::None,
+        InboundPrincipal::default(),
         NativeTunUdpNatPlan {
             mapping: NativeTunUdpNatPolicy::AddressAndPortDependent,
             filtering: NativeTunUdpNatPolicy::EndpointIndependent,
@@ -525,7 +524,7 @@ async fn dual_domain_collision_isolation_and_reverse_order_replies() {
         None,
         None,
         None,
-        InboundUdpUser::None,
+        InboundPrincipal::default(),
         NativeTunUdpNatPlan::default(),
         CancellationToken::new(),
     ));
@@ -586,7 +585,7 @@ async fn domain_and_literal_ip_collision_both_orders() {
             None,
             None,
             None,
-            InboundUdpUser::None,
+            InboundPrincipal::default(),
             NativeTunUdpNatPlan::default(),
             CancellationToken::new(),
         ));
@@ -659,7 +658,7 @@ async fn route_override_anti_swallowing_and_epoch_invalidation() {
         None,
         None,
         None,
-        InboundUdpUser::None,
+        InboundPrincipal::default(),
         NativeTunUdpNatPlan::default(),
         CancellationToken::new(),
     ));
@@ -765,7 +764,7 @@ async fn route_override_address_port_restores_original_destination_direct_and_pr
         None,
         None,
         None,
-        InboundUdpUser::None,
+        InboundPrincipal::default(),
         NativeTunUdpNatPlan::default(),
         CancellationToken::new(),
     ));
@@ -832,7 +831,7 @@ async fn concurrent_collision_burst_max_sessions_cap_and_zero_leak_close() {
             None,
             None,
             None,
-            InboundUdpUser::None,
+            InboundPrincipal::default(),
             plan,
             CancellationToken::new(),
         )
@@ -925,7 +924,7 @@ async fn udp_disable_domain_unmapping_preserves_peer_ip_on_direct_and_proxy_repl
         None,
         None,
         None,
-        InboundUdpUser::None,
+        InboundPrincipal::default(),
         NativeTunUdpNatPlan::default(),
         CancellationToken::new(),
     ));
@@ -1005,7 +1004,7 @@ async fn rate_dropped_udp_upload_preserves_session_and_bucket_idle_timestamps() 
         None,
         None,
         None,
-        InboundUdpUser::None,
+        InboundPrincipal::default(),
         NativeTunUdpNatPlan::default(),
         cancel,
     )
@@ -1100,7 +1099,7 @@ async fn single_send_dual_target_first_packets_deliver_via_shared_proxy_and_dire
         None,
         None,
         None,
-        InboundUdpUser::None,
+        InboundPrincipal::default(),
         NativeTunUdpNatPlan::default(),
         cancel,
     ));

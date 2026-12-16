@@ -1393,12 +1393,17 @@ async fn handle_tuic_bi_connect(
         }
     };
     let port = dest.port();
-    let pending = PendingSocksConnect::for_tuic_proxy(
+    let pending = PendingSocksConnect::for_inbound(
         connect_host,
         port,
         Vec::new(),
         Some(Arc::clone(&ctx.identity)),
-        Some((ctx.auth_user.uuid, ctx.auth_user.name.clone())),
+        weneed_routing_core::InboundPrincipal::authenticated(
+            weneed_routing_core::OwnedInboundUser::Tuic {
+                uuid: ctx.auth_user.uuid,
+                name: ctx.auth_user.name.clone(),
+            },
+        ),
     )
     .with_endpoint_context(crate::proxy_protocol::InboundEndpointContext::direct_tcp(
         ctx.local_addr,
@@ -1440,15 +1445,16 @@ async fn handle_tuic_bi_connect(
     let mut sniff_source =
         crate::native_socks_transport::BufferedStreamSniffSource::new(&mut recv, Vec::new());
     let outcome = dispatcher
-        .dispatch_socks_with_sniff(
-            &pending,
-            Some(reg_guard.id),
-            setup_deadline,
-            &cancel,
-            None,
-            Some(peer_addr),
-            Some(&mut sniff_source),
-        )
+        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending,
+            session_id: Some(reg_guard.id),
+            deadline: setup_deadline,
+            cancel: &cancel,
+            scope: None,
+            source: Some(peer_addr),
+            sniff_source: Some(&mut sniff_source),
+            report_route_drop: true,
+        })
         .await;
     let (sniff_prefix, sniff_protocol) = sniff_source.into_parts();
     let ready = match outcome {
@@ -1549,7 +1555,6 @@ async fn serve_tuic_uot_stream(
         return;
     };
     let setup_deadline = Instant::now() + ctx.services.establishment_timeout;
-    let tuic_user = Some((ctx.auth_user.uuid, ctx.auth_user.name.clone()));
     let rate_limiter = sub_policy
         .as_ref()
         .or(ctx.admitted_policy.as_deref())
@@ -1589,12 +1594,16 @@ async fn serve_tuic_uot_stream(
         let open_res = open_tuic_uot_connect_target(
             &udp_dispatcher,
             dest,
-            dest_port,
             setup_deadline,
             &cancel,
             peer_addr,
-            ctx,
-            tuic_user,
+            &ctx.identity,
+            weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::Tuic {
+                    uuid: ctx.auth_user.uuid,
+                    name: ctx.auth_user.name.clone(),
+                },
+            ),
         )
         .await;
         let Ok(open) = open_res else {
@@ -1705,10 +1714,12 @@ async fn serve_tuic_uot_stream(
             Some(Arc::clone(&ctx.identity)),
             Some(peer_addr),
             None,
-            crate::udp_hooks::InboundUdpUser::Tuic {
-                uuid: ctx.auth_user.uuid,
-                name: ctx.auth_user.name.clone(),
-            },
+            weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::Tuic {
+                    uuid: ctx.auth_user.uuid,
+                    name: ctx.auth_user.name.clone(),
+                },
+            ),
             ctx.udp_nat,
             cancel.clone(),
         )
@@ -2065,10 +2076,12 @@ async fn run_server_udp_worker(
                                 Some(Arc::clone(&ctx.identity)),
                                 Some(peer_addr),
                                 None,
-                                crate::udp_hooks::InboundUdpUser::Tuic {
-                                    uuid: ctx.auth_user.uuid,
-                                    name: ctx.auth_user.name.clone(),
-                                },
+                                weneed_routing_core::InboundPrincipal::authenticated(
+                                    weneed_routing_core::OwnedInboundUser::Tuic {
+                                        uuid: ctx.auth_user.uuid,
+                                        name: ctx.auth_user.name.clone(),
+                                    },
+                                ),
                                 ctx.udp_nat,
                                 assoc_cancel.clone(),
                             )
@@ -2128,67 +2141,28 @@ async fn run_server_udp_worker(
 }
 
 #[cfg(feature = "tun-tcp")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "UoT connected target open helper forwards dispatcher, identity, peer, user, and cancellation"
-)]
 async fn open_tuic_uot_connect_target(
     udp_dispatcher: &Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>,
     dest: weneed_routing_core::Destination,
-    dest_port: u16,
-    setup_deadline: Instant,
-    cancel: &CancellationToken,
-    peer_addr: SocketAddr,
-    ctx: &TuicSessionContext,
-    tuic_user: Option<([u8; 16], Box<str>)>,
-) -> Result<crate::tun_udp_outbound::TunUdpOpen, crate::tun_udp_outbound::TunUdpError> {
-    let user = crate::udp_hooks::InboundUdpUser::Tuic {
-        uuid: ctx.auth_user.uuid,
-        name: ctx.auth_user.name.clone(),
-    };
-    open_tuic_uot_connect_target_with_parts(
-        udp_dispatcher,
-        dest,
-        dest_port,
-        setup_deadline,
-        cancel,
-        peer_addr,
-        &ctx.identity,
-        tuic_user,
-        user,
-    )
-    .await
-}
-
-#[cfg(feature = "tun-tcp")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "UoT connected target open helper forwards dispatcher, identity, peer, user, and cancellation"
-)]
-async fn open_tuic_uot_connect_target_with_parts(
-    udp_dispatcher: &Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>,
-    dest: weneed_routing_core::Destination,
-    dest_port: u16,
     setup_deadline: Instant,
     cancel: &CancellationToken,
     peer_addr: SocketAddr,
     identity: &Arc<InboundIdentity>,
-    tuic_user: Option<([u8; 16], Box<str>)>,
-    inbound_user: crate::udp_hooks::InboundUdpUser,
+    inbound_user: weneed_routing_core::InboundPrincipal,
 ) -> Result<crate::tun_udp_outbound::TunUdpOpen, crate::tun_udp_outbound::TunUdpError> {
+    let dest_port = dest.port();
     match udp_dispatcher
-        .open_inbound_udp(
-            crate::udp_hooks::InboundUdpOpenRequest {
+        .open_destination(
+            crate::udp_hooks::UdpDestinationOpenRequest {
                 logical: dest,
                 deadline: setup_deadline,
                 scope: None,
                 source: Some(peer_addr),
                 inbound: Some(Arc::clone(identity)),
-                unassigned_host: false,
-                user: match tuic_user {
-                    Some((uuid, name)) => crate::udp_hooks::InboundUdpUser::Tuic { uuid, name },
-                    None => crate::udp_hooks::InboundUdpUser::None,
+                origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
+                    unassigned_host: false,
                 },
+                principal: inbound_user.clone(),
                 initial_payload: None,
                 dscp: None,
             },
@@ -2207,7 +2181,7 @@ async fn open_tuic_uot_connect_target_with_parts(
                     source: Some(peer_addr),
                     target_port: dest_port,
                     source_rewritten: false,
-                    user: &inbound_user,
+                    principal: &inbound_user,
                     capture_domain: None,
                 },
                 cancel.clone(),
@@ -2550,19 +2524,10 @@ mod tests {
                 self.hijack.clone()
             }
 
-            fn open<'a>(
+            fn open_destination<'a>(
                 &'a self,
-                _target: SocketAddr,
-                _deadline: Instant,
+                _req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
                 _cancel: &'a CancellationToken,
-            ) -> crate::native_socks_transport::NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-                Box::pin(async { Err(TunUdpError::Dispatch(crate::TcpDispatchError::DnsIntercept)) })
-            }
-
-            fn open_inbound_udp<'a>(
-                &'a self,
-                _req: crate::udp_hooks::InboundUdpOpenRequest<'a>,
-                _cancellation: &'a CancellationToken,
             ) -> crate::native_socks_transport::NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
                 Box::pin(async { Err(TunUdpError::Dispatch(crate::TcpDispatchError::DnsIntercept)) })
             }
@@ -2610,21 +2575,21 @@ mod tests {
         let dest = Destination::new(Network::Udp, Host::Ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))), 53);
         let peer: SocketAddr = "127.0.0.1:50500".parse().unwrap();
         let cancel = CancellationToken::new();
-        let user = crate::udp_hooks::InboundUdpUser::Tuic {
-            uuid: [0x11; 16],
-            name: "u".into(),
-        };
+        let user = weneed_routing_core::InboundPrincipal::authenticated(
+            weneed_routing_core::OwnedInboundUser::Tuic {
+                uuid: [0x11; 16],
+                name: "u".into(),
+            },
+        );
 
         // Positive: DnsIntercept + active dns_hijack opens a virtual DNS hijack UDP channel and answers A query.
-        let outcome = open_tuic_uot_connect_target_with_parts(
+        let outcome = open_tuic_uot_connect_target(
             &udp_disp,
             dest.clone(),
-            53,
             Instant::now() + Duration::from_secs(2),
             &cancel,
             peer,
             &identity,
-            Some(([0x11; 16], "u".into())),
             user.clone(),
         )
         .await
@@ -2655,15 +2620,13 @@ mod tests {
         // Negative: without dns_hijack, DnsIntercept propagates as error instead of opening.
         let no_hijack_disp: Arc<dyn TunUdpDispatcher> =
             Arc::new(InterceptingUdpDispatcher { hijack: None });
-        let err = open_tuic_uot_connect_target_with_parts(
+        let err = open_tuic_uot_connect_target(
             &no_hijack_disp,
             dest,
-            53,
             Instant::now() + Duration::from_secs(2),
             &CancellationToken::new(),
             peer,
             &identity,
-            Some(([0x11; 16], "u".into())),
             user,
         )
         .await

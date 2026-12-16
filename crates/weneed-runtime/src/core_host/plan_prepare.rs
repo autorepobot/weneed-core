@@ -69,13 +69,17 @@ pub(super) fn validate_transports(
     if !cfg!(feature = "transport-mkcp") && streams().any(|stream| stream.mkcp().is_some()) {
         return Err(CorePrepareError::MkcpFeatureUnavailable);
     }
-    if !cfg!(feature = "transport-xhttp") && inbound_streams().any(|stream| stream.xhttp().is_some()) {
+    if !cfg!(feature = "transport-xhttp")
+        && inbound_streams().any(|stream| stream.xhttp().is_some())
+    {
         return Err(CorePrepareError::XhttpInboundFeatureUnavailable);
     }
     if !cfg!(feature = "transport-quic") && streams().any(|stream| stream.quic().is_some()) {
         return Err(CorePrepareError::QuicFeatureUnavailable);
     }
-    if !cfg!(feature = "transport-ws") && streams().any(|stream| stream.network() == StreamNetwork::Ws) {
+    if !cfg!(feature = "transport-ws")
+        && streams().any(|stream| stream.network() == StreamNetwork::Ws)
+    {
         return Err(CorePrepareError::WebSocketFeatureUnavailable);
     }
     Ok(())

@@ -1827,12 +1827,17 @@ async fn handle_hy2_tcp_stream(
             SocksConnectHost::Domain(domain.as_str().as_bytes().to_vec().into_boxed_slice())
         }
     };
-    let pending = PendingSocksConnect::for_hysteria2_proxy(
+    let pending = PendingSocksConnect::for_inbound(
         connect_host,
         port,
         Vec::new(),
         Some(Arc::clone(&ctx.identity)),
-        Some((ctx.auth_user.account_id.clone(), ctx.auth_user.name.clone())),
+        weneed_routing_core::InboundPrincipal::authenticated(
+            weneed_routing_core::OwnedInboundUser::Hysteria2 {
+                account_id: ctx.auth_user.account_id.clone(),
+                name: ctx.auth_user.name.clone(),
+            },
+        ),
     )
     .with_endpoint_context(crate::proxy_protocol::InboundEndpointContext::direct_tcp(
         ctx.local_addr,
@@ -1888,15 +1893,16 @@ async fn handle_hy2_tcp_stream(
         last_sniff_protocol: None,
     };
     let outcome = dispatcher
-        .dispatch_socks_with_sniff(
-            &pending,
-            Some(reg_guard.id),
-            setup_deadline,
-            &cancel,
-            None,
-            Some(peer_addr),
-            Some(&mut sniff_source),
-        )
+        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending,
+            session_id: Some(reg_guard.id),
+            deadline: setup_deadline,
+            cancel: &cancel,
+            scope: None,
+            source: Some(peer_addr),
+            sniff_source: Some(&mut sniff_source),
+            report_route_drop: true,
+        })
         .await;
     let sniff_prefix = sniff_source.prefix;
     let sniff_protocol = sniff_source.last_sniff_protocol;
@@ -2061,10 +2067,12 @@ fn open_hy2_udp_session(
             Some(Arc::clone(&ctx.identity)),
             Some(current_peer),
             None,
-            crate::udp_hooks::InboundUdpUser::Hysteria2 {
-                account_id: ctx.auth_user.account_id.clone(),
-                name: ctx.auth_user.name.clone(),
-            },
+            weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::Hysteria2 {
+                    account_id: ctx.auth_user.account_id.clone(),
+                    name: ctx.auth_user.name.clone(),
+                },
+            ),
             ctx.udp_nat,
             sess_cancel.clone(),
         )

@@ -17,7 +17,7 @@ use crate::anytls_native::AnyTlsRegistry;
 use crate::hysteria2::Hysteria2Registry;
 #[cfg(feature = "transport-tuic")]
 use crate::tuic::TuicRegistry;
-use crate::native_socks_transport::NativeSocksDispatcher;
+use crate::native_socks_transport::NativeTcpDispatcher;
 use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_raw_async_session::RawUploadReady;
 use crate::tcp_dispatcher::DispatcherCounters;
@@ -86,7 +86,7 @@ pub(crate) struct RawDispatchBundle {
     pub(crate) udp: Option<Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>>,
     #[cfg(feature = "tun-tcp")]
     pub(crate) streams: crate::connection_budget::StreamBudget,
-    pub(crate) dispatcher: Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>>,
+    pub(crate) dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
     pub(crate) counters: Arc<DispatcherCounters>,
     pub(crate) registry: Arc<RawRegistry>,
     pub(crate) io_counters: Arc<RawCounters>,

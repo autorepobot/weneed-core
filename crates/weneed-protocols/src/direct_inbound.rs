@@ -34,7 +34,7 @@ use weneed_routing_core::{InboundIdentity, InboundProtocol};
 use crate::connection_budget::StreamBudget;
 use crate::http_proxy_inbound::InboundClientIo;
 use crate::native_socks_transport::{
-    NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady,
+    NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
 use crate::socks_async_session::{
     AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver,
@@ -246,7 +246,7 @@ pub async fn serve_direct_tcp_io<D, O>(
     streams: &StreamBudget,
 ) -> <D::Session as NativeUploadReady>::Report
 where
-    D: NativeSocksDispatcher + ?Sized,
+    D: NativeTcpDispatcher + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let mut report = <D::Session as NativeUploadReady>::Report::new_report();
@@ -286,10 +286,10 @@ async fn run_direct_tcp_session<D, O>(
     report: &mut <D::Session as NativeUploadReady>::Report,
 ) -> Result<<<D::Session as NativeUploadReady>::Report as NativeFrontendReport>::End, AsyncSocksSessionError>
 where
-    D: NativeSocksDispatcher + ?Sized,
+    D: NativeTcpDispatcher + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
-    type ReportOf<D> = <D as NativeSocksDispatcher>::Session;
+    type ReportOf<D> = <D as NativeTcpDispatcher>::Session;
     let handshake_guard = HandshakeDropGuard(observer);
     if cancellation.is_cancelled() {
         drop(handshake_guard);
@@ -390,15 +390,16 @@ where
             biased;
             () = cancellation.cancelled() => Err(TcpDispatchError::Cancelled),
             () = tokio::time::sleep_until(deadline.into()) => Err(TcpDispatchError::DeadlineExceeded),
-            res = dispatcher.dispatch_socks_with_sniff(
-                &pending,
-                observer.core_session_id(),
+            res = dispatcher.dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+                pending: &pending,
+                session_id: observer.core_session_id(),
                 deadline,
-                cancellation,
-                None,
-                verified_client,
-                Some(&mut sniff_source),
-            ) => res,
+                cancel: cancellation,
+                scope: None,
+                source: verified_client,
+                sniff_source: Some(&mut sniff_source),
+                report_route_drop: true,
+            }) => res,
         }
     };
     let outcome = match outcome {
@@ -776,15 +777,15 @@ async fn run_udp_session(
         () = stop.cancelled() => return,
         res = crate::udp_hooks::with_udp_inbound_local_addr(
             local_addr,
-            udp_dispatcher.open_inbound_udp(
-                crate::udp_hooks::InboundUdpOpenRequest {
+            udp_dispatcher.open_destination(
+                crate::udp_hooks::UdpDestinationOpenRequest {
                     logical: dest,
                     deadline,
                     scope: None,
                     source: Some(peer_addr),
                     inbound: Some(Arc::clone(&direct.identity)),
-                    unassigned_host,
-                    user: crate::udp_hooks::InboundUdpUser::None,
+                    origin: crate::udp_hooks::UdpDestinationOrigin::Inbound { unassigned_host },
+                    principal: weneed_routing_core::InboundPrincipal::default(),
                     initial_payload: Some(&initial),
                     dscp: None,
                 },
@@ -972,10 +973,9 @@ mod direct_inbound_edge_tests {
     }
 
     impl TunUdpDispatcher for TighteningMockUdpDispatcher {
-        fn open<'a>(
+        fn open_destination<'a>(
             &'a self,
-            _target: SocketAddr,
-            _deadline: Instant,
+            _req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
             _cancel: &'a CancellationToken,
         ) -> crate::native_socks_transport::NativeFuture<'a, Result<crate::udp_hooks::TunUdpOpen, TunUdpError>> {
             self.opened.store(true, Ordering::SeqCst);

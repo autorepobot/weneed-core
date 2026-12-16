@@ -39,10 +39,9 @@ struct Opening {
     panic: bool,
 }
 impl TunUdpDispatcher for Opening {
-    fn open<'a>(
+    fn open_destination<'a>(
         &'a self,
-        _: std::net::SocketAddr,
-        _: Instant,
+        _req: weneed_protocols::udp_hooks::UdpDestinationOpenRequest<'a>,
         _: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
         Box::pin(async move {
@@ -147,13 +146,17 @@ async fn udp_session_panic_reclaims_buffers_joins_and_records_unclean() {
 
 struct Direct(crate::PlatformNetwork);
 impl TunUdpDispatcher for Direct {
-    fn open<'a>(
+    fn open_destination<'a>(
         &'a self,
-        target: std::net::SocketAddr,
-        deadline: Instant,
+        req: weneed_protocols::udp_hooks::UdpDestinationOpenRequest<'a>,
         cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
         Box::pin(async move {
+            let deadline = req.deadline;
+            let weneed_protocols::udp_hooks::UdpDestinationOrigin::Packet(target) = req.origin
+            else {
+                return Err(TunUdpError::Unsupported);
+            };
             let socket = self
                 .0
                 .connect_udp_with_lease(
@@ -275,10 +278,9 @@ async fn connected_udp_session_applies_route_udp_timeout_override_and_zero_unlim
     struct OverrideDispatcher(Option<u64>);
 
     impl TunUdpDispatcher for OverrideDispatcher {
-        fn open<'a>(
+        fn open_destination<'a>(
             &'a self,
-            _target: std::net::SocketAddr,
-            _deadline: Instant,
+            _req: weneed_protocols::udp_hooks::UdpDestinationOpenRequest<'a>,
             _cancel: &'a CancellationToken,
         ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
             let override_secs = self.0;

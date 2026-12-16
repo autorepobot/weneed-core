@@ -25,7 +25,7 @@ use crate::connection_budget::StreamBudget;
 use crate::connection_policy::{EffectiveStreamTimeouts, PolicyRateLimiter};
 use crate::http_proxy_inbound::InboundClientIo;
 use crate::native_socks_transport::{
-    NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady,
+    NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
 use crate::socks_async_auth::SocksAsyncAuthHandle;
 use crate::socks_async_session::{
@@ -219,7 +219,8 @@ impl AsyncPolicyMonitor {
 }
 
 pub const ASYNC_SOCKS_RELAY_BUFFER_BYTES: usize = 16 * 1024;
-pub(super) type NativeReport<D> = <<D as NativeSocksDispatcher>::Session as NativeUploadReady>::Report;
+pub(super) type NativeReport<D> =
+    <<D as NativeTcpDispatcher>::Session as NativeUploadReady>::Report;
 
 pub struct HandshakeCompletion<'a, O: AsyncSocksSessionObserver + ?Sized>(pub &'a O);
 
@@ -255,7 +256,7 @@ pub async fn serve_native_socks_session_with_options_and_netns<D>(
     ctx: SocksSessionContext<'_>,
 ) -> NativeReport<D>
 where
-    D: NativeSocksDispatcher + ?Sized,
+    D: NativeTcpDispatcher + ?Sized,
 {
     let local_addr = match client.local_addr() {
         Ok(addr) => addr,
@@ -286,7 +287,7 @@ pub async fn serve_native_socks_io<D>(
     ctx: SocksSessionContext<'_>,
 ) -> NativeReport<D>
 where
-    D: NativeSocksDispatcher + ?Sized,
+    D: NativeTcpDispatcher + ?Sized,
 {
     let mut report = NativeReport::<D>::new_report();
     let result = run_session_io::<D::Session>(client, &dispatcher, ctx, &mut report).await;
@@ -387,7 +388,7 @@ impl<R: NativeFrontendReport> crate::native_socks_transport::TcpSniffSource
 )]
 pub(super) async fn run_session_io<S>(
     mut socket: InboundClientIo,
-    dispatcher: &dyn NativeSocksDispatcher<Session = S>,
+    dispatcher: &dyn NativeTcpDispatcher<Session = S>,
     ctx: SocksSessionContext<'_>,
     report: &mut S::Report,
 ) -> Result<<S::Report as NativeFrontendReport>::End, AsyncSocksSessionError>
@@ -762,15 +763,16 @@ where
             biased;
             () = cancellation.cancelled() => Err(TcpDispatchError::Cancelled),
             () = tokio::time::sleep_until(deadline.into()) => Err(TcpDispatchError::DeadlineExceeded),
-            result = dispatcher.dispatch_socks_with_sniff(
-                &pending,
-                observer.core_session_id(),
+            result = dispatcher.dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+                pending: &pending,
+                session_id: observer.core_session_id(),
                 deadline,
-                cancellation,
-                None,
-                verified_client,
-                Some(&mut sniff_source),
-            ) => result,
+                cancel: cancellation,
+                scope: None,
+                source: verified_client,
+                sniff_source: Some(&mut sniff_source),
+                report_route_drop: true,
+            }) => result,
         }
     } else {
         Err(TcpDispatchError::LogicalStreamLimit)

@@ -22,7 +22,7 @@ use weneed_routing_core::{Destination, Host};
 
 use crate::PlatformNetworkError;
 use crate::native_socks_transport::{
-    NativeDispatch, NativeFrontendReport as _, NativeSocksDispatcher,
+    NativeDispatch, NativeFrontendReport as _, NativeTcpDispatcher,
 };
 use crate::outbound_mux_pool::{MuxRegistryGuard, NullMuxObserver};
 use crate::platform_network::{PlatformIoErrorKind, PlatformPolicyError};
@@ -32,7 +32,7 @@ use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, RawUploadReady}
 use crate::tun_udp_outbound::{TunUdpDispatcher, TunUdpOpen};
 
 pub(crate) struct DispatcherDetourBackend {
-    tcp: Weak<dyn NativeSocksDispatcher<Session = RawUploadReady>>,
+    tcp: Weak<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
     #[cfg(feature = "tun-tcp")]
     udp: Option<Weak<dyn TunUdpDispatcher>>,
     shutdown: CancellationToken,
@@ -40,7 +40,7 @@ pub(crate) struct DispatcherDetourBackend {
 
 impl DispatcherDetourBackend {
     pub(crate) fn new(
-        tcp: &Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>>,
+        tcp: &Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
         #[cfg(feature = "tun-tcp")] udp: Option<&Arc<dyn TunUdpDispatcher>>,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
@@ -173,7 +173,17 @@ impl DetourBackend for DispatcherDetourBackend {
             let Some(udp) = self.udp.as_ref().and_then(Weak::upgrade) else {
                 return Err(PlatformNetworkError::Cancelled);
             };
-            udp.open_outbound_index(outbound_index, target, deadline, &cancel)
+            udp.open_outbound_index(
+                weneed_protocols::udp_hooks::UdpOutboundOpenRequest {
+                    outbound_index,
+                    logical: target,
+                    allow_multi_target: false,
+                    deadline,
+                    scope: None,
+                    source: None,
+                },
+                &cancel,
+            )
                 .await
                 .map_err(|err| map_udp_error_to_platform(&err))
         })

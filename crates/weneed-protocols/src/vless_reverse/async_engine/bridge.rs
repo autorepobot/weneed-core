@@ -19,7 +19,7 @@ use weneed_routing_core::Destination;
 use weneed_routing_core::Host;
 
 use crate::native_socks_transport::{
-    NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady,
+    NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
 use crate::socks_async_session::{AsyncSocksSessionEvent, AsyncSocksSessionObserver};
 use crate::socks_handshake::{PendingSocksConnect, SocksConnectHost, SocksReplyVersion};
@@ -82,7 +82,7 @@ impl Drop for BridgeRegistryGuard {
 }
 
 pub struct BridgeDispatchTargets {
-    pub dispatcher: Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>>,
+    pub dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
     pub registry: Arc<crate::vless_raw_state::RawRegistry>,
     #[cfg(feature = "tun-tcp")]
     pub udp_dispatcher: Option<Arc<dyn TunUdpDispatcher>>,
@@ -1026,12 +1026,12 @@ fn build_bridge_tcp_connect(
             SocksConnectHost::Domain(d.as_str().as_bytes().to_vec().into_boxed_slice())
         }
     };
-    let mut pending = PendingSocksConnect::for_http_proxy(
+    let mut pending = PendingSocksConnect::for_inbound(
         socks_host,
         target_port,
         Vec::new(),
         Some(Arc::clone(inbound)),
-        None,
+        weneed_routing_core::InboundPrincipal::default(),
     );
     if let Some(src) = source_addr {
         let ctx = crate::proxy_protocol::InboundEndpointContext::direct_tcp(effective_local, src)
@@ -1120,15 +1120,16 @@ async fn serve_bridge_tcp_substream(
     );
     let dispatched = targets
         .dispatcher
-        .dispatch_socks_with_sniff(
-            &pending,
-            Some(reg_guard.id),
+        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending,
+            session_id: Some(reg_guard.id),
             deadline,
-            worker_cancel,
-            None,
-            source_addr,
-            Some(&mut sniff_source),
-        )
+            cancel: worker_cancel,
+            scope: None,
+            source: source_addr,
+            sniff_source: Some(&mut sniff_source),
+            report_route_drop: true,
+        })
         .await;
     let (sniff_prefix, sniff_protocol) = sniff_source.into_parts();
     let session = match dispatched {
@@ -1290,15 +1291,17 @@ async fn serve_bridge_udp_substream(
         .dns_hijack()
         .or_else(|| targets.dispatcher.dns_hijack());
     let open = match udp_disp
-        .open_inbound_udp(
-            crate::udp_hooks::InboundUdpOpenRequest {
+        .open_destination(
+            crate::udp_hooks::UdpDestinationOpenRequest {
                 logical: dest,
                 deadline,
                 scope: None,
                 source: source_addr,
                 inbound: Some(Arc::clone(&targets.inbound)),
-                unassigned_host: false,
-                user: crate::udp_hooks::InboundUdpUser::None,
+                origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
+                    unassigned_host: false,
+                },
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 initial_payload: None,
                 dscp: None,
             },
@@ -1317,7 +1320,7 @@ async fn serve_bridge_udp_substream(
                     source: source_addr,
                     target_port: target.port,
                     source_rewritten: false,
-                    user: &crate::udp_hooks::InboundUdpUser::None,
+                    principal: &weneed_routing_core::InboundPrincipal::default(),
                     capture_domain: None,
                 },
                 worker_cancel.clone(),
@@ -1360,15 +1363,12 @@ mod tests {
 
     struct RejectDispatcher;
 
-    impl NativeSocksDispatcher for RejectDispatcher {
+    impl NativeTcpDispatcher for RejectDispatcher {
         type Session = RawUploadReady;
 
-        fn dispatch_socks<'a>(
+        fn dispatch_tcp<'a>(
             &'a self,
-            _pending: &'a PendingSocksConnect,
-            _core_session: Option<usize>,
-            _deadline: Instant,
-            _cancellation: &'a CancellationToken,
+            _request: crate::native_socks_transport::TcpDispatchRequest<'a>,
         ) -> crate::native_socks_transport::NativeFuture<
             'a,
             Result<NativeDispatch<Self::Session>, crate::TcpDispatchError>,

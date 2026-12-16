@@ -11,7 +11,8 @@ use tokio::io::AsyncWriteExt;
 use weneed_config_adapter::{InboundAccessControl, NativeTunUdpNatPolicy};
 use weneed_protocols::udp_hooks::{
     TunUdpConnection, TunUdpDispatcher, TunUdpError, TunUdpFullConeOpen, TunUdpFullConeReader,
-    TunUdpFullConeWriter, TunUdpOpen,
+    TunUdpFullConeWriter, TunUdpOpen, UdpDestinationOpenRequest, UdpFullConeOpenRequest,
+    UdpOutboundOpenRequest,
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{
@@ -45,23 +46,6 @@ use crate::tcp_dispatcher::{DirectSocketTarget, check_dispatch_lifetime};
 use crate::trojan_raw_native::TrojanEndpoint;
 use crate::vless_raw_io::RawIo;
 use crate::{NetworkAuthority, PlatformNetworkError, TcpDispatchError};
-
-pub(super) struct FullConeOpenRequest<'a> {
-    pub(super) self_arc: Arc<dyn TunUdpDispatcher>,
-    pub(super) logical: Destination,
-    pub(super) raw_target: Option<SocketAddr>,
-    pub(super) base_mapping: NativeTunUdpNatPolicy,
-    pub(super) base_filtering: NativeTunUdpNatPolicy,
-    pub(super) deadline: Instant,
-    pub(super) cancel: &'a CancellationToken,
-    pub(super) scope: Option<crate::ResolverScope>,
-    pub(super) source: Option<SocketAddr>,
-    pub(super) inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
-    pub(super) wireguard_user: Option<(Box<str>, Box<str>)>,
-    pub(super) dns: Option<crate::tun_dns::TunDns>,
-    pub(super) initial_payload: Option<&'a [u8]>,
-    pub(super) dscp: Option<u8>,
-}
 
 struct DirectFullConeContext<'a> {
     self_arc: Arc<dyn TunUdpDispatcher>,
@@ -109,42 +93,9 @@ struct ProxyFullConeContext<'a> {
     udp_timeout_secs: Option<u64>,
 }
 
-pub(super) struct UdpOpenRequest<'a> {
-    pub(super) logical: Destination,
-    pub(super) deadline: Instant,
-    pub(super) cancel: &'a CancellationToken,
-    pub(super) scope: Option<crate::ResolverScope>,
-    pub(super) source: Option<SocketAddr>,
-    pub(super) inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
-    pub(super) unassigned_host: bool,
-    pub(super) explicit_outbound: Option<usize>,
-    pub(super) inbound_user: Option<InboundUdpUser>,
-    pub(super) allow_multi_target: bool,
-    pub(super) initial_payload: Option<&'a [u8]>,
-    pub(super) dscp: Option<u8>,
-}
-
-impl<'a> UdpOpenRequest<'a> {
-    pub(super) fn new(
-        logical: Destination,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-    ) -> Self {
-        Self {
-            logical,
-            deadline,
-            cancel,
-            scope: None,
-            source: None,
-            inbound: None,
-            unassigned_host: false,
-            explicit_outbound: None,
-            inbound_user: None,
-            allow_multi_target: false,
-            initial_payload: None,
-            dscp: None,
-        }
-    }
+pub(super) enum UdpOpenRequest<'a> {
+    Routed(UdpDestinationOpenRequest<'a>),
+    Selected(UdpOutboundOpenRequest),
 }
 
 struct UdpEndpointOpenCtx<'a> {
@@ -168,23 +119,6 @@ fn is_tun_like_inbound(inbound: Option<&weneed_routing_core::InboundIdentity>) -
     })
 }
 
-fn apply_inbound_udp_user(ingress: &mut IngressRequest, inbound_user: Option<InboundUdpUser>) {
-    match inbound_user {
-        Some(InboundUdpUser::AnyTls(a, n)) => ingress.anytls_user = Some((a, n)),
-        Some(InboundUdpUser::Trojan(a, n)) => ingress.trojan_user = Some((a, n)),
-        Some(InboundUdpUser::Vless(u, n, r)) => {
-            ingress.vless_user = Some((u, n));
-            ingress.route_id = r;
-        }
-        Some(InboundUdpUser::Vmess(u, n)) => ingress.vmess_user = Some((u, n)),
-        Some(InboundUdpUser::Shadowsocks(a, n)) => ingress.shadowsocks_user = Some((a, n)),
-        #[cfg(feature = "transport-tuic")]
-        Some(InboundUdpUser::Tuic(u, n)) => ingress.tuic_user = Some((u, n)),
-        Some(InboundUdpUser::Wireguard(a, n)) => ingress.wireguard_user = Some((a, n)),
-        None => {}
-    }
-}
-
 impl<R, S> Dispatcher<R, S>
 where
     R: Resolver + Send + Sync + 'static,
@@ -192,7 +126,8 @@ where
 {
     async fn plan_full_cone_route(
         &self,
-        req: &FullConeOpenRequest<'_>,
+        req: &UdpFullConeOpenRequest<'_>,
+        cancel: &CancellationToken,
     ) -> Result<NativeRoutePlan, TunUdpError> {
         let is_tun_like = is_tun_like_inbound(req.inbound.as_deref());
         let udp_datagrams: [&[u8]; 1];
@@ -203,17 +138,19 @@ where
             }
             _ => &[],
         };
+        let weneed_routing_core::InboundPrincipal { user, route_id } = req.principal.clone();
         match self
             .routes
             .plan_scoped_with_sniff(
                 &req.logical,
                 req.deadline,
-                req.cancel,
+                cancel,
                 req.scope,
                 IngressRequest {
                     source: req.source,
                     inbound: req.inbound.clone(),
-                    wireguard_user: req.wireguard_user.clone(),
+                    user,
+                    route_id,
                     inbound_domain: is_tun_like.then_some(false),
                     high_trust_domain: is_tun_like
                         .then(|| matches!(req.logical.host(), Host::Domain(_))),
@@ -230,7 +167,7 @@ where
                 Err(TunUdpError::Dispatch(TcpDispatchError::RouteDropped))
             }
             Err(TcpDispatchError::RouteRejected) => {
-                self.apply_egress_reject_delay(&req.logical, None, req.deadline, req.cancel)
+                self.apply_egress_reject_delay(&req.logical, None, req.deadline, cancel)
                     .await;
                 Err(TunUdpError::Dispatch(TcpDispatchError::RouteRejected))
             }
@@ -240,17 +177,19 @@ where
 
     pub(super) fn open_full_cone_inner<'a>(
         &'a self,
-        req: FullConeOpenRequest<'a>,
+        self_arc: Arc<dyn TunUdpDispatcher>,
+        req: UdpFullConeOpenRequest<'a>,
+        cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<TunUdpFullConeOpen, TunUdpError>> {
         Box::pin(async move {
-            check_dispatch_lifetime(req.deadline, req.cancel).map_err(TunUdpError::Dispatch)?;
-            let mut plan = self.plan_full_cone_route(&req).await?;
+            check_dispatch_lifetime(req.deadline, cancel).map_err(TunUdpError::Dispatch)?;
+            let mut plan = self.plan_full_cone_route(&req, cancel).await?;
             let mut logical = req.logical;
             let (effective_mapping, filtering) = plan
                 .options
                 .udp_nat
                 .unwrap_or_default()
-                .resolve(req.base_mapping, req.base_filtering);
+                .resolve(req.mapping, req.filtering);
             let index = plan.outbound_index;
             let disable_domain_unmapping = plan.options.udp_disable_domain_unmapping == Some(true)
                 && plan.options.address.is_none();
@@ -287,13 +226,13 @@ where
                 Endpoint::Unsupported => Err(TunUdpError::Unsupported),
                 Endpoint::Direct => {
                     self.open_full_cone_direct(DirectFullConeContext {
-                        self_arc: req.self_arc,
+                        self_arc,
                         index,
                         logical,
                         raw_target: req.raw_target,
                         filtering,
                         deadline: req.deadline,
-                        cancel: req.cancel,
+                        cancel,
                         source: req.source,
                         inbound: req.inbound,
                         dns: req.dns,
@@ -302,11 +241,11 @@ where
                     .await
                 }
                 _ => Ok(self.open_full_cone_proxy(ProxyFullConeContext {
-                    self_arc: req.self_arc,
+                    self_arc,
                     index,
                     effective_mapping,
                     filtering,
-                    cancel: req.cancel,
+                    cancel,
                     group_cancel: plan.group_cancel.take(),
                     scope: req.scope,
                     source: req.source,
@@ -646,17 +585,6 @@ fn build_initial_direct_table(
     initial_table
 }
 
-pub(super) enum InboundUdpUser {
-    AnyTls(Box<str>, Box<str>),
-    Trojan(Box<str>, Box<str>),
-    Vless([u8; 16], Box<str>, Option<u16>),
-    Vmess([u8; 16], Box<str>),
-    Shadowsocks(Box<str>, Box<str>),
-    #[cfg(feature = "transport-tuic")]
-    Tuic([u8; 16], Box<str>),
-    Wireguard(Box<str>, Box<str>),
-}
-
 impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
     fn is_fake_ip_for_dns(&self, dns: Option<&crate::tun_dns::TunDns>, ip: IpAddr) -> bool {
         if let Some(d) = dns {
@@ -806,15 +734,18 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
     pub(super) fn open_inner<'a>(
         &'a self,
         req: UdpOpenRequest<'a>,
+        cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
         Box::pin(async move {
-            check_dispatch_lifetime(req.deadline, req.cancel).map_err(TunUdpError::Dispatch)?;
-            let deadline = req.deadline;
-            let cancel = req.cancel;
-            let source = req.source;
-            let allow_multi_target = req.allow_multi_target;
-            let is_explicit_outbound = req.explicit_outbound.is_some();
-            let mut plan = self.plan_udp_open(req).await?;
+            let (deadline, source, allow_multi_target, is_explicit_outbound) = match &req {
+                UdpOpenRequest::Routed(r) => (r.deadline, r.source, false, false),
+                UdpOpenRequest::Selected(r) => (r.deadline, r.source, r.allow_multi_target, true),
+            };
+            check_dispatch_lifetime(deadline, cancel).map_err(TunUdpError::Dispatch)?;
+            let mut plan = match req {
+                UdpOpenRequest::Routed(r) => self.plan_routed_udp(r, cancel).await?,
+                UdpOpenRequest::Selected(r) => self.plan_selected_udp(r, cancel).await?,
+            };
             let index = plan.outbound_index;
             let logical = plan.target.clone();
             let udp_timeout_secs_override = plan.options.udp_timeout_secs;
@@ -883,95 +814,104 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         })
     }
 
-    async fn plan_udp_open(&self, req: UdpOpenRequest<'_>) -> Result<NativeRoutePlan, TunUdpError> {
-        let is_tun_like = is_tun_like_inbound(req.inbound.as_deref());
-        let udp_datagrams: [&[u8]; 1];
-        let udp_slice: &[&[u8]] = match req.initial_payload {
-            Some(bytes) if !bytes.is_empty() => {
-                udp_datagrams = [bytes];
-                &udp_datagrams
-            }
-            _ => &[],
-        };
-        let plan_res = if let Some(outbound_index) = req.explicit_outbound {
-            self.routes
-                .plan_explicit_outbound(outbound_index, &req.logical, req.deadline, req.cancel)
-                .await
-        } else {
-            let mut ingress = IngressRequest {
-                source: req.source,
-                local_addr: weneed_protocols::udp_hooks::current_udp_inbound_local_addr(),
-                inbound: req.inbound.clone(),
-                inbound_domain: is_tun_like.then_some(false),
-                inbound_target_unknown: req.unassigned_host,
-                high_trust_domain: if req.unassigned_host {
-                    Some(false)
-                } else {
-                    is_tun_like.then(|| matches!(req.logical.host(), Host::Domain(_)))
-                },
-                capture_domain: self.inbound_capture_domain(req.inbound.as_deref()),
-                dscp: req.dscp,
-                ..Default::default()
-            };
-            apply_inbound_udp_user(&mut ingress, req.inbound_user);
-            self.routes
-                .plan_scoped_with_sniff(
+    async fn plan_selected_udp(
+        &self,
+        req: UdpOutboundOpenRequest,
+        cancel: &CancellationToken,
+    ) -> Result<NativeRoutePlan, TunUdpError> {
+        let plan = self
+            .routes
+            .plan_explicit_outbound(
+                req.outbound_index,
+                &req.logical,
+                req.deadline,
+                cancel,
+                req.scope,
+            )
+            .await;
+        match plan {
+            Ok(plan) if plan.target.port() == 0 => Err(TunUdpError::Dispatch(TcpDispatchError::InvalidDestination)),
+            Ok(plan) => Ok(plan),
+            Err(TcpDispatchError::RouteRejected) => {
+                self.apply_egress_reject_delay(
                     &req.logical,
+                    Some(req.outbound_index),
                     req.deadline,
-                    req.cancel,
-                    req.scope,
-                    ingress,
-                    crate::routing_resolution::InitialSniffInput::Udp(udp_slice),
+                    cancel,
                 )
-                .await
+                .await;
+                Err(TunUdpError::Dispatch(TcpDispatchError::RouteRejected))
+            }
+            Err(err) => Err(TunUdpError::Dispatch(err)),
+        }
+    }
+
+    async fn plan_routed_udp(
+        &self,
+        req: UdpDestinationOpenRequest<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<NativeRoutePlan, TunUdpError> {
+        let is_tun_like = is_tun_like_inbound(req.inbound.as_deref());
+        let unassigned = req.origin.is_unassigned();
+        let weneed_routing_core::InboundPrincipal { user, route_id } = req.principal;
+        let ingress = IngressRequest {
+            source: req.source,
+            local_addr: weneed_protocols::udp_hooks::current_udp_inbound_local_addr(),
+            inbound: req.inbound.clone(),
+            user,
+            route_id,
+            inbound_domain: is_tun_like.then_some(false),
+            inbound_target_unknown: unassigned,
+            high_trust_domain: if unassigned {
+                Some(false)
+            } else {
+                is_tun_like.then(|| matches!(req.logical.host(), Host::Domain(_)))
+            },
+            capture_domain: self.inbound_capture_domain(req.inbound.as_deref()),
+            dscp: req.dscp,
+            ..Default::default()
         };
+        let payload = req.initial_payload.filter(|bytes| !bytes.is_empty());
+        let plan_res = self
+            .routes
+            .plan_scoped_with_sniff(
+                &req.logical,
+                req.deadline,
+                cancel,
+                req.scope,
+                ingress,
+                crate::routing_resolution::InitialSniffInput::Udp(payload.as_slice()),
+            )
+            .await;
         let inbound_tag = req
             .inbound
             .as_deref()
             .map_or("", weneed_routing_core::InboundIdentity::tag);
         let plan = match plan_res {
             Ok(plan) => plan,
-            Err(TcpDispatchError::RouteRejected) => {
-                if req.explicit_outbound.is_none() {
-                    self.emit_udp_route_error_log(
-                        inbound_tag,
-                        req.source,
-                        &req.logical,
-                        TcpDispatchError::RouteRejected,
-                    );
+            Err(err) => {
+                self.emit_udp_route_error_log(inbound_tag, req.source, &req.logical, err);
+                if matches!(err, TcpDispatchError::RouteRejected) {
+                    self.apply_egress_reject_delay(&req.logical, None, req.deadline, cancel)
+                        .await;
                 }
-                self.apply_egress_reject_delay(
-                    &req.logical,
-                    req.explicit_outbound,
-                    req.deadline,
-                    req.cancel,
-                )
-                .await;
-                return Err(TunUdpError::Dispatch(TcpDispatchError::RouteRejected));
-            }
-            Err(e) => {
-                if req.explicit_outbound.is_none() {
-                    self.emit_udp_route_error_log(inbound_tag, req.source, &req.logical, e);
-                }
-                return Err(TunUdpError::Dispatch(e));
+                return Err(TunUdpError::Dispatch(err));
             }
         };
-        if (req.unassigned_host
+        if (unassigned
             && matches!(plan.target.host(), Host::Ip(IpAddr::V4(ip)) if *ip == Ipv4Addr::UNSPECIFIED))
             || plan.target.port() == 0
         {
             return Err(TunUdpError::Dispatch(TcpDispatchError::InvalidDestination));
         }
-        if req.explicit_outbound.is_none() {
-            self.emit_udp_route_accepted_log(
-                inbound_tag,
-                plan.outbound_index,
-                req.source,
-                &plan.target,
-                &plan.audit_tags,
-                plan.matched_asn.as_deref(),
-            );
-        }
+        self.emit_udp_route_accepted_log(
+            inbound_tag,
+            plan.outbound_index,
+            req.source,
+            &plan.target,
+            &plan.audit_tags,
+            plan.matched_asn.as_deref(),
+        );
         Ok(plan)
     }
 

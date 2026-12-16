@@ -284,36 +284,43 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
         let scope = identity.as_ref().map(|identity| identity.scope);
         if let Some(policy) = policy {
             dispatcher
-                .open_full_cone_for_inbound_with_nat_policy_payload_and_dscp(
+                .open_full_cone_udp(
                     dispatcher.clone(),
-                    logical,
-                    Some(initial_target),
-                    policy.mapping,
-                    policy.filtering,
-                    deadline,
+                    weneed_protocols::udp_hooks::UdpFullConeOpenRequest {
+                        logical,
+                        raw_target: Some(initial_target),
+                        mapping: policy.mapping,
+                        filtering: policy.filtering,
+                        deadline,
+                        scope,
+                        source: Some(client_source),
+                        inbound: inbound.clone(),
+                        principal: weneed_routing_core::InboundPrincipal::default(),
+                        dns: dns.clone(),
+                        initial_payload: Some(&initial_payload),
+                        dscp: initial_dscp,
+                    },
                     &stop,
-                    scope,
-                    Some(client_source),
-                    inbound.clone(),
-                    None,
-                    dns.clone(),
-                    Some(&initial_payload),
-                    initial_dscp,
                 )
                 .await
                 .map(Association::Mapped)
         } else {
             dispatcher
-                .open_destination_for_inbound_with_payload_and_dscp(
-                    initial_target,
-                    logical,
-                    deadline,
+                .open_destination(
+                    weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
+                        origin: weneed_protocols::udp_hooks::UdpDestinationOrigin::Packet(
+                            initial_target,
+                        ),
+                        logical,
+                        deadline,
+                        scope,
+                        source: Some(client_source),
+                        inbound: inbound.clone(),
+                        principal: weneed_routing_core::InboundPrincipal::default(),
+                        initial_payload: Some(&initial_payload),
+                        dscp: initial_dscp,
+                    },
                     &stop,
-                    scope,
-                    Some(client_source),
-                    inbound.clone(),
-                    Some(&initial_payload),
-                    initial_dscp,
                 )
                 .await
                 .map(Association::Connected)
@@ -836,18 +843,20 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
                             () = stop.cancelled() => break,
                             res = tokio::time::timeout(
                                 establishment_timeout,
-                                dispatcher.resolve_udp_route_bucket_with_payload_and_dscp(
-                                    logical,
-                                    nat_cfg.mapping,
-                                    nat_cfg.filtering,
-                                    bucket_deadline,
+                                dispatcher.resolve_udp_route_bucket(
+                                    weneed_protocols::udp_hooks::UdpRouteBucketRequest {
+                                        logical,
+                                        base_mapping: nat_cfg.mapping,
+                                        base_filtering: nat_cfg.filtering,
+                                        deadline: bucket_deadline,
+                                        scope: identity.as_ref().map(|id_ref| id_ref.scope),
+                                        source: Some(datagram.source),
+                                        inbound: inbound.clone(),
+                                        principal: weneed_routing_core::InboundPrincipal::default(),
+                                        initial_payload: Some(&datagram.payload),
+                                        dscp: datagram.dscp,
+                                    },
                                     &stop,
-                                    identity.as_ref().map(|id_ref| id_ref.scope),
-                                    Some(datagram.source),
-                                    inbound.clone(),
-                                    None,
-                                    Some(&datagram.payload),
-                                    datagram.dscp,
                                 ),
                             ) => res,
                         };

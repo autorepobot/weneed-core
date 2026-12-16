@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use weneed_config_adapter::{SocksAuthPlan, SocksInboundPlan};
-use weneed_routing_core::InboundIdentity;
+use weneed_routing_core::{InboundIdentity, InboundPrincipal, InboundUser, OwnedInboundUser};
 use weneed_socks_wire::{
     AuthMethod, ConnectReply, ConnectRequest, DecodeStatus, MAX_HANDSHAKE_BUFFER_BYTES,
     PasswordRequest, Socks4Command, SocksCommand, SocksHost, SocksReplyCode, SocksWireError,
@@ -21,25 +21,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub use weneed_xhttp::hooks::SocksConnectHost;
 
-#[derive(Clone, Eq, PartialEq)]
-enum PendingProtocolUser {
-    #[cfg(any(feature = "transport-anytls", feature = "transport-hysteria2"))]
-    AnyTls(Box<str>, Box<str>),
-    #[cfg(feature = "experimental-vless-raw-async")]
-    Trojan(Box<str>, Box<str>),
-    Vless([u8; 16], Box<str>),
-    #[cfg(feature = "experimental-vless-raw-async")]
-    Vmess([u8; 16], Box<str>),
-    #[cfg(feature = "experimental-vless-raw-async")]
-    Shadowsocks(Box<str>, Box<str>),
-    #[cfg(feature = "transport-tuic")]
-    Tuic([u8; 16], Box<str>),
-    Wireguard(Box<str>, Box<str>),
-}
-
 #[derive(Clone, Default, Eq, PartialEq)]
 struct PendingConnectMeta {
-    protocol_user: Option<PendingProtocolUser>,
+    principal: InboundPrincipal,
     endpoint_context: Option<crate::proxy_protocol::InboundEndpointContext>,
     http_attrs: Option<weneed_routing_core::HttpRequestAttrs>,
 }
@@ -52,8 +36,6 @@ pub struct PendingSocksConnect {
     initial_payload: Vec<u8>,
     reply_version: SocksReplyVersion,
     inbound: Option<Arc<InboundIdentity>>,
-    authenticated_username: Option<Box<str>>,
-    route_id: Option<u16>,
     meta: Option<Box<PendingConnectMeta>>,
     unassigned_host: bool,
     inbound_domain: Option<bool>,
@@ -104,8 +86,6 @@ impl PendingSocksConnect {
             initial_payload,
             reply_version: SocksReplyVersion::V5,
             inbound: None,
-            authenticated_username: None,
-            route_id: None,
             meta: None,
             unassigned_host: false,
             inbound_domain: None,
@@ -121,11 +101,25 @@ impl PendingSocksConnect {
             .get_or_insert_with(|| Box::new(PendingConnectMeta::default()))
     }
 
-    fn with_protocol_user(mut self, user: Option<PendingProtocolUser>) -> Self {
-        if let Some(user) = user {
-            self.meta_mut().protocol_user = Some(user);
+    fn set_principal(&mut self, principal: InboundPrincipal) {
+        if self.meta.is_some() || principal.user.is_some() || principal.route_id.is_some() {
+            self.meta_mut().principal = principal;
         }
-        self
+    }
+
+    /// Build a verified inbound request without teaching the dispatcher about its protocol.
+    #[must_use]
+    pub fn for_inbound(
+        host: SocksConnectHost,
+        port: u16,
+        initial_payload: Vec<u8>,
+        inbound: Option<Arc<InboundIdentity>>,
+        principal: InboundPrincipal,
+    ) -> Self {
+        let mut pending = Self::new(host, port, initial_payload);
+        pending.inbound = inbound;
+        pending.set_principal(principal);
+        pending
     }
 
     #[must_use]
@@ -151,145 +145,6 @@ impl PendingSocksConnect {
     #[must_use]
     pub fn new_sing_uot(host: SocksConnectHost, port: u16, initial_payload: Vec<u8>) -> Self {
         Self::base(host, port, initial_payload)
-    }
-
-    #[must_use]
-    pub fn for_http_proxy(
-        host: SocksConnectHost,
-        port: u16,
-        initial_payload: Vec<u8>,
-        inbound: Option<Arc<InboundIdentity>>,
-        authenticated_username: Option<Box<str>>,
-    ) -> Self {
-        debug_assert_ne!(port, 0);
-        let mut pending = Self::base(host, port, initial_payload);
-        pending.inbound = inbound;
-        pending.authenticated_username = authenticated_username;
-        pending
-    }
-
-    #[must_use]
-    pub fn for_vless_proxy(
-        host: SocksConnectHost,
-        port: u16,
-        initial_payload: Vec<u8>,
-        inbound: Option<Arc<InboundIdentity>>,
-        vless_user: Option<([u8; 16], Box<str>)>,
-        route_id: Option<u16>,
-    ) -> Self {
-        debug_assert_ne!(port, 0);
-        let mut pending = Self::base(host, port, initial_payload);
-        pending.inbound = inbound;
-        pending.route_id = route_id;
-        pending.with_protocol_user(vless_user.map(|(u, n)| PendingProtocolUser::Vless(u, n)))
-    }
-
-    #[cfg(feature = "transport-anytls")]
-    #[must_use]
-    pub fn for_anytls_proxy(
-        host: SocksConnectHost,
-        port: u16,
-        initial_payload: Vec<u8>,
-        inbound: Option<Arc<InboundIdentity>>,
-        anytls_user: Option<(Box<str>, Box<str>)>,
-    ) -> Self {
-        debug_assert_ne!(port, 0);
-        let mut pending = Self::base(host, port, initial_payload);
-        pending.inbound = inbound;
-        pending.with_protocol_user(anytls_user.map(|(a, n)| PendingProtocolUser::AnyTls(a, n)))
-    }
-
-    #[cfg(feature = "experimental-vless-raw-async")]
-    #[must_use]
-    pub fn for_trojan_proxy(
-        host: SocksConnectHost,
-        port: u16,
-        initial_payload: Vec<u8>,
-        inbound: Option<Arc<InboundIdentity>>,
-        trojan_user: Option<(Box<str>, Box<str>)>,
-    ) -> Self {
-        debug_assert_ne!(port, 0);
-        let mut pending = Self::base(host, port, initial_payload);
-        pending.inbound = inbound;
-        pending.with_protocol_user(trojan_user.map(|(a, n)| PendingProtocolUser::Trojan(a, n)))
-    }
-
-    #[cfg(feature = "experimental-vless-raw-async")]
-    #[must_use]
-    pub fn for_shadowsocks_proxy(
-        host: SocksConnectHost,
-        port: u16,
-        initial_payload: Vec<u8>,
-        inbound: Option<Arc<InboundIdentity>>,
-        shadowsocks_user: Option<(Box<str>, Box<str>)>,
-    ) -> Self {
-        debug_assert_ne!(port, 0);
-        let mut pending = Self::base(host, port, initial_payload);
-        pending.inbound = inbound;
-        pending.with_protocol_user(
-            shadowsocks_user.map(|(a, n)| PendingProtocolUser::Shadowsocks(a, n)),
-        )
-    }
-
-    #[cfg(feature = "transport-hysteria2")]
-    #[must_use]
-    pub fn for_hysteria2_proxy(
-        host: SocksConnectHost,
-        port: u16,
-        initial_payload: Vec<u8>,
-        inbound: Option<Arc<InboundIdentity>>,
-        hy2_user: Option<(Box<str>, Box<str>)>,
-    ) -> Self {
-        debug_assert_ne!(port, 0);
-        let mut pending = Self::base(host, port, initial_payload);
-        pending.inbound = inbound;
-        pending.with_protocol_user(hy2_user.map(|(a, n)| PendingProtocolUser::AnyTls(a, n)))
-    }
-
-    #[cfg(feature = "experimental-vless-raw-async")]
-    #[must_use]
-    pub fn for_vmess_proxy(
-        host: SocksConnectHost,
-        port: u16,
-        initial_payload: Vec<u8>,
-        inbound: Option<Arc<InboundIdentity>>,
-        vmess_user: Option<([u8; 16], Box<str>)>,
-    ) -> Self {
-        debug_assert_ne!(port, 0);
-        let mut pending = Self::base(host, port, initial_payload);
-        pending.inbound = inbound;
-        pending.with_protocol_user(vmess_user.map(|(u, n)| PendingProtocolUser::Vmess(u, n)))
-    }
-
-    #[cfg(feature = "transport-tuic")]
-    #[must_use]
-    pub fn for_tuic_proxy(
-        host: SocksConnectHost,
-        port: u16,
-        initial_payload: Vec<u8>,
-        inbound: Option<Arc<InboundIdentity>>,
-        tuic_user: Option<([u8; 16], Box<str>)>,
-    ) -> Self {
-        debug_assert_ne!(port, 0);
-        let mut pending = Self::base(host, port, initial_payload);
-        pending.inbound = inbound;
-        pending.with_protocol_user(tuic_user.map(|(u, n)| PendingProtocolUser::Tuic(u, n)))
-    }
-
-    #[must_use]
-    pub fn for_wireguard_endpoint(
-        host: SocksConnectHost,
-        port: u16,
-        initial_payload: Vec<u8>,
-        inbound: Option<Arc<InboundIdentity>>,
-        wireguard_user: Option<(Box<str>, Box<str>)>,
-    ) -> Self {
-        debug_assert_ne!(port, 0);
-        let mut pending = Self::base(host, port, initial_payload);
-        pending.inbound = inbound;
-        pending.with_protocol_user(
-            wireguard_user.map(|(a, n)| PendingProtocolUser::Wireguard(a, n)),
-        )
     }
 
     #[must_use]
@@ -416,162 +271,34 @@ impl PendingSocksConnect {
 
     #[must_use]
     pub fn authenticated_username(&self) -> Option<&str> {
-        self.authenticated_username.as_deref()
-    }
-
-    #[must_use]
-    pub fn anytls_user(&self) -> Option<(&str, &str)> {
-        match self.meta.as_deref()?.protocol_user.as_ref()? {
-            #[cfg(any(feature = "transport-anytls", feature = "transport-hysteria2"))]
-            PendingProtocolUser::AnyTls(account_id, name) => Some((account_id.as_ref(), name.as_ref())),
+        match self.inbound_user()? {
+            OwnedInboundUser::Username(name) => Some(name),
             _ => None,
         }
     }
 
     #[must_use]
-    pub fn trojan_user(&self) -> Option<(&str, &str)> {
-        match self.meta.as_deref()?.protocol_user.as_ref()? {
-            #[cfg(feature = "experimental-vless-raw-async")]
-            PendingProtocolUser::Trojan(account_id, name) => Some((account_id.as_ref(), name.as_ref())),
-            _ => None,
-        }
+    pub fn inbound_user(&self) -> Option<&OwnedInboundUser> {
+        self.meta.as_deref()?.principal.user.as_ref()
     }
 
     #[must_use]
-    pub fn vless_user(&self) -> Option<([u8; 16], &str)> {
-        if let PendingProtocolUser::Vless(uuid, name) = self.meta.as_deref()?.protocol_user.as_ref()? {
-            Some((*uuid, name.as_ref()))
-        } else {
-            None
-        }
+    pub fn route_id(&self) -> Option<u16> {
+        self.meta.as_deref()?.principal.route_id
     }
 
     #[must_use]
-    pub fn vmess_user(&self) -> Option<([u8; 16], &str)> {
-        match self.meta.as_deref()?.protocol_user.as_ref()? {
-            #[cfg(feature = "experimental-vless-raw-async")]
-            PendingProtocolUser::Vmess(uuid, name) => Some((*uuid, name.as_ref())),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn shadowsocks_user(&self) -> Option<(&str, &str)> {
-        match self.meta.as_deref()?.protocol_user.as_ref()? {
-            #[cfg(feature = "experimental-vless-raw-async")]
-            PendingProtocolUser::Shadowsocks(account_id, name) => {
-                Some((account_id.as_ref(), name.as_ref()))
-            }
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn tuic_user(&self) -> Option<([u8; 16], &str)> {
-        match self.meta.as_deref()?.protocol_user.as_ref()? {
-            #[cfg(feature = "transport-tuic")]
-            PendingProtocolUser::Tuic(uuid, name) => Some((*uuid, name.as_ref())),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn wireguard_user(&self) -> Option<(&str, &str)> {
-        if let PendingProtocolUser::Wireguard(account_id, name) =
-            self.meta.as_deref()?.protocol_user.as_ref()?
-        {
-            Some((account_id.as_ref(), name.as_ref()))
-        } else {
-            None
-        }
-    }
-
-    #[must_use]
-    pub const fn route_id(&self) -> Option<u16> {
-        self.route_id
-    }
-
-    pub fn routing_user(&self) -> Option<weneed_routing_core::InboundUser<'_>> {
-        if let Some((account_id, name)) = self.anytls_user() {
-            if self
-                .inbound()
-                .is_some_and(|id| id.protocol() == weneed_routing_core::InboundProtocol::Hysteria2)
-            {
-                Some(weneed_routing_core::InboundUser::Hysteria2 { account_id, name })
-            } else {
-                Some(weneed_routing_core::InboundUser::AnyTls { account_id, name })
-            }
-        } else if let Some((account_id, name)) = self.trojan_user() {
-            Some(weneed_routing_core::InboundUser::Trojan { account_id, name })
-        } else if let Some((uuid, name)) = self.vless_user() {
-            Some(weneed_routing_core::InboundUser::Vless { uuid, name })
-        } else if let Some((uuid, name)) = self.vmess_user() {
-            Some(weneed_routing_core::InboundUser::Vmess { uuid, name })
-        } else if let Some((account_id, name)) = self.shadowsocks_user() {
-            Some(weneed_routing_core::InboundUser::Shadowsocks { account_id, name })
-        } else if let Some((uuid, name)) = self.tuic_user() {
-            Some(weneed_routing_core::InboundUser::Tuic { uuid, name })
-        } else if let Some((account_id, name)) = self.wireguard_user() {
-            Some(weneed_routing_core::InboundUser::Wireguard { account_id, name })
-        } else {
-            self.authenticated_username()
-                .map(weneed_routing_core::InboundUser::Username)
-        }
+    pub fn routing_user(&self) -> Option<InboundUser<'_>> {
+        self.inbound_user().map(OwnedInboundUser::as_borrowed)
     }
 
     #[must_use]
     pub fn stats_user(&self) -> Option<crate::stats_runtime::StatsUserRef<'_>> {
-        if let Some((account_id, name)) = self.anytls_user() {
-            let name_opt = (!name.is_empty()).then_some(name);
-            if self
-                .inbound()
-                .is_some_and(|id| id.protocol() == weneed_routing_core::InboundProtocol::Hysteria2)
-            {
-                Some(crate::stats_runtime::StatsUserRef::Hysteria2 {
-                    account_id,
-                    name: name_opt,
-                })
-            } else {
-                Some(crate::stats_runtime::StatsUserRef::AnyTls {
-                    account_id,
-                    name: name_opt,
-                })
-            }
-        } else if let Some((account_id, name)) = self.trojan_user() {
-            Some(crate::stats_runtime::StatsUserRef::Trojan {
-                account_id,
-                name: (!name.is_empty()).then_some(name),
-            })
-        } else if let Some((uuid, name)) = self.vless_user() {
-            Some(crate::stats_runtime::StatsUserRef::Vless {
-                uuid,
-                name: (!name.is_empty()).then_some(name),
-            })
-        } else if let Some((uuid, name)) = self.vmess_user() {
-            Some(crate::stats_runtime::StatsUserRef::Vmess {
-                uuid,
-                name: (!name.is_empty()).then_some(name),
-            })
-        } else if let Some((account_id, name)) = self.shadowsocks_user() {
-            Some(crate::stats_runtime::StatsUserRef::Shadowsocks {
-                account_id,
-                name: (!name.is_empty()).then_some(name),
-            })
-        } else if let Some((uuid, name)) = self.tuic_user() {
-            Some(crate::stats_runtime::StatsUserRef::Tuic {
-                uuid,
-                name: (!name.is_empty()).then_some(name),
-            })
-        } else if let Some((account_id, name)) = self.wireguard_user() {
-            Some(crate::stats_runtime::StatsUserRef::Wireguard {
-                account_id,
-                name: (!name.is_empty()).then_some(name),
-            })
-        } else {
-            let inbound_protocol = self.inbound().map(|id| id.protocol());
-            self.authenticated_username()
-                .map(|username| crate::stats_runtime::stats_user_for_inbound(inbound_protocol, username))
-        }
+        let user = self.routing_user()?;
+        Some(crate::stats_runtime::StatsUserRef::from_inbound(
+            user,
+            self.inbound().map(|id| id.protocol()),
+        ))
     }
 
     /// Return bytes read after the CONNECT frame.
@@ -922,7 +649,9 @@ impl SocksHandshake {
         };
         pending.reply_version = SocksReplyVersion::V4;
         if !self.auth_exempt && plan.auth() == SocksAuthPlan::Password && plan.inbound().is_some() {
-            pending.authenticated_username = std::str::from_utf8(&user_id).ok().map(Into::into);
+            pending.set_principal(InboundPrincipal::username(
+                std::str::from_utf8(&user_id).ok().map(Box::from),
+            ));
         }
         self.clear_buffer();
         self.state = MachineState::Complete;
@@ -987,7 +716,7 @@ impl SocksHandshake {
                                 trailing,
                             );
                             pending.inbound = plan.inbound().cloned();
-                            pending.authenticated_username = self.authenticated_username.take();
+                            pending.set_principal(InboundPrincipal::username(self.authenticated_username.take()));
                             self.clear_buffer();
                             self.state = MachineState::Complete;
                             return Ok(SocksHandshakeStep::Ready(pending));
@@ -1046,7 +775,9 @@ impl SocksHandshake {
             let tail = self.buffer.get(consumed..).unwrap_or_default();
             own_connect(value, tail, plan)
         };
-        pending.authenticated_username = self.authenticated_username.take();
+        pending.set_principal(InboundPrincipal::username(
+            self.authenticated_username.take(),
+        ));
         self.clear_buffer();
         self.state = MachineState::Complete;
         Ok(SocksHandshakeStep::Ready(pending))

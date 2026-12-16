@@ -89,7 +89,6 @@ pub(super) async fn serve_shadowsocks_uot_stream(
     .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;
     let (mut rd, wr) = tokio::io::split(duplex);
     let mut uot_wr = TokioUotIo(wr);
-    let ss_user = Some((auth_user.account_id.clone(), auth_user.name.clone()));
 
     let mut up_totals: HashMap<usize, u64> = HashMap::new();
     let mut down_totals: HashMap<usize, u64> = HashMap::new();
@@ -115,20 +114,22 @@ pub(super) async fn serve_shadowsocks_uot_stream(
             let open_dl = Instant::now() + services.establishment_timeout;
             let target_port = target.port();
             let open = match udp_dispatcher
-                .open_inbound_udp(
-                    crate::udp_hooks::InboundUdpOpenRequest {
+                .open_destination(
+                    crate::udp_hooks::UdpDestinationOpenRequest {
                         logical: target,
                         deadline: open_dl,
                         scope: None,
                         source: verified_peer,
                         inbound: Some(Arc::clone(&prepared.identity)),
-                        unassigned_host: false,
-                        user: match ss_user {
-                            Some((account_id, name)) => {
-                                crate::udp_hooks::InboundUdpUser::Shadowsocks { account_id, name }
-                            }
-                            None => crate::udp_hooks::InboundUdpUser::None,
+                        origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
+                            unassigned_host: false,
                         },
+                        principal: weneed_routing_core::InboundPrincipal::authenticated(
+                            weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                                account_id: auth_user.account_id.clone(),
+                                name: auth_user.name.clone(),
+                            },
+                        ),
                         initial_payload: None,
                         dscp: None,
                     },
@@ -140,10 +141,12 @@ pub(super) async fn serve_shadowsocks_uot_stream(
                 Err(crate::udp_hooks::TunUdpError::Dispatch(TcpDispatchError::DnsIntercept))
                     if udp_dispatcher.dns_hijack().is_some() =>
                 {
-                    let user = crate::udp_hooks::InboundUdpUser::Shadowsocks {
-                        account_id: auth_user.account_id.clone(),
-                        name: auth_user.name.clone(),
-                    };
+                    let user = weneed_routing_core::InboundPrincipal::authenticated(
+                        weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                            account_id: auth_user.account_id.clone(),
+                            name: auth_user.name.clone(),
+                        },
+                    );
                     match crate::udp_hooks::TunUdpConnection::open_dns_hijack(
                         udp_dispatcher.dns_hijack(),
                         crate::udp_hooks::UdpDnsHijackRequest {
@@ -151,7 +154,7 @@ pub(super) async fn serve_shadowsocks_uot_stream(
                             source: verified_peer,
                             target_port,
                             source_rewritten,
-                            user: &user,
+                            principal: &user,
                             capture_domain,
                         },
                         cancel.clone(),
@@ -257,10 +260,12 @@ pub(super) async fn serve_shadowsocks_uot_stream(
             Some(Arc::clone(&prepared.identity)),
             verified_peer,
             None,
-            crate::udp_hooks::InboundUdpUser::Shadowsocks {
-                account_id: auth_user.account_id.clone(),
-                name: auth_user.name.clone(),
-            },
+            weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                    account_id: auth_user.account_id.clone(),
+                    name: auth_user.name.clone(),
+                },
+            ),
             nat_plan,
             cancel.clone(),
         )
@@ -572,10 +577,12 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                         Some(Arc::clone(&prepared.identity)),
                                         Some(peer),
                                         None,
-                                        crate::udp_hooks::InboundUdpUser::Shadowsocks {
-                                            account_id: auth_user.account_id.clone(),
-                                            name: auth_user.name.clone(),
-                                        },
+                                        weneed_routing_core::InboundPrincipal::authenticated(
+                                            weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                                                account_id: auth_user.account_id.clone(),
+                                                name: auth_user.name.clone(),
+                                            },
+                                        ),
                                         nat_plan,
                                         sess_cancel.clone(),
                                     )
@@ -752,18 +759,20 @@ pub async fn run_shadowsocks_bare_udp_listener(
                             );
                             let open_dl = Instant::now() + prepared.establishment_timeout;
                             let Ok(open) = udp_dispatcher
-                                .open_inbound_udp(
-                                    crate::udp_hooks::InboundUdpOpenRequest {
+                                .open_destination(
+                                    crate::udp_hooks::UdpDestinationOpenRequest {
                                         logical: next_dest.clone(),
                                         deadline: open_dl,
                                         scope: None,
                                         source: Some(peer),
                                         inbound: Some(Arc::clone(&prepared.identity)),
-                                        unassigned_host: false,
-                                        user: crate::udp_hooks::InboundUdpUser::Shadowsocks {
-                                            account_id: destination_account_id.clone(),
-                                            name: destination_name,
-                                        },
+                                        origin: crate::udp_hooks::UdpDestinationOrigin::Inbound { unassigned_host: false },
+                                        principal: weneed_routing_core::InboundPrincipal::authenticated(
+                                            weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                                                account_id: destination_account_id.clone(),
+                                                name: destination_name,
+                                            },
+                                        ),
                                         initial_payload: None,
                                         dscp: None,
                                     },

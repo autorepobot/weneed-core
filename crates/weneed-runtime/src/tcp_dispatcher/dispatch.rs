@@ -83,14 +83,13 @@ where
 
     fn dispatch_inner(
         &self,
-        pending: PendingSocksConnect,
+        mut pending: PendingSocksConnect,
         deadline: Instant,
         cancellation: &CancellationToken,
         socks_peer: Option<SocketAddr>,
     ) -> Result<TcpDispatchOutcome, TcpDispatchError> {
         let dispatch_started = Instant::now();
         let target = destination(pending.host().clone(), pending.port())?;
-        let user_identity = DispatchUserIdentity::from_pending(&pending);
         let ingress = IngressContext {
             source: socks_peer,
             local_addr: pending
@@ -114,13 +113,14 @@ where
                 result => result?,
             };
         let routing_us = route_started.elapsed().as_micros();
-        let (_, _, initial_payload) = pending.into_parts();
+        let initial_payload = pending.take_initial_payload();
         let deadline = self.outbound_connect_deadline(routed.outbound_index, deadline);
         let outbound = self
             .outbounds
             .get(routed.outbound_index)
             .ok_or(TcpDispatchError::UnknownOutbound)?;
-        let stats_user = user_identity.stats_user();
+        let stats_user = pending.stats_user();
+        let inbound_tag = pending.inbound().map(|id| id.tag());
         if let Some(stats) = &self.stats
             && stats.is_enabled()
         {
@@ -128,14 +128,14 @@ where
                 .then(|| socks_peer.map(|peer| peer.ip()))
                 .flatten();
             stats.record_dispatch(
-                user_identity.inbound_tag.as_deref(),
+                inbound_tag,
                 Some(outbound.tag.as_ref()),
                 stats_user,
                 dispatch_ip,
             );
         }
         let stats_ctx = DispatchStatsCtx {
-            inbound_tag: user_identity.inbound_tag.as_deref(),
+            inbound_tag,
             outbound_tag: &outbound.tag,
             socks_peer,
             target: &routed.target,
@@ -248,122 +248,6 @@ where
             );
         }
         Err(TcpDispatchError::Internal)
-    }
-}
-
-struct DispatchUserIdentity {
-    inbound_tag: Option<Box<str>>,
-    inbound_protocol: Option<weneed_routing_core::InboundProtocol>,
-    socks_username: Option<Box<str>>,
-    anytls: Option<(Box<str>, Box<str>)>,
-    trojan: Option<(Box<str>, Box<str>)>,
-    vless: Option<([u8; 16], Box<str>)>,
-    vmess_account: Option<([u8; 16], Box<str>)>,
-    shadowsocks: Option<(Box<str>, Box<str>)>,
-    tuic: Option<([u8; 16], Box<str>)>,
-    wireguard: Option<(Box<str>, Box<str>)>,
-}
-
-impl DispatchUserIdentity {
-    fn from_pending(pending: &PendingSocksConnect) -> Self {
-        Self {
-            inbound_tag: pending.inbound().map(|id| id.tag().into()),
-            inbound_protocol: pending.inbound().map(|id| id.protocol()),
-            socks_username: pending.authenticated_username().map(Into::into),
-            anytls: pending
-                .anytls_user()
-                .map(|(account_id, name)| (Box::from(account_id), Box::from(name))),
-            trojan: pending
-                .trojan_user()
-                .map(|(account_id, name)| (Box::from(account_id), Box::from(name))),
-            vless: pending
-                .vless_user()
-                .map(|(uuid, name)| (uuid, Box::from(name))),
-            vmess_account: pending
-                .vmess_user()
-                .map(|(uuid, name)| (uuid, Box::from(name))),
-            shadowsocks: pending
-                .shadowsocks_user()
-                .map(|(account_id, name)| (Box::from(account_id), Box::from(name))),
-            tuic: pending
-                .tuic_user()
-                .map(|(uuid, name)| (uuid, Box::from(name))),
-            wireguard: pending
-                .wireguard_user()
-                .map(|(account_id, name)| (Box::from(account_id), Box::from(name))),
-        }
-    }
-
-    fn stats_user(&self) -> Option<crate::stats_runtime::StatsUserRef<'_>> {
-        self.anytls
-            .as_ref()
-            .map(|(account_id, name)| {
-                let name_opt = (!name.is_empty()).then_some(name.as_ref());
-                if self.inbound_protocol == Some(weneed_routing_core::InboundProtocol::Hysteria2) {
-                    crate::stats_runtime::StatsUserRef::Hysteria2 {
-                        account_id: account_id.as_ref(),
-                        name: name_opt,
-                    }
-                } else {
-                    crate::stats_runtime::StatsUserRef::AnyTls {
-                        account_id: account_id.as_ref(),
-                        name: name_opt,
-                    }
-                }
-            })
-            .or_else(|| {
-                self.trojan.as_ref().map(|(account_id, name)| {
-                    crate::stats_runtime::StatsUserRef::Trojan {
-                        account_id: account_id.as_ref(),
-                        name: (!name.is_empty()).then_some(name.as_ref()),
-                    }
-                })
-            })
-            .or_else(|| {
-                self.vless
-                    .as_ref()
-                    .map(|(uuid, name)| crate::stats_runtime::StatsUserRef::Vless {
-                        uuid: *uuid,
-                        name: (!name.is_empty()).then_some(name.as_ref()),
-                    })
-            })
-            .or_else(|| {
-                self.vmess_account
-                    .as_ref()
-                    .map(|(uuid, name)| crate::stats_runtime::StatsUserRef::Vmess {
-                        uuid: *uuid,
-                        name: (!name.is_empty()).then_some(name.as_ref()),
-                    })
-                    .or_else(|| {
-                        self.shadowsocks.as_ref().map(|(account_id, name)| {
-                            crate::stats_runtime::StatsUserRef::Shadowsocks {
-                                account_id: account_id.as_ref(),
-                                name: (!name.is_empty()).then_some(name.as_ref()),
-                            }
-                        })
-                    })
-            })
-            .or_else(|| {
-                self.tuic
-                    .as_ref()
-                    .map(|(uuid, name)| crate::stats_runtime::StatsUserRef::Tuic {
-                        uuid: *uuid,
-                        name: (!name.is_empty()).then_some(name.as_ref()),
-                    })
-            })
-            .or_else(|| {
-                self.wireguard.as_ref().map(|(account_id, name)| {
-                    crate::stats_runtime::StatsUserRef::Wireguard {
-                        account_id: account_id.as_ref(),
-                        name: (!name.is_empty()).then_some(name.as_ref()),
-                    }
-                })
-            })
-            .or_else(|| {
-                self.socks_username.as_deref().map(|username| {
-                    crate::stats_runtime::stats_user_for_inbound(self.inbound_protocol, username)
-                })
-            })
     }
 }
 

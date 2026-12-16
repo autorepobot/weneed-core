@@ -15,7 +15,7 @@ use weneed_reality_server_flight::CancellationToken;
 use crate::connection_budget::StreamBudget;
 use crate::encryption_direct::EncryptionDirectControl;
 use crate::native_socks_transport::{
-    NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady,
+    NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
 use crate::outbound_mux_pool::{
     InboundMuxDispatchContext, VisionMuxCarrierIo, serve_inbound_forward_mux_cool_io,
@@ -129,7 +129,7 @@ pub fn serve_vless_protocol_io<'a, IO, D, O>(
 >
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized + 'a,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
     let io: BoxVlessCarrierIo = Box::new(crate::trojan_inbound::AutoFlushIo::new(io));
@@ -322,7 +322,7 @@ pub(super) async fn serve_vless_protocol_io_inner<D, O>(
     handshake_guard: HandshakeDropGuard<'_, O>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let VlessCarrierMeta {
@@ -887,7 +887,7 @@ pub(super) fn make_vless_mux_ctx<D: ?Sized, O: ?Sized>(
     } = ctx;
     InboundMuxDispatchContext {
         inbound_tag: prepared.tag.clone(),
-        vless_identity: Arc::clone(&prepared.identity),
+        identity: Arc::clone(&prepared.identity),
         peer_addr,
         local_addr,
         allow_udp: cfg!(feature = "tun-tcp") && prepared.udp_relay,
@@ -897,12 +897,15 @@ pub(super) fn make_vless_mux_ctx<D: ?Sized, O: ?Sized>(
         is_vision,
         is_trojan: false,
         account_id: Some(Box::from(auth.account_id)),
-        trojan_user: None,
+        principal: weneed_routing_core::InboundPrincipal::authenticated(
+            weneed_routing_core::OwnedInboundUser::Vless {
+                uuid: auth.user_id,
+                name: Box::from(auth.user_name),
+            },
+        )
+        .with_route_id(auth.route_id),
         account_control: Some(auth.account_control.clone()),
         account_user_id: auth.user_id,
-        vless_user: Some((auth.user_id, Box::from(auth.user_name))),
-        vmess_user: None,
-        route_id: auth.route_id,
         dispatcher: Arc::clone(&services.tcp_dispatcher),
         registry: Arc::clone(&services.registry),
         #[cfg(feature = "tun-tcp")]
@@ -1087,7 +1090,7 @@ pub(super) async fn prepare_and_dispatch_vless_tcp<D, O, S>(
     sniff_source: &mut S,
 ) -> Result<VlessTcpDispatchOutcome, AsyncSocksSessionError>
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
     S: crate::native_socks_transport::TcpSniffSource,
 {
@@ -1106,13 +1109,18 @@ where
     }
     let peer_addr = endpoint_ctx.verified_client();
     let connect_host = vless_addr_to_connect_host(&wire_dest.address);
-    let pending = PendingSocksConnect::for_vless_proxy(
+    let pending = PendingSocksConnect::for_inbound(
         connect_host,
         wire_dest.port,
         Vec::new(),
         Some(Arc::clone(&prepared.identity)),
-        Some((auth.user_id, Box::from(auth.user_name))),
-        auth.route_id,
+        weneed_routing_core::InboundPrincipal::authenticated(
+            weneed_routing_core::OwnedInboundUser::Vless {
+                uuid: auth.user_id,
+                name: Box::from(auth.user_name),
+            },
+        )
+        .with_route_id(auth.route_id),
     )
     .with_endpoint_context(endpoint_ctx);
     if !dispatcher.accepts_target(pending.host()) {
@@ -1147,15 +1155,16 @@ where
         biased;
         () = cancellation.cancelled() => Err(TcpDispatchError::Cancelled),
         () = tokio::time::sleep_until(deadline.into()) => Err(TcpDispatchError::DeadlineExceeded),
-        res = dispatcher.dispatch_socks_with_sniff(
-            &pending,
-            observer.core_session_id(),
+        res = dispatcher.dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending,
+            session_id: observer.core_session_id(),
             deadline,
-            cancellation,
-            None,
-            peer_addr,
-            Some(sniff_source as &mut dyn crate::native_socks_transport::TcpSniffSource),
-        ) => res,
+            cancel: cancellation,
+            scope: None,
+            source: peer_addr,
+            sniff_source: Some(sniff_source as &mut dyn crate::native_socks_transport::TcpSniffSource),
+            report_route_drop: true,
+        }) => res,
     };
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -1203,7 +1212,7 @@ pub(super) async fn finish_vless_tcp_relay<R, W, D, O>(
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let (mut client_read, mut client_write) = client_io;
@@ -1275,7 +1284,7 @@ pub(super) async fn dispatch_encrypted_vless_tcp<R, W, D, O>(
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let VlessTcpDispatchInput {
@@ -1464,7 +1473,7 @@ pub(super) async fn dispatch_plain_vless_tcp<IO, D, O>(
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let VlessTcpDispatchInput {

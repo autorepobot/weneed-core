@@ -92,13 +92,15 @@ impl DirectFullConeWriterState {
         let targets = self
             .dispatcher
             .resolve_direct_targets(
-                self.outbound_index,
-                logical,
-                resolve_deadline,
+                weneed_protocols::udp_hooks::UdpDirectTargetsRequest {
+                    outbound_index: self.outbound_index,
+                    logical,
+                    deadline: resolve_deadline,
+                    scope,
+                    source: self.source,
+                    inbound: self.inbound.clone(),
+                },
                 &self.cancel,
-                scope,
-                self.source,
-                self.inbound.clone(),
             )
             .await?;
         let mut max_delay = Duration::ZERO;

@@ -25,9 +25,9 @@ fn capabilities(index: usize, nodes: &[OutboundHandlerPlan]) -> [bool; 3] {
 fn leaf(tag: &str, protocol: &str, settings: Value) -> Value {
     let mut node = json!({
         "tag":tag, "protocol":protocol,
-        "server":{"address":"192.0.2.1","port":443},
-        "settings":settings
+        "server":{"address":"192.0.2.1","port":443}
     });
+    node["settings"] = settings;
     if matches!(protocol, "hysteria2" | "tuic" | "anytls" | "trojan") {
         node["security"] = json!({"type":"tls","settings":{"serverName":"relay.example"}});
     }

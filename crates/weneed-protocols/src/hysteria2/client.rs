@@ -151,7 +151,7 @@ impl Hysteria2Registry {
 
     pub fn install_dispatcher(
         &self,
-        dispatcher: &Weak<dyn crate::native_socks_transport::NativeSocksDispatcher<Session = crate::socks_raw_async_session::RawUploadReady>>,
+        dispatcher: &Weak<dyn crate::native_socks_transport::NativeTcpDispatcher<Session = crate::socks_raw_async_session::RawUploadReady>>,
     ) {
         for (_, ep) in &self.clients {
             let _ = ep.inner.dispatcher.set(dispatcher.clone());
@@ -239,7 +239,7 @@ struct EndpointInner {
     static_client_cert_not_after: Option<i64>,
     earliest_peer_not_after: Arc<AtomicI64>,
     ntp_clock: Mutex<Option<Arc<NtpClock>>>,
-    dispatcher: OnceLock<Weak<dyn crate::native_socks_transport::NativeSocksDispatcher<Session = crate::socks_raw_async_session::RawUploadReady>>>,
+    dispatcher: OnceLock<Weak<dyn crate::native_socks_transport::NativeTcpDispatcher<Session = crate::socks_raw_async_session::RawUploadReady>>>,
     pool: Arc<SessionPool<PooledSession>>,
 }
 

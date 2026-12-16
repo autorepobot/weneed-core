@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{Destination, Host};
+use weneed_routing_core::{Destination, Host, InboundProtocol, InboundUser};
 
 /// Maximum memory budget (2 MiB) retained across all active `connectionNotes`.
 pub const MAX_CONNECTION_NOTES_BYTES: usize = 2 * 1024 * 1024;
@@ -56,7 +56,47 @@ pub enum StatsUserRef<'a> {
     Wireguard { account_id: &'a str, name: Option<&'a str> },
 }
 
-impl StatsUserRef<'_> {
+impl<'a> StatsUserRef<'a> {
+    /// Route attribution and counters use the same authenticated principal.
+    #[must_use]
+    pub fn from_inbound(user: InboundUser<'a>, protocol: Option<InboundProtocol>) -> Self {
+        match user {
+            InboundUser::Username(name) => stats_user_for_inbound(protocol, name),
+            InboundUser::AnyTls { account_id, name } => Self::AnyTls {
+                account_id,
+                name: (!name.is_empty()).then_some(name),
+            },
+            InboundUser::Hysteria2 { account_id, name } => Self::Hysteria2 {
+                account_id,
+                name: (!name.is_empty()).then_some(name),
+            },
+            InboundUser::Trojan { account_id, name } => Self::Trojan {
+                account_id,
+                name: (!name.is_empty()).then_some(name),
+            },
+            InboundUser::Shadowsocks { account_id, name } => Self::Shadowsocks {
+                account_id,
+                name: (!name.is_empty()).then_some(name),
+            },
+            InboundUser::Wireguard { account_id, name } => Self::Wireguard {
+                account_id,
+                name: (!name.is_empty()).then_some(name),
+            },
+            InboundUser::Vless { uuid, name } => Self::Vless {
+                uuid,
+                name: (!name.is_empty()).then_some(name),
+            },
+            InboundUser::Vmess { uuid, name } => Self::Vmess {
+                uuid,
+                name: (!name.is_empty()).then_some(name),
+            },
+            InboundUser::Tuic { uuid, name } => Self::Tuic {
+                uuid,
+                name: (!name.is_empty()).then_some(name),
+            },
+        }
+    }
+
     #[must_use]
     pub fn account_id(self) -> Box<str> {
         match self {

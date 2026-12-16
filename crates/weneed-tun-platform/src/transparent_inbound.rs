@@ -36,7 +36,7 @@ use crate::connection_budget::StreamBudget;
 use crate::http_proxy_inbound::InboundClientIo;
 use crate::native_socks_relay::observe_cancellation;
 use crate::native_socks_transport::{
-    NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady,
+    NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
 use crate::socks_async_session::{
     AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver,
@@ -71,7 +71,7 @@ use crate::tproxy_udp_nat::{
     TproxyUdpNatPoolArgs, build_tproxy_udp_nat_pool, tproxy_udp_idle_policy,
 };
 
-type ReportOf<D> = <D as NativeSocksDispatcher>::Session;
+type ReportOf<D> = <D as NativeTcpDispatcher>::Session;
 
 struct HandshakeDropGuard<'a, O: AsyncSocksSessionObserver + ?Sized>(&'a O);
 
@@ -258,7 +258,7 @@ pub async fn serve_redirect_tcp_io<D, O>(
     ctx: TransparentTcpSessionCtx<'_, D, O>,
 ) -> <D::Session as NativeUploadReady>::Report
 where
-    D: NativeSocksDispatcher + ?Sized,
+    D: NativeTcpDispatcher + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let TransparentTcpSessionCtx {
@@ -333,7 +333,7 @@ pub async fn serve_tproxy_tcp_io<D, O>(
     ctx: TransparentTcpSessionCtx<'_, D, O>,
 ) -> <D::Session as NativeUploadReady>::Report
 where
-    D: NativeSocksDispatcher + ?Sized,
+    D: NativeTcpDispatcher + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let TransparentTcpSessionCtx {
@@ -392,7 +392,7 @@ async fn serve_transparent_tcp_session<D, O>(
     report: &mut <D::Session as NativeUploadReady>::Report,
 ) -> Result<<<D::Session as NativeUploadReady>::Report as NativeFrontendReport>::End, AsyncSocksSessionError>
 where
-    D: NativeSocksDispatcher + ?Sized,
+    D: NativeTcpDispatcher + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let TransparentTcpSessionCtx {
@@ -483,15 +483,16 @@ where
             biased;
             () = cancellation.cancelled() => Err(TcpDispatchError::Cancelled),
             () = tokio::time::sleep_until(deadline.into()) => Err(TcpDispatchError::DeadlineExceeded),
-            res = dispatcher.dispatch_socks_with_sniff(
-                &pending,
-                observer.core_session_id(),
+            res = dispatcher.dispatch_tcp(weneed_protocols::native_socks_transport::TcpDispatchRequest {
+                pending: &pending,
+                session_id: observer.core_session_id(),
                 deadline,
-                cancellation,
-                None,
-                Some(peer_addr),
-                Some(&mut sniff_source),
-            ) => res,
+                cancel: cancellation,
+                scope: None,
+                source: Some(peer_addr),
+                sniff_source: Some(&mut sniff_source),
+                report_route_drop: true,
+            }) => res,
         }
     };
     let outcome = match (outcome, dns_hijack) {
@@ -980,7 +981,7 @@ impl weneed_protocols::hooks::TransparentInboundTarget for PreparedRedirectInbou
         tcp_socket: TcpStream,
         route_local: SocketAddr,
         peer: SocketAddr,
-        dispatcher: &'a dyn weneed_protocols::native_socks_transport::NativeSocksDispatcher<
+        dispatcher: &'a dyn weneed_protocols::native_socks_transport::NativeTcpDispatcher<
             Session = weneed_protocols::socks_raw_async_session::RawUploadReady,
         >,
         admitted_at: Instant,
@@ -1014,7 +1015,7 @@ impl weneed_protocols::hooks::TransparentInboundTarget for PreparedTproxyInbound
         tcp_socket: TcpStream,
         route_local: SocketAddr,
         peer: SocketAddr,
-        dispatcher: &'a dyn weneed_protocols::native_socks_transport::NativeSocksDispatcher<
+        dispatcher: &'a dyn weneed_protocols::native_socks_transport::NativeTcpDispatcher<
             Session = weneed_protocols::socks_raw_async_session::RawUploadReady,
         >,
         admitted_at: Instant,

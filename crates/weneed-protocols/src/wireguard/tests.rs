@@ -2447,10 +2447,9 @@ mod wg_inbound_audit_tests {
 
     use weneed_config_adapter::{NativeTunUdpNatPolicy, parse_native_config_json};
     use weneed_reality_server_flight::CancellationToken;
-    use weneed_routing_core::{Destination, Host, InboundIdentity};
+    use weneed_routing_core::{Destination, Host};
 
-    use crate::PendingSocksConnect;
-    use crate::native_socks_transport::{NativeDispatch, NativeFuture, NativeSocksDispatcher};
+    use crate::native_socks_transport::{NativeDispatch, NativeFuture, NativeTcpDispatcher};
     use crate::socks_raw_async_session::RawUploadReady;
     use crate::tun_udp_outbound::{
         ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest, TunIcmpEchoRequest,
@@ -2458,18 +2457,16 @@ mod wg_inbound_audit_tests {
         UdpRouteBucket,
     };
     use crate::wireguard::{
-        WgIcmpRouteTarget, WgIcmpRouter, WireguardEndpointRuntime, WireguardStartServices,
+        WgIcmpRouteRequest, WgIcmpRouteTarget, WgIcmpRouter, WireguardEndpointRuntime,
+        WireguardStartServices,
     };
 
     struct NoopTcpDispatcher;
-    impl NativeSocksDispatcher for NoopTcpDispatcher {
+    impl NativeTcpDispatcher for NoopTcpDispatcher {
         type Session = RawUploadReady;
-        fn dispatch_socks<'a>(
+        fn dispatch_tcp<'a>(
             &'a self,
-            _pending: &'a PendingSocksConnect,
-            _core_session: Option<usize>,
-            _deadline: Instant,
-            _cancellation: &'a CancellationToken,
+            _request: crate::native_socks_transport::TcpDispatchRequest<'a>,
         ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, crate::TcpDispatchError>> {
             Box::pin(async { Err(crate::TcpDispatchError::RouteRejected) })
         }
@@ -2486,33 +2483,26 @@ mod wg_inbound_audit_tests {
     }
 
     impl TunUdpDispatcher for MockRecordingUdpDispatcher {
-        fn open<'a>(
+        fn open_destination<'a>(
             &'a self,
-            _target: SocketAddr,
-            _deadline: Instant,
+            req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
             _cancel: &'a CancellationToken,
         ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
+            if matches!(
+                req.principal.user,
+                Some(weneed_routing_core::OwnedInboundUser::Wireguard { .. })
+            ) {
+                self.open_wg_user_calls.fetch_add(1, Ordering::AcqRel);
+            }
             Box::pin(async { Err(TunUdpError::Unsupported) })
         }
 
-        fn open_inbound_udp<'a>(
+        fn open_outbound_index<'a>(
             &'a self,
-            _req: crate::udp_hooks::InboundUdpOpenRequest<'a>,
+            req: crate::udp_hooks::UdpOutboundOpenRequest,
             _cancel: &'a CancellationToken,
         ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-            self.open_wg_user_calls.fetch_add(1, Ordering::AcqRel);
-            Box::pin(async { Err(TunUdpError::Unsupported) })
-        }
-
-        fn open_outbound_index_scoped<'a>(
-            &'a self,
-            outbound_index: usize,
-            _logical: Destination,
-            _deadline: Instant,
-            _cancel: &'a CancellationToken,
-            _scope: Option<crate::ResolverScope>,
-            _source: Option<SocketAddr>,
-        ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
+            let outbound_index = req.outbound_index;
             self.open_explicit_calls.fetch_add(1, Ordering::AcqRel);
             Box::pin(async move {
                 let (rx_tx, rx_rx) = tokio::sync::mpsc::channel(8);
@@ -2624,13 +2614,7 @@ mod wg_inbound_audit_tests {
     impl WgIcmpRouter for ModeIcmpRouter {
         fn route_icmp<'a>(
             &'a self,
-            _inbound: &'a Arc<InboundIdentity>,
-            _source: Option<SocketAddr>,
-            _wireguard_user: Option<(Box<str>, Box<str>)>,
-            dst_ip: IpAddr,
-            _dscp: Option<u8>,
-            _deadline: Instant,
-            _cancel: &'a CancellationToken,
+            request: WgIcmpRouteRequest<'a>,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WgIcmpRouteTarget> + Send + 'a>>
         {
             let m = self.mode.load(Ordering::Acquire);
@@ -2639,7 +2623,7 @@ mod wg_inbound_audit_tests {
                     0 => WgIcmpRouteTarget::Blocked,
                     1 => WgIcmpRouteTarget::Reply,
                     _ => WgIcmpRouteTarget::Direct {
-                        target_ip: dst_ip,
+                        target_ip: request.dst_ip,
                         network_selection: None,
                     },
                 }
@@ -2830,7 +2814,7 @@ mod wg_inbound_audit_tests {
         srv_rt.stop_and_drain(Duration::from_secs(2)).await;
 
         // 2. Per-destination path (`mapping: "addressAndPortDependent"`) passes `initial_payload`
-        //    to `plan_server_udp_route` and reuses the planned outbound via `open_outbound_index_scoped`.
+        //    to `plan_server_udp_route` and reuses the planned outbound via `open_outbound_index`.
         let srv_sk2 = WgSecretKey::generate().unwrap();
         let srv_pk2 = srv_sk2.public_key().unwrap();
         let cli_sk2 = WgSecretKey::generate().unwrap();
@@ -2915,12 +2899,12 @@ mod wg_inbound_audit_tests {
         assert_eq!(
             mock_udp2.open_explicit_calls.load(Ordering::Acquire),
             1,
-            "per-destination WG inbound must reuse plan_server_udp_route via open_outbound_index_scoped"
+            "per-destination WG inbound must reuse plan_server_udp_route via open_outbound_index"
         );
         assert_eq!(
             mock_udp2.open_wg_user_calls.load(Ordering::Acquire),
             0,
-            "per-destination WG inbound must NOT discard payload plan and fall back to payload-less open_inbound_destination_for_wireguard_user"
+            "per-destination WG inbound must keep the payload-aware route plan"
         );
 
         cli_dev2.stop().await;
@@ -3245,15 +3229,12 @@ mod wg_inbound_audit_tests {
         echo_addr: SocketAddr,
     }
 
-    impl NativeSocksDispatcher for LoopbackTcpDispatcher {
+    impl NativeTcpDispatcher for LoopbackTcpDispatcher {
         type Session = RawUploadReady;
 
-        fn dispatch_socks<'a>(
+        fn dispatch_tcp<'a>(
             &'a self,
-            _pending: &'a PendingSocksConnect,
-            _core_session: Option<usize>,
-            _deadline: Instant,
-            _cancellation: &'a CancellationToken,
+            _request: crate::native_socks_transport::TcpDispatchRequest<'a>,
         ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, crate::TcpDispatchError>> {
             let addr = self.echo_addr;
             Box::pin(async move {

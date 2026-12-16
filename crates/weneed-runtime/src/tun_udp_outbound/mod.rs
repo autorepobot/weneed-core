@@ -143,8 +143,18 @@ impl Endpoint {
             #[cfg(feature = "transport-tuic")]
             (Endpoint::Tuic(_), OutboundProtocolPlan::Tuic(_)) => true,
             (Endpoint::VlessMux(_), _) => true,
-            (Endpoint::NativeVless { packet_addr: true, .. }, _) => true,
-            (Endpoint::NativeVmess { packet_addr: true, .. }, _) => true,
+            (
+                Endpoint::NativeVless {
+                    packet_addr: true, ..
+                },
+                _,
+            ) => true,
+            (
+                Endpoint::NativeVmess {
+                    packet_addr: true, ..
+                },
+                _,
+            ) => true,
             (Endpoint::Wireguard(_), OutboundProtocolPlan::Wireguard(_)) => true,
             _ => false,
         }
@@ -440,8 +450,7 @@ impl<R, S> Dispatcher<R, S> {
                 OutboundProtocolPlan::Hysteria2(_) => Endpoint::Unsupported,
                 #[cfg(feature = "transport-tuic")]
                 OutboundProtocolPlan::Tuic(_) => {
-                    if let Some(crate::raw_native::RawNativeEndpoint::Tuic(ep)) =
-                        native.get(&index)
+                    if let Some(crate::raw_native::RawNativeEndpoint::Tuic(ep)) = native.get(&index)
                         && ep.supports_udp()
                     {
                         Endpoint::Tuic(ep.clone())

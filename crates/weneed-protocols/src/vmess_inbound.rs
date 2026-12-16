@@ -52,7 +52,7 @@ use crate::connection_budget::StreamBudget;
 use crate::connection_policy::AdmittedPolicySession;
 use crate::inbound_reality::{InboundRealitySlot, InboundRealityStartParams};
 use crate::native_socks_transport::{
-    NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady,
+    NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
 use crate::ntp_sync::NtpClock;
 use crate::outbound_mux_pool::{
@@ -330,7 +330,7 @@ pub(crate) struct VmessDynSessionContext<'a> {
     pub deadline: Instant,
     pub prepared: &'a PreparedVmessInbound,
     pub services: &'a SniRouterServices,
-    pub dispatcher: &'a dyn NativeSocksDispatcher<Session = RawUploadReady>,
+    pub dispatcher: &'a dyn NativeTcpDispatcher<Session = RawUploadReady>,
     pub admitted_at: Instant,
     pub cancellation: &'a CancellationToken,
     pub observer: &'a dyn AsyncSocksSessionObserver,
@@ -355,7 +355,7 @@ pub fn serve_vmess_direct_listener<'a, D, O>(
     handshake_guard: HandshakeDropGuard<'a, O>,
 ) -> Pin<Box<dyn Future<Output = Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>> + Send + 'a>>
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized + 'a,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
     Box::pin(async move {
@@ -375,7 +375,7 @@ async fn serve_vmess_direct_listener_inner<D, O>(
     handshake_guard: HandshakeDropGuard<'_, O>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let VmessDirectListenerContext {
@@ -629,7 +629,7 @@ pub fn serve_vmess_protocol_io<'a, IO, D, O>(
 ) -> Pin<Box<dyn Future<Output = Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>> + Send + 'a>>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized + 'a,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
     Box::pin(async move {
@@ -1035,12 +1035,17 @@ async fn dispatch_vmess_tcp(
     }
     let effective_peer = endpoint.verified_client();
     let connect_host = vmess_addr_to_connect_host(&wire_dest.address);
-    let pending = PendingSocksConnect::for_vmess_proxy(
+    let pending = PendingSocksConnect::for_inbound(
         connect_host,
         wire_dest.port,
         Vec::new(),
         Some(Arc::clone(&prepared.identity)),
-        Some((auth_user.uuid, auth_user.name.clone())),
+        weneed_routing_core::InboundPrincipal::authenticated(
+            weneed_routing_core::OwnedInboundUser::Vmess {
+                uuid: auth_user.uuid,
+                name: auth_user.name.clone(),
+            },
+        ),
     )
     .with_endpoint_context(endpoint);
     if !dispatcher.accepts_target(pending.host()) {
@@ -1116,15 +1121,16 @@ async fn dispatch_vmess_tcp(
                 biased;
                 () = stream_cancel.cancelled() => Err(TcpDispatchError::Cancelled),
                 () = tokio::time::sleep_until(deadline.into()) => Err(TcpDispatchError::DeadlineExceeded),
-                res = dispatcher.dispatch_socks_with_sniff(
-                    &pending,
-                    core_session_id,
+                res = dispatcher.dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+                    pending: &pending,
+                    session_id: core_session_id,
                     deadline,
-                    &stream_cancel,
-                    None,
-                    effective_peer,
-                    Some(&mut sniff_source),
-                ) => res,
+                    cancel: &stream_cancel,
+                    scope: None,
+                    source: effective_peer,
+                    sniff_source: Some(&mut sniff_source),
+                    report_route_drop: true,
+                }) => res,
             }
         },
         cancellation,
@@ -1240,7 +1246,7 @@ fn make_vmess_mux_ctx(
     let effective_peer = endpoint.verified_client();
     InboundMuxDispatchContext {
         inbound_tag: prepared.tag.clone(),
-        vless_identity: Arc::clone(&prepared.identity),
+        identity: Arc::clone(&prepared.identity),
         peer_addr: effective_peer,
         local_addr,
         allow_udp,
@@ -1250,12 +1256,14 @@ fn make_vmess_mux_ctx(
         is_vision: false,
         is_trojan: false,
         account_id: Some(auth_user.account_id.clone()),
-        trojan_user: None,
+        principal: weneed_routing_core::InboundPrincipal::authenticated(
+            weneed_routing_core::OwnedInboundUser::Vmess {
+                uuid: auth_user.uuid,
+                name: auth_user.name.clone(),
+            },
+        ),
         account_control: Some(auth_user.control.clone()),
         account_user_id: auth_user.uuid,
-        vless_user: None,
-        vmess_user: Some((auth_user.uuid, auth_user.name.clone())),
-        route_id: None,
         dispatcher: Arc::clone(&services.tcp_dispatcher),
         registry: Arc::clone(&services.registry),
         #[cfg(feature = "tun-tcp")]
@@ -1521,18 +1529,22 @@ async fn dispatch_vmess_native_udp(
     let target_port = route_dest.port();
     let capture_domain = endpoint.netns_capture_domain();
     let open = match link_account_cancel(
-        udp_dispatcher.open_inbound_udp(
-            crate::udp_hooks::InboundUdpOpenRequest {
+        udp_dispatcher.open_destination(
+            crate::udp_hooks::UdpDestinationOpenRequest {
                 logical: route_dest,
                 deadline,
                 scope: None,
                 source: effective_peer,
                 inbound: Some(Arc::clone(&prepared.identity)),
-                unassigned_host: false,
-                user: crate::udp_hooks::InboundUdpUser::Vmess {
-                    uuid: auth_user.uuid,
-                    name: auth_user.name.clone(),
+                origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
+                    unassigned_host: false,
                 },
+                principal: weneed_routing_core::InboundPrincipal::authenticated(
+                    weneed_routing_core::OwnedInboundUser::Vmess {
+                        uuid: auth_user.uuid,
+                        name: auth_user.name.clone(),
+                    },
+                ),
                 initial_payload: None,
                 dscp: None,
             },
@@ -1548,10 +1560,12 @@ async fn dispatch_vmess_native_udp(
         Err(crate::tun_udp_outbound::TunUdpError::Dispatch(TcpDispatchError::DnsIntercept))
             if udp_dispatcher.dns_hijack().is_some() =>
         {
-            let user = crate::udp_hooks::InboundUdpUser::Vmess {
-                uuid: auth_user.uuid,
-                name: auth_user.name.clone(),
-            };
+            let user = weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::Vmess {
+                    uuid: auth_user.uuid,
+                    name: auth_user.name.clone(),
+                },
+            );
             crate::udp_hooks::TunUdpConnection::open_dns_hijack(
                 udp_dispatcher.dns_hijack(),
                 crate::udp_hooks::UdpDnsHijackRequest {
@@ -1559,7 +1573,7 @@ async fn dispatch_vmess_native_udp(
                     source: effective_peer,
                     target_port,
                     source_rewritten: endpoint.is_source_rewritten(),
-                    user: &user,
+                    principal: &user,
                     capture_domain,
                 },
                 udp_cancel.clone(),
@@ -1784,10 +1798,12 @@ async fn dispatch_vmess_packet_addr_udp(
             Some(Arc::clone(&prepared.identity)),
             effective_peer,
             None,
-            crate::udp_hooks::InboundUdpUser::Vmess {
-                uuid: auth_user.uuid,
-                name: auth_user.name.clone(),
-            },
+            weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::Vmess {
+                    uuid: auth_user.uuid,
+                    name: auth_user.name.clone(),
+                },
+            ),
             nat_plan,
             session_cancel.clone(),
         )

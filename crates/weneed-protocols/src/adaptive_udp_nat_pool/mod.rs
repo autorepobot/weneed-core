@@ -28,14 +28,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use weneed_config_adapter::{NativeTunUdpNatPlan, NativeTunUdpNatPolicy, UdpAssociationMode};
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{Destination, Host, InboundIdentity};
+use weneed_routing_core::{Destination, Host, InboundIdentity, InboundPrincipal};
 
 use crate::ResolverScope;
 use crate::connection_budget::{
     CoreResourceBudgets, InboundUdpSessionPermit, UdpDestKey, UdpDestinationTracker,
 };
 use crate::udp_hooks::{
-    InboundUdpUser, ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest,
+    ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest,
     TunUdpDispatcher, TunUdpError, UdpRouteBucket,
 };
 use crate::PlatformNetworkError;
@@ -178,7 +178,7 @@ pub struct AdaptiveUdpNatConfig {
     pub local_addr: Option<SocketAddr>,
     pub source_rewritten: bool,
     pub scope: Option<ResolverScope>,
-    pub user: InboundUdpUser,
+    pub principal: InboundPrincipal,
     pub nat_plan: NativeTunUdpNatPlan,
     pub cancel: CancellationToken,
     pub establishment_timeout: Duration,
@@ -204,7 +204,7 @@ impl AdaptiveUdpNatConfig {
         inbound: Option<Arc<InboundIdentity>>,
         source: Option<SocketAddr>,
         scope: Option<ResolverScope>,
-        user: InboundUdpUser,
+        principal: InboundPrincipal,
         nat_plan: NativeTunUdpNatPlan,
         cancel: CancellationToken,
     ) -> Self {
@@ -216,7 +216,7 @@ impl AdaptiveUdpNatConfig {
             local_addr: None,
             source_rewritten: false,
             scope,
-            user,
+            principal,
             nat_plan,
             cancel,
             establishment_timeout: DEFAULT_ESTABLISHMENT_TIMEOUT,
@@ -372,7 +372,7 @@ pub struct AdaptiveUdpNatPool {
     local_addr: Option<SocketAddr>,
     source_rewritten: bool,
     scope: Option<ResolverScope>,
-    user: InboundUdpUser,
+    principal: InboundPrincipal,
     nat_plan: NativeTunUdpNatPlan,
     establishment_timeout: Duration,
     max_payload_bytes: usize,
@@ -428,7 +428,7 @@ impl AdaptiveUdpNatPool {
             config.inbound.clone(),
             config.source,
             config.scope,
-            config.user.clone(),
+            config.principal.clone(),
             config.establishment_timeout,
             max_payload_bytes,
             reply_tx.clone(),
@@ -446,7 +446,7 @@ impl AdaptiveUdpNatPool {
             local_addr: config.local_addr,
             source_rewritten: config.source_rewritten,
             scope: config.scope,
-            user: config.user,
+            principal: config.principal,
             nat_plan: config.nat_plan,
             establishment_timeout: config.establishment_timeout,
             max_payload_bytes,
@@ -764,7 +764,7 @@ impl AdaptiveUdpNatPool {
                     local_addr: self.local_addr,
                     source_rewritten: self.source_rewritten,
                     inbound: self.inbound.clone(),
-                    user: self.user.clone(),
+                    principal: self.principal.clone(),
                     initial_payload: Some(payload.clone()),
                     capture_domain: self.capture_domain.clone(),
                 };
@@ -820,7 +820,7 @@ impl AdaptiveUdpNatPool {
                         let cancel = self.cancel.clone();
                         let source = self.source;
                         let source_rewritten = self.source_rewritten;
-                        let (inbound_user, inbound_route_id) = self.user.to_owned_inbound_user();
+        let InboundPrincipal { user: inbound_user, route_id: inbound_route_id } = self.principal.clone();
                         let capture_domain = self.capture_domain.clone();
                         let last_active_ns = Arc::clone(&self.last_active_ns);
                         let rate_limiter = self.rate_limiter.clone();

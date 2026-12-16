@@ -19,7 +19,7 @@ use crate::anytls_native::AnyTlsRegistry;
 use crate::dial_detour::PlatformNetworkDetourExt as _;
 #[cfg(feature = "transport-hysteria2")]
 use crate::hysteria2::Hysteria2Registry;
-use crate::native_socks_transport::NativeSocksDispatcher;
+use crate::native_socks_transport::NativeTcpDispatcher;
 use crate::raw_native::{RawNativeEndpoint, RawNativePrepareError};
 use crate::routing_resolution::NativeRoutePlanner;
 use crate::server_resolution::ServerResolutionBackend;
@@ -774,13 +774,13 @@ where
     let dispatcher = Arc::new(dispatcher);
     #[cfg(feature = "transport-hysteria2")]
     {
-        let disp_dyn: Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>> =
+        let disp_dyn: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>> =
             dispatcher.clone();
         hysteria2.install_dispatcher(&Arc::downgrade(&disp_dyn));
     }
     let detour_shutdown = CancellationToken::new();
     let detour_backend = {
-        let disp_dyn: Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>> =
+        let disp_dyn: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>> =
             dispatcher.clone();
         crate::dial_detour::DispatcherDetourBackend::new(
             &disp_dyn,

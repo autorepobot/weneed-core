@@ -52,7 +52,7 @@ pub use live_rule_set::{
 pub use mmdb::{MmdbDatabase, MmdbSelection};
 pub use native::{
     Condition, DnsResponseMatch, DomainRegex, DscpRange, HttpAttrRule, InboundIdentity,
-    InboundProtocol, InboundUser, InboundUserRule, IngressContext, InterfaceAddressRule,
+    InboundPrincipal, InboundProtocol, InboundUser, InboundUserRule, IngressContext, InterfaceAddressRule,
     OwnedInboundUser,
     IpInterval, MatchTarget, NativeRouteAction, NativeRouteRule, NetworkInterfaceAddressRule,
     RejectMethod, RouteModeMatcher, RouteModeState, RouteNetwork, RouteOptions, RouteRuleExt,

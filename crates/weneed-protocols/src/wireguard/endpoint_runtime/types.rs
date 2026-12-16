@@ -26,7 +26,7 @@ use crate::TcpDispatchError;
 #[cfg(feature = "tun-tcp")]
 use crate::connection_budget::ConnectionBudget;
 use crate::connection_budget::{ConnectionPermit, StreamBudget};
-use crate::native_socks_transport::NativeSocksDispatcher;
+use crate::native_socks_transport::NativeTcpDispatcher;
 use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_raw_async_session::RawUploadReady;
 use crate::stats_runtime::StatsCollector;
@@ -84,28 +84,29 @@ pub enum WgIcmpRouteTarget {
     Blocked,
 }
 
+/// Routing inputs for one authenticated peer's ICMP echo.
+pub struct WgIcmpRouteRequest<'a> {
+    pub inbound: &'a Arc<InboundIdentity>,
+    pub source: Option<SocketAddr>,
+    pub principal: weneed_routing_core::InboundPrincipal,
+    pub dst_ip: IpAddr,
+    pub dscp: Option<u8>,
+    pub deadline: Instant,
+    pub cancel: &'a CancellationToken,
+}
+
 /// Abstract route evaluator used by `WireguardEndpointRuntime` to route inbound ICMP echo.
 pub trait WgIcmpRouter: Send + Sync {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "ICMP routing context passes inbound identity, peer source, user, destination IP, DSCP, deadline, and cancel token"
-    )]
     fn route_icmp<'a>(
         &'a self,
-        inbound: &'a Arc<InboundIdentity>,
-        source: Option<SocketAddr>,
-        wireguard_user: Option<(Box<str>, Box<str>)>,
-        dst_ip: IpAddr,
-        dscp: Option<u8>,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
+        request: WgIcmpRouteRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = WgIcmpRouteTarget> + Send + 'a>>;
 }
 
 /// Services handed to [`WireguardEndpointRuntime::start`] inside the active Tokio runtime.
 #[derive(Clone)]
 pub struct WireguardStartServices {
-    pub tcp_dispatcher: Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>>,
+    pub tcp_dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
     #[cfg(feature = "tun-tcp")]
     pub udp_dispatcher: Option<Arc<dyn TunUdpDispatcher>>,
     pub dns_hijack: Option<crate::tun_dns::SocketDnsHijack>,

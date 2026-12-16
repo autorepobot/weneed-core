@@ -299,7 +299,6 @@ pub struct PreparedTunCore {
     api_server: Option<crate::api_runtime::PreparedApiServer>,
     cohosted_inbounds: Option<crate::core_host_raw_native::PreparedNativeRawCore>,
     routed_dns: bool,
-    native_reverse_mapping: bool,
     dns_query_timeout: std::time::Duration,
     planned_reload_binds: crate::core_host::ReloadBindInventory,
 }
@@ -722,10 +721,6 @@ impl PreparedTunCore {
         let routed_dns = config
             .routing()
             .is_some_and(weneed_config_adapter::RoutingPlan::hijacks_dns);
-        let native_reverse_mapping = config
-            .dns()
-            .and_then(weneed_config_adapter::DnsPlan::native)
-            .is_some_and(weneed_config_adapter::NativeDnsPlan::reverse_mapping);
         let live_reload = Self::prepare_tun_live_reload(config, policy)?;
         let _live_scope = crate::live_reload::enter_prepare_scope(&live_reload);
         let dns_slot = Arc::new(OnceLock::new());
@@ -800,7 +795,6 @@ impl PreparedTunCore {
             api_server: Some(api_server),
             cohosted_inbounds,
             routed_dns,
-            native_reverse_mapping,
             dns_query_timeout,
             planned_reload_binds,
         })
@@ -1259,7 +1253,6 @@ impl PreparedTunCore {
                 bundle.resource_budgets.max_memory_bytes(),
                 dns_resolver.as_ref(),
                 self.routed_dns,
-                self.native_reverse_mapping,
                 &bundle.active_tun_subnets,
             )
             .await?;

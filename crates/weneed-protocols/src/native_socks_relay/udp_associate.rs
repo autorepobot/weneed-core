@@ -45,11 +45,11 @@ use crate::anytls_uot::{
 };
 use crate::connection_budget::StreamBudget;
 use crate::http_proxy_inbound::InboundClientIo;
-use crate::native_socks_transport::{NativeFrontendReport, NativeSocksDispatcher};
+use crate::native_socks_transport::{NativeFrontendReport, NativeTcpDispatcher};
 use crate::socks_async_session::AsyncSocksSessionError;
 use crate::socks_handshake::SocksReplyVersion;
 #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
-use crate::udp_hooks::InboundUdpUser;
+use weneed_routing_core::InboundPrincipal;
 use crate::PendingSocksConnect;
 
 #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
@@ -479,8 +479,7 @@ pub(super) async fn serve_socks_udp_associate_io(
         let policy_watch = admitted_policy
             .as_ref()
             .map(crate::AdmittedPolicySession::watch);
-        let udp_user = authed_username
-            .map_or(InboundUdpUser::None, |u| InboundUdpUser::SocksOrHttp(Box::from(u)));
+        let udp_user = InboundPrincipal::username(authed_username.map(Box::from));
 
         let (pool, mut reply_rx) = AdaptiveUdpNatPool::new(
             AdaptiveUdpNatConfig::new(
@@ -810,7 +809,7 @@ pub async fn serve_http_sing_uot_io<D>(
     report: &mut NativeReport<D>,
 ) -> Result<<NativeReport<D> as NativeFrontendReport>::End, AsyncSocksSessionError>
 where
-    D: NativeSocksDispatcher + ?Sized,
+    D: NativeTcpDispatcher + ?Sized,
 {
     serve_http_sing_uot_io_dyn(socket, ctx, &dispatcher, report)
         .await
@@ -966,8 +965,7 @@ async fn run_sing_uot_relay_io(
     let policy_watch = admitted_policy
         .as_ref()
         .map(crate::AdmittedPolicySession::watch);
-    let udp_user = authed_username
-        .map_or(InboundUdpUser::None, |u| InboundUdpUser::SocksOrHttp(Box::from(u)));
+    let udp_user = InboundPrincipal::username(authed_username.map(Box::from));
     let (pool, mut reply_rx) = AdaptiveUdpNatPool::new(
         AdaptiveUdpNatConfig::new(
             udp_dispatcher,
@@ -1163,10 +1161,9 @@ mod tests {
 
     struct DummyUdpDispatcher;
     impl crate::udp_hooks::TunUdpDispatcher for DummyUdpDispatcher {
-        fn open<'a>(
+        fn open_destination<'a>(
             &'a self,
-            _target: SocketAddr,
-            _deadline: Instant,
+            _req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
             _cancel: &'a CancellationToken,
         ) -> crate::native_socks_transport::NativeFuture<
             'a,
@@ -1690,16 +1687,19 @@ mod tests {
     async fn locks_client_only_after_valid_datagram_and_supports_verified_unix_local() {
         struct DirectEchoUdpDispatcher;
         impl crate::udp_hooks::TunUdpDispatcher for DirectEchoUdpDispatcher {
-            fn open<'a>(
+            fn open_destination<'a>(
                 &'a self,
-                target: SocketAddr,
-                _deadline: Instant,
+                req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
                 _cancel: &'a CancellationToken,
             ) -> crate::native_socks_transport::NativeFuture<
                 'a,
                 Result<crate::udp_hooks::TunUdpOpen, crate::udp_hooks::TunUdpError>,
             > {
                 Box::pin(async move {
+                    let target = match req.logical.host() {
+                        weneed_routing_core::Host::Ip(ip) => SocketAddr::new(ip.to_canonical(), req.logical.port()),
+                        weneed_routing_core::Host::Domain(_) => return Err(crate::udp_hooks::TunUdpError::Unsupported),
+                    };
                     let sock = Arc::new(
                         tokio::net::UdpSocket::bind("127.0.0.1:0")
                             .await

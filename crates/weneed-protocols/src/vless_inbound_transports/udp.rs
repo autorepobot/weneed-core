@@ -24,7 +24,7 @@ use weneed_routing_core::{DomainName, Host, Network};
 use weneed_vmess_wire::{PACKET_ADDR_MAGIC_DOMAIN, decode_packet_addr, encode_packet_addr};
 
 #[cfg(feature = "tun-tcp")]
-use crate::native_socks_transport::{NativeFrontendReport, NativeSocksDispatcher};
+use crate::native_socks_transport::{NativeFrontendReport, NativeTcpDispatcher};
 #[cfg(feature = "tun-tcp")]
 use crate::proxy_protocol::InboundEndpointContext;
 #[cfg(feature = "tun-tcp")]
@@ -90,7 +90,7 @@ pub(super) async fn dispatch_encrypted_vless_udp<R, W, D, O>(
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let VlessUdpDispatchInput {
@@ -149,19 +149,23 @@ where
     )
     .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;
     let open = match udp_dispatcher
-        .open_inbound_udp(
-            crate::udp_hooks::InboundUdpOpenRequest {
+        .open_destination(
+            crate::udp_hooks::UdpDestinationOpenRequest {
                 logical: dest,
                 deadline,
                 scope: None,
                 source: peer_addr,
                 inbound: Some(Arc::clone(&prepared.identity)),
-                unassigned_host: false,
-                user: crate::udp_hooks::InboundUdpUser::Vless {
-                    uuid: auth.user_id,
-                    name: Box::from(auth.user_name),
-                    route_id: auth.route_id,
+                origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
+                    unassigned_host: false,
                 },
+                principal: weneed_routing_core::InboundPrincipal::authenticated(
+                    weneed_routing_core::OwnedInboundUser::Vless {
+                        uuid: auth.user_id,
+                        name: Box::from(auth.user_name),
+                    },
+                )
+                .with_route_id(auth.route_id),
                 initial_payload: None,
                 dscp: None,
             },
@@ -173,11 +177,13 @@ where
         Err(TunUdpError::Dispatch(TcpDispatchError::DnsIntercept))
             if udp_dispatcher.dns_hijack().is_some() =>
         {
-            let user = crate::udp_hooks::InboundUdpUser::Vless {
-                uuid: auth.user_id,
-                name: Box::from(auth.user_name),
-                route_id: auth.route_id,
-            };
+            let user = weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::Vless {
+                    uuid: auth.user_id,
+                    name: Box::from(auth.user_name),
+                },
+            )
+            .with_route_id(auth.route_id);
             crate::udp_hooks::TunUdpConnection::open_dns_hijack(
                 udp_dispatcher.dns_hijack(),
                 crate::udp_hooks::UdpDnsHijackRequest {
@@ -185,7 +191,7 @@ where
                     source: peer_addr,
                     target_port,
                     source_rewritten: endpoint_ctx.is_source_rewritten(),
-                    user: &user,
+                    principal: &user,
                     capture_domain,
                 },
                 cancellation.clone(),
@@ -237,7 +243,7 @@ pub(super) async fn dispatch_plain_vless_udp<IO, D, O>(
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let VlessUdpDispatchInput {
@@ -302,19 +308,23 @@ where
     )
     .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;
     let open = match udp_dispatcher
-        .open_inbound_udp(
-            crate::udp_hooks::InboundUdpOpenRequest {
+        .open_destination(
+            crate::udp_hooks::UdpDestinationOpenRequest {
                 logical: dest,
                 deadline,
                 scope: None,
                 source: peer_addr,
                 inbound: Some(Arc::clone(&prepared.identity)),
-                unassigned_host: false,
-                user: crate::udp_hooks::InboundUdpUser::Vless {
-                    uuid: auth.user_id,
-                    name: Box::from(auth.user_name),
-                    route_id: auth.route_id,
+                origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
+                    unassigned_host: false,
                 },
+                principal: weneed_routing_core::InboundPrincipal::authenticated(
+                    weneed_routing_core::OwnedInboundUser::Vless {
+                        uuid: auth.user_id,
+                        name: Box::from(auth.user_name),
+                    },
+                )
+                .with_route_id(auth.route_id),
                 initial_payload: None,
                 dscp: None,
             },
@@ -326,11 +336,13 @@ where
         Err(TunUdpError::Dispatch(TcpDispatchError::DnsIntercept))
             if udp_dispatcher.dns_hijack().is_some() =>
         {
-            let user = crate::udp_hooks::InboundUdpUser::Vless {
-                uuid: auth.user_id,
-                name: Box::from(auth.user_name),
-                route_id: auth.route_id,
-            };
+            let user = weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::Vless {
+                    uuid: auth.user_id,
+                    name: Box::from(auth.user_name),
+                },
+            )
+            .with_route_id(auth.route_id);
             crate::udp_hooks::TunUdpConnection::open_dns_hijack(
                 udp_dispatcher.dns_hijack(),
                 crate::udp_hooks::UdpDnsHijackRequest {
@@ -338,7 +350,7 @@ where
                     source: peer_addr,
                     target_port,
                     source_rewritten: endpoint_ctx.is_source_rewritten(),
-                    user: &user,
+                    principal: &user,
                     capture_domain,
                 },
                 cancellation.clone(),
@@ -399,7 +411,7 @@ pub(super) async fn relay_vless_native_udp<R, W, D, O>(
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let (conn, outbound_index) = outbound;
@@ -629,11 +641,13 @@ where
             Some(Arc::clone(&prepared.identity)),
             effective_peer,
             None,
-            crate::udp_hooks::InboundUdpUser::Vless {
-                uuid: user_id,
-                name: Box::from(user_name),
-                route_id,
-            },
+            weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::Vless {
+                    uuid: user_id,
+                    name: Box::from(user_name),
+                },
+            )
+            .with_route_id(route_id),
             nat_plan,
             session_cancel.clone(),
         )

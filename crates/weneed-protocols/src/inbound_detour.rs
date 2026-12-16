@@ -22,7 +22,7 @@ use weneed_routing_core::{Destination, DomainName, Network};
 use crate::connection_budget::StreamBudget;
 use crate::connection_policy::EffectiveStreamTimeouts;
 use crate::listener_socket::InboundStreamIo;
-use crate::native_socks_transport::{NativeDispatch, NativeFuture, NativeSocksDispatcher};
+use crate::native_socks_transport::{NativeDispatch, NativeFuture, NativeTcpDispatcher};
 use crate::ntp_sync::NtpClock;
 use crate::proxy_protocol::InboundEndpointContext;
 #[cfg(feature = "tun-tcp")]
@@ -43,7 +43,9 @@ use crate::stats_runtime::{ActiveConnectionCounters, StatsCollector};
 #[cfg(feature = "tun-tcp")]
 use crate::tun_udp_outbound::{TunUdpConnection, TunUdpDispatcher, TunUdpError, TunUdpOpen};
 use crate::vless_raw_state::RawRegistry;
-use crate::{AdmittedPolicySession, PolicyRejectReason, ResolverScope, TcpDispatchError};
+#[cfg(feature = "tun-tcp")]
+use crate::ResolverScope;
+use crate::{AdmittedPolicySession, PolicyRejectReason, TcpDispatchError};
 
 const DETOUR_DUPLEX_BUF_BYTES: usize = 65_536;
 #[cfg(feature = "tun-tcp")]
@@ -78,7 +80,7 @@ pub fn services_for_detour_target(
     target_inbound_index: usize,
     policy: SocksSessionPolicy,
 ) -> Arc<SniRouterServices> {
-    let tcp_dispatcher: Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>> =
+    let tcp_dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>> =
         Arc::new(DetouringTcpDispatcher {
             root_services: Arc::clone(root_services),
             target_inbound_index,
@@ -208,47 +210,25 @@ impl DetouringTcpDispatcher {
     }
 }
 
-impl NativeSocksDispatcher for DetouringTcpDispatcher {
+impl NativeTcpDispatcher for DetouringTcpDispatcher {
     type Session = RawUploadReady;
 
     fn accepts_target(&self, host: &SocksConnectHost) -> bool {
         self.root_services.tcp_dispatcher.accepts_target(host)
     }
 
-    fn dispatch_socks<'a>(
+    fn dispatch_tcp<'a>(
         &'a self,
-        pending: &'a PendingSocksConnect,
-        _core_session: Option<usize>,
-        _deadline: Instant,
-        cancellation: &'a CancellationToken,
+        request: crate::native_socks_transport::TcpDispatchRequest<'a>,
     ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        let res = self.dispatch_detour_stream(pending, cancellation, None);
-        Box::pin(async move { res })
-    }
-
-    fn dispatch_socks_with_peer<'a>(
-        &'a self,
-        pending: &'a PendingSocksConnect,
-        _core_session: Option<usize>,
-        _deadline: Instant,
-        cancellation: &'a CancellationToken,
-        socks_peer: Option<SocketAddr>,
-    ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        let res = self.dispatch_detour_stream(pending, cancellation, socks_peer);
-        Box::pin(async move { res })
-    }
-
-    fn dispatch_socks_scoped<'a>(
-        &'a self,
-        pending: &'a PendingSocksConnect,
-        _core_session: Option<usize>,
-        _deadline: Instant,
-        cancellation: &'a CancellationToken,
-        _scope: Option<ResolverScope>,
-        source: Option<SocketAddr>,
-    ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        let res = self.dispatch_detour_stream(pending, cancellation, source);
-        Box::pin(async move { res })
+        let result = if request.cancel.is_cancelled() {
+            Err(TcpDispatchError::Cancelled)
+        } else if Instant::now() >= request.deadline {
+            Err(TcpDispatchError::DeadlineExceeded)
+        } else {
+            self.dispatch_detour_stream(request.pending, request.cancel, request.source)
+        };
+        Box::pin(async move { result })
     }
 
     fn ntp_clock(&self) -> Option<Arc<NtpClock>> {
@@ -575,15 +555,17 @@ impl DetouringUdpDispatcher {
                     return Err(TunUdpError::Unsupported);
                 };
                 let mut open = next_udp
-                    .open_inbound_udp(
-                        crate::udp_hooks::InboundUdpOpenRequest {
+                    .open_destination(
+                        crate::udp_hooks::UdpDestinationOpenRequest {
                             logical: next_dest,
                             deadline,
                             scope,
                             source,
                             inbound: Some(Arc::clone(direct.identity())),
-                            unassigned_host: unassigned,
-                            user: crate::udp_hooks::InboundUdpUser::None,
+                            origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
+                                unassigned_host: unassigned,
+                            },
+                            principal: weneed_routing_core::InboundPrincipal::default(),
                             initial_payload: None,
                             dscp: None,
                         },
@@ -1141,10 +1123,12 @@ async fn run_detour_shadowsocks_udp_session(
                             Some(Arc::clone(&prepared.identity)),
                             source,
                             scope,
-                            crate::udp_hooks::InboundUdpUser::Shadowsocks {
-                                account_id: auth_user.account_id.clone(),
-                                name: auth_user.name.clone(),
-                            },
+                            weneed_routing_core::InboundPrincipal::authenticated(
+                                weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                                    account_id: auth_user.account_id.clone(),
+                                    name: auth_user.name.clone(),
+                                },
+                            ),
                             nat_plan,
                             sess_cancel.clone(),
                         )
@@ -1317,18 +1301,22 @@ async fn run_detour_shadowsocks_udp_session(
                 let next_dest = Destination::new(Network::Udp, forward_host, forward_port);
                 let open_dl = Instant::now() + prepared.establishment_timeout;
                 let Ok(open) = udp_dispatcher
-                    .open_inbound_udp(
-                        crate::udp_hooks::InboundUdpOpenRequest {
+                    .open_destination(
+                        crate::udp_hooks::UdpDestinationOpenRequest {
                             logical: next_dest.clone(),
                             deadline: open_dl,
                             scope,
                             source,
                             inbound: Some(Arc::clone(&prepared.identity)),
-                            unassigned_host: false,
-                            user: crate::udp_hooks::InboundUdpUser::Shadowsocks {
-                                account_id: destination_account_id.clone(),
-                                name: destination_name,
+                            origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
+                                unassigned_host: false,
                             },
+                            principal: weneed_routing_core::InboundPrincipal::authenticated(
+                                weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                                    account_id: destination_account_id.clone(),
+                                    name: destination_name,
+                                },
+                            ),
                             initial_payload: None,
                             dscp: None,
                         },
@@ -1506,42 +1494,9 @@ async fn run_detour_shadowsocks_udp_session(
 
 #[cfg(feature = "tun-tcp")]
 impl TunUdpDispatcher for DetouringUdpDispatcher {
-    fn open<'a>(
-        &'a self,
-        target: SocketAddr,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        Box::pin(async move {
-            let logical = Destination::new(
-                Network::Udp,
-                Host::Ip(target.ip().to_canonical()),
-                target.port(),
-            );
-            self.open_detour_udp(logical, deadline, cancel, None, None, false)
-                .await
-        })
-    }
-
     fn open_destination<'a>(
         &'a self,
-        original: SocketAddr,
-        logical: Destination,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        scope: Option<ResolverScope>,
-        source: Option<SocketAddr>,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        let _ = original;
-        Box::pin(async move {
-            self.open_detour_udp(logical, deadline, cancel, scope, source, false)
-                .await
-        })
-    }
-
-    fn open_inbound_udp<'a>(
-        &'a self,
-        req: crate::udp_hooks::InboundUdpOpenRequest<'a>,
+        req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
         cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
         Box::pin(async move {
@@ -1551,7 +1506,7 @@ impl TunUdpDispatcher for DetouringUdpDispatcher {
                 cancel,
                 req.scope,
                 req.source,
-                req.unassigned_host,
+                req.origin.is_unassigned(),
             )
             .await
         })
@@ -1649,17 +1604,14 @@ mod udp_detour_source_tests {
             enforcer: Arc<crate::PolicyEnforcer>,
             udp_idle: Option<Duration>,
         }
-        impl crate::native_socks_transport::NativeSocksDispatcher for MockTcpDispatcher {
+        impl crate::native_socks_transport::NativeTcpDispatcher for MockTcpDispatcher {
             type Session = crate::socks_raw_async_session::RawUploadReady;
             fn accepts_target(&self, _host: &crate::SocksConnectHost) -> bool {
                 true
             }
-            fn dispatch_socks<'a>(
+            fn dispatch_tcp<'a>(
                 &'a self,
-                _pending: &'a crate::PendingSocksConnect,
-                _session_id: Option<usize>,
-                _deadline: Instant,
-                _cancellation: &'a CancellationToken,
+                _request: crate::native_socks_transport::TcpDispatchRequest<'a>,
             ) -> NativeFuture<'a, Result<crate::native_socks_transport::NativeDispatch<Self::Session>, crate::TcpDispatchError>> {
                 Box::pin(async { Err(crate::TcpDispatchError::RouteRejected) })
             }
@@ -1698,10 +1650,9 @@ mod udp_detour_source_tests {
             sent_count: Arc<AtomicUsize>,
         }
         impl TunUdpDispatcher for MockUdpDispatcher {
-            fn open<'a>(
+            fn open_destination<'a>(
                 &'a self,
-                _target: SocketAddr,
-                _deadline: Instant,
+                _req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
                 _cancel: &'a CancellationToken,
             ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
                 let route_override = self.route_override;

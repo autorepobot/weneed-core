@@ -18,7 +18,7 @@ use super::super::stack::{
     AcceptedWgIcmpEcho, AcceptedWgTcpFlow, AcceptedWgUdpFlow, WgStackAcceptedReceivers,
 };
 use super::types::{
-    DEFAULT_ICMP_TIMEOUT, MAX_ACTIVE_CANCELS_PER_PEER, WgIcmpRouteTarget, WireguardEndpointRuntime,
+    DEFAULT_ICMP_TIMEOUT, MAX_ACTIVE_CANCELS_PER_PEER, WgIcmpRouteRequest, WgIcmpRouteTarget, WireguardEndpointRuntime,
     WireguardStartServices, spawn_linked_flow_cancel,
 };
 use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeUploadReady};
@@ -274,12 +274,17 @@ impl WireguardEndpointRuntime {
         };
 
         // Preserve flow.destination verbatim (never rewrite settings.address IPs to 127.0.0.1 / ::1).
-        let pending = PendingSocksConnect::for_wireguard_endpoint(
+        let pending = PendingSocksConnect::for_inbound(
             SocksConnectHost::Ip(flow.destination.ip()),
             flow.destination.port(),
             Vec::new(),
             Some(Arc::clone(&self.identity)),
-            Some((account_id.clone(), peer_name.clone())),
+            weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::Wireguard {
+                    account_id: account_id.clone(),
+                    name: peer_name.clone(),
+                },
+            ),
         );
         if !svc.tcp_dispatcher.accepts_target(pending.host()) {
             return;
@@ -329,15 +334,16 @@ impl WireguardEndpointRuntime {
             crate::native_socks_transport::BufferedStreamSniffSource::new(&mut rd, Vec::new());
         let outcome = svc
             .tcp_dispatcher
-            .dispatch_socks_with_sniff(
-                &pending,
-                sess_id,
+            .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+                pending: &pending,
+                session_id: sess_id,
                 deadline,
-                &flow_cancel,
-                None,
-                Some(flow.source),
-                Some(&mut sniff_source),
-            )
+                cancel: &flow_cancel,
+                scope: None,
+                source: Some(flow.source),
+                sniff_source: Some(&mut sniff_source),
+                report_route_drop: true,
+            })
             .await;
         let (sniff_prefix, sniff_protocol) = sniff_source.into_parts();
         let ready = match outcome {
@@ -602,10 +608,12 @@ impl WireguardEndpointRuntime {
                             local_addr: None,
                             source_rewritten: false,
                             inbound: Some(Arc::clone(&self.identity)),
-                            user: crate::udp_hooks::InboundUdpUser::Wireguard {
-                                account_id: account_id.clone(),
-                                name: peer_name.clone(),
-                            },
+                            principal: weneed_routing_core::InboundPrincipal::authenticated(
+                                weneed_routing_core::OwnedInboundUser::Wireguard {
+                                    account_id: account_id.clone(),
+                                    name: peer_name.clone(),
+                                },
+                            ),
                             initial_payload: Some(dgram.payload.clone()),
                             capture_domain: None,
                         };
@@ -659,7 +667,12 @@ impl WireguardEndpointRuntime {
                                     scope: None,
                                     source: Some(flow_source),
                                     inbound: Some(Arc::clone(&self.identity)),
-                                    wireguard_user: Some((account_id.clone(), peer_name.clone())),
+                                    principal: weneed_routing_core::InboundPrincipal::authenticated(
+                                        weneed_routing_core::OwnedInboundUser::Wireguard {
+                                            account_id: account_id.clone(),
+                                            name: peer_name.clone(),
+                                        },
+                                    ),
                                     dns: None,
                                     initial_payload: Some(dgram.payload.as_slice()),
                                     dscp: None,
@@ -946,10 +959,12 @@ impl WireguardEndpointRuntime {
             local_addr: None,
             source_rewritten: false,
             inbound: Some(Arc::clone(&self.identity)),
-            user: crate::udp_hooks::InboundUdpUser::Wireguard {
-                account_id: Box::from(account_id),
-                name: Box::from(peer_name),
-            },
+            principal: weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::Wireguard {
+                    account_id: Box::from(account_id),
+                    name: Box::from(peer_name),
+                },
+            ),
             initial_payload: Some(first_pkt.clone()),
             capture_domain: None,
         };
@@ -982,13 +997,16 @@ impl WireguardEndpointRuntime {
                     tokio::select! {
                         biased;
                         () = flow_cancel.cancelled() => return false,
-                        res = udp_dispatcher.open_outbound_index_scoped(
-                            plan.bucket.outbound_index,
-                            plan.effective_target,
-                            deadline,
+                        res = udp_dispatcher.open_outbound_index(
+                            crate::udp_hooks::UdpOutboundOpenRequest {
+                                outbound_index: plan.bucket.outbound_index,
+                                logical: plan.effective_target,
+                                allow_multi_target: false,
+                                deadline,
+                                scope: plan.resolver_scope,
+                                source: Some(flow_source),
+                            },
                             flow_cancel,
-                            plan.resolver_scope,
-                            Some(flow_source),
                         ) => res,
                     }
                 };
@@ -998,18 +1016,20 @@ impl WireguardEndpointRuntime {
                 let res = tokio::select! {
                     biased;
                     () = flow_cancel.cancelled() => return false,
-                    res = udp_dispatcher.open_inbound_udp(
-                        crate::udp_hooks::InboundUdpOpenRequest {
+                    res = udp_dispatcher.open_destination(
+                        crate::udp_hooks::UdpDestinationOpenRequest {
                             logical: dest.clone(),
                             deadline,
                             scope: None,
                             source: Some(flow_source),
                             inbound: Some(Arc::clone(&self.identity)),
-                            unassigned_host: false,
-                            user: crate::udp_hooks::InboundUdpUser::Wireguard {
-                                account_id: Box::from(account_id),
-                                name: Box::from(peer_name),
-                            },
+                            origin: crate::udp_hooks::UdpDestinationOrigin::Inbound { unassigned_host: false },
+                            principal: weneed_routing_core::InboundPrincipal::authenticated(
+                                weneed_routing_core::OwnedInboundUser::Wireguard {
+                                    account_id: Box::from(account_id),
+                                    name: Box::from(peer_name),
+                                },
+                            ),
                             initial_payload: None,
                             dscp: None,
                         },
@@ -1255,18 +1275,24 @@ impl WireguardEndpointRuntime {
         else {
             return;
         };
+        let principal = weneed_routing_core::InboundPrincipal::authenticated(
+            weneed_routing_core::OwnedInboundUser::Wireguard {
+                account_id,
+                name: peer_name,
+            },
+        );
         let deadline = Instant::now() + DEFAULT_ICMP_TIMEOUT;
         let target = svc
             .icmp_router
-            .route_icmp(
-                &self.identity,
-                Some(SocketAddr::new(echo.src_ip, 0)),
-                Some((account_id.clone(), peer_name.clone())),
-                echo.dst_ip,
-                echo.dscp,
+            .route_icmp(WgIcmpRouteRequest {
+                inbound: &self.identity,
+                source: Some(SocketAddr::new(echo.src_ip, 0)),
+                principal: principal.clone(),
+                dst_ip: echo.dst_ip,
+                dscp: echo.dscp,
                 deadline,
-                &flow_cancel,
-            )
+                cancel: &flow_cancel,
+            })
             .await;
         let Some(local_stack) = self
             .stack_handle
@@ -1318,7 +1344,7 @@ impl WireguardEndpointRuntime {
                                 TunIcmpEchoRequest {
                                     source: Some(SocketAddr::new(echo.src_ip, 0)),
                                     inbound: Some(Arc::clone(&self.identity)),
-                                    wireguard_user: Some((account_id, peer_name)),
+                                    principal,
                                     dst_ip: echo.dst_ip,
                                     identifier: echo.id,
                                     sequence: echo.seq,

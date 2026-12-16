@@ -766,7 +766,18 @@ async fn tun_dns_identity_scope_is_required_even_for_as_is_blackhole() {
         .udp
         .as_ref()
         .unwrap()
-        .open_destination(target.into(), logical.clone(), deadline, &cancel, Some(scope), None)
+        .open_destination(
+            weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
+                logical: logical.clone(),
+                scope: Some(scope),
+                source: None,
+                ..weneed_protocols::udp_hooks::UdpDestinationOpenRequest::packet(
+                    target.into(),
+                    deadline,
+                )
+            },
+            &cancel,
+        )
         .await;
     assert!(matches!(
         current,
@@ -782,10 +793,49 @@ async fn tun_dns_identity_scope_is_required_even_for_as_is_blackhole() {
         .udp
         .as_ref()
         .unwrap()
-        .open_destination(target.into(), logical, deadline, &cancel, Some(scope), None)
+        .open_destination(
+            weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
+                logical,
+                scope: Some(scope),
+                source: None,
+                ..weneed_protocols::udp_hooks::UdpDestinationOpenRequest::packet(
+                    target.into(),
+                    deadline,
+                )
+            },
+            &cancel,
+        )
         .await;
     assert!(matches!(
         stale,
+        Err(crate::tun_udp_outbound::TunUdpError::Dispatch(
+            TcpDispatchError::Platform(PlatformNetworkError::NetworkAdmission(
+                NetworkAdmissionError::StaleResolverScope
+            ))
+        ))
+    ));
+    let explicit = bundle
+        .udp
+        .as_ref()
+        .expect("UDP dispatcher")
+        .open_outbound_index(
+            weneed_protocols::udp_hooks::UdpOutboundOpenRequest {
+                outbound_index: 0,
+                logical: Destination::new(
+                    Network::Udp,
+                    Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    9,
+                ),
+                allow_multi_target: false,
+                deadline,
+                scope: Some(scope),
+                source: None,
+            },
+            &cancel,
+        )
+        .await;
+    assert!(matches!(
+        explicit,
         Err(crate::tun_udp_outbound::TunUdpError::Dispatch(
             TcpDispatchError::Platform(PlatformNetworkError::NetworkAdmission(
                 NetworkAdmissionError::StaleResolverScope
@@ -799,7 +849,16 @@ async fn tun_dns_identity_scope_is_required_even_for_as_is_blackhole() {
     );
     let stale = bundle
         .dispatcher
-        .dispatch_socks_scoped(&pending, None, deadline, &cancel, Some(scope), None)
+        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending,
+            session_id: None,
+            deadline,
+            cancel: &cancel,
+            scope: Some(scope),
+            source: None,
+            sniff_source: None,
+            report_route_drop: false,
+        })
         .await;
     assert!(matches!(
         stale,

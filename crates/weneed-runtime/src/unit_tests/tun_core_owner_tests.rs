@@ -9,19 +9,18 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use weneed_reality_server_flight::CancellationToken;
 use weneed_config_adapter::parse_native_config_json;
 use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
 use weneed_tun_tcp::test_support::spawn_client;
 use weneed_tun_tcp::{MemoryPacketIo, PacketIo, TunTcpConfig};
 
 use super::PreparedTunCore;
-use crate::native_socks_transport::{NativeDispatch, NativeFuture, NativeSocksDispatcher};
+use crate::native_socks_transport::{NativeDispatch, NativeFuture, NativeTcpDispatcher};
 use crate::socks_raw_async_session::RawUploadReady;
 use crate::{
-    AllowAllSocketPolicy, CoreHostPolicy, PendingSocksConnect, PlatformNetwork,
+    AllowAllSocketPolicy, CoreHostPolicy, PlatformNetwork,
     PlatformNetworkCoverage, PlatformNetworkPurpose, SocksHandshakePolicy, SocksListenerPolicy,
     SocksSessionPolicy, TcpDispatchError,
 };
@@ -34,15 +33,12 @@ impl Resolver for NoDns {
 }
 
 struct PanicDispatcher(Arc<AtomicUsize>);
-impl NativeSocksDispatcher for PanicDispatcher {
+impl NativeTcpDispatcher for PanicDispatcher {
     type Session = RawUploadReady;
 
-    fn dispatch_socks<'a>(
+    fn dispatch_tcp<'a>(
         &'a self,
-        _: &'a PendingSocksConnect,
-        _: Option<usize>,
-        _: Instant,
-        _: &'a CancellationToken,
+        _request: crate::native_socks_transport::TcpDispatchRequest<'a>,
     ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
         Box::pin(async move {
             self.0.fetch_add(1, Ordering::SeqCst);

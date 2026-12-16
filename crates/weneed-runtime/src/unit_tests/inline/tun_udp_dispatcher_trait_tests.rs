@@ -135,13 +135,19 @@ async fn outbound_group_interrupt_existing_cancels_active_udp_sessions() {
     let cancel = CancellationToken::new();
 
     // 1. Positive (`interruptExisting: true`): per-destination, Full-Cone Direct Adaptive,
-    //    and Server UDP (`plan_server_udp_route` + `bind_server_direct_udp_socket` + `open_outbound_index_scoped`).
+    //    and Server UDP (`plan_server_udp_route` + `bind_server_direct_udp_socket` + `open_outbound_index`).
     let (disp, reg) = build_group_udp_dispatcher(true, false);
     let disp_dyn: Arc<dyn TunUdpDispatcher> = Arc::clone(&disp) as Arc<dyn TunUdpDispatcher>;
 
     // 1a. Per-destination UDP session.
     let open_pd = disp
-        .open(echo_addr, Instant::now() + Duration::from_secs(3), &cancel)
+        .open_destination(
+            weneed_protocols::udp_hooks::UdpDestinationOpenRequest::packet(
+                echo_addr,
+                Instant::now() + Duration::from_secs(3),
+            ),
+            &cancel,
+        )
         .await
         .unwrap();
     assert_eq!(open_pd.outbound_index, 0);
@@ -166,7 +172,7 @@ async fn outbound_group_interrupt_existing_cancels_active_udp_sessions() {
                 scope: None,
                 source: Some("127.0.0.1:45001".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dns: None,
                 initial_payload: Some(b"hello-fc"),
                 dscp: None,
@@ -197,7 +203,7 @@ async fn outbound_group_interrupt_existing_cancels_active_udp_sessions() {
                 local_addr: None,
                 source_rewritten: false,
                 inbound: None,
-                user: ProtocolInboundUdpUser::None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 initial_payload: Some(b"hello-srv".to_vec()),
                 capture_domain: None,
             },
@@ -229,13 +235,16 @@ async fn outbound_group_interrupt_existing_cancels_active_udp_sessions() {
         "server direct UDP lease must be valid before member switch"
     );
     let open_srv_scoped = disp
-        .open_outbound_index_scoped(
-            srv_plan.bucket.outbound_index,
-            dst.clone(),
-            Instant::now() + Duration::from_secs(3),
+        .open_outbound_index(
+            weneed_protocols::udp_hooks::UdpOutboundOpenRequest {
+                outbound_index: srv_plan.bucket.outbound_index,
+                logical: dst.clone(),
+                allow_multi_target: false,
+                deadline: Instant::now() + Duration::from_secs(3),
+                scope: None,
+                source: Some(client_src),
+            },
             &cancel,
-            None,
-            Some(client_src),
         )
         .await
         .unwrap();
@@ -320,7 +329,7 @@ async fn outbound_group_interrupt_existing_cancels_active_udp_sessions() {
                 scope: None,
                 source: Some("127.0.0.1:45003".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dns: None,
                 initial_payload: Some(b"conn-fc"),
                 dscp: None,
@@ -348,7 +357,13 @@ async fn outbound_group_interrupt_existing_cancels_active_udp_sessions() {
     // 3. Negative (`interruptExisting: false`): member switch MUST NOT cancel active UDP sessions!
     let (disp_keep, reg_keep) = build_group_udp_dispatcher(false, false);
     let open_keep = disp_keep
-        .open(echo_addr, Instant::now() + Duration::from_secs(3), &cancel)
+        .open_destination(
+            weneed_protocols::udp_hooks::UdpDestinationOpenRequest::packet(
+                echo_addr,
+                Instant::now() + Duration::from_secs(3),
+            ),
+            &cancel,
+        )
         .await
         .unwrap();
     let (mut keep_r, mut keep_w) = open_keep.connection.unwrap().split();
@@ -386,7 +401,7 @@ async fn blackhole_full_cone_group_cancel_spawns_no_task() {
                 scope: None,
                 source: Some("127.0.0.1:45101".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dns: None,
                 initial_payload: Some(b"bh-init"),
                 dscp: None,
@@ -411,7 +426,7 @@ async fn blackhole_full_cone_group_cancel_spawns_no_task() {
                 scope: None,
                 source: Some("127.0.0.1:45102".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dns: None,
                 initial_payload: None,
                 dscp: None,
@@ -434,7 +449,7 @@ async fn blackhole_full_cone_group_cancel_spawns_no_task() {
                 scope: None,
                 source: Some("127.0.0.1:45103".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dns: None,
                 initial_payload: None,
                 dscp: None,

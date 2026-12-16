@@ -296,9 +296,7 @@ pub fn build_tcp_dns_hijack_context(
         source,
         target_port: Some(pending.port()),
         source_rewritten,
-        inbound_user: pending
-            .routing_user()
-            .map(weneed_routing_core::OwnedInboundUser::from_borrowed),
+        inbound_user: pending.inbound_user().cloned(),
         inbound_route_id: pending.route_id(),
         sniff_protocol,
         capture_domain,
@@ -342,8 +340,24 @@ where
         .await
 }
 
+/// A TCP ingress transaction. The frontend owns all pre-read bytes and the
+/// response protocol. The dispatcher can only borrow these bytes for routing.
+pub struct TcpDispatchRequest<'a> {
+    pub pending: &'a PendingSocksConnect,
+    pub session_id: Option<usize>,
+    pub deadline: Instant,
+    pub cancel: &'a CancellationToken,
+    /// A TUN identity can depend on a DNS view even for an unresolved domain.
+    pub scope: Option<crate::ResolverScope>,
+    pub source: Option<std::net::SocketAddr>,
+    pub sniff_source: Option<&'a mut (dyn TcpSniffSource + 'a)>,
+    /// Explicitly distinguish a silent route drop from a policy rejection.
+    /// This choice is independent of whether the caller can supply sniffed bytes.
+    pub report_route_drop: bool,
+}
+
 /// Dispatch only borrows CONNECT metadata. The frontend retains its payload.
-pub trait NativeSocksDispatcher: Send + Sync {
+pub trait NativeTcpDispatcher: Send + Sync {
     type Session: NativeUploadReady;
 
     /// Existing transports retain literal IPv4 scope unless explicitly extended.
@@ -351,57 +365,10 @@ pub trait NativeSocksDispatcher: Send + Sync {
         matches!(host, SocksConnectHost::Ip(std::net::IpAddr::V4(_)))
     }
 
-    fn dispatch_socks<'a>(
+    fn dispatch_tcp<'a>(
         &'a self,
-        pending: &'a PendingSocksConnect,
-        core_session: Option<usize>,
-        deadline: Instant,
-        cancellation: &'a CancellationToken,
+        request: TcpDispatchRequest<'a>,
     ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>>;
-
-    fn dispatch_socks_with_peer<'a>(
-        &'a self,
-        pending: &'a PendingSocksConnect,
-        core_session: Option<usize>,
-        deadline: Instant,
-        cancellation: &'a CancellationToken,
-        _socks_peer: Option<std::net::SocketAddr>,
-    ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        self.dispatch_socks(pending, core_session, deadline, cancellation)
-    }
-
-    /// A TUN DNS identity carries a resolver-view dependency even when routing
-    /// itself performs no lookup (for example an `AsIs` domain proxy rule).
-    fn dispatch_socks_scoped<'a>(
-        &'a self,
-        pending: &'a PendingSocksConnect,
-        core_session: Option<usize>,
-        deadline: Instant,
-        cancellation: &'a CancellationToken,
-        _scope: Option<crate::ResolverScope>,
-        source: Option<std::net::SocketAddr>,
-    ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        self.dispatch_socks_with_peer(pending, core_session, deadline, cancellation, source)
-    }
-
-    /// Dispatches a TCP flow with an optional on-demand [`TcpSniffSource`] so native
-    /// `route.rules[].action = sniff` can inspect initial client bytes losslessly.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Explicit trait seam carrying scope, peer source, deadline, cancellation, and optional sniff source"
-    )]
-    fn dispatch_socks_with_sniff<'a>(
-        &'a self,
-        pending: &'a PendingSocksConnect,
-        core_session: Option<usize>,
-        deadline: Instant,
-        cancellation: &'a CancellationToken,
-        scope: Option<crate::ResolverScope>,
-        source: Option<std::net::SocketAddr>,
-        _sniff_source: Option<&'a mut (dyn TcpSniffSource + 'a)>,
-    ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        self.dispatch_socks_scoped(pending, core_session, deadline, cancellation, scope, source)
-    }
 
     fn dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack> {
         None
@@ -551,78 +518,18 @@ pub trait NativeSocksDispatcher: Send + Sync {
     }
 }
 
-impl<D: NativeSocksDispatcher + ?Sized> NativeSocksDispatcher for &D {
+impl<D: NativeTcpDispatcher + ?Sized> NativeTcpDispatcher for &D {
     type Session = D::Session;
 
     fn accepts_target(&self, host: &SocksConnectHost) -> bool {
         (**self).accepts_target(host)
     }
 
-    fn dispatch_socks<'a>(
+    fn dispatch_tcp<'a>(
         &'a self,
-        pending: &'a PendingSocksConnect,
-        core_session: Option<usize>,
-        deadline: Instant,
-        cancellation: &'a CancellationToken,
+        request: TcpDispatchRequest<'a>,
     ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        (**self).dispatch_socks(pending, core_session, deadline, cancellation)
-    }
-
-    fn dispatch_socks_with_peer<'a>(
-        &'a self,
-        pending: &'a PendingSocksConnect,
-        core_session: Option<usize>,
-        deadline: Instant,
-        cancellation: &'a CancellationToken,
-        socks_peer: Option<std::net::SocketAddr>,
-    ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        (**self).dispatch_socks_with_peer(
-            pending,
-            core_session,
-            deadline,
-            cancellation,
-            socks_peer,
-        )
-    }
-
-    fn dispatch_socks_scoped<'a>(
-        &'a self,
-        pending: &'a PendingSocksConnect,
-        core_session: Option<usize>,
-        deadline: Instant,
-        cancellation: &'a CancellationToken,
-        scope: Option<crate::ResolverScope>,
-        source: Option<std::net::SocketAddr>,
-    ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        (**self).dispatch_socks_scoped(
-            pending,
-            core_session,
-            deadline,
-            cancellation,
-            scope,
-            source,
-        )
-    }
-
-    fn dispatch_socks_with_sniff<'a>(
-        &'a self,
-        pending: &'a PendingSocksConnect,
-        core_session: Option<usize>,
-        deadline: Instant,
-        cancellation: &'a CancellationToken,
-        scope: Option<crate::ResolverScope>,
-        source: Option<std::net::SocketAddr>,
-        sniff_source: Option<&'a mut (dyn TcpSniffSource + 'a)>,
-    ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        (**self).dispatch_socks_with_sniff(
-            pending,
-            core_session,
-            deadline,
-            cancellation,
-            scope,
-            source,
-            sniff_source,
-        )
+        (**self).dispatch_tcp(request)
     }
 
     fn dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack> {
@@ -976,11 +883,96 @@ mod tcp_sniff_hijack_tests {
 
     use weneed_config_adapter::InboundSocketOptions;
     use weneed_routing_core::{
-        InboundIdentity, InboundProtocol, OwnedInboundUser, SniffProtocol, SniffProtocolMask,
+        InboundIdentity, InboundPrincipal, InboundProtocol, OwnedInboundUser, SniffProtocol, SniffProtocolMask,
         SniffRulePlan,
     };
 
     use super::*;
+
+    #[cfg(all(feature = "transport-anytls", feature = "transport-hysteria2"))]
+    #[test]
+    fn verified_user_drives_routing_stats_and_dns_without_protocol_reconstruction() {
+        use crate::stats_runtime::StatsUserRef;
+
+        let host = SocksConnectHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        // Leave the listener unset to exercise a pending request before listener attachment.
+        let hy = PendingSocksConnect::for_inbound(
+            host.clone(),
+            53,
+            Vec::new(),
+            None,
+            InboundPrincipal::authenticated(OwnedInboundUser::Hysteria2 {
+                account_id: "hy-id".into(),
+                name: "same-name".into(),
+            }),
+        );
+        let any = PendingSocksConnect::for_inbound(
+            host.clone(),
+            53,
+            Vec::new(),
+            None,
+            InboundPrincipal::authenticated(OwnedInboundUser::AnyTls {
+                account_id: "any-id".into(),
+                name: "same-name".into(),
+            }),
+        );
+        assert!(matches!(hy.stats_user(), Some(StatsUserRef::Hysteria2 {
+            account_id: "hy-id", name: Some("same-name")
+        })));
+        assert!(matches!(any.stats_user(), Some(StatsUserRef::AnyTls {
+            account_id: "any-id", name: Some("same-name")
+        })));
+        for (pending, user) in [
+            (&hy, OwnedInboundUser::Hysteria2 { account_id: "hy-id".into(), name: "same-name".into() }),
+            (&any, OwnedInboundUser::AnyTls { account_id: "any-id".into(), name: "same-name".into() }),
+        ] {
+            let InboundPrincipal {
+                user,
+                route_id: route,
+            } = InboundPrincipal::authenticated(user);
+            assert_eq!(user.as_ref(), pending.inbound_user());
+            assert_eq!(
+                pending.routing_user().map(OwnedInboundUser::from_borrowed),
+                user
+            );
+            let dns = build_tcp_dns_hijack_context(pending, None, None);
+            assert_eq!((dns.inbound_user, dns.inbound_route_id), (user, route));
+        }
+        let anonymous = PendingSocksConnect::new(host, 53, Vec::new());
+        assert!(anonymous.routing_user().is_none());
+        assert!(anonymous.stats_user().is_none());
+        assert!(
+            build_tcp_dns_hijack_context(&anonymous, None, None)
+                .inbound_user
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ingress_principal_preserves_username_and_distinguishes_zero_route_id() {
+        let principal = InboundPrincipal::username(Some("reader".into()));
+        assert_eq!(
+            principal.user,
+            Some(OwnedInboundUser::Username("reader".into()))
+        );
+        assert_eq!(principal.route_id, None);
+        let uuid = [0x23; 16];
+        for route_id in [None, Some(0), Some(17)] {
+            let principal = InboundPrincipal::authenticated(OwnedInboundUser::Vless {
+                uuid,
+                name: "alice".into(),
+            })
+            .with_route_id(route_id);
+            assert_eq!(principal.route_id, route_id);
+            assert_eq!(
+                principal.user,
+                Some(OwnedInboundUser::Vless {
+                    uuid,
+                    name: "alice".into()
+                }),
+            );
+        }
+    }
 
     #[test]
     fn build_tcp_dns_hijack_context_populates_all_fields_across_protocols() {
@@ -995,13 +987,16 @@ mod tcp_sniff_hijack_tests {
             .with_physical_socket_options(opts);
         let uuid = [0x42u8; 16];
         let vless_id = Arc::new(InboundIdentity::new("in-vless", InboundProtocol::Vless));
-        let pending = PendingSocksConnect::for_vless_proxy(
+        let pending = PendingSocksConnect::for_inbound(
             SocksConnectHost::Ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 53))),
             5353,
             Vec::new(),
             Some(vless_id),
-            Some((uuid, Box::from("alice"))),
-            Some(7),
+            InboundPrincipal::authenticated(OwnedInboundUser::Vless {
+                uuid,
+                name: Box::from("alice"),
+            })
+            .with_route_id(Some(7)),
         )
         .with_endpoint_context(ep);
 

@@ -17,7 +17,7 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{
     AddressSelector, Destination, DnsQueryOptions, DnsResolverId, DomainName, Host,
     HostNetworkSnapshot, InboundIdentity, InboundUser, IngressContext, MatchTarget,
-    NativeRouteRule, NeighborEntry, Network, RejectMethod, ResolveError, ResolveQuery, Resolver,
+    NativeRouteRule, NeighborEntry, Network, OwnedInboundUser, RejectMethod, ResolveError, ResolveQuery, Resolver,
     RouteNetwork, RouteOptions, RouteResolution, RouteStepDriver, RouteStepOutcome, SharedRouteEnv,
     SniffOutcome, SniffRulePlan,
 };
@@ -52,14 +52,7 @@ pub(crate) struct IngressRequest {
     pub(crate) source: Option<SocketAddr>,
     pub(crate) local_addr: Option<SocketAddr>,
     pub(crate) inbound: Option<Arc<InboundIdentity>>,
-    pub(crate) username: Option<Box<str>>,
-    pub(crate) anytls_user: Option<(Box<str>, Box<str>)>,
-    pub(crate) trojan_user: Option<(Box<str>, Box<str>)>,
-    pub(crate) vless_user: Option<([u8; 16], Box<str>)>,
-    pub(crate) vmess_user: Option<([u8; 16], Box<str>)>,
-    pub(crate) shadowsocks_user: Option<(Box<str>, Box<str>)>,
-    pub(crate) tuic_user: Option<([u8; 16], Box<str>)>,
-    pub(crate) wireguard_user: Option<(Box<str>, Box<str>)>,
+    pub(crate) user: Option<OwnedInboundUser>,
     pub(crate) route_id: Option<u16>,
     pub(crate) inbound_domain: Option<bool>,
     pub(crate) inbound_target_unknown: bool,
@@ -71,79 +64,10 @@ pub(crate) struct IngressRequest {
     pub(crate) dscp: Option<u8>,
 }
 
-fn build_inbound_user(ingress: &IngressRequest) -> Option<InboundUser<'_>> {
-    ingress
-        .anytls_user
-        .as_ref()
-        .map(|(account_id, name)| {
-            if ingress.inbound.as_ref().is_some_and(|id| {
-                id.protocol() == weneed_routing_core::InboundProtocol::Hysteria2
-            }) {
-                InboundUser::Hysteria2 {
-                    account_id: account_id.as_ref(),
-                    name: name.as_ref(),
-                }
-            } else {
-                InboundUser::AnyTls {
-                    account_id: account_id.as_ref(),
-                    name: name.as_ref(),
-                }
-            }
-        })
-        .or_else(|| {
-            ingress.trojan_user.as_ref().map(|(account_id, name)| {
-                InboundUser::Trojan {
-                    account_id: account_id.as_ref(),
-                    name: name.as_ref(),
-                }
-            })
-        })
-        .or_else(|| {
-            ingress
-                .vless_user
-                .as_ref()
-                .map(|(uuid, name)| InboundUser::Vless {
-                    uuid: *uuid,
-                    name: name.as_ref(),
-                })
-        })
-        .or_else(|| {
-            ingress
-                .vmess_user
-                .as_ref()
-                .map(|(uuid, name)| InboundUser::Vmess {
-                    uuid: *uuid,
-                    name: name.as_ref(),
-                })
-        })
-        .or_else(|| {
-            ingress
-                .shadowsocks_user
-                .as_ref()
-                .map(|(account_id, name)| InboundUser::Shadowsocks {
-                    account_id: account_id.as_ref(),
-                    name: name.as_ref(),
-                })
-        })
-        .or_else(|| {
-            ingress
-                .tuic_user
-                .as_ref()
-                .map(|(uuid, name)| InboundUser::Tuic {
-                    uuid: *uuid,
-                    name: name.as_ref(),
-                })
-        })
-        .or_else(|| {
-            ingress
-                .wireguard_user
-                .as_ref()
-                .map(|(account_id, name)| InboundUser::Wireguard {
-                    account_id: account_id.as_ref(),
-                    name: name.as_ref(),
-                })
-        })
-        .or_else(|| ingress.username.as_deref().map(InboundUser::Username))
+impl IngressRequest {
+    fn routing_user(&self) -> Option<InboundUser<'_>> {
+        self.user.as_ref().map(OwnedInboundUser::as_borrowed)
+    }
 }
 
 pub(crate) enum InitialSniffInput<'a> {
@@ -333,7 +257,7 @@ where
             inbound: ingress.inbound.as_deref().or_else(|| self.routes.default_inbound()),
             inbound_domain: ingress.inbound_domain,
             inbound_target_unknown: ingress.inbound_target_unknown,
-            user: build_inbound_user(&ingress),
+            user: ingress.routing_user(),
             route_id: ingress.route_id,
             route_network: ingress.route_network,
             http_attrs: ingress.http_attrs.as_ref(),
@@ -683,8 +607,7 @@ where
             record: None,
             source_rewritten: ingress.source_rewritten,
             process_owner: legacy_owner_cell,
-            inbound_user: build_inbound_user(&ingress)
-                .map(weneed_routing_core::OwnedInboundUser::from_borrowed),
+            inbound_user: ingress.user.clone(),
             inbound_route_id: ingress.route_id,
             sniff_protocol: None,
             capture_domain: ingress.capture_domain.clone(),
@@ -708,7 +631,7 @@ where
                         Some(resolver.scope),
                         ingress.capture_domain.as_deref(),
                         ingress.inbound.as_deref(),
-                        build_inbound_user(&ingress),
+                        ingress.routing_user(),
                     );
                     let routed = dispatcher.route_target_with_resolver(
                         &target,
@@ -724,7 +647,7 @@ where
                                 .or_else(|| mapped_domain.as_ref().map(|_| false)),
                             inbound_target_unknown: ingress.inbound_target_unknown,
                             mapped_domain: mapped_domain.as_ref(),
-                            user: build_inbound_user(&ingress),
+                            user: ingress.routing_user(),
                             route_id: ingress.route_id,
                             route_network: ingress.route_network,
                             http_attrs: ingress.http_attrs.as_ref(),
@@ -774,8 +697,14 @@ where
         target: &Destination,
         deadline: Instant,
         cancellation: &CancellationToken,
+        identity_scope: Option<ResolverScope>,
     ) -> Result<NativeRoutePlan, TcpDispatchError> {
         check_dispatch_lifetime(deadline, cancellation)?;
+        if let Some(scope) = identity_scope {
+            self.authority
+                .publish_resolution(scope, ())
+                .map_err(admission_error)?;
+        }
         let dispatcher = Arc::clone(&self.routes);
         let target = target.clone();
         let allow_ipv6_direct = self.allow_ipv6_direct;
@@ -784,7 +713,7 @@ where
             self.authority.clone(),
             deadline,
             cancellation,
-            None,
+            identity_scope,
         );
         let result = self
             .bridge

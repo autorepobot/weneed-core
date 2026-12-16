@@ -23,7 +23,7 @@ use super::policy_session::{
 use crate::connection_budget::StreamBudget;
 use crate::connection_policy::EffectiveStreamTimeouts;
 use crate::http_proxy_inbound::InboundClientIo;
-use crate::native_socks_transport::{NativeFrontendReport, NativeSocksDispatcher};
+use crate::native_socks_transport::{NativeFrontendReport, NativeTcpDispatcher};
 use crate::socks_async_auth::SocksAsyncAuthHandle;
 use crate::socks_async_session::{
     AsyncSocksSessionCounters, AsyncSocksSessionError, AsyncSocksSessionEvent,
@@ -81,7 +81,7 @@ pub(super) trait DynSocksControlDispatcher: Sync {
     fn dyn_dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack>;
 }
 
-impl<D: NativeSocksDispatcher + ?Sized> DynSocksControlDispatcher for D {
+impl<D: NativeTcpDispatcher + ?Sized> DynSocksControlDispatcher for D {
     fn dyn_resolve_bind_domain<'a>(
         &'a self,
         domain: &'a weneed_routing_core::DomainName,

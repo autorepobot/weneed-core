@@ -11,7 +11,9 @@ use weneed_config_adapter::ShadowsocksMethod;
 use weneed_reality_server_flight::CancellationToken;
 use crate::connection_budget::StreamBudget;
 use crate::connection_policy::AdmittedPolicySession;
-use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady};
+use crate::native_socks_transport::{
+    NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
+};
 use crate::outbound_mux_pool::{InboundMuxDispatchContext, serve_inbound_sing_mux_io};
 use crate::shadowsocks_accounts::ShadowsocksAuthenticatedAccount;
 use crate::shadowsocks_stream::{ServerHandshakeError, ServerHandshakeOutcome, ServerStreamReader, ServerStreamWriter, deterministic_legacy_drain, is_forbidden_mux_cool_domain, is_sing_mux_domain, is_sing_uot_domain, read_server_handshake, spawn_server_duplex_bridge};
@@ -51,7 +53,7 @@ pub(super) async fn serve_shadowsocks_wire_io<IO, D, O>(
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let bare_tcp_rst = if is_bare_tcp {
@@ -96,7 +98,7 @@ async fn serve_shadowsocks_wire_dyn(
     deadline: Instant,
     prepared: &PreparedShadowsocksInbound,
     services: &SniRouterServices,
-    dispatcher: &dyn NativeSocksDispatcher<Session = RawUploadReady>,
+    dispatcher: &dyn NativeTcpDispatcher<Session = RawUploadReady>,
     admitted_at: Instant,
     cancellation: &CancellationToken,
     observer: &dyn AsyncSocksSessionObserver,
@@ -248,12 +250,17 @@ async fn serve_shadowsocks_wire_dyn(
                 session_cancel.clone(),
                 watcher_stop.clone(),
             );
-            let pending = PendingSocksConnect::for_shadowsocks_proxy(
+            let pending = PendingSocksConnect::for_inbound(
                 address_plan_to_socks_host(&forward_address),
                 forward_port,
                 request_salt,
                 Some(Arc::clone(&prepared.identity)),
-                Some((auth_user.account_id.clone(), destination_name)),
+                weneed_routing_core::InboundPrincipal::authenticated(
+                    weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                        account_id: auth_user.account_id.clone(),
+                        name: destination_name,
+                    },
+                ),
             )
             .with_endpoint_context(endpoint);
             let res = Box::pin(serve_ss_raw_forward(
@@ -464,12 +471,17 @@ async fn serve_shadowsocks_wire_dyn(
                     prepared.runtime.clock_arc(),
                 );
                 let duplex = spawn_server_duplex_bridge(ss_rd, ss_wr);
-                let pending = PendingSocksConnect::for_shadowsocks_proxy(
+                let pending = PendingSocksConnect::for_inbound(
                     host_to_socks_host(target.destination.host()),
                     target.destination.port(),
                     Vec::new(),
                     Some(Arc::clone(&prepared.identity)),
-                    Some((auth_user.account_id.clone(), auth_user.name.clone())),
+                    weneed_routing_core::InboundPrincipal::authenticated(
+                        weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                            account_id: auth_user.account_id.clone(),
+                            name: auth_user.name.clone(),
+                        },
+                    ),
                 )
                 .with_endpoint_context(endpoint);
                 Box::pin(serve_ss_raw_forward(
@@ -546,7 +558,7 @@ pub(super) fn build_shadowsocks_mux_ctx(
 ) -> InboundMuxDispatchContext {
     InboundMuxDispatchContext {
         inbound_tag: prepared.tag.clone(),
-        vless_identity: Arc::clone(&prepared.identity),
+        identity: Arc::clone(&prepared.identity),
         peer_addr: endpoint.verified_client(),
         local_addr,
         allow_udp: prepared.plan.udp_relay(),
@@ -556,12 +568,14 @@ pub(super) fn build_shadowsocks_mux_ctx(
         is_vision: false,
         is_trojan: false,
         account_id: Some(auth_user.account_id.clone()),
-        trojan_user: Some((auth_user.account_id.clone(), auth_user.name.clone())),
+        principal: weneed_routing_core::InboundPrincipal::authenticated(
+            weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                account_id: auth_user.account_id.clone(),
+                name: auth_user.name.clone(),
+            },
+        ),
         account_control: Some(auth_user.control.clone()),
         account_user_id: ss_mux_user_id(&auth_user.account_id),
-        vless_user: None,
-        vmess_user: None,
-        route_id: None,
         dispatcher: Arc::clone(&services.tcp_dispatcher),
         registry: Arc::clone(&services.registry),
         #[cfg(feature = "tun-tcp")]
@@ -595,7 +609,7 @@ pub(super) async fn serve_ss_raw_forward(
     deadline: Instant,
     prepared: &PreparedShadowsocksInbound,
     services: &SniRouterServices,
-    dispatcher: &dyn NativeSocksDispatcher<Session = RawUploadReady>,
+    dispatcher: &dyn NativeTcpDispatcher<Session = RawUploadReady>,
     admitted_at: Instant,
     session_cancel: &CancellationToken,
     observer: &dyn AsyncSocksSessionObserver,
@@ -651,15 +665,16 @@ pub(super) async fn serve_ss_raw_forward(
         biased;
         () = session_cancel.cancelled() => Err(TcpDispatchError::Cancelled),
         () = tokio::time::sleep_until(deadline.into()) => Err(TcpDispatchError::DeadlineExceeded),
-        res = dispatcher.dispatch_socks_with_sniff(
-            &pending,
-            observer.core_session_id(),
+        res = dispatcher.dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending,
+            session_id: observer.core_session_id(),
             deadline,
-            session_cancel,
-            None,
-            verified_peer,
-            Some(&mut sniff_source),
-        ) => res,
+            cancel: session_cancel,
+            scope: None,
+            source: verified_peer,
+            sniff_source: Some(&mut sniff_source),
+            report_route_drop: true,
+        }) => res,
     };
     let (initial_payload, sniff_protocol) = sniff_source.into_parts();
     let ready = match outcome {

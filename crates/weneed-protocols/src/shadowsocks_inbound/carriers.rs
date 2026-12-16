@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_reality_server_runtime::{DeadlineError, RuntimeError};
 use crate::connection_budget::StreamBudget;
-use crate::native_socks_transport::{NativeFrontendReport, NativeSocksDispatcher};
+use crate::native_socks_transport::{NativeFrontendReport, NativeTcpDispatcher};
 use crate::raw_server_async_session::select_establishment;
 use crate::raw_tls_config::{AcceptServerTlsOutcome, accept_server_tls_async};
 use crate::reality_server_async_handshake::{RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix};
@@ -99,7 +99,7 @@ pub async fn serve_shadowsocks_direct_listener<D, O>(
     handshake_guard: HandshakeDropGuard<'_, O>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let verified_client = endpoint.verified_client();
@@ -370,7 +370,7 @@ pub(super) async fn serve_shadowsocks_carrier_stream<IO, D, O>(
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     serve_shadowsocks_carrier_stream_dyn(
@@ -407,7 +407,7 @@ async fn serve_shadowsocks_carrier_stream_dyn(
     deadline: Instant,
     prepared: &Arc<PreparedShadowsocksInbound>,
     services: &Arc<SniRouterServices>,
-    dispatcher: &dyn NativeSocksDispatcher<Session = RawUploadReady>,
+    dispatcher: &dyn NativeTcpDispatcher<Session = RawUploadReady>,
     admitted_at: Instant,
     cancellation: &CancellationToken,
     observer: &dyn AsyncSocksSessionObserver,

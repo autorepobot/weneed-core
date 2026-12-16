@@ -19,6 +19,6 @@ pub(super) use lifecycle::dial_inner_tcp_candidates;
 #[cfg(feature = "tun-tcp")]
 pub use types::{WgOutboundUdpReader, WgOutboundUdpWriter};
 pub use types::{
-    WgIcmpRouteTarget, WgIcmpRouter, WireguardEndpointRuntime, WireguardStartServices,
+    WgIcmpRouteRequest, WgIcmpRouteTarget, WgIcmpRouter, WireguardEndpointRuntime, WireguardStartServices,
     with_wireguard_detour_hub,
 };

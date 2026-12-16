@@ -819,13 +819,6 @@ impl NativeDnsPlan {
         self.cache_expiry
     }
 
-    /// Retained as `false` for raw TUN-fast-path identity compatibility; runtime
-    /// `reverseMapping` restoration is handled inside `routing_resolution.rs`.
-    #[must_use]
-    pub const fn reverse_mapping(&self) -> bool {
-        false
-    }
-
     /// Configured `dns.reverseMapping` boolean switch.
     #[must_use]
     pub const fn reverse_mapping_enabled(&self) -> bool {

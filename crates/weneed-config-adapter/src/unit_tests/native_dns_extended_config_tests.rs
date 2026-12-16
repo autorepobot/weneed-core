@@ -15,6 +15,28 @@ fn dummy_inbound() -> Value {
 }
 
 #[test]
+fn reverse_mapping_tracks_only_the_explicit_dns_option() {
+    for configured in [None, Some(false), Some(true)] {
+        let mut doc = json!({
+            "general": {"schema":{"major":1,"minor":0}},
+            "inbound":dummy_inbound(),
+            "outbound":[{"tag":"direct","protocol":"direct"}],
+            "dns":{
+                "resolvers":[{"tag":"h","type":"hosts","settings":{"entries":{"lookup.test":"192.0.2.5"}}}],
+                "final":"h"
+            },
+            "route":{"final":"direct"}
+        });
+        if let Some(enabled) = configured {
+            doc["dns"]["reverseMapping"] = Value::Bool(enabled);
+        }
+        let plan = parse_native_config_json(&doc.to_string()).expect("valid DNS switch");
+        let dns = plan.dns().and_then(|d| d.native()).expect("native DNS");
+        assert_eq!(dns.reverse_mapping_enabled(), configured.unwrap_or(false));
+    }
+}
+
+#[test]
 fn system_hosts_udp_and_client_subnet_rules() {
     let dir = std::env::temp_dir().join(format!("gap_b_dns_hosts_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -69,7 +91,6 @@ fn system_hosts_udp_and_client_subnet_rules() {
         parse_native_config_json_for_platform(&cfg.to_string(), None, TunHostPlatform::Linux)
             .unwrap();
     let dns = plan.dns().and_then(|d| d.native()).unwrap();
-    assert!(!dns.reverse_mapping());
     assert!(dns.reverse_mapping_enabled());
 
     let (cache_secs, nd, dial) = dns.resolver(0).system_settings().unwrap();

@@ -112,7 +112,7 @@ pub async fn run_owner(
                             let call = crate::tun_udp_outbound::TunIcmpEchoRequest {
                                 source: Some(SocketAddr::new(req.source, 0)),
                                 inbound,
-                                wireguard_user: None,
+                                principal: weneed_routing_core::InboundPrincipal::default(),
                                 dst_ip: req.destination,
                                 identifier: req.identifier,
                                 sequence: req.sequence,
@@ -563,15 +563,16 @@ async fn run_flow(
                 };
                 bundle
                     .dispatcher_for(device_index)
-                    .dispatch_socks_with_sniff(
-                        &pending,
-                        Some(id),
+                    .dispatch_tcp(weneed_protocols::native_socks_transport::TcpDispatchRequest {
+                        pending: &pending,
+                        session_id: Some(id),
                         deadline,
-                        &facts.cancellation,
-                        identity.as_ref().map(|identity| identity.scope),
-                        Some(source),
-                        Some(&mut sniff_source),
-                    )
+                        cancel: &facts.cancellation,
+                        scope: identity.as_ref().map(|identity| identity.scope),
+                        source: Some(source),
+                        sniff_source: Some(&mut sniff_source),
+                        report_route_drop: true,
+                    })
                     .await
             }
             None => Err(TcpDispatchError::DeadlineExceeded),

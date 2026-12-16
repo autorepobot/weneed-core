@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use weneed_config_adapter::InboundAccessControl;
 use weneed_protocols::udp_hooks::{
-    BoundServerDirectUdpSocket, InboundUdpOpenRequest, InboundUdpUser as ProtocolInboundUdpUser,
-    ServerDirectUdpBindRequest, ServerProxyUdpAssociation, ServerProxyUdpOpenRequest,
+    BoundServerDirectUdpSocket, ServerDirectUdpBindRequest, ServerProxyUdpAssociation,
     ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest, TunIcmpEchoRequest,
     TunUdpDispatcher, TunUdpError, TunUdpFullConeOpen, TunUdpOpen, UdpDestinationOpenRequest,
-    UdpFullConeOpenRequest, UdpRouteBucket, UdpRouteBucketRequest,
+    UdpDirectTargetsRequest, UdpFullConeOpenRequest, UdpOutboundOpenRequest, UdpRouteBucket,
+    UdpRouteBucketRequest,
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{
@@ -20,7 +20,7 @@ use weneed_routing_core::{
 };
 use weneed_tun_platform::tun_udp_adaptive::sleep_bounded_delay;
 
-use super::dispatcher_open::{FullConeOpenRequest, InboundUdpUser, UdpOpenRequest};
+use super::dispatcher_open::UdpOpenRequest;
 use super::{Dispatcher, Endpoint};
 use crate::TcpDispatchError;
 use crate::native_socks_transport::NativeFuture;
@@ -141,46 +141,18 @@ fn build_server_udp_ingress(
     request: &mut ServerUdpRouteRequest,
     capture_domain: Option<Box<str>>,
 ) -> IngressRequest {
-    let mut ingress = IngressRequest {
+    let weneed_routing_core::InboundPrincipal { user, route_id } =
+        std::mem::take(&mut request.principal);
+    IngressRequest {
         source: request.source,
         local_addr: request.local_addr,
         source_rewritten: request.source_rewritten,
         inbound: request.inbound.take(),
+        user,
+        route_id,
         capture_domain,
         ..Default::default()
-    };
-    match std::mem::replace(&mut request.user, ProtocolInboundUdpUser::None) {
-        ProtocolInboundUdpUser::None => {}
-        ProtocolInboundUdpUser::SocksOrHttp(name) => ingress.username = Some(name),
-        ProtocolInboundUdpUser::AnyTls { account_id, name }
-        | ProtocolInboundUdpUser::Hysteria2 { account_id, name } => {
-            ingress.anytls_user = Some((account_id, name));
-        }
-        ProtocolInboundUdpUser::Trojan { account_id, name } => {
-            ingress.trojan_user = Some((account_id, name));
-        }
-        ProtocolInboundUdpUser::Shadowsocks { account_id, name } => {
-            ingress.shadowsocks_user = Some((account_id, name));
-        }
-        ProtocolInboundUdpUser::Vless {
-            uuid,
-            name,
-            route_id,
-        } => {
-            ingress.vless_user = Some((uuid, name));
-            ingress.route_id = route_id;
-        }
-        ProtocolInboundUdpUser::Vmess { uuid, name } => {
-            ingress.vmess_user = Some((uuid, name));
-        }
-        ProtocolInboundUdpUser::Tuic { uuid, name } => {
-            ingress.tuic_user = Some((uuid, name));
-        }
-        ProtocolInboundUdpUser::Wireguard { account_id, name } => {
-            ingress.wireguard_user = Some((account_id, name));
-        }
     }
-    ingress
 }
 
 impl<R, S> Dispatcher<R, S>
@@ -252,7 +224,9 @@ where
 
     fn open_full_cone_with_access_log<'a>(
         &'a self,
-        req: FullConeOpenRequest<'a>,
+        self_arc: Arc<dyn TunUdpDispatcher>,
+        req: UdpFullConeOpenRequest<'a>,
+        cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<TunUdpFullConeOpen, TunUdpError>> {
         let inbound_tag: Box<str> = req
             .inbound
@@ -262,7 +236,7 @@ where
         let source = req.source;
         let logical_fallback = req.logical.clone();
         Box::pin(async move {
-            let res = self.open_full_cone_inner(req).await;
+            let res = self.open_full_cone_inner(self_arc, req, cancel).await;
             if self.log_runtime.access_enabled() && !self.routes.has_log_runtime() {
                 match &res {
                     Ok(open) => {
@@ -337,7 +311,7 @@ where
             match self.resolve_explicit_icmp_outbound_index(idx, req, &logical) {
                 Ok(leaf_idx) => {
                     self.routes
-                        .plan_explicit_outbound(leaf_idx, &logical, deadline, cancel)
+                        .plan_explicit_outbound(leaf_idx, &logical, deadline, cancel, None)
                         .await
                 }
                 Err(err) => Err(err),
@@ -352,7 +326,8 @@ where
                     IngressRequest {
                         source: req.source,
                         inbound: req.inbound.take(),
-                        wireguard_user: req.wireguard_user.take(),
+                        user: req.principal.user.take(),
+                        route_id: req.principal.route_id,
                         route_network: Some(weneed_routing_core::RouteNetwork::Icmp),
                         dscp: req.dscp,
                         ..Default::default()
@@ -577,7 +552,7 @@ where
         self.routes.dns_hijack()
     }
 
-    fn resolve_udp_route_bucket_req<'a>(
+    fn resolve_udp_route_bucket<'a>(
         &'a self,
         req: UdpRouteBucketRequest<'a>,
         cancel: &'a CancellationToken,
@@ -590,7 +565,7 @@ where
             scope,
             source,
             inbound,
-            wireguard_user,
+            principal,
             initial_payload,
             dscp,
         } = req;
@@ -618,6 +593,7 @@ where
             let is_tproxy = inbound.as_deref().is_some_and(|id| {
                 id.protocol() == weneed_routing_core::InboundProtocol::Tproxy
             });
+            let weneed_routing_core::InboundPrincipal { user, route_id } = principal;
             let plan = match self
                 .routes
                 .plan_route_only_with_udp_payload(
@@ -629,7 +605,8 @@ where
                         source,
                         local_addr: weneed_protocols::udp_hooks::current_udp_inbound_local_addr(),
                         inbound,
-                        wireguard_user,
+                        user,
+                        route_id,
                         inbound_domain: is_tun_like.then_some(false),
                         high_trust_domain: is_tun_like
                             .then(|| matches!(logical.host(), Host::Domain(_))),
@@ -672,138 +649,20 @@ where
         })
     }
 
-    fn open<'a>(
-        &'a self,
-        target: SocketAddr,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        self.open_destination(
-            target,
-            Destination::new(Network::Udp, Host::Ip(target.ip().to_canonical()), target.port()),
-            deadline,
-            cancel,
-            None,
-            None,
-        )
-    }
-
     fn open_destination<'a>(
-        &'a self,
-        _original: SocketAddr,
-        logical: Destination,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        scope: Option<crate::ResolverScope>,
-        source: Option<SocketAddr>,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        let mut req = UdpOpenRequest::new(logical, deadline, cancel);
-        req.scope = scope;
-        req.source = source;
-        self.open_inner(req)
-    }
-
-    fn open_destination_req<'a>(
         &'a self,
         req: UdpDestinationOpenRequest<'a>,
         cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        let mut open = UdpOpenRequest::new(req.logical, req.deadline, cancel);
-        open.scope = req.scope;
-        open.source = req.source;
-        open.inbound = req.inbound;
-        open.initial_payload = req.initial_payload;
-        open.dscp = req.dscp;
-        self.open_inner(open)
-    }
-
-    fn open_inbound_udp<'a>(
-        &'a self,
-        req: InboundUdpOpenRequest<'a>,
-        cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        let mut open = UdpOpenRequest::new(req.logical, req.deadline, cancel);
-        open.scope = req.scope;
-        open.source = req.source;
-        open.inbound = req.inbound;
-        open.unassigned_host = req.unassigned_host;
-        open.initial_payload = req.initial_payload;
-        open.dscp = req.dscp;
-        open.inbound_user = match req.user {
-            ProtocolInboundUdpUser::None | ProtocolInboundUdpUser::SocksOrHttp(_) => None,
-            ProtocolInboundUdpUser::AnyTls { account_id, name }
-            | ProtocolInboundUdpUser::Hysteria2 { account_id, name } => {
-                Some(InboundUdpUser::AnyTls(account_id, name))
-            }
-            ProtocolInboundUdpUser::Trojan { account_id, name } => {
-                Some(InboundUdpUser::Trojan(account_id, name))
-            }
-            ProtocolInboundUdpUser::Shadowsocks { account_id, name } => {
-                Some(InboundUdpUser::Shadowsocks(account_id, name))
-            }
-            ProtocolInboundUdpUser::Vless {
-                uuid,
-                name,
-                route_id,
-            } => Some(InboundUdpUser::Vless(uuid, name, route_id)),
-            ProtocolInboundUdpUser::Vmess { uuid, name } => {
-                Some(InboundUdpUser::Vmess(uuid, name))
-            }
-            #[cfg(feature = "transport-tuic")]
-            ProtocolInboundUdpUser::Tuic { uuid, name } => Some(InboundUdpUser::Tuic(uuid, name)),
-            #[cfg(not(feature = "transport-tuic"))]
-            ProtocolInboundUdpUser::Tuic { .. } => None,
-            ProtocolInboundUdpUser::Wireguard { account_id, name } => {
-                Some(InboundUdpUser::Wireguard(account_id, name))
-            }
-        };
-        self.open_inner(open)
+        self.open_inner(UdpOpenRequest::Routed(req), cancel)
     }
 
     fn open_outbound_index<'a>(
         &'a self,
-        outbound_index: usize,
-        logical: Destination,
-        deadline: Instant,
+        req: UdpOutboundOpenRequest,
         cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        let mut req = UdpOpenRequest::new(logical, deadline, cancel);
-        req.explicit_outbound = Some(outbound_index);
-        self.open_inner(req)
-    }
-
-    fn open_outbound_index_scoped<'a>(
-        &'a self,
-        outbound_index: usize,
-        logical: Destination,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        scope: Option<crate::ResolverScope>,
-        source: Option<SocketAddr>,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        let mut req = UdpOpenRequest::new(logical, deadline, cancel);
-        req.scope = scope;
-        req.source = source;
-        req.explicit_outbound = Some(outbound_index);
-        self.open_inner(req)
-    }
-
-    fn open_outbound_index_scoped_multi<'a>(
-        &'a self,
-        outbound_index: usize,
-        logical: Destination,
-        allow_multi_target: bool,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        scope: Option<crate::ResolverScope>,
-        source: Option<SocketAddr>,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        let mut req = UdpOpenRequest::new(logical, deadline, cancel);
-        req.scope = scope;
-        req.source = source;
-        req.explicit_outbound = Some(outbound_index);
-        req.allow_multi_target = allow_multi_target;
-        self.open_inner(req)
+        self.open_inner(UdpOpenRequest::Selected(req), cancel)
     }
 
     fn open_full_cone_udp<'a>(
@@ -812,34 +671,22 @@ where
         req: UdpFullConeOpenRequest<'a>,
         cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<TunUdpFullConeOpen, TunUdpError>> {
-        self.open_full_cone_with_access_log(FullConeOpenRequest {
-            self_arc,
-            logical: req.logical,
-            raw_target: req.raw_target,
-            base_mapping: req.mapping,
-            base_filtering: req.filtering,
-            deadline: req.deadline,
-            cancel,
-            scope: req.scope,
-            source: req.source,
-            inbound: req.inbound,
-            wireguard_user: req.wireguard_user,
-            dns: req.dns,
-            initial_payload: req.initial_payload,
-            dscp: req.dscp,
-        })
+        self.open_full_cone_with_access_log(self_arc, req, cancel)
     }
 
     fn resolve_direct_targets<'a>(
         &'a self,
-        outbound_index: usize,
-        logical: Destination,
-        deadline: Instant,
+        req: UdpDirectTargetsRequest,
         cancel: &'a CancellationToken,
-        scope: Option<crate::ResolverScope>,
-        source: Option<SocketAddr>,
-        inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
     ) -> NativeFuture<'a, Result<Vec<crate::tcp_dispatcher::DirectSocketTarget>, TunUdpError>> {
+        let UdpDirectTargetsRequest {
+            outbound_index,
+            logical,
+            deadline,
+            scope,
+            source,
+            inbound,
+        } = req;
         Box::pin(async move {
             check_dispatch_lifetime(deadline, cancel).map_err(TunUdpError::Dispatch)?;
             match self
@@ -874,7 +721,7 @@ where
             }
             let plan = self
                 .routes
-                .plan_explicit_outbound(outbound_index, &logical, deadline, cancel)
+                .plan_explicit_outbound(outbound_index, &logical, deadline, cancel, scope)
                 .await
                 .map_err(TunUdpError::Dispatch)?;
             plan.direct_targets
@@ -1156,35 +1003,17 @@ where
 
     fn open_server_proxy_udp_association<'a>(
         &'a self,
-        req: ServerProxyUdpOpenRequest,
+        mut req: UdpOutboundOpenRequest,
         cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<ServerProxyUdpAssociation, TunUdpError>> {
-        let ServerProxyUdpOpenRequest {
-            outbound_index,
-            logical: target,
-            allow_multi_target,
-            deadline,
-            scope,
-            source,
-        } = req;
         Box::pin(async move {
-            let supports_mt = allow_multi_target
-                && self
-                    .outbound_supports_multi_target_udp
-                    .get(outbound_index)
-                    .copied()
-                    .unwrap_or(false);
-            let open = self
-                .open_outbound_index_scoped_multi(
-                    outbound_index,
-                    target,
-                    supports_mt,
-                    deadline,
-                    cancel,
-                    scope,
-                    source,
-                )
-                .await?;
+            req.allow_multi_target &= self
+                .outbound_supports_multi_target_udp
+                .get(req.outbound_index)
+                .copied()
+                .unwrap_or(false);
+            let supports_mt = req.allow_multi_target;
+            let open = self.open_outbound_index(req, cancel).await?;
             let Some(conn) = open.connection else {
                 return Ok(ServerProxyUdpAssociation::Blackhole);
             };

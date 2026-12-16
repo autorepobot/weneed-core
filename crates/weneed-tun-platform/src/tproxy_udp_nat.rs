@@ -124,7 +124,7 @@ pub fn build_tproxy_udp_nat_pool(
             Some(identity),
             Some(peer_addr),
             None,
-            weneed_protocols::udp_hooks::InboundUdpUser::None,
+            weneed_routing_core::InboundPrincipal::default(),
             nat_plan,
             cancel,
         )
@@ -179,7 +179,7 @@ mod tests {
         use crate::tun_udp_outbound::{TunUdpDispatcher, TunUdpError, TunUdpOpen};
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
         use std::sync::Arc;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         use tokio::net::UdpSocket;
         use weneed_config_adapter::{
             GeneralLimits, NativeTunUdpNatPlan, NativeTunUdpNatPolicy, parse_native_config_json,
@@ -197,10 +197,9 @@ mod tests {
         }
 
         impl TunUdpDispatcher for TproxyTestDispatcher {
-            fn open<'a>(
+            fn open_destination<'a>(
                 &'a self,
-                _target: SocketAddr,
-                _deadline: Instant,
+                _req: weneed_protocols::udp_hooks::UdpDestinationOpenRequest<'a>,
                 _cancel: &'a CancellationToken,
             ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
                 Box::pin(async { Err(TunUdpError::Unsupported) })

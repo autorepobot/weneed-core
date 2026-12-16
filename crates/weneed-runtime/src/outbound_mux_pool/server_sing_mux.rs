@@ -138,8 +138,6 @@ pub(super) trait InboundMuxDispatchContextExt {
     fn user_policy_name(&self) -> Option<&str>;
     fn tcp_pending_connect(&self, host: SocksConnectHost, port: u16) -> PendingSocksConnect;
     fn take_brutal_tcp(&self) -> Option<crate::sing_mux::BrutalTcpHandle>;
-    #[cfg(feature = "tun-tcp")]
-    fn inbound_udp_user(&self) -> weneed_protocols::udp_hooks::InboundUdpUser;
 
     #[cfg(feature = "tun-tcp")]
     async fn open_udp_destination(
@@ -173,50 +171,13 @@ impl InboundMuxDispatchContextExt for InboundMuxDispatchContext {
     }
 
     fn tcp_pending_connect(&self, host: SocksConnectHost, port: u16) -> PendingSocksConnect {
-        let mut pending = if let Some((acct, name)) = &self.trojan_user {
-            if self.vless_identity.protocol() == weneed_routing_core::InboundProtocol::Shadowsocks {
-                PendingSocksConnect::for_shadowsocks_proxy(
-                    host,
-                    port,
-                    Vec::new(),
-                    Some(Arc::clone(&self.vless_identity)),
-                    Some((acct.clone(), name.clone())),
-                )
-            } else {
-                PendingSocksConnect::for_trojan_proxy(
-                    host,
-                    port,
-                    Vec::new(),
-                    Some(Arc::clone(&self.vless_identity)),
-                    Some((acct.clone(), name.clone())),
-                )
-            }
-        } else if let Some((uuid, name)) = &self.vless_user {
-            PendingSocksConnect::for_vless_proxy(
-                host,
-                port,
-                Vec::new(),
-                Some(Arc::clone(&self.vless_identity)),
-                Some((*uuid, name.clone())),
-                self.route_id,
-            )
-        } else if let Some((uuid, name)) = &self.vmess_user {
-            PendingSocksConnect::for_vmess_proxy(
-                host,
-                port,
-                Vec::new(),
-                Some(Arc::clone(&self.vless_identity)),
-                Some((*uuid, name.clone())),
-            )
-        } else {
-            PendingSocksConnect::for_http_proxy(
-                host,
-                port,
-                Vec::new(),
-                Some(Arc::clone(&self.vless_identity)),
-                self.account_id.clone(),
-            )
-        };
+        let mut pending = PendingSocksConnect::for_inbound(
+            host,
+            port,
+            Vec::new(),
+            Some(Arc::clone(&self.identity)),
+            self.principal.clone(),
+        );
         if let Some(ep) = &self.endpoint_context {
             pending = pending.with_endpoint_context(ep.clone().without_brutal_tcp());
         }
@@ -230,30 +191,6 @@ impl InboundMuxDispatchContextExt for InboundMuxDispatchContext {
     }
 
     #[cfg(feature = "tun-tcp")]
-    fn inbound_udp_user(&self) -> weneed_protocols::udp_hooks::InboundUdpUser {
-        if let Some((account_id, name)) = self.trojan_user.clone() {
-            if self.vless_identity.protocol() == weneed_routing_core::InboundProtocol::Shadowsocks {
-                weneed_protocols::udp_hooks::InboundUdpUser::Shadowsocks { account_id, name }
-            } else {
-                weneed_protocols::udp_hooks::InboundUdpUser::Trojan { account_id, name }
-            }
-        } else if let Some((uuid, name)) = &self.vless_user {
-            weneed_protocols::udp_hooks::InboundUdpUser::Vless {
-                uuid: *uuid,
-                name: name.clone(),
-                route_id: self.route_id,
-            }
-        } else if let Some((uuid, name)) = &self.vmess_user {
-            weneed_protocols::udp_hooks::InboundUdpUser::Vmess {
-                uuid: *uuid,
-                name: name.clone(),
-            }
-        } else {
-            weneed_protocols::udp_hooks::InboundUdpUser::None
-        }
-    }
-
-    #[cfg(feature = "tun-tcp")]
     async fn open_udp_destination(
         &self,
         udp_dispatcher: &Arc<dyn TunUdpDispatcher>,
@@ -261,36 +198,18 @@ impl InboundMuxDispatchContextExt for InboundMuxDispatchContext {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<crate::tun_udp_outbound::TunUdpOpen, TunUdpError> {
-        let user = if let Some((account_id, name)) = self.trojan_user.clone() {
-            if self.vless_identity.protocol() == weneed_routing_core::InboundProtocol::Shadowsocks {
-                weneed_protocols::udp_hooks::InboundUdpUser::Shadowsocks { account_id, name }
-            } else {
-                weneed_protocols::udp_hooks::InboundUdpUser::Trojan { account_id, name }
-            }
-        } else if let Some((uuid, name)) = &self.vless_user {
-            weneed_protocols::udp_hooks::InboundUdpUser::Vless {
-                uuid: *uuid,
-                name: name.clone(),
-                route_id: self.route_id,
-            }
-        } else if let Some((uuid, name)) = &self.vmess_user {
-            weneed_protocols::udp_hooks::InboundUdpUser::Vmess {
-                uuid: *uuid,
-                name: name.clone(),
-            }
-        } else {
-            weneed_protocols::udp_hooks::InboundUdpUser::None
-        };
         udp_dispatcher
-            .open_inbound_udp(
-                weneed_protocols::udp_hooks::InboundUdpOpenRequest {
+            .open_destination(
+                weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
                     logical: route_dst,
                     deadline,
                     scope: None,
                     source: self.peer_addr,
-                    inbound: Some(Arc::clone(&self.vless_identity)),
-                    unassigned_host: false,
-                    user,
+                    inbound: Some(Arc::clone(&self.identity)),
+                    origin: weneed_protocols::udp_hooks::UdpDestinationOrigin::Inbound {
+                        unassigned_host: false,
+                    },
+                    principal: self.principal.clone(),
                     initial_payload: None,
                     dscp: None,
                 },
@@ -519,7 +438,7 @@ async fn serve_sing_mux_tcp_dns_hijack(
     let (mut cr, mut cw) = tokio::io::split(sub.stream);
     let _ = weneed_protocols::native_socks_transport::serve_tcp_dns_hijack_split(
         ctx.dispatcher.dns_hijack(),
-        Arc::clone(&ctx.vless_identity),
+        Arc::clone(&ctx.identity),
         pending,
         ctx.peer_addr,
         sniff_protocol,
@@ -643,15 +562,16 @@ async fn handle_sing_mux_tcp_substream(
     };
     let outcome = ctx
         .dispatcher
-        .dispatch_socks_with_sniff(
-            &pending,
-            Some(reg_guard.id),
+        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending,
+            session_id: Some(reg_guard.id),
             deadline,
-            &cancellation,
-            None,
-            ctx.peer_addr,
-            Some(&mut sniff_source),
-        )
+            cancel: &cancellation,
+            scope: None,
+            source: ctx.peer_addr,
+            sniff_source: Some(&mut sniff_source),
+            report_route_drop: true,
+        })
         .await;
     let sniff_prefix = sniff_source.prefix;
     let sniff_protocol = sniff_source.last_sniff_protocol;
@@ -746,10 +666,10 @@ async fn handle_sing_mux_udp_packet_addr(
         weneed_protocols::adaptive_udp_nat_pool::AdaptiveUdpNatConfig::new(
             Arc::clone(udp_dispatcher),
             ctx.resource_budgets.clone(),
-            Some(Arc::clone(&ctx.vless_identity)),
+            Some(Arc::clone(&ctx.identity)),
             ctx.peer_addr,
             None,
-            ctx.inbound_udp_user(),
+            ctx.principal.clone(),
             ctx.udp_nat,
             session_cancel.clone(),
         )
@@ -866,15 +786,14 @@ async fn handle_sing_mux_udp_connected(
                 .endpoint_context
                 .as_ref()
                 .and_then(crate::proxy_protocol::InboundEndpointContext::netns_capture_domain);
-            let user = ctx.inbound_udp_user();
             let Ok(open) = weneed_protocols::udp_hooks::TunUdpConnection::open_dns_hijack(
                 udp_dispatcher.dns_hijack(),
                 weneed_protocols::udp_hooks::UdpDnsHijackRequest {
-                    identity: Arc::clone(&ctx.vless_identity),
+                    identity: Arc::clone(&ctx.identity),
                     source: ctx.peer_addr,
                     target_port,
                     source_rewritten,
-                    user: &user,
+                    principal: &ctx.principal,
                     capture_domain,
                 },
                 cancellation.clone(),

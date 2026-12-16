@@ -7,13 +7,13 @@
 use std::any::Any;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use weneed_config_adapter::{NativeTunUdpNatPolicy, UdpAssociationMode};
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{Destination, EgressFilter, Host, NetworkSelectionPlan};
+use weneed_routing_core::{Destination, EgressFilter, Host, InboundPrincipal, NetworkSelectionPlan};
 
 use crate::connection_budget::{ConnectionPermit, StreamPermit};
 use crate::native_socks_transport::NativeFuture;
@@ -96,121 +96,6 @@ pub struct UdpRouteBucket {
     pub filtering: NativeTunUdpNatPolicy,
 }
 
-/// Protocol-agnostic authenticated user identity carried into server-side
-/// `AdaptiveUdpNatPool` routing and outbound dispatch.
-#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
-pub enum InboundUdpUser {
-    #[default]
-    None,
-    SocksOrHttp(Box<str>),
-    AnyTls {
-        account_id: Box<str>,
-        name: Box<str>,
-    },
-    Hysteria2 {
-        account_id: Box<str>,
-        name: Box<str>,
-    },
-    Trojan {
-        account_id: Box<str>,
-        name: Box<str>,
-    },
-    Shadowsocks {
-        account_id: Box<str>,
-        name: Box<str>,
-    },
-    Vless {
-        uuid: [u8; 16],
-        name: Box<str>,
-        route_id: Option<u16>,
-    },
-    Vmess {
-        uuid: [u8; 16],
-        name: Box<str>,
-    },
-    Tuic {
-        uuid: [u8; 16],
-        name: Box<str>,
-    },
-    Wireguard {
-        account_id: Box<str>,
-        name: Box<str>,
-    },
-}
-
-impl InboundUdpUser {
-    #[must_use]
-    pub fn to_owned_inbound_user(&self) -> (Option<weneed_routing_core::OwnedInboundUser>, Option<u16>) {
-        match self {
-            Self::None => (None, None),
-            Self::SocksOrHttp(name) => (
-                Some(weneed_routing_core::OwnedInboundUser::Username(name.clone())),
-                None,
-            ),
-            Self::AnyTls { account_id, name } => (
-                Some(weneed_routing_core::OwnedInboundUser::AnyTls {
-                    account_id: account_id.clone(),
-                    name: name.clone(),
-                }),
-                None,
-            ),
-            Self::Hysteria2 { account_id, name } => (
-                Some(weneed_routing_core::OwnedInboundUser::Hysteria2 {
-                    account_id: account_id.clone(),
-                    name: name.clone(),
-                }),
-                None,
-            ),
-            Self::Trojan { account_id, name } => (
-                Some(weneed_routing_core::OwnedInboundUser::Trojan {
-                    account_id: account_id.clone(),
-                    name: name.clone(),
-                }),
-                None,
-            ),
-            Self::Shadowsocks { account_id, name } => (
-                Some(weneed_routing_core::OwnedInboundUser::Shadowsocks {
-                    account_id: account_id.clone(),
-                    name: name.clone(),
-                }),
-                None,
-            ),
-            Self::Vless {
-                uuid,
-                name,
-                route_id,
-            } => (
-                Some(weneed_routing_core::OwnedInboundUser::Vless {
-                    uuid: *uuid,
-                    name: name.clone(),
-                }),
-                *route_id,
-            ),
-            Self::Vmess { uuid, name } => (
-                Some(weneed_routing_core::OwnedInboundUser::Vmess {
-                    uuid: *uuid,
-                    name: name.clone(),
-                }),
-                None,
-            ),
-            Self::Tuic { uuid, name } => (
-                Some(weneed_routing_core::OwnedInboundUser::Tuic {
-                    uuid: *uuid,
-                    name: name.clone(),
-                }),
-                None,
-            ),
-            Self::Wireguard { account_id, name } => (
-                Some(weneed_routing_core::OwnedInboundUser::Wireguard {
-                    account_id: account_id.clone(),
-                    name: name.clone(),
-                }),
-                None,
-            ),
-        }
-    }
-}
-
 /// Request passed to [`TunUdpDispatcher::plan_server_udp_route`] by [`crate::adaptive_udp_nat_pool::AdaptiveUdpNatPool`].
 #[derive(Clone)]
 pub struct ServerUdpRouteRequest {
@@ -223,7 +108,7 @@ pub struct ServerUdpRouteRequest {
     pub local_addr: Option<SocketAddr>,
     pub source_rewritten: bool,
     pub inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
-    pub user: InboundUdpUser,
+    pub principal: InboundPrincipal,
     pub initial_payload: Option<Vec<u8>>,
     pub capture_domain: Option<Box<str>>,
 }
@@ -325,7 +210,7 @@ pub struct UdpDnsHijackRequest<'a> {
     pub source: Option<SocketAddr>,
     pub target_port: u16,
     pub source_rewritten: bool,
-    pub user: &'a InboundUdpUser,
+    pub principal: &'a InboundPrincipal,
     pub capture_domain: Option<Box<str>>,
 }
 
@@ -338,34 +223,74 @@ pub struct UdpRouteBucketRequest<'a> {
     pub scope: Option<ResolverScope>,
     pub source: Option<SocketAddr>,
     pub inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
-    pub wireguard_user: Option<(Box<str>, Box<str>)>,
+    pub principal: InboundPrincipal,
     pub initial_payload: Option<&'a [u8]>,
     pub dscp: Option<u8>,
 }
 
-/// Parameters for opening a TUN/legacy UDP destination with optional inbound metadata, sniff payload, and DSCP.
+/// Origin of a packet or logical protocol destination. A protocol stream
+/// may need sniffing before it has a usable target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UdpDestinationOrigin {
+    Packet(SocketAddr),
+    Inbound { unassigned_host: bool },
+}
+
+impl UdpDestinationOrigin {
+    #[must_use]
+    pub const fn is_unassigned(self) -> bool {
+        matches!(
+            self,
+            Self::Inbound {
+                unassigned_host: true
+            }
+        )
+    }
+}
+
+/// A routed single-target datagram request. The logical destination may
+/// already be a domain recovered from the original packet address.
 pub struct UdpDestinationOpenRequest<'a> {
-    pub original: SocketAddr,
+    pub origin: UdpDestinationOrigin,
     pub logical: Destination,
     pub deadline: Instant,
     pub scope: Option<ResolverScope>,
     pub source: Option<SocketAddr>,
     pub inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
+    pub principal: InboundPrincipal,
     pub initial_payload: Option<&'a [u8]>,
     pub dscp: Option<u8>,
 }
 
-/// Parameters for opening a protocol-inbound UDP destination with optional authenticated user, sniff payload, and DSCP.
-pub struct InboundUdpOpenRequest<'a> {
+impl UdpDestinationOpenRequest<'_> {
+    #[must_use]
+    pub fn packet(original: SocketAddr, deadline: Instant) -> Self {
+        Self {
+            origin: UdpDestinationOrigin::Packet(original),
+            logical: Destination::new(
+                weneed_routing_core::Network::Udp,
+                Host::Ip(original.ip().to_canonical()),
+                original.port(),
+            ),
+            deadline,
+            scope: None,
+            source: None,
+            inbound: None,
+            principal: InboundPrincipal::default(),
+            initial_payload: None,
+            dscp: None,
+        }
+    }
+}
+
+/// Resolution for an association that has already selected a direct outbound.
+pub struct UdpDirectTargetsRequest {
+    pub outbound_index: usize,
     pub logical: Destination,
     pub deadline: Instant,
     pub scope: Option<ResolverScope>,
     pub source: Option<SocketAddr>,
     pub inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
-    pub unassigned_host: bool,
-    pub user: InboundUdpUser,
-    pub initial_payload: Option<&'a [u8]>,
-    pub dscp: Option<u8>,
 }
 
 /// Parameters for opening a full-cone UDP association with explicit NAT policy, optional raw target, DNS, sniff payload, and DSCP.
@@ -378,14 +303,14 @@ pub struct UdpFullConeOpenRequest<'a> {
     pub scope: Option<ResolverScope>,
     pub source: Option<SocketAddr>,
     pub inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
-    pub wireguard_user: Option<(Box<str>, Box<str>)>,
+    pub principal: InboundPrincipal,
     pub dns: Option<crate::tun_dns::TunDns>,
     pub initial_payload: Option<&'a [u8]>,
     pub dscp: Option<u8>,
 }
 
-/// Parameters for opening an upstream proxy UDP association for `AdaptiveUdpNatPool`.
-pub struct ServerProxyUdpOpenRequest {
+/// Open a previously selected outbound without performing a second route lookup.
+pub struct UdpOutboundOpenRequest {
     pub outbound_index: usize,
     pub logical: Destination,
     pub allow_multi_target: bool,
@@ -412,7 +337,7 @@ pub enum ServerProxyUdpAssociation {
 pub struct TunIcmpEchoRequest {
     pub source: Option<SocketAddr>,
     pub inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
-    pub wireguard_user: Option<(Box<str>, Box<str>)>,
+    pub principal: InboundPrincipal,
     pub dst_ip: IpAddr,
     pub identifier: u16,
     pub sequence: u16,
@@ -652,7 +577,7 @@ impl TunUdpConnection {
             source,
             target_port,
             source_rewritten,
-            user,
+            principal,
             capture_domain,
         } = req;
         let Some(hijack) = hijack else {
@@ -661,7 +586,10 @@ impl TunUdpConnection {
         let dns = hijack
             .for_inbound(identity)
             .map_err(|_| TunUdpError::Dispatch(TcpDispatchError::DnsIntercept))?;
-        let (inbound_user, inbound_route_id) = user.to_owned_inbound_user();
+        let InboundPrincipal {
+            user: inbound_user,
+            route_id: inbound_route_id,
+        } = principal.clone();
         let (up_tx, mut up_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
         let (dn_tx, dn_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
         tokio::spawn(async move {
@@ -969,202 +897,52 @@ pub trait TunUdpDispatcher: Send + Sync {
         None
     }
 
-    fn resolve_udp_route_bucket_req<'a>(
+    fn resolve_udp_route_bucket<'a>(
         &'a self,
-        req: UdpRouteBucketRequest<'a>,
-        cancel: &'a CancellationToken,
+        _req: UdpRouteBucketRequest<'a>,
+        _cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<Option<UdpRouteBucket>, TunUdpError>> {
-        let _ = (req, cancel);
         Box::pin(async { Ok(None) })
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Cross-crate TunUdpDispatcher trait seam called by weneed-tun-platform"
-    )]
-    fn resolve_udp_route_bucket_with_payload_and_dscp<'a>(
-        &'a self,
-        logical: Destination,
-        base_mapping: NativeTunUdpNatPolicy,
-        base_filtering: NativeTunUdpNatPolicy,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        scope: Option<ResolverScope>,
-        source: Option<SocketAddr>,
-        inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
-        wireguard_user: Option<(Box<str>, Box<str>)>,
-        initial_payload: Option<&'a [u8]>,
-        dscp: Option<u8>,
-    ) -> NativeFuture<'a, Result<Option<UdpRouteBucket>, TunUdpError>> {
-        self.resolve_udp_route_bucket_req(
-            UdpRouteBucketRequest {
-                logical,
-                base_mapping,
-                base_filtering,
-                deadline,
-                scope,
-                source,
-                inbound,
-                wireguard_user,
-                initial_payload,
-                dscp,
-            },
-            cancel,
-        )
-    }
-
-    fn open<'a>(
-        &'a self,
-        target: SocketAddr,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>>;
-
     fn open_destination<'a>(
-        &'a self,
-        original: SocketAddr,
-        _logical: Destination,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        _scope: Option<ResolverScope>,
-        _source: Option<SocketAddr>,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        self.open(original, deadline, cancel)
-    }
-
-    fn open_destination_req<'a>(
         &'a self,
         req: UdpDestinationOpenRequest<'a>,
         cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        self.open_destination(
-            req.original,
-            req.logical,
-            req.deadline,
-            cancel,
-            req.scope,
-            req.source,
-        )
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Cross-crate TunUdpDispatcher trait seam called by weneed-tun-platform"
-    )]
-    fn open_destination_for_inbound_with_payload_and_dscp<'a>(
-        &'a self,
-        original: SocketAddr,
-        logical: Destination,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        scope: Option<ResolverScope>,
-        source: Option<SocketAddr>,
-        inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
-        initial_payload: Option<&'a [u8]>,
-        dscp: Option<u8>,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        self.open_destination_req(
-            UdpDestinationOpenRequest {
-                original,
-                logical,
-                deadline,
-                scope,
-                source,
-                inbound,
-                initial_payload,
-                dscp,
-            },
-            cancel,
-        )
-    }
-
-    fn open_inbound_udp<'a>(
-        &'a self,
-        req: InboundUdpOpenRequest<'a>,
-        cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        let fallback = match (req.logical.host(), req.source) {
-            (Host::Ip(ip), _) => SocketAddr::new(ip.to_canonical(), req.logical.port()),
-            (_, Some(SocketAddr::V6(_))) => {
-                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), req.logical.port())
-            }
-            _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), req.logical.port()),
-        };
-        self.open_destination(
-            fallback,
-            req.logical,
-            req.deadline,
-            cancel,
-            req.scope,
-            req.source,
-        )
-    }
+    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>>;
 
     fn open_outbound_index<'a>(
         &'a self,
-        outbound_index: usize,
-        logical: Destination,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
+        _req: UdpOutboundOpenRequest,
+        _cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        let _ = (outbound_index, logical, deadline, cancel);
         Box::pin(async { Err(TunUdpError::Unsupported) })
-    }
-
-    fn open_outbound_index_scoped<'a>(
-        &'a self,
-        outbound_index: usize,
-        logical: Destination,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        scope: Option<ResolverScope>,
-        source: Option<SocketAddr>,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        let _ = (scope, source);
-        self.open_outbound_index(outbound_index, logical, deadline, cancel)
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Cross-crate TunUdpDispatcher trait seam called by weneed-tun-platform"
-    )]
-    fn open_outbound_index_scoped_multi<'a>(
-        &'a self,
-        outbound_index: usize,
-        logical: Destination,
-        allow_multi_target: bool,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        scope: Option<ResolverScope>,
-        source: Option<SocketAddr>,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        let _ = allow_multi_target;
-        self.open_outbound_index_scoped(outbound_index, logical, deadline, cancel, scope, source)
     }
 
     fn open_full_cone_udp<'a>(
         &'a self,
-        self_arc: Arc<dyn TunUdpDispatcher>,
+        _self_arc: Arc<dyn TunUdpDispatcher>,
         req: UdpFullConeOpenRequest<'a>,
         cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<TunUdpFullConeOpen, TunUdpError>> {
-        let _ = self_arc;
         Box::pin(async move {
-            let user = match req.wireguard_user {
-                Some((account_id, name)) => InboundUdpUser::Wireguard { account_id, name },
-                None => InboundUdpUser::None,
-            };
             let logical_clone = req.logical.clone();
+            let origin = req.raw_target.map_or(
+                UdpDestinationOrigin::Inbound {
+                    unassigned_host: false,
+                },
+                UdpDestinationOrigin::Packet,
+            );
             let open = self
-                .open_inbound_udp(
-                    InboundUdpOpenRequest {
+                .open_destination(
+                    UdpDestinationOpenRequest {
+                        origin,
                         logical: req.logical,
                         deadline: req.deadline,
                         scope: req.scope,
                         source: req.source,
                         inbound: req.inbound,
-                        unassigned_host: false,
-                        user,
+                        principal: req.principal,
                         initial_payload: req.initial_payload,
                         dscp: req.dscp,
                     },
@@ -1192,62 +970,11 @@ pub trait TunUdpDispatcher: Send + Sync {
         })
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Cross-crate TunUdpDispatcher trait seam called by weneed-tun-platform"
-    )]
-    fn open_full_cone_for_inbound_with_nat_policy_payload_and_dscp<'a>(
-        &'a self,
-        self_arc: Arc<dyn TunUdpDispatcher>,
-        logical: Destination,
-        raw_target: Option<SocketAddr>,
-        mapping: NativeTunUdpNatPolicy,
-        filtering: NativeTunUdpNatPolicy,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        scope: Option<ResolverScope>,
-        source: Option<SocketAddr>,
-        inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
-        wireguard_user: Option<(Box<str>, Box<str>)>,
-        dns: Option<crate::tun_dns::TunDns>,
-        initial_payload: Option<&'a [u8]>,
-        dscp: Option<u8>,
-    ) -> NativeFuture<'a, Result<TunUdpFullConeOpen, TunUdpError>> {
-        self.open_full_cone_udp(
-            self_arc,
-            UdpFullConeOpenRequest {
-                logical,
-                raw_target,
-                mapping,
-                filtering,
-                deadline,
-                scope,
-                source,
-                inbound,
-                wireguard_user,
-                dns,
-                initial_payload,
-                dscp,
-            },
-            cancel,
-        )
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Cross-crate TunUdpDispatcher trait seam called by weneed-tun-platform"
-    )]
     fn resolve_direct_targets<'a>(
         &'a self,
-        outbound_index: usize,
-        logical: Destination,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        scope: Option<ResolverScope>,
-        source: Option<SocketAddr>,
-        inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
+        _req: UdpDirectTargetsRequest,
+        _cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<Vec<DirectSocketTarget>, TunUdpError>> {
-        let _ = (outbound_index, logical, deadline, cancel, scope, source, inbound);
         Box::pin(async { Err(TunUdpError::Unsupported) })
     }
 
@@ -1269,7 +996,7 @@ pub trait TunUdpDispatcher: Send + Sync {
     /// and direct/proxy outbound parameters without opening a fixed socket yet.
     ///
     /// Returns `Ok(None)` on lightweight/mock dispatchers that only implement
-    /// `open_inbound_destination*`, allowing `AdaptiveUdpNatPool` to fall back seamlessly.
+    /// `open_destination`, allowing `AdaptiveUdpNatPool` to use that operation.
     fn plan_server_udp_route<'a>(
         &'a self,
         req: ServerUdpRouteRequest,
@@ -1299,22 +1026,13 @@ pub trait TunUdpDispatcher: Send + Sync {
     /// otherwise single-target) for chained proxy outbounds in `AdaptiveUdpNatPool`.
     fn open_server_proxy_udp_association<'a>(
         &'a self,
-        req: ServerProxyUdpOpenRequest,
+        mut req: UdpOutboundOpenRequest,
         cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<ServerProxyUdpAssociation, TunUdpError>> {
-        let ServerProxyUdpOpenRequest {
-            outbound_index,
-            logical,
-            allow_multi_target,
-            deadline,
-            scope,
-            source,
-        } = req;
-        let _ = allow_multi_target;
+        // The default implementation supports only a connected association.
+        req.allow_multi_target = false;
         Box::pin(async move {
-            let open = self
-                .open_outbound_index_scoped(outbound_index, logical, deadline, cancel, scope, source)
-                .await?;
+            let open = self.open_outbound_index(req, cancel).await?;
             let Some(conn) = open.connection else {
                 return Ok(ServerProxyUdpAssociation::Blackhole);
             };

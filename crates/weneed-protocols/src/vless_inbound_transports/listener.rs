@@ -23,7 +23,7 @@ use weneed_routing_core::{InboundIdentity, InboundProtocol};
 
 use crate::connection_budget::StreamBudget;
 use crate::listener_socket::InboundStreamIo;
-use crate::native_socks_transport::NativeSocksDispatcher;
+use crate::native_socks_transport::NativeTcpDispatcher;
 use crate::ntp_sync::NtpClock;
 use crate::prefixed_io::PrefixedIo;
 use crate::proxy_protocol::InboundEndpointContext;
@@ -220,7 +220,7 @@ pub fn serve_vless_direct_listener<'a, D, O>(
     Box<dyn Future<Output = Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>> + Send + 'a>,
 >
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized + 'a,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
     Box::pin(async move {
@@ -242,7 +242,7 @@ pub(super) async fn serve_vless_direct_listener_inner<D, O>(
     handshake_guard: HandshakeDropGuard<'_, O>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let VlessListenerContext {
@@ -608,7 +608,7 @@ pub(super) fn dispatch_vless_carrier<'a, IO, D, O>(
 >
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized + 'a,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
     let carrier: BoxVlessSyncCarrierIo = Box::new(
@@ -641,7 +641,7 @@ pub(super) fn dispatch_vless_carrier_boxed<'a, D, O>(
     Box<dyn Future<Output = Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>> + Send + 'a>,
 >
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized + 'a,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
     let VlessCarrierMeta {

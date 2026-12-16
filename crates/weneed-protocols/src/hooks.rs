@@ -47,7 +47,7 @@ use crate::{PathLease, PlatformNetwork, PlatformNetworkPurpose, ResolverScope};
 
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::native_socks_transport::{
-    NativeFuture, NativeSocksDispatcher, NativeSocksRead, NativeSocksWrite,
+    NativeFuture, NativeTcpDispatcher, NativeSocksRead, NativeSocksWrite,
     NativeStreamingWrite,
 };
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -833,7 +833,7 @@ impl XudpMigrationTableHandle for NoopXudpMigrationTable {
 )]
 pub struct InboundMuxDispatchContext {
     pub inbound_tag: Box<str>,
-    pub vless_identity: Arc<InboundIdentity>,
+    pub identity: Arc<InboundIdentity>,
     pub peer_addr: Option<SocketAddr>,
     pub local_addr: SocketAddr,
     pub allow_udp: bool,
@@ -843,13 +843,10 @@ pub struct InboundMuxDispatchContext {
     pub is_vision: bool,
     pub is_trojan: bool,
     pub account_id: Option<Box<str>>,
-    pub trojan_user: Option<(Box<str>, Box<str>)>,
+    pub principal: weneed_routing_core::InboundPrincipal,
     pub account_control: Option<NativeAccountControl>,
     pub account_user_id: [u8; 16],
-    pub vless_user: Option<([u8; 16], Box<str>)>,
-    pub vmess_user: Option<([u8; 16], Box<str>)>,
-    pub route_id: Option<u16>,
-    pub dispatcher: Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>>,
+    pub dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
     pub registry: Arc<RawRegistry>,
     #[cfg(feature = "tun-tcp")]
     pub udp_dispatcher: Option<Arc<dyn TunUdpDispatcher>>,
@@ -1092,7 +1089,7 @@ pub trait TransparentInboundTarget: Send + Sync + 'static {
         tcp_socket: tokio::net::TcpStream,
         route_local: SocketAddr,
         peer: SocketAddr,
-        dispatcher: &'a dyn NativeSocksDispatcher<Session = RawUploadReady>,
+        dispatcher: &'a dyn NativeTcpDispatcher<Session = RawUploadReady>,
         admitted_at: Instant,
         policy: crate::SocksSessionPolicy,
         cancellation: &'a CancellationToken,

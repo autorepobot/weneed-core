@@ -153,7 +153,7 @@ async fn serve_mux_cool_tcp_dns_hijack(
 ) {
     let _ = weneed_protocols::native_socks_transport::serve_tcp_dns_hijack_split(
         sub_ctx.dispatcher.dns_hijack(),
-        Arc::clone(&sub_ctx.vless_identity),
+        Arc::clone(&sub_ctx.identity),
         pending,
         sub_ctx.peer_addr,
         sniff_protocol,
@@ -305,15 +305,16 @@ async fn serve_mux_cool_tcp_substream(args: MuxCoolTcpSubstreamArgs) {
     );
     let outcome = sub_ctx
         .dispatcher
-        .dispatch_socks_with_sniff(
-            &pending,
-            Some(reg_guard.id),
+        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending,
+            session_id: Some(reg_guard.id),
             deadline,
-            &conn_cancel,
-            None,
-            sub_ctx.peer_addr,
-            Some(&mut sniff_source),
-        )
+            cancel: &conn_cancel,
+            scope: None,
+            source: sub_ctx.peer_addr,
+            sniff_source: Some(&mut sniff_source),
+            report_route_drop: true,
+        })
         .await;
     let (sniff_prefix, sniff_protocol) = sniff_source.into_parts();
     let ready = match outcome {
@@ -384,10 +385,10 @@ fn build_mux_udp_nat_pool(
         AdaptiveUdpNatConfig::new(
             Arc::clone(udp_dispatcher),
             sub_ctx.resource_budgets.clone(),
-            Some(Arc::clone(&sub_ctx.vless_identity)),
+            Some(Arc::clone(&sub_ctx.identity)),
             sub_ctx.peer_addr,
             None,
-            sub_ctx.inbound_udp_user(),
+            sub_ctx.principal.clone(),
             sub_ctx.udp_nat,
             cancel,
         )
@@ -1193,24 +1194,16 @@ mod empty_flow_vision_xudp_tests {
         assert!(!validate_empty_flow_vision_xudp_frame(false, &ok_keep));
     }
 
-    #[tokio::test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "verifies A-24 ProtocolError on TCP substreams for both VLESS Vision XUDP and Trojan Vision"
-    )]
-    async fn vision_mux_cool_tcp_substream_returns_protocol_error_for_vless_and_trojan() {
+    fn mux_context(is_vision: bool, is_trojan: bool) -> InboundMuxDispatchContext {
         use std::net::{IpAddr, SocketAddr};
 
         struct DummyTcpDispatcher;
-        impl weneed_protocols::native_socks_transport::NativeSocksDispatcher for DummyTcpDispatcher {
+        impl weneed_protocols::native_socks_transport::NativeTcpDispatcher for DummyTcpDispatcher {
             type Session = weneed_protocols::socks_raw_async_session::RawUploadReady;
 
-            fn dispatch_socks<'a>(
+            fn dispatch_tcp<'a>(
                 &'a self,
-                _pending: &'a crate::socks_handshake::PendingSocksConnect,
-                _core_session: Option<usize>,
-                _deadline: Instant,
-                _cancellation: &'a CancellationToken,
+                _request: crate::native_socks_transport::TcpDispatchRequest<'a>,
             ) -> weneed_protocols::native_socks_transport::NativeFuture<
                 'a,
                 Result<
@@ -1222,9 +1215,9 @@ mod empty_flow_vision_xudp_tests {
             }
         }
 
-        let make_ctx = |is_vision: bool, is_trojan: bool| InboundMuxDispatchContext {
+        InboundMuxDispatchContext {
             inbound_tag: "test-mux".into(),
-            vless_identity: Arc::new(weneed_routing_core::InboundIdentity::new(
+            identity: Arc::new(weneed_routing_core::InboundIdentity::new(
                 "test-mux",
                 weneed_routing_core::InboundProtocol::Vless,
             )),
@@ -1237,12 +1230,9 @@ mod empty_flow_vision_xudp_tests {
             is_vision,
             is_trojan,
             account_id: None,
-            trojan_user: None,
+            principal: weneed_routing_core::InboundPrincipal::default(),
             account_control: None,
             account_user_id: [0u8; 16],
-            vless_user: None,
-            vmess_user: None,
-            route_id: None,
             dispatcher: Arc::new(DummyTcpDispatcher),
             registry: Arc::new(crate::vless_raw_state::RawRegistry::default()),
             #[cfg(feature = "tun-tcp")]
@@ -1259,8 +1249,89 @@ mod empty_flow_vision_xudp_tests {
             endpoint_context: None,
             brutal: None,
             parent_policy: None,
+        }
+    }
+
+    #[test]
+    fn mux_substreams_preserve_account_kind_and_independent_route_metadata() {
+        use weneed_protocols::native_socks_transport::build_tcp_dns_hijack_context;
+        use weneed_protocols::socks_handshake::SocksConnectHost;
+        use weneed_protocols::stats_runtime::StatsUserRef;
+        use weneed_routing_core::{
+            InboundIdentity, InboundPrincipal, InboundProtocol, OwnedInboundUser,
         };
 
+        for (protocol, user, expected, route_id) in [
+            (
+                InboundProtocol::Shadowsocks,
+                OwnedInboundUser::Shadowsocks {
+                    account_id: "ss-id".into(),
+                    name: "shared".into(),
+                },
+                StatsUserRef::Shadowsocks {
+                    account_id: "ss-id",
+                    name: Some("shared"),
+                },
+                None,
+            ),
+            (
+                InboundProtocol::Trojan,
+                OwnedInboundUser::Trojan {
+                    account_id: "tr-id".into(),
+                    name: "shared".into(),
+                },
+                StatsUserRef::Trojan {
+                    account_id: "tr-id",
+                    name: Some("shared"),
+                },
+                None,
+            ),
+            (
+                InboundProtocol::Vless,
+                OwnedInboundUser::Vless {
+                    uuid: [1; 16],
+                    name: "shared".into(),
+                },
+                StatsUserRef::Vless {
+                    uuid: [1; 16],
+                    name: Some("shared"),
+                },
+                Some(0),
+            ),
+            (
+                InboundProtocol::Vmess,
+                OwnedInboundUser::Vmess {
+                    uuid: [2; 16],
+                    name: "shared".into(),
+                },
+                StatsUserRef::Vmess {
+                    uuid: [2; 16],
+                    name: Some("shared"),
+                },
+                None,
+            ),
+        ] {
+            let mut context = mux_context(false, protocol == InboundProtocol::Trojan);
+            context.identity = Arc::new(InboundIdentity::new("test-mux", protocol));
+            context.principal =
+                InboundPrincipal::authenticated(user.clone()).with_route_id(route_id);
+            let pending =
+                context.tcp_pending_connect(SocksConnectHost::Ip(Ipv4Addr::LOCALHOST.into()), 53);
+            assert_eq!(pending.stats_user(), Some(expected));
+            assert_eq!(
+                pending.routing_user().map(OwnedInboundUser::from_borrowed),
+                Some(user.clone())
+            );
+            let dns = build_tcp_dns_hijack_context(&pending, None, None);
+            assert_eq!(
+                (dns.inbound_user, dns.inbound_route_id),
+                (Some(user), route_id)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vision_mux_cool_tcp_substream_returns_protocol_error_for_vless_and_trojan() {
         let tcp_frame = MuxFrame {
             session_id: 1,
             status: MuxStatus::New,
@@ -1273,7 +1344,7 @@ mod empty_flow_vision_xudp_tests {
         // Both VLESS Vision XUDP (is_vision=true, is_trojan=false) AND Trojan Vision
         // (is_vision=true, is_trojan=true) must return ProtocolError to tear down the carrier!
         for is_trojan in [false, true] {
-            let ctx = make_ctx(true, is_trojan);
+            let ctx = mux_context(true, is_trojan);
             let (writer_tx, _writer_rx) = mpsc::channel(4);
             let cancel = CancellationToken::new();
             let mut subs = BTreeMap::new();
@@ -1296,7 +1367,7 @@ mod empty_flow_vision_xudp_tests {
         }
 
         // Non-Vision with tcp_relay=false returns Continue (sends Mux End without killing carrier).
-        let ctx_non_vision = make_ctx(false, false);
+        let ctx_non_vision = mux_context(false, false);
         let (writer_tx, mut writer_rx) = mpsc::channel(4);
         let cancel = CancellationToken::new();
         let mut subs = BTreeMap::new();

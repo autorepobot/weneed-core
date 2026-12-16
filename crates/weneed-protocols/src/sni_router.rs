@@ -25,7 +25,7 @@ use crate::http_proxy_inbound::{
 use crate::listener_socket::InboundStreamIo;
 use crate::socks_async_auth::SocksAsyncAuthHandle;
 use crate::native_socks_relay::{SocksSessionContext, serve_native_socks_io};
-use crate::native_socks_transport::{NativeFrontendReport, NativeSocksDispatcher};
+use crate::native_socks_transport::{NativeFrontendReport, NativeTcpDispatcher};
 use crate::proxy_protocol::{InboundEndpointContext, encode_proxy_protocol_header};
 use crate::raw_native::connect_plain_tcp_candidates;
 #[cfg(unix)]
@@ -103,7 +103,7 @@ pub struct SniRouterServices {
     pub portal_registry: Arc<crate::vless_reverse::PortalRegistry>,
     #[cfg(feature = "tun-tcp")]
     pub udp_dispatcher: Option<Arc<dyn TunUdpDispatcher>>,
-    pub tcp_dispatcher: Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>>,
+    pub tcp_dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
     pub registry: Arc<crate::vless_raw_state::RawRegistry>,
     pub stats: Arc<crate::stats_runtime::StatsCollector>,
     pub outbound_tags: Arc<[Box<str>]>,
@@ -364,7 +364,7 @@ pub async fn serve_sni_router_tcp<D, O>(
     streams: &StreamBudget,
 ) -> AsyncRawSocksSessionReport
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let mut report = AsyncRawSocksSessionReport::new_report();
@@ -509,7 +509,7 @@ pub async fn dispatch_stream_to_slot<D, O>(
     streams: &StreamBudget,
 ) -> AsyncRawSocksSessionReport
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     dispatch_stream_to_slot_inner(
@@ -555,7 +555,7 @@ fn dispatch_stream_to_slot_inner<'a, D, O>(
     handshake_guard: Option<HandshakeDropGuard<'a, O>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AsyncRawSocksSessionReport> + Send + 'a>>
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     Box::pin(async move {
@@ -635,7 +635,7 @@ async fn dispatch_stream_to_slot_with_services<D, O>(
     handshake_guard: Option<HandshakeDropGuard<'_, O>>,
 ) -> AsyncRawSocksSessionReport
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let (Some(target_handler), Some(slot)) = (

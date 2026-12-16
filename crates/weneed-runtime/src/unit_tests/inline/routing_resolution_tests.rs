@@ -965,7 +965,9 @@ fn reverse_mapping_plan_scoped_isolates_inbound_user_and_netns() {
                 IngressRequest {
                     source: Some(SocketAddr::new(client_a, 54321)),
                     inbound: Some(Arc::clone(&socks_a)),
-                    username: Some(Box::from("alice")),
+                    user: Some(weneed_routing_core::OwnedInboundUser::Username(Box::from(
+                        "alice",
+                    ))),
                     capture_domain: Some(Box::from("netns:ns-a")),
                     ..Default::default()
                 },
@@ -984,7 +986,9 @@ fn reverse_mapping_plan_scoped_isolates_inbound_user_and_netns() {
                 IngressRequest {
                     source: Some(SocketAddr::new(client_a, 54322)),
                     inbound: Some(Arc::clone(&socks_b)),
-                    username: Some(Box::from("alice")),
+                    user: Some(weneed_routing_core::OwnedInboundUser::Username(Box::from(
+                        "alice",
+                    ))),
                     capture_domain: Some(Box::from("netns:ns-a")),
                     ..Default::default()
                 },
@@ -1003,7 +1007,9 @@ fn reverse_mapping_plan_scoped_isolates_inbound_user_and_netns() {
                 IngressRequest {
                     source: Some(SocketAddr::new(client_a, 54323)),
                     inbound: Some(Arc::clone(&socks_a)),
-                    username: Some(Box::from("bob")),
+                    user: Some(weneed_routing_core::OwnedInboundUser::Username(Box::from(
+                        "bob",
+                    ))),
                     capture_domain: Some(Box::from("netns:ns-a")),
                     ..Default::default()
                 },
@@ -1022,7 +1028,9 @@ fn reverse_mapping_plan_scoped_isolates_inbound_user_and_netns() {
                 IngressRequest {
                     source: Some(SocketAddr::new(client_a, 54324)),
                     inbound: Some(Arc::clone(&socks_a)),
-                    username: Some(Box::from("alice")),
+                    user: Some(weneed_routing_core::OwnedInboundUser::Username(Box::from(
+                        "alice",
+                    ))),
                     capture_domain: Some(Box::from("netns:ns-b")),
                     ..Default::default()
                 },
@@ -1497,12 +1505,12 @@ fn proxy_netns_dns_hijack_and_routing_capture_domain_keys_match_and_isolate() {
     assert_eq!(format_netns_capture_domain("   "), None);
 
     let inbound_id = Arc::new(InboundIdentity::new("socks-ns", InboundProtocol::Socks));
-    let pending_dns = PendingSocksConnect::for_http_proxy(
+    let pending_dns = PendingSocksConnect::for_inbound(
         SocksConnectHost::Ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 53))),
         53,
         Vec::new(),
         Some(Arc::clone(&inbound_id)),
-        Some(Box::from("alice")),
+        weneed_routing_core::InboundPrincipal::username(Some(Box::from("alice"))),
     )
     .with_endpoint_context(ep_corp.clone());
     let hijack_ctx = build_tcp_dns_hijack_context(&pending_dns, Some(client_src), None);
@@ -1565,7 +1573,9 @@ fn proxy_netns_dns_hijack_and_routing_capture_domain_keys_match_and_isolate() {
                 IngressRequest {
                     source: Some(client_src),
                     inbound: Some(Arc::clone(&inbound_id)),
-                    username: Some(Box::from("alice")),
+                    user: Some(weneed_routing_core::OwnedInboundUser::Username(Box::from(
+                        "alice",
+                    ))),
                     capture_domain: ep_corp.netns_capture_domain(),
                     ..Default::default()
                 },
@@ -1584,7 +1594,9 @@ fn proxy_netns_dns_hijack_and_routing_capture_domain_keys_match_and_isolate() {
                 IngressRequest {
                     source: Some(client_src),
                     inbound: Some(Arc::clone(&inbound_id)),
-                    username: Some(Box::from("alice")),
+                    user: Some(weneed_routing_core::OwnedInboundUser::Username(Box::from(
+                        "alice",
+                    ))),
                     capture_domain: ep_other.netns_capture_domain(),
                     ..Default::default()
                 },
@@ -1603,7 +1615,9 @@ fn proxy_netns_dns_hijack_and_routing_capture_domain_keys_match_and_isolate() {
                 IngressRequest {
                     source: Some(client_src),
                     inbound: Some(Arc::clone(&inbound_id)),
-                    username: Some(Box::from("alice")),
+                    user: Some(weneed_routing_core::OwnedInboundUser::Username(Box::from(
+                        "alice",
+                    ))),
                     capture_domain: None,
                     ..Default::default()
                 },

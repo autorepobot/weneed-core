@@ -1637,7 +1637,9 @@ fn route_resolve_and_direct_outbound_propagate_dns_source_context_and_decouple_f
             None,
             IngressRequest {
                 inbound: Some(Arc::clone(&vip_id)),
-                username: Some(Box::from("alice")),
+                user: Some(weneed_routing_core::OwnedInboundUser::Username(Box::from(
+                    "alice",
+                ))),
                 source: Some("10.1.0.10:41000".parse().unwrap()),
                 ..IngressRequest::default()
             },
@@ -1662,7 +1664,9 @@ fn route_resolve_and_direct_outbound_propagate_dns_source_context_and_decouple_f
             None,
             IngressRequest {
                 inbound: Some(Arc::clone(&vip_id)),
-                username: Some(Box::from("bob")),
+                user: Some(weneed_routing_core::OwnedInboundUser::Username(Box::from(
+                    "bob",
+                ))),
                 source: Some("10.1.0.10:41001".parse().unwrap()),
                 ..IngressRequest::default()
             },

@@ -39,7 +39,7 @@ pub use device::{
 pub use endpoint_runtime::{WgOutboundUdpReader, WgOutboundUdpWriter};
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use endpoint_runtime::{
-    WgIcmpRouteTarget, WgIcmpRouter, WireguardEndpointRuntime, WireguardStartServices,
+    WgIcmpRouteRequest, WgIcmpRouteTarget, WgIcmpRouter, WireguardEndpointRuntime, WireguardStartServices,
     with_wireguard_detour_hub,
 };
 pub use protocol::{AmneziaWireConfig, CpsToken, InclusiveRange, SignaturePacketSpec};

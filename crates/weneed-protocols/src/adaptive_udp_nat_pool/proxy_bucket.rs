@@ -13,12 +13,12 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use weneed_config_adapter::{NativeTunUdpNatPolicy, UdpAssociationMode};
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{Destination, Host, InboundIdentity, Network};
+use weneed_routing_core::{Destination, Host, InboundIdentity, InboundPrincipal, Network};
 
 use super::{AdaptiveUdpReply, LogicalDestKey, LogicalHostKey, PoolCounters};
 use crate::ResolverScope;
 use crate::udp_hooks::{
-    InboundUdpUser, ServerProxyUdpAssociation, TunUdpDispatcher, TunUdpError, UdpRouteBucket,
+    ServerProxyUdpAssociation, TunUdpDispatcher, TunUdpError, UdpRouteBucket,
 };
 
 const PROXY_ASSOC_CHANNEL_CAP: usize = 64;
@@ -446,7 +446,7 @@ impl ProxyBucket {
             let deadline = Instant::now() + est_timeout;
             let Ok(assoc) = dispatcher
                 .open_server_proxy_udp_association(
-                    crate::udp_hooks::ServerProxyUdpOpenRequest {
+                    crate::udp_hooks::UdpOutboundOpenRequest {
                         outbound_index,
                         logical: first.effective_dest.clone(),
                         allow_multi_target: allow_multi,
@@ -644,7 +644,7 @@ pub(super) struct FallbackRelay {
     inbound: Option<Arc<InboundIdentity>>,
     source: Option<SocketAddr>,
     scope: Option<ResolverScope>,
-    user: InboundUdpUser,
+    principal: InboundPrincipal,
     establishment_timeout: Duration,
     max_payload_bytes: usize,
     reply_tx: mpsc::Sender<AdaptiveUdpReply>,
@@ -691,7 +691,7 @@ impl FallbackRelay {
         inbound: Option<Arc<InboundIdentity>>,
         source: Option<SocketAddr>,
         scope: Option<ResolverScope>,
-        user: InboundUdpUser,
+        principal: InboundPrincipal,
         establishment_timeout: Duration,
         max_payload_bytes: usize,
         reply_tx: mpsc::Sender<AdaptiveUdpReply>,
@@ -706,7 +706,7 @@ impl FallbackRelay {
             inbound,
             source,
             scope,
-            user,
+            principal,
             establishment_timeout,
             max_payload_bytes,
             reply_tx,
@@ -753,15 +753,17 @@ impl FallbackRelay {
         let deadline = Instant::now() + self.establishment_timeout;
         let open = self
             .dispatcher
-            .open_inbound_udp(
-                crate::udp_hooks::InboundUdpOpenRequest {
+            .open_destination(
+                crate::udp_hooks::UdpDestinationOpenRequest {
                     logical: dest.clone(),
                     deadline,
                     scope: self.scope,
                     source: self.source,
                     inbound: self.inbound.clone(),
-                    unassigned_host: false,
-                    user: self.user.clone(),
+                    origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
+                        unassigned_host: false,
+                    },
+                    principal: self.principal.clone(),
                     initial_payload: None,
                     dscp: None,
                 },

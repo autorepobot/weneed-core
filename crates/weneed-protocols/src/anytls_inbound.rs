@@ -46,7 +46,7 @@ use crate::anytls_uot::{TokioUotIo, UotLengthReader, UotMultiReader, decode_sock
 use crate::connection_budget::{StreamBudget, StreamPermit};
 use crate::connection_policy::AdmittedPolicySession;
 use crate::native_socks_transport::{
-    NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady,
+    NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
 use crate::ntp_sync::NtpClock;
 use crate::outbound_mux_pool::{MuxRegistryGuard, NullMuxObserver};
@@ -431,7 +431,7 @@ pub async fn serve_anytls_direct_listener<D, O>(
     handshake_guard: HandshakeDropGuard<'_, O>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let verified_client = endpoint.verified_client();
@@ -651,7 +651,7 @@ async fn serve_anytls_plaintext_io<IO, D, O>(
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let verified_peer = endpoint.verified_client();
@@ -1143,7 +1143,7 @@ async fn run_anytls_session<IO, D>(
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
 {
     let Ok(admitted_policy) = dispatcher.admit_mux_carrier_policy(
         Some(&prepared.tag),
@@ -1560,7 +1560,7 @@ async fn handle_anytls_substream(
     syn_data: Vec<u8>,
     rx: mpsc::Receiver<Vec<u8>>,
     ctx: Arc<AnyTlsSessionContext>,
-    dispatcher: Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>>,
+    dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
     cancel: CancellationToken,
 ) {
     let fin_sent = Arc::new(AtomicBool::new(false));
@@ -1652,12 +1652,17 @@ async fn handle_anytls_substream(
         return;
     }
 
-    let pending = PendingSocksConnect::for_anytls_proxy(
+    let pending = PendingSocksConnect::for_inbound(
         host,
         port,
         Vec::new(),
         Some(Arc::clone(&ctx.identity)),
-        Some((ctx.auth_user.account_id.clone(), ctx.auth_user.name.clone())),
+        weneed_routing_core::InboundPrincipal::authenticated(
+            weneed_routing_core::OwnedInboundUser::AnyTls {
+                account_id: ctx.auth_user.account_id.clone(),
+                name: ctx.auth_user.name.clone(),
+            },
+        ),
     )
     .with_endpoint_context(ctx.endpoint.clone());
     if !dispatcher.accepts_target(pending.host()) {
@@ -1710,15 +1715,16 @@ async fn handle_anytls_substream(
         last_sniff_protocol: None,
     };
     let outcome = dispatcher
-        .dispatch_socks_with_sniff(
-            &pending,
-            Some(reg_guard.id),
-            setup_deadline,
-            &cancel,
-            None,
-            ctx.verified_peer,
-            Some(&mut sniff_source),
-        )
+        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending,
+            session_id: Some(reg_guard.id),
+            deadline: setup_deadline,
+            cancel: &cancel,
+            scope: None,
+            source: ctx.verified_peer,
+            sniff_source: Some(&mut sniff_source),
+            report_route_drop: true,
+        })
         .await;
     let sniff_prefix = sniff_source.prefix;
     let sniff_protocol = sniff_source.last_sniff_protocol;
@@ -1842,7 +1848,6 @@ async fn serve_anytls_uot_stream(
         .admitted_policy
         .as_ref()
         .and_then(|p| p.rate_limiter().cloned());
-    let anytls_user = Some((ctx.auth_user.account_id.clone(), ctx.auth_user.name.clone()));
     let is_connect = if is_v2 {
         let Ok(flag) = select_establishment(reader.read_u8(), Some(setup_deadline), cancel).await
         else {
@@ -1872,20 +1877,22 @@ async fn serve_anytls_uot_stream(
         let dest_port = dest.port();
         let capture_domain = ctx.endpoint.netns_capture_domain();
         let open = match udp_dispatcher
-            .open_inbound_udp(
-                crate::udp_hooks::InboundUdpOpenRequest {
+            .open_destination(
+                crate::udp_hooks::UdpDestinationOpenRequest {
                     logical: dest,
                     deadline: setup_deadline,
                     scope: None,
                     source: ctx.verified_peer,
                     inbound: Some(Arc::clone(&ctx.identity)),
-                    unassigned_host: false,
-                    user: match anytls_user {
-                        Some((account_id, name)) => {
-                            crate::udp_hooks::InboundUdpUser::AnyTls { account_id, name }
-                        }
-                        None => crate::udp_hooks::InboundUdpUser::None,
+                    origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
+                        unassigned_host: false,
                     },
+                    principal: weneed_routing_core::InboundPrincipal::authenticated(
+                        weneed_routing_core::OwnedInboundUser::AnyTls {
+                            account_id: ctx.auth_user.account_id.clone(),
+                            name: ctx.auth_user.name.clone(),
+                        },
+                    ),
                     initial_payload: None,
                     dscp: None,
                 },
@@ -1897,10 +1904,12 @@ async fn serve_anytls_uot_stream(
             Err(crate::udp_hooks::TunUdpError::Dispatch(TcpDispatchError::DnsIntercept))
                 if udp_dispatcher.dns_hijack().is_some() =>
             {
-                let user = crate::udp_hooks::InboundUdpUser::AnyTls {
-                    account_id: ctx.auth_user.account_id.clone(),
-                    name: ctx.auth_user.name.clone(),
-                };
+                let user = weneed_routing_core::InboundPrincipal::authenticated(
+                    weneed_routing_core::OwnedInboundUser::AnyTls {
+                        account_id: ctx.auth_user.account_id.clone(),
+                        name: ctx.auth_user.name.clone(),
+                    },
+                );
                 let Ok(open) = crate::udp_hooks::TunUdpConnection::open_dns_hijack(
                     udp_dispatcher.dns_hijack(),
                     crate::udp_hooks::UdpDnsHijackRequest {
@@ -1908,7 +1917,7 @@ async fn serve_anytls_uot_stream(
                         source: ctx.verified_peer,
                         target_port: dest_port,
                         source_rewritten: ctx.endpoint.is_source_rewritten(),
-                        user: &user,
+                        principal: &user,
                         capture_domain,
                     },
                     cancel.clone(),
@@ -2043,10 +2052,12 @@ async fn serve_anytls_uot_stream(
             Some(Arc::clone(&ctx.identity)),
             ctx.verified_peer,
             None,
-            crate::udp_hooks::InboundUdpUser::AnyTls {
-                account_id: ctx.auth_user.account_id.clone(),
-                name: ctx.auth_user.name.clone(),
-            },
+            weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::AnyTls {
+                    account_id: ctx.auth_user.account_id.clone(),
+                    name: ctx.auth_user.name.clone(),
+                },
+            ),
             ctx.udp_nat,
             cancel.clone(),
         )

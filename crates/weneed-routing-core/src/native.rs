@@ -579,6 +579,38 @@ pub enum OwnedInboundUser {
     Wireguard { account_id: Box<str>, name: Box<str> },
 }
 
+/// Authenticated account and optional independent routing metadata for one ingress.
+/// A route identifier is never substituted for the stable account key.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub struct InboundPrincipal {
+    pub user: Option<OwnedInboundUser>,
+    pub route_id: Option<u16>,
+}
+
+impl InboundPrincipal {
+    #[must_use]
+    pub const fn authenticated(user: OwnedInboundUser) -> Self {
+        Self {
+            user: Some(user),
+            route_id: None,
+        }
+    }
+
+    #[must_use]
+    pub fn username(username: Option<Box<str>>) -> Self {
+        Self {
+            user: username.map(OwnedInboundUser::Username),
+            route_id: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_route_id(mut self, route_id: Option<u16>) -> Self {
+        self.route_id = route_id;
+        self
+    }
+}
+
 impl OwnedInboundUser {
     #[must_use]
     pub fn as_borrowed(&self) -> InboundUser<'_> {

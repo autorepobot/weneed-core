@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{
-    AddressSelector, Destination, Host, InboundIdentity, Network, Resolver,
+    AddressSelector, Destination, Host, Network, Resolver,
 };
 
 use crate::dial_detour::PlatformNetworkDetourExt as _;
-use crate::native_socks_transport::{NativeDispatch, NativeFuture, NativeSocksDispatcher};
+use crate::native_socks_transport::{
+    NativeDispatch, NativeFuture, NativeTcpDispatcher, TcpDispatchRequest,
+};
 use crate::raw_native::RawNativeEndpoint;
 use crate::routing_resolution::{IngressRequest, NativeRoutePlanner};
 use crate::socks_raw_async_session::{RawUploadReady, VlessRawUploadReady};
@@ -66,7 +68,7 @@ pub(super) struct RawDispatcher<R, S> {
     pub(super) resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
     pub(super) outbound_netns: Arc<[Option<Box<str>>]>,
 }
-impl<R, S> NativeSocksDispatcher for RawDispatcher<R, S>
+impl<R, S> NativeTcpDispatcher for RawDispatcher<R, S>
 where
     R: Resolver + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
@@ -78,80 +80,17 @@ where
             SocksConnectHost::Ip(IpAddr::V4(_)) | SocksConnectHost::Domain(_)
         ) || self.capabilities.accepts_ipv6 && matches!(host, SocksConnectHost::Ip(IpAddr::V6(_)))
     }
-    fn dispatch_socks<'a>(
+    fn dispatch_tcp<'a>(
         &'a self,
-        pending: &'a PendingSocksConnect,
-        id: Option<usize>,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        self.dispatch_socks_scoped(pending, id, deadline, cancel, None, None)
-    }
-
-    fn dispatch_socks_with_peer<'a>(
-        &'a self,
-        pending: &'a PendingSocksConnect,
-        id: Option<usize>,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        source: Option<SocketAddr>,
-    ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        self.dispatch_socks_scoped(pending, id, deadline, cancel, None, source)
-    }
-
-    fn dispatch_socks_scoped<'a>(
-        &'a self,
-        pending: &'a PendingSocksConnect,
-        id: Option<usize>,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        scope: Option<crate::ResolverScope>,
-        source: Option<SocketAddr>,
+        request: TcpDispatchRequest<'a>,
     ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
         Box::pin(async move {
             self.counters.record_dispatch();
-            let req = RawDispatchRequest {
-                pending,
-                id,
-                deadline,
-                cancel,
-                scope,
-                source,
+            let report_drop = request.report_route_drop;
+            let result = match Box::pin(self.dispatch_request(request)).await {
+                Err(TcpDispatchError::RouteDropped) if !report_drop => Ok(NativeDispatch::Blocked),
+                result => result,
             };
-            let result = match Box::pin(self.dispatch_with_sniff(req, None)).await {
-                Err(TcpDispatchError::RouteDropped) => Ok(NativeDispatch::Blocked),
-                other => other,
-            };
-            match &result {
-                Ok(NativeDispatch::Blocked) => self.counters.record_blocked(),
-                Ok(NativeDispatch::UploadReady(_)) => self.counters.record_established(),
-                Err(_) => self.counters.record_failure(),
-            }
-            result
-        })
-    }
-
-    fn dispatch_socks_with_sniff<'a>(
-        &'a self,
-        pending: &'a PendingSocksConnect,
-        id: Option<usize>,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
-        scope: Option<crate::ResolverScope>,
-        source: Option<SocketAddr>,
-        sniff_source: Option<&'a mut (dyn weneed_protocols::native_socks_transport::TcpSniffSource + 'a)>,
-    ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>> {
-        Box::pin(async move {
-            self.counters.record_dispatch();
-            let req = RawDispatchRequest {
-                pending,
-                id,
-                deadline,
-                cancel,
-                scope,
-                source,
-            };
-            let result = Box::pin(self.dispatch_with_sniff(req, sniff_source)).await;
             match &result {
                 Ok(NativeDispatch::Blocked) | Err(TcpDispatchError::RouteDropped) => {
                     self.counters.record_blocked();
@@ -389,15 +328,6 @@ where
         ))
     }
 }
-struct RawDispatchRequest<'a> {
-    pending: &'a PendingSocksConnect,
-    id: Option<usize>,
-    deadline: Instant,
-    cancel: &'a CancellationToken,
-    scope: Option<crate::ResolverScope>,
-    source: Option<SocketAddr>,
-}
-
 struct SelectedOutboundDial<'a> {
     selected: usize,
     target: Destination,
@@ -435,28 +365,7 @@ fn build_raw_ingress_request(
             .endpoint_context()
             .map(crate::proxy_protocol::InboundEndpointContext::socket_local),
         inbound: pending.inbound().cloned(),
-        username: pending.authenticated_username().map(Into::into),
-        anytls_user: pending
-            .anytls_user()
-            .map(|(account_id, name)| (Box::from(account_id), Box::from(name))),
-        trojan_user: pending
-            .trojan_user()
-            .map(|(account_id, name)| (Box::from(account_id), Box::from(name))),
-        vless_user: pending
-            .vless_user()
-            .map(|(uuid, name)| (uuid, Box::from(name))),
-        vmess_user: pending
-            .vmess_user()
-            .map(|(uuid, name)| (uuid, Box::from(name))),
-        shadowsocks_user: pending
-            .shadowsocks_user()
-            .map(|(account_id, name)| (Box::from(account_id), Box::from(name))),
-        tuic_user: pending
-            .tuic_user()
-            .map(|(uuid, name)| (uuid, Box::from(name))),
-        wireguard_user: pending
-            .wireguard_user()
-            .map(|(account_id, name)| (Box::from(account_id), Box::from(name))),
+        user: pending.inbound_user().cloned(),
         route_id: pending.route_id(),
         inbound_domain: pending.inbound_domain(),
         inbound_target_unknown: pending.has_unassigned_host(),
@@ -663,10 +572,9 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
         kick
     }
 
-    async fn dispatch_with_sniff<'a>(
+    async fn dispatch_request(
         &self,
-        req: RawDispatchRequest<'_>,
-        sniff_source: Option<&'a mut (dyn weneed_protocols::native_socks_transport::TcpSniffSource + 'a)>,
+        req: TcpDispatchRequest<'_>,
     ) -> Result<NativeDispatch<RawUploadReady>, TcpDispatchError> {
         let dispatch_started = Instant::now();
         check_dispatch_lifetime(req.deadline, req.cancel)?;
@@ -687,7 +595,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
                 req.cancel,
                 req.scope,
                 ingress,
-                match sniff_source {
+                match req.sniff_source {
                     Some(src) => crate::routing_resolution::InitialSniffInput::Tcp(src),
                     None => crate::routing_resolution::InitialSniffInput::None,
                 },
@@ -706,7 +614,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
         validate_routed_target(req.pending, &target)?;
         let selected = plan.outbound_index;
         #[cfg(feature = "tun-tcp")]
-        if let Some(facts) = req.id.and_then(|id| self.registry.get(id)) {
+        if let Some(facts) = req.session_id.and_then(|id| self.registry.get(id)) {
             let _ = facts.selected_outbound.set(selected);
         }
         if self.blackholes.contains(&selected) {
@@ -715,7 +623,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
         let deadline = self.effective_outbound_deadline(selected, req.deadline);
         let facts = self
             .registry
-            .get(req.id.ok_or(TcpDispatchError::Internal)?)
+            .get(req.session_id.ok_or(TcpDispatchError::Internal)?)
             .ok_or(TcpDispatchError::Internal)?;
         let outbound_tag = self.outbound_tags.get(selected).map_or("", Box::as_ref);
         if let Some(asn) = plan.matched_asn.as_deref() {
@@ -793,7 +701,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
         check_dispatch_lifetime(deadline, cancel)?;
         let plan = match self
             .routes
-            .plan_explicit_outbound(outbound_index, target, deadline, cancel)
+            .plan_explicit_outbound(outbound_index, target, deadline, cancel, None)
             .await
         {
             Ok(plan) => plan,
@@ -1108,23 +1016,27 @@ where
 {
     fn route_icmp<'a>(
         &'a self,
-        inbound: &'a Arc<InboundIdentity>,
-        source: Option<SocketAddr>,
-        wireguard_user: Option<(Box<str>, Box<str>)>,
-        dst_ip: IpAddr,
-        dscp: Option<u8>,
-        deadline: Instant,
-        cancel: &'a CancellationToken,
+        request: crate::wireguard::WgIcmpRouteRequest<'a>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = crate::wireguard::WgIcmpRouteTarget> + Send + 'a>,
     > {
         Box::pin(async move {
+            let crate::wireguard::WgIcmpRouteRequest {
+                inbound,
+                source,
+                principal,
+                dst_ip,
+                dscp,
+                deadline,
+                cancel,
+            } = request;
             let canon_dst = dst_ip.to_canonical();
             let target = Destination::new(Network::Udp, Host::Ip(canon_dst), 0);
             let ingress = IngressRequest {
                 source,
                 inbound: Some(Arc::clone(inbound)),
-                wireguard_user,
+                user: principal.user,
+                route_id: principal.route_id,
                 route_network: Some(weneed_routing_core::RouteNetwork::Icmp),
                 dscp,
                 ..IngressRequest::default()

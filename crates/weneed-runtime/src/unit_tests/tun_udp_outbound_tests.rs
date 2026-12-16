@@ -93,7 +93,13 @@ async fn open_result(
         .udp
         .as_ref()
         .unwrap()
-        .open(target.into(), Instant::now() + BOUND, &CancellationToken::new())
+        .open_destination(
+            weneed_protocols::udp_hooks::UdpDestinationOpenRequest::packet(
+                target.into(),
+                Instant::now() + BOUND,
+            ),
+            &CancellationToken::new(),
+        )
         .await?
         .connection
         .ok_or(TunUdpError::Unsupported)
@@ -134,7 +140,10 @@ async fn tcp_only_outbound_refuses_datagrams_before_network_io() {
         #[cfg(feature = "transport-anytls")]
         ("anytls", json!({"password":"fixture","udpRelay":false})),
         #[cfg(feature = "transport-tuic")]
-        ("tuic", json!({"uuid":"12345678-aaaa-4000-8000-000000000001","udpRelay":false})),
+        (
+            "tuic",
+            json!({"uuid":"12345678-aaaa-4000-8000-000000000001","udpRelay":false}),
+        ),
     ];
     for (protocol, settings) in cases {
         let network = platform();
@@ -174,7 +183,13 @@ async fn udp_protocol_port_ip_routes_and_blackhole_create_zero_sockets() {
         .udp
         .as_ref()
         .unwrap()
-        .open(target().into(), Instant::now() + BOUND, &CancellationToken::new())
+        .open_destination(
+            weneed_protocols::udp_hooks::UdpDestinationOpenRequest::packet(
+                target().into(),
+                Instant::now() + BOUND,
+            ),
+            &CancellationToken::new(),
+        )
         .await;
     assert!(matches!(
         selected,
@@ -247,9 +262,11 @@ async fn business_udp_requires_its_own_policy_coverage() {
         .udp
         .as_ref()
         .unwrap()
-        .open(
-            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9).into(),
-            Instant::now() + BOUND,
+        .open_destination(
+            weneed_protocols::udp_hooks::UdpDestinationOpenRequest::packet(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9).into(),
+                Instant::now() + BOUND,
+            ),
             &CancellationToken::new(),
         )
         .await;
@@ -469,7 +486,13 @@ async fn raw_proxy_failure_and_pre_cancel_create_no_retained_lease() {
             .udp
             .as_ref()
             .unwrap()
-            .open(target().into(), Instant::now() + BOUND, &CancellationToken::new())
+            .open_destination(
+                weneed_protocols::udp_hooks::UdpDestinationOpenRequest::packet(
+                    target().into(),
+                    Instant::now() + BOUND
+                ),
+                &CancellationToken::new(),
+            )
             .await
             .is_err()
     );
@@ -482,7 +505,13 @@ async fn raw_proxy_failure_and_pre_cancel_create_no_retained_lease() {
             .udp
             .as_ref()
             .unwrap()
-            .open(target().into(), Instant::now() + BOUND, &cancellation)
+            .open_destination(
+                weneed_protocols::udp_hooks::UdpDestinationOpenRequest::packet(
+                    target().into(),
+                    Instant::now() + BOUND
+                ),
+                &cancellation,
+            )
             .await,
         Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled))
     ));
@@ -1195,7 +1224,7 @@ async fn full_cone_filtering_and_secondary_egress_return_guard() {
                 scope: None,
                 source: Some("198.18.0.50:40001".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dns: None,
                 initial_payload: None,
                 dscp: None,
@@ -1266,7 +1295,7 @@ async fn full_cone_filtering_and_secondary_egress_return_guard() {
                 scope: None,
                 source: Some("198.18.0.50:40002".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dns: None,
                 initial_payload: None,
                 dscp: None,
@@ -1344,7 +1373,7 @@ async fn direct_icmp_echo_forwarding_and_reject_delay_contract() {
             TunIcmpEchoRequest {
                 source: Some("198.18.0.2:0".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dst_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 identifier: 0x3344,
                 sequence: 7,
@@ -1375,7 +1404,7 @@ async fn direct_icmp_echo_forwarding_and_reject_delay_contract() {
             TunIcmpEchoRequest {
                 source: Some("198.18.0.2:0".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dst_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 identifier: 1,
                 sequence: 1,
@@ -1407,7 +1436,7 @@ async fn direct_icmp_echo_forwarding_and_reject_delay_contract() {
             TunIcmpEchoRequest {
                 source: Some("198.18.0.2:0".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dst_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 identifier: 2,
                 sequence: 2,
@@ -1547,7 +1576,7 @@ async fn direct_full_cone_isolates_eight_concurrent_collisions_and_reclaims_mapp
                 scope: None,
                 source: Some("10.250.0.2:41000".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dns: None,
                 initial_payload: None,
                 dscp: None,
@@ -1807,7 +1836,7 @@ async fn icmp_route_network_does_not_match_udp_and_reject_reply_synthesizes_echo
             TunIcmpEchoRequest {
                 source: Some("198.18.0.2:0".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dst_ip: "198.51.100.7".parse().unwrap(),
                 identifier: 0x1234,
                 sequence: 9,
@@ -1828,7 +1857,7 @@ async fn icmp_route_network_does_not_match_udp_and_reject_reply_synthesizes_echo
             TunIcmpEchoRequest {
                 source: Some("[fd00::2]:0".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dst_ip: "2001:db8::7".parse().unwrap(),
                 identifier: 0xabcd,
                 sequence: 3,
@@ -1849,7 +1878,7 @@ async fn icmp_route_network_does_not_match_udp_and_reject_reply_synthesizes_echo
             TunIcmpEchoRequest {
                 source: Some("198.18.0.2:0".parse().unwrap()),
                 inbound: None,
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dst_ip: "198.51.100.8".parse().unwrap(),
                 identifier: 1,
                 sequence: 1,
@@ -1874,45 +1903,45 @@ async fn icmp_route_network_does_not_match_udp_and_reject_reply_synthesizes_echo
     assert!(matches!(
         dispatch
             .icmp_router
-            .route_icmp(
-                &wg_id,
-                Some("10.0.0.2:0".parse().unwrap()),
-                None,
-                "198.51.100.7".parse().unwrap(),
-                None,
+            .route_icmp(crate::wireguard::WgIcmpRouteRequest {
+                inbound: &wg_id,
+                source: Some("10.0.0.2:0".parse().expect("synthetic ICMP source")),
+                principal: weneed_routing_core::InboundPrincipal::default(),
+                dst_ip: "198.51.100.7".parse().expect("test ICMP destination"),
+                dscp: None,
                 deadline,
-                &cancel,
-            )
+                cancel: &cancel,
+            })
             .await,
         crate::wireguard::WgIcmpRouteTarget::Reply
     ));
     assert!(matches!(
         dispatch
             .icmp_router
-            .route_icmp(
-                &wg_id,
-                Some("10.0.0.2:0".parse().unwrap()),
-                None,
-                "198.51.100.8".parse().unwrap(),
-                None,
+            .route_icmp(crate::wireguard::WgIcmpRouteRequest {
+                inbound: &wg_id,
+                source: Some("10.0.0.2:0".parse().expect("synthetic ICMP source")),
+                principal: weneed_routing_core::InboundPrincipal::default(),
+                dst_ip: "198.51.100.8".parse().expect("test ICMP destination"),
+                dscp: None,
                 deadline,
-                &cancel,
-            )
+                cancel: &cancel,
+            })
             .await,
         crate::wireguard::WgIcmpRouteTarget::Blocked
     ));
     assert!(matches!(
         dispatch
             .icmp_router
-            .route_icmp(
-                &wg_id,
-                Some("10.0.0.2:0".parse().unwrap()),
-                None,
-                "198.51.100.9".parse().unwrap(),
-                None,
+            .route_icmp(crate::wireguard::WgIcmpRouteRequest {
+                inbound: &wg_id,
+                source: Some("10.0.0.2:0".parse().expect("synthetic ICMP source")),
+                principal: weneed_routing_core::InboundPrincipal::default(),
+                dst_ip: "198.51.100.9".parse().expect("test ICMP destination"),
+                dscp: None,
                 deadline,
-                &cancel,
-            )
+                cancel: &cancel,
+            })
             .await,
         crate::wireguard::WgIcmpRouteTarget::Direct { .. }
     ));
@@ -1991,12 +2020,16 @@ async fn direct_tcp_egress_filter_reject_delay_timing_and_cancellation() {
     let cancel_1 = CancellationToken::new();
     let started = Instant::now();
     let res_1 = tcp_disp
-        .dispatch_socks(
-            &pending_1s,
-            None,
-            Instant::now() + Duration::from_secs(4),
-            &cancel_1,
-        )
+        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending_1s,
+            session_id: None,
+            deadline: Instant::now() + Duration::from_secs(4),
+            cancel: &cancel_1,
+            scope: None,
+            source: None,
+            sniff_source: None,
+            report_route_drop: false,
+        })
         .await
         .unwrap();
     let elapsed_1 = started.elapsed();
@@ -2020,12 +2053,16 @@ async fn direct_tcp_egress_filter_reject_delay_timing_and_cancellation() {
     });
     let started_2 = Instant::now();
     let res_2 = tcp_disp
-        .dispatch_socks(
-            &pending_5s,
-            None,
-            Instant::now() + Duration::from_secs(10),
-            &cancel_2,
-        )
+        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending_5s,
+            session_id: None,
+            deadline: Instant::now() + Duration::from_secs(10),
+            cancel: &cancel_2,
+            scope: None,
+            source: None,
+            sniff_source: None,
+            report_route_drop: false,
+        })
         .await;
     let elapsed_2 = started_2.elapsed();
     assert!(matches!(res_2, Err(TcpDispatchError::Cancelled)));
@@ -2043,12 +2080,16 @@ async fn direct_tcp_egress_filter_reject_delay_timing_and_cancellation() {
     let cancel_3 = CancellationToken::new();
     let started_3 = Instant::now();
     let res_3 = tcp_disp
-        .dispatch_socks(
-            &pending_route_reject,
-            None,
-            Instant::now() + Duration::from_secs(4),
-            &cancel_3,
-        )
+        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending_route_reject,
+            session_id: None,
+            deadline: Instant::now() + Duration::from_secs(4),
+            cancel: &cancel_3,
+            scope: None,
+            source: None,
+            sniff_source: None,
+            report_route_drop: false,
+        })
         .await
         .unwrap();
     assert!(matches!(res_3, NativeDispatch::Blocked));
@@ -2066,12 +2107,16 @@ async fn direct_tcp_egress_filter_reject_delay_timing_and_cancellation() {
     let cancel_4 = CancellationToken::new();
     let started_4 = Instant::now();
     let res_4 = tcp_disp
-        .dispatch_socks(
-            &pending_nat64,
-            None,
-            Instant::now() + Duration::from_secs(4),
-            &cancel_4,
-        )
+        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending_nat64,
+            session_id: None,
+            deadline: Instant::now() + Duration::from_secs(4),
+            cancel: &cancel_4,
+            scope: None,
+            source: None,
+            sniff_source: None,
+            report_route_drop: false,
+        })
         .await;
     assert!(matches!(res_4, Err(TcpDispatchError::EgressNat64Format)));
     assert!(
@@ -2337,9 +2382,10 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
     let asn_target: SocketAddr = "203.0.113.10:5353".parse().unwrap();
     let asn_dest = Destination::new(Network::Udp, Host::Ip(asn_target.ip()), asn_target.port());
     let opened = udp
-        .open_destination_req(
+        .open_destination(
             weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
-                original: asn_target,
+                origin: weneed_protocols::udp_hooks::UdpDestinationOrigin::Packet(asn_target),
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 logical: asn_dest.clone(),
                 deadline,
                 scope: None,
@@ -2356,18 +2402,24 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
 
     // 2. Adaptive full-cone TUN UDP allow with ASN match (first bucket resolve must not double-log).
     let bucket = udp
-        .resolve_udp_route_bucket_with_payload_and_dscp(
-            asn_dest.clone(),
-            NativeTunUdpNatPolicy::EndpointIndependent,
-            NativeTunUdpNatPolicy::EndpointIndependent,
-            deadline,
+        .resolve_udp_route_bucket(
+            weneed_protocols::udp_hooks::UdpRouteBucketRequest {
+                logical: asn_dest.clone(),
+                base_mapping: NativeTunUdpNatPolicy::EndpointIndependent,
+                base_filtering: NativeTunUdpNatPolicy::EndpointIndependent,
+                deadline,
+                scope: None,
+                source: Some(
+                    "198.18.0.2:40002"
+                        .parse()
+                        .expect("valid test source address"),
+                ),
+                inbound: Some(Arc::clone(&tun_id)),
+                principal: weneed_routing_core::InboundPrincipal::default(),
+                initial_payload: None,
+                dscp: None,
+            },
             &cancel,
-            None,
-            Some("198.18.0.2:40002".parse().unwrap()),
-            Some(Arc::clone(&tun_id)),
-            None,
-            None,
-            None,
         )
         .await
         .unwrap();
@@ -2384,7 +2436,7 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
                 scope: None,
                 source: Some("198.18.0.2:40002".parse().unwrap()),
                 inbound: Some(Arc::clone(&tun_id)),
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dns: None,
                 initial_payload: None,
                 dscp: None,
@@ -2400,18 +2452,24 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
     let blocked_dest =
         Destination::new(Network::Udp, Host::Ip(blocked_target.ip()), blocked_target.port());
     let rej_bucket = udp
-        .resolve_udp_route_bucket_with_payload_and_dscp(
-            blocked_dest.clone(),
-            NativeTunUdpNatPolicy::EndpointIndependent,
-            NativeTunUdpNatPolicy::EndpointIndependent,
-            deadline,
+        .resolve_udp_route_bucket(
+            weneed_protocols::udp_hooks::UdpRouteBucketRequest {
+                logical: blocked_dest.clone(),
+                base_mapping: NativeTunUdpNatPolicy::EndpointIndependent,
+                base_filtering: NativeTunUdpNatPolicy::EndpointIndependent,
+                deadline,
+                scope: None,
+                source: Some(
+                    "198.18.0.2:40003"
+                        .parse()
+                        .expect("valid test source address"),
+                ),
+                inbound: Some(Arc::clone(&tun_id)),
+                principal: weneed_routing_core::InboundPrincipal::default(),
+                initial_payload: None,
+                dscp: None,
+            },
             &cancel,
-            None,
-            Some("198.18.0.2:40003".parse().unwrap()),
-            Some(Arc::clone(&tun_id)),
-            None,
-            None,
-            None,
         )
         .await;
     assert!(matches!(
@@ -2421,9 +2479,10 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
 
     // 4. Legacy TUN UDP reject exit.
     let rej_legacy = udp
-        .open_destination_req(
+        .open_destination(
             weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
-                original: blocked_target,
+                origin: weneed_protocols::udp_hooks::UdpDestinationOrigin::Packet(blocked_target),
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 logical: blocked_dest,
                 deadline,
                 scope: None,
@@ -2448,7 +2507,16 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
     );
     let tcp_res = dispatch
         .dispatcher
-        .dispatch_socks(&tcp_pending, None, deadline, &cancel)
+        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &tcp_pending,
+            session_id: None,
+            deadline,
+            cancel: &cancel,
+            scope: None,
+            source: None,
+            sniff_source: None,
+            report_route_drop: false,
+        })
         .await
         .unwrap();
     assert!(matches!(tcp_res, crate::native_socks_transport::NativeDispatch::Blocked));
@@ -2569,9 +2637,10 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
         .udp
         .as_ref()
         .unwrap()
-        .open_destination_req(
+        .open_destination(
             weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
-                original: asn_target,
+                origin: weneed_protocols::udp_hooks::UdpDestinationOrigin::Packet(asn_target),
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 logical: asn_dest,
                 deadline,
                 scope: None,
@@ -2673,15 +2742,21 @@ async fn udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
     // 1. Positive: `when.{localIp, localPort}` matches and propagates `udpTimeoutSecs: 17` on TunUdpOpen.
     let open_17 = with_udp_inbound_local_addr(
         Some("127.0.0.1:28443".parse().unwrap()),
-        udp.open_inbound_udp(
-            weneed_protocols::udp_hooks::InboundUdpOpenRequest {
+        udp.open_destination(
+            weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
                 logical: target_dest.clone(),
                 deadline,
                 scope: None,
-                source: Some("198.18.0.2:41001".parse().unwrap()),
+                source: Some(
+                    "198.18.0.2:41001"
+                        .parse()
+                        .expect("valid test source address"),
+                ),
                 inbound: Some(Arc::clone(&direct_id)),
-                unassigned_host: false,
-                user: weneed_protocols::udp_hooks::InboundUdpUser::None,
+                origin: weneed_protocols::udp_hooks::UdpDestinationOrigin::Inbound {
+                    unassigned_host: false,
+                },
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 initial_payload: None,
                 dscp: None,
             },
@@ -2696,15 +2771,21 @@ async fn udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
     // 2. Positive: `udpTimeoutSecs: 0` (unlimited) propagates verbatim on TunUdpOpen.
     let open_0 = with_udp_inbound_local_addr(
         Some("127.0.0.1:28444".parse().unwrap()),
-        udp.open_inbound_udp(
-            weneed_protocols::udp_hooks::InboundUdpOpenRequest {
+        udp.open_destination(
+            weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
                 logical: target_dest.clone(),
                 deadline,
                 scope: None,
-                source: Some("198.18.0.2:41002".parse().unwrap()),
+                source: Some(
+                    "198.18.0.2:41002"
+                        .parse()
+                        .expect("valid test source address"),
+                ),
                 inbound: Some(Arc::clone(&tproxy_id)),
-                unassigned_host: false,
-                user: weneed_protocols::udp_hooks::InboundUdpUser::None,
+                origin: weneed_protocols::udp_hooks::UdpDestinationOrigin::Inbound {
+                    unassigned_host: false,
+                },
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 initial_payload: None,
                 dscp: None,
             },
@@ -2716,18 +2797,24 @@ async fn udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
     assert_eq!(open_0.udp_timeout_secs_override, Some(0));
     drop(open_0);
 
-    // 3. Negative: `when.localPort: [28445]` rejects in both `open_inbound_udp` and `resolve_udp_route_bucket*`.
+    // 3. Negative: `when.localPort: [28445]` rejects in both `open_destination` and `resolve_udp_route_bucket*`.
     let rej_open = with_udp_inbound_local_addr(
         Some("127.0.0.1:28445".parse().unwrap()),
-        udp.open_inbound_udp(
-            weneed_protocols::udp_hooks::InboundUdpOpenRequest {
+        udp.open_destination(
+            weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
                 logical: target_dest.clone(),
                 deadline,
                 scope: None,
-                source: Some("198.18.0.2:41003".parse().unwrap()),
+                source: Some(
+                    "198.18.0.2:41003"
+                        .parse()
+                        .expect("valid test source address"),
+                ),
                 inbound: Some(Arc::clone(&direct_id)),
-                unassigned_host: false,
-                user: weneed_protocols::udp_hooks::InboundUdpUser::None,
+                origin: weneed_protocols::udp_hooks::UdpDestinationOrigin::Inbound {
+                    unassigned_host: false,
+                },
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 initial_payload: None,
                 dscp: None,
             },
@@ -2741,18 +2828,24 @@ async fn udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
     ));
     let rej_bucket = with_udp_inbound_local_addr(
         Some("127.0.0.1:28445".parse().unwrap()),
-        udp.resolve_udp_route_bucket_with_payload_and_dscp(
-            target_dest.clone(),
-            NativeTunUdpNatPolicy::EndpointIndependent,
-            NativeTunUdpNatPolicy::EndpointIndependent,
-            deadline,
+        udp.resolve_udp_route_bucket(
+            weneed_protocols::udp_hooks::UdpRouteBucketRequest {
+                logical: target_dest.clone(),
+                base_mapping: NativeTunUdpNatPolicy::EndpointIndependent,
+                base_filtering: NativeTunUdpNatPolicy::EndpointIndependent,
+                deadline,
+                scope: None,
+                source: Some(
+                    "198.18.0.2:41003"
+                        .parse()
+                        .expect("valid test source address"),
+                ),
+                inbound: Some(Arc::clone(&tproxy_id)),
+                principal: weneed_routing_core::InboundPrincipal::default(),
+                initial_payload: None,
+                dscp: None,
+            },
             &cancel,
-            None,
-            Some("198.18.0.2:41003".parse().unwrap()),
-            Some(Arc::clone(&tproxy_id)),
-            None,
-            None,
-            None,
         ),
     )
     .await;
@@ -2763,15 +2856,21 @@ async fn udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
 
     // 4. Negative: without scoped `local_addr`, `when.localPort` rules do not match -> `udp_timeout_secs_override == None`.
     let open_unscoped = udp
-        .open_inbound_udp(
-            weneed_protocols::udp_hooks::InboundUdpOpenRequest {
+        .open_destination(
+            weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
                 logical: target_dest,
                 deadline,
                 scope: None,
-                source: Some("198.18.0.2:41004".parse().unwrap()),
+                source: Some(
+                    "198.18.0.2:41004"
+                        .parse()
+                        .expect("valid test source address"),
+                ),
                 inbound: Some(direct_id),
-                unassigned_host: false,
-                user: weneed_protocols::udp_hooks::InboundUdpUser::None,
+                origin: weneed_protocols::udp_hooks::UdpDestinationOrigin::Inbound {
+                    unassigned_host: false,
+                },
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 initial_payload: None,
                 dscp: None,
             },
@@ -2785,15 +2884,15 @@ async fn udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
     // 5. Positive (WireGuard `WgIcmpRouter`): `dscp: Some(46)` matches and surfaces both `overrideAddress` and `networkSelection`.
     let wg_routed = dispatch
         .icmp_router
-        .route_icmp(
-            &wg_id,
-            Some("10.0.0.2:0".parse().unwrap()),
-            None,
-            "203.0.113.9".parse().unwrap(),
-            Some(46),
+        .route_icmp(crate::wireguard::WgIcmpRouteRequest {
+            inbound: &wg_id,
+            source: Some("10.0.0.2:0".parse().expect("synthetic ICMP source")),
+            principal: weneed_routing_core::InboundPrincipal::default(),
+            dst_ip: "203.0.113.9".parse().expect("test ICMP destination"),
+            dscp: Some(46),
             deadline,
-            &cancel,
-        )
+            cancel: &cancel,
+        })
         .await;
     match wg_routed {
         crate::wireguard::WgIcmpRouteTarget::Direct {
@@ -2812,44 +2911,44 @@ async fn udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
     assert!(matches!(
         dispatch
             .icmp_router
-            .route_icmp(
-                &wg_id,
-                Some("10.0.0.2:0".parse().unwrap()),
-                None,
-                "203.0.113.9".parse().unwrap(),
-                Some(10),
+            .route_icmp(crate::wireguard::WgIcmpRouteRequest {
+                inbound: &wg_id,
+                source: Some("10.0.0.2:0".parse().expect("synthetic ICMP source")),
+                principal: weneed_routing_core::InboundPrincipal::default(),
+                dst_ip: "203.0.113.9".parse().expect("test ICMP destination"),
+                dscp: Some(10),
                 deadline,
-                &cancel,
-            )
+                cancel: &cancel,
+            })
             .await,
         crate::wireguard::WgIcmpRouteTarget::Reply
     ));
     assert!(matches!(
         dispatch
             .icmp_router
-            .route_icmp(
-                &wg_id,
-                Some("10.0.0.2:0".parse().unwrap()),
-                None,
-                "203.0.113.9".parse().unwrap(),
-                Some(20),
+            .route_icmp(crate::wireguard::WgIcmpRouteRequest {
+                inbound: &wg_id,
+                source: Some("10.0.0.2:0".parse().expect("synthetic ICMP source")),
+                principal: weneed_routing_core::InboundPrincipal::default(),
+                dst_ip: "203.0.113.9".parse().expect("test ICMP destination"),
+                dscp: Some(20),
                 deadline,
-                &cancel,
-            )
+                cancel: &cancel,
+            })
             .await,
         crate::wireguard::WgIcmpRouteTarget::Blocked
     ));
     match dispatch
         .icmp_router
-        .route_icmp(
-            &wg_id,
-            Some("10.0.0.2:0".parse().unwrap()),
-            None,
-            "203.0.113.9".parse().unwrap(),
-            None,
+        .route_icmp(crate::wireguard::WgIcmpRouteRequest {
+            inbound: &wg_id,
+            source: Some("10.0.0.2:0".parse().expect("synthetic ICMP source")),
+            principal: weneed_routing_core::InboundPrincipal::default(),
+            dst_ip: "203.0.113.9".parse().expect("test ICMP destination"),
+            dscp: None,
             deadline,
-            &cancel,
-        )
+            cancel: &cancel,
+        })
         .await
     {
         crate::wireguard::WgIcmpRouteTarget::Direct {
@@ -2868,7 +2967,7 @@ async fn udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
             TunIcmpEchoRequest {
                 source: Some("198.18.0.2:0".parse().unwrap()),
                 inbound: Some(Arc::clone(&tun_id)),
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dst_ip: "203.0.113.9".parse().unwrap(),
                 identifier: 7,
                 sequence: 1,
@@ -2888,7 +2987,7 @@ async fn udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
             TunIcmpEchoRequest {
                 source: Some("198.18.0.2:0".parse().unwrap()),
                 inbound: Some(tun_id),
-                wireguard_user: None,
+                principal: weneed_routing_core::InboundPrincipal::default(),
                 dst_ip: "203.0.113.9".parse().unwrap(),
                 identifier: 7,
                 sequence: 2,

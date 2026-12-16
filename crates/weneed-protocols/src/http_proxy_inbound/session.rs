@@ -18,7 +18,7 @@ use crate::native_socks_relay::{
     AsyncPolicyMonitor, HttpSingUotContext, SocksSessionContext, serve_native_socks_io,
 };
 use crate::native_socks_transport::{
-    NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeSocksRead,
+    NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeSocksRead,
     NativeStreamingWrite, NativeUploadReady,
 };
 use crate::outbound_group::GroupCancellation;
@@ -162,7 +162,7 @@ pub async fn serve_mixed_inbound_session<D, O>(
     streams: &StreamBudget,
 ) -> <D::Session as NativeUploadReady>::Report
 where
-    D: NativeSocksDispatcher + ?Sized,
+    D: NativeTcpDispatcher + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     serve_mixed_inbound_session_dyn::<D::Session>(
@@ -186,7 +186,7 @@ where
 async fn serve_mixed_inbound_session_dyn<S>(
     mut client: InboundClientIo,
     plan: &MixedInboundPlan,
-    dispatcher: &dyn NativeSocksDispatcher<Session = S>,
+    dispatcher: &dyn NativeTcpDispatcher<Session = S>,
     auth: Option<&SocksAsyncAuthHandle>,
     admitted_at: Instant,
     policy: SocksSessionPolicy,
@@ -298,7 +298,7 @@ pub async fn serve_http_inbound_io<D, O>(
     streams: &StreamBudget,
 ) -> <D::Session as NativeUploadReady>::Report
 where
-    D: NativeSocksDispatcher + ?Sized,
+    D: NativeTcpDispatcher + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     let mut report = <D::Session as NativeUploadReady>::Report::new_report();
@@ -383,7 +383,7 @@ pub(super) enum HttpTarget {
 pub(super) async fn run_http_session<S>(
     mut client: InboundClientIo,
     plan: HttpView<'_>,
-    dispatcher: &dyn NativeSocksDispatcher<Session = S>,
+    dispatcher: &dyn NativeTcpDispatcher<Session = S>,
     admitted_at: Instant,
     policy: SocksSessionPolicy,
     cancellation: &CancellationToken,
@@ -537,12 +537,12 @@ where
                     ))
                     .await;
                 }
-                let mut pending = PendingSocksConnect::for_http_proxy(
+                let mut pending = PendingSocksConnect::for_inbound(
                     host,
                     port,
                     prebuf,
                     inbound_identity.clone(),
-                    authed_username.clone(),
+                    weneed_routing_core::InboundPrincipal::username(authed_username.clone()),
                 )
                 .with_endpoint_context(client.endpoint().clone());
                 if dispatcher.capture_http_attrs() {
@@ -655,15 +655,16 @@ where
                         biased;
                         () = cancellation.cancelled() => Err(TcpDispatchError::Cancelled),
                         () = tokio::time::sleep_until(deadline.into()) => Err(TcpDispatchError::DeadlineExceeded),
-                        res = dispatcher.dispatch_socks_with_sniff(
-                            &pending,
-                            observer.core_session_id(),
+                        res = dispatcher.dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+                            pending: &pending,
+                            session_id: observer.core_session_id(),
                             deadline,
-                            cancellation,
-                            None,
-                            verified_client,
-                            Some(&mut sniff_source),
-                        ) => res,
+                            cancel: cancellation,
+                            scope: None,
+                            source: verified_client,
+                            sniff_source: Some(&mut sniff_source),
+                            report_route_drop: true,
+                        }) => res,
                     }
                 } else {
                     Err(TcpDispatchError::LogicalStreamLimit)
@@ -834,12 +835,12 @@ where
                             return Ok(S::Report::blocked());
                         }
                     };
-                let mut pending = PendingSocksConnect::for_http_proxy(
+                let mut pending = PendingSocksConnect::for_inbound(
                     host,
                     port,
                     Vec::new(),
                     inbound_identity.clone(),
-                    authed_username.clone(),
+                    weneed_routing_core::InboundPrincipal::username(authed_username.clone()),
                 )
                 .with_endpoint_context(client.endpoint().clone());
                 if dispatcher.capture_http_attrs() {
@@ -865,15 +866,16 @@ where
                         biased;
                         () = cancellation.cancelled() => Err(TcpDispatchError::Cancelled),
                         () = tokio::time::sleep_until(deadline.into()) => Err(TcpDispatchError::DeadlineExceeded),
-                        res = dispatcher.dispatch_socks_with_sniff(
-                            &pending,
-                            observer.core_session_id(),
+                        res = dispatcher.dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+                            pending: &pending,
+                            session_id: observer.core_session_id(),
                             deadline,
-                            cancellation,
-                            None,
-                            verified_client,
-                            Some(&mut sniff_source),
-                        ) => res,
+                            cancel: cancellation,
+                            scope: None,
+                            source: verified_client,
+                            sniff_source: Some(&mut sniff_source),
+                            report_route_drop: true,
+                        }) => res,
                     }
                 } else {
                     Err(TcpDispatchError::LogicalStreamLimit)

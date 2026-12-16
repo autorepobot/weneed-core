@@ -432,14 +432,16 @@ async fn spawn_proxy_assoc_task(
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         let Ok(open) = disp
-            .open_outbound_index_scoped_multi(
-                outbound_index,
-                first.dest.clone(),
-                use_multi_target,
-                deadline,
+            .open_outbound_index(
+                weneed_protocols::udp_hooks::UdpOutboundOpenRequest {
+                    outbound_index,
+                    logical: first.dest.clone(),
+                    allow_multi_target: use_multi_target,
+                    deadline,
+                    scope: dest_scope,
+                    source,
+                },
                 &cancel,
-                dest_scope,
-                source,
             )
             .await
         else {

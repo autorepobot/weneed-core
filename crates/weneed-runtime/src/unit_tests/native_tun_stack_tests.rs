@@ -1995,7 +1995,13 @@ fn memory_packet_io_dualstack_ipv6_fakeip_sibling_and_self_loop_guard() {
                 .udp
                 .as_ref()
                 .unwrap()
-                .open(blocked_dst, std::time::Instant::now() + BOUND, &CancellationToken::new())
+                .open_destination(
+                    weneed_protocols::udp_hooks::UdpDestinationOpenRequest::packet(
+                        blocked_dst,
+                        std::time::Instant::now() + BOUND,
+                    ),
+                    &CancellationToken::new(),
+                )
                 .await
             else {
                 panic!("expected self-loop rejection for {blocked_dst}");

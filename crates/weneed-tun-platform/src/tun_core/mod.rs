@@ -301,7 +301,7 @@ fn joined(result: Result<TunFlowRecord, tokio::task::JoinError>, state: &Mutex<T
 /// Per-device dispatcher override installed when `tun[].detour` targets a co-hosted inbound.
 pub struct TunDeviceDispatchOverride {
     pub dispatcher:
-        Arc<dyn weneed_protocols::native_socks_transport::NativeSocksDispatcher<Session = RawUploadReady>>,
+        Arc<dyn weneed_protocols::native_socks_transport::NativeTcpDispatcher<Session = RawUploadReady>>,
     pub udp: Option<Arc<dyn TunUdpDispatcher>>,
 }
 
@@ -310,7 +310,7 @@ pub struct TunDeviceDispatchOverride {
 pub struct TunOwnerDispatchBundle {
     pub udp: Option<Arc<dyn TunUdpDispatcher>>,
     pub streams: StreamBudget,
-    pub dispatcher: Arc<dyn weneed_protocols::native_socks_transport::NativeSocksDispatcher<Session = RawUploadReady>>,
+    pub dispatcher: Arc<dyn weneed_protocols::native_socks_transport::NativeTcpDispatcher<Session = RawUploadReady>>,
     pub per_device: Box<[Option<TunDeviceDispatchOverride>]>,
     pub registry: Arc<RawRegistry>,
     pub resource_budgets: Arc<CoreResourceBudgets>,
@@ -321,7 +321,7 @@ impl TunOwnerDispatchBundle {
     pub fn dispatcher_for(
         &self,
         device_index: usize,
-    ) -> &Arc<dyn weneed_protocols::native_socks_transport::NativeSocksDispatcher<Session = RawUploadReady>> {
+    ) -> &Arc<dyn weneed_protocols::native_socks_transport::NativeTcpDispatcher<Session = RawUploadReady>> {
         self.per_device
             .get(device_index)
             .and_then(Option::as_ref)
@@ -413,7 +413,6 @@ pub fn validate_prepared_tun_devices(
 /// Returns an `io::Error` if initializing DNS interception or spawning any TUN stack fails;
 /// already spawned stacks are stopped before returning.
 #[allow(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "multi-device TUN stack startup coordinates geometry, memory budget, DNS, and rollback across 1..=16 devices"
 )]
@@ -424,7 +423,6 @@ pub async fn spawn_tun_stacks(
     max_memory_bytes: u64,
     dns_resolver: Option<&crate::config_driven_dns::ConfiguredDnsResolver>,
     routed_dns: bool,
-    native_reverse_mapping: bool,
     active_tun_subnets: &ActiveTunSubnets,
 ) -> io::Result<SpawnedTunStacks> {
     let udp_pkt_cfg = weneed_tun_tcp::TunUdpPacketConfig::default();
@@ -529,7 +527,9 @@ pub async fn spawn_tun_stacks(
                         authority.clone(),
                         dev.dns_config,
                         tun.dns().clone(),
-                        native_reverse_mapping,
+                        // Native DNS enriches routing with a domain while preserving the real IP.
+                        // Only FakeIP uses target restoration in the TUN frontend.
+                        false,
                         inbound.clone().unwrap_or_else(|| {
                             Arc::new(InboundIdentity::new(tun.tag(), InboundProtocol::Tun))
                         }),

@@ -10,7 +10,7 @@ use std::time::Duration;
 use weneed_config_adapter::{CoreConfigPlan, InboundProtocolPlan, OutboundProtocolPlan};
 
 use crate::PlatformNetwork;
-use crate::native_socks_transport::NativeSocksDispatcher;
+use crate::native_socks_transport::NativeTcpDispatcher;
 use crate::socks_raw_async_session::RawUploadReady;
 #[cfg(feature = "tun-tcp")]
 use crate::tun_udp_outbound::TunUdpDispatcher;
@@ -43,7 +43,7 @@ impl BridgeManager {
         client: Option<&crate::CoreVlessClientConfig>,
         resolution_backend: Option<&crate::server_resolution::ServerResolutionBackend>,
         selector: &Arc<dyn weneed_routing_core::AddressSelector>,
-        dispatcher: &Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>>,
+        dispatcher: &Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
         registry: &Arc<crate::vless_raw_state::RawRegistry>,
         #[cfg(feature = "tun-tcp")] udp_dispatcher: Option<&Arc<dyn TunUdpDispatcher>>,
         stats: &Arc<crate::stats_runtime::StatsCollector>,

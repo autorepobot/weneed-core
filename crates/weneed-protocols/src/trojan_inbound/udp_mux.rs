@@ -18,7 +18,9 @@ use weneed_routing_core::Host;
 use weneed_routing_core::InboundIdentity;
 use crate::connection_budget::StreamBudget;
 use crate::connection_policy::AdmittedPolicySession;
-use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady};
+use crate::native_socks_transport::{
+    NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
+};
 use crate::outbound_mux_pool::NullMuxObserver;
 use crate::raw_server_async_session::select_establishment;
 use crate::sing_mux::TrojanGoSmuxServerSession;
@@ -116,10 +118,12 @@ pub(super) async fn serve_trojan_native_udp_session(
             Some(Arc::clone(&prepared.identity)),
             verified_peer,
             None,
-            crate::udp_hooks::InboundUdpUser::Trojan {
-                account_id: auth_user.account_id.clone(),
-                name: auth_user.name.clone(),
-            },
+            weneed_routing_core::InboundPrincipal::authenticated(
+                weneed_routing_core::OwnedInboundUser::Trojan {
+                    account_id: auth_user.account_id.clone(),
+                    name: auth_user.name.clone(),
+                },
+            ),
             nat_plan,
             session_cancel.clone(),
         )
@@ -237,7 +241,7 @@ pub(super) async fn serve_trojan_go_mux_session(
     local_addr: SocketAddr,
     prepared: &PreparedTrojanInbound,
     services: &SniRouterServices,
-    dispatcher: &dyn NativeSocksDispatcher<Session = RawUploadReady>,
+    dispatcher: &dyn NativeTcpDispatcher<Session = RawUploadReady>,
     streams: &StreamBudget,
     session_cancel: &CancellationToken,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
@@ -334,7 +338,7 @@ pub(super) async fn handle_trojan_go_mux_substream(
     parent_policy: Option<Arc<AdmittedPolicySession>>,
     endpoint: crate::proxy_protocol::InboundEndpointContext,
     local_addr: SocketAddr,
-    tcp_dispatcher: Arc<dyn NativeSocksDispatcher<Session = RawUploadReady>>,
+    tcp_dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
     registry: Arc<crate::vless_raw_state::RawRegistry>,
     #[cfg(feature = "tun-tcp")] udp_dispatcher: Option<
         Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>,
@@ -422,12 +426,17 @@ pub(super) async fn handle_trojan_go_mux_substream(
                 let _ = sub.shutdown().await;
                 return;
             }
-            let pending = PendingSocksConnect::for_trojan_proxy(
+            let pending = PendingSocksConnect::for_inbound(
                 trojan_addr_to_socks_host(&dest.address),
                 dest.port,
                 Vec::new(),
                 Some(Arc::clone(&identity)),
-                Some((auth.account_id.clone(), auth.name.clone())),
+                weneed_routing_core::InboundPrincipal::authenticated(
+                    weneed_routing_core::OwnedInboundUser::Trojan {
+                        account_id: auth.account_id.clone(),
+                        name: auth.name.clone(),
+                    },
+                ),
             )
             .with_endpoint_context(endpoint);
             if !tcp_dispatcher.accepts_target(pending.host()) {
@@ -469,15 +478,16 @@ pub(super) async fn handle_trojan_go_mux_substream(
             let mut sniff_source =
                 crate::native_socks_transport::BufferedStreamSniffSource::new(&mut cr, trailing);
             let outcome = tcp_dispatcher
-                .dispatch_socks_with_sniff(
-                    &pending,
-                    Some(reg_guard.id),
+                .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+                    pending: &pending,
+                    session_id: Some(reg_guard.id),
                     deadline,
-                    &cancel,
-                    None,
-                    verified_peer,
-                    Some(&mut sniff_source),
-                )
+                    cancel: &cancel,
+                    scope: None,
+                    source: verified_peer,
+                    sniff_source: Some(&mut sniff_source),
+                    report_route_drop: true,
+                })
                 .await;
             let (init_payload, sniff_protocol) = sniff_source.into_parts();
             let ready = match outcome {
@@ -602,10 +612,12 @@ pub(super) async fn handle_trojan_go_mux_substream(
                         Some(Arc::clone(&identity)),
                         verified_peer,
                         None,
-                        crate::udp_hooks::InboundUdpUser::Trojan {
-                            account_id: auth.account_id.clone(),
-                            name: auth.name.clone(),
-                        },
+                        weneed_routing_core::InboundPrincipal::authenticated(
+                            weneed_routing_core::OwnedInboundUser::Trojan {
+                                account_id: auth.account_id.clone(),
+                                name: auth.name.clone(),
+                            },
+                        ),
                         nat_plan,
                         cancel.clone(),
                     )

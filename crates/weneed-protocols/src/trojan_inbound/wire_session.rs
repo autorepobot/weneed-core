@@ -14,7 +14,7 @@ use weneed_config_adapter::VlessFlow;
 use weneed_reality_server_flight::CancellationToken;
 use crate::connection_budget::StreamBudget;
 use crate::connection_policy::AdmittedPolicySession;
-use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeSocksDispatcher, NativeUploadReady};
+use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady};
 use crate::outbound_mux_pool::{InboundMuxDispatchContext, VisionMuxCarrierIo, serve_inbound_forward_mux_cool_io, serve_inbound_sing_mux_io};
 use crate::prefixed_io::PrefixedIo;
 use crate::raw_server_async_session::select_establishment;
@@ -60,7 +60,7 @@ pub(super) async fn serve_trojan_established_io<IO, D, O>(
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    D: NativeSocksDispatcher<Session = RawUploadReady> + ?Sized,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     serve_trojan_established_dyn(
@@ -100,7 +100,7 @@ async fn serve_trojan_established_dyn(
     deadline: Instant,
     prepared: &PreparedTrojanInbound,
     services: &SniRouterServices,
-    dispatcher: &dyn NativeSocksDispatcher<Session = RawUploadReady>,
+    dispatcher: &dyn NativeTcpDispatcher<Session = RawUploadReady>,
     admitted_at: Instant,
     cancellation: &CancellationToken,
     observer: &dyn AsyncSocksSessionObserver,
@@ -174,7 +174,7 @@ pub(super) async fn serve_trojan_wire_io(
     deadline: Instant,
     prepared: &PreparedTrojanInbound,
     services: &SniRouterServices,
-    dispatcher: &dyn NativeSocksDispatcher<Session = RawUploadReady>,
+    dispatcher: &dyn NativeTcpDispatcher<Session = RawUploadReady>,
     admitted_at: Instant,
     cancellation: &CancellationToken,
     observer: &dyn AsyncSocksSessionObserver,
@@ -853,7 +853,7 @@ pub(super) fn build_trojan_mux_ctx(
 ) -> InboundMuxDispatchContext {
     InboundMuxDispatchContext {
         inbound_tag: prepared.tag.clone(),
-        vless_identity: Arc::clone(&prepared.identity),
+        identity: Arc::clone(&prepared.identity),
         peer_addr: endpoint.verified_client(),
         local_addr,
         allow_udp: prepared.plan.udp_relay(),
@@ -863,12 +863,14 @@ pub(super) fn build_trojan_mux_ctx(
         is_vision,
         is_trojan: true,
         account_id: Some(auth_user.account_id.clone()),
-        trojan_user: Some((auth_user.account_id.clone(), auth_user.name.clone())),
+        principal: weneed_routing_core::InboundPrincipal::authenticated(
+            weneed_routing_core::OwnedInboundUser::Trojan {
+                account_id: auth_user.account_id.clone(),
+                name: auth_user.name.clone(),
+            },
+        ),
         account_control: Some(auth_user.control.clone()),
         account_user_id: trojan_mux_user_id(&auth_user.account_id),
-        vless_user: None,
-        vmess_user: None,
-        route_id: None,
         dispatcher: Arc::clone(&services.tcp_dispatcher),
         registry: Arc::clone(&services.registry),
         #[cfg(feature = "tun-tcp")]
@@ -902,7 +904,7 @@ pub(super) async fn serve_trojan_tcp_relay(
     local_addr: SocketAddr,
     deadline: Instant,
     prepared: &PreparedTrojanInbound,
-    dispatcher: &dyn NativeSocksDispatcher<Session = RawUploadReady>,
+    dispatcher: &dyn NativeTcpDispatcher<Session = RawUploadReady>,
     admitted_at: Instant,
     session_cancel: &CancellationToken,
     observer: &dyn AsyncSocksSessionObserver,
@@ -913,12 +915,17 @@ pub(super) async fn serve_trojan_tcp_relay(
         return Err(SocksSessionError::Dispatch(TcpDispatchError::InvalidDestination).into());
     }
     let verified_peer = endpoint.verified_client();
-    let pending = PendingSocksConnect::for_trojan_proxy(
+    let pending = PendingSocksConnect::for_inbound(
         trojan_addr_to_socks_host(&dest.address),
         dest.port,
         Vec::new(),
         Some(Arc::clone(&prepared.identity)),
-        Some((auth_user.account_id.clone(), auth_user.name.clone())),
+        weneed_routing_core::InboundPrincipal::authenticated(
+            weneed_routing_core::OwnedInboundUser::Trojan {
+                account_id: auth_user.account_id.clone(),
+                name: auth_user.name.clone(),
+            },
+        ),
     )
     .with_endpoint_context(endpoint);
     if !dispatcher.accepts_target(pending.host()) {
@@ -969,15 +976,16 @@ pub(super) async fn serve_trojan_tcp_relay(
         biased;
         () = session_cancel.cancelled() => Err(TcpDispatchError::Cancelled),
         () = tokio::time::sleep_until(deadline.into()) => Err(TcpDispatchError::DeadlineExceeded),
-        res = dispatcher.dispatch_socks_with_sniff(
-            &pending,
-            observer.core_session_id(),
+        res = dispatcher.dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
+            pending: &pending,
+            session_id: observer.core_session_id(),
             deadline,
-            session_cancel,
-            None,
-            verified_peer,
-            Some(&mut sniff_source),
-        ) => res,
+            cancel: session_cancel,
+            scope: None,
+            source: verified_peer,
+            sniff_source: Some(&mut sniff_source),
+            report_route_drop: true,
+        }) => res,
     };
     let (ready_payload, sniff_protocol) = sniff_source.into_parts();
     let ready = match outcome {
