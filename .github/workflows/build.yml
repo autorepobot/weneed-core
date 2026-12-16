@@ -174,7 +174,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - name: Build and test
+      - name: Configure loopback and run Clippy
         shell: bash
         run: |
           # BSD loopback tests require additional local IPv4 aliases.
@@ -184,7 +184,24 @@ jobs:
             fi
           done
           cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
+      - name: Test workspace
+        id: workspace_tests
+        shell: bash
+        run: |
+          if ! python3 -c 'import time; print(f"started_ns={time.time_ns()}")' >> "$GITHUB_OUTPUT"; then
+            echo "Could not record the test start time for crash diagnostics."
+          fi
           cargo test --locked --workspace --lib --tests --features weneed-runtime/production --target "$TARGET"
+      - name: Summarize macOS test crashes
+        if: failure() && steps.workspace_tests.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          TEST_STARTED_NS: ${{ steps.workspace_tests.outputs.started_ns }}
+        run: python3 -B .github/scripts/macos_test_crashes.py
+      - name: Build and package
+        shell: bash
+        run: |
           cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target "$TARGET"
           binary="target/$TARGET/release/weneed-core"
           lipo "$binary" -verify_arch '${{ matrix.arch }}'
