@@ -310,10 +310,14 @@ pub async fn run_owner(
                 && report.snapshot.queued_packets == 0
         })
     });
-    let packet = stack_reports
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| Err(io::Error::other("missing TUN stack")));
+    let packet_error = stack_reports
+        .iter()
+        .find_map(|result| match result {
+            Ok(report) => report.exit_error,
+            Err(error) => Some(error.kind()),
+        })
+        .or_else(|| stack_reports.is_empty().then_some(io::ErrorKind::Other));
+    let packet = stack_reports.into_iter().next().and_then(Result::ok);
     let drain = async {
         while let Some(result) = flows.join_next().await {
             joined(result, &state);
@@ -349,9 +353,6 @@ pub async fn run_owner(
         (state.snapshot, state.records.drain(..).collect())
     };
     let network_monitor = monitor.as_ref().map(NetworkMonitor::status);
-    let packet_error = packet
-        .as_ref()
-        .map_or_else(|error| Some(error.kind()), |report| report.exit_error);
     let shutdown_duration = shutdown_started.elapsed();
     let shutdown_bound_exceeded = shutdown_duration > policy.shutdown_timeout();
     let network_active_leases = authority.snapshot().active_leases;
@@ -424,7 +425,7 @@ pub async fn run_owner(
         registry_entries: aux.registry_entries,
         raw_io: aux.raw_io,
         native_resources: aux.native_resources,
-        stack: packet.ok(),
+        stack: packet,
         packet_error,
         network_monitor,
         #[cfg(feature = "transport-grpc")]
