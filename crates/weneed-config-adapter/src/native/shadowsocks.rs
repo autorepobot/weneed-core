@@ -407,18 +407,10 @@ impl NativeShadowsocksInboundPlan {
     }
 }
 
-/// Server endpoint of a native Shadowsocks outbound.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ShadowsocksServerEndpoint {
-    Tcp { address: AddressPlan, port: u16 },
-    Unix { path: Box<str> },
-}
-
 /// Validated `protocol: "shadowsocks"` outbound plan.
 #[derive(Clone, Eq, PartialEq)]
 pub struct NativeShadowsocksOutboundPlan {
-    endpoint: ShadowsocksServerEndpoint,
-    discovery: Option<crate::ServerDiscoveryPlan>,
+    endpoint: crate::OutboundServerEndpointPlan,
     method: ShadowsocksMethod,
     psk_chain: Vec<Zeroizing<Vec<u8>>>,
     tcp_relay: bool,
@@ -447,17 +439,10 @@ impl fmt::Debug for NativeShadowsocksOutboundPlan {
 }
 
 impl NativeShadowsocksOutboundPlan {
+    /// Returns the configured network or Unix server, including discovery settings.
     #[must_use]
-    pub const fn endpoint(&self) -> &ShadowsocksServerEndpoint {
+    pub const fn endpoint(&self) -> &crate::OutboundServerEndpointPlan {
         &self.endpoint
-    }
-
-    #[must_use]
-    pub fn tcp_endpoint(&self) -> Option<(&AddressPlan, u16)> {
-        match &self.endpoint {
-            ShadowsocksServerEndpoint::Tcp { address, port } => Some((address, *port)),
-            ShadowsocksServerEndpoint::Unix { .. } => None,
-        }
     }
 
     #[must_use]
@@ -510,11 +495,6 @@ impl NativeShadowsocksOutboundPlan {
     #[must_use]
     pub const fn physical_sources(&self) -> DirectDialSources {
         self.physical_sources
-    }
-
-    #[must_use]
-    pub const fn discovery(&self) -> Option<&crate::ServerDiscoveryPlan> {
-        self.discovery.as_ref()
     }
 
     pub(crate) const fn with_physical_dial(
@@ -1176,38 +1156,6 @@ pub(super) fn parse_inbound(
     ))
 }
 
-fn parse_outbound_endpoint(
-    object: &mut JsonObject,
-    hopping_peek: Option<&super::quic::HoppingPeek>,
-    tun_platform: TunHostPlatform,
-) -> Result<
-    (
-        ShadowsocksServerEndpoint,
-        Option<crate::ServerDiscoveryPlan>,
-        Option<String>,
-    ),
-    ConfigError,
-> {
-    let parsed = super::server_plan::parse_outbound_server_endpoint(
-        object,
-        true,
-        "",
-        hopping_peek,
-        tun_platform,
-    )?;
-    let (ep, discovery) = match parsed.endpoint {
-        crate::OutboundServerEndpointPlan::Unix { path, .. } => {
-            (ShadowsocksServerEndpoint::Unix { path }, None)
-        }
-        crate::OutboundServerEndpointPlan::Tcp {
-            address,
-            port,
-            discovery,
-        } => (ShadowsocksServerEndpoint::Tcp { address, port }, discovery),
-    };
-    Ok((ep, discovery, parsed.address_path))
-}
-
 #[allow(
     clippy::too_many_lines,
     reason = "native Shadowsocks outbound parser validates SS-2022/legacy methods, PSK chains, transport, multiplex, and security in one pass"
@@ -1217,7 +1165,7 @@ pub(super) fn parse_outbound(
     certificates: &mut Certificates<'_>,
     limits: GeneralLimits,
     general_quic: super::NativeQuicGeneralPlan,
-    mut dial: super::xhttp_download::Dial<'_>,
+    dial: super::xhttp_download::Dial<'_>,
     tun_platform: TunHostPlatform,
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<(NativeShadowsocksOutboundPlan, StreamPlan), ConfigError> {
@@ -1243,13 +1191,16 @@ pub(super) fn parse_outbound(
     }
 
     let hopping_peek = super::quic::peek_xhttp_hopping(object)?;
-    let (endpoint, discovery, tcp_address_path) =
-        parse_outbound_endpoint(object, hopping_peek.as_ref(), tun_platform)?;
-    dial.parent_unix_path = match &endpoint {
-        ShadowsocksServerEndpoint::Unix { path } => Some(path.clone()),
-        ShadowsocksServerEndpoint::Tcp { .. } => None,
-    };
-    dial.parent_discovery.clone_from(&discovery);
+    let super::server_plan::ParsedServerEndpoint {
+        endpoint,
+        address_path: tcp_address_path,
+    } = super::server_plan::parse_outbound_server_endpoint(
+        object,
+        true,
+        "",
+        hopping_peek.as_ref(),
+        tun_platform,
+    )?;
 
     let has_detour = dial.parent_options.detour.is_some();
     let sec_type = object
@@ -1282,16 +1233,9 @@ pub(super) fn parse_outbound(
         ));
     }
 
-    let (role_addr, role_port) = match &endpoint {
-        ShadowsocksServerEndpoint::Tcp { address, port } => (address.clone(), *port),
-        ShadowsocksServerEndpoint::Unix { .. } => (
-            AddressPlan::Ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-            0,
-        ),
-    };
     let stream = super::transport::parse(
         object,
-        Role::Client(&role_addr, role_port),
+        Role::Client(&endpoint),
         certificates,
         limits,
         general_quic,
@@ -1369,7 +1313,7 @@ pub(super) fn parse_outbound(
         }
     };
 
-    let is_bare = matches!(endpoint, ShadowsocksServerEndpoint::Tcp { .. })
+    let is_bare = !endpoint.is_unix()
         && stream.network() == StreamNetwork::Tcp
         && stream.tcp_header().is_none()
         && matches!(stream.security(), StreamSecurityPlan::None);
@@ -1380,7 +1324,7 @@ pub(super) fn parse_outbound(
         match explicit_udp_encoding {
             None => ShadowsocksUdpEncoding::SingUotV2,
             Some(ShadowsocksUdpEncoding::Native) => {
-                if matches!(endpoint, ShadowsocksServerEndpoint::Unix { .. }) {
+                if endpoint.is_unix() {
                     return Err(invalid(
                         &udp_encoding_path,
                         "shadowsocks outbound with server.unixPath cannot use udpEncoding \"native\"; use \"sing-UoTv2\" or \"sing-UoTv1\"",
@@ -1451,7 +1395,7 @@ pub(super) fn parse_outbound(
         ));
     }
 
-    if let ShadowsocksServerEndpoint::Tcp { address, .. } = &endpoint
+    if let Some((address, _)) = endpoint.network()
         && super::vless::needs_plaintext_warning(address)
     {
         let warn_path = tcp_address_path.unwrap_or_else(|| object.field_path("server.address"));
@@ -1478,7 +1422,6 @@ pub(super) fn parse_outbound(
     Ok((
         NativeShadowsocksOutboundPlan {
             endpoint,
-            discovery,
             method,
             psk_chain,
             tcp_relay,

@@ -267,7 +267,7 @@ pub(super) fn outbound(
     certificates: &mut Certificates<'_>,
     limits: GeneralLimits,
     general_quic: super::NativeQuicGeneralPlan,
-    mut dial: super::xhttp_download::Dial<'_>,
+    dial: super::xhttp_download::Dial<'_>,
     is_reverse_bound: bool,
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<(VlessOutboundPlan, StreamPlan), ConfigError> {
@@ -282,10 +282,6 @@ pub(super) fn outbound(
     )?;
     let address_path = parsed_endpoint.address_path;
     let endpoint = parsed_endpoint.endpoint;
-    let address = endpoint.address();
-    let port = endpoint.port();
-    dial.parent_unix_path = endpoint.unix_path().map(Box::from);
-    dial.parent_discovery = endpoint.discovery().cloned();
     let has_detour = dial.parent_options.detour.is_some();
     let sec_settings = object
         .get_exact("security")
@@ -321,7 +317,7 @@ pub(super) fn outbound(
         .is_some_and(|settings| settings.get("maxHeaderBytes").is_some());
     let mut stream = super::transport::parse(
         object,
-        Role::Client(&address, port),
+        Role::Client(&endpoint),
         certificates,
         limits,
         general_quic,
@@ -564,10 +560,10 @@ pub(super) fn outbound(
         );
     }
     if !has_detour
-        && !endpoint.is_unix()
+        && let Some((address, _)) = endpoint.network()
         && matches!(stream.security(), StreamSecurityPlan::None)
         && !encrypted
-        && needs_plaintext_warning(&address)
+        && needs_plaintext_warning(address)
         && let Some(addr_path) = address_path
     {
         warnings.push(ConfigWarning {
@@ -576,11 +572,9 @@ pub(super) fn outbound(
         });
     }
     Ok((
-        VlessOutboundPlan::native(address, port, id, flow, flow_path, encryption, udp_relay)
+        VlessOutboundPlan::native(endpoint, id, flow, flow_path, encryption, udp_relay)
             .with_vision_padding(vision_padding)
             .with_tcp_relay(tcp_relay)
-            .with_unix_path(endpoint.unix_path().map(Box::from))
-            .with_discovery(endpoint.discovery().cloned())
             .with_multiplex(multiplex)
             .with_udp_encoding(parsed_udp_encoding.unwrap_or_default())
             .with_xudp_mux(xudp_mux)

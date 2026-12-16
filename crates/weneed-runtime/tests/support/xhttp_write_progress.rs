@@ -176,11 +176,18 @@ fn packet_fixture(encrypted: bool, outcome: Outcome) -> PacketFixture {
     let counters = Arc::<RawCounters>::default();
     let mut endpoint = RawEndpoint::prepare(
         &cfg.outbounds()[0],
-        platform,
-        None,
-        Arc::clone(&counters),
-        None,
-        Arc::new(FirstAddress),
+        weneed_protocols::vless_raw_native::RawEndpointPrepareContext {
+            platform,
+            download_platform: None,
+            client: None,
+            counters: Arc::clone(&counters),
+            resolution_backend: None,
+            selector: Arc::new(FirstAddress),
+            ws_domain_mode: weneed_protocols::vless_raw_native::WsDomainResolutionMode::Startup,
+            quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
+            quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+            runtime: None,
+        },
     )
     .unwrap();
     endpoint.set_xhttp_tcp_registry(&tasks);

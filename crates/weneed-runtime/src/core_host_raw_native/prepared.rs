@@ -455,7 +455,7 @@ impl PreparedNativeRawCore {
             #[cfg(target_os = "linux")]
             netns_map.map_mut(),
         )?;
-        let synthesized_client = if client.is_none() && config.is_native() {
+        let synthesized_client = if client.is_none() {
             let roots = crate::live_reload::current_registry()
                 .map(|reg| (*reg.default_roots_snapshot()).clone());
             CoreVlessClientConfig::standard(roots).ok()
@@ -500,7 +500,7 @@ impl PreparedNativeRawCore {
             #[cfg(target_os = "linux")]
             netns_map.map_mut(),
         )?;
-        let synthesized_client = if client.is_none() && config.is_native() {
+        let synthesized_client = if client.is_none() {
             let roots = crate::live_reload::current_registry()
                 .map(|reg| (*reg.default_roots_snapshot()).clone());
             CoreVlessClientConfig::standard(roots).ok()
@@ -730,7 +730,7 @@ impl PreparedNativeRawCore {
                         dns_plan,
                         policy.listener(),
                         dns_query_timeout,
-                        config.is_native().then_some(config.connection_policy()),
+                        Some(config.connection_policy()),
                     )
                     .map_err(|_| {
                         CoreNativeRawSocksPrepareError::Unsupported(

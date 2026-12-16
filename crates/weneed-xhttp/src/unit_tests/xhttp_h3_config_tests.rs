@@ -55,8 +55,14 @@ fn plan_from_outbound(host: &str) -> H3ClientEndpointPlan {
     let weneed_config_adapter::OutboundProtocolPlan::Vless(vless) = outbound.protocol() else {
         panic!("fixture must be vless");
     };
-    let stream = outbound.stream().unwrap();
-    H3ClientEndpointPlan::from_h3_outbound_address(&skeleton(), stream.xhttp().unwrap(), vless.address()).unwrap()
+    let stream = outbound.stream().expect("XHTTP stream");
+    let (address, _) = vless.endpoint().network().expect("H3 network endpoint");
+    H3ClientEndpointPlan::from_h3_outbound_address(
+        &skeleton(),
+        stream.xhttp().expect("XHTTP carrier"),
+        address,
+    )
+    .expect("valid H3 endpoint")
 }
 
 #[test]

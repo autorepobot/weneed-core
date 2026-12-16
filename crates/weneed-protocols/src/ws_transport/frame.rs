@@ -119,6 +119,23 @@ impl Parser {
         }
     }
 
+    /// Called only after this poll has delivered data. Preserve the complete
+    /// next business frame (including its header) for its original reader.
+    pub(super) fn buffered_control(&self, input: &[u8]) -> bool {
+        if self.payload_active {
+            if self.opcode >= 8 {
+                return true;
+            }
+            if self.remaining != 0 {
+                return false;
+            }
+        } else if self.header_have != 0 {
+            // A control header started during the same bounded parse.
+            return true;
+        }
+        matches!(input.first(), Some(0x88..=0x8a))
+    }
+
     /// Each call consumes bounded input or performs one state transition.
     pub(super) fn step(
         &mut self,

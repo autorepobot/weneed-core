@@ -104,7 +104,7 @@ impl BridgeManager {
                 let ws_resolution = WsDomainResolutionMode::Startup;
                 let prepare_endpoint = |pool_authority: crate::NetworkAuthority| {
                     let pool_platform = platform.clone().with_network_authority(pool_authority);
-                    RawEndpoint::prepare_with_context(
+                    RawEndpoint::prepare(
                         out_handler,
                         crate::vless_raw_native::RawEndpointPrepareContext {
                             platform: pool_platform,
@@ -116,6 +116,7 @@ impl BridgeManager {
                             ws_domain_mode: ws_resolution,
                             quic_general: config.quic(),
                             quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+                            runtime: None,
                         },
                     )
                     .map_err(|_| io::Error::other("vlessReverse outbound prepare failed"))

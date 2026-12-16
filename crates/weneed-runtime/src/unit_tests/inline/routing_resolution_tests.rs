@@ -106,8 +106,7 @@ fn reverse_mapping_enriches_plan_scoped_non_destructively_and_isolates_views() {
         config.routing(),
         backend.scoped(Instant::now() + Duration::from_secs(5), &CancellationToken::new()),
         FirstAddress,
-        platform,
-        Duration::from_millis(5),
+        &platform,
     )
     .unwrap();
     let planner = NativeRoutePlanner::new(routes, backend, auth, false);
@@ -474,8 +473,7 @@ fn udp_disable_domain_unmapping_keeps_fakeip_restored_domain_and_forwards_option
         config.routing(),
         backend.scoped(Instant::now() + Duration::from_secs(5), &CancellationToken::new()),
         FirstAddress,
-        platform,
-        Duration::from_millis(5),
+        &platform,
     )
     .unwrap();
     let routes = Arc::new(routes.with_fake_ip_registry(Some(Arc::clone(fake_reg))));
@@ -553,8 +551,7 @@ fn source_rewritten_propagates_to_ingress_context_and_suppresses_local_process_m
         config.routing(),
         backend.scoped(Instant::now() + Duration::from_secs(5), &CancellationToken::new()),
         FirstAddress,
-        platform,
-        Duration::from_millis(5),
+        &platform,
     )
     .unwrap();
     let routes = Arc::new(routes);
@@ -704,8 +701,7 @@ fn local_ip_local_port_and_time_window_ntp_wiring() {
         plan.routing(),
         backend.scoped(Instant::now() + Duration::from_secs(5), &CancellationToken::new()),
         FirstAddress,
-        platform.clone(),
-        Duration::from_millis(5),
+        &platform,
     )
     .unwrap();
     let routes = Arc::new(routes);
@@ -909,8 +905,7 @@ fn reverse_mapping_plan_scoped_isolates_inbound_user_and_netns() {
         config.routing(),
         backend.scoped(Instant::now() + Duration::from_secs(5), &CancellationToken::new()),
         FirstAddress,
-        platform,
-        Duration::from_millis(5),
+        &platform,
     )
     .unwrap();
     let planner = NativeRoutePlanner::new(routes, backend, auth, false);
@@ -1162,8 +1157,7 @@ fn routing_inbound_semantics_http_attrs_unknown_target_audit_and_reject_drop() {
         plan.routing(),
         backend.scoped(Instant::now() + Duration::from_secs(5), &CancellationToken::new()),
         FirstAddress,
-        platform.clone(),
-        Duration::from_millis(5),
+        &platform,
     )
     .unwrap();
     let routes = Arc::new(routes.with_event_bus(Some(Arc::clone(&event_bus))));
@@ -1477,8 +1471,7 @@ fn proxy_netns_dns_hijack_and_routing_capture_domain_keys_match_and_isolate() {
         config.routing(),
         backend.scoped(Instant::now() + Duration::from_secs(5), &CancellationToken::new()),
         FirstAddress,
-        platform,
-        Duration::from_millis(5),
+        &platform,
     )
     .unwrap();
     let planner = NativeRoutePlanner::new(routes, backend, auth, false);
@@ -1705,8 +1698,7 @@ fn non_icmp_reject_reply_and_icmp_hijack_dns_emit_rejected_access_log_and_audit_
         cfg.routing(),
         backend.scoped(Instant::now() + Duration::from_secs(5), &CancellationToken::new()),
         FirstAddress,
-        platform,
-        Duration::from_millis(5),
+        &platform,
     )
     .unwrap();
     let routes = routes

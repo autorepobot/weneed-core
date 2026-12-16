@@ -39,13 +39,12 @@ use weneed_routing_core::{Host, Network};
 
 use super::obfs::ObfsUdpSocket;
 use super::protocol::{
-    AUTH_RESPONSE_STATUS, CLOSE_ERR_CODE_OK, DEFAULT_MAX_DATAGRAM_FRAME_SIZE, HEADER_AUTH,
-    HEADER_CC_RX, HEADER_PADDING, HEADER_UDP, UdpDatagramFrame, UdpDefragmenter,
-    encode_fragmented_udp, encode_tcp_request, format_destination, parse_cc_rx_header,
+    AUTH_RESPONSE_STATUS, CLOSE_ERR_CODE_OK, HEADER_AUTH, HEADER_CC_RX, HEADER_PADDING, HEADER_UDP,
+    UdpDatagramFrame, UdpDefragmenter, encode_tcp_request, format_destination, parse_cc_rx_header,
     random_padding_ascii, read_tcp_response,
 };
 #[cfg(feature = "tun-tcp")]
-use super::protocol::parse_destination;
+use super::protocol::{DEFAULT_MAX_DATAGRAM_FRAME_SIZE, encode_fragmented_udp, parse_destination};
 use crate::ech_client::PreparedClientEch;
 use crate::live_reload::GenerationClientSessionStore;
 use crate::native_socks_transport::{
@@ -73,7 +72,7 @@ use crate::vless_raw_state::{
     RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind,
     VlessRawPhase as Phase,
 };
-use crate::{CoreVlessClientConfig, PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
+use crate::{PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -250,57 +249,27 @@ pub struct Hysteria2OutboundEndpoint {
 }
 
 impl Hysteria2OutboundEndpoint {
-    /// Prepares a Hysteria 2 outbound endpoint without extra dial options.
+    /// Prepares the endpoint with the caller's dial plan and QUIC resource limits.
     ///
     /// # Errors
     /// Returns [`VlessRawPrepareError`] if TLS or ECH client configuration fails.
     #[allow(
-        clippy::too_many_arguments,
-        reason = "Public convenience constructor mirrors prepare_with_dial parameters"
+        clippy::too_many_lines,
+        reason = "Prepare TLS, ECH, per-generation resource limits, and live client certificate updates together"
     )]
     pub fn prepare(
         plan: &NativeHysteria2OutboundPlan,
-        platform: PlatformNetwork,
-        client: Option<&CoreVlessClientConfig>,
-        counters: Arc<RawCounters>,
-        resolution_backend: Option<crate::server_resolution::ServerResolutionBackend>,
-        selector: Arc<dyn AddressSelector>,
-        general_quic: NativeQuicGeneralPlan,
-        quic_limits: GeneralQuicLimits,
+        context: crate::quic_endpoint::QuicEndpointPrepareContext<'_>,
     ) -> Result<Self, VlessRawPrepareError> {
-        Self::prepare_with_dial(
-            plan,
-            None,
+        let crate::quic_endpoint::QuicEndpointPrepareContext {
+            dial_options,
             platform,
-            client,
             counters,
             resolution_backend,
             selector,
             general_quic,
             quic_limits,
-        )
-    }
-
-    /// Prepares a Hysteria 2 outbound endpoint with optional dial and detour options.
-    ///
-    /// # Errors
-    /// Returns [`VlessRawPrepareError`] if TLS or ECH client configuration fails.
-    #[allow(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "Public endpoint preparation signature mirrors runtime outbound dependencies and wires live mTLS rotation"
-    )]
-    pub fn prepare_with_dial(
-        plan: &NativeHysteria2OutboundPlan,
-        dial_options: Option<&weneed_config_adapter::OutboundDialOptions>,
-        platform: PlatformNetwork,
-        _client: Option<&CoreVlessClientConfig>,
-        counters: Arc<RawCounters>,
-        resolution_backend: Option<crate::server_resolution::ServerResolutionBackend>,
-        selector: Arc<dyn AddressSelector>,
-        general_quic: NativeQuicGeneralPlan,
-        quic_limits: GeneralQuicLimits,
-    ) -> Result<Self, VlessRawPrepareError> {
+        } = context;
         let base_tls_config = build_remote_tls_client_config(
             Some(plan.tls()),
             &RemoteTlsClientOptions {
@@ -2463,13 +2432,15 @@ mod tests {
         }));
         let ep = Hysteria2OutboundEndpoint::prepare(
             &plan,
-            PlatformNetwork::default(),
-            None,
-            Arc::new(RawCounters::default()),
-            None,
-            Arc::new(weneed_routing_core::FirstAddress),
-            NativeQuicGeneralPlan::default(),
-            GeneralQuicLimits::default(),
+            crate::quic_endpoint::QuicEndpointPrepareContext {
+                dial_options: None,
+                platform: PlatformNetwork::default(),
+                counters: Arc::new(RawCounters::default()),
+                resolution_backend: None,
+                selector: Arc::new(weneed_routing_core::FirstAddress),
+                general_quic: NativeQuicGeneralPlan::default(),
+                quic_limits: GeneralQuicLimits::default(),
+            },
         )
         .unwrap();
 
@@ -2507,13 +2478,15 @@ mod tests {
         }));
         let ep = Hysteria2OutboundEndpoint::prepare(
             &plan_no_tickets,
-            PlatformNetwork::default(),
-            None,
-            Arc::new(RawCounters::default()),
-            None,
-            Arc::new(weneed_routing_core::FirstAddress),
-            NativeQuicGeneralPlan::default(),
-            GeneralQuicLimits::default(),
+            crate::quic_endpoint::QuicEndpointPrepareContext {
+                dial_options: None,
+                platform: PlatformNetwork::default(),
+                counters: Arc::new(RawCounters::default()),
+                resolution_backend: None,
+                selector: Arc::new(weneed_routing_core::FirstAddress),
+                general_quic: NativeQuicGeneralPlan::default(),
+                quic_limits: GeneralQuicLimits::default(),
+            },
         )
         .unwrap();
         assert!(!ep.inner.plan.session_tickets());
@@ -2650,13 +2623,15 @@ mod tests {
         }));
         let ep = Hysteria2OutboundEndpoint::prepare(
             &plan,
-            PlatformNetwork::default(),
-            None,
-            Arc::new(RawCounters::default()),
-            None,
-            Arc::new(weneed_routing_core::FirstAddress),
-            NativeQuicGeneralPlan::default(),
-            GeneralQuicLimits::default(),
+            crate::quic_endpoint::QuicEndpointPrepareContext {
+                dial_options: None,
+                platform: PlatformNetwork::default(),
+                counters: Arc::new(RawCounters::default()),
+                resolution_backend: None,
+                selector: Arc::new(weneed_routing_core::FirstAddress),
+                general_quic: NativeQuicGeneralPlan::default(),
+                quic_limits: GeneralQuicLimits::default(),
+            },
         )
         .unwrap();
 

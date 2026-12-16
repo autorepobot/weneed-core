@@ -5,27 +5,28 @@
 use std::collections::{BTreeMap, HashMap};
 #[cfg(test)]
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+#[cfg(test)]
+use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
 #[cfg(test)]
 use std::time::Instant;
 
 use weneed_config_adapter::{
-    AddressPlan, CoreConfigPlan, DirectDialSources, OutboundProtocolPlan, SendThroughAddressPlan,
-    StreamNetwork, StreamSecurityPlan, UdpAssociationMode, VlessFlow, VlessOutboundEncryptionPlan,
-    VmessSecurity,
+    CoreConfigPlan, DirectDialSources, OutboundProtocolPlan, UdpAssociationMode,
 };
-use weneed_config_adapter::{ShadowsocksUdpEncoding, SocksUdpEncoding};
 #[cfg(test)]
 use weneed_protocols::udp_hooks::TunIcmpEchoRequest;
 #[cfg(test)]
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{AddressSelector, DomainName, EgressFilter};
+use weneed_routing_core::EgressFilter;
 #[cfg(test)]
 use weneed_routing_core::{Destination, Host, Network, Resolver};
+#[cfg(test)]
 use weneed_vless_session::Account;
 #[cfg(test)]
 use weneed_vless_wire::{Command, HeaderAddons};
+#[cfg(test)]
 use weneed_vmess_wire::Security as VmessWireSecurity;
 #[cfg(test)]
 use weneed_vmess_wire::{
@@ -38,10 +39,8 @@ use crate::NetworkAuthority;
 use crate::connection_budget::{StreamBudget, StreamPermit};
 use crate::routing_resolution::NativeRoutePlanner;
 use crate::server_resolution::ServerResolutionBackend;
-use crate::trojan_raw_native::TrojanEndpoint;
 #[cfg(test)]
 use crate::vless_raw_io::RawIo;
-use crate::ws_resolution::ScopedServerResolver;
 use crate::{PlatformNetwork, PlatformNetworkError, TcpDispatchError};
 
 #[cfg(test)]
@@ -50,116 +49,8 @@ pub(crate) use weneed_protocols::udp_hooks::{
     TunUdpConnection, TunUdpDispatcher, TunUdpError, TunUdpOpen, TunUdpReader, TunUdpWriter,
 };
 
-pub(super) enum VmessServer {
-    Literal(SocketAddr),
-    Scoped(Box<ScopedServerResolver>),
-}
-
-pub(super) enum Endpoint {
-    Direct,
-    Blackhole,
-    Raw {
-        server: SocketAddr,
-        source: Option<IpAddr>,
-        account: Arc<Account>,
-    },
-    #[cfg(feature = "transport-httpupgrade")]
-    HttpUpgrade {
-        endpoint: Box<crate::vless_raw_native::RawEndpoint>,
-        account: Arc<Account>,
-    },
-    #[cfg(feature = "transport-legacy-http")]
-    LegacyHttp {
-        carrier: Box<crate::vless_raw_native::RawEndpoint>,
-        account: Arc<Account>,
-    },
-    #[cfg(any(feature = "transport-mkcp", feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    VlessStream {
-        endpoint: Box<crate::vless_raw_native::RawEndpoint>,
-        account: Arc<Account>,
-    },
-    Trojan(Box<TrojanEndpoint>),
-    NativeTrojan {
-        endpoint: Box<crate::vless_raw_native::RawEndpoint>,
-        tag: Box<str>,
-    },
-    NativeShadowsocks {
-        endpoint: Box<crate::vless_raw_native::RawEndpoint>,
-    },
-    Vmess {
-        server: VmessServer,
-        source: Option<IpAddr>,
-        uuid: [u8; 16],
-        security: VmessWireSecurity,
-    },
-    Socks(Box<crate::proxy_outbound::SocksOutboundEndpoint>),
-    #[cfg(feature = "transport-anytls")]
-    AnyTls(Box<crate::anytls_native::AnyTlsEndpoint>),
-    #[cfg(feature = "transport-hysteria2")]
-    Hysteria2(Box<crate::hysteria2::Hysteria2OutboundEndpoint>),
-    #[cfg(feature = "transport-tuic")]
-    Tuic(Box<crate::tuic::TuicOutboundEndpoint>),
-    VlessReverse(crate::vless_reverse::PortalOutboundEndpoint),
-    VlessMux(Arc<crate::outbound_mux_pool::OutboundMuxPool>),
-    NativeVmess {
-        endpoint: Box<crate::vless_raw_native::RawEndpoint>,
-        packet_addr: bool,
-    },
-    NativeVless {
-        endpoint: Box<crate::vless_raw_native::RawEndpoint>,
-        packet_addr: bool,
-    },
-    Wireguard(Arc<crate::wireguard::WireguardEndpointRuntime>),
-    Unsupported,
-}
-
-impl Endpoint {
-    /// Eligibility after preparation. The request's association policy can still
-    /// require a private target even for a capable transport.
-    fn multi_target_candidate(&self, protocol: &OutboundProtocolPlan) -> bool {
-        match (self, protocol) {
-            (Endpoint::Trojan(_), _) => true,
-            (Endpoint::NativeTrojan { .. }, _) => true,
-            (Endpoint::NativeShadowsocks { .. }, OutboundProtocolPlan::Shadowsocks(ss)) => {
-                matches!(
-                    ss.udp_encoding(),
-                    ShadowsocksUdpEncoding::Native
-                        | ShadowsocksUdpEncoding::SingUotV1
-                        | ShadowsocksUdpEncoding::SingUotV2
-                )
-            }
-            (Endpoint::Socks(_), OutboundProtocolPlan::Socks(socks)) => matches!(
-                socks.udp_encoding(),
-                None | Some(
-                    SocksUdpEncoding::Native
-                        | SocksUdpEncoding::SingUotV1
-                        | SocksUdpEncoding::SingUotV2
-                )
-            ),
-            #[cfg(feature = "transport-anytls")]
-            (Endpoint::AnyTls(_), OutboundProtocolPlan::AnyTls(_)) => true,
-            #[cfg(feature = "transport-hysteria2")]
-            (Endpoint::Hysteria2(_), OutboundProtocolPlan::Hysteria2(_)) => true,
-            #[cfg(feature = "transport-tuic")]
-            (Endpoint::Tuic(_), OutboundProtocolPlan::Tuic(_)) => true,
-            (Endpoint::VlessMux(_), _) => true,
-            (
-                Endpoint::NativeVless {
-                    packet_addr: true, ..
-                },
-                _,
-            ) => true,
-            (
-                Endpoint::NativeVmess {
-                    packet_addr: true, ..
-                },
-                _,
-            ) => true,
-            (Endpoint::Wireguard(_), OutboundProtocolPlan::Wireguard(_)) => true,
-            _ => false,
-        }
-    }
-}
+mod endpoint;
+use endpoint::Endpoint;
 
 type ServerGroupCancelCache = Mutex<
     HashMap<
@@ -209,17 +100,26 @@ pub(crate) struct Dispatcher<R, S> {
     inbound_capture_domains: HashMap<Box<str>, Box<str>>,
     streams: StreamBudget,
     log_runtime: Arc<crate::LogRuntime>,
-    ntp_clock: Option<Arc<crate::ntp_sync::NtpClock>>,
     config_outbounds_key: usize,
     outbound_groups: Mutex<Option<Weak<crate::OutboundGroupRegistry>>>,
     recent_server_group_cancels: ServerGroupCancelCache,
-    is_native: bool,
     connection_policy: Arc<weneed_config_adapter::NativeConnectionPolicyPlan>,
     inbound_policies: HashMap<Box<str>, Box<str>>,
     inbound_explicit_udp_timeout: HashMap<Box<str>, u64>,
     outbound_policies: Box<[Option<Box<str>>]>,
 }
 impl<R, S> Dispatcher<R, S> {
+    // All UDP admission paths use this projection, including full-cone and
+    // server associations that can be created before the first socket opens.
+    fn udp_endpoint(&self, index: usize) -> Result<&Endpoint, TunUdpError> {
+        match self.endpoints.get(index) {
+            None | Some(Endpoint::Unsupported | Endpoint::Wireguard { udp_relay: false, .. }) => {
+                Err(TunUdpError::Unsupported)
+            }
+            Some(endpoint) => Ok(endpoint),
+        }
+    }
+
     pub(crate) fn with_stream_budget(mut self, streams: StreamBudget) -> Self {
         self.streams = streams;
         self
@@ -227,14 +127,6 @@ impl<R, S> Dispatcher<R, S> {
 
     pub(crate) fn with_log_runtime(mut self, log_runtime: Arc<crate::LogRuntime>) -> Self {
         self.log_runtime = log_runtime;
-        self
-    }
-
-    pub(crate) fn with_ntp_clock(
-        mut self,
-        ntp_clock: Option<Arc<crate::ntp_sync::NtpClock>>,
-    ) -> Self {
-        self.ntp_clock = ntp_clock;
         self
     }
 
@@ -359,358 +251,18 @@ impl<R, S> Dispatcher<R, S> {
             .unwrap_or(&self.platform)
     }
 
-    #[cfg(feature = "transport-legacy-http")]
-    pub(crate) fn with_legacy_http_endpoints(
-        mut self,
-        config: &CoreConfigPlan,
-        endpoints: &BTreeMap<usize, crate::raw_native::RawNativeEndpoint>,
-    ) -> Self {
-        for (&index, endpoint) in endpoints {
-            if matches!(
-                self.endpoints.get(index),
-                Some(Endpoint::VlessMux(_) | Endpoint::NativeVless { .. })
-            ) {
-                continue;
-            }
-            let Some(outbound) = config.outbounds().get(index) else {
-                continue;
-            };
-            if outbound
-                .stream()
-                .is_some_and(|stream| stream.network().is_legacy_http())
-                && let crate::raw_native::RawNativeEndpoint::Vless(carrier) = endpoint
-                && let OutboundProtocolPlan::Vless(vless) = outbound.protocol()
-                && let Some(slot) = self.endpoints.get_mut(index)
-            {
-                *slot = Endpoint::LegacyHttp {
-                    carrier: carrier.clone(),
-                    account: Arc::new(Account::new(
-                        vless.user().id(),
-                        vless.user().email().to_owned(),
-                        vless.user().level(),
-                        String::new(),
-                    )),
-                };
-            }
-        }
-        self
-    }
-
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one configuration pass selects each protocol endpoint without physical IO"
-    )]
     pub(crate) fn new(
         routes: NativeRoutePlanner<R, S>,
         config: &CoreConfigPlan,
         platform: PlatformNetwork,
-        trojan: &BTreeMap<usize, TrojanEndpoint>,
         native: &BTreeMap<usize, crate::raw_native::RawNativeEndpoint>,
         resolution_backend: Option<&ServerResolutionBackend>,
-        selector: &Arc<dyn AddressSelector>,
     ) -> Self {
         let endpoints: Vec<Endpoint> = config
             .outbounds()
             .iter()
             .enumerate()
-            .map(|(index, outbound)| match outbound.protocol() {
-                OutboundProtocolPlan::Freedom(_) => Endpoint::Direct,
-                OutboundProtocolPlan::Blackhole => Endpoint::Blackhole,
-                // A relay switch is a configuration constraint. Availability still depends
-                // on the compiled transport and on a prepared endpoint below.
-                plan if !plan.relay_capabilities().udp => Endpoint::Unsupported,
-                OutboundProtocolPlan::Http(_) | OutboundProtocolPlan::Group(_) => {
-                    Endpoint::Unsupported
-                }
-                #[cfg(feature = "transport-anytls")]
-                OutboundProtocolPlan::AnyTls(_) => {
-                    if let Some(crate::raw_native::RawNativeEndpoint::AnyTls(ep)) =
-                        native.get(&index)
-                        && ep.supports_udp()
-                    {
-                        Endpoint::AnyTls(ep.clone())
-                    } else {
-                        Endpoint::Unsupported
-                    }
-                }
-                #[cfg(not(feature = "transport-anytls"))]
-                OutboundProtocolPlan::AnyTls(_) => Endpoint::Unsupported,
-                #[cfg(feature = "transport-hysteria2")]
-                OutboundProtocolPlan::Hysteria2(_) => {
-                    if let Some(crate::raw_native::RawNativeEndpoint::Hysteria2(ep)) =
-                        native.get(&index)
-                        && ep.supports_udp()
-                    {
-                        Endpoint::Hysteria2(ep.clone())
-                    } else {
-                        Endpoint::Unsupported
-                    }
-                }
-                #[cfg(not(feature = "transport-hysteria2"))]
-                OutboundProtocolPlan::Hysteria2(_) => Endpoint::Unsupported,
-                #[cfg(feature = "transport-tuic")]
-                OutboundProtocolPlan::Tuic(_) => {
-                    if let Some(crate::raw_native::RawNativeEndpoint::Tuic(ep)) = native.get(&index)
-                        && ep.supports_udp()
-                    {
-                        Endpoint::Tuic(ep.clone())
-                    } else {
-                        Endpoint::Unsupported
-                    }
-                }
-                #[cfg(not(feature = "transport-tuic"))]
-                OutboundProtocolPlan::Tuic(_) => Endpoint::Unsupported,
-                OutboundProtocolPlan::Socks(_) => {
-                    if let Some(crate::raw_native::RawNativeEndpoint::Socks(ep)) =
-                        native.get(&index)
-                        && ep.supports_udp()
-                    {
-                        Endpoint::Socks(ep.clone())
-                    } else {
-                        Endpoint::Unsupported
-                    }
-                }
-                OutboundProtocolPlan::VlessReverse(_) => {
-                    if let Some(crate::raw_native::RawNativeEndpoint::VlessReverse(ep)) =
-                        native.get(&index)
-                    {
-                        Endpoint::VlessReverse((**ep).clone())
-                    } else {
-                        Endpoint::Unsupported
-                    }
-                }
-                OutboundProtocolPlan::Wireguard(_) => {
-                    if let Some(crate::raw_native::RawNativeEndpoint::Wireguard(ep)) =
-                        native.get(&index)
-                    {
-                        Endpoint::Wireguard(Arc::clone(ep))
-                    } else {
-                        Endpoint::Unsupported
-                    }
-                }
-                OutboundProtocolPlan::Trojan(plan) => {
-                    if let Some(native_trojan) = plan.native() {
-                        if outbound
-                            .mux()
-                            .is_some_and(weneed_config_adapter::SessionMuxPlan::enabled)
-                        {
-                            return Endpoint::Unsupported;
-                        }
-                        if let Some(crate::raw_native::RawNativeEndpoint::Vless(endpoint)) =
-                            native.get(&index)
-                        {
-                            if let Some(pool) = endpoint.udp_mux_pool() {
-                                return crate::protocols_runtime_bridge::downcast_mux_pool(pool)
-                                    .map_or(Endpoint::Unsupported, Endpoint::VlessMux);
-                            }
-                            if native_trojan.flow() == VlessFlow::Vision {
-                                return Endpoint::Unsupported;
-                            }
-                            return Endpoint::NativeTrojan {
-                                endpoint: endpoint.clone(),
-                                tag: outbound.tag().into(),
-                            };
-                        }
-                        Endpoint::Unsupported
-                    } else {
-                        trojan
-                            .get(&index)
-                            .cloned()
-                            .map_or(Endpoint::Unsupported, |ep| Endpoint::Trojan(Box::new(ep)))
-                    }
-                }
-                OutboundProtocolPlan::Shadowsocks(ss) => {
-                    if ss.multiplex().is_some_and(|m| m.enabled && !m.only_tcp) {
-                        return match native.get(&index) {
-                            Some(crate::raw_native::RawNativeEndpoint::Vless(endpoint)) => {
-                                endpoint
-                                    .mux_pool
-                                    .as_ref()
-                                    .and_then(|pool| {
-                                        crate::protocols_runtime_bridge::downcast_mux_pool(
-                                            Arc::clone(pool),
-                                        )
-                                    })
-                                    .map_or(Endpoint::Unsupported, Endpoint::VlessMux)
-                            }
-                            _ => Endpoint::Unsupported,
-                        };
-                    }
-                    match native.get(&index) {
-                        Some(crate::raw_native::RawNativeEndpoint::Vless(endpoint)) => {
-                            Endpoint::NativeShadowsocks {
-                                endpoint: endpoint.clone(),
-                            }
-                        }
-                        _ => Endpoint::Unsupported,
-                    }
-                }
-                OutboundProtocolPlan::Vless(vless) => {
-                    if outbound
-                        .mux()
-                        .is_some_and(weneed_config_adapter::SessionMuxPlan::enabled)
-                    {
-                        return Endpoint::Unsupported;
-                    }
-                    if vless.is_native()
-                        && let Some(crate::raw_native::RawNativeEndpoint::Vless(endpoint)) =
-                            native.get(&index)
-                    {
-                        if vless.multiplex().is_some_and(|m| m.enabled && !m.only_tcp) {
-                            return endpoint
-                                .mux_pool
-                                .as_ref()
-                                .and_then(|pool| {
-                                    crate::protocols_runtime_bridge::downcast_mux_pool(Arc::clone(
-                                        pool,
-                                    ))
-                                })
-                                .map_or(Endpoint::Unsupported, Endpoint::VlessMux);
-                        }
-                        if let Some(pool) = endpoint.udp_mux_pool() {
-                            return crate::protocols_runtime_bridge::downcast_mux_pool(pool)
-                                .map_or(Endpoint::Unsupported, Endpoint::VlessMux);
-                        }
-                        return Endpoint::NativeVless {
-                            endpoint: endpoint.clone(),
-                            packet_addr: vless.udp_encoding()
-                                == weneed_config_adapter::VlessUdpEncoding::PacketAddr,
-                        };
-                    }
-                    if vless.user().flow() != VlessFlow::None
-                        || !matches!(vless.user().encryption(), VlessOutboundEncryptionPlan::None)
-                    {
-                        return Endpoint::Unsupported;
-                    }
-                    let account = Arc::new(Account::new(
-                        vless.user().id(),
-                        vless.user().email().to_owned(),
-                        vless.user().level(),
-                        String::new(),
-                    ));
-                    #[cfg(any(feature = "transport-mkcp", feature = "transport-quic", feature = "transport-xhttp-h3"))]
-                    if outbound.stream().is_some_and(|stream| {
-                        #[cfg(feature = "transport-xhttp-h3")]
-                        if crate::xhttp_h3_outbound::is_h3(stream) {
-                            return true;
-                        }
-                        cfg!(feature = "transport-mkcp") && stream.mkcp().is_some()
-                            || cfg!(feature = "transport-quic") && stream.quic().is_some()
-                    })
-                    {
-                        return match native.get(&index) {
-                            Some(crate::raw_native::RawNativeEndpoint::Vless(endpoint)) => {
-                                Endpoint::VlessStream {
-                                    endpoint: endpoint.clone(),
-                                    account,
-                                }
-                            }
-                            _ => Endpoint::Unsupported,
-                        };
-                    }
-                    #[cfg(feature = "transport-httpupgrade")]
-                    if let Some(crate::raw_native::RawNativeEndpoint::Vless(endpoint)) =
-                        native.get(&index)
-                        && endpoint.http_upgrade_client().is_some()
-                    {
-                        return Endpoint::HttpUpgrade {
-                            endpoint: endpoint.clone(),
-                            account,
-                        };
-                    }
-                    if outbound.stream().is_some_and(|stream| {
-                        stream.network() != StreamNetwork::Tcp
-                            || !matches!(stream.security(), StreamSecurityPlan::None)
-                    }) {
-                        return Endpoint::Unsupported;
-                    }
-                    let AddressPlan::Ip(address @ IpAddr::V4(_)) = vless.address() else {
-                        return Endpoint::Unsupported;
-                    };
-                    let source = match outbound.send_through() {
-                        None => None,
-                        Some(plan) if plan.prefix().is_none() => match plan.address() {
-                            SendThroughAddressPlan::Ip(ip @ IpAddr::V4(_)) => Some(*ip),
-                            _ => return Endpoint::Unsupported,
-                        },
-                        Some(_) => return Endpoint::Unsupported,
-                    };
-                    Endpoint::Raw {
-                        server: SocketAddr::new(*address, vless.port()),
-                        source,
-                        account,
-                    }
-                }
-                OutboundProtocolPlan::Vmess(vmess) => {
-                    if let Some(native_vmess) = vmess.native() {
-                        {
-                            let Some(crate::raw_native::RawNativeEndpoint::Vless(endpoint)) =
-                                native.get(&index)
-                            else {
-                                return Endpoint::Unsupported;
-                            };
-                            if let Some(pool) = endpoint.udp_mux_pool() {
-                                return crate::protocols_runtime_bridge::downcast_mux_pool(pool)
-                                    .map_or(Endpoint::Unsupported, Endpoint::VlessMux);
-                            }
-                            return Endpoint::NativeVmess {
-                                endpoint: endpoint.clone(),
-                                packet_addr: native_vmess.udp_encoding()
-                                    == weneed_config_adapter::VlessUdpEncoding::PacketAddr,
-                            };
-                        }
-                    }
-                    if outbound
-                        .mux()
-                        .is_some_and(weneed_config_adapter::SessionMuxPlan::enabled)
-                        || outbound.stream().is_some_and(|stream| {
-                            stream.network() != StreamNetwork::Tcp
-                                || !matches!(stream.security(), StreamSecurityPlan::None)
-                        })
-                    {
-                        return Endpoint::Unsupported;
-                    }
-                    let server = match vmess.address() {
-                        AddressPlan::Ip(address @ IpAddr::V4(_)) => {
-                            VmessServer::Literal(SocketAddr::new(*address, vmess.port()))
-                        }
-                        AddressPlan::Domain(domain) => {
-                            let Ok(domain) = DomainName::new(domain.clone()) else {
-                                return Endpoint::Unsupported;
-                            };
-                            let Some(backend) = resolution_backend.cloned() else {
-                                return Endpoint::Unsupported;
-                            };
-                            VmessServer::Scoped(Box::new(ScopedServerResolver::new(
-                                domain,
-                                vmess.port(),
-                                backend,
-                                Arc::clone(selector),
-                                platform.network_authority().clone(),
-                            )))
-                        }
-                        AddressPlan::Ip(_) => return Endpoint::Unsupported,
-                    };
-                    let source = match outbound.send_through() {
-                        None => None,
-                        Some(plan) if plan.prefix().is_none() => match plan.address() {
-                            SendThroughAddressPlan::Ip(ip @ IpAddr::V4(_)) => Some(*ip),
-                            _ => return Endpoint::Unsupported,
-                        },
-                        Some(_) => return Endpoint::Unsupported,
-                    };
-                    Endpoint::Vmess {
-                        server,
-                        source,
-                        uuid: vmess.user().id(),
-                        security: match vmess.user().security() {
-                            VmessSecurity::Auto => VmessWireSecurity::Auto,
-                            VmessSecurity::Aes128Gcm => VmessWireSecurity::Aes128Gcm,
-                            VmessSecurity::ChaCha20Poly1305 => VmessWireSecurity::ChaCha20Poly1305,
-                        },
-                    }
-                }
-            })
+            .map(|(index, outbound)| Endpoint::prepare(outbound, native.get(&index)))
             .collect();
         let active_tun_subnets = crate::tcp_outbound::raw::ActiveTunSubnets::from_config(config);
         let egress_filters = config
@@ -736,8 +288,7 @@ impl<R, S> Dispatcher<R, S> {
             .into_boxed_slice();
         let outbound_supports_multi_target_udp = endpoints
             .iter()
-            .zip(config.outbounds().iter())
-            .map(|(endpoint, outbound)| endpoint.multi_target_candidate(outbound.protocol()))
+            .map(Endpoint::multi_target_candidate)
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let outbound_netns = config
@@ -757,7 +308,6 @@ impl<R, S> Dispatcher<R, S> {
                 Some((Box::from(inbound.tag()), dom))
             })
             .collect();
-        let is_native = config.is_native();
         let connection_policy = Arc::new(config.connection_policy().clone());
         let mut inbound_policies: HashMap<Box<str>, Box<str>> = config
             .inbounds()
@@ -803,11 +353,9 @@ impl<R, S> Dispatcher<R, S> {
             inbound_capture_domains,
             streams: StreamBudget::default(),
             log_runtime: crate::LogRuntime::disabled(),
-            ntp_clock: crate::live_reload::current_registry().map(|reg| reg.ntp_clock()),
             config_outbounds_key,
             outbound_groups: Mutex::new(cached_groups.as_ref().map(Arc::downgrade)),
             recent_server_group_cancels: Mutex::new(HashMap::new()),
-            is_native,
             connection_policy,
             inbound_policies,
             inbound_explicit_udp_timeout,
@@ -820,10 +368,12 @@ mod connections;
 mod dispatcher_open;
 mod dispatcher_trait;
 mod io_codecs;
+#[cfg(feature = "transport-ws")]
+mod vmess_ws;
 
 pub(crate) use connections::RuntimeUdpConnection;
 #[cfg(test)]
-use io_codecs::{GatedRawIo, MAX_VMESS_RESPONSE_HEADER, VmessReader, VmessWriter};
+use io_codecs::{MAX_VMESS_RESPONSE_HEADER, VmessReader, VmessWriter};
 pub(crate) use io_codecs::{RuntimeUdpReader, RuntimeUdpWriter};
 
 #[cfg(test)]

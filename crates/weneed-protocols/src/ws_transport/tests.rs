@@ -2910,3 +2910,6 @@ async fn native_ws_oversized_first_write_splits_and_empty_frame_heartbeat_sends_
 
 #[path = "closing_ping_regression_tests.rs"]
 mod closing_ping_regression;
+
+#[path = "buffered_close_tests.rs"]
+mod buffered_close;

@@ -136,38 +136,33 @@ fn vmess_outbound_ciphers_padding_auth_len_and_udp_options() {
     );
     let plan = parse_native_config_json(&cfg).unwrap();
     let OutboundProtocolPlan::Vmess(o0) = plan.outbounds()[0].protocol() else { panic!() };
-    let n0 = o0.native().unwrap();
-    assert_eq!(n0.cipher(), VmessOutboundCipher::Auto);
-    assert!(n0.global_padding());
-    assert_eq!(n0.authenticated_length(), VmessAuthLengthPlan::Off);
-    assert_eq!(n0.udp_encoding(), crate::VlessUdpEncoding::Native);
+    assert_eq!(o0.cipher(), VmessOutboundCipher::Auto);
+    assert!(o0.global_padding());
+    assert_eq!(o0.authenticated_length(), VmessAuthLengthPlan::Off);
+    assert_eq!(o0.udp_encoding(), crate::VlessUdpEncoding::Native);
     assert!(o0.tcp_relay() && o0.udp_relay());
 
     let OutboundProtocolPlan::Vmess(o1) = plan.outbounds()[1].protocol() else { panic!() };
-    let n1 = o1.native().unwrap();
-    assert_eq!(n1.cipher(), VmessOutboundCipher::ChaCha20Poly1305);
-    assert_eq!(n1.authenticated_length(), VmessAuthLengthPlan::Legacy);
-    assert!(n1.xudp_mux().is_some_and(|m| m.enabled));
+    assert_eq!(o1.cipher(), VmessOutboundCipher::ChaCha20Poly1305);
+    assert_eq!(o1.authenticated_length(), VmessAuthLengthPlan::Legacy);
+    assert!(o1.xudp_mux().is_some_and(|m| m.enabled));
     assert!(plan.warnings().iter().any(|w| {
         w.path == "$.outbound[1].settings.authenticatedLength"
             && w.message.contains("Option = 0x10")
     }));
 
     let OutboundProtocolPlan::Vmess(o2) = plan.outbounds()[2].protocol() else { panic!() };
-    let n2 = o2.native().unwrap();
-    assert_eq!(n2.authenticated_length(), VmessAuthLengthPlan::Strict);
-    assert_eq!(n2.udp_encoding(), crate::VlessUdpEncoding::PacketAddr);
+    assert_eq!(o2.authenticated_length(), VmessAuthLengthPlan::Strict);
+    assert_eq!(o2.udp_encoding(), crate::VlessUdpEncoding::PacketAddr);
 
     let OutboundProtocolPlan::Vmess(o3) = plan.outbounds()[3].protocol() else { panic!() };
-    let n3 = o3.native().unwrap();
-    assert_eq!(n3.cipher(), VmessOutboundCipher::Zero);
-    assert!(!n3.global_padding());
+    assert_eq!(o3.cipher(), VmessOutboundCipher::Zero);
+    assert!(!o3.global_padding());
     assert!(!o3.udp_relay());
 
     let OutboundProtocolPlan::Vmess(o4) = plan.outbounds()[4].protocol() else { panic!() };
-    let n4 = o4.native().unwrap();
     assert_eq!(
-        n4.multiplex().unwrap().protocol,
+        o4.multiplex().expect("multiplex settings").protocol,
         crate::NativeMultiplexProtocol::MuxCool
     );
 
@@ -257,7 +252,7 @@ fn vmess_public_exposure_warnings_unix_and_live_user() {
         parse_native_config_json_for_platform(&unix_cfg, None, TunHostPlatform::Linux).unwrap();
     assert_eq!(linux.inbounds()[0].vmess().unwrap().unix_listen(), Some(("/tmp/vmess.sock", None)));
     let OutboundProtocolPlan::Vmess(vm_out) = linux.outbounds()[0].protocol() else { panic!() };
-    assert_eq!(vm_out.unix_path(), Some("/tmp/vmess.sock"));
+    assert_eq!(vm_out.endpoint().unix_path(), Some("/tmp/vmess.sock"));
     assert!(
         parse_native_config_json_for_platform(&unix_cfg, None, TunHostPlatform::Windows)
             .is_err()

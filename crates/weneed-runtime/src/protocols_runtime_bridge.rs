@@ -119,6 +119,13 @@ impl ExternalUploadReady for ProxyUploadReady {
         Self::network_lease_id(self)
     }
 
+    fn transfer<'a>(
+        &'a mut self,
+        operation: weneed_protocols::socks_raw_async_session::StreamOperation<'a>,
+    ) -> NativeFuture<'a, io::Result<usize>> {
+        Box::pin(operation.execute(&mut self.reader, &mut self.writer))
+    }
+
     fn into_split_boxed(self: Box<Self>) -> (BoxedNativeRead, BoxedNativeWrite) {
         let ready = *self;
         (
@@ -139,6 +146,13 @@ impl ExternalUploadReady for ProxyUploadReady {
 impl ExternalUploadReady for MuxUploadReady {
     fn session_id(&self) -> Option<&str> {
         self.writer.session_id()
+    }
+
+    fn transfer<'a>(
+        &'a mut self,
+        operation: weneed_protocols::socks_raw_async_session::StreamOperation<'a>,
+    ) -> NativeFuture<'a, io::Result<usize>> {
+        Box::pin(operation.execute(&mut self.reader, &mut self.writer))
     }
 
     fn into_split_boxed(self: Box<Self>) -> (BoxedNativeRead, BoxedNativeWrite) {

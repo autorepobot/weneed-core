@@ -3,7 +3,6 @@
 
 //! HTTP/1.1 handshake for a VLESS byte stream.
 
-use std::fmt::Write as _;
 use std::io;
 
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
@@ -17,7 +16,7 @@ pub use crate::http_authority::host_matches_authority;
 use crate::prefixed_io::PrefixedIo;
 
 const HEADER_LIMIT: usize = 32 * 1024;
-const FIELD_LIMIT: usize = 128;
+const FIELD_LIMIT: usize = 64;
 const SWITCHING: &str =
     "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n";
 
@@ -46,54 +45,43 @@ impl Client {
         } else {
             ""
         };
-        let _ = write!(request, "GET {path}{path_suffix}");
+        request.push_str("GET ");
+        request.push_str(path);
+        request.push_str(path_suffix);
         if let Some(query) = query {
-            let _ = write!(request, "?{query}");
+            request.push('?');
+            request.push_str(query);
         }
-        let _ = write!(
-            request,
-            " HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
-            self.host,
-        );
+        request.push_str(" HTTP/1.1\r\nHost: ");
+        request.push_str(&self.host);
+        request.push_str("\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n");
         if let Some(HttpUpgradeEarlyDataPlacement::Header(name)) = placement {
-            let _ = write!(request, "{name}: {encoded}\r\n");
+            append_header(&mut request, name, &encoded);
         }
-        append_outbound_headers(&mut request, &self.plan);
-        if self.plan.is_native() {
-            if request.len() > HEADER_LIMIT {
-                return Err(invalid("HTTPUpgrade request exceeds 32 KiB"));
-            }
-            Head::parse(request.as_bytes(), 64, true)?;
+        for (name, value) in self.plan.ordered_headers() {
+            append_header(&mut request, name, value);
         }
+        request.push_str("\r\n");
+        if request.len() > HEADER_LIMIT {
+            return Err(invalid("HTTPUpgrade request exceeds 32 KiB"));
+        }
+        Head::parse(request.as_bytes())?;
         io.write_all(request.as_bytes()).await?;
-        let sent = if self.plan.is_native() {
-            if self.plan.early_data().is_none() && self.plan.pipelined_early_data_max() > 0 {
-                let n = initial.len().min(self.plan.pipelined_early_data_max());
-                if let Some(prefix) = initial.get(..n)
-                    && !prefix.is_empty()
-                {
-                    io.write_all(prefix).await?;
-                }
-                n
-            } else {
-                carried
+        let sent = if self.plan.early_data().is_none() && self.plan.pipelined_early_data_max() > 0 {
+            let n = initial.len().min(self.plan.pipelined_early_data_max());
+            if let Some(prefix) = initial.get(..n)
+                && !prefix.is_empty()
+            {
+                io.write_all(prefix).await?;
             }
-        } else if self.plan.fast_open() {
-            if let Some(rest) = initial.get(carried..) {
-                io.write_all(rest).await?;
-            }
-            initial.len()
+            n
         } else {
             carried
         };
         io.flush().await?;
 
         let (header, prefix) = read_head(io).await?;
-        let header = Head::parse(
-            &header,
-            if self.plan.is_native() { 64 } else { FIELD_LIMIT },
-            self.plan.is_native(),
-        )?;
+        let header = Head::parse(&header)?;
         let mut status = header.start.splitn(3, ' ');
         if status.next() != Some("HTTP/1.1") || status.next() != Some("101") {
             return Err(invalid("HTTPUpgrade peer did not return HTTP/1.1 101"));
@@ -125,15 +113,16 @@ pub async fn accept_with_xff<IO: AsyncRead + AsyncWrite + Unpin>(
         Ok((early, accept_key, xff_headers)) => {
             let mut response = SWITCHING.to_owned();
             if let Some(accept_key) = accept_key {
-                let _ = write!(response, "Sec-WebSocket-Accept: {accept_key}\r\n");
+                append_header(&mut response, "Sec-WebSocket-Accept", &accept_key);
             }
-            append_inbound_response_headers(&mut response, plan);
-            if plan.is_native() {
-                if response.len() > HEADER_LIMIT {
-                    return Err(invalid("HTTPUpgrade response exceeds 32 KiB"));
-                }
-                Head::parse(response.as_bytes(), 64, true)?;
+            for (name, value) in plan.response_headers() {
+                append_header(&mut response, name, value);
             }
+            response.push_str("\r\n");
+            if response.len() > HEADER_LIMIT {
+                return Err(invalid("HTTPUpgrade response exceeds 32 KiB"));
+            }
+            Head::parse(response.as_bytes())?;
             io.write_all(response.as_bytes()).await?;
             io.flush().await?;
             let prefix = if early.is_empty() {
@@ -179,11 +168,7 @@ fn validate_request(
     input: &[u8],
     plan: &HttpUpgradePlan,
 ) -> io::Result<(Vec<u8>, Option<String>, Vec<String>)> {
-    let header = Head::parse(
-        input,
-        if plan.is_native() { 64 } else { FIELD_LIMIT },
-        plan.is_native(),
-    )?;
+    let header = Head::parse(input)?;
     let mut line = header.start.split(' ');
     let method = line.next();
     let target = line.next().unwrap_or("");
@@ -206,24 +191,18 @@ fn validate_request(
     if crate::http_authority::parse_host_authority(host).is_none() {
         return Err(invalid("HTTPUpgrade Host mismatch"));
     }
-    let host_ok = if plan.is_native() {
-        if plan.hosts().is_empty() {
-            plan.host()
-                .is_none_or(|expected| host_matches_authority(expected, host))
-        } else {
-            plan.hosts()
-                .iter()
-                .any(|allowed| host_matches_authority(allowed, host))
-        }
-    } else {
+    let host_ok = if plan.hosts().is_empty() {
         plan.host()
-            .is_none_or(|expected| expected.eq_ignore_ascii_case(host))
+            .is_none_or(|expected| host_matches_authority(expected, host))
+    } else {
+        plan.hosts()
+            .iter()
+            .any(|allowed| host_matches_authority(allowed, host))
     };
     if !host_ok {
         return Err(invalid("HTTPUpgrade Host mismatch"));
     }
-    if plan.is_native()
-        && !plan.request_headers().is_empty()
+    if !plan.request_headers().is_empty()
         && !plan.request_headers().iter().all(|(req_name, allowed)| {
             header
                 .values(req_name)
@@ -311,29 +290,10 @@ fn websocket_accept(key: &str) -> io::Result<String> {
     ))
 }
 
-fn append_outbound_headers(output: &mut String, plan: &HttpUpgradePlan) {
-    if plan.is_native() {
-        for (name, value) in plan.ordered_headers() {
-            let _ = write!(output, "{name}: {value}\r\n");
-        }
-    } else {
-        for (name, value) in plan.headers() {
-            let _ = write!(output, "{name}: {value}\r\n");
-        }
-    }
-    output.push_str("\r\n");
-}
-
-fn append_inbound_response_headers(output: &mut String, plan: &HttpUpgradePlan) {
-    if plan.is_native() {
-        for (name, value) in plan.response_headers() {
-            let _ = write!(output, "{name}: {value}\r\n");
-        }
-    } else {
-        for (name, value) in plan.headers() {
-            let _ = write!(output, "{name}: {value}\r\n");
-        }
-    }
+fn append_header(output: &mut String, name: &str, value: &str) {
+    output.push_str(name);
+    output.push_str(": ");
+    output.push_str(value);
     output.push_str("\r\n");
 }
 
@@ -380,26 +340,26 @@ struct Head<'a> {
 }
 
 impl<'a> Head<'a> {
-    fn parse(input: &'a [u8], max_fields: usize, strict_line_8192: bool) -> io::Result<Self> {
+    fn parse(input: &'a [u8]) -> io::Result<Self> {
         let input =
             std::str::from_utf8(input).map_err(|_| invalid("invalid HTTPUpgrade header"))?;
         let mut lines = input.split("\r\n");
         let start = lines.next().unwrap_or_default();
         if start.is_empty()
-            || (strict_line_8192 && start.len() + 2 > 8192)
+            || start.len() + 2 > 8192
             || !start.bytes().all(|b| (0x20..=0x7e).contains(&b))
         {
             return Err(invalid("invalid HTTPUpgrade start line"));
         }
         let mut fields = Vec::new();
         for line in lines.take_while(|line| !line.is_empty()) {
-            if strict_line_8192 && line.len() + 2 > 8192 {
+            if line.len() + 2 > 8192 {
                 return Err(invalid("HTTPUpgrade header line exceeds 8192 bytes"));
             }
             let (name, value) = line
                 .split_once(':')
                 .ok_or_else(|| invalid("invalid HTTPUpgrade field"))?;
-            if fields.len() >= max_fields
+            if fields.len() >= FIELD_LIMIT
                 || http::HeaderName::from_bytes(name.as_bytes()).is_err()
                 || !value
                     .bytes()

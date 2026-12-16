@@ -45,6 +45,14 @@ impl RawEndpoint {
         }
     }
 
+    pub(super) fn record_failure(
+        &self,
+        facts: &RawSessionFacts,
+        failure: VlessRawFailure,
+    ) -> VlessRawFailure {
+        record_protocol_failure(facts, failure, self.protocol_label())
+    }
+
     /// Opens an outbound TCP stream session using the default resolver scope.
     ///
     /// # Errors
@@ -81,13 +89,7 @@ impl RawEndpoint {
         let err_facts = Arc::clone(&facts);
         let ready = Box::pin(async move {
         if !self.allows_tcp_relay() {
-            if self.is_trojan() || self.is_shadowsocks() {
-                return Err(facts.fail(VlessRawFailure::new(Phase::Connect, Kind::Internal)));
-            }
-            return Err(facts.fail(VlessRawFailure::new(
-                Phase::RequestHeader,
-                Kind::MalformedVmess,
-            )));
+            return Err(VlessRawFailure::new(Phase::Connect, Kind::RelayDisabled));
         }
         if let Some(pool) = &self.mux_pool {
             return Box::pin(pool.open_tcp(target, deadline, cancel, expected_scope)).await;
@@ -218,20 +220,18 @@ impl RawEndpoint {
         }
         if let Some(ss) = self.shadowsocks_native() {
             #[cfg(feature = "transport-ws")]
-            let (mut io, admission, maintenance) = self
+            let (io, admission, maintenance) = self
                 .establish_raw_carrier(deadline, cancel, &facts, expected_scope)
                 .await?;
-            #[cfg(all(not(feature = "transport-ws"), feature = "transport-httpupgrade"))]
-            let (mut io, admission) = self
-                .establish_raw_carrier(deadline, cancel, &facts, expected_scope)
-                .await?;
-            #[cfg(all(not(feature = "transport-ws"), not(feature = "transport-httpupgrade")))]
+            #[cfg(not(feature = "transport-ws"))]
             let (io, admission) = self
                 .establish_raw_carrier(deadline, cancel, &facts, expected_scope)
                 .await?;
             #[cfg(feature = "transport-ws")]
             let establishment_maintenance = maintenance.clone();
             let establish = async move {
+                #[cfg(feature = "transport-httpupgrade")]
+                let mut io = io;
                 #[cfg(feature = "transport-httpupgrade")]
                 if self.http_upgrade.is_some() {
                     let upgrade = self.upgrade_http(&mut io, &[], &facts);

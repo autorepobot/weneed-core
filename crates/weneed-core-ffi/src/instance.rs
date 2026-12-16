@@ -20,7 +20,7 @@ use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, 
 use weneed_runtime::tun_core::{PreparedTunCore, TunCoreReport, TunTcpConfig};
 use weneed_runtime::{
     AsyncRawSocksSessionTermination, AsyncSocksSessionError, ConfiguredCoreInstanceBuilder,
-    CoreControl, CoreHostPolicy, CoreInstanceBuilder, CoreLifecycleState, CoreRunReport,
+    CoreControl, CoreHostPolicy, CoreLifecycleState, CoreRunReport,
     CoreVlessClientConfig, NetworkAdmissionError, NetworkAuthority, NetworkPath,
     NetworkSourceSnapshot, PathId, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkError,
     PlatformNetworkPurpose, PlatformNetworkReport, PlatformPolicyError, PlatformSocketDescriptor,
@@ -335,24 +335,21 @@ impl Instance {
         if packets || !config.endpoints().is_empty() {
             coverage = coverage.with(PlatformNetworkPurpose::FreedomUdp);
         }
-        if config.is_native() {
-            coverage = coverage
-                .with(PlatformNetworkPurpose::DnsTcp)
-                .with(PlatformNetworkPurpose::DnsClassicUdp)
-                .with(PlatformNetworkPurpose::DohTcp)
-                .with(PlatformNetworkPurpose::DnsQuicUdp)
-                .with(PlatformNetworkPurpose::RealityTcp)
-                .with(PlatformNetworkPurpose::AnyTlsTcp)
-                .with(PlatformNetworkPurpose::Hysteria2Udp)
-                .with(PlatformNetworkPurpose::TuicUdp)
-                .with(PlatformNetworkPurpose::VlessMkcpUdp)
-                .with(PlatformNetworkPurpose::VlessQuicUdp)
-                .with(PlatformNetworkPurpose::VlessRawTcp)
-                .with(PlatformNetworkPurpose::TrojanRawTcp)
-                .with(PlatformNetworkPurpose::VmessRawTcp)
-                .with(PlatformNetworkPurpose::ShadowsocksRawTcp);
-        }
         coverage
+            .with(PlatformNetworkPurpose::DnsTcp)
+            .with(PlatformNetworkPurpose::DnsClassicUdp)
+            .with(PlatformNetworkPurpose::DohTcp)
+            .with(PlatformNetworkPurpose::DnsQuicUdp)
+            .with(PlatformNetworkPurpose::RealityTcp)
+            .with(PlatformNetworkPurpose::AnyTlsTcp)
+            .with(PlatformNetworkPurpose::Hysteria2Udp)
+            .with(PlatformNetworkPurpose::TuicUdp)
+            .with(PlatformNetworkPurpose::VlessMkcpUdp)
+            .with(PlatformNetworkPurpose::VlessQuicUdp)
+            .with(PlatformNetworkPurpose::VlessRawTcp)
+            .with(PlatformNetworkPurpose::TrojanRawTcp)
+            .with(PlatformNetworkPurpose::VmessRawTcp)
+            .with(PlatformNetworkPurpose::ShadowsocksRawTcp)
     }
 
     fn resolve_ffi_listener_active_capacity(config: &CoreConfigPlan) -> usize {
@@ -409,11 +406,7 @@ impl Instance {
         let platform = PlatformNetwork::new(Arc::clone(&policy), coverage)
             .with_network_authority(authority.clone());
         let core_policy = Self::build_core_policy(&config)?;
-        let native_client = config
-            .is_native()
-            .then(|| CoreVlessClientConfig::standard(None))
-            .transpose()
-            .map_err(|_| CORE_FAILED)?;
+        let native_client = CoreVlessClientConfig::standard(None).map_err(|_| CORE_FAILED)?;
         let (plan, frontend, authority) = match preparation {
             Preparation::Packets(channel) => {
                 let plan = PreparedTunCore::prepare(
@@ -422,7 +415,7 @@ impl Instance {
                     FirstAddress,
                     platform.clone(),
                     core_policy,
-                    native_client.as_ref(),
+                    Some(&native_client),
                 )
                 .map_err(|_| CORE_FAILED)?;
                 (
@@ -436,21 +429,10 @@ impl Instance {
                     .with_session_record_capacity(session_capacity as usize)
                     .map_err(|_| INVALID_ARGUMENT)?;
                 let socks = !config.inbounds().is_empty();
-                let plan = if let Some(client) = native_client {
-                    ConfiguredCoreInstanceBuilder::new(config, FirstAddress, platform, core_policy)
-                        .with_vless_client(client)
-                        .prepare()
-                } else {
-                    CoreInstanceBuilder::new(
-                        config,
-                        LiteralOnly,
-                        FirstAddress,
-                        platform,
-                        core_policy,
-                    )
+                let plan = ConfiguredCoreInstanceBuilder::new(config, FirstAddress, platform, core_policy)
+                    .with_vless_client(native_client)
                     .prepare()
-                }
-                .map_err(|_| CORE_FAILED)?;
+                    .map_err(|_| CORE_FAILED)?;
                 let control = plan.control();
                 let authority = plan.network_authority();
                 (
@@ -1125,13 +1107,23 @@ mod tests {
     #[test]
     fn compatibility_plans_compile_as_native_for_socks_and_packet_frontends() {
         let socks = compatibility_plan(Some(1080)).expect("socks compatibility plan");
-        assert!(socks.is_native());
+        assert!(
+            socks
+                .dns()
+                .and_then(weneed_config_adapter::DnsPlan::native)
+                .is_some()
+        );
         assert_eq!(socks.inbounds().len(), 1);
         assert!(socks.inbounds()[0].socks().is_some());
         assert!(socks.tun().is_none());
 
         let packets = compatibility_plan(None).expect("packet compatibility plan");
-        assert!(packets.is_native());
+        assert!(
+            packets
+                .dns()
+                .and_then(weneed_config_adapter::DnsPlan::native)
+                .is_some()
+        );
         assert!(packets.inbounds().is_empty());
         assert_eq!(packets.tuns().len(), 1);
         let tun = packets.tun().expect("native tun present");

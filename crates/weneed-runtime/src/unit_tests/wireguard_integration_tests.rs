@@ -886,6 +886,8 @@ fn wg_site_to_site_tcp_udp_and_icmp_forwarding() {
                     "settings": {
                         "privateKey": sk_b,
                         "address": ["10.77.2.1/24"],
+                        "udpRelay": false,
+                        "icmpRelay": true,
                         "peers": [{
                             "publicKey": pk_c,
                             "endpoint": { "address": "127.0.0.1", "port": icmp_target_port },

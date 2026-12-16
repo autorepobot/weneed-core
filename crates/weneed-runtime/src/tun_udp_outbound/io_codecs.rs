@@ -4,133 +4,20 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use weneed_config_adapter::InboundAccessControl;
 use weneed_protocols::udp_hooks::TunUdpError;
 use weneed_routing_core::{EgressDecision, EgressFilter};
-use weneed_vless_session::{OutboundRequestSent, OutboundSession};
 use weneed_vmess_wire::{BodyEncoder, ClientResponse};
 use weneed_vmess_wire::{decode_packet_addr, encode_packet_addr};
 
 #[cfg(feature = "transport-ws")]
 use super::connections::WsMaintAbortGuard;
-use crate::network_causal::NetworkOwnerKind;
 use crate::platform_network::LeasedUdpSocket;
-use crate::vless_raw_io::RawIo;
-use crate::{NetworkAuthority, PathLease};
 
 const MAX_FRAME: usize = 65_535;
-
-/// The existing raw transport owner wakes on invalidation. The authority lock
-/// gates only one nonblocking IO poll and retains valid old-path bindings.
-pub(crate) struct GatedRawIo {
-    pub(super) inner: RawIo,
-    pub(super) authority: NetworkAuthority,
-    pub(super) lease: PathLease,
-    pub(super) establishing: bool,
-    pub(super) scope: Option<crate::ResolverScope>,
-    #[cfg(feature = "transport-httpupgrade")]
-    pub(super) http_upgrade_prefix: bytes::Bytes,
-}
-pub(super) fn raw_gate<T>(
-    authority: &NetworkAuthority,
-    lease: &PathLease,
-    establishing: bool,
-    scope: Option<crate::ResolverScope>,
-    serialize: bool,
-    operation: impl FnOnce() -> T,
-) -> Result<T, crate::NetworkAdmissionError> {
-    let guard = |operation| {
-        if establishing {
-            authority.with_establishment_admission(Some(lease), scope, operation)
-        } else {
-            authority.with_path_lease_admission(lease, operation)
-        }
-    };
-    let result = if serialize {
-        guard(operation)
-    } else {
-        // QUIC locks the connection before checking the lease on real UDP I/O.
-        // Keep that lock order when polling the application stream.
-        let admitted = if establishing {
-            authority.with_establishment_admission(Some(lease), scope, || ())
-        } else {
-            authority.with_path_lease_admission(lease, || ())
-        };
-        admitted.map(|()| operation())
-    };
-    if result.is_err() && lease.is_cancelled() {
-        lease.observe_cancellation(NetworkOwnerKind::RawIo);
-    }
-    result
-}
-impl AsyncRead for GatedRawIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        raw_gate(
-            &this.authority,
-            &this.lease,
-            this.establishing,
-            this.scope,
-            this.inner.serializes_lease_poll(),
-            || {
-                #[cfg(feature = "transport-httpupgrade")]
-                if crate::prefixed_io::read_prefix(&mut this.http_upgrade_prefix, output) {
-                    return Poll::Ready(Ok(()));
-                }
-                Pin::new(&mut this.inner).poll_read(cx, output)
-            },
-        )
-        .unwrap_or_else(|_| Poll::Ready(Err(path_error())))
-    }
-}
-impl AsyncWrite for GatedRawIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        raw_gate(
-            &this.authority,
-            &this.lease,
-            this.establishing,
-            this.scope,
-            this.inner.serializes_lease_poll(),
-            || Pin::new(&mut this.inner).poll_write(cx, bytes),
-        )
-        .unwrap_or_else(|_| Poll::Ready(Err(path_error())))
-    }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        raw_gate(
-            &this.authority,
-            &this.lease,
-            this.establishing,
-            this.scope,
-            this.inner.serializes_lease_poll(),
-            || Pin::new(&mut this.inner).poll_flush(cx),
-        )
-        .unwrap_or_else(|_| Poll::Ready(Err(path_error())))
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
-pub(super) fn path_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::ConnectionAborted,
-        "UDP path lease invalidated",
-    )
-}
 
 pub(crate) enum RuntimeUdpReader {
     #[cfg(test)]
@@ -142,11 +29,6 @@ pub(crate) enum RuntimeUdpReader {
         active_tun_subnets: crate::tcp_outbound::raw::ActiveTunSubnets,
         netns: Option<Box<str>>,
     },
-    Raw(Box<RawReader>),
-    Trojan {
-        reader: Box<crate::trojan_udp::TrojanUdpReader<tokio::io::ReadHalf<GatedRawIo>>>,
-        owner: crate::trojan_udp::FixedTargetReplyOwner,
-    },
     NativeTrojan {
         reader: Box<
             crate::trojan_udp::TrojanUdpReader<
@@ -156,12 +38,11 @@ pub(crate) enum RuntimeUdpReader {
         owner: crate::trojan_udp::FixedTargetReplyOwner,
     },
     Shadowsocks(Box<crate::shadowsocks_outbound::ShadowsocksUdpReader>),
-    Vmess(Box<VmessReader>),
     NativeVmess {
         reader: Box<VmessReader<tokio::io::ReadHalf<crate::vless_raw_io::OwnedRawIo>>>,
         packet_addr: bool,
         #[cfg(feature = "transport-ws")]
-        _maintenance: Option<Arc<WsMaintAbortGuard>>,
+        _maintenance: Option<Arc<super::vmess_ws::VmessWebSocket>>,
     },
     NativeVless {
         reader: Box<
@@ -176,8 +57,6 @@ pub(crate) enum RuntimeUdpReader {
 }
 pub(crate) enum RuntimeUdpWriter {
     Direct(Arc<LeasedUdpSocket>),
-    Raw(tokio::io::WriteHalf<GatedRawIo>),
-    Trojan(Box<crate::trojan_udp::TrojanUdpWriter<tokio::io::WriteHalf<GatedRawIo>>>),
     NativeTrojan {
         writer: Box<
             crate::trojan_udp::TrojanUdpWriter<
@@ -192,12 +71,9 @@ pub(crate) enum RuntimeUdpWriter {
         >,
     },
     Shadowsocks(Box<crate::shadowsocks_outbound::ShadowsocksUdpWriter>),
-    Vmess(Box<VmessWriter>),
     NativeVmess {
         writer: Box<VmessWriter<tokio::io::WriteHalf<crate::vless_raw_io::OwnedRawIo>>>,
         packet_addr_target: Option<SocketAddr>,
-        #[cfg(feature = "transport-ws")]
-        _maintenance: Option<Arc<WsMaintAbortGuard>>,
     },
     NativeVless {
         io: tokio::io::WriteHalf<crate::outbound_mux_pool::RawMuxCarrierIo>,
@@ -240,19 +116,12 @@ impl RuntimeUdpReader {
                 payload.truncate(length);
                 return Ok(payload);
             },
-            Self::Raw(reader) => reader.recv().await,
-            Self::Trojan { reader, owner } => {
-                let packet = reader.recv().await?;
-                owner.admit(&packet)?;
-                Ok(packet.payload)
-            }
             Self::NativeTrojan { reader, owner } => {
                 let packet = reader.recv().await?;
                 owner.admit(&packet)?;
                 Ok(packet.payload)
             }
             Self::Shadowsocks(reader) => reader.recv().await.map_err(Into::into),
-            Self::Vmess(reader) => reader.recv().await,
             Self::NativeVmess {
                 reader,
                 packet_addr,
@@ -301,18 +170,8 @@ impl RuntimeUdpWriter {
                 }
                 Ok(())
             }
-            Self::Raw(writer) => {
-                let mut framed = Vec::with_capacity(payload.len() + 2);
-                weneed_vless_wire::encode_datagram(&mut framed, payload)
-                    .map_err(|_| TunUdpError::Wire)?;
-                writer.write_all(&framed).await?;
-                writer.flush().await?;
-                Ok(())
-            }
-            Self::Trojan(writer) => writer.send_fixed(payload).await.map_err(Into::into),
             Self::NativeTrojan { writer, .. } => writer.send_fixed(payload).await.map_err(Into::into),
             Self::Shadowsocks(writer) => writer.send(payload).await.map_err(Into::into),
-            Self::Vmess(writer) => writer.send(payload).await,
             Self::NativeVmess {
                 writer,
                 packet_addr_target,
@@ -350,7 +209,6 @@ impl RuntimeUdpWriter {
 
     pub(crate) async fn close(&mut self) -> Result<(), TunUdpError> {
         match self {
-            Self::Trojan(writer) => writer.shutdown().await.map_err(Into::into),
             Self::NativeTrojan {
                 writer,
                 #[cfg(feature = "transport-ws")]
@@ -364,8 +222,9 @@ impl RuntimeUdpWriter {
                 res.map_err(Into::into)
             }
             Self::Shadowsocks(writer) => writer.close().await.map_err(Into::into),
-            Self::Direct(_) | Self::Raw(_) | Self::Vmess(_)
-            | Self::NativeVmess { .. } | Self::SocksUdp(_) => Ok(()),
+            #[cfg(feature = "transport-ws")]
+            Self::NativeVmess { writer, .. } if writer.websocket.is_some() => writer.finish().await,
+            Self::Direct(_) | Self::NativeVmess { .. } | Self::SocksUdp(_) => Ok(()),
             Self::NativeVless { io, .. } => {
                 let _ = io.shutdown().await;
                 Ok(())
@@ -376,9 +235,8 @@ impl RuntimeUdpWriter {
 
     pub(crate) async fn finish(&mut self) -> Result<(), TunUdpError> {
         match self {
-            Self::Direct(_) | Self::Raw(_) | Self::Trojan(_) | Self::NativeTrojan { .. }
+            Self::Direct(_) | Self::NativeTrojan { .. }
             | Self::Shadowsocks(_) | Self::NativeVless { .. } => Ok(()),
-            Self::Vmess(writer) => writer.finish().await,
             Self::NativeVmess { writer, .. } => writer.finish().await,
             Self::SocksUdp(writer) => writer.finish().await,
             Self::Mux(writer) => writer.close().await,
@@ -390,12 +248,15 @@ pub(super) const MAX_VMESS_RESPONSE_HEADER_PLAINTEXT: usize = 4 + 255;
 pub(super) const MAX_VMESS_RESPONSE_HEADER: usize = 18 + MAX_VMESS_RESPONSE_HEADER_PLAINTEXT + 16;
 pub(super) const VMESS_BODY_READ_SIZE: usize = 8192;
 
-pub(crate) struct VmessWriter<W = tokio::io::WriteHalf<GatedRawIo>> {
+pub(crate) struct VmessWriter<W> {
     pub(super) io: W,
     pub(super) encoder: BodyEncoder,
     pub(super) finish_frame: Option<Vec<u8>>,
     pub(super) finish_offset: usize,
     pub(super) finished: bool,
+    sending: bool,
+    #[cfg(feature = "transport-ws")]
+    websocket: Option<Arc<super::vmess_ws::VmessWebSocket>>,
 }
 impl<W> VmessWriter<W> {
     pub(super) fn new(io: W, encoder: BodyEncoder) -> Self {
@@ -405,11 +266,26 @@ impl<W> VmessWriter<W> {
             finish_frame: None,
             finish_offset: 0,
             finished: false,
+            sending: false,
+            #[cfg(feature = "transport-ws")]
+            websocket: None,
         }
+    }
+
+    #[cfg(feature = "transport-ws")]
+    pub(super) fn with_websocket(
+        mut self,
+        owner: Option<Arc<super::vmess_ws::VmessWebSocket>>,
+    ) -> Self {
+        self.websocket = owner;
+        self
     }
 }
 impl<W: AsyncWrite + Unpin> VmessWriter<W> {
     pub(super) async fn send(&mut self, payload: &[u8]) -> Result<(), TunUdpError> {
+        if self.sending || self.finish_frame.is_some() || self.finished {
+            return Err(TunUdpError::Wire);
+        }
         // One datagram advances the encoder once. If this write is cancelled
         // after a partial frame, the session owner discards the whole stream.
         let framed = self
@@ -417,8 +293,10 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
             .encode_packet(payload)
             .map_err(|_| TunUdpError::Wire)?;
         if !framed.is_empty() {
+            self.sending = true;
             self.io.write_all(&framed).await?;
             self.io.flush().await?;
+            self.sending = false;
         }
         Ok(())
     }
@@ -427,6 +305,27 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
         if self.finished {
             return Ok(());
         }
+        if self.sending {
+            // A cancelled partial datagram cannot be completed. Stop the
+            // heartbeat even if the reader still holds the shared carrier.
+            #[cfg(feature = "transport-ws")]
+            if let Some(carrier) = &self.websocket {
+                carrier.stop_driver().await?;
+            }
+            return Err(TunUdpError::Wire);
+        }
+        #[cfg(feature = "transport-ws")]
+        if let Some(carrier) = self.websocket.clone() {
+            carrier.finish(self).await?;
+            self.finished = true;
+            return Ok(());
+        }
+        self.finish_body().await?;
+        self.finished = true;
+        Ok(())
+    }
+
+    pub(super) async fn finish_body(&mut self) -> Result<(), TunUdpError> {
         if self.finish_frame.is_none() {
             self.finish_frame = Some(self.encoder.finish().map_err(|_| TunUdpError::Wire)?);
         }
@@ -444,12 +343,11 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
             self.finish_offset = self.finish_offset.saturating_add(count);
         }
         self.io.flush().await?;
-        self.finished = true;
         Ok(())
     }
 }
 
-pub(crate) struct VmessReader<R = tokio::io::ReadHalf<GatedRawIo>> {
+pub(crate) struct VmessReader<R> {
     pub(super) io: R,
     pub(super) response: ClientResponse,
     pub(super) prefix: Vec<u8>,
@@ -546,82 +444,6 @@ impl<R: AsyncRead + Unpin> VmessReader<R> {
 
 pub(super) fn vmess_eof() -> TunUdpError {
     io::Error::from(io::ErrorKind::UnexpectedEof).into()
-}
-
-pub(crate) struct RawReader {
-    pub(super) io: tokio::io::ReadHalf<GatedRawIo>,
-    pub(super) response: Option<OutboundSession<OutboundRequestSent>>,
-    pub(super) prefix: Vec<u8>,
-    pub(super) frame: Vec<u8>,
-    pub(super) offset: usize,
-    pub(super) length: Option<usize>,
-    #[cfg(feature = "transport-mkcp")]
-    pub(super) mkcp: bool,
-}
-impl RawReader {
-    pub(super) async fn byte(&mut self) -> Result<u8, TunUdpError> {
-        let mut byte = [0];
-        if self.io.read(&mut byte).await? == 0 {
-            #[cfg(feature = "transport-mkcp")]
-            if self.mkcp && self.response.is_none() && self.prefix.is_empty() {
-                return Err(TunUdpError::MkcpEof);
-            }
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-        }
-        let [value] = byte;
-        Ok(value)
-    }
-    pub(super) async fn recv(&mut self) -> Result<Vec<u8>, TunUdpError> {
-        // Original v0 response state machine validates the bounded prefix once.
-        while self.response.is_some() {
-            let byte = self.byte().await?;
-            self.prefix.push(byte);
-            if self.prefix.len() == 1 && byte != 0 {
-                return Err(TunUdpError::Wire);
-            }
-            if let Some(&addons_len) = self.prefix.get(1)
-                && self.prefix.len() == 2 + usize::from(addons_len)
-            {
-                let Some(response) = self.response.take() else {
-                    return Err(TunUdpError::Wire);
-                };
-                response
-                    .read_response(&mut self.prefix.as_slice())
-                    .map_err(|_| TunUdpError::Wire)?;
-                self.prefix.clear();
-            }
-        }
-        let length = loop {
-            if let Some(length) = self.length {
-                break length;
-            }
-            let byte = self.byte().await?;
-            self.prefix.push(byte);
-            if let [hi, lo] = self.prefix.as_slice() {
-                let length = usize::from(u16::from_be_bytes([*hi, *lo]));
-                self.prefix.clear();
-                self.frame
-                    .try_reserve_exact(length)
-                    .map_err(|_| TunUdpError::Wire)?;
-                self.frame.resize(length, 0);
-                self.offset = 0;
-                self.length = Some(length);
-                break length;
-            }
-        };
-        while self.offset < length {
-            let Some(slot) = self.frame.get_mut(self.offset..) else {
-                return Err(TunUdpError::Wire);
-            };
-            let count = self.io.read(slot).await?;
-            if count == 0 {
-                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-            }
-            self.offset = self.offset.saturating_add(count);
-        }
-        self.length = None;
-        Ok(std::mem::take(&mut self.frame))
-    }
 }
 
 pub(crate) struct VlessNativeUdpReader<R> {

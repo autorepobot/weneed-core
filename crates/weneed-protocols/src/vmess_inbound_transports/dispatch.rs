@@ -120,6 +120,7 @@ impl<'a> VmessDynCarrierContext<'a> {
     ) -> VmessDynSessionContext<'a> {
         VmessDynSessionContext {
             raw_tcp_plain,
+            response_end: crate::vmess_inbound::ResponseEnd::Stream,
             endpoint: endpoint.unwrap_or(self.endpoint),
             local_addr: self.local_addr,
             deadline: self.deadline,
@@ -264,9 +265,12 @@ async fn dispatch_transport_carrier_dyn(
             );
             let cancellation = ctx.cancellation;
             let (shared, maintenance) = crate::ws_transport::shared_with_maintenance(ws_stream);
+            let mut protocol = ctx.into_protocol_ctx(false, Some(endpoint));
+            protocol.response_end =
+                crate::vmess_inbound::ResponseEnd::WebSocket(maintenance.peer_close());
             let serve = crate::vmess_inbound::serve_vmess_protocol_io_inner(
                 Box::new(shared),
-                ctx.into_protocol_ctx(false, Some(endpoint)),
+                protocol,
                 report,
                 handshake_guard,
             );

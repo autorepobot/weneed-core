@@ -3,6 +3,7 @@
 
 #[cfg(feature = "transport-mkcp")]
 use std::collections::HashMap;
+#[cfg(any(feature = "transport-quic", feature = "transport-mkcp"))]
 use std::io;
 #[cfg(any(
     feature = "transport-legacy-http",
@@ -40,32 +41,42 @@ use tokio::task::JoinSet;
 #[cfg(any(feature = "transport-mkcp", feature = "transport-quic"))]
 use weneed_config_adapter::InboundAccessControl;
 use weneed_reality_server_flight::CancellationToken;
-use crate::connection_budget::StreamBudget;
-use crate::native_socks_transport::NativeFrontendReport;
+#[cfg(any(
+    feature = "transport-legacy-http",
+    feature = "transport-grpc",
+    feature = "transport-mkcp",
+    feature = "transport-quic"
+))]
+use crate::{
+    connection_budget::StreamBudget, native_socks_transport::NativeFrontendReport,
+    sni_router::SniRouterServices, socks_raw_async_session::AsyncRawSocksSessionReport,
+};
 #[cfg(feature = "transport-quic")]
 use crate::raw_server_async_observe::RawServerAsyncObserver;
 #[cfg(feature = "transport-mkcp")]
 use crate::raw_server_async_session::select_establishment;
 #[cfg(feature = "transport-mkcp")]
 use crate::raw_tls_config::{AcceptServerTlsOutcome, accept_server_tls_for_config_async};
-use crate::sni_router::SniRouterServices;
 #[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
 use crate::socks_async_session::AsyncSocksSessionError;
-use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 #[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
 use crate::socks_raw_async_session::AsyncRawSocksSessionTermination;
-#[cfg(any(
-feature = "transport-legacy-http",
-feature = "transport-grpc",
-feature = "transport-xhttp",
-feature = "transport-quic",
-feature = "transport-mkcp"
-))]
-use super::carriers::RegisteredTrojanObserver;
 #[cfg(feature = "transport-xhttp")]
 use super::prepare::TrojanXhttpRuntime;
-use super::wire_session::serve_trojan_established_io;
-use super::prepare::{TrojanInboundSecurity, TrojanInboundCarrier, PreparedTrojanInbound};
+#[cfg(any(
+    feature = "transport-legacy-http",
+    feature = "transport-grpc",
+    feature = "transport-mkcp",
+    feature = "transport-quic"
+))]
+use super::{
+    carriers::RegisteredTrojanObserver, prepare::PreparedTrojanInbound,
+    wire_session::serve_trojan_established_io,
+};
+#[cfg(any(feature = "transport-quic", feature = "transport-mkcp", feature = "transport-legacy-http"))]
+use super::prepare::TrojanInboundSecurity;
+#[cfg(any(feature = "transport-quic", feature = "transport-mkcp"))]
+use super::prepare::TrojanInboundCarrier;
 #[cfg(feature = "transport-grpc")]
 use super::prepare::TrojanGrpcConfig;
 
@@ -449,7 +460,7 @@ pub async fn run_trojan_quic_listener(
     services: Arc<SniRouterServices>,
     listener_budget: Arc<crate::connection_budget::ConnectionBudget>,
     streams: StreamBudget,
-    is_native: bool,
+    migration: bool,
     parent: CancellationToken,
     stop: CancellationToken,
 ) -> io::Result<()> {
@@ -463,7 +474,7 @@ pub async fn run_trojan_quic_listener(
         tls.clone(),
         quic_plan,
         prepared.limits,
-        is_native,
+        migration,
         access_control,
         prepared.quic_general,
         services.resource_budgets.quic_limits(),

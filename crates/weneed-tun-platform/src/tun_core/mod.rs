@@ -567,7 +567,7 @@ pub async fn spawn_tun_stacks(
             }
         } else {
             weneed_tun_tcp::spawn_with_udp(dev.io, dev.tcp_config, udp_pkt_cfg).map(
-                |(handle, tcp, udp)| weneed_tun_tcp::TunIpv4Stack {
+                |(handle, tcp, udp)| weneed_tun_tcp::TunStack {
                     handle,
                     tcp: Some(tcp),
                     udp: Some(udp),

@@ -1387,12 +1387,6 @@ impl RawBodyWriter {
         }
         Ok(())
     }
-    fn finish(&mut self) -> io::Result<()> {
-        match self {
-            Self::Vmess(codec) => codec.finish(),
-            _ => Ok(()),
-        }
-    }
 }
 
 pub struct RawReader {
@@ -2082,6 +2076,25 @@ impl RawWriter {
         &self.facts
     }
 
+    fn finish_body(&mut self) -> io::Result<()> {
+        let RawBodyWriter::Vmess(codec) = &mut self.body else {
+            return Ok(());
+        };
+        // A peer Close ends both WebSocket directions. Do not generate a new
+        // empty frame on that carrier. Already encoded bytes must still drain
+        // or fail, and flush, shutdown and retirement retain their own checks.
+        #[cfg(feature = "transport-ws")]
+        if codec.front().is_empty()
+            && self
+                .ws_retirement
+                .as_ref()
+                .is_some_and(crate::ws_transport::WsMaintenance::peer_close_received)
+        {
+            return Ok(());
+        }
+        codec.finish()
+    }
+
     /// Drains every committed facade byte to the socket. Zero-copy front
     /// slices; a short socket write consumes exactly its accepted prefix.
     async fn drain_body(&mut self) -> io::Result<()> {
@@ -2590,7 +2603,7 @@ impl NativeStreamingWrite for RawWriter {
             if self.pending_trojan_header.is_some() {
                 self.write_trojan_pending(&[]).await?;
             }
-            self.body.finish()?;
+            self.finish_body()?;
             self.flush_body().await?;
             let io = self.io.as_mut().ok_or(io::ErrorKind::NotConnected)?;
             observed(io.flush(), &self.counters.writes).await?;

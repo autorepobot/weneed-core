@@ -48,11 +48,18 @@ impl Client {
         let tasks = Arc::<XhttpTcpTasks>::default();
         let mut endpoint = RawEndpoint::prepare(
             outbound,
-            platform,
-            Some(&security),
-            counters.clone(),
-            None,
-            Arc::new(FirstAddress),
+            crate::vless_raw_native::RawEndpointPrepareContext {
+                platform,
+                download_platform: None,
+                client: Some(&security),
+                counters: counters.clone(),
+                resolution_backend: None,
+                selector: Arc::new(FirstAddress),
+                ws_domain_mode: crate::vless_raw_native::WsDomainResolutionMode::Startup,
+                quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
+                quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+                runtime: None,
+            },
         )
         .unwrap();
         endpoint.set_xhttp_tcp_registry(&tasks);

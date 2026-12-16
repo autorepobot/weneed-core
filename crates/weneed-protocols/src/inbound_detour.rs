@@ -805,7 +805,6 @@ impl DetouringUdpDispatcher {
                 };
                 let resource_budgets = Arc::clone(&self.root_services.resource_budgets);
                 let streams = resource_budgets.streams.clone();
-                let is_native = self.root_services.config.is_native();
                 let trojan_c = Arc::clone(trojan);
                 spawn_loopback_udp_carrier_bridge(
                     source,
@@ -843,7 +842,7 @@ impl DetouringUdpDispatcher {
                                     slot_svcs,
                                     listener_budget,
                                     streams,
-                                    is_native,
+                                    true,
                                     p_tok,
                                     stop,
                                 )
@@ -859,7 +858,14 @@ impl DetouringUdpDispatcher {
                                 .ok_or(TunUdpError::Unsupported)
                         }
                         _ => {
-                            let _ = (std_u, stop, slot_svcs, listener_budget, resource_budgets, streams, is_native);
+                            let _unsupported_inputs = (
+                                std_u,
+                                stop,
+                                slot_svcs,
+                                listener_budget,
+                                resource_budgets,
+                                streams,
+                            );
                             Err(TunUdpError::Unsupported)
                         }
                     }
@@ -882,7 +888,6 @@ impl DetouringUdpDispatcher {
                 };
                 let resource_budgets = Arc::clone(&self.root_services.resource_budgets);
                 let streams = resource_budgets.streams.clone();
-                let is_native = self.root_services.config.is_native();
                 let ss_c = Arc::clone(ss);
                 spawn_loopback_udp_carrier_bridge(
                     source,
@@ -920,7 +925,7 @@ impl DetouringUdpDispatcher {
                                     slot_svcs,
                                     listener_budget,
                                     streams,
-                                    is_native,
+                                    true,
                                     p_tok,
                                     stop,
                                 )
@@ -935,7 +940,14 @@ impl DetouringUdpDispatcher {
                                 .ok_or(TunUdpError::Unsupported)
                         }
                         _ => {
-                            let _ = (std_u, stop, slot_svcs, listener_budget, resource_budgets, streams, is_native);
+                            let _unsupported_inputs = (
+                                std_u,
+                                stop,
+                                slot_svcs,
+                                listener_budget,
+                                resource_budgets,
+                                streams,
+                            );
                             Err(TunUdpError::Unsupported)
                         }
                     }

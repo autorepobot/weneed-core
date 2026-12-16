@@ -14,10 +14,10 @@ use weneed_routing_core::{Destination, DomainName, EgressFilter, Host, Network, 
 use crate::config_driven_dns::ConfiguredDnsResolver;
 use crate::native_socks_transport::NativeFrontendReport as _;
 use crate::outbound_mux_pool::NullMuxObserver;
-use crate::raw_native::RawNativeEndpoint;
+use crate::raw_native::{OpenPurpose, RawNativeEndpoint, StreamOpenError, StreamRequest};
 use crate::socks_handshake::SocksReplyVersion;
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, RawUploadReady};
-use crate::vless_raw_state::{RawCounters, RawSessionFacts};
+use crate::vless_raw_state::RawCounters;
 use crate::{PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
 
 use super::{CancelOnDrop, DetourTransportOwners, StartupWsTarget};
@@ -168,7 +168,7 @@ fn resolve_detour_leaf<'a>(
             )?;
             Ok((ResolvedDetour::Owned(Box::new(leaf)), Some(meta.tag.clone())))
         }
-        other @ (PreparedDetour::Direct { .. } | PreparedDetour::Vless { .. }) =>
+        other @ (PreparedDetour::Direct { .. } | PreparedDetour::Proxy { .. }) =>
             Ok((ResolvedDetour::Borrowed(other), None)),
     }
 }
@@ -258,7 +258,7 @@ async fn dial_direct_detour(
     Err(FetchError::dial_with_path(path, cause))
 }
 
-async fn dial_vless_detour(
+async fn dial_proxy_detour(
     req: &DialHostRequest<'_>,
     endpoint: &Arc<RawNativeEndpoint>,
     counters: &Arc<RawCounters>,
@@ -345,7 +345,7 @@ async fn dial_vless_detour(
         {
             Ok(ready) => {
                 let stream =
-                    wrap_vless_upload_ready(ready, req.deadline, Arc::clone(owners), req.cancel);
+                    wrap_proxy_upload_ready(ready, req.deadline, Arc::clone(owners), req.cancel);
                 return Ok((stream, path_dns_digest));
             }
             Err(cause) => {
@@ -467,7 +467,7 @@ async fn dial_host_target(
             )
             .await
         }
-        PreparedDetour::Vless {
+        PreparedDetour::Proxy {
             meta,
             endpoint,
             counters,
@@ -476,7 +476,7 @@ async fn dial_host_target(
             identity_digest,
         } => {
             let path = DialPath::from_meta(meta, group_tag);
-            dial_vless_detour(
+            dial_proxy_detour(
                 req,
                 endpoint,
                 counters,
@@ -532,59 +532,25 @@ pub(crate) async fn open_detour_upload_ready(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<RawUploadReady, DialFailureCause> {
-    let facts = Arc::new(RawSessionFacts::new());
-    match endpoint {
-        RawNativeEndpoint::Vless(ep) => {
-            let protocol = ep.protocol_label();
-            ep.begin_scoped(dest, deadline, cancel, facts, None)
-                .await
-                .map_err(|e| DialFailureCause::Outbound(e.with_protocol_if_unset(protocol)))
-        }
-        RawNativeEndpoint::Vmess(ep) => ep
-            .begin_scoped(dest, deadline, cancel, facts, None)
-            .await
-            .map_err(|e| DialFailureCause::Outbound(e.with_protocol_if_unset("vmess"))),
-        RawNativeEndpoint::Trojan(ep) => ep
-            .begin_scoped(dest, deadline, cancel, facts, None)
-            .await
-            .map_err(|e| DialFailureCause::Outbound(e.with_protocol_if_unset("trojan"))),
-        #[cfg(feature = "transport-anytls")]
-        RawNativeEndpoint::AnyTls(ep) => ep
-            .begin_scoped(dest, deadline, cancel, facts, None)
-            .await
-            .map(RawUploadReady::AnyTls)
-            .map_err(|e| DialFailureCause::Outbound(e.with_protocol_if_unset("anytls"))),
-        #[cfg(feature = "transport-hysteria2")]
-        RawNativeEndpoint::Hysteria2(ep) => ep
-            .begin_scoped(dest, deadline, cancel, facts, None)
-            .await
-            .map(RawUploadReady::Hysteria2)
-            .map_err(|e| DialFailureCause::Outbound(e.with_protocol_if_unset("hysteria2"))),
-        #[cfg(feature = "transport-tuic")]
-        RawNativeEndpoint::Tuic(ep) => ep
-            .begin_scoped(dest, deadline, cancel, facts, None)
-            .await
-            .map(RawUploadReady::Tuic)
-            .map_err(|e| DialFailureCause::Outbound(e.with_protocol_if_unset("tuic"))),
-        RawNativeEndpoint::Http(ep) => ep
-            .begin_scoped(dest, deadline, cancel, facts, None)
-            .await
-            .map_err(|e| DialFailureCause::Outbound(e.with_protocol_if_unset("http"))),
-        RawNativeEndpoint::Socks(ep) => ep
-            .begin_scoped(dest, deadline, cancel, facts, None)
-            .await
-            .map_err(|e| DialFailureCause::Outbound(e.with_protocol_if_unset("socks"))),
-        RawNativeEndpoint::Wireguard(ep) => ep
-            .connect_raw_tcp(dest, deadline, cancel, facts, counters)
-            .await
-            .map_err(|e| DialFailureCause::Outbound(e.with_protocol_if_unset("wireguard"))),
-        _ => Err(DialFailureCause::Message(
-            "remote rule-set detour does not support this outbound protocol".to_owned(),
-        )),
-    }
+    endpoint
+        .open_stream(StreamRequest {
+            target: dest,
+            deadline,
+            cancel,
+            purpose: OpenPurpose::Detour { counters },
+        })
+        .await
+        .map_err(|error| match error {
+            StreamOpenError::Transport(failure) => DialFailureCause::Outbound(failure),
+            StreamOpenError::RelayDisabled | StreamOpenError::UnsupportedPurpose => {
+                DialFailureCause::Message(
+                    "remote rule-set detour does not support this outbound protocol".to_owned(),
+                )
+            }
+        })
 }
 
-pub(crate) fn wrap_vless_upload_ready(
+pub(crate) fn wrap_proxy_upload_ready(
     ready: RawUploadReady,
     deadline: Instant,
     owners: Arc<DetourTransportOwners>,

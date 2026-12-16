@@ -204,7 +204,7 @@ impl ClientIo {
             .handshake(io)
             .await
             .map_err(h2_error)?;
-        let keepalive = if plan.is_native() && plan.idle_timeout_secs() > 0 {
+        let keepalive = if plan.idle_timeout_secs() > 0 {
             let ping = driver
                 .ping_pong()
                 .ok_or_else(|| io::Error::other("legacy HTTP/2 PING owner missing"))?;
@@ -230,21 +230,18 @@ impl ClientIo {
             .build()
             .map_err(io::Error::other)?;
         let mut builder = Request::builder().method(plan.method().clone()).uri(uri);
-        let has_accept_encoding = plan.is_native()
-            && plan
-                .ordered_headers()
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"));
+        let has_accept_encoding = plan
+            .ordered_headers()
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"));
         if !has_accept_encoding {
             builder = builder.header(http::header::ACCEPT_ENCODING, "identity");
         }
-        if plan.is_native() {
-            for (name, value) in plan.ordered_headers() {
-                let hdr_name = HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes())
-                    .map_err(io::Error::other)?;
-                let hdr_val = HeaderValue::from_str(value).map_err(io::Error::other)?;
-                builder = builder.header(hdr_name, hdr_val);
-            }
+        for (name, value) in plan.ordered_headers() {
+            let hdr_name = HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes())
+                .map_err(io::Error::other)?;
+            let hdr_val = HeaderValue::from_str(value).map_err(io::Error::other)?;
+            builder = builder.header(hdr_name, hdr_val);
         }
         let request = builder.body(()).map_err(io::Error::other)?;
         let (response, send) = sender.send_request(request, false).map_err(h2_error)?;

@@ -102,12 +102,11 @@ fn prepare_ss_udp_endpoint(
     );
     let parsed = parse_native_config_json(&json).expect("parse Shadowsocks UDP config");
     let outbound = &parsed.outbounds()[0];
-    let OutboundProtocolPlan::Shadowsocks(ss_plan) = outbound.protocol() else {
+    let OutboundProtocolPlan::Shadowsocks(_) = outbound.protocol() else {
         panic!("expected Shadowsocks outbound plan");
     };
-    RawEndpoint::prepare_native_shadowsocks_with_context(
+    RawEndpoint::prepare(
         outbound,
-        ss_plan,
         RawEndpointPrepareContext {
             platform,
             download_platform: None,
@@ -118,6 +117,7 @@ fn prepare_ss_udp_endpoint(
             ws_domain_mode: WsDomainResolutionMode::Scoped,
             quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
             quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+            runtime: None,
         },
     )
     .expect("prepare Shadowsocks UDP endpoint")

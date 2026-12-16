@@ -71,6 +71,8 @@ pub enum VlessRawFailureKind {
     Platform(PlatformNetworkError),
     Cancelled,
     Deadline,
+    /// The local outbound forbids this relay before any wire request is sent.
+    RelayDisabled,
     Authentication,
     RealityConnection,
     Tls,

@@ -54,23 +54,11 @@ pub struct GrpcClientOptions {
 impl GrpcClientOptions {
     #[must_use]
     pub fn from_plan(plan: &GrpcPlan, host: &str, secure: bool) -> Self {
-        let keepalive = if plan.is_native() {
-            (plan.idle_timeout() > 0)
-                .then(|| Duration::from_secs(u64::from(plan.idle_timeout())))
-        } else {
-            (plan.idle_timeout() != 0
-                || plan.health_check_timeout() != 0
-                || plan.permit_without_stream())
-            .then(|| Duration::from_secs(u64::from(plan.idle_timeout().max(10))))
-        };
-        let window = if plan.is_native() {
-            if plan.initial_windows_size() == 0 {
-                65_535
-            } else {
-                plan.initial_windows_size()
-            }
-        } else {
-            plan.initial_windows_size().max(65_535)
+        let keepalive =
+            (plan.idle_timeout() > 0).then(|| Duration::from_secs(u64::from(plan.idle_timeout())));
+        let window = match plan.initial_windows_size() {
+            0 => 65_535,
+            size => size,
         };
         Self {
             path: plan.path().to_owned(),
@@ -577,9 +565,6 @@ impl GrpcClientPool {
         self.0.counters.snapshot()
     }
     pub fn configure_native_pool(&mut self, plan: &GrpcPlan) {
-        if !plan.is_native() {
-            return;
-        }
         let mut config = self
             .0
             .config

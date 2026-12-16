@@ -29,7 +29,7 @@ use crate::{CoreVlessClientConfig, PlatformNetwork};
 use super::detour_backend::PreparedRuleSets;
 use super::detour_backend::RuleSetDetourBackend;
 #[cfg(not(feature = "tun-tcp"))]
-use super::detour_backend::raw_physical_target;
+use crate::raw_native::raw_physical_target;
 use super::{EventBusRuleSetSink, RuleSetStartupError, TunExcludeDnsMonitor};
 
 #[derive(Clone, Copy)]
@@ -332,7 +332,6 @@ fn build_detour_transport_handles(
     needs: DetourTransportNeeds,
     quic_max_memory_bytes: u64,
     ntp_clock: &Arc<crate::ntp_sync::NtpClock>,
-    backend: &Arc<RuleSetDetourBackend>,
     local_hub: Arc<crate::dial_detour::DetourHub>,
 ) -> DetourTransportHandles {
     #[cfg(not(any(
@@ -381,7 +380,7 @@ fn build_detour_transport_handles(
         #[cfg(feature = "transport-xhttp")]
         _xhttp_tasks: xhttp_tasks.clone(),
         _ntp_clock: Some(Arc::clone(ntp_clock)),
-        _detour_backend: Some(Arc::clone(backend) as Arc<dyn crate::dial_detour::DetourBackend>),
+        _detour_backend: None,
         _detour_hub: Some(local_hub),
     });
 
@@ -443,7 +442,6 @@ impl<'a> DetourDialEnv<'a> {
             needs,
             base.quic_max_memory_bytes,
             &base.ntp_clock,
-            &backend,
             local_hub,
         );
 
@@ -621,94 +619,24 @@ fn wireguard_peer_host_family(
 }
 
 fn detour_meta_for_outbound(outbound: &OutboundHandlerPlan) -> DetourMeta {
-    let (protocol, family) = match outbound.protocol() {
-        OutboundProtocolPlan::Freedom(_) => ("direct", TargetHostFamily::Unknown),
-        OutboundProtocolPlan::Vless(vless) => (
-            "vless",
-            if vless.is_unix() {
-                TargetHostFamily::Unix
-            } else {
-                address_plan_host_family(vless.address())
-            },
-        ),
-        OutboundProtocolPlan::AnyTls(anytls) => (
-            "anytls",
-            if let Some(native) = anytls.native() {
-                match native.tcp_endpoint() {
-                    Some((addr, _)) => address_plan_host_family(addr),
-                    None => TargetHostFamily::Unix,
-                }
-            } else if anytls.is_unix() {
-                TargetHostFamily::Unix
-            } else {
-                address_plan_host_family(anytls.address())
-            },
-        ),
-        OutboundProtocolPlan::Trojan(trojan) => (
-            "trojan",
-            if let Some(native) = trojan.native() {
-                match native.tcp_endpoint() {
-                    Some((addr, _)) => address_plan_host_family(addr),
-                    None => TargetHostFamily::Unix,
-                }
-            } else if trojan.is_unix() {
-                TargetHostFamily::Unix
-            } else {
-                address_plan_host_family(trojan.address())
-            },
-        ),
-        OutboundProtocolPlan::Vmess(vmess) => (
-            "vmess",
-            if let Some(native) = vmess.native() {
-                if native.is_unix() {
-                    TargetHostFamily::Unix
-                } else {
-                    address_plan_host_family(native.address())
-                }
-            } else if vmess.is_unix() {
-                TargetHostFamily::Unix
-            } else {
-                address_plan_host_family(vmess.address())
-            },
-        ),
-        OutboundProtocolPlan::Shadowsocks(ss) => (
-            "shadowsocks",
-            match ss.tcp_endpoint() {
-                Some((addr, _)) => address_plan_host_family(addr),
-                None => TargetHostFamily::Unix,
-            },
-        ),
-        OutboundProtocolPlan::Hysteria2(hy2) => (
-            "hysteria2",
-            hy2.endpoint()
-                .map_or(TargetHostFamily::Unknown, |ep| address_plan_host_family(&ep.address)),
-        ),
-        OutboundProtocolPlan::Tuic(tuic) => (
-            "tuic",
-            address_plan_host_family(&tuic.endpoint().address),
-        ),
-        OutboundProtocolPlan::Http(http) => (
-            "http",
-            if http.is_unix() {
-                TargetHostFamily::Unix
-            } else {
-                address_plan_host_family(http.address())
-            },
-        ),
-        OutboundProtocolPlan::Socks(socks) => (
-            "socks",
-            if socks.is_unix() {
-                TargetHostFamily::Unix
-            } else {
-                address_plan_host_family(socks.address())
-            },
-        ),
-        OutboundProtocolPlan::Wireguard(wg) => ("wireguard", wireguard_peer_host_family(wg)),
-        OutboundProtocolPlan::Group(_) => ("group", TargetHostFamily::Unknown),
-        OutboundProtocolPlan::VlessReverse(_) => ("vlessReverse", TargetHostFamily::Unknown),
-        OutboundProtocolPlan::Blackhole => ("blackhole", TargetHostFamily::Unknown),
+    let protocol = outbound.protocol();
+    let family = match protocol {
+        OutboundProtocolPlan::Hysteria2(hy2) => hy2.endpoint()
+            .map_or(TargetHostFamily::Unknown, |ep| address_plan_host_family(&ep.address)),
+        OutboundProtocolPlan::Tuic(tuic) => address_plan_host_family(&tuic.endpoint().address),
+        OutboundProtocolPlan::Wireguard(wg) => wireguard_peer_host_family(wg),
+        other => other
+            .stream_server()
+            .map_or(TargetHostFamily::Unknown, |server| {
+                server
+                    .endpoint
+                    .network()
+                    .map_or(TargetHostFamily::Unix, |(address, _)| {
+                        address_plan_host_family(address)
+                    })
+            }),
     };
-    DetourMeta::new(outbound.tag(), protocol, family)
+    DetourMeta::new(outbound.tag(), protocol.descriptor().name, family)
 }
 
 fn prepare_freedom_detour(
@@ -827,39 +755,13 @@ fn prepare_wireguard_detour(
             .insert(wg_plan.tag.clone(), Arc::clone(&rt));
         rt
     };
-    Ok(PreparedDetour::Vless {
+    Ok(PreparedDetour::Proxy {
         meta: DetourMeta::new(
             outbound.tag(),
             "wireguard",
             wireguard_peer_host_family(source.wireguard_endpoint(&wg_plan.tag).unwrap_or(wg_plan)),
         ),
-        endpoint: Arc::new(RawNativeEndpoint::Wireguard(endpoint_rt)),
-        counters,
-        startup_ws_target: None,
-        _owners: Arc::clone(&env.owners),
-        identity_digest: sha256_bytes(outbound.tag().as_bytes()),
-    })
-}
-
-fn prepare_legacy_trojan_detour(
-    outbound: &OutboundHandlerPlan,
-    env: Option<&DetourDialEnv<'_>>,
-) -> Result<PreparedDetour, RuleSetStartupError> {
-    let env = env.ok_or(RuleSetStartupError::DetourUnavailable)?;
-    let dial = outbound.dial_options();
-    let ob_dial = env.build_platform(dial, true)?;
-    let counters = Arc::new(RawCounters::default());
-    let endpoint = crate::trojan_raw_native::TrojanEndpoint::prepare(
-        outbound,
-        ob_dial.platform,
-        Arc::clone(&counters),
-        env.resolution_backend.clone(),
-        Arc::clone(&env.selector),
-    )
-    .map_err(|_| RuleSetStartupError::DetourUnavailable)?;
-    Ok(PreparedDetour::Vless {
-        meta: detour_meta_for_outbound(outbound),
-        endpoint: Arc::new(RawNativeEndpoint::Trojan(Box::new(endpoint))),
+        endpoint: Arc::new(RawNativeEndpoint::wireguard(outbound, endpoint_rt)),
         counters,
         startup_ws_target: None,
         _owners: Arc::clone(&env.owners),
@@ -885,88 +787,10 @@ pub(super) fn prepare_leaf_detour(
         OutboundProtocolPlan::Wireguard(wg_plan) => {
             prepare_wireguard_detour(source, outbound, wg_plan, env)
         }
-        OutboundProtocolPlan::Trojan(trojan) if trojan.native().is_none() => {
-            prepare_legacy_trojan_detour(outbound, env.as_ref())
-        }
-        OutboundProtocolPlan::Vless(_)
-        | OutboundProtocolPlan::Trojan(_)
-        | OutboundProtocolPlan::Vmess(_)
-        | OutboundProtocolPlan::Shadowsocks(_)
-        | OutboundProtocolPlan::Http(_)
-        | OutboundProtocolPlan::Socks(_) => {
-            prepare_raw_native_detour(source, idx, outbound, client, env)
-        }
-        #[cfg(feature = "transport-anytls")]
-        OutboundProtocolPlan::AnyTls(_) => {
-            prepare_raw_native_detour(source, idx, outbound, client, env)
-        }
-        #[cfg(feature = "transport-hysteria2")]
-        OutboundProtocolPlan::Hysteria2(plan) => {
-            if !plan.tcp_relay() {
-                return Err(RuleSetStartupError::DetourUnavailable);
-            }
-            prepare_raw_native_detour(source, idx, outbound, client, env)
-        }
-        #[cfg(feature = "transport-tuic")]
-        OutboundProtocolPlan::Tuic(plan) => {
-            if !plan.tcp_relay() {
-                return Err(RuleSetStartupError::DetourUnavailable);
-            }
-            prepare_raw_native_detour(source, idx, outbound, client, env)
-        }
-        _ => {
-            let _ = (client, env);
-            Err(RuleSetStartupError::DetourUnavailable)
-        }
-    }
-}
-
-fn attach_raw_endpoint_owners(
-    endpoint: &mut RawNativeEndpoint,
-    outbound: &OutboundHandlerPlan,
-    env: &DetourDialEnv<'_>,
-) {
-    #[cfg(feature = "transport-grpc")]
-    if let (Some(pool), Some(grpc_reg)) = (endpoint.grpc_mut(), env.grpc.as_ref()) {
-        grpc_reg
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(pool);
-    }
-    #[cfg(feature = "transport-mkcp")]
-    if let (RawNativeEndpoint::Vless(ep), Some(owner)) = (&mut *endpoint, env.mkcp.as_ref()) {
-        ep.set_mkcp_driver_owner(owner.as_ref());
-    }
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    if let (RawNativeEndpoint::Vless(ep), Some(owner)) = (&mut *endpoint, env.quic.as_ref()) {
-        ep.set_quic_registry(owner);
-    }
-    #[cfg(feature = "transport-xhttp")]
-    if let (RawNativeEndpoint::Vless(ep), Some(owner)) = (&mut *endpoint, env.xhttp_tasks.as_ref()) {
-        ep.set_xhttp_tcp_registry(owner);
-    }
-    endpoint.set_ntp_clock(Some(Arc::clone(&env.ntp_clock)));
-    if let RawNativeEndpoint::Vless(ep) = endpoint {
-        ep.set_ntp_clock(Some(Arc::clone(&env.ntp_clock)));
-        match outbound.protocol() {
-            OutboundProtocolPlan::Vless(vless) => {
-                let _ = ep.init_mux_pool(vless);
-            }
-            OutboundProtocolPlan::Trojan(trojan) => {
-                if let Some(native) = trojan.native() {
-                    let _ = ep.init_trojan_mux_pool(native);
-                }
-            }
-            OutboundProtocolPlan::Vmess(vmess) => {
-                if let Some(native) = vmess.native() {
-                    let _ = ep.init_mux_pool_vmess(native);
-                }
-            }
-            OutboundProtocolPlan::Shadowsocks(ss) => {
-                let _ = ep.init_shadowsocks_mux_pool(ss);
-            }
-            _ => {}
-        }
+        OutboundProtocolPlan::VlessReverse(_)
+        | OutboundProtocolPlan::Blackhole
+        | OutboundProtocolPlan::Group(_) => Err(RuleSetStartupError::DetourUnavailable),
+        _ => prepare_raw_native_detour(source, idx, outbound, client, env),
     }
 }
 
@@ -977,13 +801,7 @@ pub(super) fn prepare_raw_native_detour(
     client: Option<&CoreVlessClientConfig>,
     env: &mut Option<DetourDialEnv<'_>>,
 ) -> Result<PreparedDetour, RuleSetStartupError> {
-    let tcp_supported = match outbound.protocol() {
-        OutboundProtocolPlan::Vmess(vmess) => vmess.tcp_relay(),
-        OutboundProtocolPlan::Shadowsocks(ss) => ss.tcp_relay(),
-        OutboundProtocolPlan::Socks(socks) => socks.tcp_relay(),
-        _ => true,
-    };
-    if !tcp_supported {
+    if !outbound.protocol().relay_capabilities().tcp {
         return Err(RuleSetStartupError::DetourUnavailable);
     }
     let env = env.as_ref().ok_or(RuleSetStartupError::DetourUnavailable)?;
@@ -994,11 +812,16 @@ pub(super) fn prepare_raw_native_detour(
     let ws_mode = crate::vless_raw_native::WsDomainResolutionMode::Scoped;
     #[cfg(not(feature = "tun-tcp"))]
     let ws_mode = crate::vless_raw_native::WsDomainResolutionMode::Startup;
-    let mut endpoint = RawNativeEndpoint::prepare(
+    let download_platform = outbound
+        .stream()
+        .and_then(weneed_config_adapter::StreamPlan::xhttp_download)
+        .map(|leg| env.build_platform(&leg.dial_options, true).map(|dial| dial.platform))
+        .transpose()?;
+    let endpoint = RawNativeEndpoint::prepare(
         outbound,
-        crate::raw_native::RawNativePrepareInputs {
+        crate::vless_raw_native::RawEndpointPrepareContext {
             platform: ob_dial.platform,
-            download_platform: None,
+            download_platform,
             client,
             counters: Arc::clone(&counters),
             resolution_backend: env.resolution_backend.clone(),
@@ -1006,10 +829,27 @@ pub(super) fn prepare_raw_native_detour(
             ws_domain_mode: ws_mode,
             quic_general: source.quic(),
             quic_limits: source.quic_limits(),
+            runtime: Some(crate::vless_raw_native::RawEndpointRuntime {
+                #[cfg(feature = "transport-mkcp")]
+                mkcp: env.mkcp.as_deref(),
+                #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+                quic: env.quic.as_ref(),
+                #[cfg(feature = "transport-xhttp")]
+                xhttp: env.xhttp_tasks.as_ref(),
+                ..crate::vless_raw_native::RawEndpointRuntime::new(&env.ntp_clock)
+            }),
         },
     )
     .map_err(|_| RuleSetStartupError::DetourUnavailable)?;
-    attach_raw_endpoint_owners(&mut endpoint, outbound, env);
+    #[cfg(feature = "transport-grpc")]
+    let mut endpoint = endpoint;
+    #[cfg(feature = "transport-grpc")]
+    if let (Some(pool), Some(grpc_reg)) = (endpoint.grpc_mut(), env.grpc.as_ref()) {
+        grpc_reg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register(pool);
+    }
     #[cfg(not(feature = "tun-tcp"))]
     let startup_ws_target = endpoint.startup_physical_address_slot().and_then(|slot| {
         let (AddressPlan::Domain(domain), port, resolver) = raw_physical_target(outbound)? else {
@@ -1025,7 +865,7 @@ pub(super) fn prepare_raw_native_detour(
     #[cfg(feature = "tun-tcp")]
     let startup_ws_target: Option<StartupWsTarget> = None;
 
-    Ok(PreparedDetour::Vless {
+    Ok(PreparedDetour::Proxy {
         meta: detour_meta_for_outbound(outbound),
         endpoint: Arc::new(endpoint),
         counters,
@@ -1253,6 +1093,21 @@ pub(crate) fn prepare_dns_detours_from_outbounds(
     )
 }
 
+// Cache insertion always precedes this step. Bind only the returned copy,
+// including group members, so cloning a leaf for an upload keeps nested dials
+// alive without making the backend own itself.
+fn retain_detour_backend(detour: &mut PreparedDetour, owners: &Arc<DetourTransportOwners>) {
+    match detour {
+        PreparedDetour::Proxy { _owners: lease, .. } => Arc::clone_from(lease, owners),
+        PreparedDetour::Group { leaves, .. } | PreparedDetour::StaticGroup { leaves, .. } => {
+            for leaf in leaves.values_mut() {
+                retain_detour_backend(leaf, owners);
+            }
+        }
+        PreparedDetour::Direct { .. } => {}
+    }
+}
+
 pub(super) fn prepare_detours_from_source(
     source: DetourConfigSource<'_>,
     indices: impl IntoIterator<Item = usize>,
@@ -1266,16 +1121,18 @@ pub(super) fn prepare_detours_from_source(
         return Ok(HashMap::new());
     }
     let outbounds = source.outbounds();
-    let env = {
-        let needs = DetourTransportNeeds::from_outbounds(outbounds);
-        Some(DetourDialEnv::new(source, platform, dns_slot, needs)?)
-    };
+    let needs = DetourTransportNeeds::from_outbounds(outbounds);
+    let env = DetourDialEnv::new(source, platform, dns_slot, needs)?;
+    let owners = Arc::new(DetourTransportOwners {
+        _detour_backend: Some(env.backend.clone()),
+        ..env.owners.as_ref().clone()
+    });
 
     let mut ctx = DetourPrepareCtx {
         source,
         base_platform: platform,
         client,
-        env,
+        env: Some(env),
         group_registry_slot,
         fallback_registry: None,
         cache: HashMap::new(),
@@ -1286,7 +1143,8 @@ pub(super) fn prepare_detours_from_source(
         if detours.contains_key(&idx) {
             continue;
         }
-        let prepared = prepare_outbound_node(&mut ctx, idx)?;
+        let mut prepared = prepare_outbound_node(&mut ctx, idx)?;
+        retain_detour_backend(&mut prepared, &owners);
         detours.insert(idx, Arc::new(prepared));
     }
     Ok(detours)
@@ -1332,7 +1190,7 @@ mod detour_runtime_reuse_and_routing_tests {
         )
         .unwrap();
         drop(plan);
-        let PreparedDetour::Vless {
+        let PreparedDetour::Proxy {
             endpoint,
             startup_ws_target,
             ..
@@ -1437,12 +1295,16 @@ mod detour_runtime_reuse_and_routing_tests {
         let slot = Arc::new(OnceLock::new());
         let full_map =
             prepare_detours_map(&plan, [wg_idx], &platform_with_hub, None, None, &slot).unwrap();
-        let PreparedDetour::Vless { endpoint, .. } = full_map.get(&wg_idx).unwrap().as_ref() else {
-            panic!("expected Vless/Wireguard PreparedDetour");
+        let PreparedDetour::Proxy { endpoint, .. } = full_map
+            .get(&wg_idx)
+            .expect("full WireGuard detour")
+            .as_ref()
+        else {
+            panic!("expected prepared proxy detour");
         };
-        let RawNativeEndpoint::Wireguard(rt_full) = endpoint.as_ref() else {
-            panic!("expected RawNativeEndpoint::Wireguard");
-        };
+        let rt_full = endpoint
+            .wireguard_runtime()
+            .expect("prepared WireGuard endpoint");
         assert!(
             Arc::ptr_eq(rt_full, &canonical),
             "Full config detour prepare must reuse canonical DetourHub WireguardEndpointRuntime"
@@ -1456,15 +1318,15 @@ mod detour_runtime_reuse_and_routing_tests {
             None,
         )
         .unwrap();
-        let PreparedDetour::Vless {
+        let PreparedDetour::Proxy {
             endpoint: ep_ob, ..
         } = ob_map.get(&wg_idx).unwrap().as_ref()
         else {
-            panic!("expected Vless/Wireguard PreparedDetour");
+            panic!("expected prepared proxy detour");
         };
-        let RawNativeEndpoint::Wireguard(rt_ob) = ep_ob.as_ref() else {
-            panic!("expected RawNativeEndpoint::Wireguard");
-        };
+        let rt_ob = ep_ob
+            .wireguard_runtime()
+            .expect("prepared WireGuard endpoint");
         assert!(
             Arc::ptr_eq(rt_ob, &canonical),
             "OutboundsOnly DNS detour prepare must reuse canonical DetourHub WireguardEndpointRuntime"
@@ -1481,15 +1343,13 @@ mod detour_runtime_reuse_and_routing_tests {
             None,
         )
         .unwrap();
-        let PreparedDetour::Vless {
+        let PreparedDetour::Proxy {
             endpoint: ep_late, ..
         } = late_map.get(&wg_idx).unwrap().as_ref()
         else {
-            panic!("expected Vless/Wireguard PreparedDetour");
+            panic!("expected prepared proxy detour");
         };
-        let RawNativeEndpoint::Wireguard(rt_late) = ep_late.as_ref() else {
-            panic!("expected RawNativeEndpoint::Wireguard");
-        };
+        let rt_late = ep_late.wireguard_runtime().expect("prepared WireGuard endpoint");
         let dst = Destination::new(Network::Tcp, Host::Ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))), 53);
         let facts = Arc::new(crate::vless_raw_state::RawSessionFacts::default());
         let counters = Arc::new(RawCounters::default());

@@ -739,28 +739,6 @@ where
         guard.remove(pos).map(|(_, meta)| meta)
     }
 
-    pub(super) fn sleep_sync_egress_reject_delay(
-        delay: Duration,
-        deadline: Instant,
-        cancellation: &CancellationToken,
-        poll_interval: Duration,
-    ) -> Result<(), TcpDispatchError> {
-        let until = Instant::now()
-            .checked_add(delay)
-            .map_or(deadline, |target| target.min(deadline));
-        let step = poll_interval.clamp(Duration::from_millis(1), Duration::from_millis(25));
-        loop {
-            if cancellation.is_cancelled() {
-                return Err(TcpDispatchError::Cancelled);
-            }
-            let now = Instant::now();
-            if now >= until {
-                return Ok(());
-            }
-            std::thread::sleep(until.saturating_duration_since(now).min(step));
-        }
-    }
-
     /// Applies the selected direct outbound's policy to each eligible address.
     pub(crate) fn direct_targets_with_resolver<Q: Resolver>(
         &self,
@@ -784,7 +762,7 @@ where
         }
     }
 
-    pub(super) fn direct_targets_with_resolver_and_delay<Q: Resolver>(
+    fn direct_targets_with_resolver_and_delay<Q: Resolver>(
         &self,
         routed: &RoutedTcpTarget,
         resolver: &Q,

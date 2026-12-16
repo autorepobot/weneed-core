@@ -91,14 +91,11 @@ impl HttpOutboundEndpoint {
         OuterTransportSecurity::validate_tcp_purpose(
             &platform,
             purpose,
-            plan.unix_path().is_some(),
+            plan.endpoint().is_unix(),
         )?;
         let legacy_source = prepare_legacy_source(outbound)?;
         let server = ProxyPhysicalServer::prepare(ProxyPhysicalServerInit {
-            address: plan.address(),
-            port: plan.port(),
-            unix_path: plan.unix_path(),
-            discovery: plan.discovery(),
+            endpoint: plan.endpoint(),
             dial_options: outbound.dial_options(),
             named_resolver: plan.domain_resolver(),
             backend: resolution_backend,
@@ -694,7 +691,10 @@ impl fmt::Debug for HttpOutboundEndpoint {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("HttpOutboundEndpoint")
-            .field("port", &self.plan.port())
+            .field(
+                "port",
+                &self.plan.endpoint().network().map(|(_, port)| port),
+            )
             .field("http_version", &self.plan.http_version())
             .finish_non_exhaustive()
     }

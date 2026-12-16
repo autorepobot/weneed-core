@@ -3,6 +3,7 @@
 
 #[cfg(feature = "transport-mkcp")]
 use std::collections::HashMap;
+#[cfg(any(feature = "transport-quic", feature = "transport-mkcp"))]
 use std::io;
 #[cfg(any(
     feature = "transport-legacy-http",
@@ -44,28 +45,38 @@ use tokio::task::JoinSet;
 #[cfg(any(feature = "transport-mkcp", feature = "transport-quic"))]
 use weneed_config_adapter::InboundAccessControl;
 use weneed_reality_server_flight::CancellationToken;
-use crate::connection_budget::StreamBudget;
-use crate::native_socks_transport::NativeFrontendReport;
+#[cfg(any(
+    feature = "transport-legacy-http",
+    feature = "transport-grpc",
+    feature = "transport-mkcp",
+    feature = "transport-quic"
+))]
+use crate::{
+    connection_budget::StreamBudget, native_socks_transport::NativeFrontendReport,
+    sni_router::SniRouterServices, socks_raw_async_session::AsyncRawSocksSessionReport,
+};
 #[cfg(feature = "transport-quic")]
 use crate::raw_server_async_observe::RawServerAsyncObserver;
 #[cfg(feature = "transport-mkcp")]
 use crate::raw_server_async_session::select_establishment;
 #[cfg(feature = "transport-mkcp")]
 use crate::raw_tls_config::{AcceptServerTlsOutcome, accept_server_tls_async};
-use crate::sni_router::SniRouterServices;
-use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 #[cfg(feature = "transport-xhttp")]
 use super::prepare::ShadowsocksXhttpRuntime;
 #[cfg(any(
-feature = "transport-legacy-http",
-feature = "transport-grpc",
-feature = "transport-xhttp",
-feature = "transport-quic",
-feature = "transport-mkcp"
+    feature = "transport-legacy-http",
+    feature = "transport-grpc",
+    feature = "transport-mkcp",
+    feature = "transport-quic"
 ))]
-use super::carriers::RegisteredShadowsocksObserver;
-use super::wire_tcp::serve_shadowsocks_wire_io;
-use super::prepare::{ShadowsocksInboundSecurity, ShadowsocksInboundCarrier, PreparedShadowsocksInbound};
+use super::{
+    carriers::RegisteredShadowsocksObserver, prepare::PreparedShadowsocksInbound,
+    wire_tcp::serve_shadowsocks_wire_io,
+};
+#[cfg(any(feature = "transport-quic", feature = "transport-mkcp", feature = "transport-legacy-http"))]
+use super::prepare::ShadowsocksInboundSecurity;
+#[cfg(any(feature = "transport-quic", feature = "transport-mkcp", feature = "transport-legacy-http"))]
+use super::prepare::ShadowsocksInboundCarrier;
 #[cfg(feature = "transport-grpc")]
 use super::prepare::ShadowsocksGrpcConfig;
 
@@ -426,7 +437,7 @@ pub async fn run_shadowsocks_quic_listener(
     services: Arc<SniRouterServices>,
     listener_budget: Arc<crate::connection_budget::ConnectionBudget>,
     streams: StreamBudget,
-    is_native: bool,
+    migration: bool,
     parent: CancellationToken,
     stop: CancellationToken,
 ) -> io::Result<()> {
@@ -440,7 +451,7 @@ pub async fn run_shadowsocks_quic_listener(
         tls.clone(),
         quic_plan,
         prepared.limits,
-        is_native,
+        migration,
         access_control,
         prepared.quic_general,
         services.resource_budgets.quic_limits(),

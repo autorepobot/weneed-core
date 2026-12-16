@@ -349,12 +349,6 @@ impl CoreConfigPlan {
         &self.warnings
     }
 
-    /// Whether this was compiled from native JSON.
-    #[must_use]
-    pub fn is_native(&self) -> bool {
-        self.dns().is_some_and(|dns| dns.native().is_some())
-    }
-
     pub(crate) fn with_tuns(mut self, tuns: Vec<NativeTunPlan>) -> Self {
         self.tuns = tuns.into_boxed_slice();
         self
@@ -538,7 +532,7 @@ mod tests {
             "route": {"final": "direct"}
         }"#;
         let plan = load_core_config_json(native).expect("native JSON must still load");
-        assert!(plan.is_native());
+        assert!(plan.dns().is_some_and(|dns| !dns.is_explicit_config()));
         assert_eq!(plan.inbounds().len(), 1);
     }
 
@@ -551,7 +545,7 @@ mod tests {
             \"route\": {\"final\": \"direct\"}\
         }";
         let plan = load_core_config_json(bom_native).expect("leading UTF-8 BOM should be accepted");
-        assert!(plan.is_native());
+        assert!(plan.dns().is_some_and(|dns| !dns.is_explicit_config()));
         assert_eq!(plan.inbounds().len(), 1);
 
         let bom_unshare = "\u{feff}{\"general\":{\"networkNamespaces\":[{\"type\":\"unshare\"}]}}";

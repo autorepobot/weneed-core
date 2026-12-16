@@ -158,7 +158,16 @@ fn xhttp_directionality_multivalue_headers_dual_header_limits_and_host_array() {
     ok_h3_ka["inbound"][0]["transport"]["settings"]["httpVersions"] = json!(["h3"]);
     ok_h3_ka["outbound"][0]["transport"]["settings"]["httpVersion"] = json!("h3");
     ok_h3_ka["outbound"][0]["transport"]["settings"]["xmux"] = json!({"keepAliveSecs": 15});
-    let h3_plan = parse_native_config_json(&ok_h3_ka.to_string()).unwrap();
+    if !cfg!(feature = "experimental-h3") {
+        let error = parse_native_config_json(&ok_h3_ka.to_string())
+            .expect_err("a build without H3 must reject an explicit H3 carrier");
+        assert_eq!(
+            error.path(),
+            "$.inbound[0].transport.settings.httpVersions[0]"
+        );
+        return;
+    }
+    let h3_plan = parse_native_config_json(&ok_h3_ka.to_string()).expect("H3 is enabled");
     match h3_plan.outbounds()[0].stream().unwrap().xhttp().unwrap().native().unwrap() {
         NativeXhttpPlan::Outbound { version, xmux } => {
             assert_eq!(version, XhttpHttpVersion::H3);
@@ -264,7 +273,13 @@ fn xhttp_download_client_cert_identity_boundary_auto_reload_and_hopping_strip() 
         ],
         "route": {"final": "xhttp-h3-dl"}
     });
-    let plan = parse_native_config_json(&valid_download.to_string()).unwrap();
+    if !cfg!(feature = "experimental-h3") {
+        let error = parse_native_config_json(&valid_download.to_string())
+            .expect_err("a build without H3 must reject an explicit H3 carrier");
+        assert_eq!(error.path(), "$.outbound[1].transport.settings.httpVersion");
+        return;
+    }
+    let plan = parse_native_config_json(&valid_download.to_string()).expect("H3 is enabled");
     let dl = plan.outbounds()[1].stream().unwrap().xhttp_download().unwrap();
     assert!(!dl.shares_main_target);
     assert_eq!(dl.dial_options.detour_index, Some(0));

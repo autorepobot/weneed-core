@@ -27,7 +27,6 @@ pub struct WsPlan {
     headers: BTreeMap<String, String>,
     heartbeat_period: u32,
     max_early_data: u32,
-    is_native: bool,
     hosts: Vec<String>,
     ordered_headers: Vec<(String, String)>,
     request_headers: Vec<H1HeaderEntry>,
@@ -79,12 +78,6 @@ impl WsPlan {
     #[must_use]
     pub const fn max_early_data(&self) -> u32 {
         self.max_early_data
-    }
-
-    /// Whether this plan originated from native JSON configuration.
-    #[must_use]
-    pub const fn is_native(&self) -> bool {
-        self.is_native
     }
 
     /// Native multi-host allowlist (inbound) or derived authority (outbound).
@@ -547,7 +540,6 @@ impl WsPlan {
             headers: BTreeMap::new(),
             heartbeat_period,
             max_early_data,
-            is_native: true,
             hosts,
             ordered_headers,
             request_headers,

@@ -5,11 +5,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
 
 use serde_json::Value;
 use weneed_routing_core::DnsResolverId;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::certificates::Certificates;
 use super::connection_policy::{
@@ -76,14 +75,6 @@ impl VmessOutboundCipher {
     #[must_use]
     pub const fn is_plaintext(self) -> bool {
         !self.is_aead()
-    }
-
-    pub(crate) const fn to_legacy_security(self) -> crate::VmessSecurity {
-        match self {
-            Self::Aes128Gcm => crate::VmessSecurity::Aes128Gcm,
-            Self::ChaCha20Poly1305 => crate::VmessSecurity::ChaCha20Poly1305,
-            Self::Auto | Self::None | Self::Zero => crate::VmessSecurity::Auto,
-        }
     }
 }
 
@@ -227,10 +218,7 @@ impl fmt::Debug for NativeVmessInboundPlan {
 /// Validated native JSON `protocol: "vmess"` outbound plan.
 #[derive(Clone, Eq, PartialEq)]
 pub struct NativeVmessOutboundPlan {
-    address: AddressPlan,
-    port: u16,
-    unix_path: Option<Box<str>>,
-    discovery: Option<crate::ServerDiscoveryPlan>,
+    endpoint: crate::OutboundServerEndpointPlan,
     uuid: [u8; 16],
     cipher: VmessOutboundCipher,
     global_padding: bool,
@@ -246,34 +234,10 @@ pub struct NativeVmessOutboundPlan {
 }
 
 impl NativeVmessOutboundPlan {
-    /// Returns the server address (loopback placeholder when `unix_path` is set).
+    /// Returns the configured network or Unix server, including discovery settings.
     #[must_use]
-    pub const fn address(&self) -> &AddressPlan {
-        &self.address
-    }
-
-    /// Returns the server TCP/UDP port (`0` when `unix_path` is set).
-    #[must_use]
-    pub const fn port(&self) -> u16 {
-        self.port
-    }
-
-    /// Returns the optional Unix domain socket path for `server.unixPath`.
-    #[must_use]
-    pub fn unix_path(&self) -> Option<&str> {
-        self.unix_path.as_deref()
-    }
-
-    /// Returns optional `server.discovery` settings.
-    #[must_use]
-    pub const fn discovery(&self) -> Option<&crate::ServerDiscoveryPlan> {
-        self.discovery.as_ref()
-    }
-
-    /// Reports whether this outbound dials a Unix domain socket rather than TCP/UDP host:port.
-    #[must_use]
-    pub const fn is_unix(&self) -> bool {
-        self.unix_path.is_some()
+    pub const fn endpoint(&self) -> &crate::OutboundServerEndpointPlan {
+        &self.endpoint
     }
 
     /// Returns the 16-byte VMess client UUID.
@@ -360,13 +324,17 @@ impl NativeVmessOutboundPlan {
     }
 }
 
+impl Drop for NativeVmessOutboundPlan {
+    fn drop(&mut self) {
+        self.uuid.zeroize();
+    }
+}
+
 impl fmt::Debug for NativeVmessOutboundPlan {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("NativeVmessOutboundPlan")
-            .field("address", &self.address)
-            .field("port", &self.port)
-            .field("unix_path", &self.unix_path)
+            .field("endpoint", &self.endpoint)
             .field("uuid", &"[redacted]")
             .field("cipher", &self.cipher)
             .field("global_padding", &self.global_padding)
@@ -380,14 +348,6 @@ impl fmt::Debug for NativeVmessOutboundPlan {
             .field("dial_sources", &self.dial_sources)
             .finish_non_exhaustive()
     }
-}
-
-struct ParsedOutboundServer {
-    address_path: Option<String>,
-    address: AddressPlan,
-    port: u16,
-    unix_path: Option<Box<str>>,
-    discovery: Option<crate::ServerDiscoveryPlan>,
 }
 
 /// Parses one native JSON `protocol: "vmess"` inbound.
@@ -583,20 +543,21 @@ pub(super) fn parse_outbound(
     certificates: &mut Certificates<'_>,
     limits: GeneralLimits,
     general_quic: super::NativeQuicGeneralPlan,
-    mut dial: super::xhttp_download::Dial<'_>,
+    dial: super::xhttp_download::Dial<'_>,
     tun_platform: TunHostPlatform,
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<(NativeVmessOutboundPlan, StreamPlan), ConfigError> {
     let hopping_peek = super::quic::peek_xhttp_hopping(object)?;
-    let ParsedOutboundServer {
+    let super::server_plan::ParsedServerEndpoint {
+        endpoint,
         address_path,
-        address,
-        port: port_number,
-        unix_path,
-        discovery,
-    } = parse_outbound_server(object, hopping_peek.as_ref(), tun_platform)?;
-    dial.parent_unix_path.clone_from(&unix_path);
-    dial.parent_discovery.clone_from(&discovery);
+    } = super::server_plan::parse_outbound_server_endpoint(
+        object,
+        true,
+        "",
+        hopping_peek.as_ref(),
+        tun_platform,
+    )?;
     let has_detour = dial.parent_options.detour.is_some();
 
     let sec_settings = object
@@ -623,7 +584,7 @@ pub(super) fn parse_outbound(
 
     let stream = super::transport::parse(
         object,
-        Role::Client(&address, port_number),
+        Role::Client(&endpoint),
         certificates,
         limits,
         general_quic,
@@ -724,7 +685,8 @@ pub(super) fn parse_outbound(
 
     if let Some(addr_path) = address_path
         && matches!(stream.security(), StreamSecurityPlan::None)
-        && needs_public_warning(&address)
+        && let Some((address, _)) = endpoint.network()
+        && needs_public_warning(address)
     {
         if cipher.is_plaintext() {
             if !has_detour {
@@ -743,10 +705,7 @@ pub(super) fn parse_outbound(
 
     Ok((
         NativeVmessOutboundPlan {
-            address,
-            port: port_number,
-            unix_path,
-            discovery,
+            endpoint,
             uuid: client_uuid,
             cipher,
             global_padding,
@@ -762,40 +721,6 @@ pub(super) fn parse_outbound(
         },
         stream,
     ))
-}
-
-fn parse_outbound_server(
-    object: &mut JsonObject,
-    hopping_peek: Option<&super::quic::HoppingPeek>,
-    tun_platform: TunHostPlatform,
-) -> Result<ParsedOutboundServer, ConfigError> {
-    let parsed = super::server_plan::parse_outbound_server_endpoint(
-        object,
-        true,
-        "",
-        hopping_peek,
-        tun_platform,
-    )?;
-    let (address, port, unix_path, discovery) = match parsed.endpoint {
-        crate::OutboundServerEndpointPlan::Unix { path, .. } => (
-            AddressPlan::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            0,
-            Some(path),
-            None,
-        ),
-        crate::OutboundServerEndpointPlan::Tcp {
-            address,
-            port,
-            discovery,
-        } => (address, port, None, discovery),
-    };
-    Ok(ParsedOutboundServer {
-        address_path: parsed.address_path,
-        address,
-        port,
-        unix_path,
-        discovery,
-    })
 }
 
 fn parse_outbound_cipher(settings: &mut JsonObject) -> Result<VmessOutboundCipher, ConfigError> {

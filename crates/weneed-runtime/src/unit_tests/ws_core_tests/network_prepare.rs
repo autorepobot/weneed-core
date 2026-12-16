@@ -80,11 +80,18 @@ async fn ordinary_tls_endpoint_stop_wakes_a_silent_handshake_before_deadline() {
     let authority = platform.network_authority().clone();
     let endpoint = crate::vless_raw_native::RawEndpoint::prepare(
         &plan.outbounds()[0],
-        platform,
-        None,
-        Arc::new(crate::vless_raw_state::RawCounters::default()),
-        None,
-        Arc::new(FirstAddress),
+        weneed_protocols::vless_raw_native::RawEndpointPrepareContext {
+            platform,
+            download_platform: None,
+            client: None,
+            counters: Arc::new(crate::vless_raw_state::RawCounters::default()),
+            resolution_backend: None,
+            selector: Arc::new(FirstAddress),
+            ws_domain_mode: weneed_protocols::vless_raw_native::WsDomainResolutionMode::Startup,
+            quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
+            quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+            runtime: None,
+        },
     )
     .unwrap();
     let cancellation = CancellationToken::new();
@@ -155,11 +162,18 @@ async fn wss_network_tls_protocol_close_precedes_native_retirement(
     let plan = parse_native_config_json(&value.to_string()).unwrap();
     let endpoint = crate::vless_raw_native::RawEndpoint::prepare(
         &plan.outbounds()[0],
-        platform(),
-        None,
-        Arc::new(crate::vless_raw_state::RawCounters::default()),
-        None,
-        Arc::new(FirstAddress),
+        weneed_protocols::vless_raw_native::RawEndpointPrepareContext {
+            platform: platform(),
+            download_platform: None,
+            client: None,
+            counters: Arc::new(crate::vless_raw_state::RawCounters::default()),
+            resolution_backend: None,
+            selector: Arc::new(FirstAddress),
+            ws_domain_mode: weneed_protocols::vless_raw_native::WsDomainResolutionMode::Startup,
+            quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
+            quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+            runtime: None,
+        },
     )
     .unwrap();
     let cancellation = CancellationToken::new();

@@ -5,7 +5,7 @@
 //! credentials, certificates, loopback echo sockets and dynamic ports.
 use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite, NativeStreamingWrite};
 use crate::trojan_protocol::PasswordHash;
-use crate::trojan_raw_native::TrojanEndpoint;
+use crate::vless_raw_native::{RawEndpoint, RawEndpointPrepareContext, WsDomainResolutionMode};
 use crate::trojan_udp::{TrojanUdpError, split_udp_association, wire_destination};
 use crate::vless_raw_state::{RawCounters, RawSessionFacts, VlessRawBodyMode, VlessRawSecurity};
 use crate::{
@@ -62,19 +62,27 @@ fn outbound() -> CoreConfigPlan {
     .unwrap()
 }
 
-fn endpoint() -> TrojanEndpoint {
+fn endpoint(config: &CoreConfigPlan) -> RawEndpoint {
     let platform = PlatformNetwork::new(
         Arc::new(AllowAllSocketPolicy),
         PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::TrojanRawTcp),
     );
-    TrojanEndpoint::prepare(
-        &outbound().outbounds()[0],
-        platform,
-        Arc::new(RawCounters::default()),
-        None,
-        Arc::new(FirstAddress),
+    RawEndpoint::prepare(
+        &config.outbounds()[0],
+        RawEndpointPrepareContext {
+            platform,
+            download_platform: None,
+            client: None,
+            counters: Arc::new(RawCounters::default()),
+            resolution_backend: None,
+            selector: Arc::new(FirstAddress),
+            ws_domain_mode: WsDomainResolutionMode::Scoped,
+            quic_general: config.quic(),
+            quic_limits: config.quic_limits(),
+            runtime: None,
+        },
     )
-    .unwrap()
+    .expect("prepare the configured Trojan endpoint")
 }
 
 fn routing_target(network: Network, address: SocketAddr, domain: bool) -> Destination {
@@ -87,7 +95,7 @@ fn routing_target(network: Network, address: SocketAddr, domain: bool) -> Destin
 }
 
 async fn tcp_round_trip(
-    endpoint: &TrojanEndpoint,
+    endpoint: &RawEndpoint,
     target: &Destination,
     payload: &[u8],
 ) -> Result<(), Box<dyn Error>> {
@@ -121,7 +129,8 @@ async fn tcp_round_trip(
 }
 
 async fn udp_round_trip(
-    endpoint: &TrojanEndpoint,
+    endpoint: &RawEndpoint,
+    authentication: PasswordHash,
     first: SocketAddr,
     second: SocketAddr,
 ) -> Result<(), Box<dyn Error>> {
@@ -132,8 +141,9 @@ async fn udp_round_trip(
     });
     let cancel = CancellationToken::new();
     let deadline = Instant::now() + IO_BOUND;
-    let io = endpoint.connect(deadline, &cancel, &facts, None).await?;
-    let authentication = PasswordHash::from_wire_bytes_ref(endpoint.authentication())?;
+    let io = endpoint
+        .connect_transport(deadline, &cancel, &facts, None)
+        .await?;
     let first_target = routing_target(Network::Udp, first, false);
     let second_target = routing_target(Network::Udp, second, false);
     let first_wire = wire_destination(&first_target)?;
@@ -201,7 +211,15 @@ async fn udp_round_trip(
 #[tokio::test]
 #[ignore = "requires the loopback external-peer orchestrator"]
 async fn external_trojan_peer_round_trip() {
-    let endpoint = endpoint();
+    let config = outbound();
+    let endpoint = endpoint(&config);
+    let weneed_config_adapter::OutboundProtocolPlan::Trojan(plan) =
+        config.outbounds()[0].protocol()
+    else {
+        panic!("fixture must provide a Trojan server")
+    };
+    let authentication = PasswordHash::from_wire_bytes_ref(plan.password_sha224_hex())
+        .expect("validated Trojan hash");
     let tcp = socket("TROJAN_INTEROP_TCP");
     let first = socket("TROJAN_INTEROP_UDP1");
     let second = socket("TROJAN_INTEROP_UDP2");
@@ -228,7 +246,9 @@ async fn external_trojan_peer_round_trip() {
         )
         .await
         .unwrap();
-        udp_round_trip(&endpoint, first, second).await.unwrap();
+        udp_round_trip(&endpoint, authentication, first, second)
+            .await
+            .expect("multi-target Trojan UDP interop");
     })
     .await
     .expect("external peer round-trip deadline");

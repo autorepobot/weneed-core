@@ -14,7 +14,9 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+#[cfg(feature = "tun-tcp")]
+use std::sync::atomic::AtomicU16;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -24,6 +26,7 @@ use http::{HeaderValue, Method, Response, StatusCode};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use rustls::pki_types::CertificateDer;
+#[cfg(feature = "tun-tcp")]
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use weneed_config_adapter::{
@@ -36,18 +39,23 @@ use weneed_h3_transport::congestion::{
 };
 use weneed_h3_transport::{h3, h3_quinn};
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{Host, InboundIdentity, InboundProtocol, Network};
+#[cfg(feature = "tun-tcp")]
+use weneed_routing_core::Network;
+use weneed_routing_core::{Host, InboundIdentity, InboundProtocol};
 
 use super::accounts::{Hysteria2AuthOutcome, Hysteria2AuthenticatedUser, Hysteria2InboundRuntime};
 use super::masquerade::PreparedMasquerade;
 use super::obfs::ObfsUdpSocket;
 use super::quic_ech::QuicInitialHelloCache;
 use super::protocol::{
-    AUTH_PATH, AUTH_RESPONSE_STATUS, CLOSE_ERR_CODE_OK, DEFAULT_MAX_DATAGRAM_FRAME_SIZE,
-    FRAME_TYPE_TCP_REQUEST, HEADER_AUTH, HEADER_CC_RX, HEADER_PADDING, HEADER_UDP,
-    UdpDatagramFrame, UdpDefragmenter, encode_fragmented_udp, parse_cc_rx_header,
-    parse_destination, parse_host_port, random_padding_ascii, read_tcp_request_after_type,
-    read_varint, write_tcp_response,
+    AUTH_PATH, AUTH_RESPONSE_STATUS, CLOSE_ERR_CODE_OK, FRAME_TYPE_TCP_REQUEST, HEADER_AUTH,
+    HEADER_CC_RX, HEADER_PADDING, HEADER_UDP, parse_cc_rx_header, parse_host_port,
+    random_padding_ascii, read_tcp_request_after_type, read_varint, write_tcp_response,
+};
+#[cfg(feature = "tun-tcp")]
+use super::protocol::{
+    DEFAULT_MAX_DATAGRAM_FRAME_SIZE, UdpDatagramFrame, UdpDefragmenter, encode_fragmented_udp,
+    parse_destination,
 };
 use crate::connection_policy::AdmittedPolicySession;
 use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeUploadReady};

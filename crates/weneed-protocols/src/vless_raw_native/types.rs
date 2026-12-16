@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use std::fmt;
+use zeroize::Zeroize;
 #[cfg(feature = "transport-xhttp")]
 use std::net::Ipv4Addr;
 use std::net::{IpAddr, SocketAddr};
@@ -53,7 +54,7 @@ pub enum VlessRawPrepareError {
 }
 impl fmt::Display for VlessRawPrepareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "raw VLESS preparation: {self:?}")
+        write!(f, "stream endpoint preparation: {self:?}")
     }
 }
 impl std::error::Error for VlessRawPrepareError {}
@@ -77,6 +78,13 @@ pub(super) struct NativeTrojanOutboundState {
     pub(super) udp_relay: bool,
 }
 
+impl Drop for NativeTrojanOutboundState {
+    fn drop(&mut self) {
+        self.password_sha224_hex.zeroize();
+        self.vision_sync_marker.zeroize();
+    }
+}
+
 #[derive(Clone)]
 pub struct NativeVmessCarrier {
     pub(super) uuid: [u8; 16],
@@ -85,6 +93,12 @@ pub struct NativeVmessCarrier {
     pub(super) auth_len: weneed_vmess_wire::VmessAuthLengthMode,
     pub(super) tcp_relay: bool,
     pub(super) udp_relay: bool,
+}
+
+impl Drop for NativeVmessCarrier {
+    fn drop(&mut self) {
+        self.uuid.zeroize();
+    }
 }
 
 impl NativeVmessCarrier {
@@ -342,6 +356,33 @@ impl XhttpDownloadEndpoint {
     }
 }
 
+/// Runtime-owned resources installed before creating any shared carrier or pool.
+/// Standalone clients and reverse bridges can omit this context.
+pub struct RawEndpointRuntime<'a> {
+    pub ntp_clock: &'a Arc<crate::ntp_sync::NtpClock>,
+    #[cfg(feature = "transport-mkcp")]
+    pub mkcp: Option<&'a crate::mkcp::client::ClientDrivers>,
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    pub quic: Option<&'a Arc<crate::vless_quic::client::ClientRegistry>>,
+    #[cfg(feature = "transport-xhttp")]
+    pub xhttp: Option<&'a Arc<crate::xhttp_tcp_tasks::XhttpTcpTasks>>,
+}
+
+impl<'a> RawEndpointRuntime<'a> {
+    #[must_use]
+    pub const fn new(ntp_clock: &'a Arc<crate::ntp_sync::NtpClock>) -> Self {
+        Self {
+            ntp_clock,
+            #[cfg(feature = "transport-mkcp")]
+            mkcp: None,
+            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            quic: None,
+            #[cfg(feature = "transport-xhttp")]
+            xhttp: None,
+        }
+    }
+}
+
 /// Shared options and runtime dependencies for preparing a [`RawEndpoint`].
 pub struct RawEndpointPrepareContext<'a> {
     pub platform: PlatformNetwork,
@@ -353,6 +394,7 @@ pub struct RawEndpointPrepareContext<'a> {
     pub ws_domain_mode: WsDomainResolutionMode,
     pub quic_general: weneed_config_adapter::NativeQuicGeneralPlan,
     pub quic_limits: weneed_config_adapter::GeneralQuicLimits,
+    pub runtime: Option<RawEndpointRuntime<'a>>,
 }
 
 pub(super) struct PhysicalEndpointServerInput<'a> {
@@ -366,72 +408,32 @@ pub(super) struct PhysicalEndpointServerInput<'a> {
     pub platform: &'a PlatformNetwork,
     pub named_resolver: Option<weneed_routing_core::DnsResolverId>,
     pub startup_domain: bool,
-    pub allow_ipv6: bool,
 }
 
 pub(super) fn prepare_physical_endpoint_server(
     input: &PhysicalEndpointServerInput<'_>,
-) -> Result<PhysicalServer, VlessRawPrepareError> {
+) -> PhysicalServer {
     let pass_domain_to_detour =
         input.dial_options.detour.is_some() && !input.has_explicit_domain_resolver;
     if input.startup_domain && input.discovery.is_none() && !pass_domain_to_detour {
-        return prepare_physical_server_with_ipv6(input, true);
+        let slot = match input.address {
+            AddressPlan::Ip(address) => OnceLock::from(SocketAddr::new(*address, input.port)),
+            AddressPlan::Domain(_) => OnceLock::new(),
+        };
+        return PhysicalServer::Startup(Arc::new(slot));
     }
-    if let AddressPlan::Ip(ip) = input.address
-        && !(ip.is_ipv4() || input.allow_ipv6)
-    {
-        return Err(VlessRawPrepareError::Unsupported(
-            "physical server must be an IPv4 literal or domain",
-        ));
-    }
-    Ok(PhysicalServer::Endpoint(
+    PhysicalServer::Endpoint(
         crate::server_resolution::ServerEndpointResolver::new(
             input.address.clone(),
             input.port,
             input.discovery.cloned(),
             input.named_resolver,
             pass_domain_to_detour,
-            input.allow_ipv6,
+            true,
             input.dial_options.ip_strategy,
             input.backend.cloned(),
             Arc::clone(input.selector),
             input.platform.network_authority().clone(),
         ),
-    ))
+    )
 }
-
-pub(super) fn prepare_physical_server_with_ipv6(
-    input: &PhysicalEndpointServerInput<'_>,
-    startup_domain: bool,
-) -> Result<PhysicalServer, VlessRawPrepareError> {
-    match input.address {
-        AddressPlan::Ip(address) if address.is_ipv4() || input.allow_ipv6 => {
-            Ok(PhysicalServer::Startup(Arc::new(OnceLock::from(
-                SocketAddr::new(*address, input.port),
-            ))))
-        }
-        AddressPlan::Domain(_) if startup_domain => Ok(PhysicalServer::Startup(Arc::default())),
-        AddressPlan::Domain(domain) => {
-            let domain = weneed_routing_core::DomainName::new(domain.clone()).map_err(|_| {
-                VlessRawPrepareError::Configuration("invalid physical server domain")
-            })?;
-            let backend = input.backend.cloned().ok_or(VlessRawPrepareError::Configuration(
-                "scoped physical resolver backend required",
-            ))?;
-            Ok(PhysicalServer::Scoped(
-                ScopedServerResolver::new(
-                    domain,
-                    input.port,
-                    backend,
-                    Arc::clone(input.selector),
-                    input.platform.network_authority().clone(),
-                )
-                .with_named_resolver(input.named_resolver),
-            ))
-        }
-        AddressPlan::Ip(_) => Err(VlessRawPrepareError::Unsupported(
-            "physical server must be an IPv4 literal or domain",
-        )),
-    }
-}
-

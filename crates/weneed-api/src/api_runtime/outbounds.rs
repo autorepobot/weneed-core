@@ -31,27 +31,6 @@ pub(super) enum Origin {
     Endpoint(&'static str),
 }
 
-impl Origin {
-    fn from_plan(protocol: &OutboundProtocolPlan) -> Self {
-        match protocol {
-            OutboundProtocolPlan::Freedom(_) => Self::Protocol("direct"),
-            OutboundProtocolPlan::Blackhole => Self::Protocol("blackhole"),
-            OutboundProtocolPlan::Vless(_) => Self::Protocol("vless"),
-            OutboundProtocolPlan::AnyTls(_) => Self::Protocol("anytls"),
-            OutboundProtocolPlan::Hysteria2(_) => Self::Protocol("hysteria2"),
-            OutboundProtocolPlan::Tuic(_) => Self::Protocol("tuic"),
-            OutboundProtocolPlan::Trojan(_) => Self::Protocol("trojan"),
-            OutboundProtocolPlan::Shadowsocks(_) => Self::Protocol("shadowsocks"),
-            OutboundProtocolPlan::Vmess(_) => Self::Protocol("vmess"),
-            OutboundProtocolPlan::Http(_) => Self::Protocol("http"),
-            OutboundProtocolPlan::Socks(_) => Self::Protocol("socks"),
-            OutboundProtocolPlan::VlessReverse(_) => Self::Protocol("vlessReverse"),
-            OutboundProtocolPlan::Group(group) => Self::Group(group.kind()),
-            OutboundProtocolPlan::Wireguard(_) => Self::Endpoint("wireguard"),
-        }
-    }
-}
-
 impl ApiOutboundCatalog {
     #[must_use]
     pub fn from_config(config: &CoreConfigPlan) -> Self {
@@ -61,6 +40,7 @@ impl ApiOutboundCatalog {
                 .iter()
                 .map(|node| {
                     let protocol = node.protocol();
+                    let descriptor = protocol.descriptor();
                     let version = if let OutboundProtocolPlan::Socks(socks) = protocol {
                         Some(match socks.version() {
                             SocksOutboundVersion::V4 => "4",
@@ -72,9 +52,13 @@ impl ApiOutboundCatalog {
                     };
                     OutboundInfo {
                         tag: node.tag().into(),
-                        origin: Origin::from_plan(protocol),
+                        origin: match protocol {
+                            OutboundProtocolPlan::Group(group) => Origin::Group(group.kind()),
+                            OutboundProtocolPlan::Wireguard(_) => Origin::Endpoint(descriptor.name),
+                            _ => Origin::Protocol(descriptor.name),
+                        },
                         version,
-                        capabilities: protocol.relay_capabilities(),
+                        capabilities: descriptor.capabilities,
                     }
                 })
                 .collect(),

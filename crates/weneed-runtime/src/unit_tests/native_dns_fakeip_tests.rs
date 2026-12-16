@@ -404,8 +404,7 @@ fn fakeip_persistence_restart_route_reverse_lookup_and_internal_bypass() {
             plan.routing(),
             parts.resolver.clone(),
             FirstAddress,
-            platform.clone(),
-            Duration::from_millis(20),
+            &platform,
         )
         .unwrap();
         let dispatcher = dispatcher.with_fake_ip_registry(Some(Arc::clone(&fake_reg)));
@@ -1599,16 +1598,15 @@ fn route_resolve_and_direct_outbound_propagate_dns_source_context_and_decouple_f
     slot.set(dns_parts.resolver.clone()).unwrap();
     let backend = ServerResolutionBackend::configured(slot);
 
-    let tcp_routes = TcpDispatcher::from_plans(
+    let (tcp_routes, _) = TcpDispatcher::from_native_plans(
         config.outbounds(),
         config.routing(),
         NoFallbackDns,
         FirstIpSelector,
-        network.clone(),
-        Duration::from_millis(10),
+        &network,
     )
-    .expect("TcpDispatcher")
-    .with_fake_ip_backend(Some(backend.clone()));
+    .expect("prepare FakeIP routing");
+    let tcp_routes = tcp_routes.with_fake_ip_backend(Some(backend.clone()));
 
     let planner = NativeRoutePlanner::new(
         tcp_routes,

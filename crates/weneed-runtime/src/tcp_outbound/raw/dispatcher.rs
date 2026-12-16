@@ -16,25 +16,18 @@ use crate::dial_detour::PlatformNetworkDetourExt as _;
 use crate::native_socks_transport::{
     NativeDispatch, NativeFuture, NativeTcpDispatcher, TcpDispatchRequest,
 };
-use crate::raw_native::RawNativeEndpoint;
+use crate::raw_native::{OpenPurpose, RawNativeEndpoint, StreamRequest};
 use crate::routing_resolution::{IngressRequest, NativeRoutePlanner};
 use crate::socks_raw_async_session::{RawUploadReady, VlessRawUploadReady};
 use crate::tcp_dispatcher::{
     DirectSocketTarget, DispatcherCounters, canonical_socket, check_dispatch_lifetime, destination,
 };
-use crate::vless_raw_state::{RawCounters, RawRegistry, VlessRawFailureKind};
+use crate::vless_raw_state::{RawCounters, RawRegistry};
 use crate::{PendingSocksConnect, PlatformNetwork, SocksConnectHost, TcpDispatchError};
 
 #[cfg(feature = "tun-tcp")]
 use super::ActiveTunSubnets;
 use super::{InboundPolicyMeta, OutboundPolicyMeta};
-
-#[derive(Clone, Copy)]
-pub(super) struct RawDispatcherCapabilities {
-    pub(super) accepts_ipv6: bool,
-    pub(super) native_vless_ipv6: bool,
-    pub(super) is_native: bool,
-}
 
 pub(super) struct DirectConnectedContext<'a> {
     pub(super) proxy_protocol: u8,
@@ -56,7 +49,7 @@ pub(super) struct RawDispatcher<R, S> {
     pub(super) tun_inbound_tag: Option<Box<str>>,
     pub(super) stats: Arc<crate::stats_runtime::StatsCollector>,
     pub(super) log_runtime: Arc<crate::LogRuntime>,
-    pub(super) capabilities: RawDispatcherCapabilities,
+    pub(super) accepts_ipv6: bool,
     pub(super) policy_enforcer: Arc<crate::PolicyEnforcer>,
     pub(super) inbound_policy_meta: BTreeMap<Box<str>, InboundPolicyMeta>,
     pub(super) outbound_policy_meta: Box<[OutboundPolicyMeta]>,
@@ -78,7 +71,7 @@ where
         matches!(
             host,
             SocksConnectHost::Ip(IpAddr::V4(_)) | SocksConnectHost::Domain(_)
-        ) || self.capabilities.accepts_ipv6 && matches!(host, SocksConnectHost::Ip(IpAddr::V6(_)))
+        ) || self.accepts_ipv6 && matches!(host, SocksConnectHost::Ip(IpAddr::V6(_)))
     }
     fn dispatch_tcp<'a>(
         &'a self,
@@ -111,9 +104,6 @@ where
     }
 
     fn inbound_handshake_timeout(&self, inbound_tag: Option<&str>) -> Option<Duration> {
-        if !self.capabilities.is_native {
-            return None;
-        }
         let (inbound_policy, security_secs) = inbound_tag
             .and_then(|tag| self.inbound_policy_meta.get(tag))
             .map_or((None, None), |(p, hs)| (p.as_deref(), *hs));
@@ -130,9 +120,6 @@ where
         account: Option<(&str, &weneed_config_adapter::NativeAccountControl)>,
         client_ip: Option<IpAddr>,
     ) -> Result<Option<crate::AdmittedPolicySession>, crate::PolicyRejectReason> {
-        if !self.capabilities.is_native {
-            return Ok(None);
-        }
         let (inbound_policy, _) = inbound_tag
             .and_then(|tag| self.inbound_policy_meta.get(tag))
             .map_or((None, None), |(p, hs)| (p.as_deref(), *hs));
@@ -151,9 +138,6 @@ where
         account: Option<(&str, &weneed_config_adapter::NativeAccountControl)>,
         client_ip: Option<IpAddr>,
     ) -> Result<Option<crate::AdmittedPolicySession>, crate::PolicyRejectReason> {
-        if !self.capabilities.is_native {
-            return Ok(None);
-        }
         let (inbound_policy, _) = inbound_tag
             .and_then(|tag| self.inbound_policy_meta.get(tag))
             .map_or((None, None), |(p, hs)| (p.as_deref(), *hs));
@@ -175,9 +159,6 @@ where
         user_policy: Option<&str>,
         selected_outbound: Option<usize>,
     ) -> Option<crate::connection_policy::EffectiveStreamTimeouts> {
-        if !self.capabilities.is_native {
-            return None;
-        }
         let (inbound_policy, _) = inbound_tag
             .and_then(|tag| self.inbound_policy_meta.get(tag))
             .map_or((None, None), |(p, hs)| (p.as_deref(), *hs));
@@ -462,40 +443,6 @@ fn note_dial_stage_stats(
     }
 }
 
-fn classify_native_endpoint_failure(
-    endpoint: &RawNativeEndpoint,
-    failure: crate::vless_raw_state::VlessRawFailure,
-) -> TcpDispatchError {
-    if matches!(
-        endpoint,
-        RawNativeEndpoint::Http(_) | RawNativeEndpoint::Socks(_)
-    ) {
-        return crate::proxy_outbound::map_proxy_failure_to_dispatch(failure);
-    }
-    match failure.kind {
-        VlessRawFailureKind::Cancelled => TcpDispatchError::Cancelled,
-        VlessRawFailureKind::Deadline => TcpDispatchError::DeadlineExceeded,
-        // This TCP refusal comes from the proxy transport before it can forward
-        // the VLESS destination. Preserve the physical cause in the raw record.
-        #[cfg(feature = "transport-xhttp")]
-        VlessRawFailureKind::Platform(crate::PlatformNetworkError::Connect {
-            kind: crate::PlatformIoErrorKind::ConnectionRefused,
-        }) if matches!(endpoint, RawNativeEndpoint::Vless(ep) if ep.uses_xhttp() && !ep.is_trojan()) => {
-            TcpDispatchError::VlessEstablishment
-        }
-        VlessRawFailureKind::Platform(e) => TcpDispatchError::Platform(e),
-        _ if matches!(endpoint, RawNativeEndpoint::Trojan(_))
-            || matches!(endpoint, RawNativeEndpoint::Vless(ep) if ep.is_trojan()) =>
-        {
-            TcpDispatchError::TrojanEstablishment
-        }
-        _ if matches!(endpoint, RawNativeEndpoint::Vmess(_)) => {
-            TcpDispatchError::VmessEstablishment
-        }
-        _ => TcpDispatchError::VlessEstablishment,
-    }
-}
-
 impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
     fn effective_outbound_deadline(&self, selected: usize, deadline: Instant) -> Instant {
         let (out_policy, connect_secs, hs_secs) = self
@@ -677,6 +624,10 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<(), TcpDispatchError> {
+        #[cfg(all(test, feature = "tun-tcp"))]
+        if let Ok(observer) = super::REJECT_DELAYS.try_with(Clone::clone) {
+            observer.send(delay).expect("test delay observer is alive");
+        }
         if delay.is_zero() {
             return Ok(());
         }
@@ -831,63 +782,22 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
         let endpoint = self
             .endpoints
             .get(&dial.selected)
-            .ok_or(TcpDispatchError::VlessEndpointUnavailable)?;
-        if !self.capabilities.native_vless_ipv6
-            && matches!(dial.target.host(), Host::Ip(IpAddr::V6(_)))
-            && matches!(endpoint, RawNativeEndpoint::Vless(ep) if !ep.is_vmess_outbound())
-        {
-            return Err(TcpDispatchError::InvalidDestination);
-        }
-        let target = &dial.target;
-        let (deadline, cancel, facts, scope) =
-            (dial.deadline, dial.cancel, dial.facts, dial.resolver_scope);
-        let ready = match endpoint {
-            RawNativeEndpoint::Vmess(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, facts, scope)).await
-            }
-            RawNativeEndpoint::Trojan(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, facts, scope)).await
-            }
-            RawNativeEndpoint::Vless(ep) => {
-                if ep.vless_disallows_tcp() {
-                    return Err(TcpDispatchError::RouteRejected);
-                }
-                Box::pin(ep.begin_scoped(target, deadline, cancel, facts, scope)).await
-            }
-            #[cfg(feature = "transport-anytls")]
-            RawNativeEndpoint::AnyTls(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, facts, scope))
-                    .await
-                    .map(RawUploadReady::AnyTls)
-            }
-            #[cfg(feature = "transport-hysteria2")]
-            RawNativeEndpoint::Hysteria2(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, facts, scope))
-                    .await
-                    .map(RawUploadReady::Hysteria2)
-            }
-            #[cfg(feature = "transport-tuic")]
-            RawNativeEndpoint::Tuic(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, facts, scope))
-                    .await
-                    .map(RawUploadReady::Tuic)
-            }
-            RawNativeEndpoint::Http(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, facts, scope)).await
-            }
-            RawNativeEndpoint::Socks(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, facts, scope)).await
-            }
-            RawNativeEndpoint::VlessReverse(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, facts, dial.source, dial.local))
-                    .await
-            }
-            RawNativeEndpoint::Wireguard(ep) => {
-                Box::pin(ep.connect_raw_tcp(target, deadline, cancel, facts, &self.io_counters))
-                    .await
-            }
-        }
-        .map_err(|failure| classify_native_endpoint_failure(endpoint, failure))?;
+            .ok_or(TcpDispatchError::UnknownOutbound)?;
+        let ready = endpoint
+            .open_stream(StreamRequest {
+                target: &dial.target,
+                deadline: dial.deadline,
+                cancel: dial.cancel,
+                purpose: OpenPurpose::Forward {
+                    facts: dial.facts,
+                    counters: &self.io_counters,
+                    scope: dial.resolver_scope,
+                    source: dial.source,
+                    local: dial.local,
+                },
+            })
+            .await
+            .map_err(|error| endpoint.dispatch_error(error))?;
         Ok(NativeDispatch::UploadReady(ready))
     }
 
@@ -1063,7 +973,10 @@ where
                             target_ip: effective_dst_ip,
                             network_selection: plan.options.network_selection,
                         }
-                    } else if let Some(RawNativeEndpoint::Wireguard(ep)) = self.endpoints.get(&idx)
+                    } else if let Some(ep) = self
+                        .endpoints
+                        .get(&idx)
+                        .and_then(RawNativeEndpoint::wireguard_runtime)
                     {
                         crate::wireguard::WgIcmpRouteTarget::Wireguard {
                             endpoint: Arc::clone(ep),

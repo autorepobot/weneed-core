@@ -990,24 +990,9 @@ fn outbound_depends_on_cert_provider(
 
 fn outbound_server_endpoint(outbound: &OutboundHandlerPlan) -> Option<(&AddressPlan, u16)> {
     match outbound.protocol() {
-        OutboundProtocolPlan::Vless(v) => Some((v.address(), v.port())),
-        OutboundProtocolPlan::Vmess(v) => v.native_tcp_endpoint(),
-        OutboundProtocolPlan::AnyTls(a) => a.native().and_then(|n| n.tcp_endpoint()).or_else(|| {
-            a.native()
-                .is_none()
-                .then_some((a.address(), a.port()))
-        }),
         OutboundProtocolPlan::Hysteria2(h) => h.direct_endpoint(),
         OutboundProtocolPlan::Tuic(t) => t.direct_endpoint(),
-        OutboundProtocolPlan::Trojan(t) => t.native().and_then(|n| n.tcp_endpoint()).or_else(|| {
-            t.native()
-                .is_none()
-                .then_some((t.address(), t.port()))
-        }),
-        OutboundProtocolPlan::Shadowsocks(ss) => ss.tcp_endpoint(),
-        OutboundProtocolPlan::Http(h) => Some((h.address(), h.port())),
-        OutboundProtocolPlan::Socks(s) => Some((s.address(), s.port())),
-        _ => None,
+        protocol => protocol.stream_server()?.endpoint.network(),
     }
 }
 

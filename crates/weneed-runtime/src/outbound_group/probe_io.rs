@@ -11,99 +11,12 @@ use tokio::net::TcpStream;
 use weneed_config_adapter::{NativeHealthCheckMethod, NativeHealthCheckPlan};
 use weneed_reality_server_flight::CancellationToken;
 
-use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite};
-use crate::socks_raw_async_session::RawUploadReady;
+use crate::socks_raw_async_session::LeafStream;
 
 use super::MAX_UNIFIED_DELAY_DRAIN_BYTES;
 use super::health_check::ParsedProbeUrl;
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
-
-pub(super) enum ProbeTransport {
-    Vless(Box<crate::socks_raw_async_session::VlessRawUploadReady>),
-    Shadowsocks(Box<crate::shadowsocks_outbound::ShadowsocksUploadReady>),
-    #[cfg(feature = "transport-anytls")]
-    AnyTls(Box<crate::anytls_stream::AnyTlsUploadReady>),
-    #[cfg(feature = "transport-hysteria2")]
-    Hysteria2(Box<crate::hysteria2::Hysteria2UploadReady>),
-    #[cfg(feature = "transport-tuic")]
-    Tuic(Box<crate::tuic::TuicUploadReady>),
-    External(
-        weneed_protocols::hooks::BoxedNativeRead,
-        weneed_protocols::hooks::BoxedNativeWrite,
-    ),
-    Reverse(Box<crate::vless_reverse::ReverseUploadReady>),
-    DetourStream(Box<crate::socks_raw_async_session::DetourStreamReady>),
-}
-
-impl ProbeTransport {
-    pub(super) fn from_raw_ready(ready: RawUploadReady) -> io::Result<Self> {
-        match ready {
-            RawUploadReady::Vless(v) => Ok(Self::Vless(Box::new(v))),
-            RawUploadReady::Shadowsocks(s) => Ok(Self::Shadowsocks(Box::new(s))),
-            #[cfg(feature = "transport-anytls")]
-            RawUploadReady::AnyTls(a) => Ok(Self::AnyTls(Box::new(a))),
-            #[cfg(feature = "transport-hysteria2")]
-            RawUploadReady::Hysteria2(h) => Ok(Self::Hysteria2(Box::new(h))),
-            #[cfg(feature = "transport-tuic")]
-            RawUploadReady::Tuic(t) => Ok(Self::Tuic(Box::new(t))),
-            RawUploadReady::External(ext) => {
-                let (r, w) = ext.into_split_boxed();
-                Ok(Self::External(r, w))
-            }
-            RawUploadReady::Reverse(r) => Ok(Self::Reverse(Box::new(r))),
-            RawUploadReady::DetourStream(d) => Ok(Self::DetourStream(Box::new(d))),
-            RawUploadReady::GroupCancelled { inner, .. }
-            | RawUploadReady::WithOutbound { inner, .. }
-            | RawUploadReady::PolicyGuarded { inner, .. } => Self::from_raw_ready(*inner),
-        }
-    }
-
-    pub(super) async fn read_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Vless(v) => v.reader.read(buf).await,
-            Self::Shadowsocks(s) => s.reader.read(buf).await,
-            #[cfg(feature = "transport-anytls")]
-            Self::AnyTls(a) => a.reader.read(buf).await,
-            #[cfg(feature = "transport-hysteria2")]
-            Self::Hysteria2(h) => h.reader.read(buf).await,
-            #[cfg(feature = "transport-tuic")]
-            Self::Tuic(t) => t.reader.read(buf).await,
-            Self::External(r, _) => r.read(buf).await,
-            Self::Reverse(r) => r.reader.read(buf).await,
-            Self::DetourStream(d) => d.reader.read(buf).await,
-        }
-    }
-
-    pub(super) async fn write_all_bytes(&mut self, mut buf: &[u8]) -> io::Result<()> {
-        while !buf.is_empty() {
-            let n = match self {
-                Self::Vless(v) => v.writer.write(buf).await?,
-                Self::Shadowsocks(s) => s.writer.write(buf).await?,
-                #[cfg(feature = "transport-anytls")]
-                Self::AnyTls(a) => a.writer.write(buf).await?,
-                #[cfg(feature = "transport-hysteria2")]
-                Self::Hysteria2(h) => h.writer.write(buf).await?,
-                #[cfg(feature = "transport-tuic")]
-                Self::Tuic(t) => t.writer.write(buf).await?,
-                Self::External(_, w) => w.write(buf).await?,
-                Self::Reverse(r) => r.writer.write(buf).await?,
-                Self::DetourStream(d) => d.writer.write(buf).await?,
-            };
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "proxy write zero"));
-            }
-            let Some(rest) = buf.get(n..) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "proxy write exceeded buffer length",
-                ));
-            };
-            buf = rest;
-        }
-        Ok(())
-    }
-}
 
 pub(super) enum ProbeStream {
     Direct(TcpStream),
@@ -111,9 +24,9 @@ pub(super) enum ProbeStream {
         io: TcpStream,
         tls: Box<ClientConnection>,
     },
-    Carrier(ProbeTransport),
+    Carrier(LeafStream),
     CarrierTls {
-        io: ProbeTransport,
+        io: LeafStream,
         tls: Box<ClientConnection>,
     },
 }
@@ -280,7 +193,7 @@ pub(super) async fn read_tls_tcp(
 }
 
 pub(super) async fn flush_tls_carrier(
-    io: &mut ProbeTransport,
+    io: &mut LeafStream,
     tls: &mut ClientConnection,
     deadline: Instant,
     cancel: &CancellationToken,
@@ -296,7 +209,7 @@ pub(super) async fn flush_tls_carrier(
 }
 
 pub(super) async fn read_tls_carrier(
-    io: &mut ProbeTransport,
+    io: &mut LeafStream,
     tls: &mut ClientConnection,
     out: &mut [u8],
     deadline: Instant,

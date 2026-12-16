@@ -309,14 +309,21 @@ impl NativeClient {
             crate::CoreVlessClientConfig::new(deadlines, [26, 6, 27], provider, verifier);
         let mut endpoint = RawEndpoint::prepare(
             &cfg.outbounds()[0],
-            PlatformNetwork::new(
-                Arc::new(AllowAllSocketPolicy),
-                PlatformNetworkCoverage::all(),
-            ),
-            Some(&security),
-            Arc::clone(&counters),
-            None,
-            Arc::new(FirstAddress),
+            crate::vless_raw_native::RawEndpointPrepareContext {
+                platform: PlatformNetwork::new(
+                    Arc::new(AllowAllSocketPolicy),
+                    PlatformNetworkCoverage::all(),
+                ),
+                download_platform: None,
+                client: Some(&security),
+                counters: Arc::clone(&counters),
+                resolution_backend: None,
+                selector: Arc::new(FirstAddress),
+                ws_domain_mode: crate::vless_raw_native::WsDomainResolutionMode::Startup,
+                quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
+                quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+                runtime: None,
+            },
         )
         .unwrap();
         endpoint.set_quic_registry(&registry);

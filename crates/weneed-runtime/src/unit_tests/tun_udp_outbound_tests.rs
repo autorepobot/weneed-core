@@ -16,6 +16,9 @@ use weneed_tun_platform::tun_udp_adaptive::TunUdpFullConeWriterRuntimeExt;
 use weneed_vless_session::{AccountRegistry, InboundSession};
 use weneed_vmess_wire::SessionMaterial;
 
+#[path = "wireguard_relay_tests.rs"]
+mod wireguard_relay_tests;
+
 const BOUND: Duration = Duration::from_secs(5);
 struct NoDns;
 impl Resolver for NoDns {
@@ -667,6 +670,29 @@ async fn source_binding_loss_wakes_active_raw_owner_and_preserves_unrelated_raw(
     peer_b.join().unwrap();
 }
 
+fn trojan_udp_connection(
+    client: tokio::io::DuplexStream,
+    lease: crate::PathLease,
+    authentication: crate::trojan_protocol::PasswordHash,
+    association: crate::trojan_protocol::Destination,
+) -> RuntimeUdpConnection {
+    let io = crate::vless_raw_io::OwnedRawIo::new(
+        RawIo::with_network_lease(RawIo::TestStream(client), lease),
+        Arc::new(crate::vless_raw_state::RawSessionFacts::new()),
+        &Arc::new(crate::vless_raw_state::RawCounters::default()),
+    )
+    .expect("construct a leased Trojan stream");
+    RuntimeUdpConnection::NativeTrojan {
+        io: Box::new(io),
+        authentication,
+        association,
+        #[cfg(feature = "transport-ws")]
+        ws_maintenance: None,
+        outbound_tag: "test-trojan".into(),
+        log_runtime: crate::LogRuntime::disabled(),
+    }
+}
+
 #[tokio::test]
 async fn trojan_tun_fixed_domain_target_admits_resolved_ip_and_rejects_wrong_port() {
     use crate::trojan_protocol::{
@@ -684,19 +710,9 @@ async fn trojan_tun_fixed_domain_target_admits_resolved_ip_and_rejects_wrong_por
     let authentication =
         PasswordHash::from_wire_bytes_ref(password_hash_hex(b"trojan-tun-fixed-target").as_bytes())
             .unwrap();
-    let connection = RuntimeUdpConnection::Trojan {
-        io: Box::new(GatedRawIo {
-            inner: RawIo::TestStream(client),
-            authority: authority.clone(),
-            lease: lease.clone(),
-            establishing: false,
-            scope: None,
-            #[cfg(feature = "transport-httpupgrade")]
-            http_upgrade_prefix: bytes::Bytes::new(),
-        }),
-        authentication,
-        association: association.clone(),
-    };
+    let connection =
+        trojan_udp_connection(client, lease.clone(), authentication, association.clone());
+    assert_eq!(connection.lease().map(|bound| bound.id()), Some(lease.id()));
     let (mut reader, mut writer) = connection.split();
     let server_task = tokio::spawn(async move {
         let mut buffered = Vec::new();
@@ -770,19 +786,9 @@ async fn trojan_tun_writer_close_submits_transport_write_shutdown() {
     let authentication =
         PasswordHash::from_wire_bytes_ref(password_hash_hex(b"trojan-tun-normal-close").as_bytes())
             .unwrap();
-    let connection = RuntimeUdpConnection::Trojan {
-        io: Box::new(GatedRawIo {
-            inner: RawIo::TestStream(client),
-            authority: authority.clone(),
-            lease: lease.clone(),
-            establishing: false,
-            scope: None,
-            #[cfg(feature = "transport-httpupgrade")]
-            http_upgrade_prefix: bytes::Bytes::new(),
-        }),
-        authentication,
-        association: association.clone(),
-    };
+    let connection =
+        trojan_udp_connection(client, lease.clone(), authentication, association.clone());
+    assert_eq!(connection.lease().map(|bound| bound.id()), Some(lease.id()));
     let (reader, mut writer) = connection.split();
     writer.send(b"query").await.unwrap();
     writer.close().await.unwrap();
@@ -931,6 +937,60 @@ async fn vmess_dispatch_uses_native_purpose_and_writes_request_header() {
 fn assert_pending_once(future: impl Future) {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(std::pin::pin!(future).poll(&mut cx).is_pending());
+}
+
+#[tokio::test]
+async fn vmess_cancelled_packet_never_appends_a_terminal_to_partial_data() {
+    let (io, mut peer) = tokio::io::duplex(1);
+    let (_, encoder, _) = vmess_session(vmess_material()).into_parts();
+    let mut writer = VmessWriter::new(io, encoder);
+    assert_pending_once(writer.send(b"not fully submitted"));
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        assert!(matches!(writer.finish().await, Err(TunUdpError::Wire)));
+        assert!(matches!(writer.send(b"late").await, Err(TunUdpError::Wire)));
+        drop(writer);
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes)
+            .await
+            .expect("released carrier");
+        bytes
+    })
+    .await
+    .expect("an interrupted frame must not wait for a new write");
+    assert_eq!(result.len(), 1, "only the accepted prefix reaches the peer");
+}
+
+#[cfg(feature = "transport-ws")]
+#[tokio::test]
+async fn vmess_cancelled_packet_joins_the_ws_driver_while_the_reader_is_alive() {
+    use crate::ws_transport::{WsClientIo, WsOptions, shared_with_maintenance};
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind WS");
+    let addr = listener.local_addr().expect("listener address");
+    let (socket, peer) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+    let _peer = peer.expect("accept WS");
+    let limit = Duration::from_secs(30);
+    let lazy = WsClientIo::new(
+        RawIo::Plain(socket.expect("dial WS")),
+        WsOptions { host: "loopback.test".into(), ..WsOptions::default() },
+        Instant::now() + limit,
+        CancellationToken::new(),
+    );
+    let (_reader, owner) = shared_with_maintenance(lazy);
+    let carrier = super::vmess_ws::VmessWebSocket::start(owner);
+    let (io, mut peer) = tokio::io::duplex(1);
+    let (_, encoder, _) = vmess_session(vmess_material()).into_parts();
+    let mut writer = VmessWriter::new(io, encoder).with_websocket(Some(Arc::clone(&carrier)));
+    assert_pending_once(writer.send(b"partial"));
+    tokio::time::timeout(limit, async {
+        assert!(!carrier.driver_joined().await);
+        assert!(matches!(writer.finish().await, Err(TunUdpError::Wire)));
+        assert!(carrier.driver_joined().await);
+        drop(writer);
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.expect("writer closed");
+        assert_eq!(bytes.len(), 1);
+    }).await.expect("bounded WS driver shutdown");
 }
 
 #[tokio::test]
@@ -1105,8 +1165,7 @@ fn udp_outcome_reporting_degrades_only_udp_health_on_node_fault() {
         config.routing(),
         NoDns,
         FirstAddress,
-        platform(),
-        Duration::from_millis(5),
+        &platform(),
     )
     .unwrap();
     let routes = NativeRoutePlanner::new(
@@ -1120,9 +1179,7 @@ fn udp_outcome_reporting_degrades_only_udp_health_on_node_fault() {
         &config,
         platform(),
         &BTreeMap::new(),
-        &BTreeMap::new(),
         None,
-        &(Arc::new(FirstAddress) as Arc<dyn AddressSelector>),
     )
     .with_outbound_groups(&reg);
 
@@ -1947,13 +2004,56 @@ async fn icmp_route_network_does_not_match_udp_and_reject_reply_synthesizes_echo
     ));
 }
 
+async fn observe_tcp_rejection(
+    bundle: &crate::tcp_outbound::raw::RawDispatchBundle,
+    ip: &str,
+    cancel_on_delay: bool,
+) -> (Result<bool, TcpDispatchError>, Vec<Duration>) {
+    use crate::native_socks_transport::{NativeDispatch, TcpDispatchRequest};
+    use crate::tcp_outbound::raw::REJECT_DELAYS;
+
+    let pending = crate::PendingSocksConnect::new(
+        crate::SocksConnectHost::Ip(ip.parse().expect("test address")),
+        80,
+        Vec::new(),
+    );
+    let cancel = CancellationToken::new();
+    let (observer, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let open = async {
+        REJECT_DELAYS
+            .scope(
+                observer,
+                bundle.dispatcher.dispatch_tcp(TcpDispatchRequest {
+                    pending: &pending,
+                    session_id: None,
+                    deadline: Instant::now() + Duration::from_secs(20),
+                    cancel: &cancel,
+                    scope: None,
+                    source: None,
+                    sniff_source: None,
+                    report_route_drop: false,
+                }),
+            )
+            .await
+            .map(|result| matches!(result, NativeDispatch::Blocked))
+    };
+    let watch = async {
+        let mut seen = Vec::new();
+        while let Some(delay) = events.recv().await {
+            seen.push(delay);
+            if cancel_on_delay {
+                cancel.cancel();
+            }
+        }
+        seen
+    };
+    tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(open, watch) })
+        .await
+        .expect("TCP dispatch and its delay observer must complete")
+}
+
 #[tokio::test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "G-15 verifies async/sync direct TCP rejectDelaySecs timing, cancellation, and zero-delay negative cases"
-)]
 async fn direct_tcp_egress_filter_reject_delay_timing_and_cancellation() {
-    use crate::native_socks_transport::NativeDispatch;
     use crate::{PendingSocksConnect, SocksConnectHost};
 
     let cfg_json = json!({
@@ -2009,149 +2109,46 @@ async fn direct_tcp_egress_filter_reject_delay_timing_and_cancellation() {
         )),
     )
     .unwrap();
-    let tcp_disp = Arc::clone(&dispatch.dispatcher);
-
-    // 1. Positive (async): denied IP with rejectDelaySecs=1 delays ~1s before returning Blocked.
-    let pending_1s = PendingSocksConnect::new(
-        SocksConnectHost::Ip("203.0.113.55".parse().unwrap()),
-        80,
-        Vec::new(),
-    );
-    let cancel_1 = CancellationToken::new();
     let started = Instant::now();
-    let res_1 = tcp_disp
-        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
-            pending: &pending_1s,
-            session_id: None,
-            deadline: Instant::now() + Duration::from_secs(4),
-            cancel: &cancel_1,
-            scope: None,
-            source: None,
-            sniff_source: None,
-            report_route_drop: false,
-        })
-        .await
-        .unwrap();
-    let elapsed_1 = started.elapsed();
-    assert!(matches!(res_1, NativeDispatch::Blocked));
-    assert!(
-        elapsed_1 >= Duration::from_millis(850),
-        "expected >= 850ms rejectDelaySecs tarpit, got {elapsed_1:?}"
-    );
+    let (delayed, delays) = observe_tcp_rejection(&dispatch, "203.0.113.55", false).await;
+    assert_eq!(delayed, Ok(true));
+    assert_eq!(delays, [Duration::from_secs(1)]);
+    assert!(started.elapsed() >= Duration::from_millis(850));
 
-    // 2. Positive (async cancellation): cancelling during 5s tarpit aborts immediately with Cancelled.
-    let pending_5s = PendingSocksConnect::new(
-        SocksConnectHost::Ip("203.0.113.56".parse().unwrap()),
+    // Cancellation follows the actual scheduling of the five-second rejection.
+    let (cancelled, delays) = observe_tcp_rejection(&dispatch, "203.0.113.56", true).await;
+    assert_eq!(delays, [Duration::from_secs(5)]);
+    assert_eq!(cancelled, Err(TcpDispatchError::Cancelled));
+
+    // A routing rejection schedules no egress penalty. Invalid NAT64 fails before that step.
+    let (blocked, delays) = observe_tcp_rejection(&dispatch, "198.51.100.77", false).await;
+    assert_eq!(blocked, Ok(true));
+    assert_eq!(delays, [Duration::ZERO]);
+    let (invalid, delays) = observe_tcp_rejection(&dispatch, "64:ff9b:1::100:0:0:1", false).await;
+    assert_eq!(invalid, Err(TcpDispatchError::EgressNat64Format));
+    assert_eq!(delays, Vec::<Duration>::new());
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let pending = PendingSocksConnect::new(
+        SocksConnectHost::Ip("203.0.113.56".parse().expect("denied test address")),
         80,
         Vec::new(),
     );
-    let cancel_2 = CancellationToken::new();
-    let cancel_2_trigger = cancel_2.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        cancel_2_trigger.cancel();
-    });
-    let started_2 = Instant::now();
-    let res_2 = tcp_disp
+    let result = dispatch
+        .dispatcher
         .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
-            pending: &pending_5s,
+            pending: &pending,
             session_id: None,
-            deadline: Instant::now() + Duration::from_secs(10),
-            cancel: &cancel_2,
+            deadline: Instant::now() + BOUND,
+            cancel: &cancelled,
             scope: None,
             source: None,
             sniff_source: None,
             report_route_drop: false,
         })
         .await;
-    let elapsed_2 = started_2.elapsed();
-    assert!(matches!(res_2, Err(TcpDispatchError::Cancelled)));
-    assert!(
-        elapsed_2 < Duration::from_millis(800),
-        "cancelled tarpit must release promptly, took {elapsed_2:?}"
-    );
-
-    // 3. Negative: route `reject` rule does NOT incur direct egressFilter rejectDelaySecs.
-    let pending_route_reject = PendingSocksConnect::new(
-        SocksConnectHost::Ip("198.51.100.77".parse().unwrap()),
-        80,
-        Vec::new(),
-    );
-    let cancel_3 = CancellationToken::new();
-    let started_3 = Instant::now();
-    let res_3 = tcp_disp
-        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
-            pending: &pending_route_reject,
-            session_id: None,
-            deadline: Instant::now() + Duration::from_secs(4),
-            cancel: &cancel_3,
-            scope: None,
-            source: None,
-            sniff_source: None,
-            report_route_drop: false,
-        })
-        .await
-        .unwrap();
-    assert!(matches!(res_3, NativeDispatch::Blocked));
-    assert!(
-        started_3.elapsed() < Duration::from_millis(400),
-        "route reject rule must not incur egressFilter tarpit delay"
-    );
-
-    // 4. Negative: noncanonical NAT64 address fails closed immediately with EgressNat64Format.
-    let pending_nat64 = PendingSocksConnect::new(
-        SocksConnectHost::Ip("64:ff9b:1::100:0:0:1".parse().unwrap()),
-        80,
-        Vec::new(),
-    );
-    let cancel_4 = CancellationToken::new();
-    let started_4 = Instant::now();
-    let res_4 = tcp_disp
-        .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
-            pending: &pending_nat64,
-            session_id: None,
-            deadline: Instant::now() + Duration::from_secs(4),
-            cancel: &cancel_4,
-            scope: None,
-            source: None,
-            sniff_source: None,
-            report_route_drop: false,
-        })
-        .await;
-    assert!(matches!(res_4, Err(TcpDispatchError::EgressNat64Format)));
-    assert!(
-        started_4.elapsed() < Duration::from_millis(400),
-        "noncanonical NAT64 format rejection must fail immediately"
-    );
-
-    // 5. Positive (sync TcpDispatcher): rejectDelaySecs=1 delays ~1s and cancellation aborts promptly.
-    let sync_disp = crate::TcpDispatcher::from_plans(
-        config.outbounds(),
-        config.routing(),
-        NoDns,
-        FirstAddress,
-        platform(),
-        Duration::from_millis(10),
-    )
-    .unwrap();
-    let cancel_sync = CancellationToken::new();
-    let cancel_sync_trigger = cancel_sync.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(80));
-        cancel_sync_trigger.cancel();
-    });
-    let sync_started = Instant::now();
-    let sync_res = sync_disp.dispatch(
-        pending_5s,
-        Instant::now() + Duration::from_secs(10),
-        &cancel_sync,
-    );
-    assert!(matches!(sync_res, Err(TcpDispatchError::Cancelled)));
-    assert!(
-        sync_started.elapsed() < Duration::from_millis(800),
-        "sync tarpit cancellation took {:?}",
-        sync_started.elapsed()
-    );
+    assert!(matches!(result, Err(TcpDispatchError::Cancelled)));
 }
 
 #[allow(

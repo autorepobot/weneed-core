@@ -26,7 +26,7 @@ pub(crate) use weneed_protocols::sniffer;
 
 use crate::config_driven_dns::reverse_mapping::ReverseMappingView;
 #[cfg(test)]
-use crate::prefixed_io::PrefixedIo;
+use weneed_platform_net::prefixed_io::PrefixedIo;
 use crate::server_resolution::ServerResolutionBackend;
 use crate::tcp_dispatcher::{DirectSocketTarget, RoutedTcpTarget, check_dispatch_lifetime};
 use crate::ws_resolution::ResolutionBlockingBridge;

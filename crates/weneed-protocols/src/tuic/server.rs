@@ -13,7 +13,9 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+#[cfg(feature = "tun-tcp")]
+use std::sync::atomic::AtomicU16;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -24,7 +26,9 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use rustls::pki_types::CertificateDer;
 #[cfg(feature = "tun-tcp")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc};
+#[cfg(feature = "tun-tcp")]
+use tokio::sync::Semaphore;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use weneed_config_adapter::{
     GeneralQuicLimits, InboundAccessControl, InboundHandlerPlan, NativeQuicCongestion,
@@ -38,13 +42,16 @@ use super::accounts::{TuicAuthenticatedUser, TuicInboundRuntime};
 use super::pre_auth::{StagedWork, wait_for_authentication};
 use super::protocol::{
     CLOSE_ERR_CODE_OK, CLOSE_ERR_CODE_PROTOCOL, CMD_AUTHENTICATE, CMD_CONNECT, CMD_DISSOCIATE,
-    CMD_PACKET, InboundDatagram, TUIC_VERSION, TuicAddress, UdpFragments, decode_datagram,
-    encode_heartbeat, encode_packet_datagrams, encode_packet_uni, read_packet_uni_after_cmd,
+    CMD_PACKET, InboundDatagram, TUIC_VERSION, TuicAddress, decode_datagram, encode_heartbeat,
+    read_packet_uni_after_cmd,
 };
+#[cfg(feature = "tun-tcp")]
+use super::protocol::{UdpFragments, encode_packet_datagrams, encode_packet_uni};
+use super::uot::{classify_tuic_magic_domain, is_forbidden_sing_mux_domain};
+#[cfg(feature = "tun-tcp")]
 use super::uot::{
-    MAX_UOT_UDP_FRAME, QuicBiIo, UotMagicKind, classify_tuic_magic_domain, decode_socks5_addr_async,
-    encode_addr_parser_dest, is_forbidden_sing_mux_domain, read_uot_length_packet,
-    read_uot_multi_packet,
+    MAX_UOT_UDP_FRAME, QuicBiIo, UotMagicKind, decode_socks5_addr_async, encode_addr_parser_dest,
+    read_uot_length_packet, read_uot_multi_packet,
 };
 use crate::connection_policy::AdmittedPolicySession;
 use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeUploadReady};
@@ -728,6 +735,7 @@ pub async fn run_tuic_endpoint(
     let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
 }
 
+#[cfg(feature = "tun-tcp")]
 /// Bounded `UniStream` command writer for server-initiated `Packet(quic)` replies.
 #[derive(Clone)]
 struct ServerUniWriter {
@@ -735,6 +743,7 @@ struct ServerUniWriter {
     sem: Arc<Semaphore>,
 }
 
+#[cfg(feature = "tun-tcp")]
 impl ServerUniWriter {
     fn new(conn: quinn::Connection, concurrency: usize) -> Self {
         Self {
@@ -763,6 +772,7 @@ impl ServerUniWriter {
 struct TuicSessionContext {
     inbound_tag: Box<str>,
     identity: Arc<InboundIdentity>,
+    #[cfg(feature = "tun-tcp")]
     udp_nat: weneed_config_adapter::NativeTunUdpNatPlan,
     acl: Option<Arc<InboundAccessControl>>,
     client_admission: ClientCertificateAdmission,
@@ -770,8 +780,11 @@ struct TuicSessionContext {
     auth_user: TuicAuthenticatedUser,
     admitted_policy: Option<Arc<AdmittedPolicySession>>,
     services: Arc<SniRouterServices>,
+    #[cfg(feature = "tun-tcp")]
     max_udp_payload_bytes: Option<u16>,
+    #[cfg(feature = "tun-tcp")]
     udp_idle_base: Option<Duration>,
+    #[cfg(feature = "tun-tcp")]
     #[allow(
         clippy::option_option,
         reason = "None=inherit policy, Some(None)=explicit unlimited (0s), Some(Some(d))=explicit timeout"
@@ -952,10 +965,12 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
     let policy_watch = admitted_policy.as_ref().map(|p| p.watch());
     let active_ops = Arc::new(AtomicUsize::new(0));
 
+    #[cfg(feature = "tun-tcp")]
     let explicit_udp_idle = prepared
         .plan
         .explicit_udp_idle_timeout_secs()
         .map(|s| Some(Duration::from_secs(s)));
+    #[cfg(feature = "tun-tcp")]
     let udp_idle_base = dispatcher
         .effective_stream_timeouts(
             Some(&prepared.tag),
@@ -969,6 +984,7 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
     let ctx = Arc::new(TuicSessionContext {
         inbound_tag: prepared.tag.clone(),
         identity: Arc::clone(&prepared.identity),
+        #[cfg(feature = "tun-tcp")]
         udp_nat: prepared.plan.udp_nat(),
         acl,
         client_admission: client_admission.clone(),
@@ -976,8 +992,11 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
         auth_user: authed.user.clone(),
         admitted_policy,
         services: Arc::clone(&services),
+        #[cfg(feature = "tun-tcp")]
         max_udp_payload_bytes: prepared.plan.max_udp_payload_bytes(),
+        #[cfg(feature = "tun-tcp")]
         udp_idle_base,
+        #[cfg(feature = "tun-tcp")]
         explicit_udp_idle,
         active_ops: Arc::clone(&active_ops),
         session_permit: Mutex::new(session_permit),

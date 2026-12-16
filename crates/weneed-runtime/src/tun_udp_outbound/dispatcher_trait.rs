@@ -500,10 +500,9 @@ where
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<ServerUdpOutboundKind, TunUdpError> {
-        let endpoint = self.endpoints.get(index).ok_or(TunUdpError::Unsupported)?;
+        let endpoint = self.udp_endpoint(index)?;
         match endpoint {
             Endpoint::Blackhole => Ok(ServerUdpOutboundKind::Blackhole),
-            Endpoint::Unsupported => Err(TunUdpError::Unsupported),
             Endpoint::Direct => {
                 let targets = plan.direct_targets.take().ok_or(TunUdpError::Unsupported)?;
                 let dial_sources = self.dial_sources.get(index).copied().unwrap_or_default();
@@ -756,7 +755,7 @@ where
                 .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unknown outbound"))?;
             let res = match endpoint {
                 Endpoint::Blackhole => return Ok(None),
-                Endpoint::Wireguard(ep) => ep
+                Endpoint::Wireguard { endpoint: ep, .. } => ep
                     .ping(
                         effective_dst_ip,
                         req.identifier,
@@ -1050,9 +1049,6 @@ where
         user_policy: Option<&str>,
         selected_outbound: Option<usize>,
     ) -> Option<Option<std::time::Duration>> {
-        if !self.is_native {
-            return None;
-        }
         let inbound_policy = inbound_tag
             .and_then(|tag| self.inbound_policies.get(tag))
             .map(Box::as_ref);
@@ -1075,9 +1071,6 @@ where
         base_idle: Option<std::time::Duration>,
         selected_outbound: usize,
     ) -> Option<std::time::Duration> {
-        if !self.is_native {
-            return base_idle;
-        }
         let Some(out_name) = self
             .outbound_policies
             .get(selected_outbound)
@@ -1108,9 +1101,6 @@ where
         &self,
         inbound_tag: Option<&str>,
     ) -> Option<Arc<weneed_protocols::connection_policy::PolicyRateLimiter>> {
-        if !self.is_native {
-            return None;
-        }
         let inbound_policy = inbound_tag
             .and_then(|tag| self.inbound_policies.get(tag))
             .map(Box::as_ref);

@@ -72,16 +72,14 @@ impl CoreHostPolicy {
             self.grpc.max_streams_per_connection =
                 self.grpc.max_streams_per_connection.min(configured);
         }
-        if config.is_native() {
-            let drain = Duration::from_secs(config.lifecycle().shutdown_drain_secs);
-            self.shutdown_drain = Some(drain);
-            let min_bound = drain.saturating_add(Duration::from_secs(5));
-            if self.shutdown_timeout < min_bound {
-                self.shutdown_timeout = min_bound;
-            }
-            let st = config.lifecycle().startup_timeout_secs;
-            self.startup_timeout = (st > 0).then(|| Duration::from_secs(st));
+        let drain = Duration::from_secs(config.lifecycle().shutdown_drain_secs);
+        self.shutdown_drain = Some(drain);
+        let min_bound = drain.saturating_add(Duration::from_secs(5));
+        if self.shutdown_timeout < min_bound {
+            self.shutdown_timeout = min_bound;
         }
+        let st = config.lifecycle().startup_timeout_secs;
+        self.startup_timeout = (st > 0).then(|| Duration::from_secs(st));
         self
     }
 

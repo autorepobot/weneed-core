@@ -415,11 +415,20 @@ pub fn outbound_config_digest(config: &CoreConfigPlan, outbound_idx: usize) -> [
     if let Some(out) = config.outbounds().get(outbound_idx) {
         ctx.update(out.tag().as_bytes());
         if let OutboundProtocolPlan::Vless(v) = out.protocol() {
-            match v.address() {
-                weneed_config_adapter::AddressPlan::Ip(ip) => ctx.update(ip.to_string().as_bytes()),
-                weneed_config_adapter::AddressPlan::Domain(d) => ctx.update(d.as_bytes()),
+            match v.endpoint() {
+                weneed_config_adapter::OutboundServerEndpointPlan::Tcp {
+                    address, port, ..
+                } => {
+                    ctx.update(address.as_text().as_bytes());
+                    ctx.update(&port.to_le_bytes());
+                }
+                weneed_config_adapter::OutboundServerEndpointPlan::Unix { path, is_abstract } => {
+                    // A reverse pool must not follow a different Unix peer across reloads.
+                    ctx.update(b"unix\0");
+                    ctx.update(&[u8::from(*is_abstract)]);
+                    ctx.update(path.as_bytes());
+                }
             }
-            ctx.update(&v.port().to_le_bytes());
             ctx.update(&v.user().id());
             ctx.update(&[match v.user().flow() {
                 weneed_config_adapter::VlessFlow::None => 0,

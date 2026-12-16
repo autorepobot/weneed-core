@@ -99,7 +99,6 @@ fn http_native_spec_rules_and_alpn() {
     );
     let plan = parse(&ib_ok).expect("valid native inbound http");
     let http_in = plan.inbounds()[0].stream().unwrap().legacy_http().unwrap();
-    assert!(http_in.is_native());
     assert!(http_in.inbound_method_any());
     assert_eq!(http_in.path().as_str(), "/api");
     assert_eq!(
@@ -255,7 +254,6 @@ fn grpc_native_pool_and_rules() {
     ))
     .expect("plaintext outbound gRPC allowed");
     let grpc_out = plain_out.outbounds()[0].stream().unwrap().grpc().unwrap();
-    assert!(grpc_out.is_native());
     assert_eq!(plain_out.outbounds()[0].stream().unwrap().network(), StreamNetwork::Grpc);
     assert_eq!(grpc_out.path(), "/GunService/Tun");
     assert_eq!(grpc_out.user_agent(), "grpc-go/1.68.0");

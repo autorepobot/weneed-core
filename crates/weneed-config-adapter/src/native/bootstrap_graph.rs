@@ -486,73 +486,7 @@ impl GraphContext<'_> {
             | OutboundProtocolPlan::Tuic(_) => {}
         }
 
-        // Own proxy outbound bootstrap edges (applies regardless of forwarded `target_is_domain`).
-        let (own_is_domain, own_resolver, own_discovery): (
-            bool,
-            Option<DnsResolverId>,
-            Option<&crate::ServerDiscoveryPlan>,
-        ) = match ob.protocol() {
-            OutboundProtocolPlan::Vless(v) => (
-                !v.is_unix() && matches!(v.address(), AddressPlan::Domain(_)),
-                v.physical_resolver(),
-                v.discovery(),
-            ),
-            OutboundProtocolPlan::Vmess(vm) => {
-                let is_dom = vm
-                    .native()
-                    .map_or(matches!(vm.address(), AddressPlan::Domain(_)), |n| {
-                        !n.is_unix() && matches!(n.address(), AddressPlan::Domain(_))
-                    });
-                let r = vm
-                    .native()
-                    .and_then(crate::native::NativeVmessOutboundPlan::physical_resolver);
-                let disc = vm.native().and_then(|n| n.discovery());
-                (is_dom, r, disc)
-            }
-            OutboundProtocolPlan::Trojan(tr) => {
-                let is_dom = tr.native().map_or(
-                    matches!(tr.address(), AddressPlan::Domain(_)),
-                    |n| {
-                        n.tcp_endpoint()
-                            .is_some_and(|(a, _)| matches!(a, AddressPlan::Domain(_)))
-                    },
-                );
-                let r = tr
-                    .native()
-                    .and_then(crate::native::NativeTrojanOutboundPlan::physical_resolver);
-                let disc = tr.native().and_then(|n| n.discovery());
-                (is_dom, r, disc)
-            }
-            OutboundProtocolPlan::AnyTls(at) => {
-                let is_dom = at.native().map_or(
-                    matches!(at.address(), AddressPlan::Domain(_)),
-                    |n| {
-                        n.tcp_endpoint()
-                            .is_some_and(|(a, _)| matches!(a, AddressPlan::Domain(_)))
-                    },
-                );
-                let r = at
-                    .native()
-                    .and_then(crate::native::NativeAnyTlsOutboundPlan::domain_resolver);
-                let disc = at.native().and_then(|n| n.discovery());
-                (is_dom, r, disc)
-            }
-            OutboundProtocolPlan::Shadowsocks(ss) => (
-                ss.tcp_endpoint()
-                    .is_some_and(|(a, _)| matches!(a, AddressPlan::Domain(_))),
-                ss.physical_resolver(),
-                ss.discovery(),
-            ),
-            OutboundProtocolPlan::Http(h) => (
-                !h.is_unix() && matches!(h.address(), AddressPlan::Domain(_)),
-                h.domain_resolver(),
-                h.discovery(),
-            ),
-            OutboundProtocolPlan::Socks(s) => (
-                !s.is_unix() && matches!(s.address(), AddressPlan::Domain(_)),
-                s.domain_resolver(),
-                s.discovery(),
-            ),
+        let (own_is_domain, own_resolver, own_discovery) = match ob.protocol() {
             OutboundProtocolPlan::Hysteria2(hy2) => (
                 hy2.endpoint()
                     .is_some_and(|ep| matches!(ep.address, AddressPlan::Domain(_))),
@@ -564,11 +498,16 @@ impl GraphContext<'_> {
                 tu.domain_resolver(),
                 tu.discovery(),
             ),
-            OutboundProtocolPlan::Blackhole
-            | OutboundProtocolPlan::Freedom(_)
-            | OutboundProtocolPlan::Group(_)
-            | OutboundProtocolPlan::VlessReverse(_)
-            | OutboundProtocolPlan::Wireguard(_) => return,
+            protocol => {
+                let Some(server) = protocol.stream_server() else {
+                    return;
+                };
+                (
+                    matches!(server.endpoint.network(), Some((AddressPlan::Domain(_), _))),
+                    server.resolver,
+                    server.endpoint.discovery(),
+                )
+            }
         };
 
         let outer_l4 = outbound_outer_l4(ob);
@@ -593,8 +532,10 @@ impl GraphContext<'_> {
         if let Some(stream) = ob.stream() {
             self.push_ech_edges(from, stream_ech(stream.security()));
             if let Some(dl) = stream.xhttp_download() {
-                if !dl.shares_main_target && dl.unix_path.is_none() {
-                    if let Some(_disc) = dl.discovery.as_ref() {
+                if !dl.shares_main_target
+                    && let Some((address, _)) = dl.endpoint.network()
+                {
+                    if dl.endpoint.discovery().is_some() {
                         if let Some(r) = dl.resolver {
                             self.push_edge(from, Node::Resolver(r.index()));
                         } else {
@@ -613,7 +554,7 @@ impl GraphContext<'_> {
                         });
                     self.push_domain_or_detour_edges(
                         from,
-                        matches!(dl.server, AddressPlan::Domain(_)),
+                        matches!(address, AddressPlan::Domain(_)),
                         dl.resolver,
                         dl.dial_options.detour_index,
                         if dl_is_h3 { L4Need::Udp } else { L4Need::Tcp },

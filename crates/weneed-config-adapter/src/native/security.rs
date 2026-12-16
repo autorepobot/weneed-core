@@ -39,7 +39,7 @@ pub(super) use trust::{ClientVerificationOptions, parse_client_verification_fiel
 #[derive(Clone, Copy)]
 pub(super) enum Role<'a> {
     Server,
-    Client(&'a AddressPlan, u16),
+    Client(&'a crate::OutboundServerEndpointPlan),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -235,7 +235,7 @@ pub(super) fn parse_proxy_inbound_security(
 pub(super) enum RawProxyOutboundKind {
     Http { h2: bool },
     Socks,
-    AnyTls { unix: bool },
+    AnyTls,
 }
 
 #[derive(Clone, Copy)]
@@ -251,7 +251,7 @@ pub(super) struct ProxyOutboundSecurityOptions {
 )]
 pub(super) fn parse_proxy_outbound_security(
     object: &mut JsonObject,
-    role: Role<'_>,
+    endpoint: &crate::OutboundServerEndpointPlan,
     opts: ProxyOutboundSecurityOptions,
     certificates: &mut Certificates<'_>,
     dns: &mut DnsReferences,
@@ -263,7 +263,7 @@ pub(super) fn parse_proxy_outbound_security(
         has_detour,
     } = opts;
     let Some(mut security) = take_object(object, "security")? else {
-        if matches!(kind, RawProxyOutboundKind::AnyTls { .. }) {
+        if matches!(kind, RawProxyOutboundKind::AnyTls) {
             return Err(super::missing(object, "security"));
         }
         return Ok((None, None));
@@ -274,7 +274,7 @@ pub(super) fn parse_proxy_outbound_security(
     let sec_type_path = security.field_path("type");
     let sec_type = take_effective_security_type(
         &mut security,
-        matches!(kind, RawProxyOutboundKind::AnyTls { .. }),
+        matches!(kind, RawProxyOutboundKind::AnyTls),
     )?;
     let settings_path = security.field_path("settings");
     let settings = take_object(&mut security, "settings")?;
@@ -292,7 +292,7 @@ pub(super) fn parse_proxy_outbound_security(
             let settings = settings.unwrap_or_else(|| empty_object(settings_path));
             let plan = reality_with_default(
                 settings,
-                role,
+                Role::Client(endpoint),
                 default_fingerprint,
                 certificates.directory(),
                 certificates.tun_platform(),
@@ -322,12 +322,12 @@ pub(super) fn parse_proxy_outbound_security(
                     }
                     RawProxyOutboundKind::Http { h2: true }
                     | RawProxyOutboundKind::Socks
-                    | RawProxyOutboundKind::AnyTls { .. } => {
+                    | RawProxyOutboundKind::AnyTls => {
                         Value::Array(vec![Value::from("h2"), Value::from("http/1.1")])
                     }
                 },
             };
-            if matches!(role, Role::Client(_, 0))
+            if endpoint.is_unix()
                 && settings.get_exact("serverName").is_none()
                 && settings.get_exact("verifyServerNames").is_none()
                 && settings.get_exact("insecure").and_then(Value::as_bool) != Some(true)
@@ -346,9 +346,6 @@ pub(super) fn parse_proxy_outbound_security(
                 &mut overrides,
                 warnings,
             )?;
-            let Role::Client(server, port_num) = role else {
-                unreachable!("outbound security requires Role::Client");
-            };
             let alpn = parse_native_alpn_value(alpn_value, &alpn_path)?;
             if explicit_alpn {
                 match kind {
@@ -378,7 +375,7 @@ pub(super) fn parse_proxy_outbound_security(
             let fingerprint_inherited = settings.get_exact("fingerprint").is_none()
                 && default_fingerprint.is_some();
             let inherited_fp = default_fingerprint;
-            let default_addr = (port_num != 0).then(|| server.as_text());
+            let default_addr = endpoint.network().map(|(server, _)| server.as_text());
             let ver = parse_client_verification_fields(
                 &mut settings,
                 certificates,
@@ -397,7 +394,7 @@ pub(super) fn parse_proxy_outbound_security(
             let ktls = parse_ktls(
                 &mut settings,
                 has_detour,
-                matches!(role, Role::Client(_, 0)),
+                endpoint.is_unix(),
                 warnings,
             )?;
             let key_log_file =
@@ -817,7 +814,7 @@ fn tls(
             warnings,
         )?;
     }
-    let is_pure_udp_or_unix = matches!(role, Role::Client(_, 0))
+    let is_pure_udp_or_unix = matches!(role, Role::Client(endpoint) if endpoint.is_unix())
         || matches!(network, StreamNetwork::Quic | StreamNetwork::Mkcp)
         || xhttp_version_sel == Some(XhttpVersions::Single(XhttpHttpVersion::H3));
     let mut client_ktls = KtlsPlan::default();
@@ -851,8 +848,8 @@ fn tls(
             let pair = server_entries(&mut settings, certificates)?;
             (Some(pair), client_auth, None, None)
         }
-        Role::Client(server, port_num) => {
-            if port_num == 0
+        Role::Client(endpoint) => {
+            if endpoint.is_unix()
                 && settings.get_exact("serverName").is_none()
                 && settings.get_exact("verifyServerNames").is_none()
                 && settings.get_exact("insecure").and_then(Value::as_bool) != Some(true)
@@ -872,7 +869,7 @@ fn tls(
             };
             fingerprint_inherited =
                 settings.get_exact("fingerprint").is_none() && inherited_fp.is_some();
-            let default_addr = (port_num != 0).then(|| server.as_text());
+            let default_addr = endpoint.network().map(|(server, _)| server.as_text());
             let ver = parse_client_verification_fields(
                 &mut settings,
                 certificates,

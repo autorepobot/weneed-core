@@ -7,7 +7,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncWriteExt;
 use weneed_config_adapter::{InboundAccessControl, NativeTunUdpNatPolicy};
 use weneed_protocols::udp_hooks::{
     TunUdpConnection, TunUdpDispatcher, TunUdpError, TunUdpFullConeOpen, TunUdpFullConeReader,
@@ -23,12 +22,9 @@ use weneed_tun_platform::tun_udp_adaptive::{
     DirectFullConeWriterState, ProxyFullConeWriterState, RuntimeFullConeReader,
     RuntimeFullConeWriter, sleep_bounded_delay, spawn_direct_reader_pump,
 };
-use weneed_vless_session::{Account, OutboundRequestSent, OutboundSession, RequestMetadata};
-use weneed_vless_wire::{Address, Command, Destination as WireDestination, HeaderAddons};
-use weneed_vmess_wire::PACKET_ADDR_MAGIC_DOMAIN;
+use weneed_vless_wire::{Address, Destination as WireDestination};
 use weneed_vmess_wire::{
-    Address as VmessAddress, BodyEncoder, ClientResponse, ClientSession, Command as VmessCommand,
-    Destination as VmessDestination, Security as VmessWireSecurity,
+    Address as VmessAddress, Destination as VmessDestination, PACKET_ADDR_MAGIC_DOMAIN,
 };
 
 use super::connections::PacketAddrResolver;
@@ -37,15 +33,12 @@ use super::connections::{
     wrap_full_cone_open_with_group_cancel, wrap_udp_connection_with_group_cancel,
 };
 #[cfg(feature = "transport-ws")]
-use super::connections::WsMaintAbortGuard;
-use super::io_codecs::GatedRawIo;
-use super::{Dispatcher, Endpoint, VmessServer};
+use super::vmess_ws::VmessWebSocket;
+use super::{Dispatcher, Endpoint};
 use crate::native_socks_transport::NativeFuture;
 use crate::routing_resolution::{IngressRequest, NativeRoutePlan};
 use crate::tcp_dispatcher::{DirectSocketTarget, check_dispatch_lifetime};
-use crate::trojan_raw_native::TrojanEndpoint;
-use crate::vless_raw_io::RawIo;
-use crate::{NetworkAuthority, PlatformNetworkError, TcpDispatchError};
+use crate::{PlatformNetworkError, TcpDispatchError};
 
 struct DirectFullConeContext<'a> {
     self_arc: Arc<dyn TunUdpDispatcher>,
@@ -213,7 +206,7 @@ where
                     verify_connected_peer: egress_present,
                 }]);
             }
-            let endpoint = self.endpoints.get(index).ok_or(TunUdpError::Unsupported)?;
+            let endpoint = self.udp_endpoint(index)?;
             match endpoint {
                 Endpoint::Blackhole => {
                     let mut open = TunUdpFullConeOpen::blackhole(index);
@@ -223,7 +216,6 @@ where
                     }
                     Ok(open)
                 }
-                Endpoint::Unsupported => Err(TunUdpError::Unsupported),
                 Endpoint::Direct => {
                     self.open_full_cone_direct(DirectFullConeContext {
                         self_arc,
@@ -771,11 +763,8 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
             let outcome = Box::pin(crate::platform_network::with_inbound_source_context(
                 inbound_ctx,
                 async {
-                    let endpoint = self.endpoints.get(index).ok_or(TunUdpError::Unsupported)?;
-                    let stream = if matches!(
-                        endpoint,
-                        Endpoint::Direct | Endpoint::Blackhole | Endpoint::Unsupported
-                    ) {
+                    let endpoint = self.udp_endpoint(index)?;
+                    let stream = if matches!(endpoint, Endpoint::Direct | Endpoint::Blackhole) {
                         None
                     } else {
                         self.streams
@@ -921,97 +910,11 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         ctx: &mut UdpEndpointOpenCtx<'_>,
     ) -> Result<Option<TunUdpConnection>, TunUdpError> {
         let use_multi = ctx.allow_multi_target && ctx.plan.options.udp_connect != Some(true);
-        match endpoint {
-            Endpoint::Blackhole => Ok(None),
-            Endpoint::Unsupported => Err(TunUdpError::Unsupported),
-            Endpoint::Direct => self.open_direct_udp_endpoint(ctx).await.map(Some),
-            Endpoint::Trojan(endpoint) => Ok(Some(
-                Box::pin(open_trojan(
-                    endpoint,
-                    ctx.logical,
-                    ctx.deadline,
-                    ctx.cancel,
-                    ctx.plan.resolver_scope,
-                    self.platform.network_authority().clone(),
-                ))
-                .await?,
-            )),
-            #[cfg(any(
-                feature = "transport-mkcp",
-                feature = "transport-quic",
-                feature = "transport-xhttp-h3"
-            ))]
-            Endpoint::VlessStream { endpoint, account } => {
-                self.open_vless_stream_udp_endpoint(endpoint, account, ctx)
-                    .await
-                    .map(Some)
-            }
-            Endpoint::Raw {
-                server,
-                source,
-                account,
-            } => self
-                .open_raw_vless_udp_endpoint(*server, *source, account, ctx)
-                .await
-                .map(Some),
-            #[cfg(feature = "transport-legacy-http")]
-            Endpoint::LegacyHttp { carrier, account } => {
-                let facts = Arc::new(crate::vless_raw_state::RawSessionFacts::new());
-                let io = Box::pin(carrier.connect_transport(
-                    ctx.deadline,
-                    ctx.cancel,
-                    &facts,
-                    ctx.plan.resolver_scope,
-                ))
-                .await
-                .map_err(map_carrier_failure)?;
-                Ok(Some(
-                    Box::pin(open_vless(
-                        io,
-                        account,
-                        ctx.logical,
-                        ctx.deadline,
-                        ctx.cancel,
-                        ctx.plan.resolver_scope,
-                        self.platform.network_authority().clone(),
-                    ))
-                    .await?,
-                ))
-            }
-            #[cfg(feature = "transport-httpupgrade")]
-            Endpoint::HttpUpgrade { endpoint, account } => Ok(Some(
-                Box::pin(open_http_upgrade(
-                    endpoint,
-                    account,
-                    ctx.logical,
-                    ctx.deadline,
-                    ctx.cancel,
-                    ctx.plan.resolver_scope,
-                    self.platform.network_authority().clone(),
-                ))
-                .await?,
-            )),
-            Endpoint::Vmess {
-                server,
-                source,
-                uuid,
-                security,
-            } => self
-                .open_vmess_udp_endpoint(server, *source, *uuid, *security, ctx)
-                .await
-                .map(Some),
-            other => self.open_native_udp_endpoint(other, use_multi, ctx).await.map(Some),
-        }
-    }
-
-    async fn open_native_udp_endpoint(
-        &self,
-        endpoint: &Endpoint,
-        use_multi: bool,
-        ctx: &UdpEndpointOpenCtx<'_>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
-        match endpoint {
-            Endpoint::NativeTrojan { endpoint, tag } => {
+        let connection = match endpoint {
+            Endpoint::Blackhole => return Ok(None),
+            Endpoint::Unsupported => return Err(TunUdpError::Unsupported),
+            Endpoint::Direct => self.open_direct_udp_endpoint(ctx).await,
+            Endpoint::Trojan { endpoint, tag } => {
                 Box::pin(open_native_trojan(
                     endpoint,
                     tag,
@@ -1023,7 +926,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 ))
                 .await
             }
-            Endpoint::NativeShadowsocks { endpoint } => {
+            Endpoint::Shadowsocks { endpoint } => {
                 let ready = Box::pin(endpoint.open_shadowsocks_udp_session_with_mode(
                     ctx.logical,
                     use_multi,
@@ -1033,8 +936,8 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 ))
                 .await?;
                 Ok(RuntimeUdpConnection::Shadowsocks {
-                    reader: ready.reader,
-                    writer: ready.writer,
+                    reader: Box::new(ready.reader),
+                    writer: Box::new(ready.writer),
                     lease: ready.lease,
                     #[cfg(feature = "transport-mkcp")]
                     mkcp_peer_close: ready.mkcp_peer_close,
@@ -1051,30 +954,20 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 ))
                 .await
             }
-            Endpoint::NativeVmess {
+            Endpoint::Vmess {
                 endpoint,
                 packet_addr,
             } => {
                 self.open_native_vmess_udp_endpoint(endpoint, *packet_addr, use_multi, ctx)
                     .await
             }
-            Endpoint::NativeVless {
+            Endpoint::Vless {
                 endpoint,
                 packet_addr,
             } => {
                 self.open_native_vless_udp_endpoint(endpoint, *packet_addr, use_multi, ctx)
                     .await
             }
-            other => Self::open_protocol_udp_endpoint(other, use_multi, ctx).await,
-        }
-    }
-
-    async fn open_protocol_udp_endpoint(
-        endpoint: &Endpoint,
-        use_multi: bool,
-        ctx: &UdpEndpointOpenCtx<'_>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
-        match endpoint {
             #[cfg(feature = "transport-anytls")]
             Endpoint::AnyTls(endpoint) => {
                 Box::pin(endpoint.open_udp_with_mode(
@@ -1111,7 +1004,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 Box::pin(endpoint.open_udp(ctx.logical, ctx.deadline, ctx.cancel, ctx.source, None))
                     .await
             }
-            Endpoint::VlessMux(pool) => {
+            Endpoint::Mux(pool) => {
                 Box::pin(pool.open_udp_with_mode(
                     ctx.logical,
                     use_multi,
@@ -1121,7 +1014,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 ))
                 .await
             }
-            Endpoint::Wireguard(endpoint) => {
+            Endpoint::Wireguard { endpoint, .. } => {
                 Box::pin(endpoint.open_outbound_udp_with_mode(
                     ctx.logical,
                     use_multi,
@@ -1130,8 +1023,8 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 ))
                 .await
             }
-            _ => Err(TunUdpError::Unsupported),
-        }
+        }?;
+        Ok(Some(connection))
     }
 
     async fn open_direct_udp_endpoint(
@@ -1223,175 +1116,6 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         }
     }
 
-    #[cfg(any(
-        feature = "transport-mkcp",
-        feature = "transport-quic",
-        feature = "transport-xhttp-h3"
-    ))]
-    async fn open_vless_stream_udp_endpoint(
-        &self,
-        endpoint: &crate::vless_raw_native::RawEndpoint,
-        account: &Arc<Account>,
-        ctx: &UdpEndpointOpenCtx<'_>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
-        let facts = Arc::new(crate::vless_raw_state::RawSessionFacts::new());
-        let io = Box::pin(endpoint.connect(
-            ctx.deadline,
-            ctx.cancel,
-            &facts,
-            ctx.plan.resolver_scope,
-        ))
-        .await
-        .map_err(|error| match error.kind {
-            crate::VlessRawFailureKind::Cancelled => TcpDispatchError::Cancelled,
-            crate::VlessRawFailureKind::Deadline => TcpDispatchError::DeadlineExceeded,
-            crate::VlessRawFailureKind::Platform(error) => TcpDispatchError::Platform(error),
-            _ => TcpDispatchError::VlessEstablishment,
-        })
-        .map_err(TunUdpError::Dispatch)?;
-        Box::pin(open_vless(
-            io,
-            account,
-            ctx.logical,
-            ctx.deadline,
-            ctx.cancel,
-            ctx.plan.resolver_scope,
-            self.platform.network_authority().clone(),
-        ))
-        .await
-    }
-
-    async fn open_raw_vless_udp_endpoint(
-        &self,
-        server: SocketAddr,
-        source: Option<IpAddr>,
-        account: &Arc<Account>,
-        ctx: &UdpEndpointOpenCtx<'_>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
-        let outbound_platform = self.outbound_platform(ctx.index);
-        let reservation = outbound_platform
-            .reserve_outbound_socket()
-            .map_err(TunUdpError::Platform)?;
-        let (socket, lease) = outbound_platform
-            .connect_tcp_tokio_event_with_lease_scoped(
-                crate::PlatformNetworkPurpose::VlessRawTcp,
-                server,
-                source,
-                ctx.deadline,
-                || {
-                    if ctx.cancel.is_cancelled() {
-                        Err(PlatformNetworkError::Cancelled)
-                    } else if Instant::now() >= ctx.deadline {
-                        Err(PlatformNetworkError::DeadlineExceeded)
-                    } else {
-                        Ok(())
-                    }
-                },
-                ctx.cancel.cancelled(),
-                ctx.plan.resolver_scope,
-            )
-            .await
-            .map_err(TunUdpError::Platform)?;
-        Box::pin(open_vless(
-            RawIo::with_tcp_socket(
-                RawIo::plain_or_anti_dpi(
-                    socket,
-                    outbound_platform.effective_tcp_anti_dpi(false, None, None),
-                ),
-                lease,
-                reservation,
-            ),
-            account,
-            ctx.logical,
-            ctx.deadline,
-            ctx.cancel,
-            ctx.plan.resolver_scope,
-            self.platform.network_authority().clone(),
-        ))
-        .await
-    }
-
-    async fn open_vmess_udp_endpoint(
-        &self,
-        server: &VmessServer,
-        source: Option<IpAddr>,
-        uuid: [u8; 16],
-        security: VmessWireSecurity,
-        ctx: &UdpEndpointOpenCtx<'_>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
-        let (server, scope) = match server {
-            VmessServer::Literal(server) => (*server, ctx.plan.resolver_scope),
-            VmessServer::Scoped(resolver) => {
-                let resolution = resolver
-                    .resolve_async_scoped(ctx.deadline, ctx.cancel, ctx.plan.resolver_scope)
-                    .await
-                    .map_err(TunUdpError::Dispatch)?;
-                (resolution.address(), Some(resolution.scope()))
-            }
-        };
-        let outbound_platform = self.outbound_platform(ctx.index);
-        let reservation = outbound_platform
-            .reserve_outbound_socket()
-            .map_err(TunUdpError::Platform)?;
-        let (socket, lease) = outbound_platform
-            .connect_tcp_tokio_event_with_lease_scoped(
-                crate::PlatformNetworkPurpose::VmessRawTcp,
-                server,
-                source,
-                ctx.deadline,
-                || {
-                    if ctx.cancel.is_cancelled() {
-                        Err(PlatformNetworkError::Cancelled)
-                    } else if Instant::now() >= ctx.deadline {
-                        Err(PlatformNetworkError::DeadlineExceeded)
-                    } else {
-                        Ok(())
-                    }
-                },
-                ctx.cancel.cancelled(),
-                scope,
-            )
-            .await
-            .map_err(TunUdpError::Platform)?;
-        let (header, encoder, response) =
-            vmess_request(uuid, security, ctx.logical, self.ntp_clock.as_deref())?;
-        let authority = self.platform.network_authority().clone();
-        let mut io = GatedRawIo {
-            inner: RawIo::with_tcp_socket(
-                RawIo::plain_or_anti_dpi(
-                    socket,
-                    outbound_platform.effective_tcp_anti_dpi(false, None, None),
-                ),
-                lease.clone(),
-                reservation,
-            ),
-            authority,
-            lease,
-            establishing: true,
-            scope,
-            #[cfg(feature = "transport-httpupgrade")]
-            http_upgrade_prefix: bytes::Bytes::new(),
-        };
-        tokio::select! { biased;
-            () = ctx.cancel.cancelled() => return Err(TunUdpError::Platform(PlatformNetworkError::Cancelled)),
-            () = tokio::time::sleep_until(ctx.deadline.into()) => return Err(TunUdpError::Platform(PlatformNetworkError::DeadlineExceeded)),
-            result = io.write_all(&header) => result?,
-        }
-        self.platform
-            .network_authority()
-            .publish_candidate(&io.lease)
-            .map_err(|error| {
-                TunUdpError::Platform(PlatformNetworkError::NetworkAdmission(error))
-            })?;
-        io.establishing = false;
-        Ok(RuntimeUdpConnection::Vmess {
-            io: Box::new(io),
-            encoder,
-            response,
-        }
-        .into())
-    }
-
     async fn resolve_packet_addr_target(
         &self,
         logical: &Destination,
@@ -1481,15 +1205,15 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
             ctx.logical,
         );
         Ok(RuntimeUdpConnection::NativeVmess {
-            io: Box::new(ready.io),
-            encoder: ready.encoder,
-            response: ready.response,
+            session: Box::new(super::connections::VmessUdpSession {
+                io: ready.io,
+                encoder: ready.encoder,
+                response: ready.response,
+            }),
             packet_addr_target,
             packet_addr_multi,
             #[cfg(feature = "transport-ws")]
-            maintenance: ready
-                .maintenance
-                .map(|m| Arc::new(WsMaintAbortGuard(tokio::spawn(m)))),
+            maintenance: ready.maintenance.map(VmessWebSocket::start),
         }
         .into())
     }
@@ -1555,112 +1279,8 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
     }
 }
 
-pub(super) fn request_header(
-    account: &Arc<Account>,
-    target: &Destination,
-) -> Result<(Vec<u8>, OutboundSession<OutboundRequestSent>), TunUdpError> {
-    let request = RequestMetadata::new(
-        Command::Udp,
-        Some(WireDestination {
-            address: match target.host() {
-                Host::Ip(IpAddr::V4(address)) => Address::Ipv4(*address),
-                Host::Ip(IpAddr::V6(address)) => Address::Ipv6(*address),
-                Host::Domain(domain) => Address::Domain(domain.as_str().to_owned()),
-            },
-            port: target.port(),
-        }),
-        HeaderAddons::default(),
-    );
-    let mut header = Vec::new();
-    let response = OutboundSession::new(account.clone(), request)
-        .send_request(&mut header)
-        .map_err(|_| TunUdpError::Wire)?;
-    Ok((header, response))
-}
-
-pub(super) async fn open_vless(
-    inner: RawIo,
-    account: &Arc<Account>,
-    target: &Destination,
-    deadline: Instant,
-    cancel: &CancellationToken,
-    scope: Option<crate::ResolverScope>,
-    authority: NetworkAuthority,
-) -> Result<TunUdpConnection, TunUdpError> {
-    let lease = inner
-        .network_lease()
-        .cloned()
-        .ok_or(TunUdpError::Unsupported)?;
-    let (header, response) = request_header(account, target)?;
-    let mut io = GatedRawIo {
-        inner,
-        authority,
-        lease,
-        establishing: true,
-        scope,
-        #[cfg(feature = "transport-httpupgrade")]
-        http_upgrade_prefix: bytes::Bytes::new(),
-    };
-    tokio::select! { biased;
-        () = cancel.cancelled() => return Err(TunUdpError::Platform(PlatformNetworkError::Cancelled)),
-        () = tokio::time::sleep_until(deadline.into()) => return Err(TunUdpError::Platform(PlatformNetworkError::DeadlineExceeded)),
-        result = async { io.write_all(&header).await?; io.flush().await } => result?,
-    }
-    io.authority
-        .publish_candidate(&io.lease)
-        .map_err(|error| TunUdpError::Platform(PlatformNetworkError::NetworkAdmission(error)))?;
-    io.establishing = false;
-    Ok(RuntimeUdpConnection::Raw {
-        io: Box::new(io),
-        response,
-    }
-    .into())
-}
-
 pub(super) fn map_carrier_failure(failure: crate::vless_raw_state::VlessRawFailure) -> TunUdpError {
     TunUdpError::from_carrier_failure(failure)
-}
-
-pub(super) async fn open_trojan(
-    endpoint: &TrojanEndpoint,
-    logical: &Destination,
-    deadline: Instant,
-    cancel: &CancellationToken,
-    scope: Option<crate::ResolverScope>,
-    authority: NetworkAuthority,
-) -> Result<TunUdpConnection, TunUdpError> {
-    let facts = Arc::new(crate::vless_raw_state::RawSessionFacts::new());
-    facts.update(|state| {
-        state.security = Some(crate::VlessRawSecurity::Tls);
-        state.body_mode = Some(crate::VlessRawBodyMode::Plain);
-    });
-    let io = endpoint
-        .connect(deadline, cancel, &facts, scope)
-        .await
-        .map_err(map_carrier_failure)?;
-    let lease = io
-        .network_lease()
-        .cloned()
-        .ok_or(TunUdpError::Unsupported)?;
-    let authentication =
-        crate::trojan_protocol::PasswordHash::from_wire_bytes(*endpoint.authentication())
-            .map_err(|_| TunUdpError::Wire)?;
-    let association =
-        crate::trojan_udp::wire_destination(logical).map_err(|_| TunUdpError::Wire)?;
-    Ok(RuntimeUdpConnection::Trojan {
-        io: Box::new(GatedRawIo {
-            inner: io,
-            authority,
-            lease,
-            establishing: false,
-            scope,
-            #[cfg(feature = "transport-httpupgrade")]
-            http_upgrade_prefix: bytes::Bytes::new(),
-        }),
-        authentication,
-        association,
-    }
-    .into())
 }
 
 pub(super) async fn open_native_trojan(
@@ -1692,152 +1312,4 @@ pub(super) async fn open_native_trojan(
         log_runtime: Arc::clone(log_runtime),
     }
     .into())
-}
-
-#[cfg(feature = "transport-httpupgrade")]
-pub(super) async fn open_http_upgrade(
-    endpoint: &crate::vless_raw_native::RawEndpoint,
-    account: &Arc<Account>,
-    target: &Destination,
-    deadline: Instant,
-    cancellation: &CancellationToken,
-    scope: Option<crate::ResolverScope>,
-    authority: NetworkAuthority,
-) -> Result<TunUdpConnection, TunUdpError> {
-    let facts = Arc::new(crate::vless_raw_state::RawSessionFacts::new());
-    let inner = endpoint
-        .connect(deadline, cancellation, &facts, scope)
-        .await
-        .map_err(|error| match error.kind {
-            crate::VlessRawFailureKind::Cancelled => {
-                TunUdpError::Dispatch(TcpDispatchError::Cancelled)
-            }
-            crate::VlessRawFailureKind::Deadline => {
-                TunUdpError::Dispatch(TcpDispatchError::DeadlineExceeded)
-            }
-            crate::VlessRawFailureKind::Platform(error) => TunUdpError::Platform(error),
-            _ => TunUdpError::Wire,
-        })?;
-    let lease = inner
-        .network_lease()
-        .cloned()
-        .ok_or(TunUdpError::Unsupported)?;
-    let mut io = GatedRawIo {
-        inner,
-        authority,
-        lease,
-        scope,
-        establishing: true,
-        http_upgrade_prefix: bytes::Bytes::new(),
-    };
-    let client = endpoint
-        .http_upgrade_client()
-        .ok_or(TunUdpError::Unsupported)?;
-    let (header, response) = request_header(account, target)?;
-    let upgrade = async {
-        let (sent, prefix) = client.exchange(&mut io, &header).await?;
-        io.http_upgrade_prefix = prefix;
-        let remainder = header.get(sent..).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTPUpgrade header offset out of bounds",
-            )
-        })?;
-        io.write_all(remainder).await?;
-        io.flush().await
-    };
-    tokio::select! {
-        biased;
-        () = cancellation.cancelled() => return Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled)),
-        () = tokio::time::sleep_until(deadline.into()) => return Err(TunUdpError::Dispatch(TcpDispatchError::DeadlineExceeded)),
-        result = upgrade => result?,
-    }
-    io.authority
-        .publish_candidate(&io.lease)
-        .map_err(|error| TunUdpError::Platform(PlatformNetworkError::NetworkAdmission(error)))?;
-    io.establishing = false;
-    Ok(RuntimeUdpConnection::Raw {
-        io: Box::new(io),
-        response,
-    }
-    .into())
-}
-
-pub(super) fn vmess_request(
-    uuid: [u8; 16],
-    security: VmessWireSecurity,
-    target: &Destination,
-    ntp_clock: Option<&crate::ntp_sync::NtpClock>,
-) -> Result<(Vec<u8>, BodyEncoder, ClientResponse), TunUdpError> {
-    let destination = VmessDestination::new(
-        match target.host() {
-            Host::Ip(IpAddr::V4(address)) => VmessAddress::Ipv4(*address),
-            Host::Ip(IpAddr::V6(address)) => VmessAddress::Ipv6(*address),
-            Host::Domain(domain) => VmessAddress::Domain(domain.as_str().to_owned()),
-        },
-        target.port(),
-    );
-    let resolved = security.resolve();
-    let timestamp_unix_secs = ntp_clock.map(|clock| clock.now_unix_ms().div_euclid(1000));
-    ClientSession::new_configured(
-        uuid,
-        weneed_vmess_wire::ClientSessionConfig {
-            security: resolved,
-            command: VmessCommand::Udp,
-            global_padding: resolved.is_aead(),
-            auth_len: weneed_vmess_wire::VmessAuthLengthMode::Off,
-            timestamp_unix_secs,
-        },
-        Some(&destination),
-    )
-    .map(ClientSession::into_parts)
-    .map_err(|_| TunUdpError::Wire)
-}
-
-#[cfg(test)]
-mod vmess_ntp_tests {
-    use super::*;
-
-    #[test]
-    fn tun_udp_vmess_request_honors_ntp_clock_offset() {
-        use weneed_vmess_wire::{AuthIdDecipher, AuthIdDecodeOutcome, cmd_key};
-
-        let uuid = [0x42u8; 16];
-        let target = Destination::new(
-            weneed_routing_core::Network::Udp,
-            Host::Ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-            53,
-        );
-        let clock = crate::ntp_sync::NtpClock::new(true);
-        let host_ms = crate::ntp_sync::system_now_unix_ms();
-        clock.apply_sample(7_200_000, host_ms, 5);
-
-        let (header, _, _) =
-            vmess_request(uuid, VmessWireSecurity::Aes128Gcm, &target, Some(&clock))
-                .expect("vmess_request with NTP clock must succeed");
-        let auth_id: [u8; 16] = header[..16].try_into().expect("auth_id prefix");
-        let decipher = AuthIdDecipher::from_cmd_key(&cmd_key(&uuid));
-
-        let shifted_now = clock.now_unix_ms().div_euclid(1000);
-        let unshifted_now = host_ms.div_euclid(1000);
-
-        assert!(matches!(
-            decipher.decode(&auth_id, shifted_now, 120),
-            AuthIdDecodeOutcome::Matched { timestamp, .. } if timestamp.abs_diff(shifted_now) <= 5
-        ));
-        assert!(matches!(
-            decipher.decode(&auth_id, unshifted_now, 120),
-            AuthIdDecodeOutcome::TimestampOutOfWindow { .. }
-        ));
-
-        // Fallback when no NtpClock is provided uses host wall-clock timestamp.
-        let (fallback_header, _, _) =
-            vmess_request(uuid, VmessWireSecurity::Aes128Gcm, &target, None)
-                .expect("vmess_request without NTP clock must succeed");
-        let fallback_auth_id: [u8; 16] = fallback_header[..16].try_into().expect("auth_id prefix");
-        assert!(matches!(
-            decipher.decode(&fallback_auth_id, unshifted_now, 120),
-            AuthIdDecodeOutcome::Matched { timestamp, .. } if timestamp.abs_diff(unshifted_now) <= 5
-        ));
-    }
 }

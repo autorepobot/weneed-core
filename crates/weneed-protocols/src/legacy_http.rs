@@ -26,7 +26,6 @@ use crate::vless_raw_io::RawIo;
 
 pub mod h2_stream;
 
-const MAX_HEAD_BYTES: usize = 16 * 1024;
 const NATIVE_MAX_HEAD_BYTES: usize = 32 * 1024;
 const NATIVE_MAX_LINE_BYTES: usize = 8192;
 const NATIVE_MAX_HEADER_COUNT: usize = 64;
@@ -154,8 +153,6 @@ pub async fn peek_is_h2c_preface<IO: AsyncRead + Unpin>(
 }
 
 async fn client_h1(io: RawIo, plan: &LegacyHttpPlan) -> io::Result<BufReader<RawIo>> {
-    use std::fmt::Write as _;
-
     let mut io = BufReader::new(io);
     let authority = pick_outbound_authority(plan);
     let mut request = format!(
@@ -164,18 +161,14 @@ async fn client_h1(io: RawIo, plan: &LegacyHttpPlan) -> io::Result<BufReader<Raw
         plan.path(),
         authority,
     );
-    if plan.is_native() {
-        for (name, val) in plan.ordered_headers() {
-            let _ = write!(request, "{name}: {val}\r\n");
-        }
+    for (name, value) in plan.ordered_headers() {
+        append_header(&mut request, name, value);
     }
     request.push_str("\r\n");
-    if plan.is_native() {
-        check_native_h1_wire_budget(&request)?;
-    }
+    check_native_h1_wire_budget(&request)?;
     io.write_all(request.as_bytes()).await?;
     io.flush().await?;
-    let head = read_h1_head(&mut io, plan.is_native()).await?;
+    let head = read_h1_head(&mut io).await?;
     let mut lines = head.split("\r\n");
     let Some(line) = lines.next() else {
         return Err(invalid("empty legacy HTTP/1.1 response head"));
@@ -186,7 +179,7 @@ async fn client_h1(io: RawIo, plan: &LegacyHttpPlan) -> io::Result<BufReader<Raw
     if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
         return Err(invalid("invalid legacy HTTP/1.1 response line"));
     }
-    if plan.is_native() && lines.filter(|l| !l.is_empty()).count() > NATIVE_MAX_HEADER_COUNT {
+    if lines.filter(|l| !l.is_empty()).count() > NATIVE_MAX_HEADER_COUNT {
         return Err(invalid("legacy HTTP/1.1 response exceeds 64 headers"));
     }
     if status.ok() != Some(StatusCode::OK) {
@@ -225,25 +218,6 @@ fn check_native_h1_wire_budget(wire: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn request_status(
-    plan: &LegacyHttpPlan,
-    method: &Method,
-    authority: Option<&str>,
-    path: Option<&PathAndQuery>,
-) -> StatusCode {
-    if plan.check_authority()
-        && !authority.is_some_and(|host| host.eq_ignore_ascii_case(plan.authority().as_str()))
-    {
-        StatusCode::BAD_REQUEST
-    } else if path != Some(plan.path()) {
-        StatusCode::NOT_FOUND
-    } else if method != plan.method() {
-        StatusCode::METHOD_NOT_ALLOWED
-    } else {
-        StatusCode::OK
-    }
-}
-
 pub fn validate_h2_request(
     plan: &LegacyHttpPlan,
     request: &http::Request<h2::RecvStream>,
@@ -265,9 +239,6 @@ pub fn validate_h2_request(
         || hosts.next().is_some()
     {
         return StatusCode::BAD_REQUEST;
-    }
-    if !plan.is_native() {
-        return request_status(plan, request.method(), authority, uri.path_and_query());
     }
     if plan.check_authority() {
         let Some(actual) = authority else {
@@ -315,37 +286,29 @@ pub fn validate_h2_request(
 
 pub fn build_h2_ok_response(plan: &LegacyHttpPlan) -> Response<()> {
     let mut headers = Response::new(());
-    if !plan.is_native()
-        || !plan
-            .response_headers()
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
+    if !plan
+        .response_headers()
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
     {
         headers.headers_mut().insert(
             http::header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         );
     }
-    if plan.is_native() {
-        for (name, value) in plan.response_headers() {
-            if let (Ok(hdr_name), Ok(hdr_val)) = (
-                HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes()),
-                HeaderValue::from_str(value),
-            ) {
-                headers.headers_mut().append(hdr_name, hdr_val);
-            }
+    for (name, value) in plan.response_headers() {
+        if let (Ok(hdr_name), Ok(hdr_val)) = (
+            HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            headers.headers_mut().append(hdr_name, hdr_val);
         }
     }
     headers
 }
 
 pub fn h2_idle_timeout(plan: &LegacyHttpPlan) -> Option<Duration> {
-    if plan.is_native() {
-        (plan.idle_timeout_secs() > 0)
-            .then(|| Duration::from_secs(u64::from(plan.idle_timeout_secs())))
-    } else {
-        Some(Duration::from_secs(60))
-    }
+    (plan.idle_timeout_secs() > 0).then(|| Duration::from_secs(u64::from(plan.idle_timeout_secs())))
 }
 
 pub async fn wait_h2_idle(timeout: Option<Duration>) {
@@ -378,17 +341,16 @@ pub async fn accept_h1_with_xff<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
-    use std::fmt::Write as _;
 
     let mut io = BufReader::new(io);
-    let head = read_h1_head(&mut io, plan.is_native()).await?;
+    let head = read_h1_head(&mut io).await?;
     let status = h1_request_status(&head, plan);
     let xff_headers = extract_h1_xff_headers(&head);
     let phrase = status.canonical_reason().unwrap_or_default();
     // Both HTTP/1.1 variants use raw bytes after the response head. In the
     // mihomo variant Content-Length marks the initial prefix within that stream.
     let mut response = format!("HTTP/1.1 {} {phrase}\r\n", status.as_u16());
-    if status == StatusCode::OK && plan.is_native() {
+    if status == StatusCode::OK {
         if !plan
             .response_headers()
             .iter()
@@ -397,7 +359,7 @@ where
             response.push_str("Cache-Control: no-store\r\n");
         }
         for (name, value) in plan.response_headers() {
-            let _ = write!(response, "{name}: {value}\r\n");
+            append_header(&mut response, name, value);
         }
         response.push_str("Connection: close\r\n\r\n");
     } else {
@@ -433,7 +395,7 @@ fn extract_h1_xff_headers(head: &str) -> Vec<String> {
 fn h1_request_status(head: &str, plan: &LegacyHttpPlan) -> StatusCode {
     let mut lines = head.split("\r\n");
     let start_line = lines.next().unwrap_or_default();
-    if plan.is_native() && start_line.len() + 2 > NATIVE_MAX_LINE_BYTES {
+    if start_line.len() + 2 > NATIVE_MAX_LINE_BYTES {
         return StatusCode::BAD_REQUEST;
     }
     let mut parts = start_line.split(' ');
@@ -449,13 +411,10 @@ fn h1_request_status(head: &str, plan: &LegacyHttpPlan) -> StatusCode {
     let mut length = None;
     let mut collected_headers: Vec<(&str, &str)> = Vec::new();
     for line in lines {
-        if plan.is_native() {
-            if line.len() + 2 > NATIVE_MAX_LINE_BYTES {
-                return StatusCode::BAD_REQUEST;
-            }
-            if collected_headers.len() >= NATIVE_MAX_HEADER_COUNT {
-                return StatusCode::BAD_REQUEST;
-            }
+        if line.len() + 2 > NATIVE_MAX_LINE_BYTES
+            || collected_headers.len() >= NATIVE_MAX_HEADER_COUNT
+        {
+            return StatusCode::BAD_REQUEST;
         }
         let Some((name, value)) = line.split_once(':') else {
             return StatusCode::BAD_REQUEST;
@@ -491,9 +450,6 @@ fn h1_request_status(head: &str, plan: &LegacyHttpPlan) -> StatusCode {
             _ => {}
         }
         collected_headers.push((name, value));
-    }
-    if !plan.is_native() {
-        return request_status(plan, &method, host, Some(&path));
     }
     if plan.check_authority() {
         let Some(actual) = host else {
@@ -532,15 +488,14 @@ fn h1_request_status(head: &str, plan: &LegacyHttpPlan) -> StatusCode {
     StatusCode::OK
 }
 
-async fn read_h1_head<T: AsyncRead + Unpin>(
-    io: &mut BufReader<T>,
-    is_native: bool,
-) -> io::Result<String> {
-    let limit = if is_native {
-        NATIVE_MAX_HEAD_BYTES
-    } else {
-        MAX_HEAD_BYTES
-    };
+fn append_header(output: &mut String, name: &str, value: &str) {
+    output.push_str(name);
+    output.push_str(": ");
+    output.push_str(value);
+    output.push_str("\r\n");
+}
+
+async fn read_h1_head<T: AsyncRead + Unpin>(io: &mut BufReader<T>) -> io::Result<String> {
     let mut head = Vec::new();
     loop {
         let part = io.fill_buf().await?;
@@ -552,7 +507,7 @@ async fn read_h1_head<T: AsyncRead + Unpin>(
         }
         let mut consumed = 0;
         for &byte in part {
-            if head.len() >= limit {
+            if head.len() >= NATIVE_MAX_HEAD_BYTES {
                 return Err(invalid("legacy HTTP head exceeds size limit"));
             }
             head.push(byte);

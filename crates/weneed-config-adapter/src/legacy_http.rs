@@ -45,7 +45,6 @@ pub struct LegacyHttpPlan {
     method: Method,
     versions: LegacyHttpVersions,
     check_authority: bool,
-    is_native: bool,
     outbound_authorities: Vec<Authority>,
     inbound_hosts: Vec<String>,
     inbound_method_any: bool,
@@ -80,11 +79,6 @@ impl LegacyHttpPlan {
     #[must_use]
     pub const fn check_authority(&self) -> bool {
         self.check_authority
-    }
-
-    #[must_use]
-    pub const fn is_native(&self) -> bool {
-        self.is_native
     }
 
     #[must_use]
@@ -442,7 +436,6 @@ impl LegacyHttpPlan {
             method,
             versions,
             check_authority,
-            is_native: true,
             outbound_authorities,
             inbound_hosts,
             inbound_method_any,

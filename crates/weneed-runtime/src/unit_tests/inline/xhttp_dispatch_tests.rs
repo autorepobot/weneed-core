@@ -64,8 +64,7 @@ fn prepare(
         config.routing(),
         CountingResolver(Arc::clone(calls)),
         FirstAddress,
-        platform.clone(),
-        Duration::from_millis(10),
+        platform,
     )
 }
 
@@ -99,6 +98,7 @@ fn prepare_core(
 
 fn select(
     routes: &TcpDispatcher<CountingResolver, FirstAddress>,
+    calls: &Arc<AtomicUsize>,
     request: &PendingSocksConnect,
     deadline: Instant,
     cancellation: &CancellationToken,
@@ -107,7 +107,7 @@ fn select(
     let target = destination(request.host().clone(), request.port())?;
     let route_decision = routes.route_target_with_resolver(
         &target,
-        &routes.resolver,
+        &CountingResolver(Arc::clone(calls)),
         cancellation,
         &weneed_routing_core::IngressContext::default(),
     )?;
@@ -139,6 +139,7 @@ fn native_preparation_and_rejected_routes_have_no_side_effects() {
     assert_eq!(
         select(
             &prepared.0,
+            &calls,
             &pending(Ipv4Addr::LOCALHOST, 443),
             Instant::now() + Duration::from_secs(1),
             &cancellation,
@@ -154,6 +155,7 @@ fn native_preparation_and_rejected_routes_have_no_side_effects() {
     assert!(
         select(
             &prepared.0,
+            &calls,
             &invalid,
             Instant::now() + Duration::from_secs(1),
             &cancellation
@@ -184,7 +186,14 @@ fn native_preparation_and_ordered_as_is_routes_have_no_side_effects() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let blocked_request = pending(Ipv4Addr::new(192, 0, 2, 7), 443);
     assert_eq!(
-        select(&prepared.0, &blocked_request, deadline, &cancellation).unwrap_err(),
+        select(
+            &prepared.0,
+            &calls,
+            &blocked_request,
+            deadline,
+            &cancellation
+        )
+        .unwrap_err(),
         TcpDispatchError::RouteRejected
     );
     assert_eq!(blocked_request.initial_payload(), b"prefix");
@@ -193,7 +202,8 @@ fn native_preparation_and_ordered_as_is_routes_have_no_side_effects() {
         (Ipv4Addr::LOCALHOST, 443, 0),
     ] {
         let request = pending(host, port);
-        let (_, selected) = select(&prepared.0, &request, deadline, &cancellation).unwrap();
+        let (_, selected) = select(&prepared.0, &calls, &request, deadline, &cancellation)
+            .expect("select the configured XHTTP route");
         assert_eq!(selected, expected);
         assert_eq!(request.initial_payload(), b"prefix");
     }
@@ -214,6 +224,7 @@ fn native_no_route_default_preserves_first_outbound_in_both_orders() {
     assert_eq!(prepared.1, [0]);
     let (_, selected) = select(
         &prepared.0,
+        &calls,
         &pending(Ipv4Addr::LOCALHOST, 443),
         Instant::now() + Duration::from_secs(2),
         &CancellationToken::new(),
@@ -230,6 +241,7 @@ fn native_no_route_default_preserves_first_outbound_in_both_orders() {
     assert_eq!(
         select(
             &reject_only.0,
+            &calls,
             &pending(Ipv4Addr::LOCALHOST, 443),
             Instant::now() + Duration::from_secs(2),
             &CancellationToken::new(),
@@ -352,6 +364,7 @@ fn native_domain_and_ipv6_routes_preserve_the_unsubmitted_prefix() {
         let request = PendingSocksConnect::new(host, 443, b"prefix".to_vec());
         let (target, index) = select(
             &prepared.0,
+            &calls,
             &request,
             Instant::now() + Duration::from_secs(2),
             &CancellationToken::new(),

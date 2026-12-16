@@ -23,9 +23,7 @@ pub struct HttpUpgradePlan {
     target: String,
     host: Option<String>,
     headers: BTreeMap<String, String>,
-    fast_open: bool,
     early_data: Option<HttpUpgradeEarlyData>,
-    is_native: bool,
     hosts: Vec<String>,
     ordered_headers: Vec<(String, String)>,
     request_headers: Vec<H1HeaderEntry>,
@@ -53,17 +51,12 @@ impl HttpUpgradePlan {
     /// Send the unencoded initial bytes before reading the 101 response.
     #[must_use]
     pub const fn fast_open(&self) -> bool {
-        self.fast_open
+        self.pipelined_early_data_max > 0
     }
 
     #[must_use]
     pub const fn early_data(&self) -> Option<&HttpUpgradeEarlyData> {
         self.early_data.as_ref()
-    }
-
-    #[must_use]
-    pub const fn is_native(&self) -> bool {
-        self.is_native
     }
 
     #[must_use]
@@ -419,9 +412,7 @@ impl HttpUpgradePlan {
             target,
             host,
             headers: BTreeMap::new(),
-            fast_open: pipelined_early_data_max > 0,
             early_data,
-            is_native: true,
             hosts,
             ordered_headers,
             request_headers,

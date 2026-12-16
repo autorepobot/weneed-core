@@ -247,15 +247,17 @@ async fn hysteria2_happy_eyeballs_normal_domain_and_port_only_hopping_win_with_z
         }));
         let ep = Hysteria2OutboundEndpoint::prepare(
             &plan,
-            PlatformNetwork::default(),
-            None,
-            Arc::new(RawCounters::default()),
-            Some(backend.clone()),
-            Arc::new(weneed_routing_core::FirstAddress),
-            NativeQuicGeneralPlan::default(),
-            GeneralQuicLimits {
-                max_memory_bytes: 256 * 1024 * 1024,
-                ..GeneralQuicLimits::default()
+            crate::quic_endpoint::QuicEndpointPrepareContext {
+                dial_options: None,
+                platform: PlatformNetwork::default(),
+                counters: Arc::new(RawCounters::default()),
+                resolution_backend: Some(backend.clone()),
+                selector: Arc::new(weneed_routing_core::FirstAddress),
+                general_quic: NativeQuicGeneralPlan::default(),
+                quic_limits: GeneralQuicLimits {
+                    max_memory_bytes: 256 * 1024 * 1024,
+                    ..GeneralQuicLimits::default()
+                },
             },
         )
         .expect("prepare hy2 endpoint");
@@ -334,13 +336,15 @@ async fn hysteria2_static_hopping_ips_preserves_single_seed_semantics() {
     }));
     let ep = Hysteria2OutboundEndpoint::prepare(
         &plan,
-        PlatformNetwork::default(),
-        None,
-        Arc::new(RawCounters::default()),
-        Some(backend),
-        Arc::new(weneed_routing_core::FirstAddress),
-        NativeQuicGeneralPlan::default(),
-        GeneralQuicLimits::default(),
+        crate::quic_endpoint::QuicEndpointPrepareContext {
+            dial_options: None,
+            platform: PlatformNetwork::default(),
+            counters: Arc::new(RawCounters::default()),
+            resolution_backend: Some(backend),
+            selector: Arc::new(weneed_routing_core::FirstAddress),
+            general_quic: NativeQuicGeneralPlan::default(),
+            quic_limits: GeneralQuicLimits::default(),
+        },
     )
     .expect("prepare hy2 static hopping.ips endpoint");
 
@@ -410,15 +414,18 @@ async fn hysteria2_happy_eyeballs_memory_limit_degrades_to_serial_and_recovers()
     }));
     let ep = Hysteria2OutboundEndpoint::prepare(
         &plan,
-        PlatformNetwork::default().with_phase_timeouts(None, Some(Duration::from_millis(1500))),
-        None,
-        Arc::new(RawCounters::default()),
-        Some(backend),
-        Arc::new(weneed_routing_core::FirstAddress),
-        NativeQuicGeneralPlan::default(),
-        GeneralQuicLimits {
-            max_memory_bytes: one_conn_cost,
-            ..GeneralQuicLimits::default()
+        crate::quic_endpoint::QuicEndpointPrepareContext {
+            dial_options: None,
+            platform: PlatformNetwork::default()
+                .with_phase_timeouts(None, Some(Duration::from_millis(1500))),
+            counters: Arc::new(RawCounters::default()),
+            resolution_backend: Some(backend),
+            selector: Arc::new(weneed_routing_core::FirstAddress),
+            general_quic: NativeQuicGeneralPlan::default(),
+            quic_limits: GeneralQuicLimits {
+                max_memory_bytes: one_conn_cost,
+                ..GeneralQuicLimits::default()
+            },
         },
     )
     .expect("prepare tight hy2 endpoint");

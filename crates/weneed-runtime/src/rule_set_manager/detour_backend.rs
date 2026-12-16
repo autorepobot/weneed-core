@@ -6,8 +6,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use weneed_config_adapter::NativeRuleRuntimePlan;
-#[cfg(not(feature = "tun-tcp"))]
-use weneed_config_adapter::{AddressPlan, OutboundProtocolPlan};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, Host, Network};
 
@@ -30,30 +28,6 @@ pub(crate) struct PreparedRuleSets {
     pub(super) tun_dns_monitor: TunExcludeDnsMonitor,
 }
 
-#[cfg(not(feature = "tun-tcp"))]
-pub(super) fn raw_physical_target(
-    outbound: &weneed_config_adapter::OutboundHandlerPlan,
-) -> Option<(&AddressPlan, u16, Option<weneed_routing_core::DnsResolverId>)> {
-    match outbound.protocol() {
-        OutboundProtocolPlan::Vless(vless) => {
-            Some((vless.address(), vless.port(), vless.physical_resolver()))
-        }
-        OutboundProtocolPlan::Trojan(trojan) => trojan.native().and_then(|native| {
-            native
-                .tcp_endpoint()
-                .map(|(addr, port)| (addr, port, native.physical_resolver()))
-        }),
-        OutboundProtocolPlan::Vmess(vmess) => vmess
-            .native()
-            .filter(|native| !native.is_unix())
-            .map(|native| (native.address(), native.port(), native.physical_resolver())),
-        OutboundProtocolPlan::Shadowsocks(ss) => ss
-            .tcp_endpoint()
-            .map(|(addr, port)| (addr, port, ss.physical_resolver())),
-        _ => None,
-    }
-}
-
 pub(super) struct RuleSetDetourBackend {
     pub(super) outer_hub: Option<Arc<crate::dial_detour::DetourHub>>,
     pub(super) prepared: std::sync::Mutex<HashMap<usize, PreparedDetour>>,
@@ -74,7 +48,7 @@ struct DirectDetourConnect {
     egress_filter: Option<Arc<weneed_routing_core::EgressFilter>>,
 }
 
-struct VlessDetourConnect {
+struct ProxyDetourConnect {
     endpoint: Arc<crate::raw_native::RawNativeEndpoint>,
     counters: Arc<crate::vless_raw_state::RawCounters>,
     startup_ws_target: Option<crate::rule_set_fetcher::StartupWsTarget>,
@@ -249,9 +223,9 @@ impl RuleSetDetourBackend {
         Ok(client_stream)
     }
 
-    async fn connect_vless_detour(
+    async fn connect_proxy_detour(
         &self,
-        vless: VlessDetourConnect,
+        proxy: ProxyDetourConnect,
         dest: &Destination,
         deadline: Instant,
         cancel: CancellationToken,
@@ -264,7 +238,7 @@ impl RuleSetDetourBackend {
 
         let dns = self.dns_slot.as_ref().and_then(|s| s.get());
         crate::rule_set_fetcher::ensure_startup_ws_resolved(
-            vless.startup_ws_target.as_ref(),
+            proxy.startup_ws_target.as_ref(),
             None,
             dns,
             deadline,
@@ -275,8 +249,8 @@ impl RuleSetDetourBackend {
             kind: PlatformIoErrorKind::HostUnreachable,
         })?;
         let ready = crate::rule_set_fetcher::open_detour_upload_ready(
-            vless.endpoint.as_ref(),
-            &vless.counters,
+            proxy.endpoint.as_ref(),
+            &proxy.counters,
             dest,
             deadline,
             &cancel,
@@ -310,7 +284,7 @@ impl RuleSetDetourBackend {
             .local_addr()
             .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
         let relay_cancel = self.shutdown.clone();
-        let owners = vless.owners;
+        let owners = proxy.owners;
         tokio::spawn(async move {
             let _keep_owners = owners;
             let task_cancel = CancellationToken::new();
@@ -393,15 +367,15 @@ impl crate::dial_detour::DetourBackend for RuleSetDetourBackend {
                     )
                     .await
                 }
-                PreparedDetour::Vless {
+                PreparedDetour::Proxy {
                     endpoint,
                     counters,
                     startup_ws_target,
                     _owners: owners,
                     ..
                 } => {
-                    self.connect_vless_detour(
-                        VlessDetourConnect {
+                    self.connect_proxy_detour(
+                        ProxyDetourConnect {
                             endpoint,
                             counters,
                             startup_ws_target,

@@ -20,7 +20,6 @@
 //! state machines. JSON spelling, omission, aliases, and unsupported-feature
 //! reporting end here; later crates consume only validated typed plans.
 
-mod anytls;
 mod capabilities;
 mod config;
 mod dns;
@@ -35,6 +34,7 @@ mod legacy_http;
 mod legacy_sha1;
 mod mkcp;
 mod native;
+mod outbound_server;
 mod quic;
 mod quic_buffers;
 mod quic_capacity;
@@ -48,13 +48,11 @@ mod socks;
 mod stream;
 mod tcp_header;
 mod tls;
-mod trojan;
 mod vless;
-mod vmess;
 mod ws;
 mod xhttp;
 
-pub use anytls::AnyTlsOutboundPlan;
+pub use outbound_server::{OutboundServerEndpointPlan, StreamServer};
 pub use config::{
     CoreConfigPlan, GeneralLimits, GeneralQuicLimits, config_declares_unshare_netns,
     load_core_config_json, load_core_config_json_at,
@@ -63,7 +61,7 @@ pub use dns::{
     DnsDomainKind, DnsDomainRulePlan, DnsHostMappingPlan, DnsIpRulePlan, DnsNameServerPlan,
     DnsPlan, DnsQueryStrategy,
 };
-pub use capabilities::RelayCapabilities;
+pub use capabilities::{OutboundDescriptor, RelayCapabilities};
 pub use error::{ConfigError, ConfigErrorKind, ConfigWarning};
 pub use fingerprint::BrowserFingerprint;
 pub use grpc::{GrpcMode, GrpcPlan, GrpcPoolPlan};
@@ -71,7 +69,7 @@ pub use handler::{
     DirectDialSources, DomainStrategyPlan, FreedomOutboundPlan, InboundDetourPlan,
     InboundHandlerPlan, InboundHostSelectionPlan, InboundHostSelectionTerm, InboundListenPlan,
     InboundProtocolPlan, InboundSocketOptions, InboundSocketPlan, InboundUnixSocketPlan,
-    OutboundDialOptions, OutboundHandlerPlan, OutboundProtocolPlan, OutboundServerEndpointPlan,
+    OutboundDialOptions, OutboundHandlerPlan, OutboundProtocolPlan,
     PortRangePlan, SendThroughAddressPlan, SendThroughPlan, ServerDiscoveryOverride,
     ServerDiscoveryPlan, ServerDiscoveryType, SessionMuxPlan, SniffingPlan, SniffingProtocol,
 };
@@ -172,7 +170,7 @@ pub use native::{
 pub use native::{
     AcmeCaPlan, AcmeChallengePlan, AcmeDns01Plan, AcmeDns01ProviderPlan, AcmeEabPlan,
     AcmeIdentifierPlan, AnyTlsFallbackDest, AnyTlsFallbackPlan, AnyTlsLiveUserInput,
-    AnyTlsLiveUserValidated, AnyTlsServerEndpoint, AnyTlsUdpEncoding, CertKeyType,
+    AnyTlsLiveUserValidated, AnyTlsUdpEncoding, CertKeyType,
     CloudflareAuthPlan, DirectInboundPlan, DirectTarget, DomainPatternPlan, HttpBasicCredentials,
     HttpOutboundPlan, HttpProxyVersion, NativeAcmePlan, NativeAnyTlsInboundPlan,
     NativeAnyTlsInboundUser, NativeAnyTlsOutboundPlan, NativeAnyTlsSessionPoolPlan,
@@ -208,7 +206,7 @@ pub use native::{
 };
 pub use native::{
     NativeTrojanInboundPlan, NativeTrojanInboundUser, NativeTrojanOutboundPlan,
-    TrojanLiveUserInput, TrojanLiveUserValidated, TrojanServerEndpoint, TrojanShadowsocksCipher,
+    TrojanLiveUserInput, TrojanLiveUserValidated, TrojanShadowsocksCipher,
     TrojanShadowsocksPlan, trojan_account_id, trojan_password_sha224_hex,
     trojan_vision_sync_marker, validate_trojan_live_flow, validate_trojan_live_password,
     validate_trojan_live_user,
@@ -217,7 +215,7 @@ pub use native::{
     NativeShadowsocksInboundMode, NativeShadowsocksInboundPlan, NativeShadowsocksInboundUser,
     NativeShadowsocksOutboundPlan, NativeShadowsocksRelayDestination, ShadowsocksLiveUserInput,
     ShadowsocksLiveUserValidated, ShadowsocksMethod, ShadowsocksReplayLimits,
-    ShadowsocksServerEndpoint, ShadowsocksUdpEncoding, validate_shadowsocks_live_password,
+    ShadowsocksUdpEncoding, validate_shadowsocks_live_password,
     validate_shadowsocks_live_user,
 };
 pub use shadowsocks_kdf::{
@@ -260,7 +258,6 @@ pub use tls::{
     TlsVersions, decode_ech_config_list_text, decode_server_ech_keys_text,
     parse_ech_config_list_public_names,
 };
-pub use trojan::TrojanOutboundPlan;
 pub use vless::{
     AddressPlan, NativeBrutalPlan, NativeInboundMultiplexPlan, NativeMultiplexProtocol,
     NativeOutboundMultiplexPlan, VlessFlow, VlessInboundDecryptionPlan, VlessInboundPlan,
@@ -269,7 +266,6 @@ pub use vless::{
     VlessTicketLimits, VlessUdpEncoding, VlessXorMode, VlessXudpMuxPlan, VisionPaddingPlan,
     format_canonical_vless_uuid,
 };
-pub use vmess::{VmessOutboundPlan, VmessOutboundUserPlan, VmessSecurity};
 pub use ws::{WS_MAX_EARLY_DATA, WsPlan};
 pub use xhttp::{
     MetadataFieldPlan, MetadataPlacement, PaddingMethod, PaddingPlacement, PaddingPlan,

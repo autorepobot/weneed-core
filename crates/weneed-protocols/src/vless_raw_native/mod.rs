@@ -11,9 +11,12 @@ mod tls_client;
 mod transport_dial;
 mod types;
 mod udp_reverse;
+#[cfg(test)]
+mod vmess_carrier_tests;
 
 pub use types::{
-    NativeVmessCarrier, PhysicalServer, RawEndpoint, RawEndpointPrepareContext, VlessRawPrepareError,
+    NativeVmessCarrier, PhysicalServer, RawEndpoint, RawEndpointPrepareContext, RawEndpointRuntime,
+    VlessRawPrepareError,
     WsDomainResolutionMode,
 };
 #[cfg(feature = "tun-tcp")]
@@ -24,6 +27,8 @@ pub use types::NativeShadowsocksUdpReady;
 pub use types::XhttpDownloadEndpoint;
 #[cfg(feature = "transport-xhttp")]
 pub use types::ReservedDownload;
+#[cfg(feature = "transport-xhttp")]
+pub(crate) use prepare::supports_xhttp_upload;
 pub use tls_client::{PreparedTlsClient, TlsHandshakeContext, TlsSessionMeta};
 pub use helpers::{
     RawTransportDialContext, VmessUdpIoReady, connect_detour_destination_transport_with_ctx,

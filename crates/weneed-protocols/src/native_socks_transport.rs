@@ -916,15 +916,35 @@ mod tcp_sniff_hijack_tests {
                 name: "same-name".into(),
             }),
         );
-        assert!(matches!(hy.stats_user(), Some(StatsUserRef::Hysteria2 {
-            account_id: "hy-id", name: Some("same-name")
-        })));
-        assert!(matches!(any.stats_user(), Some(StatsUserRef::AnyTls {
-            account_id: "any-id", name: Some("same-name")
-        })));
+        assert!(matches!(
+            hy.stats_user(),
+            Some(StatsUserRef::Hysteria2 {
+                account_id: "hy-id",
+                name: Some("same-name")
+            })
+        ));
+        assert!(matches!(
+            any.stats_user(),
+            Some(StatsUserRef::AnyTls {
+                account_id: "any-id",
+                name: Some("same-name")
+            })
+        ));
         for (pending, user) in [
-            (&hy, OwnedInboundUser::Hysteria2 { account_id: "hy-id".into(), name: "same-name".into() }),
-            (&any, OwnedInboundUser::AnyTls { account_id: "any-id".into(), name: "same-name".into() }),
+            (
+                &hy,
+                OwnedInboundUser::Hysteria2 {
+                    account_id: "hy-id".into(),
+                    name: "same-name".into(),
+                },
+            ),
+            (
+                &any,
+                OwnedInboundUser::AnyTls {
+                    account_id: "any-id".into(),
+                    name: "same-name".into(),
+                },
+            ),
         ] {
             let InboundPrincipal {
                 user,

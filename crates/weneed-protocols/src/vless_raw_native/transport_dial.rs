@@ -133,6 +133,7 @@ impl RawEndpoint {
         Ok(io)
         })
         .await
+        .map_err(|failure| self.record_failure(facts, failure))
     }
 
     #[cfg(feature = "transport-xhttp")]
@@ -676,6 +677,7 @@ impl RawEndpoint {
         self.connect_resolved(target, deadline, cancel, facts).await
         })
         .await
+        .map_err(|failure| self.record_failure(facts, failure))
     }
 
     pub(super) async fn connect_unix(
@@ -715,11 +717,24 @@ impl RawEndpoint {
         facts: Arc<RawSessionFacts>,
         expected_scope: Option<crate::ResolverScope>,
     ) -> Result<NativeTrojanUdpCarrierReady, VlessRawFailure> {
+        self.establish_trojan_udp(deadline, cancel, Arc::clone(&facts), expected_scope)
+            .await
+            .map_err(|failure| self.record_failure(&facts, failure))
+    }
+
+    #[cfg(feature = "tun-tcp")]
+    async fn establish_trojan_udp(
+        &self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        facts: Arc<RawSessionFacts>,
+        expected_scope: Option<crate::ResolverScope>,
+    ) -> Result<NativeTrojanUdpCarrierReady, VlessRawFailure> {
         let Some(trojan) = self.trojan_native() else {
             return Err(facts.fail(VlessRawFailure::new(Phase::Connect, Kind::Internal)));
         };
         if !trojan.udp_relay || trojan.flow == VlessFlow::Vision {
-            return Err(facts.fail(VlessRawFailure::new(Phase::Connect, Kind::Internal)));
+            return Err(VlessRawFailure::new(Phase::Connect, Kind::RelayDisabled));
         }
         let _attempt = LiveGuard::new(&self.counters.attempts);
         facts.update(|s| {
@@ -793,11 +808,23 @@ impl RawEndpoint {
         facts: Arc<RawSessionFacts>,
         expected_scope: Option<crate::ResolverScope>,
     ) -> Result<(tokio::io::DuplexStream, Option<crate::sing_mux::BrutalTcpHandle>), VlessRawFailure> {
+        self.establish_shadowsocks_mux(deadline, cancel, Arc::clone(&facts), expected_scope)
+            .await
+            .map_err(|failure| self.record_failure(&facts, failure))
+    }
+
+    async fn establish_shadowsocks_mux(
+        &self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        facts: Arc<RawSessionFacts>,
+        expected_scope: Option<crate::ResolverScope>,
+    ) -> Result<(tokio::io::DuplexStream, Option<crate::sing_mux::BrutalTcpHandle>), VlessRawFailure> {
         let Some(ss) = self.shadowsocks_native() else {
             return Err(facts.fail(VlessRawFailure::new(Phase::Connect, Kind::Internal)));
         };
         if !ss.plan.tcp_relay() {
-            return Err(facts.fail(VlessRawFailure::new(Phase::Connect, Kind::Internal)));
+            return Err(VlessRawFailure::new(Phase::Connect, Kind::RelayDisabled));
         }
         let _attempt = LiveGuard::new(&self.counters.attempts);
         facts.update(|s| {
@@ -1624,7 +1651,7 @@ impl RawEndpoint {
         let (sent, prefix) = client
             .exchange(io, header)
             .await
-            .map_err(|error| request_io_failure(facts, &error))?;
+            .map_err(|error| self.record_failure(facts, request_io_failure(facts, &error)))?;
         io.http_upgrade_prefix = prefix;
         facts.update(|s| {
             s.request_header_accepted_bytes = sent;

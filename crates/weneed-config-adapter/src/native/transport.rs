@@ -139,7 +139,7 @@ pub(super) fn parse_with_default_tcp_client_alpn(
     } else {
         None
     };
-    if matches!(role, Role::Client(_, 0))
+    if matches!(role, Role::Client(endpoint) if endpoint.is_unix())
         && (matches!(network, StreamNetwork::Mkcp | StreamNetwork::Quic)
             || xhttp_version
                 .is_some_and(|selection| selection.versions.includes(XhttpHttpVersion::H3)))
@@ -153,13 +153,6 @@ pub(super) fn parse_with_default_tcp_client_alpn(
         .and_then(|security| security.get("settings"))
         .is_some_and(|settings| settings.get("serverName").is_some());
     let default_fingerprint = dial.as_ref().and_then(|d| d.default_fingerprint);
-    let dial_ref = dial.as_mut();
-    let parent_unix_path = dial_ref
-        .as_ref()
-        .and_then(|d| d.parent_unix_path.clone());
-    let parent_discovery = dial_ref
-        .as_ref()
-        .and_then(|d| d.parent_discovery.clone());
     let has_detour = dial
         .as_ref()
         .is_some_and(|d| d.parent_options.detour.is_some());
@@ -262,7 +255,7 @@ pub(super) fn parse_with_default_tcp_client_alpn(
     let Some((download, transport_input, security_input)) = download else {
         return Ok(stream);
     };
-    let Role::Client(server, port) = role else {
+    let Role::Client(endpoint) = role else {
         return Err(invalid(
             &transport_path,
             "XHTTP download is only supported on outbounds",
@@ -278,10 +271,7 @@ pub(super) fn parse_with_default_tcp_client_alpn(
     let download = xhttp_download::parse(
         download,
         xhttp_download::Main {
-            server,
-            port,
-            unix_path: parent_unix_path.as_deref(),
-            discovery: parent_discovery.as_ref(),
+            endpoint,
             security: stream.security(),
             xhttp: xhttp_parent,
             version: xhttp_ver,
@@ -376,7 +366,7 @@ pub(super) fn authority(
     security: &StreamSecurityPlan,
     explicit_name: bool,
 ) -> Option<String> {
-    let Role::Client(address, port) = role else {
+    let Role::Client(endpoint) = role else {
         return None;
     };
     if explicit_name {
@@ -388,9 +378,9 @@ pub(super) fn authority(
             _ => {}
         }
     }
-    if port == 0 {
+    let Some((address, port)) = endpoint.network() else {
         return Some("localhost".to_owned());
-    }
+    };
     let host = authority_label(&address.as_text());
     let default_port = if matches!(security, StreamSecurityPlan::None) {
         80

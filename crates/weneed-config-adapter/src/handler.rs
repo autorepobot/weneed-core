@@ -10,9 +10,9 @@ use weneed_routing_core::{
 };
 
 use crate::{
-    AddressPlan, AnyTlsOutboundPlan, HttpInboundPlan, InboundAccessControl, MixedInboundPlan,
-    SocksInboundPlan, StreamPlan, TrojanOutboundPlan, VlessInboundPlan, VlessOutboundPlan,
-    VmessOutboundPlan,
+    HttpInboundPlan, InboundAccessControl, MixedInboundPlan, NativeAnyTlsOutboundPlan,
+    NativeTrojanOutboundPlan, NativeVmessOutboundPlan, SocksInboundPlan, StreamPlan,
+    VlessInboundPlan, VlessOutboundPlan,
 };
 
 /// Validated listen address for the first executable inbound surface.
@@ -226,12 +226,12 @@ impl FreedomOutboundPlan {
 #[derive(Debug)]
 pub enum OutboundProtocolPlan {
     Vless(VlessOutboundPlan),
-    AnyTls(AnyTlsOutboundPlan),
+    AnyTls(NativeAnyTlsOutboundPlan),
     Hysteria2(crate::native::NativeHysteria2OutboundPlan),
     Tuic(crate::native::NativeTuicOutboundPlan),
-    Trojan(TrojanOutboundPlan),
+    Trojan(NativeTrojanOutboundPlan),
     Shadowsocks(crate::native::NativeShadowsocksOutboundPlan),
-    Vmess(VmessOutboundPlan),
+    Vmess(NativeVmessOutboundPlan),
     Freedom(FreedomOutboundPlan),
     Http(crate::native::HttpOutboundPlan),
     Socks(crate::native::SocksOutboundPlan),
@@ -502,64 +502,6 @@ pub struct ServerDiscoveryPlan {
     pub kind: ServerDiscoveryType,
     pub record_name: Box<str>,
     pub override_mode: ServerDiscoveryOverride,
-}
-
-/// Validated outbound remote network or Unix domain socket endpoint.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum OutboundServerEndpointPlan {
-    Tcp {
-        address: AddressPlan,
-        port: u16,
-        discovery: Option<ServerDiscoveryPlan>,
-    },
-    Unix {
-        path: Box<str>,
-        is_abstract: bool,
-    },
-}
-
-impl OutboundServerEndpointPlan {
-    /// Returns the network address, or `127.0.0.1` sentinel when dialing a Unix socket.
-    #[must_use]
-    pub fn address(&self) -> AddressPlan {
-        match self {
-            Self::Tcp { address, .. } => address.clone(),
-            Self::Unix { .. } => AddressPlan::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        }
-    }
-
-    /// Returns the TCP/UDP port, or `0` when dialing a Unix socket.
-    #[must_use]
-    pub const fn port(&self) -> u16 {
-        match self {
-            Self::Tcp { port, .. } => *port,
-            Self::Unix { .. } => 0,
-        }
-    }
-
-    /// Returns `Some(path)` when configured with `server.unixPath`.
-    #[must_use]
-    pub fn unix_path(&self) -> Option<&str> {
-        match self {
-            Self::Unix { path, .. } => Some(path.as_ref()),
-            Self::Tcp { .. } => None,
-        }
-    }
-
-    /// Returns `Some(plan)` when `server.discovery` is enabled.
-    #[must_use]
-    pub const fn discovery(&self) -> Option<&ServerDiscoveryPlan> {
-        match self {
-            Self::Tcp { discovery, .. } => discovery.as_ref(),
-            Self::Unix { .. } => None,
-        }
-    }
-
-    /// Reports whether this endpoint dials a Unix domain socket.
-    #[must_use]
-    pub const fn is_unix(&self) -> bool {
-        matches!(self, Self::Unix { .. })
-    }
 }
 
 /// Optional physical socket binding and dial parameters for outbound dials.
@@ -1252,7 +1194,7 @@ impl OutboundHandlerPlan {
 
     pub(crate) fn native_vmess(
         tag: String,
-        settings: VmessOutboundPlan,
+        settings: NativeVmessOutboundPlan,
         stream: StreamPlan,
     ) -> Self {
         Self {
@@ -1340,7 +1282,7 @@ impl OutboundHandlerPlan {
 
     pub(crate) fn native_anytls(
         tag: String,
-        plan: crate::AnyTlsOutboundPlan,
+        plan: NativeAnyTlsOutboundPlan,
         stream: Option<StreamPlan>,
     ) -> Self {
         Self {
@@ -1395,7 +1337,7 @@ impl OutboundHandlerPlan {
 
     pub(crate) fn native_trojan(
         tag: String,
-        plan: crate::TrojanOutboundPlan,
+        plan: NativeTrojanOutboundPlan,
         stream: Option<StreamPlan>,
     ) -> Self {
         Self {

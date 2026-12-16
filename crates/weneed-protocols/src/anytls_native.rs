@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use weneed_anytls_session::{PaddingScheme, TargetAddress};
 use weneed_config_adapter::{
-    AnyTlsServerEndpoint, AnyTlsUdpEncoding, DirectDialSources, OutboundHandlerPlan,
+    AnyTlsUdpEncoding, DirectDialSources, OutboundHandlerPlan, OutboundServerEndpointPlan,
     OutboundProtocolPlan, RealityPlan, SendThroughAddressPlan, StreamNetwork, StreamSecurityPlan,
 };
 use weneed_reality_server_flight::CancellationToken;
@@ -146,161 +146,93 @@ impl AnyTlsEndpoint {
             },
         };
 
-        let (
-            target,
-            native_sources,
-            security,
-            security_tag,
-            options,
-            tcp_relay,
-            udp_relay,
-            udp_encoding,
-        ) = if let Some(native) = anytls.native() {
-            let dial_opts = outbound.dial_options();
-            let target = match native.endpoint() {
-                AnyTlsServerEndpoint::Tcp { address, port } => {
-                    let pass_domain_to_detour =
-                        dial_opts.detour.is_some() && !dial_opts.has_explicit_domain_resolver;
-                    let resolver = crate::server_resolution::ServerEndpointResolver::new(
-                        address.clone(),
-                        *port,
-                        native.discovery().cloned(),
-                        native.domain_resolver(),
-                        pass_domain_to_detour,
-                        true,
-                        dial_opts.ip_strategy,
-                        resolution_backend,
-                        selector,
-                        platform.network_authority().clone(),
-                    );
-                    PhysicalTarget::Tcp(PhysicalServer::Endpoint(resolver))
-                }
-                #[cfg(unix)]
-                AnyTlsServerEndpoint::Unix { path } => PhysicalTarget::Unix(Box::from(path.as_ref())),
-                #[cfg(not(unix))]
-                AnyTlsServerEndpoint::Unix { .. } => {
-                    return Err(unsupported("unixPath outbound requires Unix"));
-                }
-            };
-            let (security, tag) = match outbound.stream().map(weneed_config_adapter::StreamPlan::security) {
-                None | Some(StreamSecurityPlan::None) => {
-                    (AnyTlsOutboundSecurity::Plain, AnyTlsSecurityTag::Plain)
-                }
-                Some(StreamSecurityPlan::Tls(tls)) => {
-                    let raw = tls
-                        .raw_client()
-                        .ok_or(unsupported("raw TLS client configuration required"))?;
-                    (
-                        AnyTlsOutboundSecurity::Tls(Box::new(PreparedTlsClient::prepare(raw)?)),
-                        AnyTlsSecurityTag::Tls,
-                    )
-                }
-                Some(StreamSecurityPlan::Reality(RealityPlan::Client(plan))) => {
-                    let cfg = client_cfg.ok_or(VlessRawPrepareError::Configuration(
-                        "Reality client dependencies required",
-                    ))?;
-                    let connector = RealityClientConnector::from_plan_with_platform_and_alpn(
-                        plan,
-                        cfg.client_version(),
-                        Arc::clone(cfg.crypto_provider()),
-                        Arc::clone(cfg.fallback_verifier()),
-                        cfg.reality_deadlines(),
-                        platform.clone(),
-                        &[b"h2", b"http/1.1"],
-                    )
-                    .map_err(|_| VlessRawPrepareError::Configuration("invalid Reality client plan"))?;
-                    (
-                        AnyTlsOutboundSecurity::Reality(Arc::new(connector)),
-                        AnyTlsSecurityTag::Reality,
-                    )
-                }
-                _ => return Err(unsupported("AnyTLS supports only none, tls, or client reality")),
-            };
-            let scheme = Arc::new(
-                PaddingScheme::parse_strict_lines(native.padding_scheme()).map_err(|_| {
-                    VlessRawPrepareError::Configuration("invalid AnyTLS paddingScheme")
-                })?,
-            );
-            let pool = native.session_pool();
-            let mut client_metadata = Vec::new();
-            if !native.client_metadata().is_empty() {
-                client_metadata.push((Box::from("client"), Box::from(native.client_metadata())));
-            }
-            let opts = AnyTlsClientOptions {
-                scheme,
-                accept_server_padding_update: native.accept_server_padding_update(),
-                client_metadata,
-                pool_enabled: pool.enabled,
-                idle_check_interval: Duration::from_secs(pool.check_interval_secs),
-                idle_timeout: Duration::from_secs(pool.idle_timeout_secs),
-                min_idle: pool.min_idle_sessions,
-                max_idle: (pool.max_idle_sessions > 0).then_some(pool.max_idle_sessions),
-                ntp_clock: crate::live_reload::current_registry().map(|reg| reg.ntp_clock()),
-            };
-            (
-                target,
-                native.dial_sources(),
-                security,
-                tag,
-                opts,
-                native.tcp_relay(),
-                native.udp_relay(),
-                native.udp_encoding().unwrap_or_default(),
-            )
-        } else {
-            let stream = outbound
-                .stream()
-                .ok_or(unsupported("AnyTLS requires RAW/TLS streamSettings"))?;
-            let StreamSecurityPlan::Tls(tls) = stream.security() else {
-                return Err(unsupported("AnyTLS requires ordinary TLS"));
-            };
-            let tls = tls
-                .raw_client()
-                .ok_or(unsupported("raw TLS client configuration required"))?;
-            let tls = PreparedTlsClient::prepare(tls)?;
-            let dial_opts = outbound.dial_options();
-            let pass_domain_to_detour =
-                dial_opts.detour.is_some() && !dial_opts.has_explicit_domain_resolver;
-            let server = PhysicalServer::Endpoint(
-                crate::server_resolution::ServerEndpointResolver::new(
-                    anytls.address().clone(),
-                    anytls.port(),
-                    None,
-                    None,
+        let dial_opts = outbound.dial_options();
+        let target = match anytls.endpoint() {
+            OutboundServerEndpointPlan::Tcp {
+                address,
+                port,
+                discovery,
+            } => {
+                let pass_domain_to_detour =
+                    dial_opts.detour.is_some() && !dial_opts.has_explicit_domain_resolver;
+                let resolver = crate::server_resolution::ServerEndpointResolver::new(
+                    address.clone(),
+                    *port,
+                    discovery.clone(),
+                    anytls.domain_resolver(),
                     pass_domain_to_detour,
                     true,
                     dial_opts.ip_strategy,
                     resolution_backend,
                     selector,
                     platform.network_authority().clone(),
-                ),
-            );
-            let scheme = Arc::new(
-                PaddingScheme::default_scheme().map_err(|_| {
-                    VlessRawPrepareError::Configuration("invalid built-in AnyTLS paddingScheme")
-                })?,
-            );
-            let opts = AnyTlsClientOptions {
-                scheme,
-                accept_server_padding_update: true,
-                client_metadata: Vec::new(),
-                pool_enabled: true,
-                idle_check_interval: anytls.idle_session_check_interval(),
-                idle_timeout: anytls.idle_session_timeout(),
-                min_idle: anytls.min_idle_session(),
-                max_idle: None,
-                ntp_clock: crate::live_reload::current_registry().map(|reg| reg.ntp_clock()),
-            };
-            (
-                PhysicalTarget::Tcp(server),
-                DirectDialSources::default(),
-                AnyTlsOutboundSecurity::Tls(Box::new(tls)),
-                AnyTlsSecurityTag::Tls,
-                opts,
-                anytls.tcp_relay(),
-                anytls.udp_relay(),
-                AnyTlsUdpEncoding::SingUotV2,
-            )
+                );
+                PhysicalTarget::Tcp(PhysicalServer::Endpoint(resolver))
+            }
+            #[cfg(unix)]
+            OutboundServerEndpointPlan::Unix { path, .. } => PhysicalTarget::Unix(Box::from(path.as_ref())),
+            #[cfg(not(unix))]
+            OutboundServerEndpointPlan::Unix { .. } => {
+                return Err(unsupported("unixPath outbound requires Unix"));
+            }
+        };
+        let (security, security_tag) = match outbound
+            .stream()
+            .map(weneed_config_adapter::StreamPlan::security)
+        {
+            None | Some(StreamSecurityPlan::None) => {
+                (AnyTlsOutboundSecurity::Plain, AnyTlsSecurityTag::Plain)
+            }
+            Some(StreamSecurityPlan::Tls(tls)) => {
+                let raw = tls
+                    .raw_client()
+                    .ok_or(unsupported("raw TLS client configuration required"))?;
+                (
+                    AnyTlsOutboundSecurity::Tls(Box::new(PreparedTlsClient::prepare(raw)?)),
+                    AnyTlsSecurityTag::Tls,
+                )
+            }
+            Some(StreamSecurityPlan::Reality(RealityPlan::Client(plan))) => {
+                let cfg = client_cfg.ok_or(VlessRawPrepareError::Configuration(
+                    "Reality client dependencies required",
+                ))?;
+                let connector = RealityClientConnector::from_plan_with_platform_and_alpn(
+                    plan,
+                    cfg.client_version(),
+                    Arc::clone(cfg.crypto_provider()),
+                    Arc::clone(cfg.fallback_verifier()),
+                    cfg.reality_deadlines(),
+                    platform.clone(),
+                    &[b"h2", b"http/1.1"],
+                )
+                .map_err(|_| VlessRawPrepareError::Configuration("invalid Reality client plan"))?;
+                (
+                    AnyTlsOutboundSecurity::Reality(Arc::new(connector)),
+                    AnyTlsSecurityTag::Reality,
+                )
+            }
+            _ => return Err(unsupported("AnyTLS supports only none, tls, or client reality")),
+        };
+        let scheme = Arc::new(
+            PaddingScheme::parse_strict_lines(anytls.padding_scheme()).map_err(|_| {
+                VlessRawPrepareError::Configuration("invalid AnyTLS paddingScheme")
+            })?,
+        );
+        let pool = anytls.session_pool();
+        let mut client_metadata = Vec::new();
+        if !anytls.client_metadata().is_empty() {
+            client_metadata.push((Box::from("client"), Box::from(anytls.client_metadata())));
+        }
+        let options = AnyTlsClientOptions {
+            scheme,
+            accept_server_padding_update: anytls.accept_server_padding_update(),
+            client_metadata,
+            pool_enabled: pool.enabled,
+            idle_check_interval: Duration::from_secs(pool.check_interval_secs),
+            idle_timeout: Duration::from_secs(pool.idle_timeout_secs),
+            min_idle: pool.min_idle_sessions,
+            max_idle: (pool.max_idle_sessions > 0).then_some(pool.max_idle_sessions),
+            ntp_clock: crate::live_reload::current_registry().map(|reg| reg.ntp_clock()),
         };
 
         if matches!(target, PhysicalTarget::Tcp(_)) {
@@ -319,7 +251,7 @@ impl AnyTlsEndpoint {
             #[cfg(unix)]
             unix_buffers: UnixDialBuffers::from_dial_options(outbound.dial_options()),
             legacy_source,
-            native_sources,
+            native_sources: anytls.dial_sources(),
             security,
             platform,
         };
@@ -340,9 +272,9 @@ impl AnyTlsEndpoint {
         Ok(Self {
             client,
             counters,
-            tcp_relay,
-            udp_relay,
-            udp_encoding,
+            tcp_relay: anytls.tcp_relay(),
+            udp_relay: anytls.udp_relay(),
+            udp_encoding: anytls.udp_encoding().unwrap_or_default(),
             security: security_tag,
         })
     }

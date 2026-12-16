@@ -79,7 +79,7 @@ pub(super) fn reality_with_default(
     let mut fallback_limits = crate::RealityFallbackLimits::default();
     let mut server_detour: Option<(Box<str>, String)> = None;
     let mut server_domain_resolver: Option<(Box<str>, String)> = None;
-    let is_unix_client = matches!(role, Role::Client(_, 0));
+    let is_unix_client = matches!(role, Role::Client(endpoint) if endpoint.is_unix());
     let ktls = parse_ktls(&mut settings, has_detour, is_unix_client, warnings)?;
     let key_log_file = parse_key_log_file(&mut settings, directory, warnings)?;
     let native = match role {
@@ -247,7 +247,7 @@ pub(super) fn reality_with_default(
                 mldsa65_seed,
             })
         }
-        Role::Client(_, _) => {
+        Role::Client(_) => {
             for key in ["minClientVer", "maxClientVer"] {
                 if settings.take_exact(key).is_some() {
                     return Err(invalid(

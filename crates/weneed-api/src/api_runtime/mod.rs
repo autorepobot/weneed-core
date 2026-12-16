@@ -53,7 +53,6 @@ pub use ui_bundle::{ApiUiNetworkContext, UiBundleManager};
 pub(super) const WS_TICKET_TTL_SECS: u64 = 30;
 const WS_TICKET_MAX_PENDING: usize = 256;
 const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const API_SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 const MAX_API_CONNS_PER_LISTENER: usize = 256;
 
 

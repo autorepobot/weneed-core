@@ -404,18 +404,8 @@ pub enum TcpDispatchError {
     LogicalStreamLimit,
     /// The per-instance socket boundary failed.
     Platform(PlatformNetworkError),
-    /// A validated VLESS outbound was not installed before publication.
-    VlessEndpointUnavailable,
-    /// Reality/H2/VLESS establishment failed before the response barrier.
-    VlessEstablishment,
-    /// A validated Trojan outbound was not installed before publication.
-    TrojanEndpointUnavailable,
-    /// Trojan TCP/TLS establishment failed before the response barrier.
-    TrojanEstablishment,
-    /// `VMess` was selected without its native raw endpoint owner.
-    VmessEndpointUnavailable,
-    /// Native `VMess` establishment failed before the response barrier.
-    VmessEstablishment,
+    /// The selected protocol failed to establish a stream before the response barrier.
+    EndpointEstablishment { protocol: &'static str },
     /// An impossible prepared-state branch was reached.
     Internal,
     /// Direction-local relay handles could not be prepared before success.
@@ -443,12 +433,7 @@ impl TcpDispatchError {
             | Self::DnsIntercept
             | Self::Cancelled
             | Self::LogicalStreamLimit
-            | Self::VlessEndpointUnavailable
-            | Self::VlessEstablishment
-            | Self::TrojanEndpointUnavailable
-            | Self::TrojanEstablishment
-            | Self::VmessEndpointUnavailable
-            | Self::VmessEstablishment
+            | Self::EndpointEstablishment { .. }
             | Self::Internal
             | Self::SessionPreparation { .. } => SocksReplyCode::GeneralFailure,
         }
@@ -514,12 +499,9 @@ impl fmt::Display for TcpDispatchError {
             Self::DeadlineExceeded => "TCP dispatch deadline exceeded",
             Self::LogicalStreamLimit => "the instance application stream limit is exhausted",
             Self::Platform(_) => "platform TCP establishment failed",
-            Self::VlessEndpointUnavailable => "VLESS endpoint is unavailable",
-            Self::VlessEstablishment => "VLESS endpoint establishment failed",
-            Self::TrojanEndpointUnavailable => "Trojan endpoint is unavailable",
-            Self::TrojanEstablishment => "Trojan endpoint establishment failed",
-            Self::VmessEndpointUnavailable => "VMess native endpoint is unavailable",
-            Self::VmessEstablishment => "VMess endpoint establishment failed",
+            Self::EndpointEstablishment { protocol } => {
+                return write!(formatter, "{protocol} endpoint establishment failed");
+            }
             Self::Internal => "TCP dispatcher state is inconsistent",
             Self::SessionPreparation { .. } => "TCP session preparation failed",
         })
@@ -544,12 +526,7 @@ impl Error for TcpDispatchError {
             | Self::Cancelled
             | Self::DeadlineExceeded
             | Self::LogicalStreamLimit
-            | Self::VlessEndpointUnavailable
-            | Self::VlessEstablishment
-            | Self::TrojanEndpointUnavailable
-            | Self::TrojanEstablishment
-            | Self::VmessEndpointUnavailable
-            | Self::VmessEstablishment
+            | Self::EndpointEstablishment { .. }
             | Self::Internal
             | Self::SessionPreparation { .. } => None,
         }

@@ -81,11 +81,18 @@ fn endpoint(
     );
     RawEndpoint::prepare(
         &cfg.outbounds()[0],
-        network,
-        None,
-        Arc::new(RawCounters::default()),
-        None,
-        Arc::new(weneed_routing_core::FirstAddress),
+        crate::vless_raw_native::RawEndpointPrepareContext {
+            platform: network,
+            download_platform: None,
+            client: None,
+            counters: Arc::new(RawCounters::default()),
+            resolution_backend: None,
+            selector: Arc::new(weneed_routing_core::FirstAddress),
+            ws_domain_mode: crate::vless_raw_native::WsDomainResolutionMode::Startup,
+            quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
+            quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+            runtime: None,
+        },
     )
     .unwrap()
 }

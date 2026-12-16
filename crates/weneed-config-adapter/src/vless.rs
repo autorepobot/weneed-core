@@ -667,10 +667,7 @@ impl fmt::Debug for VlessOutboundUserPlan {
 /// Validated VLESS outbound endpoint and account.
 #[derive(Debug)]
 pub struct VlessOutboundPlan {
-    address: AddressPlan,
-    port: u16,
-    unix_path: Option<Box<str>>,
-    discovery: Option<crate::ServerDiscoveryPlan>,
+    endpoint: crate::OutboundServerEndpointPlan,
     physical_resolver: Option<DnsResolverId>,
     physical_sources: DirectDialSources,
     user: VlessOutboundUserPlan,
@@ -680,13 +677,11 @@ pub struct VlessOutboundPlan {
     udp_encoding: VlessUdpEncoding,
     xudp_mux: Option<VlessXudpMuxPlan>,
     udp_association_mode: crate::UdpAssociationMode,
-    is_native: bool,
 }
 
 impl VlessOutboundPlan {
     pub(crate) fn native(
-        address: AddressPlan,
-        port: u16,
+        endpoint: crate::OutboundServerEndpointPlan,
         id: [u8; 16],
         flow: VlessFlow,
         flow_source_path: String,
@@ -694,10 +689,7 @@ impl VlessOutboundPlan {
         udp_relay: bool,
     ) -> Self {
         Self {
-            address,
-            port,
-            unix_path: None,
-            discovery: None,
+            endpoint,
             physical_resolver: None,
             physical_sources: DirectDialSources::default(),
             user: VlessOutboundUserPlan {
@@ -715,21 +707,7 @@ impl VlessOutboundPlan {
             udp_encoding: VlessUdpEncoding::Xudp,
             xudp_mux: None,
             udp_association_mode: crate::UdpAssociationMode::Auto,
-            is_native: true,
         }
-    }
-
-    pub(crate) fn with_unix_path(mut self, unix_path: Option<Box<str>>) -> Self {
-        self.unix_path = unix_path;
-        self
-    }
-
-    pub(crate) fn with_discovery(
-        mut self,
-        discovery: Option<crate::ServerDiscoveryPlan>,
-    ) -> Self {
-        self.discovery = discovery;
-        self
     }
 
     pub(crate) const fn with_tcp_relay(mut self, tcp_relay: bool) -> Self {
@@ -773,29 +751,15 @@ impl VlessOutboundPlan {
         self.user.vision_padding
     }
 
+    /// Returns the configured network or Unix server, including discovery settings.
     #[must_use]
-    pub fn unix_path(&self) -> Option<&str> {
-        self.unix_path.as_deref()
-    }
-
-    #[must_use]
-    pub const fn is_unix(&self) -> bool {
-        self.unix_path.is_some()
-    }
-
-    #[must_use]
-    pub const fn discovery(&self) -> Option<&crate::ServerDiscoveryPlan> {
-        self.discovery.as_ref()
+    pub const fn endpoint(&self) -> &crate::OutboundServerEndpointPlan {
+        &self.endpoint
     }
 
     #[must_use]
     pub const fn tcp_relay(&self) -> bool {
         self.tcp_relay
-    }
-
-    #[must_use]
-    pub const fn is_native(&self) -> bool {
-        self.is_native
     }
 
     #[must_use]
@@ -843,16 +807,6 @@ impl VlessOutboundPlan {
         self.physical_resolver = resolver;
         self.physical_sources = sources;
         self
-    }
-
-    #[must_use]
-    pub const fn address(&self) -> &AddressPlan {
-        &self.address
-    }
-
-    #[must_use]
-    pub const fn port(&self) -> u16 {
-        self.port
     }
 
     #[must_use]

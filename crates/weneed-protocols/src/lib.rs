@@ -301,6 +301,9 @@ pub mod anytls_native;
 pub mod anytls_stream;
 pub mod anytls_uot;
 
+#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+pub mod quic_endpoint;
+
 // Hysteria 2 & Realm
 pub mod hysteria2;
 pub mod hysteria_realm;
@@ -325,8 +328,6 @@ pub mod trojan_accounts;
 pub mod trojan_inbound;
 pub mod trojan_protocol;
 #[cfg(feature = "experimental-vless-raw-async")]
-pub mod trojan_raw_native;
-#[cfg(feature = "experimental-vless-raw-async")]
 pub mod trojan_shadowsocks;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod trojan_udp;
@@ -339,8 +340,6 @@ pub mod vmess_inbound;
 pub mod vmess_inbound_transports;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod vmess_raw_io;
-#[cfg(feature = "experimental-vless-raw-async")]
-pub mod vmess_raw_native;
 
 // VLESS & Raw / TLS / Reality Async Server Stack
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -622,10 +621,7 @@ pub use stats_hooks::{
     StatsConnectionsDisabledError, StatsRuntimeSnapshot, StatsUserKey, StatsUserRef,
     UserCounterSnapshot, format_vless_account_id,
 };
-pub use tcp_dispatcher::{
-    EstablishedTcpAbortHandle, EstablishedTcpReadHalf, EstablishedTcpSession,
-    EstablishedTcpWriteHalf, TcpDispatchError, TcpDispatchOutcome,
-};
+pub use tcp_dispatcher::TcpDispatchError;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use tls_vless_server::{
     TlsVlessServer, TlsVlessServerBuildError, TlsVlessServerPolicy, TlsVlessServerPolicyError,
@@ -683,8 +679,6 @@ pub use vless_raw_state::{
     VlessRawBodyMode, VlessRawEncryptionHandshake, VlessRawFailure, VlessRawFailureKind,
     VlessRawIoSnapshot, VlessRawPhase, VlessRawSecurity,
 };
-#[cfg(feature = "experimental-vless-raw-async")]
-pub use vmess_raw_native::VmessRawPrepareError;
 pub use weneed_reality_server_flight::CancellationToken;
 pub use weneed_reality_server_runtime::{
     AcceptedConnection, AuthenticatedRelayHandoff, AuthenticatedRelayTermination,

@@ -44,7 +44,7 @@ use http_and_tls::{
 const MAX_REDIRECTS: usize = 5;
 pub(super) const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct DetourTransportOwners {
     #[cfg(feature = "transport-grpc")]
     pub(crate) _grpc: Option<Arc<std::sync::Mutex<crate::grpc_client::GrpcClientRegistry>>>,
@@ -55,6 +55,8 @@ pub(crate) struct DetourTransportOwners {
     #[cfg(feature = "transport-xhttp")]
     pub(crate) _xhttp_tasks: Option<Arc<crate::xhttp_tcp_tasks::XhttpTcpTasks>>,
     pub(crate) _ntp_clock: Option<Arc<crate::ntp_sync::NtpClock>>,
+    // Only externally held leaves and their in-flight uploads retain the backend.
+    // Cached leaves share the transport registries without owning the cache.
     pub(crate) _detour_backend: Option<Arc<dyn crate::dial_detour::DetourBackend>>,
     pub(crate) _detour_hub: Option<Arc<crate::dial_detour::DetourHub>>,
 }
@@ -238,7 +240,7 @@ pub(crate) enum PreparedDetour {
         domain_resolver: Option<weneed_routing_core::DnsResolverId>,
         identity_digest: [u8; 32],
     },
-    Vless {
+    Proxy {
         meta: DetourMeta,
         endpoint: Arc<RawNativeEndpoint>,
         counters: Arc<RawCounters>,
@@ -267,7 +269,7 @@ impl PreparedDetour {
             Self::Direct { meta, .. }
             | Self::Group { meta, .. }
             | Self::StaticGroup { meta, .. }
-            | Self::Vless { meta, .. } => meta,
+            | Self::Proxy { meta, .. } => meta,
         }
     }
 }

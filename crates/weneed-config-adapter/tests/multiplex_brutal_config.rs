@@ -86,11 +86,11 @@ fn sing_mux_watermarks_max_spc_zero_and_global_limits_work() {
     );
     let plan16 = parse_platform(&global_16, TunHostPlatform::Linux).unwrap();
     let m0 = match plan16.outbounds()[0].protocol() {
-        OutboundProtocolPlan::Vmess(v) => *v.native().unwrap().multiplex().unwrap(),
+        OutboundProtocolPlan::Vmess(v) => *v.multiplex().expect("configured multiplex plan"),
         _ => unreachable!(),
     };
     let m1 = match plan16.outbounds()[1].protocol() {
-        OutboundProtocolPlan::Trojan(t) => *t.native().unwrap().multiplex().unwrap(),
+        OutboundProtocolPlan::Trojan(t) => *t.multiplex().expect("configured multiplex plan"),
         _ => unreachable!(),
     };
     let m2 = match plan16.outbounds()[2].protocol() {
@@ -126,7 +126,7 @@ fn sing_mux_watermarks_max_spc_zero_and_global_limits_work() {
         _ => unreachable!(),
     };
     let vm2 = match plan2.outbounds()[1].protocol() {
-        OutboundProtocolPlan::Vmess(v) => *v.native().unwrap().multiplex().unwrap(),
+        OutboundProtocolPlan::Vmess(v) => *v.multiplex().expect("configured multiplex plan"),
         _ => unreachable!(),
     };
     assert_eq!((v2.max_connections, v2.scale_up_streams, v2.max_streams_per_connection), (4, 2, 2));
@@ -194,8 +194,8 @@ fn brutal_platform_warning_respects_tun_platform_across_all_four_protocols() {
         for (i, outbound) in plan.outbounds().iter().enumerate() {
             let brutal = match outbound.protocol() {
                 OutboundProtocolPlan::Vless(v) => v.multiplex().unwrap().brutal,
-                OutboundProtocolPlan::Vmess(v) => v.native().unwrap().multiplex().unwrap().brutal,
-                OutboundProtocolPlan::Trojan(t) => t.native().unwrap().multiplex().unwrap().brutal,
+                OutboundProtocolPlan::Vmess(v) => v.multiplex().expect("configured multiplex plan").brutal,
+                OutboundProtocolPlan::Trojan(t) => t.multiplex().expect("configured multiplex plan").brutal,
                 OutboundProtocolPlan::Shadowsocks(s) => s.multiplex().unwrap().brutal,
                 other => panic!("unexpected outbound[{i}]: {other:?}"),
             };

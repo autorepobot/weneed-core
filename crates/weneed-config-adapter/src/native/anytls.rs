@@ -5,11 +5,10 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
 
 use serde_json::Value;
 use weneed_routing_core::DnsResolverId;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::certificates::Certificates;
 use super::connection_policy::{
@@ -18,7 +17,7 @@ use super::connection_policy::{
 };
 use super::direct_inbound::{DirectTarget, parse_host_port};
 use super::security::{
-    ProxyOutboundSecurityOptions, RawProxyInboundKind, RawProxyOutboundKind, Role,
+    ProxyOutboundSecurityOptions, RawProxyInboundKind, RawProxyOutboundKind,
     parse_proxy_inbound_security, parse_proxy_outbound_security,
 };
 use super::tun::TunHostPlatform;
@@ -379,18 +378,10 @@ impl Default for NativeAnyTlsSessionPoolPlan {
     }
 }
 
-/// Server endpoint of a native `AnyTLS` outbound.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AnyTlsServerEndpoint {
-    Tcp { address: AddressPlan, port: u16 },
-    Unix { path: Box<str> },
-}
-
 /// Validated `protocol: "anytls"` native JSON outbound plan.
 #[derive(Clone, Eq, PartialEq)]
 pub struct NativeAnyTlsOutboundPlan {
-    endpoint: AnyTlsServerEndpoint,
-    discovery: Option<crate::ServerDiscoveryPlan>,
+    endpoint: crate::OutboundServerEndpointPlan,
     password: Zeroizing<Box<str>>,
     password_sha256: [u8; 32],
     tcp_relay: bool,
@@ -403,6 +394,12 @@ pub struct NativeAnyTlsOutboundPlan {
     client_metadata: Box<str>,
     domain_resolver: Option<DnsResolverId>,
     dial_sources: DirectDialSources,
+}
+
+impl Drop for NativeAnyTlsOutboundPlan {
+    fn drop(&mut self) {
+        self.password_sha256.zeroize();
+    }
 }
 
 impl fmt::Debug for NativeAnyTlsOutboundPlan {
@@ -429,25 +426,10 @@ impl fmt::Debug for NativeAnyTlsOutboundPlan {
 }
 
 impl NativeAnyTlsOutboundPlan {
+    /// Returns the configured network or Unix server, including discovery settings.
     #[must_use]
-    pub const fn endpoint(&self) -> &AnyTlsServerEndpoint {
+    pub const fn endpoint(&self) -> &crate::OutboundServerEndpointPlan {
         &self.endpoint
-    }
-
-    #[must_use]
-    pub fn tcp_endpoint(&self) -> Option<(&AddressPlan, u16)> {
-        match &self.endpoint {
-            AnyTlsServerEndpoint::Tcp { address, port } => Some((address, *port)),
-            AnyTlsServerEndpoint::Unix { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub fn unix_path(&self) -> Option<&str> {
-        match &self.endpoint {
-            AnyTlsServerEndpoint::Unix { path } => Some(path.as_ref()),
-            AnyTlsServerEndpoint::Tcp { .. } => None,
-        }
     }
 
     #[must_use]
@@ -508,11 +490,6 @@ impl NativeAnyTlsOutboundPlan {
     #[must_use]
     pub const fn dial_sources(&self) -> DirectDialSources {
         self.dial_sources
-    }
-
-    #[must_use]
-    pub const fn discovery(&self) -> Option<&crate::ServerDiscoveryPlan> {
-        self.discovery.as_ref()
     }
 }
 
@@ -1012,30 +989,6 @@ fn parse_session_pool(
     })
 }
 
-fn parse_outbound_endpoint(
-    object: &mut JsonObject,
-    tun_platform: TunHostPlatform,
-) -> Result<(AnyTlsServerEndpoint, Option<crate::ServerDiscoveryPlan>, Option<String>), ConfigError> {
-    let parsed = super::server_plan::parse_outbound_server_endpoint(
-        object,
-        true,
-        "",
-        None,
-        tun_platform,
-    )?;
-    let (ep, discovery) = match parsed.endpoint {
-        crate::OutboundServerEndpointPlan::Unix { path, .. } => {
-            (AnyTlsServerEndpoint::Unix { path }, None)
-        }
-        crate::OutboundServerEndpointPlan::Tcp {
-            address,
-            port,
-            discovery,
-        } => (AnyTlsServerEndpoint::Tcp { address, port }, discovery),
-    };
-    Ok((ep, discovery, parsed.address_path))
-}
-
 struct ParsedOutboundSettings {
     password: Zeroizing<Box<str>>,
     password_sha256: [u8; 32],
@@ -1154,21 +1107,24 @@ pub(super) fn parse_outbound(
     let has_detour = *has_detour;
     let tun_platform = *tun_platform;
     reject_forbidden_tunnel_fields(object, "outbound")?;
-    let (endpoint, discovery, tcp_address_path) = parse_outbound_endpoint(object, tun_platform)?;
+    let super::server_plan::ParsedServerEndpoint {
+        endpoint,
+        address_path: tcp_address_path,
+    } = super::server_plan::parse_outbound_server_endpoint(
+        object,
+        true,
+        "",
+        None,
+        tun_platform,
+    )?;
     let settings_obj = take_object(object, "settings")?.ok_or_else(|| missing(object, "settings"))?;
     let settings = parse_outbound_settings(settings_obj, warnings)?;
 
-    let (role_addr, role_port, is_unix) = match &endpoint {
-        AnyTlsServerEndpoint::Tcp { address, port } => (address.clone(), *port, false),
-        AnyTlsServerEndpoint::Unix { .. } => {
-            (AddressPlan::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0, true)
-        }
-    };
     let (stream, handshake_timeout) = parse_proxy_outbound_security(
         object,
-        Role::Client(&role_addr, role_port),
+        &endpoint,
         ProxyOutboundSecurityOptions {
-            kind: RawProxyOutboundKind::AnyTls { unix: is_unix },
+            kind: RawProxyOutboundKind::AnyTls,
             default_fingerprint,
             has_detour,
         },
@@ -1181,8 +1137,7 @@ pub(super) fn parse_outbound(
         && stream
             .as_ref()
             .is_none_or(|s| matches!(s.security(), StreamSecurityPlan::None))
-        && let (AnyTlsServerEndpoint::Tcp { address, .. }, Some(path)) =
-            (&endpoint, tcp_address_path)
+        && let (Some((address, _)), Some(path)) = (endpoint.network(), tcp_address_path)
     {
         let potentially_public = match address {
             AddressPlan::Ip(ip) => !weneed_routing_core::is_non_global(*ip),
@@ -1199,7 +1154,6 @@ pub(super) fn parse_outbound(
     Ok((
         NativeAnyTlsOutboundPlan {
             endpoint,
-            discovery,
             password: settings.password,
             password_sha256: settings.password_sha256,
             tcp_relay: settings.tcp_relay,

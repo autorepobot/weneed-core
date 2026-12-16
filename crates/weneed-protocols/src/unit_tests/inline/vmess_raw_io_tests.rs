@@ -18,6 +18,10 @@ use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite, NativeStr
 use crate::vless_raw_io::{OwnedRawIo, RawIo, split_vmess};
 use crate::vless_raw_state::{RawCounters, RawSessionFacts};
 
+#[cfg(feature = "transport-ws")]
+#[path = "vmess_ws_close_tests.rs"]
+mod websocket;
+
 const RESPONSE_PLAINTEXT: &[u8] = b"vmess-response-body";
 
 fn material() -> SessionMaterial {

@@ -175,7 +175,7 @@ pub use tun::{
 };
 pub use anytls::{
     ANYTLS_DEFAULT_PADDING_SCHEME, AnyTlsFallbackDest, AnyTlsFallbackPlan, AnyTlsLiveUserInput,
-    AnyTlsLiveUserValidated, AnyTlsServerEndpoint, AnyTlsUdpEncoding, NativeAnyTlsInboundPlan,
+    AnyTlsLiveUserValidated, AnyTlsUdpEncoding, NativeAnyTlsInboundPlan,
     NativeAnyTlsInboundUser, NativeAnyTlsOutboundPlan, NativeAnyTlsSessionPoolPlan,
     anytls_account_id, anytls_password_sha256, match_fallback, validate_anytls_live_password,
     validate_anytls_live_user,
@@ -240,7 +240,7 @@ pub use system_proxy::{
 pub use transparent_inbound::{RedirectInboundPlan, TproxyInboundPlan};
 pub use trojan::{
     NativeTrojanInboundPlan, NativeTrojanInboundUser, NativeTrojanOutboundPlan,
-    TrojanLiveUserInput, TrojanLiveUserValidated, TrojanServerEndpoint, TrojanShadowsocksCipher,
+    TrojanLiveUserInput, TrojanLiveUserValidated, TrojanShadowsocksCipher,
     TrojanShadowsocksPlan, trojan_account_id, trojan_password_sha224_hex,
     trojan_vision_sync_marker, validate_trojan_live_flow, validate_trojan_live_password,
     validate_trojan_live_user,
@@ -249,7 +249,7 @@ pub use shadowsocks::{
     NativeShadowsocksInboundMode, NativeShadowsocksInboundPlan, NativeShadowsocksInboundUser,
     NativeShadowsocksOutboundPlan, NativeShadowsocksRelayDestination, ShadowsocksLiveUserInput,
     ShadowsocksLiveUserValidated, ShadowsocksMethod, ShadowsocksReplayLimits,
-    ShadowsocksServerEndpoint, ShadowsocksUdpEncoding, validate_shadowsocks_live_password,
+    ShadowsocksUdpEncoding, validate_shadowsocks_live_password,
     validate_shadowsocks_live_user,
 };
 pub use wireguard::{

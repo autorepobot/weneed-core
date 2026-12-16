@@ -3,11 +3,10 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
 
 use serde_json::Value;
 use weneed_routing_core::DnsResolverId;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::anytls::{
     AnyTlsFallbackPlan, parse_inbound_fallbacks_with_label, take_exact_string,
@@ -31,7 +30,7 @@ use crate::vless::{
     VlessXudpMuxPlan,
 };
 use crate::{
-    AddressPlan, ConfigError, ConfigWarning, StreamNetwork, StreamPlan, StreamSecurityPlan,
+    ConfigError, ConfigWarning, StreamNetwork, StreamPlan, StreamSecurityPlan,
     TlsVersions,
 };
 
@@ -565,18 +564,10 @@ impl NativeTrojanInboundPlan {
     }
 }
 
-/// Server endpoint of a native Trojan outbound.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TrojanServerEndpoint {
-    Tcp { address: AddressPlan, port: u16 },
-    Unix { path: Box<str> },
-}
-
 /// Validated `protocol: "trojan"` native JSON outbound plan.
 #[derive(Clone, Eq, PartialEq)]
 pub struct NativeTrojanOutboundPlan {
-    endpoint: TrojanServerEndpoint,
-    discovery: Option<crate::ServerDiscoveryPlan>,
+    endpoint: crate::OutboundServerEndpointPlan,
     password: Zeroizing<Box<str>>,
     password_sha224_hex: [u8; 56],
     vision_sync_marker: [u8; 16],
@@ -590,6 +581,13 @@ pub struct NativeTrojanOutboundPlan {
     xudp_mux: Option<VlessXudpMuxPlan>,
     physical_resolver: Option<DnsResolverId>,
     physical_sources: DirectDialSources,
+}
+
+impl Drop for NativeTrojanOutboundPlan {
+    fn drop(&mut self) {
+        self.password_sha224_hex.zeroize();
+        self.vision_sync_marker.zeroize();
+    }
 }
 
 impl fmt::Debug for NativeTrojanOutboundPlan {
@@ -615,30 +613,10 @@ impl fmt::Debug for NativeTrojanOutboundPlan {
 }
 
 impl NativeTrojanOutboundPlan {
+    /// Returns the configured network or Unix server, including discovery settings.
     #[must_use]
-    pub const fn endpoint(&self) -> &TrojanServerEndpoint {
+    pub const fn endpoint(&self) -> &crate::OutboundServerEndpointPlan {
         &self.endpoint
-    }
-
-    #[must_use]
-    pub fn tcp_endpoint(&self) -> Option<(&AddressPlan, u16)> {
-        match &self.endpoint {
-            TrojanServerEndpoint::Tcp { address, port } => Some((address, *port)),
-            TrojanServerEndpoint::Unix { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub fn unix_path(&self) -> Option<&str> {
-        match &self.endpoint {
-            TrojanServerEndpoint::Unix { path } => Some(path.as_ref()),
-            TrojanServerEndpoint::Tcp { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn discovery(&self) -> Option<&crate::ServerDiscoveryPlan> {
-        self.discovery.as_ref()
     }
 
     #[must_use]
@@ -1209,31 +1187,6 @@ fn parse_outbound_settings(
     })
 }
 
-fn parse_outbound_endpoint(
-    object: &mut JsonObject,
-    hopping_peek: Option<&super::quic::HoppingPeek>,
-    tun_platform: TunHostPlatform,
-) -> Result<(TrojanServerEndpoint, Option<crate::ServerDiscoveryPlan>, Option<String>), ConfigError> {
-    let parsed = super::server_plan::parse_outbound_server_endpoint(
-        object,
-        true,
-        "",
-        hopping_peek,
-        tun_platform,
-    )?;
-    let (ep, discovery) = match parsed.endpoint {
-        crate::OutboundServerEndpointPlan::Unix { path, .. } => {
-            (TrojanServerEndpoint::Unix { path }, None)
-        }
-        crate::OutboundServerEndpointPlan::Tcp {
-            address,
-            port,
-            discovery,
-        } => (TrojanServerEndpoint::Tcp { address, port }, discovery),
-    };
-    Ok((ep, discovery, parsed.address_path))
-}
-
 #[allow(
     clippy::too_many_lines,
     reason = "native Trojan outbound parser validates endpoint, Vision/Shadowsocks settings, transport, multiplex, and security in one pass"
@@ -1243,7 +1196,7 @@ pub(super) fn parse_outbound(
     certificates: &mut Certificates<'_>,
     limits: GeneralLimits,
     general_quic: super::NativeQuicGeneralPlan,
-    mut dial: super::xhttp_download::Dial<'_>,
+    dial: super::xhttp_download::Dial<'_>,
     tun_platform: TunHostPlatform,
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<(NativeTrojanOutboundPlan, StreamPlan), ConfigError> {
@@ -1262,13 +1215,16 @@ pub(super) fn parse_outbound(
     }
     reject_none_security_extras(object)?;
     let hopping_peek = super::quic::peek_xhttp_hopping(object)?;
-    let (endpoint, discovery, tcp_address_path) =
-        parse_outbound_endpoint(object, hopping_peek.as_ref(), tun_platform)?;
-    dial.parent_unix_path = match &endpoint {
-        TrojanServerEndpoint::Unix { path } => Some(path.clone()),
-        TrojanServerEndpoint::Tcp { .. } => None,
-    };
-    dial.parent_discovery.clone_from(&discovery);
+    let super::server_plan::ParsedServerEndpoint {
+        endpoint,
+        address_path: tcp_address_path,
+    } = super::server_plan::parse_outbound_server_endpoint(
+        object,
+        true,
+        "",
+        hopping_peek.as_ref(),
+        tun_platform,
+    )?;
 
     let has_detour = dial.parent_options.detour.is_some();
     let sec_type = object
@@ -1314,15 +1270,9 @@ pub(super) fn parse_outbound(
     let tls_min_path = format!("{}.settings.minVersion", object.field_path("security"));
     let tls_max_path = format!("{}.settings.maxVersion", object.field_path("security"));
 
-    let (role_addr, role_port) = match &endpoint {
-        TrojanServerEndpoint::Tcp { address, port } => (address.clone(), *port),
-        TrojanServerEndpoint::Unix { .. } => {
-            (AddressPlan::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0)
-        }
-    };
     let mut stream = super::transport::parse_with_default_tcp_client_alpn(
         object,
-        Role::Client(&role_addr, role_port),
+        Role::Client(&endpoint),
         certificates,
         super::transport::TransportDefaults {
             limits,
@@ -1400,10 +1350,7 @@ pub(super) fn parse_outbound(
         );
     }
 
-    if let (
-        TrojanServerEndpoint::Tcp { address, .. },
-        Some(addr_path),
-    ) = (&endpoint, tcp_address_path)
+    if let (Some((address, _)), Some(addr_path)) = (endpoint.network(), tcp_address_path)
         && matches!(stream.security(), StreamSecurityPlan::None)
         && needs_plaintext_warning(address)
     {
@@ -1425,7 +1372,6 @@ pub(super) fn parse_outbound(
     Ok((
         NativeTrojanOutboundPlan {
             endpoint,
-            discovery,
             password: settings.password,
             password_sha224_hex: settings.password_sha224_hex,
             vision_sync_marker: settings.vision_sync_marker,

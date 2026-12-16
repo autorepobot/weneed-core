@@ -25,7 +25,6 @@ use weneed_config_adapter::GrpcPlan;
 use weneed_reality_server_flight::CancellationToken;
 
 const IDENTITY_SAMPLE_LIMIT: usize = 64;
-const SERVER_KEEPALIVE: Duration = Duration::from_hours(2);
 const PING_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Physical parents and logical sessions are deliberately reported separately.
@@ -272,14 +271,8 @@ impl GrpcServerOptions {
             max_streams_per_parent: u32::try_from(limits.max_active_connections())
                 .unwrap_or(u32::MAX)
                 .min(DEFAULT_GRPC_MAX_STREAMS_PER_PARENT),
-            keepalive: if plan.is_native() {
-                (plan.idle_timeout() > 0)
-                    .then(|| Duration::from_secs(u64::from(plan.idle_timeout())))
-            } else if plan.idle_timeout() == 0 {
-                Some(SERVER_KEEPALIVE)
-            } else {
-                Some(Duration::from_secs(u64::from(plan.idle_timeout())))
-            },
+            keepalive: (plan.idle_timeout() > 0)
+                .then(|| Duration::from_secs(u64::from(plan.idle_timeout()))),
             ping_timeout: if plan.health_check_timeout() == 0 {
                 PING_TIMEOUT
             } else {

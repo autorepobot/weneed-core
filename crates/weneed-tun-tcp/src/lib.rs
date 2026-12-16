@@ -1650,14 +1650,11 @@ impl<I: PacketIo> PacketIo for PiFramedPacketIo<I> {
 }
 
 /// A packet owner and the data channels for its enabled protocols.
-pub struct TunIpv4Stack {
+pub struct TunStack {
     pub handle: TunTcpHandle,
     pub tcp: Option<mpsc::Receiver<AcceptedTcpFlow>>,
     pub udp: Option<TunUdpPort>,
 }
-
-/// Alias highlighting dual-stack (`IPv4` + `IPv6`) support on [`TunIpv4Stack`].
-pub type TunStack = TunIpv4Stack;
 
 /// Starts the IPv4 packet actor with the selected protocol channels.
 ///
@@ -1669,7 +1666,7 @@ pub fn spawn_with_protocols_on<I: PacketIo + 'static>(
     udp_config: TunUdpPacketConfig,
     interface: (Ipv4Addr, u8),
     protocols: TunIpv4Protocols,
-) -> io::Result<TunIpv4Stack> {
+) -> io::Result<TunStack> {
     spawn_dual_with_protocols_on(
         io,
         config,

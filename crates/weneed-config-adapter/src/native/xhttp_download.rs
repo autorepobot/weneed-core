@@ -4,10 +4,11 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde_json::{Map, Value};
-use weneed_routing_core::{DnsResolverId, Host};
+use weneed_routing_core::DnsResolverId;
+
+mod endpoint;
 
 use super::certificates::Certificates;
-use super::rules::{host, port};
 use super::security::{self, Role};
 use super::transport::authority;
 use super::xhttp::{self, XhttpHttpVersion, XhttpVersions};
@@ -17,7 +18,8 @@ use crate::config::GeneralLimits;
 use crate::json::JsonObject;
 use crate::{
     AddressPlan, ConfigError, ConfigWarning, DirectDialSources, OutboundDialOptions, RealityPlan,
-    ServerDiscoveryPlan, StreamNetwork, StreamSecurityPlan, TunHostPlatform, XhttpMode, XhttpPlan,
+    OutboundServerEndpointPlan, StreamNetwork, StreamSecurityPlan, TunHostPlatform, XhttpMode,
+    XhttpPlan,
 };
 
 /// A compiled independent HTTP download connection for one XHTTP outbound.
@@ -27,10 +29,7 @@ use crate::{
 )]
 #[derive(Debug)]
 pub struct NativeXhttpDownloadPlan {
-    pub server: AddressPlan,
-    pub port: u16,
-    pub unix_path: Option<Box<str>>,
-    pub discovery: Option<ServerDiscoveryPlan>,
+    pub endpoint: OutboundServerEndpointPlan,
     pub resolver: Option<DnsResolverId>,
     pub has_explicit_domain_resolver: bool,
     pub sources: DirectDialSources,
@@ -54,15 +53,10 @@ pub(super) struct Dial<'a> {
     pub(super) parent_explicit_resolver: bool,
     pub(super) default_fingerprint: Option<crate::BrowserFingerprint>,
     pub(super) tun_platform: TunHostPlatform,
-    pub(super) parent_unix_path: Option<Box<str>>,
-    pub(super) parent_discovery: Option<ServerDiscoveryPlan>,
 }
 
 pub(super) struct Main<'a> {
-    pub(super) server: &'a AddressPlan,
-    pub(super) port: u16,
-    pub(super) unix_path: Option<&'a str>,
-    pub(super) discovery: Option<&'a ServerDiscoveryPlan>,
+    pub(super) endpoint: &'a OutboundServerEndpointPlan,
     pub(super) security: &'a StreamSecurityPlan,
     pub(super) xhttp: &'a XhttpPlan,
     pub(super) version: xhttp::VersionSelection,
@@ -154,149 +148,7 @@ pub(super) fn parse(
             )
         })
         .transpose()?;
-    let main_hopping = main.xhttp.native_quic().and_then(|q| q.hopping.as_ref());
-    let mut address = main.server.clone();
-    let mut port_number = main.port;
-    let mut unix_path: Option<Box<str>> = if endpoint_override {
-        None
-    } else {
-        main.unix_path.map(Box::from)
-    };
-    let mut discovery: Option<ServerDiscoveryPlan> = if endpoint_override {
-        None
-    } else {
-        main.discovery.cloned()
-    };
-    let mut dl_server_has_addr = false;
-    let mut dl_server_has_port = false;
-    let mut dl_server_has_discovery = false;
-    if let Some(mut server) = super::take_object(&mut download, "server")? {
-        if server.get_exact("unixPath").is_some() {
-            let unix_field = server.field_path("unixPath");
-            if server.get_exact("address").is_some()
-                || server.get_exact("port").is_some()
-                || server.get_exact("discovery").is_some()
-            {
-                return Err(invalid(
-                    &unix_field,
-                    "download.server.unixPath cannot be combined with address, port, or discovery",
-                ));
-            }
-            if dl_hopping_peek.is_some() {
-                return Err(invalid(
-                    &unix_field,
-                    "download.server.unixPath cannot be combined with quic.hopping",
-                ));
-            }
-            let raw_unix = super::required_string(&mut server, "unixPath")?;
-            super::server_plan::validate_outbound_unix_path(
-                &raw_unix,
-                &unix_field,
-                dial.tun_platform,
-            )?;
-            unix_path = Some(raw_unix.into_boxed_str());
-            address = AddressPlan::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
-            port_number = 0;
-            discovery = None;
-            server.finish()?;
-        } else {
-            let discovery_path = server.field_path("discovery");
-            let discovery_obj = super::take_object(&mut server, "discovery")?;
-            if let Some(value) = optional_string(&mut server, "address")? {
-                if dl_hopping_peek.as_ref().is_some_and(|p| p.first_ip.is_some()) {
-                    return Err(invalid(
-                        server.field_path("address"),
-                        "download.server.address cannot be combined with quic.hopping.ips",
-                    ));
-                }
-                dl_server_has_addr = true;
-                address = match host(&value, &server.field_path("address"))? {
-                    Host::Ip(ip) => AddressPlan::Ip(ip.to_canonical()),
-                    Host::Domain(domain) => AddressPlan::Domain(domain.as_str().to_owned()),
-                };
-            }
-            if let Some(disc) = discovery_obj {
-                if dl_hopping_peek.as_ref().is_some_and(|p| p.first_ip.is_some()) {
-                    return Err(invalid(
-                        &discovery_path,
-                        "download.server.discovery cannot be combined with quic.hopping.ips",
-                    ));
-                }
-                let AddressPlan::Domain(ref base_domain) = address else {
-                    return Err(invalid(
-                        &discovery_path,
-                        "download.server.discovery requires server.address to be a domain name",
-                    ));
-                };
-                let parsed = super::server_plan::parse_discovery_object(disc, base_domain)?;
-                if dl_hopping_peek.as_ref().is_some_and(|p| p.first_port.is_some())
-                    && parsed.override_mode.overrides_port()
-                {
-                    return Err(invalid(
-                        &discovery_path,
-                        "download.server.discovery overriding port cannot be combined with quic.hopping.ports; set override to \"address\"",
-                    ));
-                }
-                dl_server_has_discovery = true;
-                discovery = Some(parsed);
-            } else if !dl_server_has_addr && dl_hopping_peek.as_ref().is_none_or(|p| p.first_ip.is_none()) {
-                discovery = main.discovery.cloned();
-            }
-            if let Some(value) = server.take_exact("port") {
-                if dl_hopping_peek.as_ref().is_some_and(|p| p.first_port.is_some()) {
-                    return Err(invalid(
-                        server.field_path("port"),
-                        "download.server.port cannot be combined with quic.hopping.ports",
-                    ));
-                }
-                dl_server_has_port = true;
-                port_number = port(&value, &server.field_path("port"))?;
-            }
-            server.finish()?;
-        }
-    }
-    let _ = dl_server_has_discovery;
-    if endpoint_override && unix_path.is_none() {
-        if !dl_server_has_addr
-            && dl_hopping_peek.as_ref().is_none_or(|p| p.first_ip.is_none())
-            && main_hopping.is_some_and(|h| !h.ips.is_empty())
-        {
-            return Err(invalid(
-                format!("{}.address", download.field_path("server")),
-                "download.server.address is required when main hopping.ips is not inherited",
-            ));
-        }
-        if !dl_server_has_port
-            && dl_hopping_peek.as_ref().is_none_or(|p| p.first_port.is_none())
-            && main_hopping.is_some_and(|h| !h.ports.is_empty())
-        {
-            return Err(invalid(
-                format!("{}.port", download.field_path("server")),
-                "download.server.port is required when main hopping.ports is not inherited",
-            ));
-        }
-    }
-    if unix_path.is_none() {
-        if let Some(seed_ip) = dl_hopping_peek.as_ref().and_then(|p| p.first_ip) {
-            address = AddressPlan::Ip(seed_ip.to_canonical());
-            discovery = None;
-        }
-        if let Some(seed_port) = dl_hopping_peek.as_ref().and_then(|p| p.first_port) {
-            port_number = seed_port;
-            if discovery.as_ref().is_some_and(|d| d.override_mode.overrides_port()) {
-                return Err(invalid(
-                    download.field_path("server.discovery"),
-                    "download.server.discovery overriding port cannot be combined with quic.hopping.ports",
-                ));
-            }
-        }
-    }
-    if unix_path.is_none() && main.unix_path.is_some() && (!dl_server_has_addr || port_number == 0) {
-        return Err(invalid(
-            download.field_path("server"),
-            "download.server address and port are required when main server uses unixPath",
-        ));
-    }
+    let endpoint = endpoint::resolve(&main, &mut download, dl_hopping_peek.as_ref(), dial.tun_platform)?;
     let parent_defaults = (
         dial.parent.0,
         dial.parent.1,
@@ -320,20 +172,24 @@ pub(super) fn parse(
             dial.tun_platform,
             warnings,
         )?;
-        if (explicit_detour || unix_path.is_some()) && !explicit_res {
+        if (explicit_detour || endpoint.is_unix()) && !explicit_res {
             res = None;
         }
         (explicit_detour, res, explicit_res, src, timeout, opts, flags)
     } else {
         (
             false,
-            if unix_path.is_some() { None } else { dial.parent.0 },
-            if unix_path.is_some() {
+            if endpoint.is_unix() {
+                None
+            } else {
+                dial.parent.0
+            },
+            if endpoint.is_unix() {
                 false
             } else {
                 dial.parent_explicit_resolver
             },
-            if unix_path.is_some() {
+            if endpoint.is_unix() {
                 DirectDialSources::default()
             } else {
                 dial.parent.1
@@ -344,16 +200,12 @@ pub(super) fn parse(
         )
     };
     dial_options.has_explicit_domain_resolver = has_explicit_domain_resolver;
-    let _ = dial_has_explicit_detour;
-    let shares_main_target = main.unix_path == unix_path.as_deref()
-        && (unix_path.is_some()
-            || (*main.server == address
-                && main.port == port_number
-                && main.discovery == discovery.as_ref()
-                && dial.parent_options.detour == dial_options.detour
-                && (matches!(address, AddressPlan::Ip(_))
-                    || (dial.parent.0 == resolver && discovery.is_none()))));
-    let role = Role::Client(&address, port_number);
+    let shares_main_target = main.endpoint == &endpoint
+        && (endpoint.is_unix()
+            || (dial.parent_options.detour == dial_options.detour
+                && (matches!(endpoint.network(), Some((AddressPlan::Ip(_), _)))
+                    || (dial.parent.0 == resolver && endpoint.discovery().is_none()))));
+    let role = Role::Client(&endpoint);
     let explicit_security = download.take_exact("security");
     let security_explicit = explicit_security.is_some();
     let explicit_name = explicit_security
@@ -432,7 +284,7 @@ pub(super) fn parse(
             warnings,
         )?;
     security_object.finish()?;
-    if versions.includes(XhttpHttpVersion::H3) && unix_path.is_some() {
+    if versions.includes(XhttpHttpVersion::H3) && endpoint.is_unix() {
         return Err(invalid(
             download.field_path("httpVersion"),
             "XHTTP/H3 download does not support server.unixPath",
@@ -448,7 +300,7 @@ pub(super) fn parse(
                     supports_udp_socket: false,
                 }
             },
-            unix_server: unix_path.is_some(),
+            unix_server: endpoint.is_unix(),
             explicit_resolver: has_explicit_domain_resolver,
         },
         &security,
@@ -678,23 +530,24 @@ pub(super) fn parse(
             && versions == XhttpVersions::Single(XhttpHttpVersion::H3)
             && !main_hopping
             && !dl_hopping
-            && can_share_udp_socket(
-                main.server,
-                dial.parent.1,
-                &dial.parent_options,
-                &address,
-                sources,
-                &dial_options,
+            && main.endpoint.network().zip(endpoint.network()).is_some_and(
+                |((upload, _), (download, _))| {
+                    can_share_udp_socket(
+                        upload,
+                        dial.parent.1,
+                        &dial.parent_options,
+                        download,
+                        sources,
+                        &dial_options,
+                    )
+                },
             ))
     {
         return Err(xhttp::single_socket_capacity_error());
     }
 
     Ok(NativeXhttpDownloadPlan {
-        server: address,
-        port: port_number,
-        unix_path,
-        discovery,
+        endpoint,
         resolver,
         has_explicit_domain_resolver,
         sources,

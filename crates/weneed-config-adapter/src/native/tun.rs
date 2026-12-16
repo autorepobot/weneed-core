@@ -497,15 +497,6 @@ impl NativeTunPlan {
         self.host_platform
     }
 
-    /// Primary IPv4 `(address, prefix_len)` for legacy IPv4 packet-core callers.
-    #[must_use]
-    pub fn ipv4(&self) -> (Ipv4Addr, u8) {
-        self.ipv4_addresses
-            .first()
-            .copied()
-            .unwrap_or((Ipv4Addr::UNSPECIFIED, 0))
-    }
-
     #[must_use]
     pub fn ipv4_addresses(&self) -> &[(Ipv4Addr, u8)] {
         &self.ipv4_addresses

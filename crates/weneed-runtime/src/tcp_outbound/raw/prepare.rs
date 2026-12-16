@@ -5,10 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use weneed_config_adapter::{
-    AddressPlan, CoreConfigPlan, OutboundHandlerPlan, OutboundProtocolPlan, RoutingDomainStrategy,
-    StreamNetwork,
-};
+use weneed_config_adapter::{AddressPlan, CoreConfigPlan, OutboundHandlerPlan, OutboundProtocolPlan};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{
     AddressSelector, DomainName, InboundIdentity, InboundProtocol, Resolver,
@@ -20,12 +17,13 @@ use crate::dial_detour::PlatformNetworkDetourExt as _;
 #[cfg(feature = "transport-hysteria2")]
 use crate::hysteria2::Hysteria2Registry;
 use crate::native_socks_transport::NativeTcpDispatcher;
-use crate::raw_native::{RawNativeEndpoint, RawNativePrepareError};
+use crate::raw_native::{
+    EndpointTransport, RawNativeEndpoint, RawNativePrepareError, raw_physical_target,
+};
 use crate::routing_resolution::NativeRoutePlanner;
 use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_raw_async_session::RawUploadReady;
 use crate::tcp_dispatcher::DispatcherCounters;
-use crate::trojan_raw_native::TrojanEndpoint;
 #[cfg(feature = "transport-tuic")]
 use crate::tuic::TuicRegistry;
 use crate::vless_raw_native::{VlessRawPrepareError, WsDomainResolutionMode};
@@ -35,14 +33,14 @@ use crate::{CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork, TcpDispatche
 
 #[cfg(feature = "tun-tcp")]
 use super::ActiveTunSubnets;
-use super::dispatcher::{RawDispatcher, RawDispatcherCapabilities};
+use super::dispatcher::RawDispatcher;
 use super::platforms::{
     build_outbound_platforms, build_wireguard_endpoint_platform, build_xhttp_download_platforms,
     outbound_explicit_handshake_timeout_secs,
 };
 use super::{
     CoreNativeRawSocksPrepareError, InboundPolicyMeta, MAX_NATIVE_OUTBOUNDS, OutboundPolicyMeta,
-    RawDispatchBundle, ResolutionContext, raw_physical_target,
+    RawDispatchBundle, ResolutionContext,
 };
 
 #[allow(
@@ -54,6 +52,18 @@ pub(super) fn prepare_inner<R, S>(
     resolver: R,
     selector: S,
     platform: PlatformNetwork,
+    #[cfg_attr(
+        not(any(
+            feature = "transport-grpc",
+            feature = "transport-mkcp",
+            feature = "transport-quic",
+            feature = "transport-xhttp-h3"
+        )),
+        expect(
+            unused_variables,
+            reason = "only multiplexed transport owners consume the host limits"
+        )
+    )]
     policy: CoreHostPolicy,
     client: Option<&CoreVlessClientConfig>,
     resolution: ResolutionContext,
@@ -65,76 +75,20 @@ where
     let resource_budgets = crate::connection_budget::current_or_new_resource_budgets(config);
     let _budget_scope =
         crate::connection_budget::enter_resource_budget_scope(Arc::clone(&resource_budgets));
-    let ResolutionContext {
-        backend: resolution_backend,
-        packet_frontend,
-    } = resolution;
-    let ws_domain_mode = if config.is_native() || packet_frontend {
-        WsDomainResolutionMode::Scoped
-    } else {
-        WsDomainResolutionMode::Startup
-    };
     #[cfg(feature = "tun-tcp")]
-    let has_direct_udp = config.is_native()
-        && (!config.endpoints().is_empty()
-            || config
-                .outbounds()
-                .iter()
-                .any(|ob| ob.dial_options().detour_index.is_some())
-            || config
-                .dns()
-                .and_then(weneed_config_adapter::DnsPlan::native)
-                .is_some_and(|dns| {
-                    dns.resolvers()
-                        .any(|r| r.server().is_some_and(|s| s.detour_index.is_some()))
-                })
-            || config.inbounds().iter().any(|inbound| {
-            inbound
-                .direct()
-                .is_some_and(weneed_config_adapter::DirectInboundPlan::owns_udp)
-                || inbound
-                    .tproxy()
-                    .is_some_and(weneed_config_adapter::TproxyInboundPlan::owns_udp)
-                || inbound
-                    .vless()
-                    .is_some_and(|v| v.udp_relay() || !inbound.has_listener())
-                || inbound
-                    .vmess()
-                    .is_some_and(|v| v.udp_relay() || !inbound.has_listener())
-                || inbound
-                    .anytls()
-                    .is_some_and(weneed_config_adapter::NativeAnyTlsInboundPlan::udp_relay)
-                || inbound
-                    .hysteria2()
-                    .is_some_and(weneed_config_adapter::NativeHysteria2InboundPlan::udp_relay)
-                || inbound
-                    .tuic()
-                    .is_some_and(weneed_config_adapter::NativeTuicInboundPlan::udp_relay)
-                || inbound
-                    .trojan()
-                    .is_some_and(weneed_config_adapter::NativeTrojanInboundPlan::udp_relay)
-                || inbound
-                    .shadowsocks()
-                    .is_some_and(weneed_config_adapter::NativeShadowsocksInboundPlan::udp_relay)
-                || inbound
-                    .http()
-                    .is_some_and(weneed_config_adapter::HttpInboundPlan::udp_relay)
-                || inbound
-                    .socks()
-                    .is_some_and(weneed_config_adapter::SocksInboundPlan::udp_relay)
-                || inbound
-                    .mixed()
-                    .is_some_and(weneed_config_adapter::MixedInboundPlan::udp_relay)
-                || matches!(
-                    inbound.protocol(),
-                    weneed_config_adapter::InboundProtocolPlan::VlessReverse(_)
-                )
-        }) || config.outbounds().iter().any(|outbound| {
-            matches!(
-                outbound.protocol(),
-                OutboundProtocolPlan::VlessReverse(rev) if rev.udp_relay()
-            )
-        }));
+    let packet_frontend = resolution.packet_frontend;
+    let resolution_backend = resolution.backend;
+    let ws_domain_mode = WsDomainResolutionMode::Scoped;
+    #[cfg(feature = "tun-tcp")]
+    let has_direct_udp = !config.endpoints().is_empty()
+        || config.outbounds().iter().any(|outbound| {
+            outbound.dial_options().detour_index.is_some()
+                || matches!(outbound.protocol(), OutboundProtocolPlan::VlessReverse(rev) if rev.udp_relay())
+        })
+        || config.dns().and_then(weneed_config_adapter::DnsPlan::native).is_some_and(|dns| {
+            dns.resolvers().any(|r| r.server().is_some_and(|s| s.detour_index.is_some()))
+        })
+        || config.inbounds().iter().any(weneed_config_adapter::InboundHandlerPlan::requires_udp_dispatcher);
     #[cfg(feature = "tun-tcp")]
     let tun_udp_enabled = (packet_frontend
         && config
@@ -174,25 +128,21 @@ where
     let route_mode = Arc::new(crate::RouteModeController::from_config(config));
     route_mode.set_event_bus(Arc::clone(&event_bus));
     let stats = Arc::new(crate::stats_runtime::StatsCollector::from_plan(config.stats()));
-    let log_runtime = if config.is_native() {
-        crate::LogRuntime::new_prepared(config.log())
-    } else {
-        crate::LogRuntime::disabled()
-    };
+    let log_runtime = crate::LogRuntime::new_prepared(config.log());
     let resolver = Arc::new(resolver);
     let selector = Arc::new(selector);
     let resolution_backend =
         resolution_backend.unwrap_or_else(|| ServerResolutionBackend::legacy(resolver.clone()));
     let fallback_blackhole;
     let effective_outbounds: &[OutboundHandlerPlan] =
-        if config.is_native() && config.outbounds().is_empty() {
+        if config.outbounds().is_empty() {
             fallback_blackhole = [OutboundHandlerPlan::blackhole("__unused_blackhole__")];
             &fallback_blackhole
         } else {
             config.outbounds()
         };
     let fallback_client;
-    let client = if client.is_none() && config.is_native() {
+    let client = if client.is_none() {
         let roots = crate::live_reload::current_registry()
             .map(|reg| (*reg.default_roots_snapshot()).clone());
         fallback_client = crate::CoreVlessClientConfig::standard(roots).ok();
@@ -219,8 +169,7 @@ where
         config.routing(),
         SharedWsResolver(Arc::clone(&resolver)),
         SharedWsSelector(Arc::clone(&selector)),
-        platform.clone(),
-        policy.connect_poll_interval(),
+        &platform,
     )
     .map_err(CoreNativeRawSocksPrepareError::Dispatcher)?;
     let inbound = config.tun().map(|tun| Arc::new(InboundIdentity::new(tun.tag(), InboundProtocol::Tun)));
@@ -230,19 +179,16 @@ where
             .with_inbound(inbound.clone())
             .with_fake_ip_backend(Some(resolution_backend.clone()))
             .with_groups(Some(Arc::clone(&groups)))
-            .with_policy_enforcer(config, Arc::clone(&policy_enforcer))
             .with_log_runtime(Some(Arc::clone(&log_runtime)))
-            .with_stats(Arc::clone(&stats))
             .with_event_bus(Some(Arc::clone(&event_bus)))
             .with_ntp_clock(Some(Arc::clone(&ntp_clock))),
     );
     let outbound_tags: Arc<[Box<str>]> = config.outbounds().iter().map(|o| o.tag().into()).collect();
     let io_counters = Arc::new(RawCounters::default());
     let mut endpoints: BTreeMap<usize, RawNativeEndpoint> = BTreeMap::new();
-    let mut trojan_endpoints = BTreeMap::new();
     let mut direct: BTreeMap<usize, u8> = BTreeMap::new();
     let mut blackholes = BTreeSet::new();
-    if config.is_native() && config.outbounds().is_empty() {
+    if config.outbounds().is_empty() {
         blackholes.insert(0);
     }
     for (index, outbound) in config.outbounds().iter().enumerate() {
@@ -262,31 +208,17 @@ where
             }
         }
     }
-    let native_vless_ipv6 = config.is_native();
-    let allow_ipv6_direct = native_vless_ipv6 && !direct.is_empty();
-    let accepts_ipv6 = allow_ipv6_direct
-        || config.outbounds().iter().any(|outbound| {
-            matches!(
-                outbound.protocol(),
-                OutboundProtocolPlan::AnyTls(_)
-                    | OutboundProtocolPlan::Hysteria2(_)
-                    | OutboundProtocolPlan::Tuic(_)
-                    | OutboundProtocolPlan::Trojan(_)
-                    | OutboundProtocolPlan::Shadowsocks(_)
-                    | OutboundProtocolPlan::Vmess(_)
-            ) || (native_vless_ipv6
-                && (matches!(
-                    outbound.protocol(),
-                    OutboundProtocolPlan::Vless(_)
-                    | OutboundProtocolPlan::Http(_)
-                    | OutboundProtocolPlan::VlessReverse(_)
-                    | OutboundProtocolPlan::Wireguard(_)
-                ) || matches!(
-                    outbound.protocol(),
-                    OutboundProtocolPlan::Socks(socks)
-                        if socks.version() == weneed_config_adapter::SocksOutboundVersion::V5
-                            && socks.tcp_relay()
-                )))
+    let allow_ipv6_direct = !direct.is_empty();
+    let accepts_ipv6 = config
+        .outbounds()
+        .iter()
+        .any(|outbound| match outbound.protocol() {
+            OutboundProtocolPlan::Blackhole | OutboundProtocolPlan::Group(_) => false,
+            OutboundProtocolPlan::Socks(socks) => {
+                socks.version() == weneed_config_adapter::SocksOutboundVersion::V5
+                    && socks.tcp_relay()
+            }
+            _ => true,
         });
     let mut physical_resolution = Vec::new();
     #[cfg(feature = "transport-anytls")]
@@ -369,30 +301,14 @@ where
         let Some(outbound) = config.outbounds().get(index) else {
             return Err(unsupported("outbound slot index out of bounds"));
         };
-        if ws_domain_mode == WsDomainResolutionMode::Startup
-            && cfg!(feature = "transport-ws")
-            && outbound
-                .stream()
-                .is_some_and(|stream| stream.network() == StreamNetwork::Ws)
-            && raw_physical_target(outbound)
-                .is_some_and(|(addr, _, _)| matches!(addr, AddressPlan::Domain(_)))
-            && config
-                .routing()
-                .is_some_and(|routing| routing.strategy() != RoutingDomainStrategy::AsIs)
-        {
-            return Err(unsupported(
-                "non-AsIs routing with startup-only WS physical domain",
-            ));
-        }
         let outbound_platform = outbound_platforms
             .get(index)
             .cloned()
             .unwrap_or_else(|| platform.clone());
         let download_platform = download_platforms.get_mut(index).and_then(Option::take);
-        #[allow(unused_mut, reason = "transport owner configuration is feature-gated")]
-        let mut endpoint = RawNativeEndpoint::prepare(
+        let endpoint = RawNativeEndpoint::prepare(
             outbound,
-            crate::raw_native::RawNativePrepareInputs {
+            crate::vless_raw_native::RawEndpointPrepareContext {
                 platform: outbound_platform,
                 download_platform,
                 client,
@@ -402,53 +318,27 @@ where
                 ws_domain_mode,
                 quic_general: config.quic(),
                 quic_limits: config.quic_limits(),
+                runtime: Some(crate::vless_raw_native::RawEndpointRuntime {
+                    #[cfg(feature = "transport-mkcp")]
+                    mkcp: mkcp.as_ref(),
+                    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+                    quic: quic.as_ref(),
+                    #[cfg(feature = "transport-xhttp")]
+                    xhttp: xhttp_tasks.as_ref(),
+                    ..crate::vless_raw_native::RawEndpointRuntime::new(&ntp_clock)
+                }),
             },
         )
         .map_err(|error| match error {
             RawNativePrepareError::Unsupported(reason) => unsupported(reason),
-            RawNativePrepareError::Vless(error) => CoreNativeRawSocksPrepareError::Endpoint(error),
-            RawNativePrepareError::Vmess(error) => {
-                CoreNativeRawSocksPrepareError::VmessEndpoint(error)
-            }
+            RawNativePrepareError::Transport(error) => CoreNativeRawSocksPrepareError::Endpoint(error),
         })?;
+        #[cfg(feature = "transport-grpc")]
+        let mut endpoint = endpoint;
         #[cfg(feature = "transport-grpc")]
         if let Some(pool) = endpoint.grpc_mut() {
             pool.configure_policy(policy.grpc());
             grpc.register(pool);
-        }
-        #[cfg(feature = "transport-mkcp")]
-        if let (RawNativeEndpoint::Vless(endpoint), Some(owner)) = (&mut endpoint, &mkcp) {
-            endpoint.set_mkcp_driver_owner(owner);
-        }
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-        if let (RawNativeEndpoint::Vless(endpoint), Some(owner)) = (&mut endpoint, &quic) {
-            endpoint.set_quic_registry(owner);
-        }
-        #[cfg(feature = "transport-xhttp")]
-        if let (RawNativeEndpoint::Vless(endpoint), Some(owner)) = (&mut endpoint, &xhttp_tasks) {
-            endpoint.set_xhttp_tcp_registry(owner);
-        }
-        endpoint.set_ntp_clock(Some(Arc::clone(&ntp_clock)));
-        if let RawNativeEndpoint::Vless(endpoint) = &mut endpoint {
-            match outbound.protocol() {
-                OutboundProtocolPlan::Vless(vless) => {
-                    endpoint.init_mux_pool(vless);
-                }
-                OutboundProtocolPlan::Trojan(trojan) => {
-                    if let Some(native) = trojan.native() {
-                        endpoint.init_trojan_mux_pool(native);
-                    }
-                }
-                OutboundProtocolPlan::Vmess(vmess) => {
-                    if let Some(native) = vmess.native() {
-                        endpoint.init_mux_pool_vmess(native);
-                    }
-                }
-                OutboundProtocolPlan::Shadowsocks(ss) => {
-                    endpoint.init_shadowsocks_mux_pool(ss);
-                }
-                _ => {}
-            }
         }
         if let Some((AddressPlan::Domain(domain), port, physical_resolver)) =
             raw_physical_target(outbound)
@@ -473,40 +363,18 @@ where
             );
         }
         #[cfg(feature = "transport-anytls")]
-        if let RawNativeEndpoint::AnyTls(endpoint) = &endpoint {
+        if let EndpointTransport::AnyTls(endpoint) = endpoint.transport() {
             anytls.register(index, endpoint.client());
         }
         #[cfg(feature = "transport-hysteria2")]
-        if let RawNativeEndpoint::Hysteria2(endpoint) = &endpoint {
+        if let EndpointTransport::Hysteria2(endpoint) = endpoint.transport() {
             hysteria2.register(index, (**endpoint).clone());
         }
         #[cfg(feature = "transport-tuic")]
-        if let RawNativeEndpoint::Tuic(endpoint) = &endpoint {
+        if let EndpointTransport::Tuic(endpoint) = endpoint.transport() {
             tuic.register(index, (**endpoint).clone());
         }
         endpoints.insert(index, endpoint);
-    }
-    for (index, outbound) in config.outbounds().iter().enumerate() {
-        if !matches!(
-            outbound.protocol(),
-            OutboundProtocolPlan::Trojan(trojan) if trojan.native().is_none()
-        ) {
-            continue;
-        }
-        let outbound_platform = outbound_platforms
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| platform.clone());
-        let endpoint = TrojanEndpoint::prepare(
-            outbound,
-            outbound_platform,
-            Arc::clone(&io_counters),
-            Some(resolution_backend.clone()),
-            selector.clone(),
-        )
-        .map_err(CoreNativeRawSocksPrepareError::Endpoint)?;
-        trojan_endpoints.insert(index, endpoint.clone());
-        endpoints.insert(index, RawNativeEndpoint::Trojan(Box::new(endpoint)));
     }
     let (portal_registry, _) = crate::vless_reverse::PortalRegistry::from_config(
         config,
@@ -514,48 +382,13 @@ where
     )
     .map_err(|_| unsupported("vlessReverse runtime initialization failed"))?;
     let portal_registry = Arc::new(portal_registry);
-    let mut portal_refs: Vec<crate::vless_reverse::PortalOutboundEndpoint> = Vec::new();
-    for (index, outbound) in config.outbounds().iter().enumerate() {
-        if !matches!(
-            outbound.protocol(),
-            OutboundProtocolPlan::Http(_)
-                | OutboundProtocolPlan::Socks(_)
-                | OutboundProtocolPlan::VlessReverse(_)
-        ) {
-            continue;
-        }
-        let outbound_platform = outbound_platforms
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| platform.clone());
-        let endpoint = RawNativeEndpoint::prepare(
-            outbound,
-            crate::raw_native::RawNativePrepareInputs {
-                platform: outbound_platform,
-                download_platform: None,
-                client,
-                counters: Arc::clone(&io_counters),
-                resolution_backend: Some(resolution_backend.clone()),
-                selector: selector.clone(),
-                ws_domain_mode,
-                quic_general: config.quic(),
-                quic_limits: config.quic_limits(),
-            },
-        )
-        .map_err(|error| match error {
-            RawNativePrepareError::Unsupported(reason) => unsupported(reason),
-            RawNativePrepareError::Vless(error) => CoreNativeRawSocksPrepareError::Endpoint(error),
-            RawNativePrepareError::Vmess(error) => {
-                CoreNativeRawSocksPrepareError::VmessEndpoint(error)
-            }
-        })?;
-        if let RawNativeEndpoint::VlessReverse(ep) = &endpoint {
-            portal_refs.push((**ep).clone());
-        }
-        endpoints.insert(index, endpoint);
-    }
-    let portal_ref_slice: Vec<&crate::vless_reverse::PortalOutboundEndpoint> =
-        portal_refs.iter().collect();
+    let portal_ref_slice: Vec<_> = endpoints
+        .values()
+        .filter_map(|endpoint| match endpoint.transport() {
+            EndpointTransport::VlessReverse(portal) => Some(portal.as_ref()),
+            _ => None,
+        })
+        .collect();
     portal_registry.bind_endpoints(&portal_ref_slice);
     #[cfg(feature = "transport-grpc")]
     let grpc = (!grpc.is_empty()).then_some(grpc);
@@ -599,7 +432,10 @@ where
         if let OutboundProtocolPlan::Wireguard(wg_plan) = outbound.protocol()
             && let Some(ep_rt) = wireguard_endpoints.get(&wg_plan.tag)
         {
-            endpoints.insert(index, RawNativeEndpoint::Wireguard(Arc::clone(ep_rt)));
+            endpoints.insert(
+                index,
+                RawNativeEndpoint::wireguard(outbound, Arc::clone(ep_rt)),
+            );
         }
     }
     let wireguard_start_order = compute_wireguard_start_order(config, &wireguard_endpoints);
@@ -630,8 +466,7 @@ where
             config.routing(),
             SharedWsResolver(Arc::clone(&resolver)),
             SharedWsSelector(Arc::clone(&selector)),
-            platform.clone(),
-            policy.connect_poll_interval(),
+            &platform,
         )
         .map_err(CoreNativeRawSocksPrepareError::Dispatcher)?;
         let udp = crate::tun_udp_outbound::Dispatcher::new(
@@ -640,7 +475,6 @@ where
                     .with_inbound(inbound)
                     .with_fake_ip_backend(Some(resolution_backend.clone()))
                     .with_groups(Some(Arc::clone(&groups)))
-                    .with_policy_enforcer(config, Arc::clone(&policy_enforcer))
                     .with_event_bus(Some(Arc::clone(&event_bus)))
                     .with_ntp_clock(Some(Arc::clone(&ntp_clock))),
                 resolution_backend.clone(),
@@ -650,23 +484,19 @@ where
             .with_dns_hijack(dns_hijack.clone()),
             config,
             platform.clone(),
-            &trojan_endpoints,
             &endpoints,
             Some(&resolution_backend),
-            &(selector.clone() as Arc<dyn AddressSelector>),
         )
         .with_outbound_platforms(Arc::clone(&outbound_platforms))
         .with_active_tun_subnets(active_tun_subnets.clone(), Arc::clone(&outbound_netns))
         .with_stream_budget(streams.clone())
         .with_log_runtime(Arc::clone(&log_runtime))
-        .with_ntp_clock(Some(Arc::clone(&ntp_clock)))
         .with_outbound_groups(&groups);
-        #[cfg(feature = "transport-legacy-http")]
-        let udp = udp.with_legacy_http_endpoints(config, &endpoints);
         Some(Arc::new(udp) as Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>)
     } else {
         None
     };
+    let (io_owner, ready) = tokio::sync::watch::channel(None);
     let health_check = groups.needs_health_check().then(|| {
         crate::outbound_group::PreparedHealthCheck::from_config(
             config,
@@ -680,6 +510,7 @@ where
                 dns_slot: None,
             },
         )
+        .with_io_owner(ready.clone())
     });
     let inbound_policy_meta: BTreeMap<Box<str>, InboundPolicyMeta> = config
         .inbounds()
@@ -722,15 +553,15 @@ where
     let bundle_outbound_tags = Arc::clone(&outbound_tags);
     let http_endpoints: Box<[crate::proxy_outbound::HttpOutboundEndpoint]> = endpoints
         .values()
-        .filter_map(|endpoint| match endpoint {
-            RawNativeEndpoint::Http(ep) => Some((**ep).clone()),
+        .filter_map(|endpoint| match endpoint.transport() {
+            EndpointTransport::Http(ep) => Some((**ep).clone()),
             _ => None,
         })
         .collect();
     let mux_pools: Box<[Arc<crate::outbound_mux_pool::OutboundMuxPool>]> = endpoints
         .values()
-        .flat_map(|endpoint| match endpoint {
-            RawNativeEndpoint::Vless(ep) => [ep.mux_pool.clone(), ep.xudp_mux_pool.clone()],
+        .flat_map(|endpoint| match endpoint.transport() {
+            EndpointTransport::Stream(ep) => [ep.mux_pool.clone(), ep.xudp_mux_pool.clone()],
             _ => [None, None],
         })
         .flatten()
@@ -755,11 +586,7 @@ where
         tun_inbound_tag,
         stats: Arc::clone(&stats),
         log_runtime: Arc::clone(&log_runtime),
-        capabilities: RawDispatcherCapabilities {
-            accepts_ipv6,
-            native_vless_ipv6,
-            is_native: config.is_native(),
-        },
+        accepts_ipv6,
         policy_enforcer: Arc::clone(&policy_enforcer),
         inbound_policy_meta,
         outbound_policy_meta,
@@ -793,8 +620,7 @@ where
     detour.install_into(&detour_hub);
     let icmp_router: Arc<dyn crate::wireguard::WgIcmpRouter> = dispatcher.clone();
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    let quic_owner = {
-        let (owner, ready) = tokio::sync::watch::channel(None);
+    {
         #[cfg(feature = "transport-hysteria2")]
         hysteria2.bind_owner(&ready);
         #[cfg(feature = "transport-tuic")]
@@ -802,11 +628,9 @@ where
         if let Some(registry) = &quic {
             registry.bind_owner(ready);
         }
-        owner
-    };
+    }
     Ok(RawDispatchBundle {
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-        quic_owner,
+        io_owner,
         #[cfg(feature = "tun-tcp")]
         udp,
         #[cfg(feature = "tun-tcp")]

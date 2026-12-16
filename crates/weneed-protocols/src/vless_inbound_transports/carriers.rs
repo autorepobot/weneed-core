@@ -39,11 +39,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(feature = "transport-xhttp")]
 use tokio::io::AsyncReadExt;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp"
-))]
+#[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
 use tokio::task::JoinSet;
 #[cfg(any(
     feature = "transport-legacy-http",

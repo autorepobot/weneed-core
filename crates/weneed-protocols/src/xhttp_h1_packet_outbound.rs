@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant as TokioInstant;
 use weneed_config_adapter::{
     Int32Range, NativeXhttpHeaderLimits, NativeXmuxCapacity, NativeXmuxPlan, OutboundHandlerPlan,
-    OutboundProtocolPlan, StreamPlan, VlessFlow, XhttpHttpVersion, XhttpMode,
+    StreamPlan, XhttpHttpVersion, XhttpMode,
 };
 use weneed_transport_core::PacketRetryPolicy;
 
@@ -65,21 +65,7 @@ pub fn uses_native_upload(outbound: &OutboundHandlerPlan) -> bool {
     let Some(stream) = outbound.stream() else {
         return false;
     };
-    let plain_carrier = match outbound.protocol() {
-        OutboundProtocolPlan::Vless(vless) => {
-            vless.user().flow() == VlessFlow::None
-                || (vless.user().flow() == VlessFlow::Vision
-                    && !matches!(
-                        vless.user().encryption(),
-                        weneed_config_adapter::VlessOutboundEncryptionPlan::None
-                    ))
-        }
-        OutboundProtocolPlan::Trojan(trojan) => trojan.native().is_some(),
-        OutboundProtocolPlan::Vmess(vmess) => vmess.native().is_some(),
-        OutboundProtocolPlan::Shadowsocks(_) => true,
-        _ => false,
-    };
-    plain_carrier
+    crate::vless_raw_native::supports_xhttp_upload(outbound)
         && stream.xhttp().is_some_and(|xhttp| {
             xhttp.mode() == XhttpMode::PacketUp
                 && xhttp

@@ -17,8 +17,7 @@ use h2::client::ResponseFuture;
 use http::StatusCode;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use weneed_config_adapter::{
-    Int32Range, NativeXhttpPlan, OutboundHandlerPlan, OutboundProtocolPlan, StreamPlan,
-    StreamSecurityPlan, VlessFlow, XhttpHttpVersion, XhttpMode,
+    Int32Range, NativeXhttpPlan, OutboundHandlerPlan, StreamPlan, XhttpHttpVersion, XhttpMode,
 };
 
 use super::{
@@ -39,6 +38,10 @@ use crate::{CancellationToken, PathLease};
 #[path = "xhttp_h2_packet_outbound.rs"]
 mod packet;
 
+#[cfg(test)]
+#[path = "unit_tests/xhttp_upload_reset_tests.rs"]
+mod upload_reset_tests;
+
 const UPLOAD_CHUNK: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 64 * 1024;
 const DEFAULT_PIPELINE_DEPTH: NonZeroUsize = NonZeroUsize::MIN.saturating_add(29);
@@ -47,32 +50,7 @@ pub fn uses_native_upload(outbound: &OutboundHandlerPlan) -> bool {
     let Some(stream) = outbound.stream() else {
         return false;
     };
-    let vless_supported = |vless: &weneed_config_adapter::VlessOutboundPlan| {
-        vless.user().flow() == VlessFlow::None
-            || (vless.user().flow() == VlessFlow::Vision
-                && !matches!(
-                    vless.user().encryption(),
-                    weneed_config_adapter::VlessOutboundEncryptionPlan::None
-                ))
-    };
-    let is_native_carrier = matches!(
-        outbound.protocol(),
-        OutboundProtocolPlan::Vless(vless) if vless.is_native() && vless_supported(vless)
-    ) || matches!(
-        outbound.protocol(),
-        OutboundProtocolPlan::Trojan(trojan) if trojan.native().is_some()
-    ) || matches!(
-        outbound.protocol(),
-        OutboundProtocolPlan::Vmess(vmess) if vmess.native().is_some()
-    ) || matches!(outbound.protocol(), OutboundProtocolPlan::Shadowsocks(_));
-    let plain_carrier = match outbound.protocol() {
-        OutboundProtocolPlan::Vless(vless) => vless_supported(vless),
-        OutboundProtocolPlan::Trojan(trojan) => trojan.native().is_some(),
-        OutboundProtocolPlan::Vmess(vmess) => vmess.native().is_some(),
-        OutboundProtocolPlan::Shadowsocks(_) => true,
-        _ => false,
-    };
-    if !plain_carrier {
+    if !crate::vless_raw_native::supports_xhttp_upload(outbound) {
         return false;
     }
     let Some(main) = stream.xhttp() else {
@@ -94,26 +72,10 @@ pub fn uses_native_upload(outbound: &OutboundHandlerPlan) -> bool {
     let Some(leg) = stream.xhttp_download() else {
         return true;
     };
-    match leg.transport.native() {
-        Some(
-            NativeXhttpPlan::Negotiated { .. }
-            | NativeXhttpPlan::Outbound {
-                version: XhttpHttpVersion::H1 | XhttpHttpVersion::H3,
-                ..
-            },
-        ) => true,
-        Some(NativeXhttpPlan::Outbound {
-            version: XhttpHttpVersion::H2,
-            ..
-        }) => {
-            matches!(
-                leg.security,
-                StreamSecurityPlan::None | StreamSecurityPlan::Tls(_)
-            ) || (is_native_carrier
-                && matches!(leg.security, StreamSecurityPlan::Reality(_)))
-        }
-        _ => false,
-    }
+    matches!(
+        leg.transport.native(),
+        Some(NativeXhttpPlan::Negotiated { .. } | NativeXhttpPlan::Outbound { .. })
+    )
 }
 
 pub struct UploadPlan {
@@ -431,7 +393,7 @@ impl AsyncRead for StreamingIo {
             packet.observe_read(cx)?;
         }
         if let Upload::Stream { stream, .. } = &mut self.upload
-            && let Poll::Ready(result) = stream.response.poll(cx)
+            && let Poll::Ready(result) = stream.poll_response(cx)
         {
             result?;
         }
@@ -441,7 +403,8 @@ impl AsyncRead for StreamingIo {
             && let Some(error) = error
                 .get_ref()
                 .and_then(|cause| cause.downcast_ref::<h2::Error>())
-            && stream.peer_finished_response(error)
+            && stream.duplex
+            && peer_finished_response(&stream.stream, error)
         {
             return Poll::Ready(Ok(()));
         }
@@ -484,17 +447,36 @@ struct StreamingUpload {
     response: PostResponse,
 }
 
+// A peer can stop receiving after ending its response. The reset and
+// END_STREAM must belong to this exact stream, even on a shared H2 parent.
+fn peer_finished_response(stream: &SendStream<Bytes>, error: &h2::Error) -> bool {
+    let state = stream.send_state();
+    error.is_remote()
+        && error.is_reset()
+        && error.reason() == Some(h2::Reason::NO_ERROR)
+        && !state.peer_excluded_by_goaway
+        && state.discarded_data_bytes == 0
+        && state.remote_reset.is_some_and(|reset| {
+            reset.after_end_stream && reset.reason == h2::Reason::NO_ERROR
+        })
+}
+
 impl StreamingUpload {
-    fn peer_finished_response(&self, error: &h2::Error) -> bool {
-        self.duplex
-            && error.is_remote()
-            && error.is_reset()
-            && error.reason() == Some(h2::Reason::NO_ERROR)
-            && self
-                .stream
-                .send_state()
-                .remote_reset
-                .is_some_and(|reset| reset.after_end_stream && reset.reason == h2::Reason::NO_ERROR)
+    fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.response.poll_with_upload(cx, Some(&self.stream))
+    }
+
+    fn poll_completed_reset(
+        &mut self,
+        cx: &mut Context<'_>,
+        error: h2::Error,
+    ) -> Poll<io::Result<()>> {
+        if !peer_finished_response(&self.stream, &error) {
+            return Poll::Ready(Err(io::Error::other(error)));
+        }
+        // A split POST must also have a valid status and bounded response.
+        // The duplex response is read separately by the download reader.
+        self.poll_response(cx)
     }
 }
 
@@ -525,6 +507,14 @@ impl PostResponse {
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_with_upload(cx, None)
+    }
+
+    fn poll_with_upload(
+        &mut self,
+        cx: &mut Context<'_>,
+        upload: Option<&SendStream<Bytes>>,
+    ) -> Poll<io::Result<()>> {
         loop {
             match self {
                 PostResponse::Headers(response) => match ready!(Pin::new(response).poll(cx)) {
@@ -547,16 +537,29 @@ impl PostResponse {
                             return self.fail(io::Error::other(error));
                         }
                     }
-                    Some(Err(error)) => return self.fail(io::Error::other(error)),
+                    Some(Err(error)) => return self.finish_reset(upload, error),
                     None => match ready!(stream.poll_trailers(cx)) {
                         Ok(_) => *self = Self::Done,
-                        Err(error) => return self.fail(io::Error::other(error)),
+                        Err(error) => return self.finish_reset(upload, error),
                     },
                 },
                 PostResponse::Done | PostResponse::Failed(_) => {
                     return Poll::Ready(self.check());
                 }
             }
+        }
+    }
+
+    fn finish_reset(
+        &mut self,
+        upload: Option<&SendStream<Bytes>>,
+        error: h2::Error,
+    ) -> Poll<io::Result<()>> {
+        if upload.is_some_and(|send| peer_finished_response(send, &error)) {
+            *self = Self::Done;
+            Poll::Ready(Ok(()))
+        } else {
+            self.fail(io::Error::other(error))
         }
     }
 }
@@ -580,13 +583,14 @@ impl AsyncWrite for StreamingUpload {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.response.check()?;
         let drained = ready!(self.stream.poll_send_drain(cx));
-        if let Some(error) = self.stream.send_error()
-            && (!self.peer_finished_response(&error)
-                || drained.queued_data_bytes != 0
+        if let Some(error) = self.stream.send_error() {
+            if drained.queued_data_bytes != 0
                 || drained.codec_pending_data_bytes != 0
-                || drained.discarded_data_bytes != 0)
-        {
-            return Poll::Ready(Err(io::Error::other(error)));
+                || drained.discarded_data_bytes != 0
+            {
+                return Poll::Ready(Err(io::Error::other(error)));
+            }
+            return self.poll_completed_reset(cx, error);
         }
         if drained.discarded_data_bytes != 0 {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -597,10 +601,12 @@ impl AsyncWrite for StreamingUpload {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.closed {
             ready!(self.as_mut().poll_flush(cx))?;
-            if let Err(error) = self.stream.send_data(Bytes::new(), true)
-                && !self.peer_finished_response(&error)
-            {
-                return Poll::Ready(Err(io::Error::other(error)));
+            let end = match self.stream.send_error() {
+                Some(error) => Err(error),
+                None => self.stream.send_data(Bytes::new(), true),
+            };
+            if let Err(error) = end {
+                ready!(self.poll_completed_reset(cx, error))?;
             }
             self.closed = true;
         }

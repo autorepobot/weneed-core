@@ -113,6 +113,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> WsClientIo<IO> {
         false
     }
 
+    /// A received Close permanently ends admission of new WebSocket data.
+    pub(super) fn peer_close_received(&self) -> bool {
+        matches!(&self.state, State::Open(stream) if stream.close_flags.received)
+    }
+
     #[must_use]
     pub fn closure_snapshot(&self) -> Option<WsClosureSnapshot> {
         match &self.state {

@@ -852,8 +852,7 @@ async fn owned_raw_io_gates_plain_tls_direct_by_version_prefixed_and_shadowsocks
     .expect("parse Trojan Shadowsocks test config");
     let ss_plan = match ss_cfg.outbounds()[0].protocol() {
         weneed_config_adapter::OutboundProtocolPlan::Trojan(trj) => trj
-            .native()
-            .and_then(weneed_config_adapter::NativeTrojanOutboundPlan::shadowsocks)
+            .shadowsocks()
             .expect("Trojan Shadowsocks plan"),
         _ => panic!("expected Trojan outbound"),
     };

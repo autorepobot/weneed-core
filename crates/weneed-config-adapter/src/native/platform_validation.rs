@@ -260,7 +260,7 @@ pub(super) fn validate_tun_auto_redirect_marks(
             if let Some(dl) = ob
                 .stream()
                 .and_then(crate::StreamPlan::xhttp_download)
-                && dl.unix_path.is_none()
+                && !dl.endpoint.is_unix()
                 && dl.dial_options.netns.as_deref() == tun_ns
                 && dl.dial_options.detour.is_none()
                 && dl.dial_options.explicit_routing_mark

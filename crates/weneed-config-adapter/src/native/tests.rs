@@ -1586,7 +1586,7 @@ fn api_validation_auth_cors_plaintext_and_collisions() {
         }
     });
     let plan = parse_native_config_json(&api_only.to_string()).unwrap();
-    assert!(plan.is_native());
+    assert!(plan.dns().is_some_and(|dns| !dns.is_explicit_config()));
     assert!(plan.inbounds().is_empty());
     let api = plan.api();
     assert!(api.enabled);
@@ -4303,7 +4303,7 @@ fn anytls_inbound_outbound_validation_and_linkage() {
         validate_anytls_live_user,
     };
     use crate::{
-        ANYTLS_DEFAULT_PADDING_SCHEME, AnyTlsServerEndpoint, AnyTlsUdpEncoding,
+        ANYTLS_DEFAULT_PADDING_SCHEME, AnyTlsUdpEncoding,
         InboundProtocolPlan, OutboundProtocolPlan, StreamSecurityPlan, TunHostPlatform,
         parse_native_config_json_for_platform,
     };
@@ -4441,12 +4441,11 @@ fn anytls_inbound_outbound_validation_and_linkage() {
     assert_eq!(match_fallback(in_tls.fallbacks(), "other.test", "h2", None).unwrap().proxy_protocol, 0);
     // Outbound TLS ALPN default is ["h2", "http/1.1"]; explicit [] allowed; no <=5s clamping on sessionPool.
     let OutboundProtocolPlan::AnyTls(out0) = plan.outbounds()[0].protocol() else { panic!() };
-    let n0 = out0.native().unwrap();
-    assert_eq!(n0.session_pool().check_interval_secs, 3);
-    assert_eq!(n0.session_pool().idle_timeout_secs, 2);
-    assert_eq!(n0.udp_encoding(), Some(AnyTlsUdpEncoding::SingUotV2));
-    assert_eq!(n0.client_metadata(), "custom-client");
-    assert!(!format!("{n0:?}").contains("pw with spaces"));
+    assert_eq!(out0.session_pool().check_interval_secs, 3);
+    assert_eq!(out0.session_pool().idle_timeout_secs, 2);
+    assert_eq!(out0.udp_encoding(), Some(AnyTlsUdpEncoding::SingUotV2));
+    assert_eq!(out0.client_metadata(), "custom-client");
+    assert!(!format!("{out0:?}").contains("pw with spaces"));
     let StreamSecurityPlan::Tls(cli_tls0) = plan.outbounds()[0].stream().unwrap().security() else { panic!() };
     assert_eq!(
         cli_tls0.raw_client().unwrap().alpn().iter().map(AsRef::<str>::as_ref).collect::<Vec<_>>(),
@@ -4455,11 +4454,11 @@ fn anytls_inbound_outbound_validation_and_linkage() {
     let OutboundProtocolPlan::AnyTls(out1) = plan.outbounds()[1].protocol() else { panic!() };
     assert!(!out1.tcp_relay());
     assert!(out1.udp_relay());
-    assert_eq!(out1.native().unwrap().udp_encoding(), Some(AnyTlsUdpEncoding::SingUotV1));
+    assert_eq!(out1.udp_encoding(), Some(AnyTlsUdpEncoding::SingUotV1));
     let OutboundProtocolPlan::AnyTls(out2) = plan.outbounds()[2].protocol() else { panic!() };
     assert!(out2.tcp_relay());
     assert!(!out2.udp_relay());
-    assert!(!out2.native().unwrap().accept_server_padding_update());
+    assert!(!out2.accept_server_padding_update());
     // Group projection supports both TCP and UDP from its two members.
     let OutboundProtocolPlan::Group(grp) = plan.outbounds()[3].protocol() else { panic!() };
     assert!(grp.supports_tcp());
@@ -4667,7 +4666,8 @@ fn anytls_inbound_outbound_validation_and_linkage() {
     .unwrap();
     assert_eq!(linux_unix.inbounds()[0].anytls().unwrap().unix_listen(), Some(("/tmp/anytls-in.sock", Some(0o660))));
     let OutboundProtocolPlan::AnyTls(unix_out) = linux_unix.outbounds()[0].protocol() else { panic!() };
-    assert!(matches!(unix_out.native().unwrap().endpoint(), AnyTlsServerEndpoint::Unix { path } if &**path == "/tmp/anytls-out.sock"));
+    assert_eq!(unix_out.endpoint().unix_path(), Some("/tmp/anytls-out.sock"));
+    assert!(unix_out.endpoint().network().is_none());
     assert!(parse_native_config_json_for_platform(&unix_cfg.to_string(), None, TunHostPlatform::Windows).is_err());
 
     // Live user validator test.
@@ -5865,16 +5865,20 @@ fn trojan_inbound_outbound_validation_security_carriers_mux_ss_and_warnings() {
 
     // Outbound SS + MuxCool + Debug redaction + group relay projection.
     let OutboundProtocolPlan::Trojan(out0) = plan.outbounds()[0].protocol() else { panic!() };
-    assert!(out0.native().unwrap().multiplex().is_some_and(|m| m.only_tcp));
+    assert!(out0.multiplex().is_some_and(|m| m.only_tcp));
     let OutboundProtocolPlan::Trojan(out2) = plan.outbounds()[2].protocol() else { panic!() };
-    let n2 = out2.native().unwrap();
     assert_eq!(
-        n2.shadowsocks().unwrap().method(),
+        out2.shadowsocks().expect("nested cipher settings").method(),
         TrojanShadowsocksCipher::ChaCha20Poly1305
     );
-    assert_eq!(n2.multiplex().unwrap().max_streams_per_connection, 4);
+    assert_eq!(
+        out2.multiplex()
+            .expect("multiplex settings")
+            .max_streams_per_connection,
+        4
+    );
     assert!(!out2.udp_relay());
-    let trojan_debug = format!("{n2:?}");
+    let trojan_debug = format!("{out2:?}");
     assert!(!trojan_debug.contains("pw3") && !trojan_debug.contains("ss-secret"));
     let OutboundProtocolPlan::Group(grp) = plan.outbounds()[3].protocol() else { panic!() };
     assert!(grp.supports_tcp());
@@ -6145,7 +6149,6 @@ fn trojan_vision_validation_and_redaction() {
 
     // Outbound TLS 1.3 auto-derivation + xudpMux + Debug redaction.
     let OutboundProtocolPlan::Trojan(out0) = plan.outbounds()[0].protocol() else { panic!() };
-    let out0 = out0.native().unwrap();
     assert_eq!(out0.flow(), VlessFlow::Vision);
     assert_eq!(
         out0.vision_padding(),
@@ -6164,7 +6167,7 @@ fn trojan_vision_validation_and_redaction() {
 
     // Inactive xudpMux warning on out1.
     let OutboundProtocolPlan::Trojan(out1) = plan.outbounds()[1].protocol() else { panic!() };
-    assert!(out1.native().unwrap().xudp_mux().is_none());
+    assert!(out1.xudp_mux().is_none());
     assert!(plan.warnings().iter().any(|w| w.path.contains("outbound[1].settings.xudpMux")));
 
     // Neutral sync marker domain separation & case sensitivity + Debug redaction.
@@ -6859,7 +6862,10 @@ fn outbound_server_unix_path_platform_and_conflict_validation() {
     let crate::OutboundProtocolPlan::Vless(fs_vless) = fs_plan.outbounds()[0].protocol() else {
         panic!("expected vless outbound");
     };
-    assert_eq!(fs_vless.unix_path(), Some("/tmp/weneed-vless.sock"));
+    assert_eq!(
+        fs_vless.endpoint().unix_path(),
+        Some("/tmp/weneed-vless.sock")
+    );
 
     let win_err = parse_native_config_json_for_platform(
         &unix_fs.to_string(),
@@ -6894,7 +6900,7 @@ fn outbound_server_unix_path_platform_and_conflict_validation() {
     let crate::OutboundProtocolPlan::Vless(abs_vless) = abs_plan.outbounds()[0].protocol() else {
         panic!("expected vless outbound");
     };
-    assert_eq!(abs_vless.unix_path(), Some("@weneed-vless-abs"));
+    assert_eq!(abs_vless.endpoint().unix_path(), Some("@weneed-vless-abs"));
 
     let conflict_port = json!({
         "general": {"schema": {"major": 1, "minor": 0}},

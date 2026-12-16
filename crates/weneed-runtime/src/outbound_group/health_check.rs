@@ -31,17 +31,10 @@ use crate::live_reload::{LiveReloadRegistry, build_trust_root_store};
 #[cfg(target_os = "linux")]
 use crate::platform_network::LinuxOutboundDialConfig;
 use crate::platform_network::{OutboundDialConfig, PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
-use crate::raw_native::RawNativeEndpoint;
+use crate::raw_native::{OpenPurpose, RawNativeEndpoint, StreamOpenError, StreamRequest};
 use crate::server_resolution::ServerResolutionBackend;
-#[cfg(any(
-    feature = "transport-anytls",
-    feature = "transport-hysteria2",
-    feature = "transport-tuic"
-))]
-use crate::socks_raw_async_session::RawUploadReady;
-use crate::vless_raw_state::RawSessionFacts;
+use crate::socks_raw_async_session::LeafStream;
 
-use super::probe_io::ProbeTransport;
 use super::probe_io::{ProbeStream, run_http_probe};
 use super::{GroupSlot, OutboundGroupRegistry};
 
@@ -57,7 +50,7 @@ pub(crate) struct DirectProbeLeaf {
     connect_timeout: Duration,
     egress_filter: Option<Arc<EgressFilter>>,
     netns: Option<Box<str>>,
-    prepare_error: Option<Box<str>>,
+    prepare_error: Option<&'static str>,
 }
 
 /// Prepared leaf outbound target descriptor used by `HealthCheckManager`.
@@ -75,6 +68,7 @@ const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_millis(1500);
 /// Prepared health check engine owned by `PreparedCorePlan` until `start` spawns `HealthCheckManager`.
 pub(crate) struct PreparedHealthCheck {
     pub(crate) registry: Arc<OutboundGroupRegistry>,
+    io_owner: Option<watch::Receiver<Option<tokio::runtime::Handle>>>,
     pub(crate) leaves: Box<[HealthCheckLeaf]>,
     pub(crate) user_agent: Box<str>,
     pub(crate) trust: NativeTrustPlan,
@@ -238,10 +232,7 @@ pub(crate) fn build_escape_platform(
 fn build_health_check_leaf(
     config: &CoreConfigPlan,
     platform: &PlatformNetwork,
-    raw_endpoints: &BTreeMap<
-        usize,
-        RawNativeEndpoint,
-    >,
+    raw_endpoints: &BTreeMap<usize, RawNativeEndpoint>,
     index: usize,
     outbound: &weneed_config_adapter::OutboundHandlerPlan,
 ) -> HealthCheckLeaf {
@@ -254,7 +245,7 @@ fn build_health_check_leaf(
         let (direct_platform, prepare_error) = match build_escape_platform(config, platform, Some(dial))
         {
             Ok(p) => (p, None),
-            Err(err) => (platform.clone(), Some(Box::from(err))),
+            Err(err) => (platform.clone(), Some(err)),
         };
         let connect_timeout = config
             .connection_policy()
@@ -326,6 +317,7 @@ impl PreparedHealthCheck {
         Self {
             registry,
             leaves,
+            io_owner: None,
             user_agent: config.user_agent().into(),
             trust: config.trust().clone(),
             live_reload,
@@ -336,6 +328,14 @@ impl PreparedHealthCheck {
             network_authority,
             network_change_debounce: NETWORK_CHANGE_DEBOUNCE,
         }
+    }
+
+    pub(crate) fn with_io_owner(
+        mut self,
+        owner: watch::Receiver<Option<tokio::runtime::Handle>>,
+    ) -> Self {
+        self.io_owner = Some(owner);
+        self
     }
 
     #[cfg(test)]
@@ -756,20 +756,78 @@ impl ProbeOutcome {
 #[test]
 fn quic_memory_probe_skips_local_limits_without_erasing_remote_results() {
     use ProbeOutcome::{Failed, Measured, Skipped};
-    for limit in [PlatformNetworkError::QuicMemoryLimit, PlatformNetworkError::OutboundSocketLimit] {
-        assert!(local_limit(&io::Error::other(limit)));
+    for cause in [
+        PlatformNetworkError::QuicMemoryLimit,
+        PlatformNetworkError::OutboundSocketLimit,
+        PlatformNetworkError::NetworkAdmission(crate::NetworkAdmissionError::StaleCandidate),
+        PlatformNetworkError::NetworkAdmission(crate::NetworkAdmissionError::Stopped),
+        PlatformNetworkError::Bind {
+            kind: crate::PlatformIoErrorKind::AddressNotAvailable,
+        },
+    ] {
+        assert!(local_probe_rejection(&io::Error::other(cause)));
     }
-    assert!(!local_limit(&io::Error::other("proxy dial failed")));
+    assert!(!local_probe_rejection(&io::Error::other(
+        PlatformNetworkError::Connect {
+            kind: crate::PlatformIoErrorKind::ConnectionRefused,
+        }
+    )));
+    assert!(!local_probe_rejection(&io::Error::other(
+        "proxy dial failed"
+    )));
+    assert!(local_probe_rejection(&probe_dial_error(
+        StreamOpenError::RelayDisabled
+    )));
+    assert!(local_probe_rejection(&io::Error::other(
+        PlatformNetworkError::Cancelled
+    )));
+    assert!(!local_probe_rejection(&io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "remote proxy refused authentication",
+    )));
+    assert!(!local_probe_rejection(&io::Error::other(
+        PlatformNetworkError::DeadlineExceeded
+    )));
     assert_eq!(Skipped.merge(Skipped).recordable(), None);
     assert_eq!(Failed.merge(Skipped).recordable(), Some(Err(())));
     assert_eq!(Skipped.merge(Failed), Failed);
     assert_eq!(Measured(15).merge(Skipped).merge(Failed).merge(Measured(9)).recordable(), Some(Ok(9)));
 }
 
-fn local_limit(error: &io::Error) -> bool {
-    error.get_ref()
-        .and_then(|cause| cause.downcast_ref::<PlatformNetworkError>())
-        .is_some_and(|cause| cause.is_local_limit())
+#[derive(Debug)]
+struct LocalProbeRejection(&'static str);
+
+impl std::fmt::Display for LocalProbeRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for LocalProbeRejection {}
+
+fn local_platform_rejection(cause: PlatformNetworkError) -> bool {
+    cause.is_local_limit()
+        || matches!(
+            cause,
+            PlatformNetworkError::PolicyDenied { .. }
+                | PlatformNetworkError::NetworkAdmission(_)
+                | PlatformNetworkError::Cancelled
+                | PlatformNetworkError::SourceFamilyMismatch
+                | PlatformNetworkError::SourceSelectionConflict
+                | PlatformNetworkError::Bind { .. }
+                | PlatformNetworkError::Create { .. }
+        )
+}
+
+pub(super) fn local_probe_rejection(error: &io::Error) -> bool {
+    // A remote HTTP rejection or failed authentication can also be reported as
+    // PermissionDenied. Only known local causes leave health unchanged.
+    error.get_ref().is_some_and(|cause| {
+        cause.is::<LocalProbeRejection>()
+            || cause
+                .downcast_ref::<PlatformNetworkError>()
+                .is_some_and(|e| local_platform_rejection(*e))
+    })
 }
 
 #[test]
@@ -782,6 +840,50 @@ fn probe_url_rejects_invalid_ports_and_preserves_default_ports() {
     assert!(parse_probe_url("http://example.com:65536/generate_204").is_none());
 }
 
+// The scheduler starts before native I/O. The first probe can populate a
+// shared pool, so its drivers must live on the runtime that drains that pool.
+// A failed startup closes the channel. Never fall back to the probe thread.
+async fn wait_for_io_owner(
+    mut ready: watch::Receiver<Option<tokio::runtime::Handle>>,
+    stop: &CancellationToken,
+    parent_cancel: &CancellationToken,
+) -> Option<tokio::runtime::Handle> {
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => None,
+        () = parent_cancel.cancelled() => None,
+        result = ready.wait_for(Option::is_some) => result.ok()?.clone(),
+    }
+}
+
+#[tokio::test]
+async fn probe_start_waits_for_io_and_cancels_without_an_owner() {
+    use std::task::Poll;
+
+    for trigger in ["ready", "manager", "parent", "rollback"] {
+        let stop = CancellationToken::new();
+        let parent = CancellationToken::new();
+        let (publish, ready) = watch::channel(None);
+        let owner = wait_for_io_owner(ready, &stop, &parent);
+        tokio::pin!(owner);
+        std::future::poll_fn(|cx| {
+            assert!(owner.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        let runtime = tokio::runtime::Handle::try_current().expect("test runtime");
+        match trigger {
+            "ready" => publish.send(Some(runtime.clone())).expect("publish I/O"),
+            "manager" => stop.cancel(),
+            "parent" => parent.cancel(),
+            "rollback" => drop(publish),
+            _ => panic!("unknown trigger"),
+        }
+        let selected = tokio::time::timeout(Duration::from_secs(30), owner)
+            .await.expect("startup decision");
+        assert_eq!(selected.map(|h| h.id()), (trigger == "ready").then(|| runtime.id()));
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "concurrently probes all resolved leaves per group member including nested loadBalance/fallback targets"
@@ -792,6 +894,14 @@ pub(super) async fn probe_group(
     stop: &CancellationToken,
     parent_cancel: &CancellationToken,
 ) {
+    let owner = if let Some(ready) = &prepared.io_owner {
+        let Some(handle) = wait_for_io_owner(ready.clone(), stop, parent_cancel).await else {
+            return;
+        };
+        Some(handle)
+    } else {
+        None
+    };
     let probe_cancel = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
     let member_indices = sched.slot.plan.member_indices().to_vec();
@@ -825,7 +935,7 @@ pub(super) async fn probe_group(
         let p_cancel = probe_cancel.clone();
         let s_tok = stop.clone();
         let parent_tok = parent_cancel.clone();
-        tasks.spawn(async move {
+        let probe = async move {
             let combined = CancellationToken::new();
             let _cancel_on_drop = CancelOnDrop(combined.clone());
             let outcome = if let [leaf] = probe_leaves.as_slice() {
@@ -884,20 +994,23 @@ pub(super) async fn probe_group(
                 combined_result
             };
             (g_tag, pos, outcome)
-        });
+        };
+        if let Some(handle) = &owner {
+            tasks.spawn_on(probe, handle);
+        } else {
+            tasks.spawn(probe);
+        }
     }
     loop {
         tokio::select! {
             biased;
             () = stop.cancelled() => {
                 probe_cancel.cancel();
-                tasks.abort_all();
                 while tasks.join_next().await.is_some() {}
                 return;
             }
             () = parent_cancel.cancelled() => {
                 probe_cancel.cancel();
-                tasks.abort_all();
                 while tasks.join_next().await.is_some() {}
                 return;
             }
@@ -1007,24 +1120,29 @@ async fn execute_leaf_probe(
     let timeout = Duration::from_secs(hc.timeout_secs);
     let started = Instant::now();
     let deadline = crate::deadline::deadline_at_or_latest(started, timeout);
-    let stream = match Box::pin(connect_leaf_probe_stream(
-        prepared, leaf, url, deadline, cancel,
-    )).await {
-        Ok(stream) => stream,
-        Err(error) if local_limit(&error) => return ProbeOutcome::Skipped,
-        Err(_) => return ProbeOutcome::Failed,
-    };
-    Box::pin(run_http_probe(
-        stream,
-        url,
-        hc,
-        &prepared.user_agent,
-        started,
-        deadline,
-        cancel,
-    ))
-    .await
-    .map_or(ProbeOutcome::Failed, ProbeOutcome::Measured)
+    let result = async {
+        let stream = Box::pin(connect_leaf_probe_stream(
+            prepared, leaf, url, deadline, cancel,
+        ))
+        .await?;
+        Box::pin(run_http_probe(
+            stream,
+            url,
+            hc,
+            &prepared.user_agent,
+            started,
+            deadline,
+            cancel,
+        ))
+        .await
+    }
+    .await;
+    match result {
+        _ if cancel.is_cancelled() => ProbeOutcome::Skipped,
+        Ok(delay) => ProbeOutcome::Measured(delay),
+        Err(error) if local_probe_rejection(&error) => ProbeOutcome::Skipped,
+        Err(_) => ProbeOutcome::Failed,
+    }
 }
 
 pub(super) fn build_probe_tls_config(prepared: &PreparedHealthCheck) -> io::Result<Arc<ClientConfig>> {
@@ -1089,8 +1207,8 @@ async fn connect_direct_probe_stream(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> io::Result<ProbeStream> {
-    if let Some(err) = direct.prepare_error.as_deref() {
-        return Err(io::Error::other(err));
+    if let Some(err) = direct.prepare_error {
+        return Err(io::Error::other(LocalProbeRejection(err)));
     }
     let addrs = resolve_direct_probe_addrs(
         prepared,
@@ -1103,10 +1221,8 @@ async fn connect_direct_probe_stream(
     )
     .await?;
     let (_wake_tx, wake_rx) = watch::channel(false);
-    let mut last_err = io::Error::other("no resolved addresses");
-    let mut attempted = false;
+    let mut attempted_failure = None;
     let mut skipped = None;
-    let mut blocked_all = !addrs.is_empty();
     let mut max_egress_delay = Duration::ZERO;
     let mut blocked = |addr| {
         direct_probe_addr_blocked(
@@ -1119,13 +1235,12 @@ async fn connect_direct_probe_stream(
     };
     for addr in addrs {
         if blocked(addr) {
-            last_err = io::Error::new(
+            skipped = Some(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "direct probe blocked by egressFilter or self-TUN guard",
-            );
+                LocalProbeRejection("direct probe blocked by egressFilter or self-TUN guard"),
+            ));
             continue;
         }
-        blocked_all = false;
         let src = direct.dial_sources.for_address(addr.ip()).or(direct.source);
         let attempt_deadline =
             crate::deadline::constrain_deadline(deadline, Instant::now(), direct.connect_timeout);
@@ -1143,10 +1258,12 @@ async fn connect_direct_probe_stream(
         {
             Ok(tcp) => {
                 if tcp.peer_addr().is_ok_and(&mut blocked) {
-                    last_err = io::Error::new(
+                    skipped = Some(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "direct probe connected peer blocked by egressFilter or self-TUN guard",
-                    );
+                        LocalProbeRejection(
+                            "direct probe connected peer blocked by egressFilter or self-TUN guard",
+                        ),
+                    ));
                     continue;
                 }
                 if let Some((cfg, sni)) = tls_cfg {
@@ -1160,12 +1277,8 @@ async fn connect_direct_probe_stream(
                 }
                 return Ok(ProbeStream::Direct(tcp));
             }
-            // Never let a later local limit hide an actual failed attempt.
-            Err(err) if err.is_local_limit() => skipped = Some(err),
-            Err(err) => {
-                attempted = true;
-                last_err = io::Error::other(err);
-            }
+            Err(err) if local_platform_rejection(err) => skipped = Some(io::Error::other(err)),
+            Err(err) => attempted_failure = Some(io::Error::other(err)),
         }
     }
     if !max_egress_delay.is_zero() {
@@ -1176,16 +1289,25 @@ async fn connect_direct_probe_stream(
             () = tokio::time::sleep_until(until.into()) => {}
         }
     }
-    if blocked_all {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "direct probe targets blocked by egressFilter or self-TUN guard",
-        ));
+    // Local denial of another candidate must not erase an actual failed attempt.
+    Err(attempted_failure
+        .or(skipped)
+        .unwrap_or_else(|| io::Error::other("no resolved addresses")))
+}
+
+fn probe_dial_error(error: StreamOpenError) -> io::Error {
+    match error {
+        StreamOpenError::Transport(failure) => match failure.kind {
+            crate::VlessRawFailureKind::Platform(cause) if local_platform_rejection(cause) => {
+                io::Error::other(cause)
+            }
+            crate::VlessRawFailureKind::Cancelled => io::Error::other(PlatformNetworkError::Cancelled),
+            _ => io::Error::other(failure),
+        },
+        StreamOpenError::RelayDisabled | StreamOpenError::UnsupportedPurpose => {
+            io::Error::new(io::ErrorKind::Unsupported, LocalProbeRejection("outbound cannot be probed"))
+        }
     }
-    if !attempted && let Some(limit) = skipped {
-        return Err(io::Error::other(limit));
-    }
-    Err(last_err)
 }
 
 async fn connect_raw_probe_stream(
@@ -1202,43 +1324,16 @@ async fn connect_raw_probe_stream(
         Host::Domain(dom)
     };
     let dest = Destination::new(Network::Tcp, host, url.port);
-    let facts = Arc::new(RawSessionFacts::new());
-    let ready = match endpoint {
-        RawNativeEndpoint::Vless(ep) => ep.begin_scoped(&dest, deadline, cancel, facts, None).await,
-        RawNativeEndpoint::Trojan(ep) => ep.begin_scoped(&dest, deadline, cancel, facts, None).await,
-        RawNativeEndpoint::Vmess(ep) => ep.begin_scoped(&dest, deadline, cancel, facts, None).await,
-        #[cfg(feature = "transport-anytls")]
-        RawNativeEndpoint::AnyTls(ep) => ep
-            .begin_scoped(&dest, deadline, cancel, facts, None)
-            .await
-            .map(RawUploadReady::AnyTls),
-        #[cfg(feature = "transport-hysteria2")]
-        RawNativeEndpoint::Hysteria2(ep) => ep
-            .begin_scoped(&dest, deadline, cancel, facts, None)
-            .await
-            .map(RawUploadReady::Hysteria2),
-        #[cfg(feature = "transport-tuic")]
-        RawNativeEndpoint::Tuic(ep) => ep
-            .begin_scoped(&dest, deadline, cancel, facts, None)
-            .await
-            .map(RawUploadReady::Tuic),
-        RawNativeEndpoint::Http(ep) => ep.begin_scoped(&dest, deadline, cancel, facts, None).await,
-        RawNativeEndpoint::Socks(ep) => ep.begin_scoped(&dest, deadline, cancel, facts, None).await,
-        RawNativeEndpoint::VlessReverse(ep) => {
-            ep.begin_scoped(&dest, deadline, cancel, facts, None, None)
-                .await
-        }
-        RawNativeEndpoint::Wireguard(ep) => {
-            let counters = Arc::new(crate::vless_raw_state::RawCounters::default());
-            ep.connect_raw_tcp(&dest, deadline, cancel, facts, &counters)
-                .await
-        }
-    }
-    .map_err(|failure| match failure.kind {
-        crate::VlessRawFailureKind::Platform(error) if error.is_local_limit() => io::Error::other(error),
-        _ => io::Error::other("proxy dial failed"),
-    })?;
-    let carrier = ProbeTransport::from_raw_ready(ready)?;
+    let ready = endpoint
+        .open_stream(StreamRequest {
+            target: &dest,
+            deadline,
+            cancel,
+            purpose: OpenPurpose::Probe,
+        })
+        .await
+        .map_err(probe_dial_error)?;
+    let carrier = LeafStream::try_from(ready)?;
     if let Some((cfg, sni)) = tls_cfg {
         let conn = ClientConnection::new(cfg, sni).map_err(io::Error::other)?;
         let mut s = ProbeStream::CarrierTls {
@@ -1269,7 +1364,7 @@ pub(super) async fn connect_leaf_probe_stream(
     };
 
     match leaf {
-        HealthCheckLeaf::Unsupported => Err(io::Error::other("outbound cannot be probed")),
+        HealthCheckLeaf::Unsupported => Err(probe_dial_error(StreamOpenError::UnsupportedPurpose)),
         HealthCheckLeaf::Direct(direct) => {
             connect_direct_probe_stream(prepared, direct, url, tls_cfg, deadline, cancel).await
         }

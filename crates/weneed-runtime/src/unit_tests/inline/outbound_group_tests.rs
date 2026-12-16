@@ -798,7 +798,90 @@ fn unified_delay_body_cap_and_direct_fail_closed_dns_egress() {
         .err()
         .expect("egressFilter should reject probe");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(super::health_check::local_probe_rejection(&err));
     });
+}
+
+#[tokio::test]
+async fn local_probe_policy_rejection_preserves_history_but_remote_failure_counts() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("probe listener");
+    let addr = listener.local_addr().expect("local probe address");
+    let doc = serde_json::json!({
+        "general": {"schema":{"major":1,"minor":0}},
+        "inbound":[{"tag":"s","protocol":"socks","listen":{"address":"127.0.0.1","port":1080}}],
+        "outbound":[
+            {"tag":"restricted","protocol":"direct","settings":{"egressFilter":{
+                "defaultAction":"allow",
+                "rules":[{"action":"deny","ips":["127.0.0.0/8"],"networks":["tcp"]}]
+            }}},
+            {"tag":"reachable","protocol":"direct"},
+            {"tag":"checked","group":"fallback","settings":{
+                "members":["restricted","reachable"],
+                "healthCheck":{"url":format!("http://{addr}/status"),"intervalSecs":60,
+                    "timeoutSecs":20,"maxFailedTimes":1,"expectedStatus":"204"}
+            }}
+        ],
+        "route":{"final":"checked"}
+    });
+    assert!(NativeHealthCheckPlan::default().status_matches(503));
+    let plan = parse_native_config_json(&doc.to_string()).expect("probe policy and direct leaf");
+    let registry = Arc::new(OutboundGroupRegistry::from_config(&plan));
+    let platform = PlatformNetwork::default();
+    let prepared = Arc::new(PreparedHealthCheck::from_config(
+        &plan,
+        HealthCheckConfigInputs {
+            registry: Arc::clone(&registry),
+            platform: &platform,
+            live_reload: None,
+            raw_endpoints: &BTreeMap::new(),
+            resolution_backend: None,
+            fallback_resolver: None,
+            dns_slot: None,
+        },
+    ));
+    registry.record_probe_result("checked", 0, Ok(17));
+    registry.record_probe_result("checked", 1, Ok(23));
+    let before = registry.snapshots();
+    let slot = Arc::clone(registry.slots[2].as_ref().expect("fallback slot"));
+    let hc = slot.plan.health_check().expect("health plan").clone();
+    let schedule = GroupSchedule {
+        slot,
+        parsed_url: parse_probe_url(&hc.url).expect("probe URL"),
+        hc,
+        interval_started_at: Instant::now(),
+        initial_run: true,
+    };
+    let stop = CancellationToken::new();
+    let parent = CancellationToken::new();
+    let remote = async {
+        let (mut socket, _) = listener.accept().await.expect("one allowed probe");
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            assert!(request.len() < 8192, "unexpected HTTP request");
+            request.push(socket.read_u8().await.expect("complete HTTP head"));
+        }
+        assert!(request.windows(8).any(|bytes| bytes == b" /status"));
+        socket
+            .write_all(
+                b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("send failure status");
+        socket.shutdown().await.expect("close response");
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(probe_group(&prepared, &schedule, &stop, &parent), remote);
+    })
+    .await
+    .expect("probe group should finish");
+    let after = registry.snapshots();
+    assert_eq!(after[0].members[0], before[0].members[0]);
+    assert_eq!(after[0].members[0].last_rtt_ms, Some(17));
+    assert!(!after[0].members[1].healthy);
+    assert_eq!(after[0].members[1].consecutive_failures, 1);
+    assert_eq!(platform.report().connects_completed(), 1);
 }
 
 #[test]

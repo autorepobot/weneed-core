@@ -1418,11 +1418,18 @@ mod tests {
         let platform = crate::PlatformNetwork::default().with_network_authority(authority.clone());
         let ep = RawEndpoint::prepare(
             out_handler,
-            platform,
-            None,
-            Arc::new(crate::vless_raw_state::RawCounters::default()),
-            None,
-            Arc::new(weneed_routing_core::FirstAddress),
+            crate::vless_raw_native::RawEndpointPrepareContext {
+                platform,
+                download_platform: None,
+                client: None,
+                counters: Arc::new(crate::vless_raw_state::RawCounters::default()),
+                resolution_backend: None,
+                selector: Arc::new(weneed_routing_core::FirstAddress),
+                ws_domain_mode: crate::vless_raw_native::WsDomainResolutionMode::Startup,
+                quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
+                quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+                runtime: None,
+            },
         )
         .unwrap();
         let targets = BridgeDispatchTargets {

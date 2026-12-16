@@ -279,11 +279,18 @@ impl Pair {
         let security = CoreVlessClientConfig::standard(None).unwrap();
         let mut client = RawEndpoint::prepare(
             &plan.outbounds()[0],
-            permissive_platform(),
-            Some(&security),
-            Arc::new(RawCounters::default()),
-            None,
-            Arc::new(FirstAddress),
+            weneed_protocols::vless_raw_native::RawEndpointPrepareContext {
+                platform: permissive_platform(),
+                download_platform: None,
+                client: Some(&security),
+                counters: Arc::new(RawCounters::default()),
+                resolution_backend: None,
+                selector: Arc::new(FirstAddress),
+                ws_domain_mode: weneed_protocols::vless_raw_native::WsDomainResolutionMode::Startup,
+                quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
+                quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+                runtime: None,
+            },
         )
         .unwrap();
         let registry = Arc::new(ClientRegistry::new(4, 2));

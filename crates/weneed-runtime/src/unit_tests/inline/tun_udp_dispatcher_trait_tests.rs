@@ -91,8 +91,7 @@ fn build_group_udp_dispatcher_with_blackhole(
         config.routing(),
         NoDns,
         FirstAddress,
-        net.clone(),
-        Duration::from_millis(5),
+        &net,
     )
     .unwrap();
     let routes = NativeRoutePlanner::new(
@@ -106,9 +105,7 @@ fn build_group_udp_dispatcher_with_blackhole(
         &config,
         net,
         &BTreeMap::new(),
-        &BTreeMap::new(),
         None,
-        &(Arc::new(FirstAddress) as Arc<dyn AddressSelector>),
     )
     .with_outbound_groups(&reg);
     if blackhole_first {

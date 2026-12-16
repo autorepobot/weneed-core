@@ -183,3 +183,27 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
         *target = target.wrapping_add(value);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::sha224::hex_digest;
+
+    const ABC_SHA224: &[u8; 56] = b"23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7";
+
+    #[test]
+    fn sha224_covers_empty_multi_block_and_standard_vectors() {
+        assert_eq!(
+            hex_digest(b""),
+            *b"d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+        );
+        assert_eq!(hex_digest(b"abc"), *ABC_SHA224);
+        assert_eq!(
+            hex_digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            *b"75388b16512776cc5dba5da1fd890150b0c6455cb4f58b1952522525"
+        );
+        assert_eq!(
+            hex_digest(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"),
+            *b"c97ca9a559850ce97a04a96def6d99a9e0e0e2ab14e6b8df265fc0b3"
+        );
+    }
+}

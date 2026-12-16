@@ -52,6 +52,10 @@ use crate::{
     SocksListenerPolicy, SocksSessionPolicy,
 };
 
+#[cfg(all(feature = "transport-ws", feature = "tun-tcp"))]
+#[path = "vmess_ws_udp_lifetime_tests.rs"]
+mod datagram_lifetime;
+
 const TEST_UUID: &str = "11111111-2222-3333-4444-555555555555";
 const TEST_UUID_BYTES: [u8; 16] = [
     0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,

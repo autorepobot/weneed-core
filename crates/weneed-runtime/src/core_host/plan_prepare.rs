@@ -263,8 +263,8 @@ pub(super) fn warn_if_brutal_unavailable(config: &CoreConfigPlan, log: &crate::L
     let outbound_brutal = config.outbounds().iter().any(|handler| {
         let mpx = match handler.protocol() {
             OutboundProtocolPlan::Vless(v) => v.multiplex(),
-            OutboundProtocolPlan::Vmess(v) => v.native().and_then(|n| n.multiplex()),
-            OutboundProtocolPlan::Trojan(t) => t.native().and_then(|n| n.multiplex()),
+            OutboundProtocolPlan::Vmess(v) => v.multiplex(),
+            OutboundProtocolPlan::Trojan(t) => t.multiplex(),
             OutboundProtocolPlan::Shadowsocks(s) => s.multiplex(),
             _ => None,
         };
@@ -284,12 +284,8 @@ pub(super) fn warn_if_brutal_unavailable(config: &CoreConfigPlan, log: &crate::L
 }
 
 pub(super) fn log_runtime_for_config(config: &CoreConfigPlan) -> Arc<crate::LogRuntime> {
-    if config.is_native() {
-        let rt = crate::LogRuntime::new_prepared(config.log());
-        #[cfg(target_os = "linux")]
-        warn_if_brutal_unavailable(config, &rt);
-        rt
-    } else {
-        crate::LogRuntime::disabled()
-    }
+    let rt = crate::LogRuntime::new_prepared(config.log());
+    #[cfg(target_os = "linux")]
+    warn_if_brutal_unavailable(config, &rt);
+    rt
 }

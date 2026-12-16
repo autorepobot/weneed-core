@@ -126,13 +126,15 @@ async fn silent_peer(protocol: &str, end: End) {
         OutboundProtocolPlan::Hysteria2(plan) => {
             let ep = crate::hysteria2::Hysteria2OutboundEndpoint::prepare(
                 plan,
-                platform,
-                None,
-                counters,
-                None,
-                Arc::new(FirstAddress),
-                NativeQuicGeneralPlan::default(),
-                GeneralQuicLimits::default(),
+                crate::quic_endpoint::QuicEndpointPrepareContext {
+                    dial_options: None,
+                    platform,
+                    counters,
+                    resolution_backend: None,
+                    selector: Arc::new(FirstAddress),
+                    general_quic: NativeQuicGeneralPlan::default(),
+                    quic_limits: GeneralQuicLimits::default(),
+                },
             )
             .unwrap();
             check!(ep);
@@ -141,12 +143,15 @@ async fn silent_peer(protocol: &str, end: End) {
         OutboundProtocolPlan::Tuic(plan) => {
             let ep = crate::tuic::TuicOutboundEndpoint::prepare(
                 plan,
-                platform,
-                counters,
-                None,
-                Arc::new(FirstAddress),
-                NativeQuicGeneralPlan::default(),
-                GeneralQuicLimits::default(),
+                crate::quic_endpoint::QuicEndpointPrepareContext {
+                    dial_options: None,
+                    platform,
+                    counters,
+                    resolution_backend: None,
+                    selector: Arc::new(FirstAddress),
+                    general_quic: NativeQuicGeneralPlan::default(),
+                    quic_limits: GeneralQuicLimits::default(),
+                },
             )
             .unwrap();
             check!(ep);

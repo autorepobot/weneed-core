@@ -14,9 +14,7 @@ use crate::{
     ConfiguredDnsResolver, CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork,
 };
 
-use super::plan_prepare::{
-    NativeNoDnsResolver, validate_transports, validate_core_topology,
-};
+use super::plan_prepare::{validate_transports, validate_core_topology};
 use super::plan_raw_and_dispatch::{
     ConfiguredCoreNetworkStarter, InboundlessCorePlanInputs, DeferredConfiguredResolver,
     prepare_inboundless_core_plan,
@@ -831,10 +829,12 @@ where
             target_os = "freebsd"
         )
     ))]
-    fn into_system_tun_inputs(self) -> SystemTunPlanInputs<NativeNoDnsResolver, S> {
+    fn into_system_tun_inputs(
+        self,
+    ) -> SystemTunPlanInputs<super::plan_prepare::NativeNoDnsResolver, S> {
         SystemTunPlanInputs {
             config: self.config,
-            resolver: NativeNoDnsResolver,
+            resolver: super::plan_prepare::NativeNoDnsResolver,
             selector: self.selector,
             platform: self.platform,
             policy: self.policy,

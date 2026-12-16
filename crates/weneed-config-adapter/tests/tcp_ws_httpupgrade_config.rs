@@ -263,7 +263,6 @@ fn ws_native_spec_rules() {
     );
     let plan = parse(&ib).unwrap();
     let ws = plan.inbounds()[0].stream().unwrap().ws().unwrap();
-    assert!(ws.is_native());
     assert_eq!(ws.path(), "/chat?ed=99&mode=1");
     assert_eq!(ws.hosts(), &["ws1.example", "ws2.example:8443"]);
     assert_eq!(ws.early_data_header(), Some("X-Early-Ws"));
@@ -388,7 +387,6 @@ fn httpupgrade_native_spec_rules() {
         None,
     )).unwrap();
     let hu_pipe = ob_pipe.outbounds()[0].stream().unwrap().http_upgrade().unwrap();
-    assert!(hu_pipe.is_native());
     assert!(hu_pipe.early_data().is_none());
     assert_eq!(hu_pipe.pipelined_early_data_max(), 65535);
 

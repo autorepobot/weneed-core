@@ -5,9 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
-use weneed_config_adapter::{
-    AddressPlan, CoreConfigPlan, OutboundHandlerPlan, OutboundProtocolPlan,
-};
+use weneed_config_adapter::CoreConfigPlan;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{AddressSelector, Resolver};
 
@@ -23,7 +21,6 @@ use crate::socks_raw_async_session::RawUploadReady;
 use crate::tcp_dispatcher::DispatcherCounters;
 use crate::vless_raw_native::VlessRawPrepareError;
 use crate::vless_raw_state::{RawCounters, RawRegistry};
-use crate::vmess_raw_native::VmessRawPrepareError;
 use crate::ws_resolution::WsPhysicalResolution;
 use crate::{
     CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork,
@@ -35,31 +32,6 @@ pub(super) type OutboundPolicyMeta = (Option<Box<str>>, Option<u64>, Option<u64>
 
 pub(super) const MAX_NATIVE_OUTBOUNDS: usize = 65535;
 
-pub(super) fn raw_physical_target(
-    outbound: &OutboundHandlerPlan,
-) -> Option<(&AddressPlan, u16, Option<weneed_routing_core::DnsResolverId>)> {
-    match outbound.protocol() {
-        OutboundProtocolPlan::Vless(vless) => {
-            Some((vless.address(), vless.port(), vless.physical_resolver()))
-        }
-        OutboundProtocolPlan::Trojan(trojan) => trojan
-            .native()
-            .and_then(|native| {
-                native
-                    .tcp_endpoint()
-                    .map(|(addr, port)| (addr, port, native.physical_resolver()))
-            }),
-        OutboundProtocolPlan::Vmess(vmess) => vmess
-            .native()
-            .filter(|native| !native.is_unix())
-            .map(|native| (native.address(), native.port(), native.physical_resolver())),
-        OutboundProtocolPlan::Shadowsocks(ss) => ss
-            .tcp_endpoint()
-            .map(|(addr, port)| (addr, port, ss.physical_resolver())),
-        _ => None,
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoreNativeRawSocksPrepareError {
     Unsupported(&'static str),
@@ -70,7 +42,6 @@ pub enum CoreNativeRawSocksPrepareError {
     InboundTls(crate::RawTlsConfigError),
     Dispatcher(TcpDispatcherBuildError),
     Endpoint(VlessRawPrepareError),
-    VmessEndpoint(VmessRawPrepareError),
 }
 impl fmt::Display for CoreNativeRawSocksPrepareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -80,8 +51,8 @@ impl fmt::Display for CoreNativeRawSocksPrepareError {
 impl std::error::Error for CoreNativeRawSocksPrepareError {}
 
 pub(crate) struct RawDispatchBundle {
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    pub(crate) quic_owner: tokio::sync::watch::Sender<Option<tokio::runtime::Handle>>,
+    /// Published by the primary I/O owner. A co-hosted inbound only borrows it.
+    pub(crate) io_owner: tokio::sync::watch::Sender<Option<tokio::runtime::Handle>>,
     #[cfg(feature = "tun-tcp")]
     pub(crate) udp: Option<Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>>,
     #[cfg(feature = "tun-tcp")]
@@ -162,8 +133,7 @@ impl RawDispatchBundle {
     #[cfg(feature = "tun-tcp")]
     pub(crate) fn clone_for_cohosted_inbounds(&self) -> Self {
         Self {
-            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-            quic_owner: self.quic_owner.clone(),
+            io_owner: self.io_owner.clone(),
             udp: self.udp.clone(),
             streams: self.streams.clone(),
             dispatcher: Arc::clone(&self.dispatcher),
@@ -222,6 +192,7 @@ impl RawDispatchBundle {
 
 pub(super) struct ResolutionContext {
     pub(super) backend: Option<ServerResolutionBackend>,
+    #[cfg(feature = "tun-tcp")]
     pub(super) packet_frontend: bool,
 }
 
@@ -247,6 +218,7 @@ where
         client,
         ResolutionContext {
             backend: resolution_backend,
+            #[cfg(feature = "tun-tcp")]
             packet_frontend: false,
         },
     )
@@ -282,6 +254,11 @@ where
     )
 }
 
+
+#[cfg(all(test, feature = "tun-tcp"))]
+tokio::task_local! {
+    pub(crate) static REJECT_DELAYS: tokio::sync::mpsc::UnboundedSender<std::time::Duration>;
+}
 
 mod prepare;
 mod dispatcher;

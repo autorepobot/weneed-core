@@ -33,6 +33,7 @@ pub use lazy::WsClientIo;
 pub use observation::{
     WsClosureFailure, WsFailureOperation, WsLocalCloseObservation, WsPeerCloseObservation,
 };
+pub(crate) use shared::WsPeerClose;
 pub use shared::WsCloseBudget;
 pub use shared::{SharedWsIo, WsMaintenance, WsMaintenanceIo, shared_with_maintenance};
 
@@ -1054,8 +1055,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsStream<IO> {
             self.observe_failure(WsFailureOperation::Deadline, &error);
             return Poll::Ready(Err(error));
         }
+        let mut delivered = false;
         for _ in 0..POLL_STEPS {
             if self.close_flags.received {
+                if delivered {
+                    return Poll::Ready(Ok(()));
+                }
                 if let Some(error) = self.fatal_error() {
                     return Poll::Ready(Err(error));
                 }
@@ -1080,7 +1085,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsStream<IO> {
                     .unwrap_or_else(|| handshake::invalid("WS parser failed"))));
             }
             let wire_slice = self.wire.get(self.wire_position..).unwrap_or_default();
-            let result = self.parser.step(wire_slice, output);
+            // A protocol can stop reading at its own EOF. Observe adjacent
+            // buffered control frames before it decides whether to send more
+            // data. Never consume a second payload or poll the carrier for it.
+            let result = if delivered {
+                if !self.parser.buffered_control(wire_slice) {
+                    return Poll::Ready(Ok(()));
+                }
+                self.parser.step(wire_slice, &mut ReadBuf::new(&mut []))
+            } else {
+                self.parser.step(wire_slice, output)
+            };
             let (count, event) = match result {
                 Ok(step) => step,
                 Err(error) => {
@@ -1099,8 +1114,22 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsStream<IO> {
                 self.wire_position = 0;
             }
             match event {
-                ReadEvent::Data if output.filled().len() > initial => return Poll::Ready(Ok(())),
-                ReadEvent::Data | ReadEvent::Progress => {}
+                ReadEvent::Data => {
+                    // A shutdown read must stash its payload before accepting
+                    // the acknowledgement. A saved carrier error also takes
+                    // precedence over a Close in the same physical read.
+                    if self.wire.is_empty()
+                        || self.close_flags.requested
+                        || self.read_io_terminal.is_some()
+                    {
+                        return Poll::Ready(Ok(()));
+                    }
+                    delivered = true;
+                }
+                ReadEvent::Progress => {}
+                ReadEvent::NeedApplicationSpace | ReadEvent::NeedInput if delivered => {
+                    return Poll::Ready(Ok(()));
+                }
                 ReadEvent::NeedApplicationSpace => return Poll::Pending,
                 ReadEvent::Ping(payload) => {
                     if !self.close_flags.received
@@ -1174,8 +1203,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsStream<IO> {
                 }
             }
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
+        if delivered {
+            Poll::Ready(Ok(()))
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
     }
 
     fn poll_protocol_carrier_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

@@ -7,7 +7,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
-use weneed_config_adapter::{InboundAccessControl, ProxyProtocolKind, SocksAuthPlan};
+#[cfg(feature = "transport-xhttp-h3")]
+use weneed_config_adapter::InboundAccessControl;
+use weneed_config_adapter::{ProxyProtocolKind, SocksAuthPlan};
 use weneed_reality_server_flight::CancellationToken;
 
 use crate::native_frontend_owner::NativeFrontendTaskOwner;
@@ -142,9 +144,8 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                 })
                 .build()?,
         );
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
         if !prepared.cohosted_bundle {
-            prepared.bundle.quic_owner.send_replace(Some(runtime.handle().clone()));
+            prepared.bundle.io_owner.send_replace(Some(runtime.handle().clone()));
         }
         #[cfg(test)]
         startup_fault(&prepared, RawCoreTestFault::AfterRuntime);
@@ -183,12 +184,8 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
         let udp_inbounds: Vec<()> = Vec::new();
         #[cfg(feature = "transport-hysteria2")]
         let mut hy2_inbounds = std::mem::take(&mut prepared.hy2_inbounds);
-        #[cfg(not(feature = "transport-hysteria2"))]
-        let hy2_inbounds: Vec<()> = Vec::new();
         #[cfg(feature = "transport-tuic")]
         let mut tuic_inbounds = std::mem::take(&mut prepared.tuic_inbounds);
-        #[cfg(not(feature = "transport-tuic"))]
-        let _tuic_inbounds: Vec<()> = Vec::new();
         let mut trojan_udp_inbounds = std::mem::take(&mut prepared.trojan_udp_inbounds);
         let mut shadowsocks_udp_inbounds = std::mem::take(&mut prepared.shadowsocks_udp_inbounds);
         for hs_group in std::mem::take(&mut prepared.host_selection_groups) {
@@ -348,7 +345,10 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                             _ => {}
                         }
                     }
-                    _ => {}
+                    #[cfg(feature = "transport-hysteria2")]
+                    (HostSelectionTargetKind::Hy2, weneed_routing_core::Network::Tcp) => {}
+                    #[cfg(feature = "transport-tuic")]
+                    (HostSelectionTargetKind::Tuic, weneed_routing_core::Network::Tcp) => {}
                 }
             }
         }
@@ -1111,6 +1111,7 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                 else {
                     return Err(io::Error::other("Trojan UDP listener slot mismatch"));
                 };
+                #[cfg(any(feature = "transport-quic", feature = "transport-mkcp"))]
                 let slot_svcs = crate::inbound_detour::services_for_inbound_slot(
                     &services,
                     entry.index,
@@ -1130,12 +1131,11 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                             })?;
                         let st = trojan_streams.clone();
                         let acl = entry.access_control;
-                        let is_native = config.is_native();
                         let p_tok = parent.clone();
                         let s_tok = stop.clone();
                         trojan_udp_tasks.spawn(async move {
                             let _ = crate::trojan_inbound::run_trojan_quic_listener(
-                                std_u, acl, prep, svcs, lb, st, is_native, p_tok, s_tok,
+                                std_u, acl, prep, svcs, lb, st, true, p_tok, s_tok,
                             )
                             .await;
                         });
@@ -1246,12 +1246,11 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                             })?;
                         let st = trojan_streams.clone();
                         let acl = entry.access_control;
-                        let is_native = config.is_native();
                         let p_tok = parent.clone();
                         let s_tok = stop.clone();
                         trojan_udp_tasks.spawn(async move {
                             let _ = crate::shadowsocks_inbound::run_shadowsocks_quic_listener(
-                                std_u, acl, prep, svcs, lb, st, is_native, p_tok, s_tok,
+                                std_u, acl, prep, svcs, lb, st, true, p_tok, s_tok,
                             )
                             .await;
                         });
@@ -1580,13 +1579,12 @@ pub(super) fn run_owner(args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
                     obs.update(|s| s.listener_alive = false);
                 })
             };
-            let single_socks_bypass_allowed = !config.is_native()
-                || config.inbounds().first().is_some_and(|ib| {
-                    !ib.socket_options().accept_proxy_protocol
-                        && ib.additional_tcp_listeners().is_empty()
-                        && ib.host_selections().is_empty()
-                        && ib.detour().is_none()
-                });
+            let single_socks_bypass_allowed = config.inbounds().first().is_some_and(|ib| {
+                !ib.socket_options().accept_proxy_protocol
+                    && ib.additional_tcp_listeners().is_empty()
+                    && ib.host_selections().is_empty()
+                    && ib.detour().is_none()
+            });
             let drain_bridge = {
                 let drain_parent = parent.clone();
                 let drain_stop = stop.clone();

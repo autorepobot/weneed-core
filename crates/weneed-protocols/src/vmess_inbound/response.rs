@@ -1,0 +1,292 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Response framing and termination for a single authenticated `VMess` stream.
+
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+
+use tokio::io::AsyncWrite;
+use weneed_vmess_wire::BodyEncoder;
+#[cfg(feature = "tun-tcp")]
+use weneed_vmess_wire::VmessError;
+
+#[derive(Clone)]
+pub(crate) enum ResponseEnd {
+    Stream,
+    #[cfg(feature = "transport-ws")]
+    WebSocket(crate::ws_transport::WsPeerClose<Box<dyn crate::hooks::BoxedAsyncIo>>),
+}
+
+impl ResponseEnd {
+    #[cfg(feature = "tun-tcp")]
+    pub(super) const fn whole_close(&self) -> bool {
+        match self {
+            Self::Stream => false,
+            #[cfg(feature = "transport-ws")]
+            Self::WebSocket(_) => true,
+        }
+    }
+
+    fn accepts_terminal(&self) -> bool {
+        match self {
+            Self::Stream => true,
+            #[cfg(feature = "transport-ws")]
+            Self::WebSocket(peer) => !peer.received(),
+        }
+    }
+}
+
+/// Resumable `VMess` server response writer sending the 38-byte AEAD header once on first write or shutdown.
+pub(super) struct VmessServerWriteHalf<W> {
+    inner: W,
+    encoder: BodyEncoder,
+    response_end: ResponseEnd,
+    pending: Vec<u8>,
+    pending_offset: usize,
+    committed_input_len: Option<usize>,
+    needs_inner_flush: bool,
+}
+
+impl<W: AsyncWrite + Unpin> VmessServerWriteHalf<W> {
+    pub(super) fn new(
+        inner: W,
+        encoder: BodyEncoder,
+        response_header: Vec<u8>,
+        response_end: ResponseEnd,
+    ) -> Self {
+        Self {
+            inner,
+            encoder,
+            response_end,
+            pending: response_header,
+            pending_offset: 0,
+            committed_input_len: None,
+            needs_inner_flush: false,
+        }
+    }
+
+    fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.pending_offset < self.pending.len() {
+            let Some(remaining) = self.pending.get(self.pending_offset..) else {
+                break;
+            };
+            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, remaining))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+            }
+            self.pending_offset += n;
+            self.needs_inner_flush = true;
+        }
+        if !self.pending.is_empty() {
+            self.pending.clear();
+            self.pending_offset = 0;
+        }
+        if self.needs_inner_flush {
+            ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+            self.needs_inner_flush = false;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    #[cfg(feature = "tun-tcp")]
+    pub(super) async fn flush_pending(&mut self) -> io::Result<()> {
+        std::future::poll_fn(|cx| self.poll_flush_pending(cx)).await
+    }
+
+    #[cfg(feature = "tun-tcp")]
+    pub(super) async fn write_packet(&mut self, pkt: &[u8]) -> io::Result<()> {
+        self.flush_pending().await?;
+        match self.encoder.encode_packet(pkt) {
+            Ok(encoded) => {
+                // Retain the encoded frame and its accepted offset across suspension.
+                self.pending = encoded;
+                self.flush_pending().await?;
+                self.pending = Vec::new();
+                Ok(())
+            }
+            Err(VmessError::PacketTooLarge { .. }) => Ok(()),
+            Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for VmessServerWriteHalf<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if let Some(committed) = self.committed_input_len {
+            ready!(self.poll_flush_pending(cx))?;
+            self.committed_input_len = None;
+            return Poll::Ready(Ok(committed));
+        }
+        if self.pending_offset > 0 || self.needs_inner_flush {
+            ready!(self.poll_flush_pending(cx))?;
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let take = buf.len().min(16 * 1024);
+        let chunk = buf
+            .get(..take)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid write slice"))?;
+        let encoded = self
+            .encoder
+            .encode_stream(chunk)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.pending.extend_from_slice(&encoded);
+        self.committed_input_len = Some(take);
+        ready!(self.poll_flush_pending(cx))?;
+        self.committed_input_len = None;
+        Poll::Ready(Ok(take))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_flush_pending(cx))?;
+        self.committed_input_len = None;
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_flush_pending(cx))?;
+        self.committed_input_len = None;
+        // The response header and any accepted payload must drain first.
+        // A received Close prevents admission of a new terminal frame only.
+        if !self.encoder.is_terminated() && self.response_end.accepts_terminal() {
+            let eof = self
+                .encoder
+                .finish()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if !eof.is_empty() {
+                self.pending = eof;
+                self.pending_offset = 0;
+            }
+        }
+        ready!(self.poll_flush_pending(cx))?;
+        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(all(test, feature = "tun-tcp"))]
+mod tests {
+    use super::*;
+    use crate::vmess_inbound::datagram::DatagramControl;
+    use crate::{SocksSessionError, TcpDispatchError};
+    use std::future::{Future as _, poll_fn};
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncReadExt as _;
+    use weneed_reality_server_flight::CancellationToken;
+    use weneed_vmess_wire::{BodyOptions, Command, ParsedServerRequest, Security, ServerSession};
+
+    fn request() -> ParsedServerRequest {
+        let opts = BodyOptions {
+            global_padding: false,
+            ..BodyOptions::default()
+        };
+        ParsedServerRequest {
+            request_key: [0x31; 16],
+            request_iv: [0x43; 16],
+            response_header_v: 0x42,
+            wire_option: opts.to_wire_option(),
+            security: Security::Aes128Gcm,
+            command: Command::Udp,
+            destination: None,
+            body_options: opts,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_header_or_revoked_session_cannot_write_more_bytes() {
+        for partially_sent in [false, true] {
+            let (header, _, encoder) =
+                ServerSession::into_parts(&request()).expect("valid response");
+            let capacity = if partially_sent { 3 } else { header.len() };
+            let (io, mut peer) = tokio::io::duplex(capacity);
+            let mut writer =
+                VmessServerWriteHalf::new(io, encoder, header.clone(), ResponseEnd::Stream);
+            let token = CancellationToken::new();
+            let account = CancellationToken::new();
+            let guard = DatagramControl::new(&token, &account, &token, None);
+            if partially_sent {
+                let mut send = Box::pin(
+                    guard.send_header(&mut writer, Instant::now() + Duration::from_secs(60)),
+                );
+                poll_fn(|cx| {
+                    assert!(send.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                account.cancel();
+                assert!(!send.await.expect("account revocation"));
+                assert!(
+                    !guard
+                        .finish(&mut writer, None)
+                        .await
+                        .expect("abort pending header")
+                );
+            } else {
+                assert!(matches!(
+                    guard.send_header(&mut writer, Instant::now()).await,
+                    Err(SocksSessionError::Dispatch(
+                        TcpDispatchError::DeadlineExceeded
+                    ))
+                ));
+            }
+            drop(writer);
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire)
+                .await
+                .expect("released transport");
+            assert_eq!(wire, &header[..if partially_sent { 3 } else { 0 }]);
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_datagram_write_keeps_only_the_unsent_suffix() {
+        let request = request();
+        for in_payload in [false, true] {
+            let (header, _, encoder) =
+                ServerSession::into_parts(&request).expect("response writer");
+            let (mut expected, _, mut reference) =
+                ServerSession::into_parts(&request).expect("reference response");
+            let capacity = if in_payload { header.len() + 3 } else { 3 };
+            let (io, mut peer) = tokio::io::duplex(capacity);
+            let mut writer = VmessServerWriteHalf::new(io, encoder, header, ResponseEnd::Stream);
+            // Force a partial header or packet write, then drop the pending operation.
+            let mut first = Box::pin(writer.write_packet(b"first"));
+            poll_fn(|cx| {
+                assert!(first.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(first);
+            if in_payload {
+                expected.extend(reference.encode_packet(b"first").expect("first frame"));
+            }
+            expected.extend(reference.encode_packet(b"second").expect("second frame"));
+            let mut received = Vec::new();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let write = async move {
+                    writer.write_packet(b"second").await.expect("resume writer");
+                    drop(writer);
+                };
+                let read = async {
+                    peer.read_to_end(&mut received)
+                        .await
+                        .expect("read response");
+                };
+                tokio::join!(write, read);
+            })
+            .await
+            .expect("drain response");
+            assert_eq!(
+                received, expected,
+                "wrong wire suffix, in_payload={in_payload}"
+            );
+        }
+    }
+}

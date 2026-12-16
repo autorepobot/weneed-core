@@ -6,8 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use weneed_config_adapter::{
-    NativeMultiplexProtocol, NativeOutboundMultiplexPlan, NativeVmessOutboundPlan, VlessFlow,
-    VlessUdpEncoding,
+    NativeMultiplexProtocol, NativeOutboundMultiplexPlan, VlessFlow, VlessUdpEncoding,
+    VlessXudpMuxPlan,
 };
 use weneed_reality_server_flight::CancellationToken;
 
@@ -22,186 +22,71 @@ use crate::vless_raw_state::{
 };
 
 use super::helpers::send_header;
+use super::prepare::NativeEndpointProto;
 use super::types::{
     NativeShadowsocksOutboundState, NativeTrojanOutboundState, PhysicalServer, RawEndpoint,
     RawProtocolRuntime,
 };
 
+fn xudp_pool_plan(settings: Option<&VlessXudpMuxPlan>) -> NativeOutboundMultiplexPlan {
+    let active = settings.filter(|x| x.enabled);
+    let streams = active.map_or(1, |x| x.max_sessions_per_connection);
+    NativeOutboundMultiplexPlan {
+        enabled: true,
+        protocol: NativeMultiplexProtocol::MuxCool,
+        max_connections: active.map_or(0, |x| x.max_connections),
+        scale_up_streams: streams,
+        max_streams_per_connection: streams,
+        padding: false,
+        only_tcp: false,
+        brutal: None,
+    }
+}
+
 impl RawEndpoint {
-    pub fn init_trojan_mux_pool(
+    pub(super) fn initialize_multiplexing(
         &mut self,
-        trojan: &weneed_config_adapter::NativeTrojanOutboundPlan,
-    ) -> Option<Arc<crate::outbound_mux_pool::OutboundMuxPool>> {
-        self.mux_pool = trojan
-            .multiplex()
-            .filter(|m| m.enabled)
-            .copied()
-            .map(|plan| self.init_mux_pool_parts(plan, None));
-        self.xudp_mux_pool = if trojan.flow() == VlessFlow::Vision && trojan.udp_relay() {
-            let xudp_plan = match trojan.xudp_mux() {
-                Some(xm) if xm.enabled => NativeOutboundMultiplexPlan {
-                    enabled: true,
-                    protocol: NativeMultiplexProtocol::MuxCool,
-                    max_connections: xm.max_connections,
-                    scale_up_streams: xm.max_sessions_per_connection,
-                    max_streams_per_connection: xm.max_sessions_per_connection,
-                    padding: false,
-                    only_tcp: false,
-                    brutal: None,
-                },
-                _ => NativeOutboundMultiplexPlan {
-                    enabled: true,
-                    protocol: NativeMultiplexProtocol::MuxCool,
-                    max_connections: 0,
-                    scale_up_streams: 1,
-                    max_streams_per_connection: 1,
-                    padding: false,
-                    only_tcp: false,
-                    brutal: None,
-                },
-            };
-            let mut carrier = self.clone();
-            carrier.mux_pool = None;
-            carrier.xudp_mux_pool = None;
-            Some(crate::hooks::create_outbound_mux_pool(
-                xudp_plan,
+        protocol: NativeEndpointProto<'_>,
+        runtime_owned: bool,
+    ) {
+        let (multiplex, encoding, xudp) = match protocol {
+            NativeEndpointProto::Vless(p) => (
+                p.multiplex(),
+                Some(p.udp_encoding()),
+                (runtime_owned && p.udp_relay() && p.udp_encoding() == VlessUdpEncoding::Xudp)
+                    .then(|| xudp_pool_plan(p.xudp_mux())),
+            ),
+            NativeEndpointProto::Vmess(p) => (
+                p.multiplex(),
+                Some(p.udp_encoding()),
+                (p.udp_relay() && p.udp_encoding() == VlessUdpEncoding::Xudp)
+                    .then(|| xudp_pool_plan(p.xudp_mux())),
+            ),
+            NativeEndpointProto::Trojan(p) => (
+                p.multiplex(),
+                None,
+                (p.flow() == VlessFlow::Vision && p.udp_relay())
+                    .then(|| xudp_pool_plan(p.xudp_mux())),
+            ),
+            NativeEndpointProto::Shadowsocks(p) => (p.multiplex(), None, None),
+        };
+        let main = multiplex.filter(|plan| plan.enabled).copied();
+        let needs_xudp = matches!(protocol, NativeEndpointProto::Trojan(_))
+            || main.is_none_or(|plan| plan.only_tcp);
+        // Both factories must capture a bare carrier. Construct the pools before
+        // attaching either one so the two pools cannot retain one another.
+        let main_pool = main.map(|plan| {
+            crate::hooks::create_outbound_mux_pool(plan, encoding, self.clone())
+        });
+        let xudp_pool = xudp.filter(|_| needs_xudp).map(|plan| {
+            crate::hooks::create_outbound_mux_pool(
+                plan,
                 Some(VlessUdpEncoding::Xudp),
-                carrier,
-            ))
-        } else {
-            None
-        };
-        self.mux_pool.clone()
-    }
-
-    pub fn init_shadowsocks_mux_pool(
-        &mut self,
-        ss: &weneed_config_adapter::NativeShadowsocksOutboundPlan,
-    ) -> Option<Arc<crate::outbound_mux_pool::OutboundMuxPool>> {
-        let Some(plan) = ss.multiplex().filter(|m| m.enabled).copied() else {
-            self.mux_pool = None;
-            return None;
-        };
-        Some(self.init_mux_pool_parts(plan, None))
-    }
-
-    pub fn init_mux_pool(
-        &mut self,
-        vless: &weneed_config_adapter::VlessOutboundPlan,
-    ) -> Option<Arc<crate::outbound_mux_pool::OutboundMuxPool>> {
-        self.mux_pool = vless
-            .multiplex()
-            .filter(|m| m.enabled)
-            .copied()
-            .map(|plan| self.init_mux_pool_parts(plan, Some(vless.udp_encoding())));
-        self.xudp_mux_pool = if vless.udp_relay()
-            && vless.udp_encoding() == VlessUdpEncoding::Xudp
-            && !vless
-                .multiplex()
-                .is_some_and(|m| m.enabled && !m.only_tcp)
-        {
-            let xudp_plan = match vless.xudp_mux() {
-                Some(xm) if xm.enabled => NativeOutboundMultiplexPlan {
-                    enabled: true,
-                    protocol: NativeMultiplexProtocol::MuxCool,
-                    max_connections: xm.max_connections,
-                    scale_up_streams: xm.max_sessions_per_connection,
-                    max_streams_per_connection: xm.max_sessions_per_connection,
-                    padding: false,
-                    only_tcp: false,
-                    brutal: None,
-                },
-                _ => NativeOutboundMultiplexPlan {
-                    enabled: true,
-                    protocol: NativeMultiplexProtocol::MuxCool,
-                    max_connections: 0,
-                    scale_up_streams: 1,
-                    max_streams_per_connection: 1,
-                    padding: false,
-                    only_tcp: false,
-                    brutal: None,
-                },
-            };
-            let mut carrier = self.clone();
-            carrier.mux_pool = None;
-            carrier.xudp_mux_pool = None;
-            Some(crate::hooks::create_outbound_mux_pool(
-                xudp_plan,
-                Some(VlessUdpEncoding::Xudp),
-                carrier,
-            ))
-        } else {
-            None
-        };
-        self.mux_pool.clone()
-    }
-
-    pub fn init_mux_pool_vmess(
-        &mut self,
-        vmess: &NativeVmessOutboundPlan,
-    ) -> Option<Arc<crate::outbound_mux_pool::OutboundMuxPool>> {
-        self.mux_pool = vmess
-            .multiplex()
-            .filter(|m| m.enabled)
-            .copied()
-            .map(|plan| self.init_mux_pool_parts(plan, Some(vmess.udp_encoding())));
-        self.xudp_mux_pool = if vmess.udp_relay()
-            && vmess.udp_encoding() == VlessUdpEncoding::Xudp
-            && !vmess
-                .multiplex()
-                .is_some_and(|m| m.enabled && !m.only_tcp)
-        {
-            let xudp_plan = match vmess.xudp_mux() {
-                Some(xm) if xm.enabled => NativeOutboundMultiplexPlan {
-                    enabled: true,
-                    protocol: NativeMultiplexProtocol::MuxCool,
-                    max_connections: xm.max_connections,
-                    scale_up_streams: xm.max_sessions_per_connection,
-                    max_streams_per_connection: xm.max_sessions_per_connection,
-                    padding: false,
-                    only_tcp: false,
-                    brutal: None,
-                },
-                _ => NativeOutboundMultiplexPlan {
-                    enabled: true,
-                    protocol: NativeMultiplexProtocol::MuxCool,
-                    max_connections: 0,
-                    scale_up_streams: 1,
-                    max_streams_per_connection: 1,
-                    padding: false,
-                    only_tcp: false,
-                    brutal: None,
-                },
-            };
-            let mut carrier = self.clone();
-            carrier.mux_pool = None;
-            carrier.xudp_mux_pool = None;
-            Some(crate::hooks::create_outbound_mux_pool(
-                xudp_plan,
-                Some(VlessUdpEncoding::Xudp),
-                carrier,
-            ))
-        } else {
-            None
-        };
-        self.mux_pool.clone()
-    }
-
-    pub(super) fn init_mux_pool_parts(
-        &mut self,
-        plan: NativeOutboundMultiplexPlan,
-        udp_encoding: Option<VlessUdpEncoding>,
-    ) -> Arc<crate::outbound_mux_pool::OutboundMuxPool> {
-        let mut carrier = self.clone();
-        carrier.mux_pool = None;
-        carrier.xudp_mux_pool = None;
-        let pool = crate::hooks::create_outbound_mux_pool(
-            plan,
-            udp_encoding,
-            carrier,
-        );
-        self.mux_pool = Some(Arc::clone(&pool));
-        pool
+                self.clone(),
+            )
+        });
+        self.mux_pool = main_pool;
+        self.xudp_mux_pool = xudp_pool;
     }
 
     #[must_use]
@@ -260,6 +145,7 @@ impl RawEndpoint {
         }
     }
 
+    #[must_use]
     pub(super) fn allows_tcp_relay(&self) -> bool {
         match &self.protocol {
             RawProtocolRuntime::Vless(vless) => vless.tcp_relay(),
@@ -267,11 +153,6 @@ impl RawEndpoint {
             RawProtocolRuntime::Vmess(carrier) => carrier.tcp_relay,
             RawProtocolRuntime::Shadowsocks(ss) => ss.plan.tcp_relay(),
         }
-    }
-
-    #[must_use]
-    pub const fn vless_disallows_tcp(&self) -> bool {
-        matches!(&self.protocol, RawProtocolRuntime::Vless(vless) if !vless.tcp_relay())
     }
 
     pub(super) fn now_unix_secs(&self) -> Option<i64> {

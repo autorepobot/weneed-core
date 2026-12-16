@@ -44,7 +44,6 @@ pub struct GrpcPlan {
     permit_without_stream: bool,
     initial_windows_size: u32,
     user_agent: String,
-    is_native: bool,
     pool: Option<GrpcPoolPlan>,
     effective_max_streams_per_connection: u32,
     effective_max_outbound_connections: u32,
@@ -136,12 +135,6 @@ impl GrpcPlan {
         &self.user_agent
     }
 
-    /// Whether this plan originated from native JSON configuration.
-    #[must_use]
-    pub const fn is_native(&self) -> bool {
-        self.is_native
-    }
-
     /// Optional native gRPC multi-connection pool configuration.
     #[must_use]
     pub const fn pool(&self) -> Option<GrpcPoolPlan> {
@@ -206,7 +199,6 @@ impl GrpcPlan {
                 permit_without_stream: false,
                 initial_windows_size: 0,
                 user_agent: String::new(),
-                is_native: true,
                 pool: None,
                 effective_max_streams_per_connection: 0,
                 effective_max_outbound_connections: 1,
@@ -307,7 +299,6 @@ impl GrpcPlan {
             permit_without_stream,
             initial_windows_size,
             user_agent,
-            is_native: true,
             pool,
             effective_max_streams_per_connection: eff_spc,
             effective_max_outbound_connections: eff_conns,

@@ -632,7 +632,7 @@ impl ConfiguredCoreNetworkStarter {
             policy.listener(),
             plan.query_timeout(),
             config.quic(),
-            config.is_native().then_some(config.connection_policy()),
+            Some(config.connection_policy()),
         )?;
         #[cfg(target_os = "linux")]
         let dns_ingress = {

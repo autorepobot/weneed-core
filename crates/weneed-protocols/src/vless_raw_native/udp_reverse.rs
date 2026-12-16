@@ -46,14 +46,15 @@ impl RawEndpoint {
         expected_scope: Option<crate::ResolverScope>,
     ) -> Result<VmessUdpIoReady, VlessRawFailure> {
         let target = target.clone();
+        let err_facts = Arc::new(RawSessionFacts::new());
+        let facts = Arc::clone(&err_facts);
         Box::pin(async move {
             let RawProtocolRuntime::Vmess(carrier) = &self.protocol else {
                 return Err(VlessRawFailure::new(Phase::RequestHeader, Kind::Internal));
             };
             if !carrier.udp_relay {
-                return Err(VlessRawFailure::new(Phase::RequestHeader, Kind::MalformedVmess));
+                return Err(VlessRawFailure::new(Phase::Connect, Kind::RelayDisabled));
             }
-            let facts = Arc::new(RawSessionFacts::new());
             let _attempt = LiveGuard::new(&self.counters.attempts);
             facts.update(|s| {
                 s.security = Some(self.security);
@@ -116,6 +117,7 @@ impl RawEndpoint {
             Ok(ready)
         })
         .await
+        .map_err(|failure| self.record_failure(&err_facts, failure))
     }
 
     /// Opens a VLESS `Command::Udp` session across the unified raw transport stack.
@@ -135,9 +137,10 @@ impl RawEndpoint {
         expected_scope: Option<crate::ResolverScope>,
     ) -> Result<VlessUdpIoReady, VlessRawFailure> {
         let wire = target.clone();
+        let err_facts = Arc::new(RawSessionFacts::new());
+        let facts = Arc::clone(&err_facts);
         Box::pin(async move {
         let _attempt = LiveGuard::new(&self.counters.attempts);
-        let facts = Arc::new(RawSessionFacts::new());
         facts.update(|s| {
             s.security = Some(self.security);
             s.body_mode = Some(match self.body {
@@ -354,6 +357,7 @@ impl RawEndpoint {
         Ok(out)
         })
         .await
+        .map_err(|failure| self.record_failure(&err_facts, failure))
     }
 
     /// Opens a VLESS `Command::Reverse` bridge carrier stream.

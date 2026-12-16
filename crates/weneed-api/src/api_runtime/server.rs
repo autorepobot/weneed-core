@@ -20,7 +20,7 @@ use super::bridge::{ApiBackendHandles, ApiControlBridge};
 use super::listener_io::{bind_api_tcp_listener, run_listener_loop};
 use super::ui_bundle::UiBundleManager;
 use super::{
-    API_SHUTDOWN_DRAIN, ApiEndpointState, ApiPrepareError, ApiStartError, AuthFingerprint,
+    ApiEndpointState, ApiPrepareError, ApiStartError, AuthFingerprint,
     ClientAuthPolicy, EndpointTransportFlags,
     PhysicalEndpointKey, StagedListener, WsTicketStore,
 };
@@ -257,11 +257,7 @@ impl PreparedApiServer {
         bridge: Arc<ApiControlBridge>,
     ) -> Result<Self, ApiPrepareError> {
         let plan = config.api().clone();
-        let shutdown_drain = if config.is_native() {
-            Duration::from_secs(config.lifecycle().shutdown_drain_secs)
-        } else {
-            API_SHUTDOWN_DRAIN
-        };
+        let shutdown_drain = Duration::from_secs(config.lifecycle().shutdown_drain_secs);
         if !plan.enabled {
             return Ok(Self {
                 plan,

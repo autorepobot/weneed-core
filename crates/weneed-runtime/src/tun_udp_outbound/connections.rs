@@ -16,14 +16,11 @@ use weneed_protocols::udp_hooks::{
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, DomainName, EgressFilter, Host, Network};
-use weneed_vless_session::{OutboundRequestSent, OutboundSession};
 use weneed_vmess_wire::{BodyEncoder, ClientResponse};
 use weneed_vmess_wire::{decode_packet_addr, encode_packet_addr};
 
 use super::io_codecs::VlessNativeUdpReader;
-use super::io_codecs::{
-    GatedRawIo, RawReader, RuntimeUdpReader, RuntimeUdpWriter, VmessReader, VmessWriter,
-};
+use super::io_codecs::{RuntimeUdpReader, RuntimeUdpWriter, VmessReader, VmessWriter};
 use crate::PathLease;
 use crate::TcpDispatchError;
 use crate::native_socks_transport::NativeFuture;
@@ -196,6 +193,28 @@ impl PacketAddrResolver {
     }
 }
 
+/// The stream and its authenticated framing state share one allocation until split.
+pub(crate) struct VmessUdpSession {
+    pub(super) io: crate::vless_raw_io::OwnedRawIo,
+    pub(super) encoder: BodyEncoder,
+    pub(super) response: ClientResponse,
+}
+
+impl VmessUdpSession {
+    fn split(
+        self,
+    ) -> (
+        VmessReader<tokio::io::ReadHalf<crate::vless_raw_io::OwnedRawIo>>,
+        VmessWriter<tokio::io::WriteHalf<crate::vless_raw_io::OwnedRawIo>>,
+    ) {
+        let (read, write) = tokio::io::split(self.io);
+        (
+            VmessReader::new(read, self.response),
+            VmessWriter::new(write, self.encoder),
+        )
+    }
+}
+
 pub(crate) enum RuntimeUdpConnection {
     #[cfg(test)]
     Direct(Arc<LeasedUdpSocket>),
@@ -205,15 +224,6 @@ pub(crate) enum RuntimeUdpConnection {
         egress_filter: Option<Arc<EgressFilter>>,
         active_tun_subnets: crate::tcp_outbound::raw::ActiveTunSubnets,
         netns: Option<Box<str>>,
-    },
-    Raw {
-        io: Box<GatedRawIo>,
-        response: OutboundSession<OutboundRequestSent>,
-    },
-    Trojan {
-        io: Box<GatedRawIo>,
-        authentication: crate::trojan_protocol::PasswordHash,
-        association: crate::trojan_protocol::Destination,
     },
     NativeTrojan {
         io: Box<crate::vless_raw_io::OwnedRawIo>,
@@ -229,25 +239,18 @@ pub(crate) enum RuntimeUdpConnection {
         log_runtime: Arc<crate::LogRuntime>,
     },
     Shadowsocks {
-        reader: crate::shadowsocks_outbound::ShadowsocksUdpReader,
-        writer: crate::shadowsocks_outbound::ShadowsocksUdpWriter,
+        reader: Box<crate::shadowsocks_outbound::ShadowsocksUdpReader>,
+        writer: Box<crate::shadowsocks_outbound::ShadowsocksUdpWriter>,
         lease: Option<PathLease>,
         #[cfg(feature = "transport-mkcp")]
         mkcp_peer_close: Option<CancellationToken>,
     },
-    Vmess {
-        io: Box<GatedRawIo>,
-        encoder: BodyEncoder,
-        response: ClientResponse,
-    },
     NativeVmess {
-        io: Box<crate::vless_raw_io::OwnedRawIo>,
-        encoder: BodyEncoder,
-        response: ClientResponse,
+        session: Box<VmessUdpSession>,
         packet_addr_target: Option<SocketAddr>,
         packet_addr_multi: Option<PacketAddrResolver>,
         #[cfg(feature = "transport-ws")]
-        maintenance: Option<Arc<WsMaintAbortGuard>>,
+        maintenance: Option<Arc<super::vmess_ws::VmessWebSocket>>,
     },
     NativeVless {
         ready: Box<crate::socks_raw_async_session::VlessRawUploadReady>,
@@ -333,12 +336,8 @@ impl RuntimeUdpConnection {
             #[cfg(test)]
             Self::Direct(socket) => Some(socket.lease().clone()),
             Self::DirectGuarded { socket, .. } => Some(socket.lease().clone()),
-            Self::Raw { io, .. } | Self::Trojan { io, .. } | Self::Vmess { io, .. } => {
-                Some(io.lease.clone())
-            }
-            Self::NativeTrojan { io, .. } | Self::NativeVmess { io, .. } => {
-                io.network_lease().cloned()
-            }
+            Self::NativeTrojan { io, .. } => io.network_lease().cloned(),
+            Self::NativeVmess { session, .. } => session.io.network_lease().cloned(),
             Self::Shadowsocks { lease, .. } | Self::NativeVless { lease, .. } => lease.clone(),
             Self::SocksUdp { lease, .. } => Some(lease.clone()),
             Self::Mux { .. } => None,
@@ -347,8 +346,8 @@ impl RuntimeUdpConnection {
     #[cfg(feature = "transport-mkcp")]
     pub(crate) fn mkcp_peer_close(&self) -> Option<CancellationToken> {
         match self {
-            Self::Raw { io, .. } => io.inner.mkcp_peer_close(),
-            Self::NativeTrojan { io, .. } | Self::NativeVmess { io, .. } => io.mkcp_peer_close(),
+            Self::NativeTrojan { io, .. } => io.mkcp_peer_close(),
+            Self::NativeVmess { session, .. } => session.io.mkcp_peer_close(),
             Self::NativeVless {
                 mkcp_peer_close, ..
             }
@@ -398,26 +397,24 @@ impl RuntimeUdpConnection {
         reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
     )]
     fn try_into_native_vmess_multi_target(
-        io: Box<crate::vless_raw_io::OwnedRawIo>,
-        encoder: BodyEncoder,
-        response: ClientResponse,
+        session: Box<VmessUdpSession>,
         resolver: PacketAddrResolver,
-        #[cfg(feature = "transport-ws")] maintenance: Option<Arc<WsMaintAbortGuard>>,
+        #[cfg(feature = "transport-ws")] maintenance: Option<Arc<super::vmess_ws::VmessWebSocket>>,
     ) -> (MultiTargetProxyReader, MultiTargetProxyWriter) {
-        let (read, write) = tokio::io::split(*io);
+        let (reader, writer) = session.split();
+        #[cfg(feature = "transport-ws")]
+        let writer = writer.with_websocket(maintenance.clone());
         let nat = resolver.nat();
         (
             MultiTargetProxyReader::NativeVmessPacketAddr {
-                reader: Box::new(VmessReader::new(read, response)),
+                reader: Box::new(reader),
                 nat,
                 #[cfg(feature = "transport-ws")]
-                _maintenance: maintenance.clone(),
+                _maintenance: maintenance,
             },
             MultiTargetProxyWriter::NativeVmessPacketAddr {
-                writer: Box::new(VmessWriter::new(write, encoder)),
+                writer: Box::new(writer),
                 resolver,
-                #[cfg(feature = "transport-ws")]
-                _maintenance: maintenance,
             },
         )
     }
@@ -461,18 +458,6 @@ impl RuntimeUdpConnection {
         self,
     ) -> Result<(MultiTargetProxyReader, MultiTargetProxyWriter), Box<Self>> {
         match self {
-            Self::Trojan {
-                io,
-                authentication,
-                association,
-            } => {
-                let (reader, writer) =
-                    crate::trojan_udp::split_udp_association(*io, authentication, association);
-                Ok((
-                    MultiTargetProxyReader::Trojan(Box::new(reader)),
-                    MultiTargetProxyWriter::Trojan(Box::new(writer)),
-                ))
-            }
             Self::NativeTrojan {
                 io,
                 authentication,
@@ -491,8 +476,8 @@ impl RuntimeUdpConnection {
                 log_runtime,
             )),
             Self::Shadowsocks { reader, writer, .. } if reader.supports_multi_target() => Ok((
-                MultiTargetProxyReader::Shadowsocks(Box::new(reader)),
-                MultiTargetProxyWriter::Shadowsocks(Box::new(writer)),
+                MultiTargetProxyReader::Shadowsocks(reader),
+                MultiTargetProxyWriter::Shadowsocks(writer),
             )),
             Self::SocksUdp { inner, .. } if inner.supports_multi_target() => {
                 let (reader, writer) = inner.split_raw();
@@ -518,49 +503,19 @@ impl RuntimeUdpConnection {
                 mkcp_peer_close.is_some(),
             )),
             Self::NativeVmess {
-                io,
-                encoder,
-                response,
+                session,
                 packet_addr_multi: Some(resolver),
                 #[cfg(feature = "transport-ws")]
                 maintenance,
                 ..
             } => Ok(Self::try_into_native_vmess_multi_target(
-                io,
-                encoder,
-                response,
+                session,
                 resolver,
                 #[cfg(feature = "transport-ws")]
                 maintenance,
             )),
             other => Err(Box::new(other)),
         }
-    }
-
-    #[allow(
-        clippy::boxed_local,
-        reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
-    )]
-    fn split_raw_vless(
-        io: Box<GatedRawIo>,
-        response: OutboundSession<OutboundRequestSent>,
-    ) -> (RuntimeUdpReader, RuntimeUdpWriter) {
-        #[cfg(feature = "transport-mkcp")]
-        let mkcp = io.inner.mkcp_peer_close().is_some();
-        let (read, write) = tokio::io::split(*io);
-        (
-            RuntimeUdpReader::Raw(Box::new(RawReader {
-                io: read,
-                response: Some(response),
-                prefix: Vec::new(),
-                frame: Vec::new(),
-                offset: 0,
-                length: None,
-                #[cfg(feature = "transport-mkcp")]
-                mkcp,
-            })),
-            RuntimeUdpWriter::Raw(write),
-        )
     }
 
     fn split_native_vless(
@@ -601,25 +556,23 @@ impl RuntimeUdpConnection {
         reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
     )]
     fn split_native_vmess(
-        io: Box<crate::vless_raw_io::OwnedRawIo>,
-        encoder: BodyEncoder,
-        response: ClientResponse,
+        session: Box<VmessUdpSession>,
         packet_addr_target: Option<SocketAddr>,
-        #[cfg(feature = "transport-ws")] maintenance: Option<Arc<WsMaintAbortGuard>>,
+        #[cfg(feature = "transport-ws")] maintenance: Option<Arc<super::vmess_ws::VmessWebSocket>>,
     ) -> (RuntimeUdpReader, RuntimeUdpWriter) {
-        let (read, write) = tokio::io::split(*io);
+        let (reader, writer) = session.split();
+        #[cfg(feature = "transport-ws")]
+        let writer = writer.with_websocket(maintenance.clone());
         (
             RuntimeUdpReader::NativeVmess {
-                reader: Box::new(VmessReader::new(read, response)),
+                reader: Box::new(reader),
                 packet_addr: packet_addr_target.is_some(),
                 #[cfg(feature = "transport-ws")]
-                _maintenance: maintenance.clone(),
+                _maintenance: maintenance,
             },
             RuntimeUdpWriter::NativeVmess {
-                writer: Box::new(VmessWriter::new(write, encoder)),
+                writer: Box::new(writer),
                 packet_addr_target,
-                #[cfg(feature = "transport-ws")]
-                _maintenance: maintenance,
             },
         )
     }
@@ -663,43 +616,6 @@ impl RuntimeUdpConnection {
         )
     }
 
-    #[allow(
-        clippy::boxed_local,
-        reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
-    )]
-    fn split_trojan(
-        io: Box<GatedRawIo>,
-        authentication: crate::trojan_protocol::PasswordHash,
-        association: crate::trojan_protocol::Destination,
-    ) -> (RuntimeUdpReader, RuntimeUdpWriter) {
-        let owner = crate::trojan_udp::FixedTargetReplyOwner::new(association.clone());
-        let (reader, writer) =
-            crate::trojan_udp::split_udp_association(*io, authentication, association);
-        (
-            RuntimeUdpReader::Trojan {
-                reader: Box::new(reader),
-                owner,
-            },
-            RuntimeUdpWriter::Trojan(Box::new(writer)),
-        )
-    }
-
-    #[allow(
-        clippy::boxed_local,
-        reason = "kept boxed for 64-bit stack usage; 32-bit targets fall below Clippy's threshold"
-    )]
-    fn split_vmess(
-        io: Box<GatedRawIo>,
-        encoder: BodyEncoder,
-        response: ClientResponse,
-    ) -> (RuntimeUdpReader, RuntimeUdpWriter) {
-        let (read, write) = tokio::io::split(*io);
-        (
-            RuntimeUdpReader::Vmess(Box::new(VmessReader::new(read, response))),
-            RuntimeUdpWriter::Vmess(Box::new(VmessWriter::new(write, encoder))),
-        )
-    }
-
     pub(crate) fn split(self) -> (TunUdpReader, TunUdpWriter) {
         let (r, w) = match self {
             #[cfg(test)]
@@ -723,12 +639,6 @@ impl RuntimeUdpConnection {
                 },
                 RuntimeUdpWriter::Direct(socket),
             ),
-            Self::Raw { io, response } => Self::split_raw_vless(io, response),
-            Self::Trojan {
-                io,
-                authentication,
-                association,
-            } => Self::split_trojan(io, authentication, association),
             Self::NativeTrojan {
                 io,
                 authentication,
@@ -747,26 +657,17 @@ impl RuntimeUdpConnection {
                 log_runtime,
             ),
             Self::Shadowsocks { reader, writer, .. } => (
-                RuntimeUdpReader::Shadowsocks(Box::new(reader)),
-                RuntimeUdpWriter::Shadowsocks(Box::new(writer)),
+                RuntimeUdpReader::Shadowsocks(reader),
+                RuntimeUdpWriter::Shadowsocks(writer),
             ),
-            Self::Vmess {
-                io,
-                encoder,
-                response,
-            } => Self::split_vmess(io, encoder, response),
             Self::NativeVmess {
-                io,
-                encoder,
-                response,
+                session,
                 packet_addr_target,
                 packet_addr_multi: _,
                 #[cfg(feature = "transport-ws")]
                 maintenance,
             } => Self::split_native_vmess(
-                io,
-                encoder,
-                response,
+                session,
                 packet_addr_target,
                 #[cfg(feature = "transport-ws")]
                 maintenance,
@@ -873,7 +774,6 @@ pub(super) fn trojan_dest_to_routing_dest(
 }
 
 pub(crate) enum MultiTargetProxyReader {
-    Trojan(Box<crate::trojan_udp::TrojanUdpReader<tokio::io::ReadHalf<GatedRawIo>>>),
     NativeTrojan(
         Box<
             crate::trojan_udp::TrojanUdpReader<
@@ -896,17 +796,13 @@ pub(crate) enum MultiTargetProxyReader {
         reader: Box<VmessReader<tokio::io::ReadHalf<crate::vless_raw_io::OwnedRawIo>>>,
         nat: Arc<Mutex<PacketAddrDomainNatTable>>,
         #[cfg(feature = "transport-ws")]
-        _maintenance: Option<Arc<WsMaintAbortGuard>>,
+        _maintenance: Option<Arc<super::vmess_ws::VmessWebSocket>>,
     },
 }
 
 impl MultiTargetProxyReader {
     pub(crate) async fn recv_with_addr(&mut self) -> Result<(Destination, Vec<u8>), TunUdpError> {
         match self {
-            Self::Trojan(reader) => {
-                let pkt = reader.recv().await?;
-                Ok((trojan_dest_to_routing_dest(&pkt.destination)?, pkt.payload))
-            }
             Self::NativeTrojan(reader) => {
                 let pkt = reader.recv().await?;
                 Ok((trojan_dest_to_routing_dest(&pkt.destination)?, pkt.payload))
@@ -937,7 +833,6 @@ impl MultiTargetProxyReader {
 }
 
 pub(crate) enum MultiTargetProxyWriter {
-    Trojan(Box<crate::trojan_udp::TrojanUdpWriter<tokio::io::WriteHalf<GatedRawIo>>>),
     NativeTrojan {
         writer: Box<
             crate::trojan_udp::TrojanUdpWriter<
@@ -963,8 +858,6 @@ pub(crate) enum MultiTargetProxyWriter {
     NativeVmessPacketAddr {
         writer: Box<VmessWriter<tokio::io::WriteHalf<crate::vless_raw_io::OwnedRawIo>>>,
         resolver: PacketAddrResolver,
-        #[cfg(feature = "transport-ws")]
-        _maintenance: Option<Arc<WsMaintAbortGuard>>,
     },
 }
 
@@ -975,11 +868,6 @@ impl MultiTargetProxyWriter {
         payload: &[u8],
     ) -> Result<(), TunUdpError> {
         match self {
-            Self::Trojan(writer) => {
-                let wire = crate::trojan_udp::wire_destination(target)
-                    .map_err(|_| TunUdpError::Wire)?;
-                writer.send(&wire, payload).await.map_err(Into::into)
-            }
             Self::NativeTrojan { writer, .. } => {
                 let wire = crate::trojan_udp::wire_destination(target)
                     .map_err(|_| TunUdpError::Wire)?;
@@ -1010,7 +898,6 @@ impl MultiTargetProxyWriter {
 
     pub(crate) async fn close(&mut self) -> Result<(), TunUdpError> {
         match self {
-            Self::Trojan(writer) => writer.shutdown().await.map_err(Into::into),
             Self::NativeTrojan {
                 writer,
                 #[cfg(feature = "transport-ws")]

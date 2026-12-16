@@ -366,6 +366,9 @@ impl DetourStreamReady {
     }
 }
 
+mod leaf_stream;
+pub use leaf_stream::{LeafStream, StreamOperation};
+
 pub enum RawUploadReady {
     Vless(VlessRawUploadReady),
     Shadowsocks(crate::shadowsocks_outbound::ShadowsocksUploadReady),

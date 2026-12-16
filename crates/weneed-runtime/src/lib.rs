@@ -139,6 +139,7 @@ pub use system_proxy::set_process_default_registry_key;
 pub use weneed_platform_net::event_bus;
 pub(crate) use weneed_protocols::grpc_policy;
 pub use weneed_platform_net::log_runtime;
+#[cfg(feature = "tun-tcp")]
 pub(crate) use weneed_platform_net::anti_dpi;
 pub(crate) mod happy_eyeballs;
 pub(crate) use weneed_platform_net::listener_socket;
@@ -195,7 +196,6 @@ pub use grpc_transport::GrpcDeadlineHandle;
 pub(crate) use weneed_protocols::grpc_server;
 #[cfg(all(test, feature = "transport-grpc"))]
 pub(crate) use weneed_xhttp::grpc_wire;
-pub(crate) use weneed_platform_net::prefixed_io;
 pub(crate) use weneed_xhttp::sing_mux;
 #[cfg(feature = "transport-grpc")]
 pub use grpc_server::GrpcServerRunReport;
@@ -221,7 +221,6 @@ mod proxy_outbound;
 mod raw_native;
 mod routing_resolution;
 pub(crate) use weneed_protocols::sni_router;
-pub(crate) use weneed_protocols::vmess_raw_native;
 #[cfg(all(test, feature = "transport-ws"))]
 #[path = "unit_tests/ws_core_tests.rs"]
 mod ws_core_tests;
@@ -246,14 +245,13 @@ pub(crate) use weneed_protocols::inbound_reality;
 pub(crate) use weneed_protocols::vless_inbound_transports;
 pub(crate) use weneed_protocols::vmess_inbound;
 pub(crate) use weneed_protocols::vmess_inbound_transports;
-#[cfg(feature = "transport-anytls")]
+#[cfg(all(feature = "transport-anytls", any(feature = "tun-tcp", test)))]
 pub(crate) use weneed_protocols::anytls_client;
 #[cfg(feature = "transport-anytls")]
 pub(crate) use weneed_protocols::anytls_inbound;
 #[cfg(feature = "transport-anytls")]
 pub(crate) use weneed_protocols::anytls_native;
-#[cfg(feature = "transport-anytls")]
-pub(crate) use weneed_protocols::anytls_stream;
+#[cfg(feature = "tun-tcp")]
 pub(crate) use weneed_protocols::anytls_uot;
 pub use weneed_protocols::anytls_accounts;
 #[cfg_attr(all(test, feature = "transport-hysteria2"), path = "unit_tests")]
@@ -275,12 +273,13 @@ pub mod tuic {
 pub use weneed_protocols::vmess_accounts;
 pub use weneed_protocols::shadowsocks_accounts;
 pub(crate) use weneed_protocols::shadowsocks_inbound;
+#[cfg(feature = "tun-tcp")]
 pub(crate) use weneed_protocols::shadowsocks_outbound;
 #[cfg(all(test, feature = "tun-tcp"))]
 pub(crate) use weneed_protocols::shadowsocks_stream;
 pub(crate) use weneed_protocols::trojan_inbound;
 pub use weneed_protocols::trojan_protocol;
-pub(crate) use weneed_protocols::trojan_raw_native;
+#[cfg(feature = "tun-tcp")]
 pub(crate) use weneed_protocols::trojan_udp;
 #[cfg(test)]
 pub(crate) use weneed_protocols::vless_raw_body;
@@ -301,7 +300,6 @@ pub use weneed_protocols::vless_reverse;
 mod vless_raw_vision_tests;
 pub use vless_raw_io::VlessRawUploadEnd;
 pub use vless_raw_native::VlessRawPrepareError;
-pub use vmess_raw_native::VmessRawPrepareError;
 pub(crate) use weneed_protocols::socks_raw_async_session;
 pub use socks_async_session::AsyncSocksSessionTimings;
 pub use socks_raw_async_session::{
@@ -582,11 +580,8 @@ pub use socks_session::{
     SocksRelayDirection, SocksRelayOperation, SocksSessionError, SocksSessionPolicy,
     SocksSessionPolicyError,
 };
-pub use tcp_dispatcher::{
-    EstablishedTcpAbortHandle, EstablishedTcpReadHalf, EstablishedTcpSession,
-    EstablishedTcpWriteHalf, TcpDispatchError, TcpDispatchOutcome, TcpDispatcher,
-    TcpDispatcherBuildError, TcpDispatcherReport,
-};
+pub(crate) use tcp_dispatcher::TcpDispatcher;
+pub use tcp_dispatcher::{TcpDispatchError, TcpDispatcherBuildError, TcpDispatcherReport};
 pub use vision_direct::VisionDirectIo;
 pub use weneed_xhttp::VisionRelayError;
 pub use vision_stream::{
@@ -771,3 +766,7 @@ mod doq_core_tests;
 
 #[cfg(test)]
 pub(crate) use weneed_protocols::test_ports;
+
+#[cfg(test)]
+#[path = "unit_tests/loopback.rs"]
+mod loopback;

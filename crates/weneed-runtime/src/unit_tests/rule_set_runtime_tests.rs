@@ -27,6 +27,9 @@ use crate::{
     SocksSessionPolicy,
 };
 
+#[path = "outbound_purpose_tests.rs"]
+mod outbound_purposes;
+
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {

@@ -191,14 +191,17 @@ async fn tuic_happy_eyeballs_domain_and_port_only_hopping_win_with_zero_leak() {
         }));
         let ep = TuicOutboundEndpoint::prepare(
             &plan,
-            PlatformNetwork::default(),
-            Arc::new(RawCounters::default()),
-            Some(backend.clone()),
-            Arc::new(weneed_routing_core::FirstAddress),
-            NativeQuicGeneralPlan::default(),
-            GeneralQuicLimits {
-                max_memory_bytes: 256 * 1024 * 1024,
-                ..GeneralQuicLimits::default()
+            crate::quic_endpoint::QuicEndpointPrepareContext {
+                dial_options: None,
+                platform: PlatformNetwork::default(),
+                counters: Arc::new(RawCounters::default()),
+                resolution_backend: Some(backend.clone()),
+                selector: Arc::new(weneed_routing_core::FirstAddress),
+                general_quic: NativeQuicGeneralPlan::default(),
+                quic_limits: GeneralQuicLimits {
+                    max_memory_bytes: 256 * 1024 * 1024,
+                    ..GeneralQuicLimits::default()
+                },
             },
         )
         .expect("prepare tuic endpoint");
@@ -275,12 +278,15 @@ async fn tuic_static_hopping_ips_preserves_single_seed_semantics() {
     }));
     let ep = TuicOutboundEndpoint::prepare(
         &plan,
-        PlatformNetwork::default(),
-        Arc::new(RawCounters::default()),
-        Some(backend),
-        Arc::new(weneed_routing_core::FirstAddress),
-        NativeQuicGeneralPlan::default(),
-        GeneralQuicLimits::default(),
+        crate::quic_endpoint::QuicEndpointPrepareContext {
+            dial_options: None,
+            platform: PlatformNetwork::default(),
+            counters: Arc::new(RawCounters::default()),
+            resolution_backend: Some(backend),
+            selector: Arc::new(weneed_routing_core::FirstAddress),
+            general_quic: NativeQuicGeneralPlan::default(),
+            quic_limits: GeneralQuicLimits::default(),
+        },
     )
     .expect("prepare tuic static hopping.ips endpoint");
 

@@ -550,7 +550,9 @@ impl OutboundMuxPool {
                 Kind::Cancelled => TunUdpError::Dispatch(TcpDispatchError::Cancelled),
                 Kind::Deadline => TunUdpError::Dispatch(TcpDispatchError::DeadlineExceeded),
                 Kind::Platform(p) => TunUdpError::Platform(p),
-                _ => TunUdpError::Dispatch(TcpDispatchError::VlessEstablishment),
+                _ => TunUdpError::Dispatch(TcpDispatchError::EndpointEstablishment {
+                    protocol: self.carrier_endpoint.protocol_label(),
+                }),
             })?;
         match &carrier.entry.backend {
             CarrierBackend::SingMux(sess) => {

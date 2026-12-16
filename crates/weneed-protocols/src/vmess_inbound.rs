@@ -89,6 +89,12 @@ use crate::vmess_inbound_transports::{
 };
 use crate::TcpDispatchError;
 
+#[cfg(feature = "tun-tcp")]
+mod datagram;
+mod response;
+pub(crate) use response::ResponseEnd;
+use response::VmessServerWriteHalf;
+
 const INITIAL_PREFIX_LEN: usize = 42; // 16B AuthID + 18B AEAD encrypted len + 8B connectionNonce
 const MAX_VMESS_HEADER_PAYLOAD: usize = 4096;
 
@@ -325,6 +331,7 @@ pub struct VmessProtocolSessionContext<'a, D: ?Sized, O: ?Sized> {
 
 pub(crate) struct VmessDynSessionContext<'a> {
     pub raw_tcp_plain: bool,
+    pub response_end: ResponseEnd,
     pub endpoint: crate::proxy_protocol::InboundEndpointContext,
     pub local_addr: SocketAddr,
     pub deadline: Instant,
@@ -650,6 +657,7 @@ where
             Box::new(io),
             VmessDynSessionContext {
                 raw_tcp_plain,
+                response_end: ResponseEnd::Stream,
                 endpoint,
                 local_addr,
                 deadline,
@@ -946,7 +954,13 @@ pub(crate) async fn serve_vmess_protocol_io_inner(
                     return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
                 };
                 if is_packet_addr_destination(&wire_dest) {
-                    Box::pin(dispatch_vmess_packet_addr_udp(stream, udp_dispatcher, &ctx)).await
+                    Box::pin(dispatch_vmess_packet_addr_udp(
+                        stream,
+                        udp_dispatcher,
+                        &ctx,
+                        report,
+                    ))
+                    .await
                 } else {
                     Box::pin(dispatch_vmess_native_udp(
                         stream,
@@ -1082,7 +1096,7 @@ async fn dispatch_vmess_tcp(
 
     let (rd, wr) = tokio::io::split(io);
     let mut cr = VmessServerReadHalf::new(rd, decoder);
-    let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header);
+    let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header, ctx.response_end.clone());
     let stream_cancel = CancellationToken::new();
 
     if precheck_hijack {
@@ -1338,7 +1352,7 @@ async fn dispatch_vmess_mux_cool(
         })?;
     }
     let cr = VmessServerReadHalf::new(rd, decoder);
-    let cw = VmessServerWriteHalf::new(wr, encoder, Vec::new());
+    let cw = VmessServerWriteHalf::new(wr, encoder, Vec::new(), ctx.response_end.clone());
     let io_stream = tokio::io::join(cr, cw);
 
     let mux_cancel = CancellationToken::new();
@@ -1432,7 +1446,7 @@ async fn dispatch_vmess_sing_mux(
         })?;
     }
     let cr = VmessServerReadHalf::new(rd, decoder);
-    let cw = VmessServerWriteHalf::new(wr, encoder, Vec::new());
+    let cw = VmessServerWriteHalf::new(wr, encoder, Vec::new(), ctx.response_end.clone());
     let io_stream = tokio::io::join(cr, cw);
 
     let mux_cancel = CancellationToken::new();
@@ -1494,9 +1508,7 @@ async fn dispatch_vmess_native_udp(
     let prepared = ctx.prepared;
     let services = ctx.services;
     let _ = services;
-    let admitted_at = ctx.admitted_at;
     let cancellation = ctx.cancellation;
-    let observer = ctx.observer;
     let streams = ctx.streams;
     if wire_dest.port == 0 {
         return Err(SocksSessionError::Dispatch(TcpDispatchError::InvalidDestination).into());
@@ -1614,15 +1626,20 @@ async fn dispatch_vmess_native_udp(
 
     let (rd, wr) = tokio::io::split(NonSpinningAsyncIo(io));
     let mut cr = VmessServerReadHalf::new(rd, decoder);
-    let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header);
-    cw.flush_initial_header().await.map_err(|err| {
-        SocksSessionError::Dispatch(TcpDispatchError::SessionPreparation { kind: err.kind() })
-    })?;
+    let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header, ctx.response_end.clone());
+    let control = datagram::DatagramControl::new(
+        cancellation,
+        &auth_user.account_cancel,
+        &stats_kick,
+        admitted_policy.as_ref(),
+    );
+    if !control.send_header(&mut cw, ctx.deadline).await? {
+        return Ok(observe_cancel(report, ctx.observer, ctx.admitted_at));
+    }
 
     let (mut udp_rd, mut udp_wr) = conn.split();
     let up_bytes = AtomicU64::new(0);
     let down_bytes = AtomicU64::new(0);
-    let policy_watch = admitted_policy.as_ref().map(AdmittedPolicySession::watch);
     let rate_limiter = admitted_policy
         .as_ref()
         .and_then(|p| p.rate_limiter().cloned());
@@ -1634,68 +1651,56 @@ async fn dispatch_vmess_native_udp(
         )
         .unwrap_or(Some(crate::connection_policy::DEFAULT_UDP_IDLE_TIMEOUT));
 
-    let cancelled = tokio::select! {
-        biased;
-        () = cancellation.cancelled() => true,
-        () = auth_user.account_cancel.cancelled() => true,
-        () = stats_kick.cancelled() => true,
-        () = async {
-            match &policy_watch {
-                Some(w) => w.wait_cancelled_or_expired().await,
-                None => std::future::pending().await,
-            }
-        } => true,
-        () = async {
-            let mut up_done = false;
-            let mut last_active = tokio::time::Instant::now();
-            loop {
-                let idle_deadline = udp_idle.map(|d| last_active + d);
-                tokio::select! {
-                    biased;
-                    () = crate::connection_policy::sleep_until_optional(idle_deadline) => break,
-                    pkt = cr.read_packet(), if !up_done => {
-                        match pkt {
-                            Ok(Some(data)) => {
-                                if let Some(limiter) = rate_limiter.as_ref()
-                                    && limiter.try_consume_udp_upload(data.len()).is_err()
-                                {
-                                    continue;
-                                }
-                                if udp_wr.send(&data).await.is_err() {
-                                    break;
-                                }
-                                last_active = tokio::time::Instant::now();
-                                up_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+    let relay = control.run(async {
+        let mut up_done = false;
+        let whole_close = ctx.response_end.whole_close();
+        let mut last_active = tokio::time::Instant::now();
+        loop {
+            let idle_deadline = udp_idle.map(|d| last_active + d);
+            tokio::select! {
+                biased;
+                () = crate::connection_policy::sleep_until_optional(idle_deadline) => break,
+                pkt = cr.read_datagram_or_close(up_done), if !up_done || whole_close => {
+                    match pkt {
+                        Ok(Some(data)) => {
+                            if let Some(limiter) = rate_limiter.as_ref()
+                                && limiter.try_consume_udp_upload(data.len()).is_err()
+                            {
+                                continue;
                             }
-                            Ok(None) => {
-                                up_done = true;
+                            if udp_wr.send(&data).await.is_err() {
+                                break;
                             }
-                            Err(_) => break,
+                            last_active = tokio::time::Instant::now();
+                            up_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                         }
+                        Ok(None) if up_done => break,
+                        Ok(None) => {
+                            up_done = true;
+                        }
+                        Err(error) => return Err(datagram::read_failure(&error)),
                     }
-                    dn = udp_rd.recv() => {
-                        match dn {
-                            Ok(data) => {
-                                if let Some(limiter) = rate_limiter.as_ref()
-                                    && limiter.try_consume_udp_download(data.len()).is_err()
-                                {
-                                    continue;
-                                }
-                                if cw.write_packet(&data).await.is_err() {
-                                    break;
-                                }
-                                last_active = tokio::time::Instant::now();
-                                down_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                }
+                dn = udp_rd.recv() => {
+                    match dn {
+                        Ok(data) => {
+                            if let Some(limiter) = rate_limiter.as_ref()
+                                && limiter.try_consume_udp_download(data.len()).is_err()
+                            {
+                                continue;
                             }
-                            Err(_) => break,
+                            cw.write_packet(&data).await
+                                .map_err(|error| datagram::write_failure(&error))?;
+                            last_active = tokio::time::Instant::now();
+                            down_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                         }
+                        Err(_) => break,
                     }
                 }
             }
-        } => false,
-    };
-
-    let _ = cw.shutdown().await;
+        }
+        Ok(())
+    }).await;
     let up = up_bytes.load(Ordering::Relaxed);
     let down = down_bytes.load(Ordering::Relaxed);
     report.counters_mut().uplink.committed_bytes += up;
@@ -1709,10 +1714,10 @@ async fn dispatch_vmess_native_udp(
         down,
     );
 
-    if cancelled {
-        Ok(observe_cancel(report, observer, admitted_at))
-    } else {
+    if control.finish(&mut cw, relay).await? {
         Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
+    } else {
+        Ok(observe_cancel(report, ctx.observer, ctx.admitted_at))
     }
 }
 
@@ -1725,6 +1730,7 @@ async fn dispatch_vmess_packet_addr_udp(
     stream: VmessDecodedStream,
     udp_dispatcher: &Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>,
     ctx: &VmessDynSessionContext<'_>,
+    report: &mut AsyncRawSocksSessionReport,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     let VmessDecodedStream {
         io,
@@ -1774,13 +1780,18 @@ async fn dispatch_vmess_packet_addr_udp(
 
     let (rd, wr) = tokio::io::split(NonSpinningAsyncIo(io));
     let mut cr = VmessServerReadHalf::new(rd, decoder);
-    let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header);
-    cw.flush_initial_header().await.map_err(|err| {
-        SocksSessionError::Dispatch(TcpDispatchError::SessionPreparation { kind: err.kind() })
-    })?;
+    let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header, ctx.response_end.clone());
+    let control = datagram::DatagramControl::new(
+        cancellation,
+        &auth_user.account_cancel,
+        &stats_kick,
+        admitted_policy.as_ref(),
+    );
+    if !control.send_header(&mut cw, ctx.deadline).await? {
+        return Ok(observe_cancel(report, ctx.observer, ctx.admitted_at));
+    }
 
     let session_cancel = CancellationToken::new();
-    let policy_watch = admitted_policy.as_ref().map(AdmittedPolicySession::watch);
     let rate_limiter = admitted_policy
         .as_ref()
         .and_then(|p| p.rate_limiter().cloned());
@@ -1819,61 +1830,55 @@ async fn dispatch_vmess_packet_addr_udp(
     let mut up_totals: HashMap<usize, u64> = HashMap::new();
     let mut down_totals: HashMap<usize, u64> = HashMap::new();
 
-    loop {
-        let idle_deadline = pool.next_policy_idle_deadline();
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => break,
-            () = auth_user.account_cancel.cancelled() => break,
-            () = stats_kick.cancelled() => break,
-            () = async {
-                match &policy_watch {
-                    Some(w) => w.wait_cancelled_or_expired().await,
-                    None => std::future::pending().await,
+    let relay = control.run(async {
+        loop {
+            let idle_deadline = pool.next_policy_idle_deadline();
+            tokio::select! {
+                biased;
+                () = crate::connection_policy::sleep_until_optional(idle_deadline) => {
+                    pool.evict_idle_by_policy().await;
+                    if pool.is_session_idle_expired() {
+                        break;
+                    }
                 }
-            } => break,
-            () = crate::connection_policy::sleep_until_optional(idle_deadline) => {
-                pool.evict_idle_by_policy().await;
-                if pool.is_session_idle_expired() {
-                    break;
+                pkt = reply_rx.recv() => {
+                    let Some(reply) = pkt else { break };
+                    let Host::Ip(ip) = reply.source.host() else { continue };
+                    let src = SocketAddr::new(ip.to_canonical(), reply.source.port());
+                    let packet_wire = encode_packet_addr(src, &reply.payload);
+                    cw.write_packet(&packet_wire).await
+                        .map_err(|error| datagram::write_failure(&error))?;
+                    *down_totals.entry(reply.outbound_index).or_insert(0) += reply.payload.len() as u64;
                 }
-            }
-            pkt = reply_rx.recv() => {
-                let Some(reply) = pkt else { break };
-                let Host::Ip(ip) = reply.source.host() else { continue };
-                let src = SocketAddr::new(ip.to_canonical(), reply.source.port());
-                let packet_wire = encode_packet_addr(src, &reply.payload);
-                if cw.write_packet(&packet_wire).await.is_err() {
-                    break;
-                }
-                *down_totals.entry(reply.outbound_index).or_insert(0) += reply.payload.len() as u64;
-            }
-            rec = cr.read_packet() => {
-                let Ok(Some(chunk)) = rec else { break };
-                let Ok((target_addr, payload)) = decode_packet_addr(&chunk) else {
-                    break;
-                };
-                if target_addr.port() == 0 {
-                    continue;
-                }
-                let route_dst = weneed_routing_core::Destination::new(
-                    Network::Udp,
-                    Host::Ip(target_addr.ip().to_canonical()),
-                    target_addr.port(),
-                );
-                let plen = payload.len() as u64;
-                if let Ok(outcome) = pool.send_to(route_dst, payload.to_vec()).await
-                    && !outcome.blocked
-                {
-                    *up_totals.entry(outcome.outbound_index).or_insert(0) += plen;
+                rec = cr.read_packet() => {
+                    let Some(chunk) = rec.map_err(|error| datagram::read_failure(&error))? else {
+                        break;
+                    };
+                    let Ok((target_addr, payload)) = decode_packet_addr(&chunk) else {
+                        break;
+                    };
+                    if target_addr.port() == 0 {
+                        continue;
+                    }
+                    let route_dst = weneed_routing_core::Destination::new(
+                        Network::Udp,
+                        Host::Ip(target_addr.ip().to_canonical()),
+                        target_addr.port(),
+                    );
+                    let plen = payload.len() as u64;
+                    if let Ok(outcome) = pool.send_to(route_dst, payload.to_vec()).await
+                        && !outcome.blocked
+                    {
+                        *up_totals.entry(outcome.outbound_index).or_insert(0) += plen;
+                    }
                 }
             }
         }
-    }
+        Ok(())
+    }).await;
 
     session_cancel.cancel();
     pool.close().await;
-    let _ = cw.shutdown().await;
 
     let mut all_outbounds: HashSet<usize> = up_totals.keys().copied().collect();
     all_outbounds.extend(down_totals.keys().copied());
@@ -1889,7 +1894,11 @@ async fn dispatch_vmess_packet_addr_udp(
             down,
         );
     }
-    Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
+    if control.finish(&mut cw, relay).await? {
+        Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
+    } else {
+        Ok(observe_cancel(report, ctx.observer, ctx.admitted_at))
+    }
 }
 
 /// Chunk-boundary-preserving server reader over decrypted `VMess` body chunks.
@@ -1912,6 +1921,22 @@ impl<R: AsyncRead + Unpin> VmessServerReadHalf<R> {
             raw_buf: vec![0u8; 8192],
             eof: false,
         }
+    }
+
+    /// A `VMess` terminal only ends the upload. Keep accepting late datagrams
+    /// until the whole carrier actually closes or the association times out.
+    #[cfg(feature = "tun-tcp")]
+    async fn read_datagram_or_close(&mut self, up_done: bool) -> io::Result<Option<Vec<u8>>> {
+        if !up_done {
+            return self.read_packet().await;
+        }
+        if self.inner.read(&mut [0; 1]).await? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "data after VMess terminal",
+            ));
+        }
+        Ok(None)
     }
 
     #[cfg(feature = "tun-tcp")]
@@ -2001,142 +2026,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for VmessServerReadHalf<R> {
     }
 }
 
-/// Resumable `VMess` server response writer sending the 38-byte AEAD header once on first write or shutdown.
-struct VmessServerWriteHalf<W> {
-    inner: W,
-    encoder: BodyEncoder,
-    pending: Vec<u8>,
-    pending_offset: usize,
-    committed_input_len: Option<usize>,
-    needs_inner_flush: bool,
-}
-
-impl<W: AsyncWrite + Unpin> VmessServerWriteHalf<W> {
-    fn new(inner: W, encoder: BodyEncoder, response_header: Vec<u8>) -> Self {
-        Self {
-            inner,
-            encoder,
-            pending: response_header,
-            pending_offset: 0,
-            committed_input_len: None,
-            needs_inner_flush: false,
-        }
-    }
-
-    fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.pending_offset < self.pending.len() {
-            let Some(remaining) = self.pending.get(self.pending_offset..) else {
-                break;
-            };
-            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, remaining))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
-            }
-            self.pending_offset += n;
-            self.needs_inner_flush = true;
-        }
-        if !self.pending.is_empty() {
-            self.pending.clear();
-            self.pending_offset = 0;
-        }
-        if self.needs_inner_flush {
-            ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
-            self.needs_inner_flush = false;
-        }
-        Poll::Ready(Ok(()))
-    }
-
-    #[cfg(feature = "tun-tcp")]
-    async fn flush_initial_header(&mut self) -> io::Result<()> {
-        if self.pending_offset < self.pending.len() {
-            if let Some(remaining) = self.pending.get(self.pending_offset..) {
-                self.needs_inner_flush = true;
-                self.inner.write_all(remaining).await?;
-            }
-            self.pending.clear();
-            self.pending_offset = 0;
-            self.inner.flush().await?;
-            self.needs_inner_flush = false;
-        } else if self.needs_inner_flush {
-            self.inner.flush().await?;
-            self.needs_inner_flush = false;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "tun-tcp")]
-    async fn write_packet(&mut self, pkt: &[u8]) -> io::Result<()> {
-        self.flush_initial_header().await?;
-        match self.encoder.encode_packet(pkt) {
-            Ok(encoded) => {
-                if !encoded.is_empty() {
-                    self.inner.write_all(&encoded).await?;
-                    self.inner.flush().await?;
-                }
-                Ok(())
-            }
-            Err(VmessError::PacketTooLarge { .. }) => Ok(()),
-            Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
-        }
-    }
-}
-
-impl<W: AsyncWrite + Unpin> AsyncWrite for VmessServerWriteHalf<W> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if let Some(committed) = self.committed_input_len {
-            ready!(self.poll_flush_pending(cx))?;
-            self.committed_input_len = None;
-            return Poll::Ready(Ok(committed));
-        }
-        if self.pending_offset > 0 || self.needs_inner_flush {
-            ready!(self.poll_flush_pending(cx))?;
-        }
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let take = buf.len().min(16 * 1024);
-        let chunk = buf
-            .get(..take)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid write slice"))?;
-        let encoded = self
-            .encoder
-            .encode_stream(chunk)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        self.pending.extend_from_slice(&encoded);
-        self.committed_input_len = Some(take);
-        ready!(self.poll_flush_pending(cx))?;
-        self.committed_input_len = None;
-        Poll::Ready(Ok(take))
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_flush_pending(cx))?;
-        self.committed_input_len = None;
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_flush_pending(cx))?;
-        self.committed_input_len = None;
-        if !self.encoder.is_terminated() {
-            let eof = self
-                .encoder
-                .finish()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if !eof.is_empty() {
-                self.pending = eof;
-                self.pending_offset = 0;
-            }
-        }
-        ready!(self.poll_flush_pending(cx))?;
-        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
+#[cfg(all(test, feature = "transport-ws"))]
+#[path = "unit_tests/inline/vmess_ws_response_tests.rs"]
+mod ws_response_tests;
 
 #[cfg(test)]
 mod vmess_inbound_edge_tests {

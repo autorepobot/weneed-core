@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
 #[cfg(feature = "transport-grpc")]
-use weneed_config_adapter::{
-    AddressPlan, OutboundHandlerPlan, OutboundProtocolPlan, StreamSecurityPlan,
-};
+use weneed_config_adapter::{OutboundHandlerPlan, StreamSecurityPlan};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, Host};
 use weneed_vless_wire::{Address, Destination as WireDestination};
@@ -127,45 +125,11 @@ pub(super) fn grpc_default_authority(outbound: &OutboundHandlerPlan, endpoint: &
         }
         None | Some(StreamSecurityPlan::Reality(_) | StreamSecurityPlan::None) => {}
     }
-    let proto_endpoint: Option<(AddressPlan, u16)> = match outbound.protocol() {
-        OutboundProtocolPlan::Vless(vless) => {
-            if vless.is_unix() {
-                return "localhost".to_owned();
-            }
-            Some((vless.address().clone(), vless.port()))
-        }
-        OutboundProtocolPlan::Trojan(trojan) => {
-            if let Some(native) = trojan.native() {
-                if let Some((addr, port)) = native.tcp_endpoint() {
-                    Some((addr.clone(), port))
-                } else {
-                    return "localhost".to_owned();
-                }
-            } else {
-                None
-            }
-        }
-        OutboundProtocolPlan::Vmess(vmess) => {
-            if let Some(native) = vmess.native() {
-                if native.is_unix() {
-                    return "localhost".to_owned();
-                }
-                Some((native.address().clone(), native.port()))
-            } else {
-                None
-            }
-        }
-        OutboundProtocolPlan::Shadowsocks(ss) => {
-            if let Some((addr, port)) = ss.tcp_endpoint() {
-                Some((addr.clone(), port))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    if let Some((address, port)) = proto_endpoint {
-        return format_authority_host_port(&address.as_text(), port, default_port);
+    if let Some(server) = outbound.protocol().stream_server() {
+        return server.endpoint.network().map_or_else(
+            || "localhost".to_owned(),
+            |(address, port)| format_authority_host_port(&address.as_text(), port, default_port),
+        );
     }
     if let Some((host, port)) = parse_endpoint_host_port(endpoint) {
         return format_authority_host_port(host, port, default_port);

@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use weneed_config_adapter::{
-    AddressPlan, DirectDialSources, NativeVmessOutboundPlan, OutboundHandlerPlan,
+    AddressPlan, NativeVmessOutboundPlan, OutboundHandlerPlan,
     OutboundProtocolPlan, RealityPlan, SendThroughAddressPlan, StreamNetwork, StreamSecurityPlan,
     VlessFlow, VlessOutboundEncryptionPlan,
 };
@@ -17,8 +17,8 @@ use crate::vless::VlessOutboundRuntime;
 use crate::vless_raw_body::RawBodyKind;
 #[cfg(feature = "transport-grpc")]
 use crate::vless_raw_state::RawSessionFacts;
-use crate::vless_raw_state::{RawCounters, VlessRawSecurity};
-use crate::{CoreVlessClientConfig, PlatformNetwork, PlatformNetworkPurpose};
+use crate::vless_raw_state::VlessRawSecurity;
+use crate::PlatformNetworkPurpose;
 
 #[cfg(feature = "transport-grpc")]
 use super::helpers::grpc_default_authority;
@@ -63,57 +63,18 @@ fn prepare_unix_physical_server(
     }
 }
 
-impl RawEndpoint {
-    /// Prepares a raw VLESS or native `VMess` endpoint with startup WebSocket domain resolution.
-    ///
-    /// # Errors
-    /// Returns a [`VlessRawPrepareError`] if the outbound plan, security settings, or platform network coverage are unsupported or invalid.
-    pub fn prepare(
-        outbound: &OutboundHandlerPlan,
-        platform: PlatformNetwork,
-        client: Option<&CoreVlessClientConfig>,
-        counters: Arc<RawCounters>,
-        resolution_backend: Option<crate::server_resolution::ServerResolutionBackend>,
-        selector: Arc<dyn weneed_routing_core::AddressSelector>,
-    ) -> Result<Self, VlessRawPrepareError> {
-        Self::prepare_with_ws_domain_mode(
-            outbound,
-            platform,
-            client,
-            counters,
-            resolution_backend,
-            selector,
-            WsDomainResolutionMode::Startup,
-        )
-    }
-
-    /// Prepares a raw VLESS or native `VMess` endpoint with an explicit WebSocket domain resolution mode.
-    ///
-    /// # Errors
-    /// Returns a [`VlessRawPrepareError`] if the outbound plan, security settings, or platform network coverage are unsupported or invalid.
-    pub fn prepare_with_ws_domain_mode(
-        outbound: &OutboundHandlerPlan,
-        platform: PlatformNetwork,
-        client: Option<&CoreVlessClientConfig>,
-        counters: Arc<RawCounters>,
-        resolution_backend: Option<crate::server_resolution::ServerResolutionBackend>,
-        selector: Arc<dyn weneed_routing_core::AddressSelector>,
-        ws_domain_mode: WsDomainResolutionMode,
-    ) -> Result<Self, VlessRawPrepareError> {
-        Self::prepare_with_context(
-            outbound,
-            RawEndpointPrepareContext {
-                platform,
-                download_platform: None,
-                client,
-                counters,
-                resolution_backend,
-                selector,
-                ws_domain_mode,
-                quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
-                quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
-            },
-        )
+#[cfg(feature = "transport-xhttp")]
+pub(crate) fn supports_xhttp_upload(outbound: &OutboundHandlerPlan) -> bool {
+    match outbound.protocol() {
+        OutboundProtocolPlan::Vless(vless) => {
+            vless.user().flow() == VlessFlow::None
+                || (vless.user().flow() == VlessFlow::Vision
+                    && !matches!(vless.user().encryption(), VlessOutboundEncryptionPlan::None))
+        }
+        OutboundProtocolPlan::Trojan(_)
+        | OutboundProtocolPlan::Vmess(_)
+        | OutboundProtocolPlan::Shadowsocks(_) => true,
+        _ => false,
     }
 }
 
@@ -125,49 +86,9 @@ pub(super) enum NativeEndpointProto<'a> {
     Shadowsocks(&'a weneed_config_adapter::NativeShadowsocksOutboundPlan),
 }
 
-impl<'a> NativeEndpointProto<'a> {
+impl NativeEndpointProto<'_> {
     pub(super) const fn is_trojan(self) -> bool {
         matches!(self, Self::Trojan(_))
-    }
-
-    pub(super) const fn allow_ipv6(self) -> bool {
-        match self {
-            Self::Vless(v) => v.is_native(),
-            Self::Trojan(_) | Self::Vmess(_) | Self::Shadowsocks(_) => true,
-        }
-    }
-
-    pub(super) fn unix_path(self) -> Option<Box<str>> {
-        match self {
-            Self::Vless(v) => v.unix_path().map(Into::into),
-            Self::Trojan(t) => match t.endpoint() {
-                weneed_config_adapter::TrojanServerEndpoint::Unix { path } => Some(path.clone()),
-                weneed_config_adapter::TrojanServerEndpoint::Tcp { .. } => None,
-            },
-            Self::Vmess(v) => v.unix_path().map(Into::into),
-            Self::Shadowsocks(s) => match s.endpoint() {
-                weneed_config_adapter::ShadowsocksServerEndpoint::Unix { path } => Some(path.clone()),
-                weneed_config_adapter::ShadowsocksServerEndpoint::Tcp { .. } => None,
-            },
-        }
-    }
-
-    pub(super) fn physical_sources(self) -> DirectDialSources {
-        match self {
-            Self::Vless(v) => v.physical_sources(),
-            Self::Trojan(t) => t.physical_sources(),
-            Self::Vmess(v) => v.dial_sources(),
-            Self::Shadowsocks(s) => s.physical_sources(),
-        }
-    }
-
-    pub(super) fn tcp_address_port(self) -> Option<(&'a AddressPlan, u16)> {
-        match self {
-            Self::Vless(v) => v.unix_path().is_none().then(|| (v.address(), v.port())),
-            Self::Trojan(t) => t.tcp_endpoint(),
-            Self::Vmess(v) => (!v.is_unix()).then(|| (v.address(), v.port())),
-            Self::Shadowsocks(s) => s.tcp_endpoint(),
-        }
     }
 
     pub(super) fn tcp_purpose(self, is_reality: bool) -> PlatformNetworkPurpose {
@@ -185,11 +106,11 @@ impl<'a> NativeEndpointProto<'a> {
 }
 
 impl RawEndpoint {
-    /// Prepares a raw VLESS or native `VMess` endpoint from a unified preparation context.
+    /// Prepare any supported stream protocol from one validated outbound and its network context.
     ///
     /// # Errors
-    /// Returns a [`VlessRawPrepareError`] if the outbound plan, security settings, or platform network coverage are unsupported or invalid.
-    pub fn prepare_with_context(
+    /// Returns a preparation error for an incompatible protocol, carrier, or network.
+    pub fn prepare(
         outbound: &OutboundHandlerPlan,
         ctx: RawEndpointPrepareContext<'_>,
     ) -> Result<Self, VlessRawPrepareError> {
@@ -198,68 +119,27 @@ impl RawEndpoint {
             .mux()
             .is_some_and(weneed_config_adapter::SessionMuxPlan::enabled)
         {
-            return Err(unsupported("mux"));
+            let reason = match outbound.protocol() {
+                OutboundProtocolPlan::Shadowsocks(_) => {
+                    "Shadowsocks uses settings.multiplex, not outbound.mux"
+                }
+                _ => "mux",
+            };
+            return Err(unsupported(reason));
         }
-        match outbound.protocol() {
-            OutboundProtocolPlan::Vless(vless) => {
-                if vless.user().flow() == VlessFlow::VisionUdp443 {
+        let protocol = match outbound.protocol() {
+            OutboundProtocolPlan::Vless(plan) => {
+                if plan.user().flow() == VlessFlow::VisionUdp443 {
                     return Err(unsupported("vision-u443"));
                 }
-                Self::prepare_endpoint_inner(outbound, NativeEndpointProto::Vless(vless), ctx)
+                NativeEndpointProto::Vless(plan)
             }
-            OutboundProtocolPlan::Vmess(vmess) => {
-                let Some(native) = vmess.native() else {
-                    return Err(unsupported("non-native VMess outbound"));
-                };
-                #[cfg(not(unix))]
-                if native.is_unix() {
-                    return Err(unsupported("unixPath requires a unix platform"));
-                }
-                Self::prepare_endpoint_inner(outbound, NativeEndpointProto::Vmess(native), ctx)
-            }
-            _ => Err(unsupported("non-VLESS/VMess outbound")),
-        }
-    }
-
-    /// Prepares a native Trojan endpoint from a unified preparation context.
-    ///
-    /// # Errors
-    /// Returns a [`VlessRawPrepareError`] if the Trojan plan, security settings, or platform network coverage are unsupported or invalid.
-    pub fn prepare_native_trojan_with_context(
-        outbound: &OutboundHandlerPlan,
-        trojan: &weneed_config_adapter::TrojanOutboundPlan,
-        ctx: RawEndpointPrepareContext<'_>,
-    ) -> Result<Self, VlessRawPrepareError> {
-        let unsupported = VlessRawPrepareError::Unsupported;
-        if outbound
-            .mux()
-            .is_some_and(weneed_config_adapter::SessionMuxPlan::enabled)
-        {
-            return Err(unsupported("mux"));
-        }
-        let Some(native) = trojan.native() else {
-            return Err(unsupported("legacy Trojan outbound uses TrojanEndpoint"));
+            OutboundProtocolPlan::Trojan(plan) => NativeEndpointProto::Trojan(plan),
+            OutboundProtocolPlan::Vmess(plan) => NativeEndpointProto::Vmess(plan),
+            OutboundProtocolPlan::Shadowsocks(plan) => NativeEndpointProto::Shadowsocks(plan),
+            _ => return Err(unsupported("unsupported stream protocol")),
         };
-        Self::prepare_endpoint_inner(outbound, NativeEndpointProto::Trojan(native), ctx)
-    }
-
-    /// Prepares a native Shadowsocks endpoint from a unified preparation context.
-    ///
-    /// # Errors
-    /// Returns a [`VlessRawPrepareError`] if the Shadowsocks plan, security settings, or platform network coverage are unsupported or invalid.
-    pub fn prepare_native_shadowsocks_with_context(
-        outbound: &OutboundHandlerPlan,
-        ss: &weneed_config_adapter::NativeShadowsocksOutboundPlan,
-        ctx: RawEndpointPrepareContext<'_>,
-    ) -> Result<Self, VlessRawPrepareError> {
-        let unsupported = VlessRawPrepareError::Unsupported;
-        if outbound
-            .mux()
-            .is_some_and(weneed_config_adapter::SessionMuxPlan::enabled)
-        {
-            return Err(unsupported("Shadowsocks uses settings.multiplex, not outbound.mux"));
-        }
-        Self::prepare_endpoint_inner(outbound, NativeEndpointProto::Shadowsocks(ss), ctx)
+        Self::prepare_endpoint_inner(outbound, protocol, ctx)
     }
 
     #[allow(
@@ -279,6 +159,7 @@ impl RawEndpoint {
             resolution_backend,
             selector,
             ws_domain_mode,
+            runtime,
             ..
         } = ctx;
         #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
@@ -286,7 +167,11 @@ impl RawEndpoint {
         let unsupported = VlessRawPrepareError::Unsupported;
         #[cfg(not(feature = "transport-xhttp"))]
         let _ = download_platform;
-        let unix_path = proto.unix_path();
+        let physical = outbound
+            .protocol()
+            .stream_server()
+            .ok_or(unsupported("missing physical stream server"))?;
+        let unix_path = physical.endpoint.unix_path();
         let body = match proto {
             NativeEndpointProto::Vless(vless) => {
                 match (vless.user().flow(), vless.user().encryption()) {
@@ -316,92 +201,37 @@ impl RawEndpoint {
         let unix_buffers = crate::unix_outbound::UnixDialBuffers::from_dial_options(outbound.dial_options());
         let dial_opts = outbound.dial_options();
         let has_explicit_resolver = dial_opts.has_explicit_domain_resolver;
-        let server = match proto {
-            NativeEndpointProto::Vless(vless) => {
-                if let Some(path) = vless.unix_path() {
-                    prepare_unix_physical_server(path, "VLESS server.unixPath requires Unix")?
-                } else {
-                    prepare_physical_endpoint_server(&PhysicalEndpointServerInput {
-                        address: vless.address(),
-                        port: vless.port(),
-                        discovery: vless.discovery(),
-                        dial_options: dial_opts,
-                        has_explicit_domain_resolver: has_explicit_resolver,
-                        backend: resolution_backend.as_ref(),
-                        selector: &selector,
-                        platform: &platform,
-                        named_resolver: vless.physical_resolver(),
-                        startup_domain: startup_ws,
-                        allow_ipv6: vless.is_native(),
-                    })?
-                }
+        let server = match physical.endpoint {
+            weneed_config_adapter::OutboundServerEndpointPlan::Unix { path, .. } => {
+                let message = match proto {
+                    NativeEndpointProto::Vless(_) => "VLESS server.unixPath requires Unix",
+                    NativeEndpointProto::Trojan(_) => "Trojan server.unixPath requires Unix",
+                    NativeEndpointProto::Vmess(_) => "unixPath requires a unix platform",
+                    NativeEndpointProto::Shadowsocks(_) => "Shadowsocks server.unixPath requires Unix",
+                };
+                prepare_unix_physical_server(path, message)?
             }
-            NativeEndpointProto::Trojan(trojan) => match trojan.endpoint() {
-                weneed_config_adapter::TrojanServerEndpoint::Tcp { address, port } => {
-                    prepare_physical_endpoint_server(&PhysicalEndpointServerInput {
-                        address,
-                        port: *port,
-                        discovery: trojan.discovery(),
-                        dial_options: dial_opts,
-                        has_explicit_domain_resolver: has_explicit_resolver,
-                        backend: resolution_backend.as_ref(),
-                        selector: &selector,
-                        platform: &platform,
-                        named_resolver: trojan.physical_resolver(),
-                        startup_domain: startup_ws,
-                        allow_ipv6: true,
-                    })?
-                }
-                weneed_config_adapter::TrojanServerEndpoint::Unix { path } => {
-                    prepare_unix_physical_server(path, "Trojan server.unixPath requires Unix")?
-                }
-            },
-            NativeEndpointProto::Vmess(vmess) => {
-                if let Some(path) = vmess.unix_path() {
-                    prepare_unix_physical_server(path, "unixPath requires a unix platform")?
-                } else {
-                    prepare_physical_endpoint_server(&PhysicalEndpointServerInput {
-                        address: vmess.address(),
-                        port: vmess.port(),
-                        discovery: vmess.discovery(),
-                        dial_options: dial_opts,
-                        has_explicit_domain_resolver: has_explicit_resolver,
-                        backend: resolution_backend.as_ref(),
-                        selector: &selector,
-                        platform: &platform,
-                        named_resolver: vmess.physical_resolver(),
-                        startup_domain: startup_ws,
-                        allow_ipv6: true,
-                    })?
-                }
+            weneed_config_adapter::OutboundServerEndpointPlan::Tcp { address, port, discovery } => {
+                prepare_physical_endpoint_server(&PhysicalEndpointServerInput {
+                    address,
+                    port: *port,
+                    discovery: discovery.as_ref(),
+                    dial_options: dial_opts,
+                    has_explicit_domain_resolver: has_explicit_resolver,
+                    backend: resolution_backend.as_ref(),
+                    selector: &selector,
+                    platform: &platform,
+                    named_resolver: physical.resolver,
+                    startup_domain: startup_ws,
+                })
             }
-            NativeEndpointProto::Shadowsocks(ss) => match ss.endpoint() {
-                weneed_config_adapter::ShadowsocksServerEndpoint::Tcp { address, port } => {
-                    prepare_physical_endpoint_server(&PhysicalEndpointServerInput {
-                        address,
-                        port: *port,
-                        discovery: ss.discovery(),
-                        dial_options: dial_opts,
-                        has_explicit_domain_resolver: has_explicit_resolver,
-                        backend: resolution_backend.as_ref(),
-                        selector: &selector,
-                        platform: &platform,
-                        named_resolver: ss.physical_resolver(),
-                        startup_domain: startup_ws,
-                        allow_ipv6: true,
-                    })?
-                }
-                weneed_config_adapter::ShadowsocksServerEndpoint::Unix { path } => {
-                    prepare_unix_physical_server(path, "Shadowsocks server.unixPath requires Unix")?
-                }
-            },
         };
         let legacy_source = match outbound.send_through() {
             None => None,
             Some(s) if s.prefix().is_some() => return Err(unsupported("sendThrough prefix")),
             Some(s) => match s.address() {
-                SendThroughAddressPlan::Ip(ip) if ip.is_ipv4() || proto.allow_ipv6() => Some(*ip),
-                _ => return Err(unsupported("sendThrough must be IPv4 literal")),
+                SendThroughAddressPlan::Ip(ip) => Some(*ip),
+                _ => return Err(unsupported("sendThrough must be an IP literal")),
             },
         };
         #[cfg(feature = "transport-xhttp")]
@@ -628,30 +458,30 @@ impl RawEndpoint {
                 }
                 _ => None,
             };
-            let separate_server = if let Some(path) = leg.unix_path.as_deref() {
-                Some(prepare_unix_physical_server(
-                    path,
-                    "XHTTP download server.unixPath requires Unix",
-                )?)
-            } else if leg.shares_main_target {
-                None
-            } else {
-                Some(prepare_physical_endpoint_server(&PhysicalEndpointServerInput {
-                    address: &leg.server,
-                    port: leg.port,
-                    discovery: leg.discovery.as_ref(),
-                    dial_options: &leg.dial_options,
-                    has_explicit_domain_resolver: leg.has_explicit_domain_resolver,
-                    backend: resolution_backend.as_ref(),
-                    selector: &selector,
-                    platform: &dl_platform,
-                    named_resolver: leg.resolver,
-                    startup_domain: false,
-                    allow_ipv6: proto.allow_ipv6(),
-                })?)
+            let separate_server = match &leg.endpoint {
+                weneed_config_adapter::OutboundServerEndpointPlan::Unix { path, .. } => {
+                    Some(prepare_unix_physical_server(
+                        path,
+                        "XHTTP download server.unixPath requires Unix",
+                    )?)
+                }
+                _ if leg.shares_main_target => None,
+                weneed_config_adapter::OutboundServerEndpointPlan::Tcp { address, port, discovery } => {
+                    Some(prepare_physical_endpoint_server(&PhysicalEndpointServerInput {
+                        address,
+                        port: *port,
+                        discovery: discovery.as_ref(),
+                        dial_options: &leg.dial_options,
+                        has_explicit_domain_resolver: leg.has_explicit_domain_resolver,
+                        backend: resolution_backend.as_ref(),
+                        selector: &selector,
+                        platform: &dl_platform,
+                        named_resolver: leg.resolver,
+                        startup_domain: false,
+                    }))
+                }
             };
-            let download_is_unix =
-                leg.unix_path.is_some() || (leg.shares_main_target && unix_path.is_some());
+            let download_is_unix = leg.endpoint.is_unix();
             let tcp = version != Some(Version::H3);
             if tcp && !download_is_unix {
                 dl_platform.validate_coverage(&[proto.tcp_purpose(matches!(
@@ -842,9 +672,7 @@ impl RawEndpoint {
             443u16
         };
         let physical_host_string = || {
-            proto
-                .tcp_address_port()
-                .filter(|(_, port)| *port != 0)
+            physical.endpoint.network()
                 .map_or_else(
                     || "localhost".to_owned(),
                     |(address, port)| {
@@ -894,47 +722,35 @@ impl RawEndpoint {
                         .map_or_else(physical_host_string, str::to_owned),
                 })
         });
-        let native_sources = proto.physical_sources();
-        let (mux_plan, mux_udp_enc, protocol) = match proto {
-            NativeEndpointProto::Vless(v) => (
-                v.multiplex().copied(),
-                Some(v.udp_encoding()),
-                RawProtocolRuntime::Vless(
-                    VlessOutboundRuntime::from_plan(v)
-                        .map_err(|_| VlessRawPrepareError::Configuration("invalid VLESS account"))?,
-                ),
+        let native_sources = physical.sources;
+        let protocol = match proto {
+            NativeEndpointProto::Vless(v) => RawProtocolRuntime::Vless(
+                VlessOutboundRuntime::from_plan(v)
+                    .map_err(|_| VlessRawPrepareError::Configuration("invalid VLESS account"))?,
             ),
-            NativeEndpointProto::Trojan(t) => (
-                t.multiplex().copied(),
-                None,
-                RawProtocolRuntime::Trojan(NativeTrojanOutboundState {
-                    password_sha224_hex: *t.password_sha224_hex(),
-                    vision_sync_marker: *t.vision_sync_marker(),
-                    flow: t.flow(),
-                    vision_padding: crate::trojan_accounts::vision_padding_params(t.vision_padding()),
-                    shadowsocks: t.shadowsocks().cloned(),
-                    tcp_relay: t.tcp_relay(),
-                    #[cfg(feature = "tun-tcp")]
-                    udp_relay: t.udp_relay(),
-                }),
-            ),
-            NativeEndpointProto::Shadowsocks(s) => (
-                s.multiplex().copied(),
-                None,
+            NativeEndpointProto::Trojan(t) => RawProtocolRuntime::Trojan(NativeTrojanOutboundState {
+                password_sha224_hex: *t.password_sha224_hex(),
+                vision_sync_marker: *t.vision_sync_marker(),
+                flow: t.flow(),
+                vision_padding: crate::trojan_accounts::vision_padding_params(t.vision_padding()),
+                shadowsocks: t.shadowsocks().cloned(),
+                tcp_relay: t.tcp_relay(),
+                #[cfg(feature = "tun-tcp")]
+                udp_relay: t.udp_relay(),
+            }),
+            NativeEndpointProto::Shadowsocks(s) => {
                 RawProtocolRuntime::Shadowsocks(NativeShadowsocksOutboundState {
                     plan: s.clone(),
                     response_bloom: Arc::new(
                         crate::shadowsocks_replay::PingPongBloomFilter::new_client(),
                     ),
-                }),
-            ),
-            NativeEndpointProto::Vmess(v) => (
-                v.multiplex().copied(),
-                Some(v.udp_encoding()),
-                RawProtocolRuntime::Vmess(Arc::new(NativeVmessCarrier::from_plan(v))),
-            ),
+                })
+            }
+            NativeEndpointProto::Vmess(v) => {
+                RawProtocolRuntime::Vmess(Arc::new(NativeVmessCarrier::from_plan(v)))
+            }
         };
-        let endpoint = Self {
+        let mut endpoint = Self {
             server,
             unix_buffers,
             legacy_source,
@@ -990,14 +806,29 @@ impl RawEndpoint {
             mux_pool: None,
             xudp_mux_pool: None,
         };
-        #[cfg(any(feature = "transport-grpc", feature = "experimental-vless-raw-async"))]
-        let mut endpoint = endpoint;
+        // gRPC connectors and multiplex pools clone the carrier. Install the
+        // owning generation's services before either captures the endpoint.
+        if let Some(services) = &runtime {
+            endpoint.set_ntp_clock(Some(Arc::clone(services.ntp_clock)));
+            #[cfg(feature = "transport-mkcp")]
+            if let Some(owner) = services.mkcp {
+                endpoint.set_mkcp_driver_owner(owner);
+            }
+            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            if let Some(owner) = services.quic {
+                endpoint.set_quic_registry(owner);
+            }
+            #[cfg(feature = "transport-xhttp")]
+            if let Some(owner) = services.xhttp {
+                endpoint.set_xhttp_tcp_registry(owner);
+            }
+        }
         #[cfg(feature = "transport-grpc")]
         if let Some(plan) = outbound
             .stream()
             .and_then(weneed_config_adapter::StreamPlan::grpc)
         {
-            let host = proto.tcp_address_port().map_or_else(
+            let host = physical.endpoint.network().map_or_else(
                 String::new,
                 |(address, port)| match address {
                     AddressPlan::Ip(ip) => format!("{ip}:{port}"),
@@ -1043,13 +874,7 @@ impl RawEndpoint {
             pool.configure_native_pool(plan);
             endpoint.grpc = Some(pool);
         }
-        if let NativeEndpointProto::Vmess(native) = proto {
-            endpoint.init_mux_pool_vmess(native);
-        } else if let NativeEndpointProto::Trojan(native) = proto {
-            endpoint.init_trojan_mux_pool(native);
-        } else if let Some(plan) = mux_plan.filter(|m| m.enabled) {
-            endpoint.init_mux_pool_parts(plan, mux_udp_enc);
-        }
+        endpoint.initialize_multiplexing(proto, runtime.is_some());
         Ok(endpoint)
     }
 

@@ -152,30 +152,15 @@ impl ClientPlan {
     ) -> Result<Self, VlessRawPrepareError> {
         let invalid = VlessRawPrepareError::Configuration;
         let fallback_address = match outbound.protocol() {
-            OutboundProtocolPlan::Vless(vless) => vless.address(),
-            OutboundProtocolPlan::Trojan(trojan) => trojan
-                .native()
-                .and_then(|native| native.tcp_endpoint())
+            protocol @ (OutboundProtocolPlan::Vless(_)
+            | OutboundProtocolPlan::Trojan(_)
+            | OutboundProtocolPlan::Vmess(_)
+            | OutboundProtocolPlan::Shadowsocks(_)) => protocol
+                .stream_server()
+                .and_then(|server| server.endpoint.network())
                 .map(|(address, _)| address)
                 .ok_or_else(|| invalid("XHTTP/H3 requires TCP endpoint"))?,
-            OutboundProtocolPlan::Vmess(vmess) => {
-                let native = vmess
-                    .native()
-                    .ok_or_else(|| invalid("XHTTP/H3 requires VLESS, native Trojan, native VMess, or Shadowsocks"))?;
-                if native.is_unix() {
-                    return Err(invalid("XHTTP/H3 requires TCP endpoint"));
-                }
-                native.address()
-            }
-            OutboundProtocolPlan::Shadowsocks(ss) => ss
-                .tcp_endpoint()
-                .map(|(address, _)| address)
-                .ok_or_else(|| invalid("XHTTP/H3 requires TCP endpoint"))?,
-            _ => {
-                return Err(invalid(
-                    "XHTTP/H3 requires VLESS, native Trojan, native VMess, or Shadowsocks",
-                ))
-            }
+            _ => return Err(invalid("XHTTP/H3 requires VLESS, Trojan, VMess, or Shadowsocks")),
         };
         let (Some(xhttp), StreamSecurityPlan::Tls(tls)) = (stream.xhttp(), stream.security())
         else {

@@ -9,12 +9,15 @@
 //! immune to caller cancellation, active-only `Heartbeat(0x04)`, `HoppingUdpSocket`
 //! (ports/IPs and local source-port rotation), and all 4 UDP modes (`native`, `quic`,
 //! `sing-UoTv2`, `sing-UoTv1`).
+#[cfg(feature = "tun-tcp")]
 use crate::dial_detour::PlatformNetworkDetourExt as _;
 
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
+#[cfg(feature = "tun-tcp")]
+use std::sync::atomic::AtomicU16;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,17 +29,25 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{Semaphore, mpsc};
 use weneed_config_adapter::{
     AddressPlan, DirectDialSources, GeneralQuicLimits, NativeQuicCongestion,
-    NativeQuicGeneralPlan, NativeTuicOutboundPlan, TuicUdpEncoding,
+    NativeQuicGeneralPlan, NativeTuicOutboundPlan,
 };
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{AddressSelector, Destination, Network};
+use weneed_routing_core::Destination;
+#[cfg(feature = "tun-tcp")]
+use weneed_config_adapter::TuicUdpEncoding;
+#[cfg(feature = "tun-tcp")]
+use weneed_routing_core::Network;
 
 use super::protocol::{
-    CLOSE_ERR_CODE_OK, CMD_HEARTBEAT, CMD_PACKET, DEFAULT_MAX_DATAGRAM_FRAME_SIZE,
-    InboundDatagram, TUIC_VERSION, TuicAddress, UdpFragments, decode_datagram,
-    derive_ekm_token, encode_authenticate, encode_connect, encode_dissociate, encode_heartbeat,
-    encode_packet_datagrams, encode_packet_uni, read_packet_uni_after_cmd,
+    CLOSE_ERR_CODE_OK, CMD_HEARTBEAT, CMD_PACKET, InboundDatagram, TUIC_VERSION, TuicAddress,
+    UdpFragments, decode_datagram, derive_ekm_token, encode_authenticate, encode_connect,
+    encode_heartbeat, read_packet_uni_after_cmd,
 };
+#[cfg(feature = "tun-tcp")]
+use super::protocol::{
+    DEFAULT_MAX_DATAGRAM_FRAME_SIZE, encode_dissociate, encode_packet_datagrams, encode_packet_uni,
+};
+#[cfg(feature = "tun-tcp")]
 use super::uot::{
     QuicBiIo, UOT_V1_MAGIC_DOMAIN, UOT_V2_MAGIC_DOMAIN, encode_addr_parser_dest,
     encode_socks5_addr,
@@ -272,6 +283,7 @@ pub struct PooledSession {
     udp_sessions: TuicUdpSessionMap,
     active_ops: Arc<AtomicU32>,
     next_assoc_id: AtomicU32,
+    #[cfg(feature = "tun-tcp")]
     next_packet_id: AtomicU16,
     tls_auth_gen: Option<(Arc<AtomicU64>, u64)>,
     cert_not_after_unix_secs: Arc<AtomicI64>,
@@ -301,6 +313,7 @@ impl PooledSession {
             && (!for_udp_native_or_quic || !self.assoc_exhausted())
     }
 
+    #[cfg(feature = "tun-tcp")]
     fn alloc_assoc_id(&self) -> Option<u16> {
         let mut cur = self.next_assoc_id.load(Ordering::Acquire);
         loop {
@@ -369,12 +382,15 @@ mod tuic_ntp_clock_tests {
         };
         let ep = TuicOutboundEndpoint::prepare(
             plan,
-            PlatformNetwork::default(),
-            Arc::new(RawCounters::default()),
-            None,
-            Arc::new(weneed_routing_core::FirstAddress),
-            NativeQuicGeneralPlan::default(),
-            GeneralQuicLimits::default(),
+            crate::quic_endpoint::QuicEndpointPrepareContext {
+                dial_options: None,
+                platform: PlatformNetwork::default(),
+                counters: Arc::new(RawCounters::default()),
+                resolution_backend: None,
+                selector: Arc::new(weneed_routing_core::FirstAddress),
+                general_quic: NativeQuicGeneralPlan::default(),
+                quic_limits: GeneralQuicLimits::default(),
+            },
         )
         .unwrap();
 
@@ -433,12 +449,15 @@ mod tuic_ntp_clock_tests {
             };
             TuicOutboundEndpoint::prepare(
                 plan,
-                PlatformNetwork::default(),
-                Arc::new(RawCounters::default()),
-                None,
-                Arc::new(weneed_routing_core::FirstAddress),
-                NativeQuicGeneralPlan::default(),
-                GeneralQuicLimits::default(),
+                crate::quic_endpoint::QuicEndpointPrepareContext {
+                    dial_options: None,
+                    platform: PlatformNetwork::default(),
+                    counters: Arc::new(RawCounters::default()),
+                    resolution_backend: None,
+                    selector: Arc::new(weneed_routing_core::FirstAddress),
+                    general_quic: NativeQuicGeneralPlan::default(),
+                    quic_limits: GeneralQuicLimits::default(),
+                },
             )
             .unwrap()
         };
@@ -551,12 +570,15 @@ mod tuic_ntp_clock_tests {
         };
         let ep = TuicOutboundEndpoint::prepare(
             plan,
-            PlatformNetwork::default(),
-            Arc::new(RawCounters::default()),
-            None,
-            Arc::new(weneed_routing_core::FirstAddress),
-            NativeQuicGeneralPlan::default(),
-            GeneralQuicLimits::default(),
+            crate::quic_endpoint::QuicEndpointPrepareContext {
+                dial_options: None,
+                platform: PlatformNetwork::default(),
+                counters: Arc::new(RawCounters::default()),
+                resolution_backend: None,
+                selector: Arc::new(weneed_routing_core::FirstAddress),
+                general_quic: NativeQuicGeneralPlan::default(),
+                quic_limits: GeneralQuicLimits::default(),
+            },
         )
         .unwrap();
 
@@ -605,50 +627,23 @@ pub struct TuicOutboundEndpoint {
 }
 
 impl TuicOutboundEndpoint {
-    /// Prepares a TUIC client outbound endpoint with default dial options.
+    /// Prepares the endpoint with the caller's dial plan and QUIC resource limits.
     ///
     /// # Errors
     /// Returns [`VlessRawPrepareError`] if TLS or ECH client configuration fails.
     pub fn prepare(
         plan: &NativeTuicOutboundPlan,
-        platform: PlatformNetwork,
-        counters: Arc<RawCounters>,
-        resolution_backend: Option<crate::server_resolution::ServerResolutionBackend>,
-        selector: Arc<dyn AddressSelector>,
-        general_quic: NativeQuicGeneralPlan,
-        quic_limits: GeneralQuicLimits,
+        context: crate::quic_endpoint::QuicEndpointPrepareContext<'_>,
     ) -> Result<Self, VlessRawPrepareError> {
-        Self::prepare_with_dial(
-            plan,
-            None,
+        let crate::quic_endpoint::QuicEndpointPrepareContext {
+            dial_options,
             platform,
             counters,
             resolution_backend,
             selector,
             general_quic,
             quic_limits,
-        )
-    }
-
-    /// Prepares a TUIC client outbound endpoint with optional outbound dial options.
-    ///
-    /// # Errors
-    /// Returns [`VlessRawPrepareError`] if TLS or ECH client configuration fails.
-    #[allow(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "public TUIC outbound preparation entry point takes explicit plan, dial, platform, resolver, QUIC, and live mTLS parameters"
-    )]
-    pub fn prepare_with_dial(
-        plan: &NativeTuicOutboundPlan,
-        dial_options: Option<&weneed_config_adapter::OutboundDialOptions>,
-        platform: PlatformNetwork,
-        counters: Arc<RawCounters>,
-        resolution_backend: Option<crate::server_resolution::ServerResolutionBackend>,
-        selector: Arc<dyn AddressSelector>,
-        general_quic: NativeQuicGeneralPlan,
-        quic_limits: GeneralQuicLimits,
-    ) -> Result<Self, VlessRawPrepareError> {
+        } = context;
         let explicit_empty_alpn = plan.tls().alpn.as_ref().is_some_and(|a| a.is_empty());
         let base_tls_config = build_remote_tls_client_config(
             Some(plan.tls()),
@@ -1138,6 +1133,7 @@ impl TuicOutboundEndpoint {
             udp_sessions,
             active_ops,
             next_assoc_id: AtomicU32::new(0),
+            #[cfg(feature = "tun-tcp")]
             next_packet_id: AtomicU16::new(1),
             tls_auth_gen: auth_gen_snapshot,
             cert_not_after_unix_secs: cert_not_after,

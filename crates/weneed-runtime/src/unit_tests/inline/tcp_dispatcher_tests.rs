@@ -1,13 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use weneed_protocols::hooks::MuxRegistryGuard;
 
-use weneed_reality_server_flight::CancellationToken;
 use weneed_config_adapter::{CoreConfigPlan, parse_native_config_json};
+use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
 use weneed_socks_wire::SocksReplyCode;
 
@@ -17,6 +20,15 @@ use crate::{
 };
 
 use super::*;
+use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, TcpDispatchRequest};
+use crate::outbound_mux_pool::NullMuxObserver;
+use crate::socks_handshake::SocksReplyVersion;
+use crate::socks_raw_async_session::{
+    AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawUploadReady,
+};
+use crate::tcp_outbound::raw::RawDispatchBundle;
+
+const BOUND: Duration = Duration::from_secs(15);
 
 fn plan_json(outbounds: &str, route: &str) -> String {
     format!(
@@ -81,82 +93,158 @@ fn platform(coverage: PlatformNetworkCoverage) -> PlatformNetwork {
     PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), coverage)
 }
 
-fn dispatch_deadline() -> Instant {
-    Instant::now() + Duration::from_secs(2)
+fn prepare<R: Resolver + Send + Sync + 'static>(
+    config: &CoreConfigPlan,
+    resolver: R,
+    network: PlatformNetwork,
+) -> RawDispatchBundle {
+    let poll = Duration::from_millis(10);
+    let handshake = crate::SocksHandshakePolicy::new(BOUND, poll).expect("handshake policy");
+    let session = crate::SocksSessionPolicy::new(handshake, BOUND, poll).expect("session policy");
+    let listener =
+        crate::SocksListenerPolicy::new(4, 4, poll, BOUND, session).expect("listener policy");
+    let policy = crate::CoreHostPolicy::new(2, listener, poll, poll, BOUND).expect("host policy");
+    crate::tcp_outbound::raw::prepare(config, resolver, FirstAddress, network, policy, None, None)
+        .expect("prepare the native dispatcher")
 }
 
-#[test]
-fn blackhole_has_no_dns_or_platform_side_effect() {
+async fn open(
+    bundle: &RawDispatchBundle,
+    pending: &PendingSocksConnect,
+    cancel: &CancellationToken,
+) -> Result<(NativeDispatch<RawUploadReady>, MuxRegistryGuard), TcpDispatchError> {
+    let registration = MuxRegistryGuard::register(&bundle.registry);
+    let dispatch = bundle
+        .dispatcher
+        .dispatch_tcp(TcpDispatchRequest {
+            pending,
+            session_id: Some(registration.id),
+            deadline: Instant::now() + BOUND,
+            cancel,
+            scope: None,
+            source: None,
+            sniff_source: None,
+            report_route_drop: false,
+        })
+        .await?;
+    Ok((dispatch, registration))
+}
+
+async fn relay(
+    ready: RawUploadReady,
+    frontend: tokio::io::DuplexStream,
+    local: SocketAddr,
+    prefix: Vec<u8>,
+    cancellation: &CancellationToken,
+) -> AsyncRawSocksSessionTermination {
+    let mut report = AsyncRawSocksSessionReport::new_report();
+    let (mut reader, mut writer) = tokio::io::split(frontend);
+    Box::pin(ready.serve_ready_split_io(
+        &mut reader,
+        &mut writer,
+        local,
+        prefix,
+        SocksReplyVersion::V5,
+        false,
+        Instant::now() + BOUND,
+        Instant::now(),
+        cancellation,
+        &NullMuxObserver,
+        &mut report,
+    ))
+    .await
+    .expect("native relay")
+}
+
+#[tokio::test]
+async fn blackhole_has_no_dns_or_platform_side_effect() {
     let plan = plan(
         r#"[{"protocol":"direct","tag":"direct"}]"#,
         r#"{"rules":[{"action":{"type":"reject"}}]}"#,
     );
     let platform =
         platform(PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp));
-    let dispatcher = TcpDispatcher::from_plans(
-        plan.outbounds(),
-        plan.routing(),
-        NeverResolver,
-        FirstAddress,
-        platform.clone(),
-        Duration::from_millis(10),
-    )
-    .unwrap();
-    let outcome = dispatcher
-        .dispatch(
-            pending_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), 9, b"discarded"),
-            dispatch_deadline(),
-            &CancellationToken::new(),
-        )
-        .unwrap();
-    assert!(matches!(outcome, TcpDispatchOutcome::Blocked));
-    assert_eq!(outcome.socks_reply(), SocksReplyCode::ConnectionNotAllowed);
+    let bundle = prepare(&plan, NeverResolver, platform.clone());
+    let pending = pending_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), 9, b"discarded");
+    let (outcome, _registration) = open(&bundle, &pending, &CancellationToken::new())
+        .await
+        .expect("rejection");
+    assert!(matches!(outcome, NativeDispatch::Blocked));
+    assert_eq!(
+        TcpDispatchError::RouteRejected.socks_reply(),
+        SocksReplyCode::ConnectionNotAllowed
+    );
     assert_eq!(platform.report(), PlatformNetworkReport::default());
-    assert_eq!(dispatcher.report().blocked(), 1);
-    assert_eq!(dispatcher.report().established(), 0);
+    assert_eq!(bundle.counters.snapshot().blocked(), 1);
+    assert_eq!(bundle.counters.snapshot().established(), 0);
 }
 
-#[test]
-fn freedom_ip_connects_once_through_platform_and_retains_prefix() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap();
+#[tokio::test]
+async fn freedom_ip_connects_once_and_delivers_the_prefix_before_half_close() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("loopback listener");
+    let target = listener.local_addr().expect("listener address");
     let plan = plan(
         r#"[{"protocol":"direct","tag":"direct"}]"#,
         r#"{"final":"direct"}"#,
     );
     let platform =
         platform(PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp));
-    let dispatcher = TcpDispatcher::from_plans(
-        plan.outbounds(),
-        plan.routing(),
-        NeverResolver,
-        FirstAddress,
-        platform.clone(),
-        Duration::from_millis(10),
-    )
-    .unwrap();
-    let TcpDispatchOutcome::Established(session) = dispatcher
-        .dispatch(
-            pending_ip(target.ip(), target.port(), b"first payload"),
-            dispatch_deadline(),
-            &CancellationToken::new(),
-        )
-        .unwrap()
+    let bundle = prepare(&plan, NeverResolver, platform.clone());
+    let mut pending = pending_ip(target.ip(), target.port(), b"first payload");
+    let cancel = CancellationToken::new();
+    let (NativeDispatch::UploadReady(ready), _registration) =
+        open(&bundle, &pending, &cancel).await.expect("dial")
     else {
-        panic!("Freedom must establish");
+        panic!("direct TCP must establish")
     };
-    let (accepted, _) = listener.accept().unwrap();
-    drop(accepted);
-    assert_eq!(session.initial_payload(), b"first payload");
+    assert_eq!(pending.initial_payload(), b"first payload");
+    let prefix = pending.take_initial_payload();
+    assert_eq!(pending.initial_payload(), b"");
+    let (frontend, mut client) = tokio::io::duplex(512);
+    client
+        .write_all(b" + next")
+        .await
+        .expect("queue client data");
+    client.shutdown().await.expect("client write EOF");
+    tokio::time::timeout(BOUND, async {
+        let peer = async {
+            let (mut socket, _) = listener.accept().await.expect("accept direct connection");
+            let mut bytes = Vec::new();
+            socket
+                .read_to_end(&mut bytes)
+                .await
+                .expect("read through upload EOF");
+            assert_eq!(&bytes, b"first payload + next");
+            socket
+                .write_all(b"response tail")
+                .await
+                .expect("write after peer EOF");
+            socket.shutdown().await.expect("close response");
+        };
+        let (end, ()) = tokio::join!(relay(ready, frontend, target, prefix, &cancel), peer);
+        assert_eq!(end, AsyncRawSocksSessionTermination::DirectionsClosed);
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("receive SOCKS reply and tail");
+        assert_eq!(&response[..4], &[5, 0, 0, 1]);
+        assert_eq!(&response[10..], b"response tail");
+    })
+    .await
+    .expect("direct stream should complete");
     assert_eq!(platform.report().connects_completed(), 1);
-    assert_eq!(dispatcher.report().established(), 1);
-    assert_eq!(session.socks_reply(), SocksReplyCode::Succeeded);
+    assert_eq!(bundle.counters.snapshot().established(), 1);
 }
 
-#[test]
-fn ordered_route_and_domain_freedom_share_the_injected_resolver() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap();
+#[tokio::test]
+async fn ordered_route_and_domain_freedom_share_the_injected_resolver() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("loopback listener");
+    let target = listener.local_addr().expect("listener address");
     let plan = plan(
         r#"[{"protocol":"direct","tag":"direct"}]"#,
         r#"{
@@ -178,40 +266,24 @@ fn ordered_route_and_domain_freedom_share_the_injected_resolver() {
     };
     let platform =
         platform(PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp));
-    let dispatcher = TcpDispatcher::from_plans(
-        plan.outbounds(),
-        plan.routing(),
-        resolver,
-        FirstAddress,
-        platform,
-        Duration::from_millis(10),
-    )
-    .unwrap();
-
+    let bundle = prepare(&plan, resolver, platform);
+    let cancel = CancellationToken::new();
+    let denied = pending_domain(b"blocked.test", target.port());
     assert!(matches!(
-        dispatcher
-            .dispatch(
-                pending_domain(b"blocked.test", target.port()),
-                dispatch_deadline(),
-                &CancellationToken::new(),
-            )
-            .unwrap(),
-        TcpDispatchOutcome::Blocked
+        open(&bundle, &denied, &cancel).await,
+        Ok((NativeDispatch::Blocked, _))
     ));
     assert_eq!(calls.load(Ordering::Acquire), 0);
-
-    assert!(matches!(
-        dispatcher
-            .dispatch(
-                pending_domain(b"allowed.test", target.port()),
-                dispatch_deadline(),
-                &CancellationToken::new(),
-            )
-            .unwrap(),
-        TcpDispatchOutcome::Established(_)
-    ));
-    let (accepted, _) = listener.accept().unwrap();
-    drop(accepted);
+    let accepted = pending_domain(b"allowed.test", target.port());
+    let outcome = open(&bundle, &accepted, &cancel)
+        .await
+        .expect("resolve and open");
+    assert!(matches!(outcome, (NativeDispatch::UploadReady(_), _)));
+    let (peer, _) = tokio::time::timeout(BOUND, listener.accept())
+        .await
+        .expect("expected a direct connection")
+        .expect("accept direct stream");
+    drop((peer, outcome));
     assert_eq!(calls.load(Ordering::Acquire), 1);
 }
 
@@ -241,13 +313,12 @@ fn preparation_closes_tags_references_capabilities_and_platform_coverage() {
     );
     let platform = platform(PlatformNetworkCoverage::none());
     assert!(matches!(
-        TcpDispatcher::from_plans(
+        TcpDispatcher::from_native_plans(
             freedom.outbounds(),
             freedom.routing(),
             NeverResolver,
             FirstAddress,
-            platform.clone(),
-            Duration::from_millis(10),
+            &platform,
         ),
         Err(TcpDispatcherBuildError::PlatformCoverage(
             crate::PlatformNetworkError::UnsupportedPurpose {
@@ -258,8 +329,8 @@ fn preparation_closes_tags_references_capabilities_and_platform_coverage() {
     assert_eq!(platform.report(), PlatformNetworkReport::default());
 }
 
-#[test]
-fn dispatch_failures_map_to_stable_socks_replies_without_lower_text() {
+#[tokio::test]
+async fn dispatch_failures_map_to_stable_socks_replies_without_lower_text() {
     let calls = Arc::new(AtomicUsize::new(0));
     let resolver = TestResolver {
         result: Err(ResolveError::failed("private resolver text")),
@@ -269,22 +340,13 @@ fn dispatch_failures_map_to_stable_socks_replies_without_lower_text() {
         r#"[{"protocol":"direct","tag":"direct"}]"#,
         r#"{"final":"direct"}"#,
     );
-    let dispatcher = TcpDispatcher::from_plans(
-        plan.outbounds(),
-        plan.routing(),
-        resolver,
-        FirstAddress,
-        platform(PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp)),
-        Duration::from_millis(10),
-    )
-    .unwrap();
-    let error = dispatcher
-        .dispatch(
-            pending_domain(b"unavailable.test", 443),
-            dispatch_deadline(),
-            &CancellationToken::new(),
-        )
-        .unwrap_err();
+    let network =
+        platform(PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp));
+    let bundle = prepare(&plan, resolver, network);
+    let pending = pending_domain(b"unavailable.test", 443);
+    let Err(error) = open(&bundle, &pending, &CancellationToken::new()).await else {
+        panic!("failed resolver must not establish a stream")
+    };
     assert_eq!(error.socks_reply(), SocksReplyCode::NetworkUnreachable);
     assert!(!format!("{error:?}").contains("private resolver text"));
     assert!(!format!("{error}").contains("unavailable.test"));
@@ -309,10 +371,13 @@ fn dispatch_failures_map_to_stable_socks_replies_without_lower_text() {
         SocksReplyCode::ConnectionNotAllowed
     );
 }
-#[test]
-fn freedom_into_parts_transfers_lease_to_the_relay_abort_owner() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = listener.local_addr().unwrap();
+
+#[tokio::test]
+async fn direct_relay_owns_its_lease_until_cancellation() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("loopback listener");
+    let target = listener.local_addr().expect("listener address");
     let plan = plan(
         r#"[{"protocol":"direct","tag":"direct"}]"#,
         r#"{"final":"direct"}"#,
@@ -320,32 +385,38 @@ fn freedom_into_parts_transfers_lease_to_the_relay_abort_owner() {
     let platform =
         platform(PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp));
     let authority = platform.network_authority().clone();
-    let dispatcher = TcpDispatcher::from_plans(
-        plan.outbounds(),
-        plan.routing(),
-        NeverResolver,
-        FirstAddress,
-        platform,
-        Duration::from_millis(10),
-    )
-    .unwrap();
-    let TcpDispatchOutcome::Established(session) = dispatcher
-        .dispatch(
-            pending_ip(target.ip(), target.port(), &[]),
-            dispatch_deadline(),
-            &CancellationToken::new(),
-        )
-        .unwrap()
+    let bundle = prepare(&plan, NeverResolver, platform);
+    let cancel = CancellationToken::new();
+    let pending = pending_ip(target.ip(), target.port(), &[]);
+    let (NativeDispatch::UploadReady(ready), _registration) =
+        open(&bundle, &pending, &cancel).await.expect("dial")
     else {
-        panic!("Freedom must establish");
+        panic!("direct TCP must establish")
     };
-    let (accepted, _) = listener.accept().unwrap();
+    assert!(ready.network_lease_id().is_some());
     assert_eq!(authority.snapshot().active_leases, 1);
-    let relay_parts = session.into_parts();
-    assert_eq!(authority.snapshot().active_leases, 1);
-    drop(relay_parts);
-    drop(accepted);
+    let (frontend, mut client) = tokio::io::duplex(512);
+    tokio::time::timeout(BOUND, async {
+        let stop = async {
+            let (peer, _) = listener.accept().await.expect("accept direct connection");
+            let mut reply = [0; 10];
+            client
+                .read_exact(&mut reply)
+                .await
+                .expect("SOCKS success reply");
+            assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+            assert_eq!(authority.snapshot().active_leases, 1);
+            cancel.cancel();
+            peer
+        };
+        let (end, peer) = tokio::join!(relay(ready, frontend, target, Vec::new(), &cancel), stop);
+        assert_eq!(end, AsyncRawSocksSessionTermination::Cancelled);
+        drop(peer);
+    })
+    .await
+    .expect("cancelled relay must drain");
     assert_eq!(authority.snapshot().active_leases, 0);
+    assert_eq!(bundle.io_counters.io.values().0, 0);
 }
 
 struct FixedFamilyResolver {
@@ -358,8 +429,8 @@ impl Resolver for FixedFamilyResolver {
     }
 }
 
-#[test]
-fn single_stack_ip_strategy_rejects_mismatched_dns_family_pool() {
+#[tokio::test]
+async fn single_stack_ip_strategy_rejects_mismatched_dns_family_pool() {
     for (ip_strategy, dns_addr) in [
         ("ipv4Only", "2001:db8::1".parse::<IpAddr>().unwrap()),
         ("ipv6Only", "198.51.100.1".parse::<IpAddr>().unwrap()),
@@ -384,22 +455,15 @@ fn single_stack_ip_strategy_rejects_mismatched_dns_family_pool() {
         .unwrap();
         let platform =
             platform(PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp));
-        let dispatcher = TcpDispatcher::from_plans(
-            plan.outbounds(),
-            plan.routing(),
+        let bundle = prepare(
+            &plan,
             FixedFamilyResolver { addr: dns_addr },
-            FirstAddress,
             platform.clone(),
-            Duration::from_millis(10),
-        )
-        .unwrap();
-        let err = dispatcher
-            .dispatch(
-                pending_domain(b"example.test", 443),
-                dispatch_deadline(),
-                &CancellationToken::new(),
-            )
-            .unwrap_err();
+        );
+        let pending = pending_domain(b"example.test", 443);
+        let Err(err) = open(&bundle, &pending, &CancellationToken::new()).await else {
+            panic!("mismatched address family must be rejected before a socket is created")
+        };
         assert_eq!(err, TcpDispatchError::DnsNoAddress);
         assert_eq!(platform.report().sockets_created(), 0);
     }
@@ -407,7 +471,6 @@ fn single_stack_ip_strategy_rejects_mismatched_dns_family_pool() {
 
 #[test]
 fn native_bind_wait_timeout_honors_global_inbound_and_user_profiles() {
-
     let plan = weneed_config_adapter::parse_native_config_json(
         r#"{
             "general": {
@@ -441,16 +504,7 @@ fn native_bind_wait_timeout_honors_global_inbound_and_user_profiles() {
     )
     .unwrap();
     let net_platform = platform(PlatformNetworkCoverage::all());
-    let poll = Duration::from_millis(10);
-    let deadline = Duration::from_secs(2);
-    let handshake = crate::SocksHandshakePolicy::new(deadline, poll).unwrap();
-    let session = crate::SocksSessionPolicy::new(handshake, deadline, poll).unwrap();
-    let listener = crate::SocksListenerPolicy::new(4, 4, poll, deadline, session).unwrap();
-    let policy = crate::CoreHostPolicy::new(2, listener, poll, poll, deadline).unwrap();
-    let dispatcher = crate::tcp_outbound::raw::prepare(
-        &plan, NeverResolver, FirstAddress, net_platform, policy, None, None,
-    ).unwrap().dispatcher;
-
+    let dispatcher = prepare(&plan, NeverResolver, net_platform).dispatcher;
     assert_eq!(
         dispatcher.bind_wait_timeout(Some("in_default"), None),
         Duration::from_secs(17),

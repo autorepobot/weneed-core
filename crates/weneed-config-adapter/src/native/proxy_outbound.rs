@@ -9,13 +9,13 @@ use weneed_routing_core::DnsResolverId;
 use zeroize::Zeroizing;
 
 use super::security::{
-    ProxyOutboundSecurityOptions, RawProxyOutboundKind, Role, parse_proxy_outbound_security,
+    ProxyOutboundSecurityOptions, RawProxyOutboundKind, parse_proxy_outbound_security,
 };
 use super::{empty_object, invalid, optional_bool, optional_string, take_object};
 use crate::handler::DirectDialSources;
 use crate::json::{JsonObject, field_path};
 use crate::ws::{is_protected_header, is_token};
-use crate::{AddressPlan, ConfigError, ConfigWarning, StreamPlan, StreamSecurityPlan};
+use crate::{ConfigError, ConfigWarning, StreamPlan, StreamSecurityPlan};
 
 /// Selected upstream HTTP CONNECT protocol version.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -57,10 +57,7 @@ impl fmt::Debug for HttpBasicCredentials {
 /// Validated `protocol: "http"` outbound plan.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HttpOutboundPlan {
-    address: AddressPlan,
-    port: u16,
-    unix_path: Option<Box<str>>,
-    discovery: Option<crate::ServerDiscoveryPlan>,
+    endpoint: crate::OutboundServerEndpointPlan,
     http_version: HttpProxyVersion,
     auth: Option<HttpBasicCredentials>,
     headers: Vec<(String, String)>,
@@ -69,29 +66,10 @@ pub struct HttpOutboundPlan {
 }
 
 impl HttpOutboundPlan {
+    /// Returns the configured network or Unix server, including discovery settings.
     #[must_use]
-    pub const fn address(&self) -> &AddressPlan {
-        &self.address
-    }
-
-    #[must_use]
-    pub const fn port(&self) -> u16 {
-        self.port
-    }
-
-    #[must_use]
-    pub fn unix_path(&self) -> Option<&str> {
-        self.unix_path.as_deref()
-    }
-
-    #[must_use]
-    pub const fn is_unix(&self) -> bool {
-        self.unix_path.is_some()
-    }
-
-    #[must_use]
-    pub const fn discovery(&self) -> Option<&crate::ServerDiscoveryPlan> {
-        self.discovery.as_ref()
+    pub const fn endpoint(&self) -> &crate::OutboundServerEndpointPlan {
+        &self.endpoint
     }
 
     #[must_use]
@@ -141,10 +119,7 @@ pub enum SocksUdpEncoding {
 /// Validated `protocol: "socks"` outbound plan.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SocksOutboundPlan {
-    address: AddressPlan,
-    port: u16,
-    unix_path: Option<Box<str>>,
-    discovery: Option<crate::ServerDiscoveryPlan>,
+    endpoint: crate::OutboundServerEndpointPlan,
     version: SocksOutboundVersion,
     username: Option<String>,
     password: Option<Zeroizing<String>>,
@@ -160,10 +135,7 @@ impl fmt::Debug for SocksOutboundPlan {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SocksOutboundPlan")
-            .field("address", &self.address)
-            .field("port", &self.port)
-            .field("unix_path", &self.unix_path)
-            .field("discovery", &self.discovery)
+            .field("endpoint", &self.endpoint)
             .field("version", &self.version)
             .field("username", &self.username)
             .field("has_password", &self.password.is_some())
@@ -178,29 +150,10 @@ impl fmt::Debug for SocksOutboundPlan {
 }
 
 impl SocksOutboundPlan {
+    /// Returns the configured network or Unix server, including discovery settings.
     #[must_use]
-    pub const fn address(&self) -> &AddressPlan {
-        &self.address
-    }
-
-    #[must_use]
-    pub const fn port(&self) -> u16 {
-        self.port
-    }
-
-    #[must_use]
-    pub fn unix_path(&self) -> Option<&str> {
-        self.unix_path.as_deref()
-    }
-
-    #[must_use]
-    pub const fn is_unix(&self) -> bool {
-        self.unix_path.is_some()
-    }
-
-    #[must_use]
-    pub const fn discovery(&self) -> Option<&crate::ServerDiscoveryPlan> {
-        self.discovery.as_ref()
+    pub const fn endpoint(&self) -> &crate::OutboundServerEndpointPlan {
+        &self.endpoint
     }
 
     #[must_use]
@@ -272,17 +225,10 @@ fn reject_forbidden_tunnel_fields(object: &mut JsonObject, protocol: &str) -> Re
     Ok(())
 }
 
-type ParsedOutboundServer = (
-    AddressPlan,
-    u16,
-    Option<Box<str>>,
-    Option<crate::ServerDiscoveryPlan>,
-);
-
 fn parse_outbound_server(
     object: &mut JsonObject,
     tun_platform: crate::TunHostPlatform,
-) -> Result<ParsedOutboundServer, ConfigError> {
+) -> Result<crate::OutboundServerEndpointPlan, ConfigError> {
     let parsed = super::server_plan::parse_outbound_server_endpoint(
         object,
         true,
@@ -290,19 +236,7 @@ fn parse_outbound_server(
         None,
         tun_platform,
     )?;
-    match parsed.endpoint {
-        crate::OutboundServerEndpointPlan::Unix { path, .. } => Ok((
-            AddressPlan::Ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-            0,
-            Some(path),
-            None,
-        )),
-        crate::OutboundServerEndpointPlan::Tcp {
-            address,
-            port,
-            discovery,
-        } => Ok((address, port, None, discovery)),
-    }
+    Ok(parsed.endpoint)
 }
 
 pub(super) fn http_outbound(
@@ -326,7 +260,7 @@ pub(super) fn http_outbound(
     let has_detour = *has_detour;
     let tun_platform = *tun_platform;
     reject_forbidden_tunnel_fields(object, "http")?;
-    let (address, port, unix_path, discovery) = parse_outbound_server(object, tun_platform)?;
+    let endpoint = parse_outbound_server(object, tun_platform)?;
     let mut settings = take_object(object, "settings")?
         .unwrap_or_else(|| empty_object(object.field_path("settings")));
     let version_path = settings.field_path("httpVersion");
@@ -343,7 +277,7 @@ pub(super) fn http_outbound(
 
     let (stream, handshake_timeout) = parse_proxy_outbound_security(
         object,
-        Role::Client(&address, port),
+        &endpoint,
         ProxyOutboundSecurityOptions {
             kind: RawProxyOutboundKind::Http {
                 h2: http_version == HttpProxyVersion::H2,
@@ -358,10 +292,7 @@ pub(super) fn http_outbound(
 
     Ok((
         HttpOutboundPlan {
-            address,
-            port,
-            unix_path,
-            discovery,
+            endpoint,
             http_version,
             auth,
             headers,
@@ -536,7 +467,7 @@ pub(super) fn socks_outbound(
     let has_detour = *has_detour;
     let tun_platform = *tun_platform;
     reject_forbidden_tunnel_fields(object, "socks")?;
-    let (address, port, unix_path, discovery) = parse_outbound_server(object, tun_platform)?;
+    let endpoint = parse_outbound_server(object, tun_platform)?;
     let mut settings = take_object(object, "settings")?
         .unwrap_or_else(|| empty_object(object.field_path("settings")));
 
@@ -667,7 +598,7 @@ pub(super) fn socks_outbound(
 
     let (stream, handshake_timeout) = parse_proxy_outbound_security(
         object,
-        Role::Client(&address, port),
+        &endpoint,
         ProxyOutboundSecurityOptions {
             kind: RawProxyOutboundKind::Socks,
             default_fingerprint,
@@ -684,7 +615,7 @@ pub(super) fn socks_outbound(
     let udp_encoding = if udp_relay {
         match explicit_udp_encoding {
             Some(SocksUdpEncoding::Native) => {
-                if unix_path.is_some() {
+                if endpoint.is_unix() {
                     return Err(invalid(
                         enc_path,
                         "socks outbound with server.unixPath cannot use udpEncoding \"native\"; use \"sing-UoTv2\" or \"sing-UoTv1\"",
@@ -700,7 +631,7 @@ pub(super) fn socks_outbound(
             }
             Some(enc) => Some(enc),
             None => {
-                if unix_path.is_some() {
+                if endpoint.is_unix() {
                     Some(SocksUdpEncoding::SingUotV2)
                 } else if encrypted {
                     return Err(invalid(
@@ -718,10 +649,7 @@ pub(super) fn socks_outbound(
 
     Ok((
         SocksOutboundPlan {
-            address,
-            port,
-            unix_path,
-            discovery,
+            endpoint,
             version,
             username,
             password,

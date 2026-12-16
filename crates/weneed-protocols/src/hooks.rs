@@ -176,6 +176,10 @@ pub trait ExternalUploadReady: Send + 'static {
     fn network_lease_id(&self) -> Option<u64> {
         None
     }
+    fn transfer<'a>(
+        &'a mut self,
+        operation: crate::socks_raw_async_session::StreamOperation<'a>,
+    ) -> NativeFuture<'a, io::Result<usize>>;
     fn into_split_boxed(self: Box<Self>) -> (BoxedNativeRead, BoxedNativeWrite);
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
     fn abort_session(&self);

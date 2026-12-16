@@ -1,0 +1,339 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! A real loopback request must traverse the selected server for each caller.
+//! Only the proxy server knows the port of the HTTP fixture. Connecting directly to
+//! the advertised address cannot return a rule set, a probe success or a payload.
+
+use std::io::{self, Read as _, Write as _};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use weneed_config_adapter::parse_native_config_json;
+use weneed_platform_net::test_support::SocketWorker;
+use weneed_routing_core::FirstAddress;
+
+use super::{ScriptedHttpResponse, free_loopback_port, handle_http_io, socks_inbound};
+use crate::loopback::{BOUND, core_policy};
+use crate::{
+    AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreInstance, PlatformNetwork,
+    PlatformNetworkCoverage,
+};
+
+const UUID: &str = "b2fd7b8e-fd29-4cff-8273-dcdba8731ee8";
+
+struct HttpPeer {
+    port: u16,
+    worker: SocketWorker<io::Result<Vec<String>>>,
+}
+
+fn respond(request: &super::RecordedHttpRequest) -> ScriptedHttpResponse {
+    match request.path.as_str() {
+        "/rules" => ScriptedHttpResponse::ok(b"127.0.0.1/32\n", None, None),
+        "/application" => ScriptedHttpResponse::ok(b"forwarded", None, None),
+        "/probe" => ScriptedHttpResponse {
+            status: 204,
+            reason: "No Content",
+            headers: Vec::new(),
+            body: Vec::new(),
+        },
+        other => panic!("unexpected HTTP path {other}"),
+    }
+}
+
+impl HttpPeer {
+    fn start() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("HTTP peer");
+        let port = listener.local_addr().expect("peer address").port();
+        listener.set_nonblocking(true).expect("nonblocking accept");
+        let worker = SocketWorker::spawn("outbound-purpose-peer", move |stop| {
+            let requests = Mutex::new(Vec::new());
+            while !stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false)?;
+                        stream.set_read_timeout(Some(BOUND))?;
+                        stream.set_write_timeout(Some(BOUND))?;
+                        handle_http_io(&mut stream, false, &requests, &respond)?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::park_timeout(Duration::from_millis(5));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let observed = requests.into_inner().expect("recorded paths");
+            Ok(observed.into_iter().map(|req| req.path).collect())
+        });
+        Self { port, worker }
+    }
+
+    fn finish(self) {
+        let mut observed = self
+            .worker
+            .finish()
+            .expect("join HTTP fixture")
+            .expect("HTTP exchange");
+        observed.sort();
+        assert_eq!(observed, ["/application", "/probe", "/rules"]);
+    }
+}
+
+fn start(config: &Value) -> CoreInstance {
+    let plan = parse_native_config_json(&config.to_string()).expect("valid loopback configuration");
+    let platform = PlatformNetwork::new(
+        Arc::new(AllowAllSocketPolicy),
+        PlatformNetworkCoverage::all(),
+    );
+    ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, core_policy())
+        .prepare()
+        .expect("prepare loopback core")
+        .start()
+        .expect("start loopback core")
+}
+
+fn application(socks: SocketAddr, advertised: u16) -> io::Result<()> {
+    let mut stream = TcpStream::connect_timeout(&socks, BOUND)?;
+    stream.set_read_timeout(Some(BOUND))?;
+    stream.set_write_timeout(Some(BOUND))?;
+    stream.write_all(&[5, 1, 0])?;
+    let mut auth = [0; 2];
+    stream.read_exact(&mut auth)?;
+    assert_eq!(auth, [5, 0]);
+    let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    request.extend_from_slice(&advertised.to_be_bytes());
+    request.extend_from_slice(
+        b"GET /application HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    stream.write_all(&request)?;
+    let mut reply = [0; 10];
+    stream.read_exact(&mut reply)?;
+    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    let mut response = Vec::new();
+    stream.take(8192).read_to_end(&mut response)?;
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"), "response: {response:?}");
+    assert!(response.ends_with(b"\r\n\r\nforwarded"), "response: {response:?}");
+    Ok(())
+}
+
+fn wait_for_measurement(core: &CoreInstance) {
+    let deadline = Instant::now() + BOUND;
+    let control = core.control();
+    loop {
+        let groups = control.outbound_group_snapshots();
+        let group = groups
+            .iter()
+            .find(|g| g.tag == "checked")
+            .expect("probe group");
+        assert_eq!(group.members.len(), 1);
+        let member = &group.members[0];
+        assert_eq!(member.tag, "pilot");
+        assert_eq!(
+            member.consecutive_failures, 0,
+            "failed health check: {member:?}"
+        );
+        if member.last_rtt_ms.is_some() {
+            assert!(member.healthy);
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "missing probe result: {member:?}");
+        std::thread::park_timeout(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+fn clean_shutdown(core: CoreInstance) {
+    let report = core.shutdown().expect("join core");
+    assert!(report.is_clean(), "unclean stop: {report:?}");
+    if let Some(raw) = report.native_raw_socks() {
+        assert!(raw.resource_cleanup_clean);
+        assert_eq!(raw.snapshot.establishment_attempts, 0);
+        assert_eq!(raw.snapshot.raw_io, 0);
+    }
+}
+
+fn exercise(mut server: Value, mut client: Value) {
+    let peer = HttpPeer::start();
+    let trap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve direct path");
+    let advertised = trap.local_addr().expect("advertised HTTP peer");
+    let general = json!({
+        "schema":{"major":1, "minor":0},
+        "lifecycle":{"shutdownDrainSecs":0, "startupTimeoutSecs":30}
+    });
+    server["general"] = general.clone();
+    server["outbound"] = json!([{"tag":"local","protocol":"direct"}]);
+    server["route"] = json!({
+        "rules":[{"when":{"dstPort":[advertised.port()]},
+            "action":{"type":"route","outbound":"local","overridePort":peer.port}}],
+        "final":"local"
+    });
+    let upstream = start(&server);
+
+    let socks = SocketAddr::from((Ipv4Addr::LOCALHOST, free_loopback_port()));
+    client["general"] = general;
+    client["inbound"] = json!([socks_inbound("application", socks.port(), None)]);
+    client["ruleSets"] = json!([{
+        "tag":"downloaded","type":"remote",
+        "settings":{"format":"textIp", "url":format!("http://{advertised}/rules"),
+            "detour":"pilot","updateIntervalSecs":0}
+    }]);
+    client["outbound"]
+        .as_array_mut()
+        .expect("outbounds")
+        .push(json!({
+            "tag":"checked", "group":"urlTest",
+            "settings":{"members":["pilot"],"healthCheck":{
+                "url":format!("http://{advertised}/probe"), "intervalSecs":300, "timeoutSecs":20
+            }}
+        }));
+    // The application is admitted only when the downloaded rule has actually gone live.
+    client["route"] = json!({
+        "rules":[
+            {"when":{"ruleSet":["downloaded"]}, "action":{"type":"route","outbound":"checked"}},
+            {"action":{"type":"reject"}}
+        ],
+        "final":"checked"
+    });
+    let downstream = start(&client);
+    // Force the first shared carrier to be created by a health probe.
+    wait_for_measurement(&downstream);
+    application(socks, advertised.port()).expect("SOCKS application exchange");
+    peer.finish();
+    clean_shutdown(downstream);
+    clean_shutdown(upstream);
+    trap.set_nonblocking(true).expect("inspect direct path");
+    assert!(matches!(trap.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+}
+
+fn proxy_pair(protocol: &str, port: u16, account: &Value) -> (Value, Value) {
+    let server = json!({"inbound":[{
+        "tag":"peer","protocol":protocol,"listen":{"address":"127.0.0.1","port":port},
+        "settings":{"users":[account],"udpRelay":false}
+    }]});
+    let mut client = json!({"outbound":[{
+        "tag":"pilot","protocol":protocol,"server":{"address":"127.0.0.1","port":port},
+        "settings":account
+    }]});
+    client["outbound"][0]["settings"]["udpRelay"] = json!(false);
+    (server, client)
+}
+
+#[cfg(any(feature = "transport-anytls", feature = "transport-tuic"))]
+fn secure(server: &mut Value, client: &mut Value, quic: bool) {
+    let tls = rcgen::generate_simple_self_signed(vec!["loopback.test".to_owned()])
+        .expect("ephemeral loopback certificate");
+    let cert = super::pem_encode("CERTIFICATE", tls.cert.der());
+    let key = super::pem_encode("PRIVATE KEY", &tls.signing_key.serialize_der());
+    server["inbound"][0]["security"] = json!({
+        "type":"tls","settings":{"certificates":[{"cert":cert, "key":key}]}
+    });
+    client["outbound"][0]["security"] = json!({
+        "type":"tls","settings":{"serverName":"loopback.test","trust":{"caCerts":[cert]}}
+    });
+    if quic {
+        server["inbound"][0]["security"]["settings"]["alpn"] = json!(["h3"]);
+        client["outbound"][0]["security"]["settings"]["alpn"] = json!(["h3"]);
+    }
+}
+
+#[cfg(feature = "transport-anytls")]
+#[test]
+fn anytls_application_health_and_rule_download() {
+    let (mut server, mut client) = proxy_pair(
+        "anytls",
+        free_loopback_port(),
+        &json!({"password":"test-only"}),
+    );
+    secure(&mut server, &mut client, false);
+    exercise(server, client);
+}
+
+#[cfg(feature = "transport-tuic")]
+#[test]
+fn tuic_application_health_and_rule_download() {
+    let (mut server, mut client) = proxy_pair(
+        "tuic",
+        crate::test_ports::free_v4_udp_port(),
+        &json!({"uuid":UUID, "password":"test-only"}),
+    );
+    secure(&mut server, &mut client, true);
+    exercise(server, client);
+}
+
+#[cfg(feature = "transport-mkcp")]
+#[test]
+fn mkcp_probe_before_application_retires_all_drivers() {
+    let (mut server, mut client) = proxy_pair(
+        "vless",
+        crate::test_ports::free_v4_udp_port(),
+        &json!({"uuid":UUID}),
+    );
+    let transport = json!({"type":"mkcp", "settings":{"seed":"loopback-mkcp"}});
+    server["inbound"][0]["transport"] = transport.clone();
+    client["outbound"][0]["transport"] = transport;
+    exercise(server, client);
+}
+
+#[cfg(feature = "transport-xhttp")]
+#[test]
+fn xhttp_probe_before_application_retires_the_shared_h2_parent() {
+    let (mut server, mut client) = proxy_pair("vless", free_loopback_port(), &json!({"uuid":UUID}));
+    server["inbound"][0]["transport"] = json!({
+        "type":"xhttp", "settings":{"path":"/pilot","httpVersions":["h2"],"mode":"auto"}
+    });
+    client["outbound"][0]["transport"] = json!({
+        "type":"xhttp", "settings":{"path":"/pilot","httpVersion":"h2","mode":"stream-up",
+            "xmux":{"maxConnections":1, "maxStreamsPerConnection":8}}
+    });
+    exercise(server, client);
+}
+
+#[test]
+fn vmess_application_health_and_rule_download() {
+    let (server, mut client) = proxy_pair("vmess", free_loopback_port(), &json!({"uuid":UUID}));
+    client["outbound"][0]["settings"]["cipher"] = json!("aes-128-gcm");
+    exercise(server, client);
+}
+
+#[cfg(feature = "transport-ws")]
+#[test]
+fn vmess_websocket_application_health_and_rule_download() {
+    let (mut server, mut client) = proxy_pair("vmess", free_loopback_port(), &json!({"uuid":UUID}));
+    let transport = json!({"type":"ws", "settings":{"path":"/pilot"}});
+    server["inbound"][0]["transport"] = transport.clone();
+    client["outbound"][0]["transport"] = transport;
+    client["outbound"][0]["settings"]["cipher"] = json!("chacha20-poly1305");
+    exercise(server, client);
+}
+
+#[cfg(feature = "tun-tcp")]
+#[test]
+fn wireguard_application_health_and_rule_download() {
+    use crate::wireguard::crypto::WgSecretKey;
+    use base64ct::{Base64, Encoding};
+    let pair = |seed: u8| {
+        let raw = [seed; 32];
+        let public = WgSecretKey::from_raw_bytes(raw)
+            .expect("test key")
+            .public_key()
+            .expect("test public key");
+        (Base64::encode_string(&raw), Base64::encode_string(&public))
+    };
+    let (server_secret, server_public) = pair(17);
+    let (client_secret, client_public) = pair(37);
+    let port = crate::test_ports::free_v4_udp_port();
+    let server = json!({"endpoints":[{"tag":"peer","type":"wireguard","settings":{
+        "privateKey":server_secret, "address":["10.44.0.2/24"], "acceptInbound":true,
+        "listen":{"address":"127.0.0.1","port":port},
+        "peers":[{"publicKey":client_public,"allowedIps":["10.44.0.1/32"]}]
+    }}]});
+    let client = json!({"outbound":[],"endpoints":[{"tag":"pilot","type":"wireguard","settings":{
+        "privateKey":client_secret, "address":["10.44.0.1/24"],
+        "peers":[{"publicKey":server_public,"endpoint":{"address":"127.0.0.1","port":port},
+            "allowedIps":["0.0.0.0/0"]}]
+    }}]});
+    exercise(server, client);
+}

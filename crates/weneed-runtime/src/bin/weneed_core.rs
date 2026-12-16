@@ -352,13 +352,13 @@ fn build_cli_core_host_policy(
                 response,
                 rpc_timeout: None,
                 idle_retention: Duration::from_secs(30),
-                max_connections: if configuration.is_native() { 1 } else { 2 },
+                max_connections: 1,
                 max_streams_per_connection: 64,
             }),
     )
 }
 
-fn build_cli_platform_coverage(is_native: bool) -> PlatformNetworkCoverage {
+fn build_cli_platform_coverage() -> PlatformNetworkCoverage {
     let coverage = PlatformNetworkCoverage::none()
         .with(PlatformNetworkPurpose::VlessRawTcp)
         .with(PlatformNetworkPurpose::TrojanRawTcp)
@@ -367,14 +367,9 @@ fn build_cli_platform_coverage(is_native: bool) -> PlatformNetworkCoverage {
         .with(PlatformNetworkPurpose::FreedomTcp)
         .with(PlatformNetworkPurpose::FreedomUdp)
         .with(PlatformNetworkPurpose::DnsTcp)
-        .with(PlatformNetworkPurpose::DnsClassicUdp);
-    let coverage = if is_native {
-        coverage
-            .with(PlatformNetworkPurpose::DohTcp)
-            .with(PlatformNetworkPurpose::VmessRawTcp)
-    } else {
-        coverage
-    };
+        .with(PlatformNetworkPurpose::DnsClassicUdp)
+        .with(PlatformNetworkPurpose::DohTcp)
+        .with(PlatformNetworkPurpose::VmessRawTcp);
     #[cfg(feature = "transport-anytls")]
     let coverage = coverage.with(PlatformNetworkPurpose::AnyTlsTcp);
     #[cfg(feature = "transport-hysteria2")]
@@ -386,11 +381,7 @@ fn build_cli_platform_coverage(is_native: bool) -> PlatformNetworkCoverage {
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
     let coverage = coverage.with(PlatformNetworkPurpose::VlessQuicUdp);
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    let coverage = if is_native {
-        coverage.with(PlatformNetworkPurpose::DnsQuicUdp)
-    } else {
-        coverage
-    };
+    let coverage = coverage.with(PlatformNetworkPurpose::DnsQuicUdp);
     coverage
 }
 
@@ -417,7 +408,7 @@ fn prepare_from_json_text(
     let policy = build_cli_core_host_policy(&configuration, response)?
         .with_session_record_capacity(startup_options.session_record_capacity)
         .map_err(|e| CliLoadError::Other(e.to_string()))?;
-    let coverage = build_cli_platform_coverage(configuration.is_native());
+    let coverage = build_cli_platform_coverage();
     let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), coverage);
     #[cfg(all(windows, feature = "tun-tcp"))]
     let windows_tun = if configuration.tuns().is_empty() {

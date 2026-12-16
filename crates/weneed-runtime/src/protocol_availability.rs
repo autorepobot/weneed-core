@@ -28,7 +28,17 @@ impl ProtocolFeature {
             OutboundProtocolPlan::AnyTls(_) => Self::AnyTls.missing(),
             OutboundProtocolPlan::Hysteria2(_) => Self::Hysteria2.missing(),
             OutboundProtocolPlan::Tuic(_) => Self::Tuic.missing(),
-            _ => None,
+            OutboundProtocolPlan::Vless(_)
+            | OutboundProtocolPlan::Vmess(_)
+            | OutboundProtocolPlan::Trojan(_)
+            | OutboundProtocolPlan::Shadowsocks(_)
+            | OutboundProtocolPlan::Freedom(_)
+            | OutboundProtocolPlan::Http(_)
+            | OutboundProtocolPlan::Socks(_)
+            | OutboundProtocolPlan::Blackhole
+            | OutboundProtocolPlan::Group(_)
+            | OutboundProtocolPlan::VlessReverse(_)
+            | OutboundProtocolPlan::Wireguard(_) => None,
         }
     }
 
@@ -42,7 +52,18 @@ impl ProtocolFeature {
                     Self::Hysteria2.missing()
                 }
                 InboundProtocolPlan::Tuic(_) => Self::Tuic.missing(),
-                _ => None,
+                InboundProtocolPlan::Vless(_)
+                | InboundProtocolPlan::Vmess(_)
+                | InboundProtocolPlan::Trojan(_)
+                | InboundProtocolPlan::Shadowsocks(_)
+                | InboundProtocolPlan::Http(_)
+                | InboundProtocolPlan::Socks(_)
+                | InboundProtocolPlan::Mixed(_)
+                | InboundProtocolPlan::Direct(_)
+                | InboundProtocolPlan::Tproxy(_)
+                | InboundProtocolPlan::VlessReverse(_)
+                | InboundProtocolPlan::SniRouter(_)
+                | InboundProtocolPlan::Redirect(_) => None,
             });
         let outbound = config
             .outbounds()

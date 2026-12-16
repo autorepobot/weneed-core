@@ -417,7 +417,7 @@ impl PreparedTunCore {
                     policy.listener(),
                     plan.query_timeout(),
                     config.quic(),
-                    config.is_native().then_some(config.connection_policy()),
+                    Some(config.connection_policy()),
                 )
                 .map_err(|_| {
                     CoreNativeRawSocksPrepareError::Unsupported(
@@ -596,10 +596,9 @@ impl PreparedTunCore {
         config: &CoreConfigPlan,
         policy: CoreHostPolicy,
     ) -> Result<Arc<crate::live_reload::LiveReloadRegistry>, CoreNativeRawSocksPrepareError> {
-        if config.is_native()
-            && (config.tuns().is_empty()
-                || config.tuns().len() > 16
-                || config.inbounds().len() > policy.max_socks_inbounds())
+        if config.tuns().is_empty()
+            || config.tuns().len() > 16
+            || config.inbounds().len() > policy.max_socks_inbounds()
         {
             return Err(CoreNativeRawSocksPrepareError::Unsupported(
                 "the packet frontend accepts 1..=16 native TUNs with optional proxy and DNS listeners",
@@ -621,7 +620,7 @@ impl PreparedTunCore {
         client: Option<&CoreVlessClientConfig>,
     ) -> Result<Option<crate::core_host_raw_native::PreparedNativeRawCore>, CoreNativeRawSocksPrepareError>
     {
-        if !config.is_native() || config.inbounds().is_empty() {
+        if config.inbounds().is_empty() {
             return Ok(None);
         }
         let shared = shared_config.ok_or(CoreNativeRawSocksPrepareError::Unsupported(
@@ -1104,11 +1103,8 @@ impl PreparedTunCore {
                 &self.bundle.policy_enforcer,
                 self.dns_plan.is_some(),
             )?;
-            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-            {
-                let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
-                self.bundle.quic_owner.send_replace(Some(runtime));
-            }
+            let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+            self.bundle.io_owner.send_replace(Some(runtime));
             self.bundle.log_runtime.activate()?;
             let monitor = self
                 .source

@@ -1296,11 +1296,18 @@ mod tests {
             let outbound = &parsed.outbounds()[0];
             let mut ep = RawEndpoint::prepare(
                 outbound,
-                PlatformNetwork::default(),
-                None,
-                Arc::new(RawCounters::default()),
-                None,
-                Arc::new(weneed_routing_core::FirstAddress),
+                crate::vless_raw_native::RawEndpointPrepareContext {
+                    platform: PlatformNetwork::default(),
+                    download_platform: None,
+                    client: None,
+                    counters: Arc::new(RawCounters::default()),
+                    resolution_backend: None,
+                    selector: Arc::new(weneed_routing_core::FirstAddress),
+                    ws_domain_mode: crate::vless_raw_native::WsDomainResolutionMode::Startup,
+                    quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
+                    quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+                    runtime: None,
+                },
             )
             .unwrap();
             // Simulate a runtime TLS client config permitting Tls12And13 to prove the post-handshake Vision gate.
@@ -1368,14 +1375,13 @@ mod tests {
             let parsed = weneed_config_adapter::parse_native_config_json(&json)
                 .expect("parse Trojan Vision test config");
             let outbound = &parsed.outbounds()[0];
-            let weneed_config_adapter::OutboundProtocolPlan::Trojan(trojan_plan) =
+            let weneed_config_adapter::OutboundProtocolPlan::Trojan(_) =
                 outbound.protocol()
             else {
                 panic!("expected Trojan outbound plan");
             };
-            let mut ep = RawEndpoint::prepare_native_trojan_with_context(
+            let mut ep = RawEndpoint::prepare(
                 outbound,
-                trojan_plan,
                 crate::vless_raw_native::types::RawEndpointPrepareContext {
                     platform: PlatformNetwork::default(),
                     download_platform: None,
@@ -1386,6 +1392,7 @@ mod tests {
                     ws_domain_mode: crate::vless_raw_native::types::WsDomainResolutionMode::Startup,
                     quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
                     quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+                    runtime: None,
                 },
             )
             .expect("prepare Trojan Vision endpoint");

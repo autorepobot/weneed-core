@@ -62,10 +62,7 @@ enum ProxyPhysicalServer {
 }
 
 struct ProxyPhysicalServerInit<'a> {
-    address: &'a AddressPlan,
-    port: u16,
-    unix_path: Option<&'a str>,
-    discovery: Option<&'a weneed_config_adapter::ServerDiscoveryPlan>,
+    endpoint: &'a weneed_config_adapter::OutboundServerEndpointPlan,
     dial_options: &'a weneed_config_adapter::OutboundDialOptions,
     named_resolver: Option<DnsResolverId>,
     backend: Option<ServerResolutionBackend>,
@@ -76,33 +73,32 @@ struct ProxyPhysicalServerInit<'a> {
 impl ProxyPhysicalServer {
     fn prepare(init: ProxyPhysicalServerInit<'_>) -> Result<Self, VlessRawPrepareError> {
         let ProxyPhysicalServerInit {
-            address,
-            port,
-            unix_path,
-            discovery,
+            endpoint,
             dial_options,
             named_resolver,
             backend,
             selector,
             authority,
         } = init;
-        if let Some(path) = unix_path {
+        let (address, port, discovery) = match endpoint {
+            weneed_config_adapter::OutboundServerEndpointPlan::Tcp { address, port, discovery } => {
+                (address, *port, discovery.as_ref())
+            }
+            #[cfg(unix)]
+            weneed_config_adapter::OutboundServerEndpointPlan::Unix { path, .. } => {
+                return Ok(Self::Unix(path.clone()));
+            }
             #[cfg(not(unix))]
-            {
-                let _ = path;
+            weneed_config_adapter::OutboundServerEndpointPlan::Unix { .. } => {
                 return Err(VlessRawPrepareError::Unsupported(
                     "proxy server.unixPath requires Unix",
                 ));
             }
-            #[cfg(unix)]
-            {
-                return Ok(Self::Unix(Box::from(path)));
-            }
-        }
+        };
         let pass_domain_to_detour =
             dial_options.detour.is_some() && !dial_options.has_explicit_domain_resolver;
         if let AddressPlan::Domain(domain) = address {
-            let _ = DomainName::new(domain.clone()).map_err(|_| {
+            DomainName::new(domain.clone()).map_err(|_| {
                 VlessRawPrepareError::Configuration("invalid proxy server domain")
             })?;
         }

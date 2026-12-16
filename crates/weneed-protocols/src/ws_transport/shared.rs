@@ -5,7 +5,7 @@
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -194,7 +194,33 @@ impl<T> Clone for WsMaintenance<T> {
     }
 }
 
+/// A read-only view of the server's parser. It cannot retain the connection
+/// or drive its shutdown.
+pub(crate) struct WsPeerClose<IO>(Weak<Mutex<WsStream<IO>>>);
+
+impl<IO> Clone for WsPeerClose<IO> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<IO> WsPeerClose<IO> {
+    pub(crate) fn received(&self) -> bool {
+        self.0.upgrade().is_some_and(|owner| {
+            owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close_flags
+                .received
+        })
+    }
+}
+
 impl<IO: AsyncRead + AsyncWrite + Unpin> WsMaintenance<WsStream<IO>> {
+    pub(crate) fn peer_close(&self) -> WsPeerClose<IO> {
+        WsPeerClose(Arc::downgrade(&self.inner))
+    }
+
     pub fn close_budget(&self) -> WsCloseBudget {
         let owner = self
             .inner
@@ -220,6 +246,16 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> WsMaintenance<WsClient
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .close_budget()
+    }
+
+    /// Whether the client parser accepted a peer Close. No new frames may
+    /// be admitted once this is true.
+    #[must_use]
+    pub fn peer_close_received(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peer_close_received()
     }
 
     #[cfg(any(test, feature = "test-support"))]

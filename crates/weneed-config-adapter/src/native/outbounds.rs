@@ -194,8 +194,6 @@ pub(super) fn parse_outbounds(
                         parent_explicit_resolver: dl_parent_explicit_resolver,
                         default_fingerprint,
                         tun_platform,
-                        parent_unix_path: None,
-                        parent_discovery: None,
                     },
                     is_reverse_bound,
                     warnings,
@@ -268,15 +266,11 @@ pub(super) fn parse_outbounds(
                 let (plan, stream, _hs_timeout) =
                     anytls::parse_outbound(&mut outbound, &mut sec_ctx)?;
                 outbound.finish()?;
-                OutboundHandlerPlan::native_anytls(
-                    tag,
-                    crate::AnyTlsOutboundPlan::from_native(plan),
-                    stream,
-                )
-                .with_name(name)
-                .with_dial_options(dial_options)
-                .with_policy(policy)
-                .with_connect_timeout_secs(connect_timeout_secs)
+                OutboundHandlerPlan::native_anytls(tag, plan, stream)
+                    .with_name(name)
+                    .with_dial_options(dial_options)
+                    .with_policy(policy)
+                    .with_connect_timeout_secs(connect_timeout_secs)
             } else if kind == "hysteria2" {
                 let mut sec_ctx = OutboundSecurityCtx {
                     certificates,
@@ -330,8 +324,6 @@ pub(super) fn parse_outbounds(
                         parent_explicit_resolver: dl_parent_explicit_resolver,
                         default_fingerprint,
                         tun_platform,
-                        parent_unix_path: None,
-                        parent_discovery: None,
                     },
                     tun_platform,
                     warnings,
@@ -339,9 +331,7 @@ pub(super) fn parse_outbounds(
                 outbound.finish()?;
                 OutboundHandlerPlan::native_trojan(
                     tag,
-                    crate::TrojanOutboundPlan::from_native(
-                        plan.with_physical_dial(resolver, sources),
-                    ),
+                    plan.with_physical_dial(resolver, sources),
                     Some(stream),
                 )
                 .with_name(name)
@@ -361,8 +351,6 @@ pub(super) fn parse_outbounds(
                         parent_explicit_resolver: dl_parent_explicit_resolver,
                         default_fingerprint,
                         tun_platform,
-                        parent_unix_path: None,
-                        parent_discovery: None,
                     },
                     tun_platform,
                     warnings,
@@ -370,9 +358,7 @@ pub(super) fn parse_outbounds(
                 outbound.finish()?;
                 OutboundHandlerPlan::native_vmess(
                     tag,
-                    crate::VmessOutboundPlan::from_native(
-                        settings.with_physical_dial(resolver, sources),
-                    ),
+                    settings.with_physical_dial(resolver, sources),
                     stream,
                 )
                 .with_name(name)
@@ -392,8 +378,6 @@ pub(super) fn parse_outbounds(
                         parent_explicit_resolver: dl_parent_explicit_resolver,
                         default_fingerprint,
                         tun_platform,
-                        parent_unix_path: None,
-                        parent_discovery: None,
                     },
                     tun_platform,
                     warnings,
@@ -889,13 +873,13 @@ fn outbound_first_hop_is_encrypted(
                 .is_some_and(|s| !matches!(s.security(), StreamSecurityPlan::None))
         }
         OutboundProtocolPlan::Vmess(vmess) => {
-            !vmess.native().is_some_and(|n| n.cipher().is_plaintext())
+            !vmess.cipher().is_plaintext()
                 || ob
                     .stream()
                     .is_some_and(|s| !matches!(s.security(), StreamSecurityPlan::None))
         }
         OutboundProtocolPlan::Trojan(trojan) => {
-            trojan.native().and_then(|n| n.shadowsocks()).is_some()
+            trojan.shadowsocks().is_some()
                 || ob
                     .stream()
                     .is_some_and(|s| !matches!(s.security(), StreamSecurityPlan::None))
@@ -928,48 +912,30 @@ pub(super) fn emit_detour_plaintext_l17_warnings(
         if !is_none_sec {
             continue;
         }
-        let (proto_label, public_addr): (&str, Option<&crate::AddressPlan>) = match ob.protocol() {
+        let (proto_label, endpoint) = match ob.protocol() {
             OutboundProtocolPlan::Vless(vless)
-                if vless.unix_path().is_none()
-                    && matches!(
-                        vless.user().encryption(),
-                        crate::VlessOutboundEncryptionPlan::None
-                    ) =>
+                if matches!(
+                    vless.user().encryption(),
+                    crate::VlessOutboundEncryptionPlan::None
+                ) =>
             {
-                ("VLESS", Some(vless.address()))
+                ("VLESS", vless.endpoint())
             }
-            OutboundProtocolPlan::AnyTls(anytls) if !anytls.is_unix() => {
-                ("AnyTLS", Some(anytls.address()))
+            OutboundProtocolPlan::AnyTls(anytls) => ("AnyTLS", anytls.endpoint()),
+            OutboundProtocolPlan::Trojan(trojan) if trojan.shadowsocks().is_none() => {
+                ("trojan", trojan.endpoint())
             }
-            OutboundProtocolPlan::Trojan(trojan)
-                if !trojan.is_unix()
-                    && trojan.native().and_then(|n| n.shadowsocks()).is_none() =>
-            {
-                ("trojan", Some(trojan.address()))
-            }
-            OutboundProtocolPlan::Vmess(vmess)
-                if vmess
-                    .native()
-                    .is_some_and(|n| n.unix_path().is_none() && n.cipher().is_plaintext()) =>
-            {
-                (
-                    "VMess",
-                    vmess.native().map(vmess::NativeVmessOutboundPlan::address),
-                )
+            OutboundProtocolPlan::Vmess(vmess) if vmess.cipher().is_plaintext() => {
+                ("VMess", vmess.endpoint())
             }
             OutboundProtocolPlan::Shadowsocks(ss)
                 if ss.method() == shadowsocks::ShadowsocksMethod::None =>
             {
-                match ss.endpoint() {
-                    shadowsocks::ShadowsocksServerEndpoint::Tcp { address, .. } => {
-                        ("shadowsocks", Some(address))
-                    }
-                    shadowsocks::ShadowsocksServerEndpoint::Unix { .. } => ("shadowsocks", None),
-                }
+                ("shadowsocks", ss.endpoint())
             }
             _ => continue,
         };
-        let Some(addr) = public_addr else {
+        let Some((addr, _)) = endpoint.network() else {
             continue;
         };
         if !vless::needs_plaintext_warning(addr) {
