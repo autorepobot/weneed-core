@@ -824,11 +824,13 @@ pub fn query_freebsd_tun_ifname(fd: RawFd) -> io::Result<String> {
 /// Validates an optional name for opening a FreeBSD TUN device node.
 ///
 /// # Errors
-/// Returns an error if an explicit name is not `tun<N>`.
+/// Returns an error if an explicit name is not `tun<N>` or its unit has leading zeros.
 pub fn validate_freebsd_tun_name(name: Option<&str>) -> Result<(), &'static str> {
     if let Some(name) = name
         && !name.strip_prefix("tun").is_some_and(|unit| {
-            !unit.is_empty() && unit.as_bytes().iter().all(u8::is_ascii_digit)
+            !unit.is_empty()
+                && (unit == "0" || !unit.starts_with('0'))
+                && unit.as_bytes().iter().all(u8::is_ascii_digit)
         })
     {
         return Err("FreeBSD TUN interfaceName must be tun<N>");
@@ -1427,6 +1429,16 @@ mod freebsd_socket_process {
 #[cfg(all(test, target_os = "freebsd"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freebsd_tun_device_name_rejects_leading_zeros() {
+        for name in [None, Some("tun0"), Some("tun611"), Some("tun612")] {
+            assert!(validate_freebsd_tun_name(name).is_ok(), "{name:?}");
+        }
+        for name in ["tun00", "tun0611", "tun0612"] {
+            assert!(validate_freebsd_tun_name(Some(name)).is_err(), "{name}");
+        }
+    }
 
     #[test]
     fn freebsd_queries_sysctls_interfaces_and_tun_device_when_root() {
