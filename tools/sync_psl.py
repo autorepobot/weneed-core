@@ -11,6 +11,9 @@ table (`crates/weneed-runtime/src/outbound_group/psl_table.rs`) against
 Pure Python 3 standard library only (zero third-party dependencies).
 
 Examples:
+  # Exercise label validation and PSL syntax without reading or writing files:
+  python tools/sync_psl.py --self-test
+
   # Offline zero-network check (default mode; verifies SHA-256 + generated .rs):
   python tools/sync_psl.py --check
   python tools/sync_psl.py
@@ -93,7 +96,7 @@ WILD_PRIVATE = 2
 
 # Map only fullwidth hostname letters, digits and hyphen, not PSL syntax.
 FULLWIDTH_LDH = str.maketrans({ord(ch) + 0xFEE0: ch for ch in ascii_letters + digits + "-"})
-VALID_ASCII_LABEL_RE = re.compile(r"^[a-z0-9_-]{1,63}$")
+VALID_ASCII_LABEL_RE = re.compile(r"[a-z0-9-]{1,63}")
 MAX_U16_NODES = 0xFFFF
 
 
@@ -249,6 +252,38 @@ def fetch_upstream_files(
     return commit_sha, commit_date, dat_bytes, dat_url, test_bytes, test_url
 
 
+def decode_psl_alabel(label: str) -> str:
+    """Decode an existing xn-- label without silently repairing its payload."""
+    if not VALID_ASCII_LABEL_RE.fullmatch(label) or len(label) == 4:
+        raise ValueError(f"invalid Punycode label {label!r}")
+    try:
+        decoded = label[4:].encode("ascii").decode("punycode")
+    except UnicodeError as exc:
+        raise ValueError(f"invalid Punycode payload in {label!r}") from exc
+    if decoded.isascii() or decoded != unicodedata.normalize("NFC", decoded.lower()):
+        raise ValueError(f"expected a non-ASCII, lowercase NFC payload in {label!r}")
+    return decoded
+
+
+def validate_psl_label(label: str) -> None:
+    """Check normalized code points before Punycode can hide invalid positions."""
+    if not label or len(label) > 63:
+        raise ValueError("PSL label length must be between 1 and 63 before encoding")
+    if label.startswith("-") or label.endswith("-") or label[2:4] == "--":
+        raise ValueError(f"invalid hyphen placement in PSL label {label!r}")
+    if unicodedata.category(label[0]).startswith("M"):
+        raise ValueError(f"leading combining mark in PSL label {label!r}")
+    for ch in label:
+        if (
+            (ch.isascii() and not (ch.isalnum() or ch == "-"))
+            or "\uff01" <= ch <= "\uff5e"
+            or ch in "\u3002\uff61\ufffd"
+            or ch.isspace()
+            or unicodedata.category(ch) in {"Cc", "Cs", "Co"}
+        ):
+            raise ValueError(f"invalid code point U+{ord(ch):04X} in PSL label {label!r}")
+
+
 def uts46_label_to_ascii(label: str) -> str:
     """Convert a PSL label to lowercase ASCII with a subset of UTS #46 mappings.
 
@@ -256,22 +291,18 @@ def uts46_label_to_ascii(label: str) -> str:
     UTS#46 non-transitional processing on code points such as `ß` (U+00DF) and
     final sigma `ς` (U+03C2).
     """
-    if not label:
-        raise ValueError("empty label in PSL rule")
     if label == "*":
         return "*"
-    if label.isascii():
-        ascii_label = label.lower()
-    else:
-        # Non-transitional UTS#46: preserve `ß` and `ς` (use `.lower()`, never
-        # `.casefold()`), normalize to NFC, then apply RFC 3492 Punycode.
-        normalized = unicodedata.normalize("NFC", label.translate(FULLWIDTH_LDH).lower())
-        if normalized.isascii():
-            ascii_label = normalized
-        else:
-            puny = normalized.encode("punycode").decode("ascii").lower()
-            ascii_label = f"xn--{puny}"
-
+    # Lowercase without case folding to preserve non-transitional deviation characters.
+    mapped = unicodedata.normalize("NFC", label.translate(FULLWIDTH_LDH).lower())
+    is_alabel = mapped.startswith("xn--")
+    normalized = decode_psl_alabel(mapped) if is_alabel else mapped
+    validate_psl_label(normalized)
+    ascii_label = normalized
+    if not normalized.isascii():
+        ascii_label = "xn--" + normalized.encode("punycode").decode("ascii").lower()
+    if is_alabel and ascii_label != mapped:
+        raise ValueError(f"non-canonical Punycode label {label!r}")
     if not VALID_ASCII_LABEL_RE.fullmatch(ascii_label):
         raise ValueError(
             f"PSL label {label!r} normalized to invalid ASCII label {ascii_label!r}"
@@ -349,7 +380,10 @@ def parse_psl_dat(dat_text: str) -> tuple[list[ParsedRule], RuleCounts]:
                 f"single-label exception rule at line {line_no}: {rule_token!r}"
             )
 
-        ascii_labels = tuple(uts46_label_to_ascii(lbl) for lbl in raw_labels)
+        try:
+            ascii_labels = tuple(uts46_label_to_ascii(lbl) for lbl in raw_labels)
+        except ValueError as exc:
+            raise ValueError(f"invalid PSL rule at line {line_no}: {rule_token!r}: {exc}") from exc
         dedup_key = (ascii_labels, is_exception)
         if dedup_key in seen_keys:
             raise ValueError(
@@ -1703,9 +1737,67 @@ def run_update(
     return 0
 
 
+def run_self_test() -> None:
+    """Exercise label validation independently of the current upstream snapshot."""
+    valid = {
+        "*": "*",
+        "\uff21\uff42\uff0d\uff11": "ab-1",
+        "a" * 63: "a" * 63,
+        "b\u00fccher": "xn--bcher-kva",
+        "bu\u0308cher": "xn--bcher-kva",
+        "XN--BCHER-KVA": "xn--bcher-kva",
+        "\u00df": "xn--zca",
+        "\u03c2": "xn--3xa",
+    }
+    for label, expected in valid.items():
+        actual = uts46_label_to_ascii(label)
+        if actual != expected or uts46_label_to_ascii(actual) != expected:
+            raise AssertionError(f"{label!a}: expected {expected!r}, got {actual!r}")
+
+    invalid = (
+        "", "a" * 64, "\u00e9" * 58,  # The encoded form exceeds 63 octets.
+        "-abc", "abc-", "ab--cd", "\uff0dabc", "abc\uff0d", "ab\uff0d\uff0dcd",
+        "\uff0d\u00e9", "\u00e9-", "ab--\u00e9", "a_b", "a_b\u00e9",
+        "\uff0a", "\uff01", "\uff0e", "a\u3002b", "a\uff61b", "\u0301a",
+        "xn--", "xn--9", "xn--abc-", "xn--\u00e9",
+        "xn--a", "\uff58\uff4e\uff0d\uff0d\uff41",  # Decodes to the control U+0080.
+        "xn---9ca", "xn--e-xbb", "xn--dca",  # Noncanonical, non-NFC, uppercase.
+        "xn----bga", "xn--ab---epa", "xn--11b5f",  # Hyphens and a leading mark.
+        "xn--mi7c", "xn--r6j", "xn--a-p10i",  # Fullwidth, separator, replacement.
+    )
+    for label in invalid:
+        try:
+            uts46_label_to_ascii(label)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted invalid PSL label {label!a}")
+
+    sample = (
+        "// Mozilla Public License MPL/2.0\n// ===BEGIN ICANN DOMAINS===\n"
+        "*.example\n!city.example\n// ===END ICANN DOMAINS===\n"
+        "// ===BEGIN PRIVATE DOMAINS===\nabc.example\n// ===END PRIVATE DOMAINS===\n"
+    )
+    rules, counts = parse_psl_dat(sample)
+    if counts.icann_wildcards != 1 or counts.icann_exceptions != 1 or len(rules) != 3:
+        raise AssertionError("PSL wildcard or exception parsing changed")
+    duplicate = sample.replace("abc.example", "abc.example\n\uff21bc.example")
+    try:
+        parse_psl_dat(duplicate)
+    except ValueError as exc:
+        if "duplicate PSL rule" not in str(exc):
+            raise
+    else:
+        raise AssertionError("accepted duplicate rules after fullwidth mapping")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Sync or offline-verify Mozilla PSL compact static table (psl_table.rs)."
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in label and rule validation tests and exit.",
     )
     parser.add_argument(
         "--repo-root",
@@ -1760,6 +1852,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Offline regenerate (or verify with --check) psl_table.rs from a local .dat file.",
     )
     args = parser.parse_args(argv)
+
+    if args.self_test:
+        if args.check or args.update or args.local_file is not None:
+            parser.error("--self-test cannot be combined with --check, --update or --local-file")
+        run_self_test()
+        print("SELF-TEST PASSED: tools/sync_psl.py")
+        return 0
 
     if args.update and args.check:
         parser.error("--update and --check cannot be combined")
