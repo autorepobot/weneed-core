@@ -35,6 +35,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from string import ascii_letters, digits
 import sys
 import unicodedata
 import urllib.error
@@ -90,6 +91,8 @@ WILD_NONE = 0
 WILD_ICANN = 1
 WILD_PRIVATE = 2
 
+# Map only fullwidth hostname letters, digits and hyphen, not PSL syntax.
+FULLWIDTH_LDH = str.maketrans({ord(ch) + 0xFEE0: ch for ch in ascii_letters + digits + "-"})
 VALID_ASCII_LABEL_RE = re.compile(r"^[a-z0-9_-]{1,63}$")
 MAX_U16_NODES = 0xFFFF
 
@@ -247,7 +250,7 @@ def fetch_upstream_files(
 
 
 def uts46_label_to_ascii(label: str) -> str:
-    """Convert a single PSL label to canonical lowercase UTS#46 ASCII Punycode.
+    """Convert a PSL label to lowercase ASCII with a subset of UTS #46 mappings.
 
     Does NOT use Python's `encode("idna")` (IDNA 2003), which diverges from
     UTS#46 non-transitional processing on code points such as `ß` (U+00DF) and
@@ -262,7 +265,7 @@ def uts46_label_to_ascii(label: str) -> str:
     else:
         # Non-transitional UTS#46: preserve `ß` and `ς` (use `.lower()`, never
         # `.casefold()`), normalize to NFC, then apply RFC 3492 Punycode.
-        normalized = unicodedata.normalize("NFC", label.lower())
+        normalized = unicodedata.normalize("NFC", label.translate(FULLWIDTH_LDH).lower())
         if normalized.isascii():
             ascii_label = normalized
         else:
