@@ -46,6 +46,9 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.target }}
+      - name: Verify the bundled IANA timezone data offline
+        if: matrix.target == 'aarch64-linux-android'
+        run: python3 -B crates/weneed-routing-core/data/sync_tzdb.py --check
       - name: Check platform-owned crates
         run: cargo check --locked -p weneed-network-source -p weneed-routing-core -p weneed-netstack-proto --target "$TARGET"
 

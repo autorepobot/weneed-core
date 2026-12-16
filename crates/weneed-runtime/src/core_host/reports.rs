@@ -112,6 +112,8 @@ pub enum CoreStartFailure {
     HealthCheck {
         kind: io::ErrorKind,
     },
+    /// Local time zone refresh could not start.
+    LocalTimeZone { kind: io::ErrorKind },
     /// Background SNTP time-sync thread failed to start.
     NtpSync {
         kind: io::ErrorKind,
@@ -209,6 +211,9 @@ impl fmt::Display for CoreStartFailure {
                     "Core outbound health check worker failed: {kind:?}"
                 )
             }
+            Self::LocalTimeZone { kind } => {
+                write!(formatter, "Core local timezone worker failed: {kind:?}")
+            }
             Self::NtpSync { kind } => {
                 write!(formatter, "Core NTP sync worker failed: {kind:?}")
             }
@@ -249,6 +254,7 @@ impl Error for CoreStartFailure {
             Self::FreeBsdTun { .. } => None,
             Self::HealthCheck { .. }
             | Self::NtpSync { .. }
+            | Self::LocalTimeZone { .. }
             | Self::Log { .. }
             | Self::SystemProxy { .. }
             | Self::StartupTimeout { .. } => None,
@@ -293,6 +299,7 @@ pub enum CoreRuntimeFailure {
 /// Stable cleanup failure retained without lower free-form diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoreCleanupFailure {
+    LocalTimeZonePanicked,
     /// The DNS listener owner returned a fatal I/O or task error.
     DnsListener { kind: io::ErrorKind },
     /// The notification worker panicked or an OS registration remains active.

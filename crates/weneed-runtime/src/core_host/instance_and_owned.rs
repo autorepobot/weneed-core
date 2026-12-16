@@ -205,6 +205,7 @@ pub(crate) struct CoreOwned {
     pub(super) resource_reload: Option<crate::live_reload::ResourceReloadManager>,
     pub(super) health_check: Option<crate::outbound_group::HealthCheckManager>,
     pub(super) ntp_sync: Option<crate::ntp_sync::NtpSyncManager>,
+    pub(super) local_time: Option<crate::local_timezone::LocalTimeWorker>,
     pub(super) log_runtime: Option<Arc<crate::LogRuntime>>,
     pub(super) dns_ingress: Option<crate::dns_inbound::DnsIngressOwner>,
     pub(super) api_server: Option<crate::api_runtime::ApiServerOwner>,
@@ -259,6 +260,7 @@ impl CoreOwned {
             resource_reload: None,
             health_check: None,
             ntp_sync: None,
+            local_time: None,
             log_runtime: None,
             dns_ingress: None,
             api_server: None,
@@ -390,6 +392,15 @@ impl CoreOwned {
         }
         if let Some(ntp) = &self.ntp_sync {
             ntp.cancel();
+        }
+        if let Some(worker) = self.local_time.take()
+            && worker.finish().is_err()
+        {
+            push_cleanup_failure(
+                &mut cleanup_failures,
+                &mut cleanup_failures_truncated,
+                CoreCleanupFailure::LocalTimeZonePanicked,
+            );
         }
         if let Some(hc) = &self.health_check {
             hc.cancel();
@@ -644,6 +655,9 @@ impl CoreOwned {
         if let Some(ntp) = &self.ntp_sync {
             ntp.cancel();
         }
+        if let Some(worker) = &self.local_time {
+            worker.cancel();
+        }
         if let Some(hc) = &self.health_check {
             hc.cancel();
         }
@@ -722,6 +736,7 @@ impl CoreOwned {
     }
 
     pub(super) fn cleanup_without_report(&mut self) {
+        drop(self.local_time.take());
         if let Some(store) = &self.state_store {
             store.retire_selections();
         }

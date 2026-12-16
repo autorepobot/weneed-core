@@ -18,7 +18,7 @@ use weneed_routing_core::{
     AddressSelector, Destination, DnsQueryOptions, DnsResolverId, DomainName, Host,
     HostNetworkSnapshot, InboundIdentity, InboundUser, IngressContext, MatchTarget,
     NativeRouteRule, NeighborEntry, Network, OwnedInboundUser, RejectMethod, ResolveError, ResolveQuery, Resolver,
-    RouteNetwork, RouteOptions, RouteResolution, RouteStepDriver, RouteStepOutcome, SharedRouteEnv,
+    RouteNetwork, RouteOptions, RouteResolution, RouteStepDriver, RouteStepOutcome,
     SniffOutcome, SniffRulePlan,
 };
 
@@ -986,7 +986,6 @@ struct SniffStepState<'a> {
 
 fn build_step_ingress<'a>(
     ingress: &IngressContext<'a>,
-    shared_env: Option<&'a Arc<SharedRouteEnv>>,
     host_env_owned: Option<&'a HostNetworkSnapshot>,
     neighbor_owned: Option<&'a NeighborEntry>,
     sniff_meta: &'a sniffer::AppliedSniffMetadata,
@@ -997,9 +996,6 @@ fn build_step_ingress<'a>(
         ingress.mapped_domain
     };
     IngressContext {
-        now_unix_ms: ingress
-            .now_unix_ms
-            .or_else(|| shared_env.map(|env| env.current_unix_ms())),
         host_env: ingress.host_env.or(host_env_owned),
         source_mac: if ingress.source_rewritten {
             None
@@ -1254,8 +1250,10 @@ async fn drive_native_route_steps_borrowed<'a>(
 ) -> Result<(NativeStepOutcome, bool), TcpDispatchError> {
     check_dispatch_lifetime(ctx.deadline, ctx.cancellation)?;
     let shared_env = NativeRouteRule::find_shared_route_env(rules);
+    let mut ingress = *ingress;
     if let Some(env) = shared_env {
         crate::process_info::ensure_shared_route_env_wired(env, ctx.ntp_clock);
+        ingress.route_time.get_or_insert_with(|| env.route_time());
     }
     let host_env_owned = shared_env.and_then(|env| {
         ingress
@@ -1291,8 +1289,7 @@ async fn drive_native_route_steps_borrowed<'a>(
     loop {
         check_dispatch_lifetime(ctx.deadline, ctx.cancellation)?;
         let step_ingress = build_step_ingress(
-            ingress,
-            shared_env,
+            &ingress,
             host_env_owned.as_ref(),
             neighbor_owned.as_ref(),
             &sniff_state.sniff_meta,

@@ -273,6 +273,11 @@ extern weneed_take_packets_fn weneed_core_take_packets;
 extern weneed_wait_packet_writable_fn weneed_core_wait_packet_writable;
 extern weneed_take_packet_trace_fn weneed_core_take_packet_trace;
 
+/* Process-wide IANA device timezone, effective on the next local refresh.
+ * Supply up to 128 UTF-8 bytes without NUL, or NULL and zero to restore OS detection. */
+typedef int32_t (__cdecl weneed_set_host_time_zone_fn)(const uint8_t *name, size_t len);
+extern weneed_set_host_time_zone_fn weneed_core_set_host_time_zone;
+
 /* Host-pushed network attributes overlay.
  * Non-unset fields immediately overlay native OS network probes for route.rules
  * and dns.rules without waiting for the native probe cache TTL. Unset fields

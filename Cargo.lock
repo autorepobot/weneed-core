@@ -2004,6 +2004,7 @@ dependencies = [
  "mio",
  "serde_json",
  "socket2",
+ "time",
  "tokio",
  "weneed-config-adapter",
  "weneed-network-source",
@@ -2120,6 +2121,7 @@ name = "weneed-routing-core"
 version = "0.1.0"
 dependencies = [
  "idna",
+ "libc",
  "maxminddb",
  "memmap2",
  "regex",

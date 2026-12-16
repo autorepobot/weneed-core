@@ -710,6 +710,20 @@ fn decode_network_type(raw: u32) -> AbiResult<Option<weneed_runtime::HostNetwork
     }
 }
 
+/// Supply the device timezone ID, or clear it with a zero length.
+///
+/// # Safety
+/// For nonzero length, the pointer must be readable for `len` bytes and
+/// immutable for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn weneed_core_set_host_time_zone(name: *const u8, len: usize) -> Code {
+    boundary(|| {
+        // SAFETY: The caller supplies a stable input. The helper checks length and nullability.
+        let id = unsafe { parse_optional_utf8_field(name, len, 128)? };
+        weneed_runtime::set_host_time_zone(id.as_deref()).map_err(|_| INVALID_ARGUMENT)
+    })
+}
+
 /// Pushes process-wide host network attributes (`wifiSsid`, `wifiBssid`, `networkType`,
 /// `networkIsExpensive`, `networkIsConstrained`) that overlay native OS probes immediately.
 ///
@@ -774,6 +788,24 @@ pub extern "C" fn weneed_core_clear_host_network_attributes() -> Code {
 mod ffi_boundary_tests {
     use super::*;
     use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn host_time_zone_checks_id_and_byte_boundaries() {
+        for bytes in [
+            b"posix/Etc/UTC".as_slice(), b"right/America/New_York", b"Etc/UTC\0", b"\xff", &[b'a'; 129],
+        ] {
+            // SAFETY: Each immutable slice remains live through the call.
+            let code = unsafe { weneed_core_set_host_time_zone(bytes.as_ptr(), bytes.len()) };
+            assert_eq!(code, INVALID_ARGUMENT);
+        }
+        let id = b"Asia/Shanghai";
+        // SAFETY: The static byte array is readable for its full length.
+        let code = unsafe { weneed_core_set_host_time_zone(id.as_ptr(), id.len()) };
+        // A zero length explicitly clears the process-wide host setting.
+        // SAFETY: No input bytes are read for a null pointer with zero length.
+        let cleared = unsafe { weneed_core_set_host_time_zone(std::ptr::null(), 0) };
+        assert_eq!((code, cleared), (OK, OK));
+    }
 
     unsafe extern "C" fn allow_all(
         _ctx: *mut c_void,

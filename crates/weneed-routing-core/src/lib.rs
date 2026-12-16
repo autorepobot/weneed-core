@@ -32,7 +32,6 @@ mod outbound;
 mod route;
 mod sniff;
 mod tz;
-mod tz_iana_data;
 
 pub use destination::{Destination, DestinationError, DomainName, Host, Network};
 pub use dial_overrides::{
@@ -78,4 +77,7 @@ pub use sniff::{
     is_plaintext_server_first_port, parse_client_hello_sni, sanitize_sniffed_domain,
     sniff_tcp_bytes, sniff_udp_datagram,
 };
-pub use tz::{TimeWindowRule, TimeZoneSpec, Weekday};
+pub use tz::{
+    CompiledTimeZone, LocalTimeZone, RouteTime, TimeWindowRule, TimeZoneDatabase, TimeZoneSpec,
+    Weekday, read_local_time_zone,
+};

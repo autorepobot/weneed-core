@@ -224,6 +224,7 @@ fn assemble_native_raw_plan(a: NativeRawPlanAssembly<'_>) -> Result<PreparedCore
     shared.install_reverse_handoff(Some(native.reverse_handoff_handle()));
     shared.set_api_addrs(&api_addrs);
     let mut plan = PreparedCorePlan::new_empty(platform, policy, shared);
+    plan.local_time = crate::local_timezone::PreparedLocalTime::prepare(native.config());
     plan.local_addrs = local_addrs;
     plan.api_addrs = api_addrs;
     plan.bind_inventory = bind_inventory;
@@ -499,6 +500,7 @@ pub(super) fn prepare_inboundless_core_plan(
     shared.install_api_bridge(Some(api_parts.bridge));
     shared.set_api_addrs(&api_addrs);
     let mut plan = PreparedCorePlan::new_empty(platform, policy, shared);
+    plan.local_time = crate::local_timezone::PreparedLocalTime::prepare(&config);
     plan.api_addrs = api_addrs;
     plan.bind_inventory = bind_inventory;
     plan.network_starter = network_starter;

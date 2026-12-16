@@ -56,6 +56,7 @@ struct RuntimeTunOwnerServices {
     resource_reload: crate::live_reload::ResourceReloadManager,
     health_check: Option<crate::outbound_group::HealthCheckManager>,
     ntp_sync: Option<crate::ntp_sync::NtpSyncManager>,
+    local_time: Option<crate::local_timezone::LocalTimeWorker>,
     dns_ingress: Option<crate::dns_inbound::DnsIngressOwner>,
     api_server: Option<crate::api_runtime::ApiServerOwner>,
     cohosted_service: Option<crate::core_host_raw_native::NativeRawCoreService>,
@@ -104,6 +105,9 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
         if let Some(ntp) = self.ntp_sync.as_ref() {
             ntp.cancel();
         }
+        if let Some(worker) = &self.local_time {
+            worker.cancel();
+        }
     }
 
     #[allow(
@@ -125,6 +129,7 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
                 resource_reload,
                 health_check,
                 ntp_sync,
+                local_time,
                 dns_ingress,
                 api_server,
                 cohosted_service,
@@ -161,6 +166,15 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
             }
             if let Some(ntp) = ntp_sync {
                 let _ = tokio::task::spawn_blocking(move || ntp.finish()).await;
+            }
+            if let Some(worker) = local_time
+                && !matches!(tokio::task::spawn_blocking(move || worker.finish()).await, Ok(Ok(())))
+            {
+                bundle.log_runtime.emit_runtime(
+                    weneed_config_adapter::NativeLogLevel::Warn,
+                    "route.timezone",
+                    "Failed to join the TUN timezone worker",
+                );
             }
             let (configured_dns, configured_dns_joined, configured_dns_owner) =
                 if let Some(owner) = configured_owner {
@@ -295,6 +309,7 @@ pub struct PreparedTunCore {
     cert_manager: crate::cert_manager::PreparedCertificateManager,
     live_reload: Arc<crate::live_reload::LiveReloadRegistry>,
     ntp_sync: Option<crate::ntp_sync::PreparedNtpSync>,
+    local_time: Option<crate::local_timezone::PreparedLocalTime>,
     api_bridge: Arc<crate::api_runtime::ApiControlBridge>,
     api_server: Option<crate::api_runtime::PreparedApiServer>,
     cohosted_inbounds: Option<crate::core_host_raw_native::PreparedNativeRawCore>,
@@ -790,6 +805,7 @@ impl PreparedTunCore {
             cert_manager,
             live_reload,
             ntp_sync,
+            local_time: crate::local_timezone::PreparedLocalTime::prepare(config),
             api_bridge,
             api_server: Some(api_server),
             cohosted_inbounds,
@@ -1201,6 +1217,11 @@ impl PreparedTunCore {
             } else {
                 None
             };
+            let local_time = self.local_time.map(|local| local.start(
+                stop.cancellation.clone(),
+                Some(Arc::clone(&bundle.ntp_clock)),
+                Some(Arc::clone(&bundle.log_runtime)),
+            )).transpose()?;
             let ntp_sync = self
                 .ntp_sync
                 .map(|ntp| crate::ntp_sync::NtpSyncManager::start(ntp, stop.cancellation.clone()))
@@ -1382,6 +1403,9 @@ impl PreparedTunCore {
                         if let Some(ntp) = ntp_sync.as_ref() {
                             ntp.cancel();
                         }
+                        if let Some(worker) = &local_time {
+                            worker.cancel();
+                        }
                         if let Some(mut mon) = monitor {
                             mon.stop();
                         }
@@ -1452,6 +1476,7 @@ impl PreparedTunCore {
                     resource_reload,
                     health_check,
                     ntp_sync,
+                    local_time,
                     dns_ingress,
                     api_server,
                     cohosted_service,

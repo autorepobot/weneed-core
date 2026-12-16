@@ -495,9 +495,7 @@ where
             && let Some(env) = weneed_routing_core::NativeRouteRule::find_shared_route_env(rules)
         {
             crate::process_info::ensure_shared_route_env_wired(env, self.ntp_clock.as_ref());
-            if ingress.now_unix_ms.is_none() {
-                ingress.now_unix_ms = Some(env.current_unix_ms());
-            }
+            ingress.route_time.get_or_insert_with(|| env.route_time());
         }
         let decision = match router.pick_route_with_ingress(target, resolver, *ingress) {
             Ok(decision) => decision,
@@ -1025,9 +1023,7 @@ fn build_precheck_step_ingress<'a>(
     neighbor_owned: Option<&'a weneed_routing_core::NeighborEntry>,
 ) -> IngressContext<'a> {
     IngressContext {
-        now_unix_ms: ingress
-            .now_unix_ms
-            .or_else(|| shared_env.map(|env| env.current_unix_ms())),
+        route_time: ingress.route_time.or_else(|| shared_env.map(|env| env.route_time())),
         host_env: ingress.host_env.or(host_env_owned),
         source_mac: if ingress.source_rewritten {
             None

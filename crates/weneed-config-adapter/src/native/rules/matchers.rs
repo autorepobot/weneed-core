@@ -472,7 +472,16 @@ fn parse_condition_leaf(
             Condition::SourceHostname(parse_hostnames(value, &path)?)
         }
         ("timeWindow", Context::Route) => {
-            Condition::TimeWindow(array_entries(value, &path, parse_time_window_rule)?)
+            let sets = sets.ok_or_else(|| invalid(&path, "missing route compilation context"))?;
+            let windows = array_entries(value, &path, |value, path| {
+                parse_time_window_rule(value, path, &mut sets.time_zones)
+            })?;
+            if windows.iter().any(|window| {
+                matches!(window.timezone, weneed_routing_core::TimeZoneSpec::Local)
+            }) {
+                sets.shared_route_env.require_local_time();
+            }
+            Condition::TimeWindow(windows)
         }
         ("networkType", Context::Route | Context::Dns | Context::Set) => {
             Condition::NetworkType(parse_host_network_types(value, &path)?)
@@ -807,7 +816,11 @@ fn parse_hostnames(value: Value, path: &str) -> Result<Box<[Box<str>]>, ConfigEr
     })
 }
 
-fn parse_time_window_rule(value: Value, path: &str) -> Result<TimeWindowRule, ConfigError> {
+fn parse_time_window_rule(
+    value: Value,
+    path: &str,
+    database: &mut weneed_routing_core::TimeZoneDatabase,
+) -> Result<TimeWindowRule, ConfigError> {
     let mut obj = JsonObject::from_value(value, path.to_owned())?;
     let days = if let Some(days_val) = obj.take_exact("days") {
         let days_path = obj.field_path("days");
@@ -824,12 +837,13 @@ fn parse_time_window_rule(value: Value, path: &str) -> Result<TimeWindowRule, Co
     let end = required_string(&mut obj, "end")?;
     let timezone = optional_string(&mut obj, "timezone")?;
     obj.finish()?;
-    TimeWindowRule::parse(days.as_deref(), &start, &end, timezone.as_deref()).map_err(|_| {
-        invalid(
-            path,
-            "invalid timeWindow specification (check days, HH:MM start != end, and timezone)",
-        )
-    })
+    TimeWindowRule::parse_in(database, days.as_deref(), &start, &end, timezone.as_deref())
+        .map_err(|_| {
+            invalid(
+                path,
+                "invalid timeWindow (check days, distinct HH:MM bounds and timezone without right/ or posix/ prefixes)",
+            )
+        })
 }
 
 fn parse_host_network_types(

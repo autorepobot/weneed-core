@@ -3,3 +3,5 @@
 
 * text=auto eol=lf
 tools/data/** text eol=lf
+crates/weneed-routing-core/data/tzdb.bin binary
+crates/weneed-routing-core/data/fixtures/*.tzif binary

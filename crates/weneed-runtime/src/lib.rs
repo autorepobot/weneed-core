@@ -147,6 +147,8 @@ pub(crate) mod unix_outbound;
 pub(crate) use weneed_platform_net::netns_runtime;
 pub use netns_runtime::bootstrap_linux_userns_for_config_json;
 pub mod ntp_sync;
+mod local_timezone;
+pub use weneed_platform_net::local_timezone::set_host_time_zone;
 pub mod outbound_group;
 pub(crate) use weneed_platform_net::process_info;
 pub use process_info::{

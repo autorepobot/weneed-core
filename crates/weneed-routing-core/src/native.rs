@@ -11,7 +11,7 @@ use crate::dial_overrides::{
 };
 use crate::neighbor::{HostNetworkSnapshot, SharedRouteEnv, canonicalize_ip, format_mac_address};
 use crate::sniff::{HttpRequestAttrs, SniffProtocol, SniffRulePlan};
-use crate::tz::TimeWindowRule;
+use crate::tz::{RouteTime, TimeWindowRule};
 use crate::{
     Destination, DnsQueryOptions, DnsRecordSection, DnsResolverId, DnsResourceRecord, DomainName,
     DomainPattern, DomainTrie, Host, IpPrefix, LiveRuleSet, MmdbSelection, Network, PortRange,
@@ -769,8 +769,8 @@ pub struct IngressContext<'a> {
     pub source_hostname: Option<&'a str>,
     /// Live host physical network interface snapshot (`networkType`, `wifiSsid`, `interfaceAddress`, etc.).
     pub host_env: Option<&'a HostNetworkSnapshot>,
-    /// Effective Unix epoch milliseconds (system clock + `general.ntp` offset) for `timeWindow`.
-    pub now_unix_ms: Option<i64>,
+    /// Effective POSIX timestamp and local offset fixed for this route decision.
+    pub route_time: Option<RouteTime>,
     /// Optional non-destructive domain restored by `dns.reverseMapping` without mutating raw IP target.
     pub mapped_domain: Option<&'a DomainName>,
 }
@@ -807,7 +807,7 @@ pub struct MatchTarget<'a> {
     source_mac: Option<[u8; 6]>,
     source_hostname: Option<&'a str>,
     host_env: Option<&'a HostNetworkSnapshot>,
-    now_unix_ms: Option<i64>,
+    route_time: Option<RouteTime>,
     matched_asn: std::sync::OnceLock<Box<str>>,
 }
 
@@ -850,7 +850,7 @@ impl<'a> MatchTarget<'a> {
             source_mac: None,
             source_hostname: None,
             host_env: None,
-            now_unix_ms: None,
+            route_time: None,
             matched_asn: std::sync::OnceLock::new(),
         }
     }
@@ -889,7 +889,7 @@ impl<'a> MatchTarget<'a> {
             source_mac: None,
             source_hostname: None,
             host_env: None,
-            now_unix_ms: None,
+            route_time: None,
             matched_asn: std::sync::OnceLock::new(),
         }
     }
@@ -932,7 +932,7 @@ impl<'a> MatchTarget<'a> {
             source_mac: None,
             source_hostname: None,
             host_env: None,
-            now_unix_ms: None,
+            route_time: None,
             matched_asn: std::sync::OnceLock::new(),
         }
     }
@@ -1013,8 +1013,8 @@ impl<'a> MatchTarget<'a> {
         if ingress.host_env.is_some() {
             self.host_env = ingress.host_env;
         }
-        if ingress.now_unix_ms.is_some() {
-            self.now_unix_ms = ingress.now_unix_ms;
+        if ingress.route_time.is_some() {
+            self.route_time = ingress.route_time;
         }
         if self.domain.is_none()
             && let Some(mapped) = ingress.mapped_domain
@@ -1060,10 +1060,10 @@ impl<'a> MatchTarget<'a> {
         self
     }
 
-    /// Sets the effective Unix clock milliseconds (adjusted by `general.ntp`) for `timeWindow`.
+    /// Sets the clock and optional local offset for all time windows.
     #[must_use]
-    pub const fn with_now_unix_ms(mut self, now_unix_ms: Option<i64>) -> Self {
-        self.now_unix_ms = now_unix_ms;
+    pub const fn with_route_time(mut self, time: RouteTime) -> Self {
+        self.route_time = Some(time);
         self
     }
 
@@ -1702,8 +1702,12 @@ impl Condition {
                 }
             }
             Self::TimeWindow(windows) => {
-                let now_ms = target.now_unix_ms.unwrap_or_else(system_now_unix_ms);
-                Truth::from(windows.iter().any(|w| w.matches_unix_ms(now_ms)))
+                let time = target.route_time.unwrap_or_else(|| RouteTime::new(system_now_unix_ms(), None));
+                fold_truth(
+                    windows.iter().map(|w| w.matches_at(time).map_or(Truth::Unknown, Truth::from)),
+                    Truth::True,
+                    Truth::False,
+                )
             }
             _ => return self.evaluate_host_env(target),
         };

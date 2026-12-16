@@ -1605,6 +1605,44 @@ fn bind_conflict_rolls_back_every_socket_and_caches_the_start_report() {
 }
 
 #[test]
+fn local_timezone_owner_joins_on_shutdown_and_start_rollback() {
+    use weneed_routing_core::NativeRouteRule;
+
+    for rollback in [false, true] {
+        let (reservation, address) = dynamic_listener();
+        let config = config_with_outbound_and_route(
+            &[address],
+            &["local"],
+            r#"{"protocol":"direct","tag":"direct"}"#,
+            r#"{"rules":[{"when":{"timeWindow":[{"start":"08:00","end":"17:00"}]},"action":{"type":"reject"}}],"final":"direct"}"#,
+            None,
+        );
+        let rules = config.routing().and_then(weneed_config_adapter::RoutingPlan::native_rules)
+            .expect("native time window rule");
+        let env = Arc::clone(NativeRouteRule::find_shared_route_env(rules).expect("environment"));
+        let slot = env.local_time().expect("local time requested");
+        assert_eq!(Arc::strong_count(slot), 1);
+        let platform = PlatformNetwork::new(
+            Arc::new(RecordingPolicy::default()),
+            PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp),
+        );
+        let prepared = prepare(config, platform).expect("prepare local timezone");
+        assert_eq!(Arc::strong_count(slot), 2, "prepared plan owns the publisher");
+        drop(reservation);
+        if rollback {
+            let error = prepared.start_with(&FailingSupervisorSpawner).expect_err("forced rollback");
+            assert!(matches!(error.failure(), CoreStartFailure::SupervisorThread { .. }));
+            assert_eq!(error.report().cleanup_failures(), []);
+        } else {
+            let instance = prepared.start().expect("start timezone owner");
+            let report = instance.shutdown().expect("stop timezone owner");
+            assert!(report.cleanup_failures().is_empty(), "{report:?}");
+        }
+        assert_eq!(Arc::strong_count(slot), 1, "only the route environment remains");
+    }
+}
+
+#[test]
 fn supervisor_spawn_failure_joins_started_listener_before_returning() {
     let (reservation, address) = dynamic_listener();
     drop(reservation);

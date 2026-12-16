@@ -90,6 +90,10 @@ pub struct AdapterDnsInfo {
 }
 
 pub mod host_routes;
+#[cfg(target_os = "android")]
+pub mod android_timezone;
+#[cfg(windows)]
+pub mod windows_timezone;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod linux;
 #[cfg(unix)]

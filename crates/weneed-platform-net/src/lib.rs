@@ -25,6 +25,7 @@ pub mod event_bus;
 pub mod freebsd_fib_planner;
 pub mod hooks;
 pub mod listener_socket;
+pub mod local_timezone;
 pub mod log_runtime;
 pub mod netns_runtime;
 pub mod network_authority;

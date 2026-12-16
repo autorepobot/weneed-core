@@ -156,6 +156,7 @@ pub struct SharedRouteEnv {
     neighbor_resolver: OnceLock<Arc<NeighborResolver>>,
     host_env_provider: OnceLock<Arc<dyn HostNetworkEnvProvider>>,
     clock_reader: OnceLock<ClockReader>,
+    local_time: OnceLock<Arc<crate::LocalTimeZone>>,
 }
 
 impl Default for SharedRouteEnv {
@@ -183,6 +184,7 @@ impl SharedRouteEnv {
             neighbor_resolver: OnceLock::new(),
             host_env_provider: OnceLock::new(),
             clock_reader: OnceLock::new(),
+            local_time: OnceLock::new(),
         }
     }
 
@@ -304,9 +306,27 @@ impl SharedRouteEnv {
         self.ntp_offset_ms.store(offset_ms, Ordering::Release);
     }
 
+    /// Register a local time predicate while compiling the configuration.
+    pub fn require_local_time(&self) {
+        self.local_time.get_or_init(Arc::default);
+    }
+
+    #[must_use]
+    pub fn local_time(&self) -> Option<&Arc<crate::LocalTimeZone>> {
+        self.local_time.get()
+    }
+
+    /// Pin both the effective POSIX time and the corresponding local offset.
+    #[must_use]
+    pub fn route_time(&self) -> crate::RouteTime {
+        let now = self.current_unix_ms();
+        let zone = self.local_time().and_then(|slot| slot.snapshot());
+        crate::RouteTime::new(now, zone.as_deref())
+    }
+
     /// Installs a live synchronized clock callback (e.g., backed by runtime NTP clock).
     pub fn install_unix_ms_clock(&self, reader: impl Fn() -> i64 + Send + Sync + 'static) {
-        let _ = self.clock_reader.set(ClockReader(Box::new(reader)));
+        self.clock_reader.get_or_init(|| ClockReader(Box::new(reader)));
     }
 
     /// Returns the effective current Unix timestamp in milliseconds with `general.ntp` offset applied.

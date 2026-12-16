@@ -17,5 +17,8 @@ regex.workspace = true
 serde.workspace = true
 weneed-vless-wire = { path = "../weneed-vless-wire" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

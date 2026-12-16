@@ -187,6 +187,71 @@ fn reverse_mapping_enriches_plan_scoped_non_destructively_and_isolates_views() {
 }
 
 #[test]
+fn local_time_is_pinned_before_the_first_async_route_step() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use weneed_protocols::native_socks_transport::{NativeFuture, TcpSniffSource};
+    use weneed_routing_core::{CompiledTimeZone, LocalTimeZone, SniffResult};
+
+    struct ChangeZone(Arc<LocalTimeZone>);
+
+    impl TcpSniffSource for ChangeZone {
+        fn sniff_initial_bytes<'a>(
+            &'a mut self,
+            _: u16,
+            _: &'a SniffRulePlan,
+            _: bool,
+            _: bool,
+            _: &'a CancellationToken,
+        ) -> NativeFuture<'a, Result<Option<SniffResult>, TcpDispatchError>> {
+            Box::pin(async move {
+                self.0.publish(Arc::new(CompiledTimeZone::from_posix("UTC0").expect("UTC")));
+                Ok(None)
+            })
+        }
+    }
+
+    let config = parse_native_config_json(&json!({
+        "general":{"schema":{"major":1,"minor":0}},
+        "inbound":[{"tag":"socket","protocol":"socks","listen":{"address":"127.0.0.1","port":1080},"settings":{"udpRelay":false}}],
+        "outbound":[{"tag":"hit","protocol":"direct"},{"tag":"miss","protocol":"direct"}],
+        "route":{"rules":[
+            {"action":{"type":"sniff","protocols":["http"]}},
+            {"when":{"timeWindow":[{"start":"09:00","end":"10:00"}]},
+             "action":{"type":"route","outbound":"hit"}}
+        ],"final":"miss"}
+    }).to_string()).expect("time window plan");
+    let rules = config.routing().and_then(weneed_config_adapter::RoutingPlan::native_rules)
+        .expect("rules");
+    let env = NativeRouteRule::find_shared_route_env(rules).expect("route environment");
+    let slot = env.local_time().expect("local time was requested");
+    slot.publish(Arc::new(CompiledTimeZone::from_posix("CST-8").expect("east")));
+    let counter = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::clone(&counter);
+    env.install_unix_ms_clock(move || {
+        reads.fetch_add(1, Ordering::Relaxed);
+        3_600_000
+    });
+    let mut source = ChangeZone(Arc::clone(slot));
+    let cancel = CancellationToken::new();
+    let ctx = RouteStepDriveCtx {
+        backend: None,
+        deadline: Instant::now() + Duration::from_secs(30),
+        cancellation: &cancel,
+        scope: None,
+        has_high_trust_domain: false,
+        ntp_clock: None,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    let (decision, _) = runtime.block_on(drive_native_route_steps_borrowed(
+        rules, Some("miss"), Destination::new(Network::Tcp, Host::Ip(Ipv4Addr::LOCALHOST.into()), 80),
+        Some(&mut source), &[], &IngressContext::default(), &ctx,
+    )).expect("route with timezone change");
+    assert!(matches!(decision, NativeStepOutcome::Outbound {tag, ..} if tag.as_ref() == "hit"));
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+    assert_eq!(slot.snapshot().expect("new zone").offset_secs_at(0), Some(0));
+}
+
+#[test]
 #[allow(
     clippy::too_many_lines,
     reason = "end-to-end route step execution covering sniff, resolve, options, and ICMP guards"

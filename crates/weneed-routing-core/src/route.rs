@@ -635,9 +635,7 @@ impl<R: Resolver> Router<R> {
             .flatten()
         });
         let effective_ingress = IngressContext {
-            now_unix_ms: ingress
-                .now_unix_ms
-                .or_else(|| shared_env.map(|env| env.current_unix_ms())),
+            route_time: ingress.route_time.or_else(|| shared_env.map(|env| env.route_time())),
             host_env: ingress.host_env.or(host_env_owned.as_ref()),
             source_mac: if ingress.source_rewritten {
                 None
@@ -1007,6 +1005,10 @@ pub fn evaluate_auto_redirect_prematch(
     can_bypass_outbound: impl Fn(&str, &RouteOptions) -> bool,
 ) -> AutoRedirectDecision {
     let mut stack = vec![(rules, 0_usize)];
+    let mut ingress = ingress;
+    if let Some(env) = NativeRouteRule::find_shared_route_env(rules) {
+        ingress.route_time.get_or_insert_with(|| env.route_time());
+    }
     let mut options = RouteOptions::default();
     let dst_ip = match target.host() {
         Host::Ip(ip) => Some(canonicalize_ip(*ip)),
@@ -1842,7 +1844,7 @@ mod routing_core_tests {
             source_mac: Some([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]),
             source_hostname: Some("workstation"),
             host_env: Some(&host_env),
-            now_unix_ms: Some(1_700_000_000_000), // 2023-11-14T22:13:20Z
+            route_time: Some(crate::RouteTime::new(1_700_000_000_000, None)), // 2023-11-14T22:13:20Z
             ..IngressContext::default()
         });
 

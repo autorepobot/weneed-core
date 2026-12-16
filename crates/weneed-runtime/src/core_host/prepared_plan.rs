@@ -86,6 +86,7 @@ pub struct PreparedCorePlan {
     pub(super) health_check: Option<crate::outbound_group::PreparedHealthCheck>,
     pub(super) ntp_clock: Option<Arc<crate::ntp_sync::NtpClock>>,
     pub(super) ntp_sync: Option<crate::ntp_sync::PreparedNtpSync>,
+    pub(super) local_time: Option<crate::local_timezone::PreparedLocalTime>,
     pub(super) route_mode: Option<Arc<crate::RouteModeController>>,
     pub(super) log_runtime: Option<Arc<crate::LogRuntime>>,
     pub(super) api_server: Option<crate::api_runtime::PreparedApiServer>,
@@ -134,6 +135,7 @@ impl PreparedCorePlan {
             health_check: None,
             ntp_clock: None,
             ntp_sync: None,
+            local_time: None,
             route_mode: None,
             quic_diagnostics: Vec::new(),
             log_runtime: None,
@@ -551,6 +553,19 @@ impl PreparedCorePlan {
         }
         if let Err(failure) = self.activate_log_runtime(&mut owned) {
             return Err(fail_start(&self.shared, &mut owned, failure));
+        }
+        if let Some(local) = self.local_time.take() {
+            match local.start(
+                self.shared.cancellation.clone(),
+                self.ntp_clock.clone(),
+                owned.log_runtime.clone(),
+            ) {
+                Ok(worker) => owned.local_time = Some(worker),
+                Err(err) => {
+                    let failure = CoreStartFailure::LocalTimeZone { kind: err.kind() };
+                    return Err(fail_start(&self.shared, &mut owned, failure));
+                }
+            }
         }
         if self.shared.cancellation.is_cancelled() {
             return Err(fail_start(

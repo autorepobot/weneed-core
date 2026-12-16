@@ -44,6 +44,9 @@ weneed-tun-tcp = { path = "../weneed-tun-tcp", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+time = { version = "=0.3.55", default-features = false }
+
 [dev-dependencies]
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }

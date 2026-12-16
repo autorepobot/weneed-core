@@ -288,6 +288,7 @@ pub(super) struct RuleSets {
     remote_entries: Vec<StagedRemoteEntry>,
     safety_refs: Vec<SafetyRefRecord>,
     shared_route_env: Arc<SharedRouteEnv>,
+    time_zones: weneed_routing_core::TimeZoneDatabase,
     config_dir: Option<PathBuf>,
 }
 

@@ -30,9 +30,13 @@ https://www.iana.org/protocols
 
 IANA Time Zone Database (public-domain data)
 https://www.iana.org/time-zones
-  crates/weneed-routing-core/src/tz_iana_data.rs
-  Windows TimeZoneKeyName-to-POSIX mappings compiled from public Windows registry
-  identifiers and public-domain IANA tzdb rules.
+  crates/weneed-routing-core/data/tzdb.bin
+  IANA TZif data distributed by https://pypi.org/project/tzdata/
+  Only the public-domain compiled time zone files are packed.
+  Source version and hashes: crates/weneed-routing-core/data/tzdb.meta.json
+  crates/weneed-routing-core/data/fixtures/new_york_right_2025b.tzif
+  Debian tzdata_2025b-0+deb12u1_all.deb, usr/share/zoneinfo/right/America/New_York
+  https://deb.debian.org/debian/pool/main/t/tzdata/
 
 All components under vendor/ retain
 their original licenses, copyrights and notices.

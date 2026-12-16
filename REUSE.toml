@@ -19,6 +19,7 @@ path = [
     "LICENSE",
     "REUSE.toml",
     "tools/data/public_suffix_list.meta.json",
+    "crates/weneed-routing-core/data/tzdb.meta.json",
     "crates/**/examples/**",
     "crates/**/fixtures/**",
     "crates/**/tests/fixtures/**",
@@ -50,6 +51,15 @@ SPDX-License-Identifier = "CC0-1.0"
 path = "crates/weneed-routing-core/data/*.csv"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "IANA Protocol Registries"
+SPDX-License-Identifier = "CC0-1.0"
+
+[[annotations]]
+path = [
+    "crates/weneed-routing-core/data/tzdb.bin",
+    "crates/weneed-routing-core/data/fixtures/*.tzif",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "IANA Time Zone Database contributors"
 SPDX-License-Identifier = "CC0-1.0"
 
 # Note: Components under `vendor/` retain their original
