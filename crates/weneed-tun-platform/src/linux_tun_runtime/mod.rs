@@ -447,14 +447,24 @@ fn validate_linux_tun_capabilities(tun: &NativeTunPlan) -> Result<(), &'static s
     if tun.auto_redirect().enabled && !tun.route().auto_route() {
         return Err("Linux TUN autoRedirect requires route.autoRoute true");
     }
-    if let Some(ifname) = tun.interface_name()
-        && (ifname.is_empty() || ifname.len() > 15 || ifname.contains('\0'))
+    if tun
+        .interface_name()
+        .is_some_and(|name| !valid_linux_tun_name(name))
     {
-        return Err("Linux TUN interfaceName must be 1..=15 bytes without NUL");
+        return Err("invalid Linux TUN interfaceName");
     }
     Ok(())
 }
 
+fn valid_linux_tun_name(name: &str) -> bool {
+    // Linux dev_valid_name() uses byte-level whitespace rules.
+    const INVALID: &[u8] = b"\0/: \t\n\x0b\x0c\r\xa0";
+
+    !name.is_empty()
+        && name.len() <= 15
+        && !matches!(name, "." | "..")
+        && !name.as_bytes().iter().any(|b| INVALID.contains(b))
+}
 
 mod lifecycle;
 mod netlink_cli;
@@ -467,6 +477,37 @@ mod tests {
     use weneed_config_adapter::{
         NativeTunAutoRedirectPlan, TunHostPlatform, parse_native_config_json_for_platform,
     };
+
+    #[test]
+    fn linux_tun_interface_name_follows_kernel_byte_rules() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "a\0b",
+            "office tunnel",
+            "tun/0",
+            "tun:0",
+            "tun\t0",
+            "tun\n0",
+            "tun\x0b0",
+            "tun\x0c0",
+            "tun\r0",
+            "tun你",
+            "1234567890123456",
+        ] {
+            assert!(!valid_linux_tun_name(name), "{name:?}");
+        }
+        for name in [
+            "office-tunnel",
+            "office_tunnel",
+            "tuné",
+            "tun%d",
+            "123456789012345",
+        ] {
+            assert!(valid_linux_tun_name(name), "{name:?}");
+        }
+    }
 
     #[test]
     fn linux_tun_dualstack_stacks_filter_auto_redirect_and_rule_sets_matrix() {

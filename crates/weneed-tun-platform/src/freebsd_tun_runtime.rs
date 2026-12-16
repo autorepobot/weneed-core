@@ -21,7 +21,7 @@ use weneed_network_source::freebsd::{
     FreeBsdFibSysctls, IFF_LOOPBACK, detect_default_freebsd_gateway,
     detect_default_freebsd_interface, dup_fd_cloexec, get_freebsd_interface_mtu,
     get_interface_fib, open_freebsd_tun, query_freebsd_fib_sysctls, query_freebsd_interfaces,
-    query_freebsd_tun_ifname, set_fd_nonblocking,
+    query_freebsd_tun_ifname, set_fd_nonblocking, validate_freebsd_tun_name,
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_tun_tcp::{PacketIo, PiFramedPacketIo, PiHeaderFlavor, TunInterfaceAddresses};
@@ -298,6 +298,12 @@ where
             return Err(SystemTunPrepareError::Platform(
                 "FreeBSD TUN accepts at most 8 address prefixes per TUN inbound",
             ));
+        }
+        // A supplied FD or an external-device registry hit can refer to a renamed interface.
+        // On a registry miss, open_freebsd_tun still validates the /dev/tun<N> name.
+        if !tun.external_device() && tun.file_descriptor().is_none() {
+            validate_freebsd_tun_name(tun.interface_name())
+                .map_err(SystemTunPrepareError::Platform)?;
         }
         if let Some(fd) = tun.file_descriptor()
             && !seen_fds.insert(fd)
@@ -1034,6 +1040,52 @@ impl Drop for FreeBsdSystemTunOwner {
 mod tests {
     use super::*;
     use weneed_config_adapter::{TunHostPlatform, parse_native_config_json_for_platform};
+
+    #[test]
+    fn freebsd_tun_preflight_checks_only_managed_device_names() {
+        let prepare = |settings: serde_json::Value| {
+            let cfg = serde_json::json!({
+                "general": {"schema": {"major": 1, "minor": 0}},
+                "inbound": [{"tag": "fb", "protocol": "tun", "settings": settings}],
+                "outbound": [{"tag": "d", "protocol": "direct"}],
+                "route": {"final": "d"}
+            });
+            let plan = parse_native_config_json_for_platform(
+                &cfg.to_string(),
+                None,
+                TunHostPlatform::FreeBsd,
+            )
+            .unwrap();
+            prepare_freebsd_tun_core_parts(
+                plan,
+                PlatformNetwork::default(),
+                &FreeBsdSystemTunOptions::new(),
+                Arc::new(crate::tun_hooks::mock_host::MockSystemTunHost),
+            )
+        };
+        let managed = |name: &str| {
+            serde_json::json!({
+                "address": ["172.19.0.1/30"],
+                "interfaceName": name
+            })
+        };
+        assert!(matches!(
+            prepare(managed("office tunnel")),
+            Err(SystemTunPrepareError::Platform(
+                "FreeBSD TUN interfaceName must be tun<N>"
+            ))
+        ));
+        assert!(prepare(managed("tun12")).is_ok());
+        assert!(
+            prepare(serde_json::json!({"interfaceName": "weneed0", "fileDescriptor": 7})).is_ok()
+        );
+        // Preflight does not check the registry. A cold open still needs a device-node name.
+        assert!(
+            prepare(serde_json::json!({"interfaceName": "weneed0", "externalDevice": true}))
+                .is_ok()
+        );
+        assert!(validate_freebsd_tun_name(Some("weneed0")).is_err());
+    }
 
     #[test]
     fn freebsd_multi_tun_aliases_strict_route_and_unlimited_udp_prepare_cleanly() {

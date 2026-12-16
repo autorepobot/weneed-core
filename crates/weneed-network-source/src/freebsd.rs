@@ -821,27 +821,30 @@ pub fn query_freebsd_tun_ifname(fd: RawFd) -> io::Result<String> {
     Ok(name.to_owned())
 }
 
+/// Validates an optional name for opening a FreeBSD TUN device node.
+///
+/// # Errors
+/// Returns an error if an explicit name is not `tun<N>`.
+pub fn validate_freebsd_tun_name(name: Option<&str>) -> Result<(), &'static str> {
+    if let Some(name) = name
+        && !name.strip_prefix("tun").is_some_and(|unit| {
+            !unit.is_empty() && unit.as_bytes().iter().all(u8::is_ascii_digit)
+        })
+    {
+        return Err("FreeBSD TUN interfaceName must be tun<N>");
+    }
+    Ok(())
+}
+
 /// Opens a FreeBSD `/dev/tun` (or `/dev/tun<N>`) device with `TUNSIFHEAD` enabled.
 ///
 /// # Errors
 /// Returns an error if `name` is invalid or opening/configuring the device fails.
 pub fn open_freebsd_tun(name: Option<&str>) -> io::Result<(OwnedFd, String)> {
+    validate_freebsd_tun_name(name)
+        .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
     let dev_path = match name {
-        Some(ifname) => {
-            let suffix = ifname.strip_prefix("tun").ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "FreeBSD TUN interfaceName must be tun<N>",
-                )
-            })?;
-            if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "FreeBSD TUN interfaceName must be tun<N>",
-                ));
-            }
-            format!("/dev/{ifname}")
-        }
+        Some(ifname) => format!("/dev/{ifname}"),
         None => "/dev/tun".to_owned(),
     };
 
