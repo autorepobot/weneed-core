@@ -378,23 +378,13 @@ where
         if tun.is_ios_embedded_packet_flow() {
             tun.validate_ios_packet_flow()
                 .map_err(SystemTunPrepareError::Platform)?;
-        } else {
-            if tun.ipv4_addresses().is_empty()
-                && tun.ipv6_addresses().is_empty()
-                && tun.file_descriptor().is_none()
-            {
-                return Err(SystemTunPrepareError::Platform(
-                    "Darwin TUN requires at least one IPv4 or IPv6 address",
-                ));
-            }
-            if let Some(ifname) = tun.interface_name()
-                && parse_utun_unit(ifname).is_none()
-                && tun.file_descriptor().is_none()
-            {
-                return Err(SystemTunPrepareError::Platform(
-                    "Darwin TUN interfaceName must be utun<N>",
-                ));
-            }
+        } else if tun.ipv4_addresses().is_empty()
+            && tun.ipv6_addresses().is_empty()
+            && tun.file_descriptor().is_none()
+        {
+            return Err(SystemTunPrepareError::Platform(
+                "Darwin TUN requires at least one IPv4 or IPv6 address",
+            ));
         }
         if let Some(fd) = tun.file_descriptor()
             && !seen_fds.insert(fd)
@@ -403,12 +393,26 @@ where
                 "Darwin TUN fileDescriptor cannot be reused across multiple TUN inbounds",
             ));
         }
-        if let Some(ifname) = tun.interface_name()
-            && !seen_ifnames.insert(ifname.to_owned())
-        {
-            return Err(SystemTunPrepareError::Platform(
-                "Darwin TUN interfaceName must be unique across TUN inbounds",
-            ));
+        if let Some(ifname) = tun.interface_name() {
+            let key = if tun.file_descriptor().is_none() && !tun.is_ios_embedded_packet_flow() {
+                let unit = parse_utun_unit(ifname).ok_or(SystemTunPrepareError::Platform(
+                    "Darwin TUN interfaceName must be utun<N>",
+                ))?;
+                // XNU limits interface units to SHRT_MAX.
+                let unit = i16::try_from(unit).map_err(|_| {
+                    SystemTunPrepareError::Platform(
+                        "Darwin TUN interfaceName unit must be in 0..=32767",
+                    )
+                })?;
+                format!("utun{unit}")
+            } else {
+                ifname.to_owned()
+            };
+            if !seen_ifnames.insert(key) {
+                return Err(SystemTunPrepareError::Platform(
+                    "Darwin TUN interfaceName must be unique across TUN inbounds",
+                ));
+            }
         }
 
         for &(ip4, plen4) in tun.ipv4_addresses() {
@@ -1171,6 +1175,37 @@ mod tests {
         assert!(prep.system_proxy.is_none());
         assert!(prep.prepared.pac_proxy.is_some());
         assert_eq!(prep.prepared.devices.len(), 2);
+
+        let mut candidate = cfg;
+        let range_error = "Darwin TUN interfaceName unit must be in 0..=32767";
+        for (ifname, expected) in [
+            (
+                "utun010",
+                Some("Darwin TUN interfaceName must be unique across TUN inbounds"),
+            ),
+            ("utun32767", None),
+            ("utun32768", Some(range_error)),
+            ("utun4294967295", Some(range_error)),
+        ] {
+            candidate["inbound"][1]["settings"]["interfaceName"] = serde_json::json!(ifname);
+            let plan = parse_native_config_json_for_platform(
+                &candidate.to_string(),
+                None,
+                TunHostPlatform::MacOs,
+            )
+            .expect("distinct configured names parse");
+            let result = prepare_darwin_tun_core_parts(
+                plan,
+                PlatformNetwork::default(),
+                &DarwinSystemTunOptions::new(),
+                Arc::new(crate::tun_hooks::mock_host::MockSystemTunHost),
+            );
+            assert!(match result {
+                Ok(_) => expected.is_none(),
+                Err(SystemTunPrepareError::Platform(msg)) => expected == Some(msg),
+                Err(_) => false,
+            });
+        }
 
         let d0_routes = plan_darwin_routes(
             &prep.prepared.devices[0].tun,
