@@ -4,7 +4,9 @@
 use super::calendar::days_from_civil;
 use super::tzif::TzifZone;
 use super::*;
+mod footer;
 mod leap;
+mod posix_rules;
 mod snapshots;
 
 fn at(time: i64) -> RouteTime {

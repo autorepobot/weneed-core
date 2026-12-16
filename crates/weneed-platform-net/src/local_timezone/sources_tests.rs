@@ -4,12 +4,29 @@
 use super::unix::{System, probe_at};
 use super::*;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const RIGHT: &[u8] =
     include_bytes!("../../../weneed-routing-core/data/fixtures/new_york_right_2025b.tzif");
 const SUMMER: i64 = 1_782_864_000;
 const WINTER: i64 = 1_798_000_000;
+
+struct FixtureDirectory(PathBuf);
+
+impl Drop for FixtureDirectory {
+    fn drop(&mut self) {
+        // Preserve the original test failure if cleanup also fails during unwind.
+        if let Err(error) = fs::remove_dir_all(&self.0)
+            && !std::thread::panicking()
+        {
+            panic!(
+                "cannot retire timezone fixture {}: {error}",
+                self.0.display()
+            );
+        }
+    }
+}
 
 fn fixture(test: impl FnOnce(&Path)) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -19,10 +36,28 @@ fn fixture(test: impl FnOnce(&Path)) {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&root).expect("exclusive timezone fixture");
-    fs::create_dir_all(root.join("etc/config")).expect("UCI directory");
-    fs::create_dir_all(root.join("var/db")).expect("FreeBSD directory");
-    test(&root);
-    fs::remove_dir_all(root).expect("retire timezone fixture");
+    let directory = FixtureDirectory(root);
+    fs::create_dir_all(directory.0.join("etc/config")).expect("UCI directory");
+    fs::create_dir_all(directory.0.join("var/db")).expect("FreeBSD directory");
+    test(&directory.0);
+}
+
+#[test]
+fn unwinding_removes_a_populated_timezone_fixture() {
+    let mut path = PathBuf::new();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture(|root| {
+            fs::write(root.join("etc/config/system"), "config system").expect("populate fixture");
+            path = root.to_owned();
+            panic!("interrupted timezone test");
+        });
+    }))
+    .expect_err("the fixture must propagate the test panic");
+    assert_eq!(
+        failure.downcast_ref::<&str>(),
+        Some(&"interrupted timezone test")
+    );
+    assert!(!path.try_exists().expect("check retired fixture"));
 }
 
 fn resolve(root: &Path, system: System, empty_tz: bool) -> Result<CompiledTimeZone, String> {
@@ -113,6 +148,95 @@ fn uci_limits_reading_to_the_system_section_and_supports_quoted_values() {
 }
 
 #[test]
+fn uci_consumes_whole_statements_even_for_unrelated_options() {
+    let db = TimeZoneDatabase::new(None);
+    for text in [
+        "config system\noption note 'first\noption zonename Asia/Shanghai\n# end'\noption timezone UTC0",
+        "config system\noption note 'first\noption zonename Asia/Shanghai\nlast'\noption timezone UTC0",
+        "config system\noption note \"first\\\"; #\nconfig fake\nlast\"\noption timezone UTC0",
+        "config other\noption note 'x\nconfig system\noption timezone CST-8\nx'\nconfig system\noption timezone UTC0",
+        "config system; option note a\\;b\\#c; option timezone 'UT'\"C\"0 # ; option timezone CST-8",
+        "config system\noption timezone UT\\\nC0",
+        "config system\r\noption timezone \"UT\\\r\nC0\"\r\n",
+        "config system\noption note 'literal\\\noption zonename Asia/Shanghai\ntext'\noption timezone UTC0",
+        "config system\noption timezone UTC0\n# ignored \\\nconfig other\noption zonename Asia/Shanghai",
+    ] {
+        let zone = openwrt::from_uci(&db, text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+        assert_eq!(zone.offset_secs_at(SUMMER), Some(0), "{text:?}");
+    }
+    for text in [
+        "config system\noption note 'unfinished\noption timezone UTC0",
+        "config system\noption timezone UTC0\noption note \"unfinished",
+        "config system\noption timezone UTC0\noption note trailing\\",
+        "config system\noption timezone 'UT\nC0'",
+    ] {
+        assert!(openwrt::from_uci(&db, text).is_err(), "{text:?}");
+    }
+}
+
+#[test]
+fn link_hints_survive_relative_and_absolute_hops_with_a_bounded_walk() {
+    fixture(|root| {
+        let bytes = root.join("store/opaque");
+        fs::create_dir(root.join("store")).expect("create store");
+        fs::write(&bytes, RIGHT).expect("write local bytes");
+        let start = root.join("etc/localtime");
+        let alias = root.join("etc/alias");
+        let named = root.join("zoneinfo/right/America/New_York");
+        let (file, name) = follow_localtime_links(&start, |path| {
+            if path == start {
+                Ok(PathBuf::from("alias"))
+            } else if path == alias {
+                Ok(named.clone())
+            } else if path == named {
+                Ok(bytes.clone())
+            } else {
+                Err(std::io::ErrorKind::InvalidInput.into())
+            }
+        });
+        assert_eq!(file, bytes);
+        assert_eq!(name.as_deref(), Some("right/America/New_York"));
+        let zone = read_local_time_zone(&file, name.as_deref())
+            .expect("valid localtime")
+            .expect("existing target");
+        assert_eq!(zone.offset_secs_at(SUMMER), Some(-14_400));
+
+        let mut hops = 0;
+        let (_, hint) = follow_localtime_links(&start, |_| {
+            hops += 1;
+            assert!(hops <= 10, "link cycle exceeded the hint budget");
+            Ok(PathBuf::from("localtime"))
+        });
+        assert_eq!(hops, 10);
+        assert_eq!(hint, None);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn localtime_chain_keeps_the_file_authoritative_and_rejects_loops() {
+    use std::os::unix::fs::symlink;
+
+    fixture(|root| {
+        let local = root.join("etc/localtime");
+        let target = root.join("store");
+        let named = root.join("zoneinfo/right/Asia");
+        fs::create_dir_all(&named).expect("zoneinfo directory");
+        fs::write(root.join("etc/timezone"), "Etc/UTC").expect("stale system hint");
+        symlink("../zoneinfo/right/Asia/Tokyo", &local).expect("relative localtime");
+        symlink(&target, named.join("Tokyo")).expect("absolute target");
+        assert!(from_file(&local, None).expect("broken link").is_none());
+        fs::write(&target, RIGHT).expect("partial localtime");
+        let zone = resolve(root, System::Linux, false).expect("linked zone");
+        assert_eq!(zone.offset_secs_at(1_710_054_000), Some(-14_400));
+        assert_eq!(zone.offset_secs_at(SUMMER), Some(32_400));
+        fs::remove_file(&target).expect("retire target");
+        symlink(&local, &target).expect("loop back to localtime");
+        assert!(from_file(&local, None).is_err());
+    });
+}
+
+#[test]
 fn freebsd_hint_supplements_anonymous_tzif_only_outside_coverage() {
     fixture(|root| {
         let hint = root.join("var/db/zoneinfo");
@@ -132,6 +256,23 @@ fn freebsd_hint_supplements_anonymous_tzif_only_outside_coverage() {
         fs::remove_file(&hint).expect("remove hint");
         let unknown = resolve(root, System::FreeBsd, false).expect("partial coverage");
         assert_eq!(unknown.offset_secs_at(SUMMER), None);
+    });
+}
+
+#[test]
+fn explicit_factory_file_cannot_inherit_an_obsolete_name() {
+    const FACTORY: &[u8] =
+        include_bytes!("../../../weneed-routing-core/data/fixtures/factory_2026f.tzif");
+    fixture(|root| {
+        fs::write(root.join("etc/localtime"), FACTORY).expect("unspecified local time");
+        fs::write(root.join("etc/timezone"), "Asia/Tokyo").expect("stale Linux hint");
+        fs::write(root.join("var/db/zoneinfo"), "Etc/UTC").expect("stale FreeBSD hint");
+        for system in [System::Linux, System::FreeBsd, System::Ios] {
+            let zone = resolve(root, system, false).expect("valid unspecified zone");
+            for at in [0, SUMMER, WINTER] {
+                assert_eq!(zone.offset_secs_at(at), None, "{system:?} {at}");
+            }
+        }
     });
 }
 

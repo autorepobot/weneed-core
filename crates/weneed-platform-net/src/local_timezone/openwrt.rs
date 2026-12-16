@@ -13,25 +13,25 @@ pub(super) fn from_uci(
     let mut system = false;
     let mut name = None;
     let mut expression = None;
-    for line in text.lines() {
-        let mut input = line.trim_start();
-        let Some(keyword) = word(&mut input)? else {
+    let mut input = text.chars();
+    while !input.as_str().is_empty() {
+        let mut fields = statement(&mut input)?.into_iter();
+        let Some(keyword) = fields.next() else {
             continue;
         };
         if keyword == "config" {
             if system {
                 break;
             }
-            system = word(&mut input)?.as_deref() == Some("system");
+            system = fields.next().as_deref() == Some("system");
         } else if system && keyword == "option" {
-            let key = word(&mut input)?;
-            let dest = match key.as_deref() {
+            let dest = match fields.next().as_deref() {
                 Some("zonename") => &mut name,
                 Some("timezone") => &mut expression,
                 _ => continue,
             };
-            let value = word(&mut input)?.ok_or("missing UCI timezone value")?;
-            if word(&mut input)?.is_some() || value.len() > 256 {
+            let value = fields.next().ok_or("missing UCI timezone value")?;
+            if fields.next().is_some() || value.len() > 256 {
                 return Err("invalid UCI timezone value".into());
             }
             *dest = (!value.is_empty()).then_some(value);
@@ -53,32 +53,46 @@ pub(super) fn from_uci(
     )
 }
 
-// Parse only tokens needed for timezone discovery. UCI quotes and escapes
-// delimit literal data; an unterminated value never becomes a partial ID.
-fn word(input: &mut &str) -> Result<Option<String>, String> {
-    let line = input.trim_start();
-    if line.is_empty() || line.starts_with('#') {
-        return Ok(None);
-    }
-    let mut out = String::new();
+// Consume every field, even on ignored options. A quoted newline can otherwise
+// expose literal text as a new config or option directive.
+fn statement(input: &mut std::str::Chars<'_>) -> Result<Vec<String>, String> {
+    let mut fields = Vec::new();
+    let mut word: Option<String> = None;
     let mut quote = None;
-    let mut chars = line.chars();
-    while let Some(ch) = chars.next() {
+    while let Some(ch) = input.next() {
         match (quote, ch) {
-            (None, c) if c.is_ascii_whitespace() => break,
+            (None, '\n' | ';') => break,
             (None, '#') => {
-                *input = "";
-                return Ok(Some(out));
+                for c in input.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                break;
+            }
+            (None, c) if c.is_ascii_whitespace() => {
+                if let Some(field) = word.take() {
+                    fields.push(field);
+                }
             }
             (Some(q), c) if q == c => quote = None,
-            (None, '\'' | '"') => quote = Some(ch),
-            (None | Some('"'), '\\') => out.push(chars.next().ok_or("incomplete UCI escape")?),
-            _ => out.push(ch),
+            (None, '\'' | '"') => {
+                word.get_or_insert_default();
+                quote = Some(ch);
+            }
+            (None | Some('"'), '\\') => match input.next().ok_or("incomplete UCI escape")? {
+                '\n' => {}
+                '\r' if input.as_str().starts_with('\n') => {
+                    input.next();
+                }
+                escaped => word.get_or_insert_default().push(escaped),
+            },
+            _ => word.get_or_insert_default().push(ch),
         }
     }
     if quote.is_some() {
-        return Err("unterminated UCI timezone token".into());
+        return Err("unterminated UCI quoted field".into());
     }
-    *input = chars.as_str();
-    Ok(Some(out))
+    fields.extend(word);
+    Ok(fields)
 }

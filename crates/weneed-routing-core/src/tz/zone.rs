@@ -107,9 +107,14 @@ impl CompiledTimeZone {
     pub fn offset_secs_at(&self, posix: i64) -> Option<i32> {
         match &self.primary {
             Rules::Posix(rule) => Some(rule.offset_secs_at(posix)),
-            Rules::Tzif(zone) => zone
-                .offset_secs_at(posix)
-                .or_else(|| self.supplement.as_ref()?.offset_secs_at(posix)),
+            Rules::Tzif(zone) => {
+                if let Some(supplement) = &self.supplement
+                    && !zone.covers(posix)
+                {
+                    return supplement.offset_secs_at(posix);
+                }
+                zone.offset_secs_at(posix)
+            }
             Rules::Calendar(calendar) => calendar.offset_secs_at_ms(posix.checked_mul(1000)?),
         }
     }

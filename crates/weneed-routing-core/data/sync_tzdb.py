@@ -138,6 +138,9 @@ def main():
         fixture = ROOT / "fixtures" / "new_york_right_2025b.tzif"
         if sha(fixture.read_bytes()) != "cc93eddc0de3d5187746755fa687d2776e6531231264af2aa6045442bf094b78":
             raise SystemExit("unexpected leap-aware New York fixture")
+        factory = ROOT / "fixtures" / "factory_2026f.tzif"
+        if sha(factory.read_bytes()) != "d32b579ed0a7427316bea260b9ee2675451046bd58c57c679c24f2671860af76":
+            raise SystemExit("unexpected unspecified local time fixture")
         if dest.read_bytes() != bundle or meta.read_bytes() != manifest:
             raise SystemExit("tzdb bundle or metadata does not match the frozen data")
     else:

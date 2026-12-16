@@ -3,13 +3,46 @@
 
 //! RFC 9636 `TZif` decoding. Keep v1, an empty footer and a rule distinct.
 use super::leap::{self, Coverage};
-use super::posix::PosixTzRule;
+use super::posix::{ParsedRule, PosixTzRule, TransitionHours};
+
+type LocalType<'a> = (i32, bool, &'a [u8]);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Footer {
     Legacy,
     Empty,
     Rule(PosixTzRule),
+}
+
+impl Footer {
+    fn parse(version: u8, data: &[u8], last: Option<(i64, LocalType<'_>)>) -> Result<Self, String> {
+        if version == 0 {
+            return Ok(Self::Legacy);
+        }
+        let inner = data
+            .strip_prefix(b"\n")
+            .and_then(|rest| rest.strip_suffix(b"\n"))
+            .ok_or("missing or malformed TZif footer")?;
+        if inner.is_empty() {
+            return Ok(Self::Empty);
+        }
+        let text = std::str::from_utf8(inner).map_err(|_| "non-UTF8 TZif footer")?;
+        let hours = if version == b'2' {
+            TransitionHours::Posix
+        } else {
+            TransitionHours::Extended
+        };
+        let parsed =
+            ParsedRule::parse(text, hours).map_err(|err| format!("bad TZif footer: {err}"))?;
+        // RFC 9636 section 3.3 compares the full time type at the last
+        // transition itself, after converting UNIX leap time to POSIX time.
+        if let Some((posix, expected)) = last
+            && parsed.type_at(posix) != expected
+        {
+            return Err("TZif footer disagrees with the last transition type".into());
+        }
+        Ok(Self::Rule(parsed.rule))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,44 +74,27 @@ impl TzifZone {
             .checked_add(tzif_body_len(&selected, wide)?)
             .filter(|&end| end <= data.len())
             .ok_or("truncated TZif body")?;
-        let footer = if wide {
-            let inner = data[end..]
-                .strip_prefix(b"\n")
-                .and_then(|rest| rest.strip_suffix(b"\n"))
-                .ok_or("missing or malformed TZif footer")?;
-            if inner.is_empty() {
-                Footer::Empty
-            } else {
-                let text = std::str::from_utf8(inner).map_err(|_| "non-UTF8 TZif footer")?;
-                Footer::Rule(
-                    PosixTzRule::parse(text).map_err(|err| format!("bad TZif footer: {err}"))?,
-                )
-            }
-        } else {
-            Footer::Legacy
-        };
-        parse_body(&data[start..end], &selected, wide, footer)
+        parse_body(&data[start..end], &selected, &data[end..])
     }
 
     pub(super) fn partial(&self) -> bool {
-        (matches!(self.footer, Footer::Empty) && !self.transitions.is_empty())
-            || self.coverage != Coverage::default()
-            || self.offsets.iter().any(Option::is_none)
+        self.coverage != Coverage::default()
+    }
+
+    pub(super) fn covers(&self, posix: i64) -> bool {
+        self.coverage.start.is_none_or(|start| posix >= start)
+            && self.coverage.end.is_none_or(|end| posix < end)
     }
 
     pub(super) fn offset_secs_at(&self, posix: i64) -> Option<i32> {
-        if self.coverage.start.is_some_and(|start| posix < start)
-            || self.coverage.end.is_some_and(|end| posix >= end)
-        {
+        if !self.covers(posix) {
             return None;
         }
         let index = self.transitions.partition_point(|&time| time <= posix);
-        if index == self.transitions.len() {
-            match &self.footer {
-                Footer::Rule(rule) => return Some(rule.offset_secs_at(posix)),
-                Footer::Empty if index != 0 => return None,
-                Footer::Legacy | Footer::Empty => {}
-            }
+        if index == self.transitions.len()
+            && let Footer::Rule(rule) = &self.footer
+        {
+            return rule.tzif_offset_at(posix);
         }
         // With transitions, type zero applies strictly before the first.
         let kind = index
@@ -179,12 +195,8 @@ pub(super) fn decode_time(bytes: &[u8]) -> Result<i64, String> {
 
 // Section lengths were checked against the input before slicing, and the
 // header limits keep individual section products representable on 32-bit.
-fn parse_body(
-    data: &[u8],
-    hdr: &TzifHeader,
-    wide: bool,
-    footer: Footer,
-) -> Result<TzifZone, String> {
+fn parse_body(data: &[u8], hdr: &TzifHeader, tail: &[u8]) -> Result<TzifZone, String> {
+    let wide = hdr.version != 0;
     let width = if wide { 8 } else { 4 };
     let (times, rest) = data.split_at(hdr.time_cnt * width);
     let (kinds, rest) = rest.split_at(hdr.time_cnt);
@@ -193,6 +205,14 @@ fn parse_body(
     let (leaps, indicators) = rest.split_at(hdr.leap_cnt * (width + 4));
     if indicators.iter().any(|&flag| flag > 1) {
         return Err("invalid TZif indicator".into());
+    }
+    let (standard, ut) = indicators.split_at(hdr.isstd_cnt);
+    if ut
+        .iter()
+        .enumerate()
+        .any(|(i, &flag)| flag == 1 && standard.get(i) != Some(&1))
+    {
+        return Err("TZif UT indicator requires a standard-time indicator".into());
     }
     let mut transitions = times
         .chunks_exact(width)
@@ -204,9 +224,10 @@ fn parse_body(
     if kinds.iter().any(|&kind| usize::from(kind) >= hdr.type_cnt) {
         return Err("TZif transition type index out of range".into());
     }
-    let coverage = leap::normalize(&mut transitions, hdr.version, leaps, wide)?;
+    let mut coverage = leap::normalize(&mut transitions, hdr.version, leaps, wide)?;
     let mut offsets = Vec::with_capacity(hdr.type_cnt);
-    for entry in entries.as_chunks::<6>().0 {
+    let mut last_type = None;
+    for (index, entry) in entries.as_chunks::<6>().0.iter().enumerate() {
         let seconds = i32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]);
         if seconds == i32::MIN || entry[4] > 1 {
             return Err("invalid TZif offset or daylight indicator".into());
@@ -214,10 +235,34 @@ fn parse_body(
         let name = names
             .get(usize::from(entry[5])..)
             .ok_or("invalid TZif designation index")?;
-        if !name.contains(&0) {
-            return Err("unterminated TZif designation".into());
+        let end = name
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or("unterminated TZif designation")?;
+        let designation = &name[..end];
+        if kinds.last().is_some_and(|&kind| usize::from(kind) == index) {
+            last_type = Some((seconds, entry[4] == 1, designation));
         }
-        offsets.push((!name.starts_with(b"-00\0")).then_some(seconds));
+        offsets.push((designation != b"-00").then_some(seconds));
+    }
+    let footer = Footer::parse(
+        hdr.version,
+        tail,
+        transitions.last().copied().zip(last_type),
+    )?;
+    // RFC 9636 section 6.1 marks the start of a truncated file with a
+    // placeholder before its first transition. An explicit unknown type
+    // elsewhere (including Factory with no transitions) is authoritative.
+    if wide
+        && offsets[0].is_none()
+        && let Some(&first) = transitions.first()
+    {
+        coverage.start = Some(coverage.start.map_or(first, |start| start.max(first)));
+    }
+    if matches!(footer, Footer::Empty)
+        && let Some(&last) = transitions.last()
+    {
+        coverage.end = Some(coverage.end.map_or(last, |end| end.min(last)));
     }
     Ok(TzifZone {
         transitions,

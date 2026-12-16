@@ -24,33 +24,59 @@ struct PosixTransition {
     time_secs: i32,
 }
 
+/// Only the type and its availability are needed after footer validation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Offset {
+    seconds: i32,
+    daylight: bool,
+    unspecified: bool,
+}
+
 /// Parsed RFC 9636 POSIX TZ rule string (for fixed zones and DST transitions).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PosixTzRule {
-    std_offset_secs: i32,
-    dst: Option<(i32, PosixTransition, PosixTransition)>,
+    base: Offset,
+    seasonal: Option<(Offset, PosixTransition, PosixTransition)>,
 }
 
-impl PosixTzRule {
-    /// Parses a POSIX TZ string (RFC 9636 §3.3).
-    ///
-    /// # Errors
-    /// Returns an error string when abbreviations, offsets, or transition rules are invalid.
-    pub(super) fn parse(input: &str) -> Result<Self, String> {
+/// Borrow designations during decoding so routes do not retain abbreviation strings.
+pub(super) struct ParsedRule<'a> {
+    pub(super) rule: PosixTzRule,
+    standard: &'a [u8],
+    daylight: &'a [u8],
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum TransitionHours {
+    Posix,
+    Extended,
+}
+
+impl<'a> ParsedRule<'a> {
+    pub(super) fn parse(input: &'a str, hours: TransitionHours) -> Result<Self, String> {
         let bytes = input.as_bytes();
-        let mut pos = parse_posix_abbr(bytes, 0)?;
-        let (std_offset_secs, next_pos) = parse_posix_offset(bytes, pos)?;
-        pos = next_pos;
+        let (standard, end) = parse_posix_abbr(bytes, 0)?;
+        let (std_offset_secs, mut pos) = parse_posix_offset(bytes, end)?;
+        let base = Offset {
+            seconds: std_offset_secs,
+            daylight: false,
+            unspecified: standard == b"-00",
+        };
 
         if pos == bytes.len() {
             return Ok(Self {
-                std_offset_secs,
-                dst: None,
+                rule: PosixTzRule {
+                    base,
+                    seasonal: None,
+                },
+                standard,
+                daylight: b"",
             });
         }
 
         // DST section present
-        pos = parse_posix_abbr(bytes, pos)?;
+        let (daylight, end) = parse_posix_abbr(bytes, pos)?;
+        pos = end;
         let dst_offset_secs = if bytes.get(pos).is_some_and(|&b| b != b',') {
             let (off, after_off) = parse_posix_offset(bytes, pos)?;
             pos = after_off;
@@ -77,20 +103,59 @@ impl PosixTzRule {
             return Err(format!("unexpected extra comma in POSIX TZ {input:?}"));
         }
 
-        let start_rule = parse_posix_transition(start_raw)?;
-        let end_rule = parse_posix_transition(end_raw)?;
-
+        let start = parse_posix_transition(start_raw, hours)?;
+        let end = parse_posix_transition(end_raw, hours)?;
+        let dst = Offset {
+            seconds: dst_offset_secs,
+            daylight: true,
+            unspecified: daylight == b"-00",
+        };
+        let rule = if covers_full_year(start, end, base.seconds, dst.seconds) {
+            PosixTzRule {
+                base: dst,
+                seasonal: None,
+            }
+        } else {
+            PosixTzRule {
+                base,
+                seasonal: Some((dst, start, end)),
+            }
+        };
         Ok(Self {
-            std_offset_secs,
-            dst: Some((dst_offset_secs, start_rule, end_rule)),
+            rule,
+            standard,
+            daylight,
         })
     }
 
-    /// Evaluates active UTC offset in seconds (east positive) at `utc_secs`.
-    #[must_use]
+    pub(super) fn type_at(&self, posix: i64) -> (i32, bool, &'a [u8]) {
+        let active = self.rule.active(posix);
+        let name = if active.daylight {
+            self.daylight
+        } else {
+            self.standard
+        };
+        (active.seconds, active.daylight, name)
+    }
+}
+
+impl PosixTzRule {
+    pub(super) fn parse(input: &str) -> Result<Self, String> {
+        Ok(ParsedRule::parse(input, TransitionHours::Extended)?.rule)
+    }
+
     pub(super) fn offset_secs_at(&self, utc_secs: i64) -> i32 {
-        let Some((dst_offset_secs, start_rule, end_rule)) = self.dst else {
-            return self.std_offset_secs;
+        self.active(utc_secs).seconds
+    }
+
+    pub(super) fn tzif_offset_at(&self, posix: i64) -> Option<i32> {
+        let active = self.active(posix);
+        (!active.unspecified).then_some(active.seconds)
+    }
+
+    fn active(&self, utc_secs: i64) -> Offset {
+        let Some((dst, start_rule, end_rule)) = self.seasonal else {
+            return self.base;
         };
 
         // Determine approximate UTC year and scan adjacent years [y-1, y+1] so boundary
@@ -98,7 +163,7 @@ impl PosixTzRule {
         let approx_days = utc_secs.div_euclid(86_400);
         let (approx_year, _, _) = civil_from_days(approx_days);
 
-        let mut transitions = [(0_i64, 0_i32); 6];
+        let mut transitions = [(0_i64, self.base); 6];
         for (year, pair) in [approx_year - 1, approx_year, approx_year + 1]
             .into_iter()
             .zip(transitions.as_chunks_mut::<2>().0)
@@ -106,14 +171,14 @@ impl PosixTzRule {
             pair[0] = (
                 start_rule
                     .local_wall_seconds_in_year(year)
-                    .saturating_sub(i64::from(self.std_offset_secs)),
-                dst_offset_secs,
+                    .saturating_sub(i64::from(self.base.seconds)),
+                dst,
             );
             pair[1] = (
                 end_rule
                     .local_wall_seconds_in_year(year)
-                    .saturating_sub(i64::from(dst_offset_secs)),
-                self.std_offset_secs,
+                    .saturating_sub(i64::from(dst.seconds)),
+                self.base,
             );
         }
 
@@ -122,21 +187,15 @@ impl PosixTzRule {
         let idx = transitions.partition_point(|(utc, _)| *utc <= utc_secs);
         if let Some(&(_, offset)) = idx.checked_sub(1).and_then(|prev| transitions.get(prev)) {
             offset
+        } else if transitions[0].1.daylight {
+            self.base
         } else {
-            // Before all transitions in [y-1, y+1]; pick the complement of the first transition.
-            if transitions
-                .first()
-                .is_some_and(|&(_, offset)| offset == dst_offset_secs)
-            {
-                self.std_offset_secs
-            } else {
-                dst_offset_secs
-            }
+            dst
         }
     }
 }
 
-fn parse_posix_abbr(bytes: &[u8], start: usize) -> Result<usize, String> {
+fn parse_posix_abbr(bytes: &[u8], start: usize) -> Result<(&[u8], usize), String> {
     let Some(&first) = bytes.get(start) else {
         return Err("missing POSIX TZ abbreviation".to_owned());
     };
@@ -154,7 +213,7 @@ fn parse_posix_abbr(bytes: &[u8], start: usize) -> Result<usize, String> {
         if bytes.get(pos) != Some(&b'>') || pos < start + 4 {
             return Err("unterminated or short quoted POSIX TZ abbreviation".to_owned());
         }
-        return Ok(pos + 1);
+        return Ok((&bytes[start + 1..pos], pos + 1));
     }
     let mut pos = start;
     while bytes.get(pos).is_some_and(u8::is_ascii_alphabetic) {
@@ -163,7 +222,7 @@ fn parse_posix_abbr(bytes: &[u8], start: usize) -> Result<usize, String> {
     if pos < start + 3 {
         return Err("POSIX TZ unquoted abbreviation must have at least 3 ASCII letters".to_owned());
     }
-    Ok(pos)
+    Ok((&bytes[start..pos], pos))
 }
 
 fn parse_posix_offset(bytes: &[u8], mut pos: usize) -> Result<(i32, usize), String> {
@@ -235,7 +294,7 @@ fn parse_two_digit_lt60(bytes: &[u8], pos: &mut usize) -> Result<i32, String> {
     Ok(val)
 }
 
-fn parse_posix_transition(raw: &str) -> Result<PosixTransition, String> {
+fn parse_posix_transition(raw: &str, hours: TransitionHours) -> Result<PosixTransition, String> {
     let (date_raw, time_raw) = match raw.split_once('/') {
         Some((d, t)) => (d, Some(t)),
         None => (raw, None),
@@ -284,12 +343,13 @@ fn parse_posix_transition(raw: &str) -> Result<PosixTransition, String> {
 
     let time_secs = if let Some(t) = time_raw {
         let tb = t.as_bytes();
-        let (sign, start) = match tb.first() {
-            Some(b'+') => (1_i32, 1),
-            Some(b'-') => (-1_i32, 1),
-            _ => (1_i32, 0),
+        let (sign, start, limit) = match (hours, tb.first()) {
+            (TransitionHours::Posix, _) => (1_i32, 0, 24),
+            (_, Some(b'+')) => (1, 1, 167),
+            (_, Some(b'-')) => (-1, 1, 167),
+            _ => (1, 0, 167),
         };
-        let (dur, end_pos) = parse_hms_duration(tb, start, 167)?;
+        let (dur, end_pos) = parse_hms_duration(tb, start, limit)?;
         if end_pos != tb.len() {
             return Err(format!("trailing characters in POSIX time {raw:?}"));
         }
@@ -299,6 +359,28 @@ fn parse_posix_transition(raw: &str) -> Result<PosixTransition, String> {
     };
 
     Ok(PosixTransition { date, time_secs })
+}
+
+// A previous year's end must not override an overlapping start. Julian rules
+// have only two calendar shapes. Check both on the UTC timeline, including
+// negative daylight adjustments and times outside their nominal day.
+fn covers_full_year(
+    start: PosixTransition,
+    end: PosixTransition,
+    standard: i32,
+    daylight: i32,
+) -> bool {
+    if matches!(start.date, PosixRuleDate::MonthWeekDay { .. })
+        || matches!(end.date, PosixRuleDate::MonthWeekDay { .. })
+    {
+        return false;
+    }
+    [2000, 2001].into_iter().all(|year| {
+        let from = start.local_wall_seconds_in_year(year) - i64::from(standard);
+        let until = end.local_wall_seconds_in_year(year) - i64::from(daylight);
+        let days = if is_leap_year(year) { 366 } else { 365 };
+        until - from >= days * 86_400
+    })
 }
 
 impl PosixTransition {

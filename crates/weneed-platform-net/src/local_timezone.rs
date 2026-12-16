@@ -62,13 +62,41 @@ fn named_or_posix(database: &TimeZoneDatabase, name: &str) -> Result<CompiledTim
 }
 
 fn from_file(path: &Path, hint: Option<&str>) -> Result<Option<CompiledTimeZone>, String> {
+    #[cfg(unix)]
+    let (path, linked_name) = follow_localtime_links(path, |path| std::fs::read_link(path));
+    #[cfg(not(unix))]
+    let linked_name = zoneinfo_name(path);
     let resolved = match path.canonicalize() {
         Ok(path) => path,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    let zone_id = zoneinfo_name(&resolved).or_else(|| zoneinfo_name(path));
+    let zone_id = zoneinfo_name(&resolved).or(linked_name);
     read_local_time_zone(&resolved, zone_id.as_deref().or(hint))
+}
+
+// The final file can be a content-addressed object outside zoneinfo. Follow
+// relative links from their own parent, keeping the name only as a supplement.
+// Canonicalization of the last observed path still checks loops and missing files.
+#[cfg(any(unix, test))]
+fn follow_localtime_links(
+    path: &Path,
+    mut read_link: impl FnMut(&Path) -> std::io::Result<std::path::PathBuf>,
+) -> (std::path::PathBuf, Option<String>) {
+    const MAX_HINT_HOPS: usize = 10;
+    let mut current = path.to_owned();
+    let mut name = zoneinfo_name(path);
+    for _ in 0..MAX_HINT_HOPS {
+        let Ok(target) = read_link(&current) else {
+            break;
+        };
+        current.pop();
+        current.push(target);
+        if let Some(id) = zoneinfo_name(&current) {
+            name = Some(id);
+        }
+    }
+    (current, name)
 }
 
 fn zoneinfo_name(path: &Path) -> Option<String> {
