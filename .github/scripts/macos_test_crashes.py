@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 
 MAX_REPORT_BYTES = 16 * 1024 * 1024
 MAX_FRAMES = 256
+MAX_SYMBOL_CHARS = 256
 
 
 def cargo_test_name(path: str, target: PurePosixPath) -> str:
@@ -42,6 +43,17 @@ def label(value: object) -> str:
     if isinstance(value, str) and re.fullmatch(r"[\w.$:+<>\[\]()~ -]{1,256}", value, re.ASCII):
         return value
     return "?"
+
+
+def symbol_label(value: object) -> str:
+    """Allow C++ and Rust frame symbols while rejecting paths and control characters."""
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[\w.$:+<>\[\](){},&*~ -]+", value, re.ASCII
+    ):
+        return "?"
+    if len(value) > MAX_SYMBOL_CHARS:
+        return f"{value[:MAX_SYMBOL_CHARS]}..."
+    return value
 
 
 def entry(items: object, index: object) -> dict:
@@ -96,7 +108,7 @@ def summarize(raw: bytes, target: PurePosixPath) -> str:
         module = image.get("name")
         if not module and isinstance(image.get("path"), str):
             module = PurePosixPath(image["path"]).name
-        lines.append(f"  #{number} {label(module)} + {address} {label(frame.get('symbol'))}")
+        lines.append(f"  #{number} {label(module)} + {address} {symbol_label(frame.get('symbol'))}")
     if len(frames) > MAX_FRAMES:
         lines.append(f"Stack truncated after {MAX_FRAMES} frames.")
     return "\n".join(lines)

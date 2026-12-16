@@ -111,6 +111,40 @@ class CrashSummaryTests(unittest.TestCase):
         self.assertEqual(crashes.read_report(path, stamp + 1), (0, b""))
         self.assertEqual(crashes.read_report(path, stamp), (stamp, path.read_bytes()))
 
+    def test_cpp_rust_and_long_symbols_are_sanitized_before_truncation(self):
+        cpp_multi = "Security::KeychainCore::Trust::evaluate(bool, unsigned int)"
+        cpp_ref_ptr = (
+            "Security::CssmClient::TPImpl::certGroupVerify("
+            "Security::CssmData const&, Security::CssmData*)"
+        )
+        rust_closure = "weneed_runtime::core_host::run::{{closure}}"
+        long_valid = "_ZN14weneed_runtime" + ("a" * 280)
+        long_bad_path = ("_ZN14weneed_runtime" + ("a" * 260)) + "/Users/runner/secret"
+        long_bad_ctrl = ("_ZN14weneed_runtime" + ("a" * 260)) + "\n::error::injected"
+
+        header, body = report(DEPS).split(b"\n", 1)
+        data = json.loads(body)
+        data["threads"][0]["frames"] = [
+            {"imageIndex": 1, "imageOffset": 0x10, "symbol": cpp_multi},
+            {"imageIndex": 1, "imageOffset": 0x20, "symbol": cpp_ref_ptr},
+            {"imageIndex": 0, "imageOffset": 0x30, "symbol": rust_closure},
+            {"imageIndex": 0, "imageOffset": 0x40, "symbol": long_valid},
+            {"imageIndex": 0, "imageOffset": 0x50, "symbol": long_bad_path},
+            {"imageIndex": 0, "imageOffset": 0x60, "symbol": long_bad_ctrl},
+        ]
+        summary = crashes.summarize(header + b"\n" + json.dumps(data).encode(), TARGET)
+        self.assertIn(f"#0 Foundation + 0x10 {cpp_multi}", summary)
+        self.assertIn(f"#1 Foundation + 0x20 {cpp_ref_ptr}", summary)
+        self.assertIn(f"#2 {BINARY} + 0x30 {rust_closure}", summary)
+        self.assertIn(f"#3 {BINARY} + 0x40 {long_valid[:crashes.MAX_SYMBOL_CHARS]}...", summary)
+        self.assertIn(f"#4 {BINARY} + 0x50 ?", summary)
+        self.assertIn(f"#5 {BINARY} + 0x60 ?", summary)
+        self.assertNotIn("/Users/", summary)
+        self.assertNotIn("::error::", summary)
+        # Non-symbol metadata keeps the stricter whitelist without ',', '&', '*', '{', '}'.
+        for rejected in ("X86-64,extra", "mod&name", "mod*name", "mod{0}"):
+            self.assertEqual(crashes.label(rejected), "?")
+
     def test_timeout_reports_missing_and_incomplete_diagnostics(self):
         directory = Mock()
         directory.glob.return_value = []
