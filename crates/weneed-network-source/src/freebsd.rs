@@ -824,13 +824,15 @@ pub fn query_freebsd_tun_ifname(fd: RawFd) -> io::Result<String> {
 /// Validates an optional name for opening a FreeBSD TUN device node.
 ///
 /// # Errors
-/// Returns an error if an explicit name is not `tun<N>` or its unit has leading zeros.
+/// Returns an error if an explicit name is not `tun<N>` with a unit in
+/// `0..=i16::MAX` (FreeBSD `IF_MAXUNIT`) and no leading zeros.
 pub fn validate_freebsd_tun_name(name: Option<&str>) -> Result<(), &'static str> {
     if let Some(name) = name
         && !name.strip_prefix("tun").is_some_and(|unit| {
             !unit.is_empty()
                 && (unit == "0" || !unit.starts_with('0'))
                 && unit.as_bytes().iter().all(u8::is_ascii_digit)
+                && unit.parse::<i16>().is_ok()
         })
     {
         return Err("FreeBSD TUN interfaceName must be tun<N>");
@@ -1431,11 +1433,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn freebsd_tun_device_name_rejects_leading_zeros() {
-        for name in [None, Some("tun0"), Some("tun611"), Some("tun612")] {
+    fn freebsd_tun_device_name_checks_padding_and_unit_limit() {
+        for name in [None, Some("tun0"), Some("tun611"), Some("tun32767")] {
             assert!(validate_freebsd_tun_name(name).is_ok(), "{name:?}");
         }
-        for name in ["tun00", "tun0611", "tun0612"] {
+        for name in ["tun00", "tun0611", "tun0612", "tun32768", "tun65536", "tun+1", "tun-1"] {
             assert!(validate_freebsd_tun_name(Some(name)).is_err(), "{name}");
         }
     }
