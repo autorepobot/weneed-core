@@ -31,7 +31,8 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_tun_tcp::{TunInterfaceAddresses, TunTcpConfig};
 
 use crate::netns_runtime::{
-    LinuxNetnsHandle, LinuxNetnsMap, enter_linux_external_excluded_ifname_scope,
+    LinuxNetnsHandle, LinuxNetnsMap, LinuxTunExclusionSlot,
+    enter_linux_external_excluded_ifname_scope,
     enter_linux_netns_map_scope,
 };
 use crate::tun_core::{
@@ -102,7 +103,7 @@ pub struct PreparedLinuxSystemTun<M> {
     devices: Vec<PreparedLinuxTunDevice>,
     platform: PlatformNetwork,
     netns_map: LinuxNetnsMap,
-    extra_excluded_ifname: Arc<OnceLock<Box<str>>>,
+    extra_excluded_ifname: LinuxTunExclusionSlot,
     fake_ip_ranges: FakeIpRanges,
     pac_proxy: Option<ResolvedTunPacProxy>,
     builder: LazyLinuxTunBuilder<M>,

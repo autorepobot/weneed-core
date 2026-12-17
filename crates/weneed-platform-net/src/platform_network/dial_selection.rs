@@ -502,8 +502,8 @@ impl PlatformNetwork {
     )]
     pub(super) fn query_routing_snapshot(&self) -> io::Result<HostRoutingSnapshot> {
         #[cfg(target_os = "linux")]
-        if let Some(netns) = self.linux_dial.as_ref().and_then(|d| d.netns.as_ref()) {
-            return netns.run(query_host_routing_snapshot);
+        if let Some(cfg) = self.linux_dial.as_ref() {
+            return query_linux_routing_snapshot(cfg);
         }
         query_host_routing_snapshot()
     }
@@ -541,19 +541,9 @@ impl PlatformNetwork {
         } else {
             excluded
         };
-        #[cfg(target_os = "linux")]
-        let extra_excluded = self
-            .linux_dial
-            .as_ref()
-            .and_then(|l| l.extra_excluded_ifname.as_ref())
-            .and_then(|slot| slot.get())
-            .map(Box::as_ref);
-        #[cfg(not(target_os = "linux"))]
-        let extra_excluded = None;
-
         RouteSelectionPolicy {
             excluded_ifnames: excluded,
-            extra_excluded_ifname: extra_excluded,
+            extra_excluded_ifname: None,
             override_android_vpn: self
                 .outbound_dial
                 .as_ref()
@@ -1465,7 +1455,9 @@ pub(super) fn select_darwin_bind_interface(
         let ifname = weneed_network_source::darwin::detect_default_darwin_interface(is_ipv6)
             .ok()
             .flatten()?;
-        if cfg
+        if ifname.strip_prefix("utun").is_some_and(|unit| {
+            !unit.is_empty() && unit.bytes().all(|byte| byte.is_ascii_digit())
+        }) || cfg
             .excluded_ifnames
             .iter()
             .any(|ex| ex.as_ref() == ifname.as_str())
@@ -1481,11 +1473,28 @@ pub(super) fn select_darwin_bind_interface(
 }
 
 #[cfg(target_os = "linux")]
+fn query_linux_routing_snapshot(cfg: &LinuxOutboundDialConfig) -> io::Result<HostRoutingSnapshot> {
+    let query = || {
+        let mut snapshot = query_host_routing_snapshot()?;
+        if let Some(exclusions) = cfg.extra_excluded_ifname.as_ref().and_then(|slot| slot.get()) {
+            exclusions.mark_tunnels(cfg.netns.as_ref(), &mut snapshot);
+        }
+        Ok(snapshot)
+    };
+    cfg.netns.as_ref().map_or_else(query, |ns| ns.run(query))
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn select_linux_bind_interface(
     cfg: &LinuxOutboundDialConfig,
     target_ip: Option<IpAddr>,
     is_ipv6: bool,
 ) -> Option<String> {
+    use weneed_network_source::linux::{
+        IFF_POINTOPOINT, LinuxInterfaceInfo, detect_default_ipv4_interface,
+        detect_default_ipv6_interface,
+    };
+
     if let Some(ip) = target_ip {
         let canon = normalize_ip_addr(ip);
         if canon.is_loopback() || canon.is_multicast() || canon.is_unspecified() {
@@ -1498,19 +1507,11 @@ pub(super) fn select_linux_bind_interface(
     if !cfg.auto_detect_interface {
         return None;
     }
-    let extra_excluded = cfg
-        .extra_excluded_ifname
-        .as_ref()
-        .and_then(|slot| slot.get())
-        .map(Box::as_ref);
-    let snapshot = match cfg.netns.as_ref() {
-        Some(ns) => ns.run(query_host_routing_snapshot).ok(),
-        None => query_host_routing_snapshot().ok(),
-    };
-    if let Some(snapshot) = snapshot {
+    let exclusions = cfg.extra_excluded_ifname.as_ref().and_then(|slot| slot.get());
+    if let Ok(snapshot) = query_linux_routing_snapshot(cfg) {
         let policy = RouteSelectionPolicy {
             excluded_ifnames: cfg.excluded_ifnames.as_ref(),
-            extra_excluded_ifname: extra_excluded,
+            extra_excluded_ifname: None,
             override_android_vpn: cfg.override_android_vpn,
             apply_android_vpn_filter: false,
             explicit_bind_interface: None,
@@ -1522,37 +1523,21 @@ pub(super) fn select_linux_bind_interface(
             RouteSelectionOutcome::NoMatch => {}
         }
     }
-    let is_excluded = |name: &str| {
+    let is_excluded = |iface: &LinuxInterfaceInfo| {
+        let name = iface.name.as_str();
         cfg.excluded_ifnames.iter().any(|ex| ex.as_ref() == name)
-            || extra_excluded.is_some_and(|ex| ex == name)
+            || (iface.flags & IFF_POINTOPOINT != 0
+                && exclusions.is_some_and(|ex| ex.contains(cfg.netns.as_ref(), iface.index, name)))
     };
-    let detected_name = if target_ip.map_or(is_ipv6, |ip| ip.is_ipv6()) {
-        let v6_default = match cfg.netns.as_ref() {
-            Some(ns) => ns
-                .run(weneed_network_source::linux::detect_default_ipv6_interface)
-                .ok()
-                .flatten(),
-            None => weneed_network_source::linux::detect_default_ipv6_interface()
-                .ok()
-                .flatten(),
+    let detect = || {
+        let iface = if target_ip.map_or(is_ipv6, |ip| ip.is_ipv6()) {
+            detect_default_ipv6_interface()?.map(|entry| entry.interface)
+        } else {
+            detect_default_ipv4_interface()?.map(|entry| entry.interface)
         };
-        v6_default.map(|entry| entry.interface.name)
-    } else {
-        let v4_default = match cfg.netns.as_ref() {
-            Some(ns) => ns
-                .run(weneed_network_source::linux::detect_default_ipv4_interface)
-                .ok()
-                .flatten(),
-            None => weneed_network_source::linux::detect_default_ipv4_interface()
-                .ok()
-                .flatten(),
-        };
-        v4_default.map(|entry| entry.interface.name)
-    }?;
-    if is_excluded(&detected_name) {
-        return None;
-    }
-    Some(detected_name)
+        Ok(iface.filter(|iface| !is_excluded(iface)).map(|iface| iface.name))
+    };
+    cfg.netns.as_ref().map_or_else(detect, |ns| ns.run(detect)).ok().flatten()
 }
 
 #[cfg(test)]

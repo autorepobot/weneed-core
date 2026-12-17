@@ -14,6 +14,7 @@ use weneed_config_adapter::{
     CoreConfigPlan, FreedomOutboundPlan, NativeOutboundGroupPlan, OutboundHandlerPlan,
     OutboundProtocolPlan,
 };
+use weneed_platform_net::netns_runtime::tun_excluded_ifnames;
 use weneed_routing_core::AddressSelector;
 
 use crate::config_driven_dns::ConfiguredDnsResolver;
@@ -145,7 +146,7 @@ impl DetourTransportNeeds {
 
 struct DetourBaseState<'a> {
     tun_entries: Vec<DetourTunEntry<'a>>,
-    excluded_ifnames: Arc<[Box<str>]>,
+    tuns: &'a [weneed_config_adapter::NativeTunPlan],
     ntp_clock: Arc<crate::ntp_sync::NtpClock>,
     policy_enforcer: Arc<crate::PolicyEnforcer>,
     stats: Arc<crate::stats_runtime::StatsCollector>,
@@ -184,11 +185,6 @@ fn build_full_config_detour_state(config: &CoreConfigPlan) -> DetourBaseState<'_
             }
         })
         .collect();
-    let excluded_ifnames: Arc<[Box<str>]> = config
-        .tuns()
-        .iter()
-        .filter_map(|tun| tun.interface_name().map(Box::from))
-        .collect();
     let ntp_clock = crate::live_reload::current_registry().map_or_else(
         || Arc::new(crate::ntp_sync::NtpClock::new(config.ntp().enabled)),
         |reg| reg.ntp_clock(),
@@ -211,7 +207,7 @@ fn build_full_config_detour_state(config: &CoreConfigPlan) -> DetourBaseState<'_
     };
     DetourBaseState {
         tun_entries,
-        excluded_ifnames,
+        tuns: config.tuns(),
         ntp_clock,
         policy_enforcer,
         stats,
@@ -238,7 +234,7 @@ fn build_outbounds_only_detour_state(source: DetourConfigSource<'_>) -> DetourBa
     );
     DetourBaseState {
         tun_entries: Vec::new(),
-        excluded_ifnames: Arc::from([]),
+        tuns: &[],
         ntp_clock,
         policy_enforcer,
         stats,
@@ -255,6 +251,9 @@ fn build_linux_netns_map(
 
     match source {
         DetourConfigSource::Full(config) => {
+            if let Some(map) = crate::tcp_outbound::raw::current_linux_netns_map() {
+                return Ok(Some(map));
+            }
             if config.network_namespaces().is_empty()
                 && !config
                     .outbounds()
@@ -293,7 +292,7 @@ pub(super) struct DetourDialEnv<'a> {
     pub(super) base_platform: PlatformNetwork,
     pub(super) parent_detour_hub: Option<Arc<crate::dial_detour::DetourHub>>,
     pub(super) tun_entries: Vec<DetourTunEntry<'a>>,
-    pub(super) excluded_ifnames: Arc<[Box<str>]>,
+    tuns: &'a [weneed_config_adapter::NativeTunPlan],
     pub(super) active_tun_subnets: crate::tcp_outbound::raw::ActiveTunSubnets,
     #[cfg(target_os = "linux")]
     pub(super) netns_map: Option<crate::tcp_outbound::raw::LinuxNetnsMap>,
@@ -449,7 +448,7 @@ impl<'a> DetourDialEnv<'a> {
             base_platform,
             parent_detour_hub,
             tun_entries: base.tun_entries,
-            excluded_ifnames: base.excluded_ifnames,
+            tuns: base.tuns,
             active_tun_subnets,
             #[cfg(target_os = "linux")]
             netns_map,
@@ -517,13 +516,14 @@ impl DetourDialEnv<'_> {
             .or(if inherited_escape { matching_escape_fib } else { None });
         let routing_table_inherited_escape =
             routing_table.is_some() && !dial.explicit_routing_table;
+        let excluded_ifnames = tun_excluded_ifnames(self.tuns, dial.netns.as_deref());
         let generic_cfg = crate::platform_network::OutboundDialConfig::from_adapter_options(
             dial,
             routing_table,
             routing_table_inherited_escape,
             protect_path.clone(),
             auto_detect_interface,
-            Arc::clone(&self.excluded_ifnames),
+            Arc::clone(&excluded_ifnames),
         );
         let platform = self
             .base_platform
@@ -565,7 +565,7 @@ impl DetourDialEnv<'_> {
                 netns: netns.clone(),
                 auto_detect_interface,
                 override_android_vpn: dial.override_android_vpn.unwrap_or(false),
-                excluded_ifnames: Arc::clone(&self.excluded_ifnames),
+                excluded_ifnames,
                 extra_excluded_ifname: crate::tcp_outbound::raw::current_linux_external_excluded_ifname(),
                 protect_path,
             };

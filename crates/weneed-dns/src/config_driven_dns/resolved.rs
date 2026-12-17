@@ -386,6 +386,9 @@ fn build_link_platforms(
     link_ifname: Option<&str>,
 ) -> (PlatformNetwork, PlatformNetwork) {
     let has_iface = link_ifname.is_some();
+    let extra_excluded_ifname = base_platform
+        .linux_dial()
+        .and_then(|cfg| cfg.extra_excluded_ifname.clone());
     let link_dial = LinuxOutboundDialConfig {
         bind_interface: link_ifname.map(Box::from),
         routing_mark: plan.dial.routing_mark,
@@ -393,7 +396,7 @@ fn build_link_platforms(
         auto_detect_interface: !has_iface,
         override_android_vpn: plan.dial.override_android_vpn.unwrap_or(false),
         excluded_ifnames: Arc::from([]),
-        extra_excluded_ifname: None,
+        extra_excluded_ifname: extra_excluded_ifname.clone(),
         protect_path: None,
     };
     let mut ob_iface = base_platform.outbound_dial().cloned().unwrap_or_default();
@@ -414,7 +417,7 @@ fn build_link_platforms(
         auto_detect_interface: false,
         override_android_vpn: false,
         excluded_ifnames: Arc::from([]),
-        extra_excluded_ifname: None,
+        extra_excluded_ifname,
         protect_path: None,
     });
     (platform_with_iface, platform_mark_only)

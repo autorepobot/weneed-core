@@ -1136,7 +1136,7 @@ impl Default for LinuxNetnsMap {
 std::thread_local! {
     static LINUX_NETNS_MAP_SCOPE: std::cell::RefCell<Option<LinuxNetnsMap>> =
         const { std::cell::RefCell::new(None) };
-    static LINUX_EXTERNAL_EXCLUDED_IFNAME_SCOPE: std::cell::RefCell<Option<Arc<std::sync::OnceLock<Box<str>>>>> =
+    static LINUX_EXTERNAL_EXCLUDED_IFNAME_SCOPE: std::cell::RefCell<Option<LinuxTunExclusionSlot>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1171,8 +1171,97 @@ pub fn current_linux_netns_map() -> Option<LinuxNetnsMap> {
 }
 
 #[cfg(target_os = "linux")]
+fn current_linux_netns_id() -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let ns = std::fs::metadata("/proc/thread-self/ns/net").ok()?;
+    Some((ns.dev(), ns.ino()))
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct LinuxTunInterfaceId {
+    namespace: Option<(u64, u64)>,
+    netns: Option<Arc<LinuxNetnsHandle>>,
+    index: Option<u32>,
+    name: Box<str>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+pub struct LinuxTunExclusions(Vec<LinuxTunInterfaceId>);
+
+#[cfg(target_os = "linux")]
+impl LinuxTunExclusions {
+    pub fn register(&mut self, netns: Option<&Arc<LinuxNetnsHandle>>, name: &str) {
+        use weneed_network_source::linux::if_name_to_index;
+        let probe = || Ok((current_linux_netns_id(), if_name_to_index(name).ok()));
+        let (namespace, index) = netns.map_or_else(probe, |ns| ns.run(probe)).unwrap_or_default();
+        self.0.push(LinuxTunInterfaceId {
+            namespace,
+            netns: netns.cloned(),
+            index,
+            name: name.into(),
+        });
+    }
+
+    #[must_use]
+    pub fn contains(&self, netns: Option<&Arc<LinuxNetnsHandle>>, index: u32, name: &str) -> bool {
+        self.contains_in_namespace(current_linux_netns_id(), netns, index, name)
+    }
+
+    pub fn mark_tunnels(
+        &self,
+        netns: Option<&Arc<LinuxNetnsHandle>>,
+        snapshot: &mut weneed_network_source::host_routes::HostRoutingSnapshot,
+    ) {
+        let ns_id = current_linux_netns_id();
+        for iface in &mut snapshot.interfaces {
+            iface.is_tunnel |= self.contains_in_namespace(ns_id, netns, iface.index, &iface.name);
+        }
+    }
+
+    fn contains_in_namespace(
+        &self,
+        ns_id: Option<(u64, u64)>,
+        netns: Option<&Arc<LinuxNetnsHandle>>,
+        index: u32,
+        name: &str,
+    ) -> bool {
+        self.0.iter()
+            .filter(|tun| match (tun.namespace.zip(ns_id), tun.netns.as_ref().zip(netns)) {
+                (Some((a, b)), _) => a == b,
+                (None, Some((a, b))) => Arc::ptr_eq(a, b),
+                (None, None) => tun.netns.is_none() && netns.is_none(),
+            })
+            .any(|tun| match (tun.index, index) {
+                (Some(id), 1..) => id == index,
+                _ => tun.name.as_ref() == name,
+            })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub type LinuxTunExclusionSlot = Arc<std::sync::OnceLock<LinuxTunExclusions>>;
+
+/// Live Linux TUN selection uses registered identities instead of configured names.
+#[must_use]
+pub fn tun_excluded_ifnames(
+    tuns: &[weneed_config_adapter::NativeTunPlan],
+    dial_ns: Option<&str>,
+) -> Arc<[Box<str>]> {
+    #[cfg(target_os = "linux")]
+    if current_linux_external_excluded_ifname().is_some_and(|slot| slot.get().is_some()) {
+        return Arc::from([]);
+    }
+    tuns.iter()
+        .filter(|tun| !cfg!(target_os = "linux") || tun.netns() == dial_ns)
+        .filter_map(|tun| tun.interface_name().map(Box::from))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
 pub struct LinuxExcludedIfnameScopeGuard {
-    prev: Option<Arc<std::sync::OnceLock<Box<str>>>>,
+    prev: Option<LinuxTunExclusionSlot>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1187,7 +1276,7 @@ impl Drop for LinuxExcludedIfnameScopeGuard {
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn enter_linux_external_excluded_ifname_scope(
-    slot: &Arc<std::sync::OnceLock<Box<str>>>,
+    slot: &LinuxTunExclusionSlot,
 ) -> LinuxExcludedIfnameScopeGuard {
     let prev = LINUX_EXTERNAL_EXCLUDED_IFNAME_SCOPE
         .with(|cell| cell.borrow_mut().replace(Arc::clone(slot)));
@@ -1196,7 +1285,7 @@ pub fn enter_linux_external_excluded_ifname_scope(
 
 #[cfg(target_os = "linux")]
 #[must_use]
-pub fn current_linux_external_excluded_ifname() -> Option<Arc<std::sync::OnceLock<Box<str>>>> {
+pub fn current_linux_external_excluded_ifname() -> Option<LinuxTunExclusionSlot> {
     LINUX_EXTERNAL_EXCLUDED_IFNAME_SCOPE.with(|slot| slot.borrow().clone())
 }
 

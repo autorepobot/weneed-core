@@ -105,10 +105,12 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
         };
 
         let start_res: io::Result<LinuxStartParts<M>> = (|| {
+            use crate::netns_runtime::LinuxTunExclusions;
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
             let mut dup_tracker = crate::tun_device_verify::TunDuplicateDeviceTracker::default();
             let mut opened = Vec::with_capacity(devices.len());
             let mut specs = Vec::with_capacity(devices.len());
+            let mut exclusions = LinuxTunExclusions::default();
 
             for (dev_idx, dev) in devices.into_iter().enumerate() {
                 if cancellation.is_cancelled() {
@@ -225,9 +227,6 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                         (fd, assigned_name, v4, v6, mtu, true)
                     };
 
-                if dev_idx == 0 {
-                    let _ = extra_excluded_ifname.set(Box::from(actual_ifname.as_str()));
-                }
                 if precheck_v4_iface.as_deref() == Some(actual_ifname.as_str())
                     || precheck_v6_iface.as_deref() == Some(actual_ifname.as_str())
                 {
@@ -250,6 +249,7 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                     .filter(|m| !m.file_type().is_char_device())
                     .map(|m| (m.dev(), m.ino()));
                 dup_tracker.register("Linux", tun.netns(), &actual_ifname, dev_ino)?;
+                exclusions.register(tun_netns.as_ref(), &actual_ifname);
 
                 if is_self_built {
                     for &(ip4, plen4) in &actual_v4 {
@@ -311,6 +311,7 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                 });
             }
 
+            let _ = extra_excluded_ifname.set(exclusions);
             let prepared_tun = builder(platform, None).map_err(io::Error::other)?;
             let live_meta = prepared_tun.planned_meta();
             let host_meta = live_meta.host_meta;

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use weneed_config_adapter::{CoreConfigPlan, OutboundHandlerPlan, OutboundProtocolPlan};
+use weneed_platform_net::netns_runtime::tun_excluded_ifnames;
 
 use crate::PlatformNetwork;
 
@@ -103,12 +104,12 @@ pub(super) fn resolve_auto_redirect_routing_mark(
 pub(super) struct DialPlatformBuilder<'a> {
     pub(super) base: &'a PlatformNetwork,
     pub(super) tun_entries: Vec<TunNetnsInheritance<'a>>,
-    pub(super) excluded_ifnames: Arc<[Box<str>]>,
+    tuns: &'a [weneed_config_adapter::NativeTunPlan],
     pub(super) active_tun_subnets: ActiveTunSubnets,
     #[cfg(target_os = "linux")]
     pub(super) netns_map: LinuxNetnsMap,
     #[cfg(target_os = "linux")]
-    pub(super) extra_excluded_ifname: Option<Arc<std::sync::OnceLock<Box<str>>>>,
+    pub(super) extra_excluded_ifname: Option<weneed_platform_net::netns_runtime::LinuxTunExclusionSlot>,
 }
 
 impl<'a> DialPlatformBuilder<'a> {
@@ -124,11 +125,6 @@ impl<'a> DialPlatformBuilder<'a> {
         base: &'a PlatformNetwork,
     ) -> Result<Self, CoreNativeRawSocksPrepareError> {
         let tun_entries = TunNetnsInheritance::from_config(config);
-        let excluded_ifnames: Arc<[Box<str>]> = config
-            .tuns()
-            .iter()
-            .filter_map(|tun| tun.interface_name().map(Box::from))
-            .collect();
         let active_tun_subnets = ActiveTunSubnets::from_config(config);
         #[cfg(target_os = "linux")]
         let scoped_map = current_linux_netns_map();
@@ -142,7 +138,7 @@ impl<'a> DialPlatformBuilder<'a> {
         Ok(Self {
             base,
             tun_entries,
-            excluded_ifnames,
+            tuns: config.tuns(),
             active_tun_subnets,
             #[cfg(target_os = "linux")]
             netns_map,
@@ -187,13 +183,14 @@ impl<'a> DialPlatformBuilder<'a> {
             .or(if inherited_escape { matching_escape_fib } else { None });
         let routing_table_inherited_escape =
             routing_table.is_some() && !dial.explicit_routing_table;
+        let excluded_ifnames = tun_excluded_ifnames(self.tuns, dial.netns.as_deref());
         let generic_cfg = crate::platform_network::OutboundDialConfig::from_adapter_options(
             dial,
             routing_table,
             routing_table_inherited_escape,
             protect_path.clone(),
             auto_detect_interface,
-            Arc::clone(&self.excluded_ifnames),
+            Arc::clone(&excluded_ifnames),
         );
         let platform = self
             .base
@@ -222,7 +219,7 @@ impl<'a> DialPlatformBuilder<'a> {
                 netns: netns.clone(),
                 auto_detect_interface,
                 override_android_vpn: dial.override_android_vpn.unwrap_or(false),
-                excluded_ifnames: Arc::clone(&self.excluded_ifnames),
+                excluded_ifnames,
                 extra_excluded_ifname: self.extra_excluded_ifname.clone(),
                 protect_path,
             };
@@ -326,8 +323,6 @@ pub(super) fn build_xhttp_download_platforms(
 
 #[cfg(test)]
 mod multi_tun_netns_tests {
-    use std::sync::Arc;
-
     use crate::PlatformNetwork;
 
     #[cfg(target_os = "linux")]
@@ -356,7 +351,7 @@ mod multi_tun_netns_tests {
                     auto_redirect_output_mark: Some(0x1234),
                 },
             ],
-            excluded_ifnames: Arc::from([Box::from("tun0"), Box::from("tun1")]),
+            tuns: &[],
             active_tun_subnets: ActiveTunSubnets::default(),
             #[cfg(target_os = "linux")]
             netns_map: LinuxNetnsMap::default(),

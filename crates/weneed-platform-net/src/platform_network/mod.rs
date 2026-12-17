@@ -98,7 +98,7 @@ pub struct LinuxOutboundDialConfig {
     pub auto_detect_interface: bool,
     pub override_android_vpn: bool,
     pub excluded_ifnames: Arc<[Box<str>]>,
-    pub extra_excluded_ifname: Option<Arc<std::sync::OnceLock<Box<str>>>>,
+    pub extra_excluded_ifname: Option<crate::netns_runtime::LinuxTunExclusionSlot>,
     pub protect_path: Option<Box<str>>,
 }
 

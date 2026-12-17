@@ -20,6 +20,7 @@ use weneed_config_adapter::{
     SendThroughAddressPlan,
 };
 use weneed_platform_net::ActiveTunSubnets;
+use weneed_platform_net::netns_runtime::tun_excluded_ifnames;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, DnsQueryOptions, Host, Network};
 use weneed_routing_core::{
@@ -155,11 +156,7 @@ pub(crate) fn build_escape_platform(
                     None
                 })
         });
-    let excluded_ifnames: Arc<[Box<str>]> = config
-        .tuns()
-        .iter()
-        .filter_map(|tun| tun.interface_name().map(Box::from))
-        .collect();
+    let excluded_ifnames = tun_excluded_ifnames(config.tuns(), dial.netns.as_deref());
     let suppressed = dial_suppresses_tun_auto_detect(dial);
     let inherit_tun_auto_detect = !suppressed && matching_tun.is_some();
     let auto_detect_interface = dial.auto_detect_interface.unwrap_or(if inherit_tun_auto_detect {

@@ -292,6 +292,11 @@ where
 
     #[cfg(target_os = "freebsd")]
     let sysctls = query_freebsd_fib_sysctls().ok();
+    #[cfg(target_os = "freebsd")]
+    let tun_names = tuns
+        .iter()
+        .filter_map(|tun| tun.interface_name().map(str::to_owned))
+        .collect();
 
     for (dev_idx, tun) in tuns.iter().enumerate() {
         if tun.ipv4_addresses().len() + tun.ipv6_addresses().len() > 8 {
@@ -351,7 +356,7 @@ where
         let dry_ifname = tun.interface_name().unwrap_or(fallback_ifname.as_str());
         #[cfg(target_os = "freebsd")]
         let dry_state = sysctls.map_or_default(|s| {
-            observe_freebsd_host_fib_state(tun, tun.interface_name(), s, None, None)
+            observe_freebsd_host_fib_state(tun, tun.interface_name(), &tun_names, s, None, None)
         });
         #[cfg(not(target_os = "freebsd"))]
         let dry_state = FreeBsdHostFibState {
@@ -470,6 +475,7 @@ fn inspect_freebsd_escape_fib(escape_fib: u32) -> FreeBsdEscapeFibInspection {
 fn observe_freebsd_host_fib_state(
     tun: &NativeTunPlan,
     ifname: Option<&str>,
+    tun_names: &BTreeSet<String>,
     sysctls: FreeBsdFibSysctls,
     effective_v4: Option<Vec<(Ipv4Addr, u8)>>,
     effective_v6: Option<Vec<(Ipv6Addr, u8)>>,
@@ -504,7 +510,7 @@ fn observe_freebsd_host_fib_state(
         for iface in ifaces {
             if !iface.is_up()
                 || (iface.flags & IFF_LOOPBACK) != 0
-                || Some(iface.name.as_str()) == ifname
+                || tun_names.contains(&iface.name)
             {
                 continue;
             }
@@ -619,6 +625,17 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
             let mut specs = Vec::with_capacity(devices.len());
             let mut attach_escape_fib: Option<u32> = None;
             let mut dup_tracker = TunDuplicateDeviceTracker::default();
+            let mut tun_names = BTreeSet::new();
+            for dev in &devices {
+                if let Some(name) = dev.tun.interface_name() {
+                    tun_names.insert(name.to_owned());
+                } else if let Some(fd) = dev.tun.file_descriptor() {
+                    let fd = RawFd::try_from(fd).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "FreeBSD FD overflow")
+                    })?;
+                    tun_names.insert(query_freebsd_tun_ifname(fd)?);
+                }
+            }
 
             for dev in devices {
                 if cancellation.is_cancelled() {
@@ -740,12 +757,14 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
 
                 let dev_ino = tun_file.metadata().ok().map(|m| (m.dev(), m.ino()));
                 dup_tracker.register("FreeBSD", None, &actual_ifname, dev_ino)?;
+                tun_names.insert(actual_ifname.clone());
                 owner.hold_files.push(tun_file.try_clone()?);
 
                 let escape_fib = tun.freebsd().map_or(1, |fb| fb.escape_routing_table);
                 let host_state = observe_freebsd_host_fib_state(
                     &tun,
                     Some(actual_ifname.as_str()),
+                    &tun_names,
                     sysctls,
                     Some(actual_v4.clone()),
                     Some(actual_v6.clone()),
