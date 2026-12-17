@@ -105,15 +105,14 @@ impl CreateOptions {
     /// Validate with a caller-chosen non-empty Windows adapter name.
     ///
     /// # Errors
-    /// Returns `InvalidInput` for an empty, oversized, control-character name,
-    /// nil GUID, invalid MTU, or invalid ring size.
+    /// Returns `InvalidInput` for an invalid name, nil GUID, MTU, or ring size.
     pub fn validate_named(&self) -> io::Result<()> {
         if self.name.is_empty()
             || self.name.len() > 127
             || self
                 .name
                 .bytes()
-                .any(|b| b == 0 || b < 0x20 || b == b'\\' || b == b'/')
+                .any(|b| b < 0x20 || b"\\/:?\"<>|".contains(&b))
         {
             return Err(invalid("invalid Windows TUN adapter name"));
         }
@@ -201,6 +200,34 @@ mod tests {
             "cfb12ea1-a0bf-41db-a391-74dbba315d68}",
         ] {
             assert!(AdapterGuid::parse(text).is_err());
+        }
+    }
+
+    #[test]
+    fn named_adapter_validation_rejects_confirmed_invalid_characters() {
+        let mut options = CreateOptions {
+            name: String::new(),
+            guid: AdapterGuid([1; 16]),
+            mtu: 1500,
+            ring_capacity: 0x2_0000,
+        };
+        for name in [
+            "wnlab:0",
+            "wnlab?",
+            "wnlab|0",
+            "wnlab\"0",
+            "wnlab<0",
+            "wnlab>0",
+        ] {
+            options.name = name.into();
+            assert_eq!(
+                options.validate_named().expect_err(name).kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        for name in ["wnlab0", "wnlab%", "wnlab%d", "wnlab*"] {
+            options.name = name.into();
+            assert!(options.validate_named().is_ok(), "{name:?}");
         }
     }
 

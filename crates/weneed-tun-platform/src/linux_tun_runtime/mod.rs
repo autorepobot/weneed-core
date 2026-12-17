@@ -447,16 +447,17 @@ fn validate_linux_tun_capabilities(tun: &NativeTunPlan) -> Result<(), &'static s
     if tun.auto_redirect().enabled && !tun.route().auto_route() {
         return Err("Linux TUN autoRedirect requires route.autoRoute true");
     }
+    let creates_device = !tun.external_device() && tun.file_descriptor().is_none();
     if tun
         .interface_name()
-        .is_some_and(|name| !valid_linux_tun_name(name))
+        .is_some_and(|name| !valid_linux_tun_name(name, creates_device))
     {
         return Err("invalid Linux TUN interfaceName");
     }
     Ok(())
 }
 
-fn valid_linux_tun_name(name: &str) -> bool {
+fn valid_linux_tun_name(name: &str, creates_device: bool) -> bool {
     // Linux dev_valid_name() uses byte-level whitespace rules.
     const INVALID: &[u8] = b"\0/: \t\n\x0b\x0c\r\xa0";
 
@@ -464,6 +465,10 @@ fn valid_linux_tun_name(name: &str) -> bool {
         && name.len() <= 15
         && !matches!(name, "." | "..")
         && !name.as_bytes().iter().any(|b| INVALID.contains(b))
+        && (!creates_device
+            || name.split_once('%').is_none_or(|(_, suffix)| {
+                suffix.starts_with('d') && !suffix.contains('%')
+            }))
 }
 
 mod lifecycle;
@@ -496,16 +501,25 @@ mod tests {
             "tun你",
             "1234567890123456",
         ] {
-            assert!(!valid_linux_tun_name(name), "{name:?}");
+            assert!(!valid_linux_tun_name(name, true), "{name:?}");
         }
         for name in [
             "office-tunnel",
             "office_tunnel",
             "tuné",
             "tun%d",
+            "tun%dtail",
             "123456789012345",
         ] {
-            assert!(valid_linux_tun_name(name), "{name:?}");
+            assert!(valid_linux_tun_name(name, true), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn linux_tun_name_templates_are_checked_only_when_creating_devices() {
+        for name in ["tun%", "tun%s", "tun%02d", "tun%%", "tun%d%d"] {
+            assert!(!valid_linux_tun_name(name, true), "{name:?}");
+            assert!(valid_linux_tun_name(name, false), "{name:?}");
         }
     }
 
