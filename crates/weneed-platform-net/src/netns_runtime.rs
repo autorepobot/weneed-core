@@ -654,6 +654,22 @@ impl<M> NetnsMapLease<M> {
     }
 }
 
+/// Live Linux TUN selection uses registered identities instead of configured names.
+#[must_use]
+pub fn tun_excluded_ifnames(
+    tuns: &[weneed_config_adapter::NativeTunPlan],
+    dial_ns: Option<&str>,
+) -> Arc<[Box<str>]> {
+    #[cfg(target_os = "linux")]
+    if current_linux_external_excluded_ifname().is_some_and(|slot| slot.get().is_some()) {
+        return Arc::from([]);
+    }
+    tuns.iter()
+        .filter(|tun| !cfg!(target_os = "linux") || tun.netns() == dial_ns)
+        .filter_map(|tun| tun.interface_name().map(Box::from))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1242,22 +1258,6 @@ impl LinuxTunExclusions {
 
 #[cfg(target_os = "linux")]
 pub type LinuxTunExclusionSlot = Arc<std::sync::OnceLock<LinuxTunExclusions>>;
-
-/// Live Linux TUN selection uses registered identities instead of configured names.
-#[must_use]
-pub fn tun_excluded_ifnames(
-    tuns: &[weneed_config_adapter::NativeTunPlan],
-    dial_ns: Option<&str>,
-) -> Arc<[Box<str>]> {
-    #[cfg(target_os = "linux")]
-    if current_linux_external_excluded_ifname().is_some_and(|slot| slot.get().is_some()) {
-        return Arc::from([]);
-    }
-    tuns.iter()
-        .filter(|tun| !cfg!(target_os = "linux") || tun.netns() == dial_ns)
-        .filter_map(|tun| tun.interface_name().map(Box::from))
-        .collect()
-}
 
 #[cfg(target_os = "linux")]
 pub struct LinuxExcludedIfnameScopeGuard {
