@@ -1043,7 +1043,10 @@ mod tests {
 
     #[test]
     fn freebsd_tun_preflight_checks_only_managed_device_names() {
-        let prepare = |settings: serde_json::Value| {
+        let prepare = |mut settings: serde_json::Value| {
+            settings["platform"] = serde_json::json!({
+                "freebsd": {"escapeRoutingTable": 0}
+            });
             let cfg = serde_json::json!({
                 "general": {"schema": {"major": 1, "minor": 0}},
                 "inbound": [{"tag": "fb", "protocol": "tun", "settings": settings}],
@@ -1075,7 +1078,7 @@ mod tests {
                 "FreeBSD TUN interfaceName must be tun<N>"
             ))
         ));
-        assert!(prepare(managed("tun12")).is_ok());
+        prepare(managed("tun12")).expect("prepare managed TUN with a valid name");
         assert!(
             prepare(serde_json::json!({"interfaceName": "weneed0", "fileDescriptor": 7})).is_ok()
         );
