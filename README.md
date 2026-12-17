@@ -24,7 +24,7 @@ Safety · Portability · Reliability
   <img src="https://img.shields.io/badge/Edition_2024-358451?style=flat" alt="Edition">
 </a>
 <a href="LICENSE">
-  <img src="https://img.shields.io/badge/BSD--3--Clause-AC3D58?style=flat" alt="License">
+  <img src="https://img.shields.io/badge/BSD--3--Clause-B13F5B?style=flat" alt="License">
 </a>
 
 </div>
