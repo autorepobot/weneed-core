@@ -1168,6 +1168,8 @@ pub fn parse_proc_net_ipv6_route_default(
         let iface = cols[9];
         if dest == "00000000000000000000000000000000"
             && plen == "00"
+            // This probe has no source address; only consider source-independent routes.
+            && cols[3] == "00"
             && (flags & RTF_UP) != 0
             && (flags & RTF_REJECT) == 0
             && iface != "lo"

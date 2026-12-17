@@ -1036,6 +1036,7 @@ pub fn parse_proc_net_route_v4(content: &str) -> Vec<HostRouteEntry> {
 }
 
 /// Parses Linux `/proc/net/ipv6_route` into normalized IPv6 [`HostRouteEntry`] rows (pure safe parser).
+/// Excludes source-specific routes because `HostRouteEntry` cannot represent their source prefix.
 #[must_use]
 pub fn parse_proc_net_route_v6(content: &str) -> Vec<HostRouteEntry> {
     const RTF_UP: u32 = 0x1;
@@ -1045,7 +1046,7 @@ pub fn parse_proc_net_route_v6(content: &str) -> Vec<HostRouteEntry> {
     let mut out = Vec::new();
     for line in content.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        let [dest_col, plen_col, _, _, next_hop_col, metric_col, _, _, flags_col, iface, ..] =
+        let [dest_col, plen_col, _, "00", next_hop_col, metric_col, _, _, flags_col, iface, ..] =
             cols.as_slice()
         else {
             continue;
@@ -2396,10 +2397,17 @@ mod tests {
 
         let v6_table = "\
             00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000001 00000000 00000003 eth0\n\
+            00000000000000000000000000000000 00 20010db8000200000000000000000000 40 fe800000000000000000000000000001 00000001 00000001 00000000 00000003 eth2\n\
             20010db8abcd00000000000000000000 30 00000000000000000000000000000000 00 20010db8000000000000000000000001 00000010 00000001 00000000 00000003 eth1\n";
         let parsed_v6 = parse_proc_net_route_v6(v6_table);
         assert_eq!(parsed_v6.len(), 2);
         assert!(parsed_v6[0].is_default);
+        assert_eq!(parsed_v6[0].interface_name.as_deref(), Some("eth0"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            crate::linux::parse_proc_net_ipv6_route_default(v6_table).map(|(_, name, _)| name),
+            Some("eth0".to_owned())
+        );
         assert_eq!(parsed_v6[1].prefix_len, 48);
         assert_eq!(parsed_v6[1].interface_name.as_deref(), Some("eth1"));
 
