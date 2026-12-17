@@ -20,7 +20,7 @@ use crate::{GrpcCorePolicy, SocksListenerPolicy, RealityClientDeadlinePolicy};
 
 #[cfg(target_os = "linux")]
 pub use weneed_platform_net::netns_runtime::LinuxNetnsHandle;
-pub use weneed_tls_certs::AcceptStopSignal;
+pub use weneed_platform_net::accept_stop::AcceptStopSignal;
 
 pub const MAX_CORE_INBOUNDS: usize = 256;
 
@@ -84,7 +84,7 @@ impl CoreHostPolicy {
     }
 
     /// Raise `shutdown_timeout` to cover synchronous Windows TUN transaction restore.
-    #[cfg(any(test, feature = "test-support", all(windows, feature = "tun-tcp")))]
+    #[cfg(any(test, feature = "test-support", all(windows, feature = "udp-relay")))]
     #[must_use]
     pub fn with_windows_tun_teardown_allowance(mut self) -> Self {
         let min_bound = self

@@ -8,24 +8,24 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 use std::collections::{HashMap, HashSet};
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 use std::io;
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 use std::time::Duration;
 
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 use tokio::io::AsyncReadExt;
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 use tokio::net::UdpSocket;
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 use weneed_config_adapter::NativeTunUdpNatPlan;
 use weneed_config_adapter::SocksInboundPlan;
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 use weneed_routing_core::{Destination, DomainName, Host, InboundIdentity, InboundProtocol, Network};
 use weneed_socks_wire::SocksReplyCode;
 
@@ -34,28 +34,28 @@ use super::bind_handshake::{
     SocksReplyContext, commit_reply_io_dyn,
 };
 use super::policy_session::NativeReport;
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 use crate::adaptive_udp_nat_pool::{
     AdaptiveUdpNatConfig, AdaptiveUdpNatPool, MAX_UDP_PAYLOAD_LEN, reserve_inbound_udp_nat_session,
 };
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 use crate::anytls_uot::{
     TokioUotIo, UotAsyncWrite as _, UotLengthReader, UotMultiReader, decode_socks5_addr_async,
     encode_addr_parser_dest,
 };
-use crate::connection_budget::StreamBudget;
+use weneed_platform_net::connection_budget::StreamBudget;
 use crate::http_proxy_inbound::InboundClientIo;
 use crate::native_socks_transport::{NativeFrontendReport, NativeTcpDispatcher};
 use crate::socks_async_session::AsyncSocksSessionError;
 use crate::socks_handshake::SocksReplyVersion;
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 use weneed_routing_core::InboundPrincipal;
 use crate::PendingSocksConnect;
 
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 const DEFAULT_SOCKS_UDP_IDLE_TIMEOUT: Duration = crate::connection_policy::DEFAULT_UDP_IDLE_TIMEOUT;
 
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 fn bind_socks_udp_socket(
     bind_ip: IpAddr,
     port_ranges: Option<&[(u16, u16)]>,
@@ -63,7 +63,7 @@ fn bind_socks_udp_socket(
     #[cfg(target_os = "linux")] netns: Option<&Arc<weneed_platform_net::netns_runtime::LinuxNetnsHandle>>,
 ) -> io::Result<UdpSocket> {
     let bind_one = |port: u16| -> io::Result<UdpSocket> {
-        let std_udp = crate::listener_socket::bind_configured_temp_udp_socket(
+        let std_udp = weneed_platform_net::listener_socket::bind_configured_temp_udp_socket(
             SocketAddr::new(bind_ip, port),
             socket_options,
             #[cfg(target_os = "linux")]
@@ -89,9 +89,29 @@ fn bind_socks_udp_socket(
     Err(last_err)
 }
 
+/// An empty datagram is valid once a source is known. It cannot claim an
+/// unbound association on behalf of a different process on the same host.
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
+fn accept_peer_datagram<'a>(
+    expected_ip: IpAddr,
+    locked: &mut Option<SocketAddr>,
+    peer: SocketAddr,
+    packet: &'a [u8],
+) -> Option<(Destination, &'a [u8])> {
+    if peer.ip() != expected_ip || locked.is_some_and(|addr| addr != peer) {
+        return None;
+    }
+    let (dest, payload) = decode_socks5_udp_datagram(packet)?;
+    if payload.len() > MAX_UDP_PAYLOAD_LEN || (payload.is_empty() && locked.is_none()) {
+        return None;
+    }
+    *locked = Some(peer);
+    Some((dest, payload))
+}
+
 /// Decodes one RFC 1928 §7 SOCKS5 UDP datagram (`RSV(2) + FRAG(1) + ATYP + DST.ADDR + DST.PORT + DATA`).
 /// Returns `None` if malformed, fragmented (`FRAG != 0`), or zero port.
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 fn decode_socks5_udp_datagram(packet: &[u8]) -> Option<(Destination, &[u8])> {
     let (&[0, 0, 0, atyp], rest) = packet.split_first_chunk::<4>()? else {
         return None;
@@ -147,7 +167,7 @@ fn decode_socks5_udp_datagram(packet: &[u8]) -> Option<(Destination, &[u8])> {
 }
 
 /// Encodes one RFC 1928 §7 SOCKS5 UDP datagram header + payload.
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 fn encode_socks5_udp_datagram(source: &Destination, payload: &[u8], out: &mut Vec<u8>) -> bool {
     out.clear();
     out.extend_from_slice(&[0u8, 0u8, 0u8]);
@@ -208,7 +228,7 @@ pub(super) async fn serve_socks_udp_associate_io(
         observer,
     } = reply_ctx;
     let _ = (deadline, admitted_at, cancellation, observer);
-    #[cfg(not(any(feature = "tun-tcp", feature = "experimental-vless-raw-async")))]
+    #[cfg(not(any(feature = "udp-relay", feature = "experimental-vless-raw-async")))]
     {
         let _ = (
             pending,
@@ -237,7 +257,7 @@ pub(super) async fn serve_socks_udp_associate_io(
         };
     }
 
-    #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+    #[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
     {
         let Some(udp_dispatcher) = dispatcher.dyn_udp_dispatcher() else {
             return if commit_reply_io_dyn(
@@ -275,7 +295,7 @@ pub(super) async fn serve_socks_udp_associate_io(
 
         let is_verified_unix_local = matches!(
             socket.endpoint().provenance,
-            crate::proxy_protocol::ClientProvenance::UnixLocal { verified_fs: true }
+            weneed_stream_transport::proxy_protocol::ClientProvenance::UnixLocal { verified_fs: true }
         );
         let verified_client = if let Some(client) = socket.verified_client() {
             client
@@ -540,25 +560,14 @@ pub(super) async fn serve_socks_udp_associate_io(
                         Err(_) => break,
                     };
                     let peer = SocketAddr::new(raw_peer.ip().to_canonical(), raw_peer.port());
-                    if let Some(expected) = locked_client {
-                        if peer != expected {
-                            continue;
-                        }
-                    } else if peer.ip() != expected_client_ip {
-                        continue;
-                    }
                     let Some(raw_packet) = udp_buf.get(..n) else {
                         continue;
                     };
-                    let Some((dest, payload)) = decode_socks5_udp_datagram(raw_packet) else {
+                    let Some((dest, payload)) = accept_peer_datagram(
+                        expected_client_ip, &mut locked_client, peer, raw_packet,
+                    ) else {
                         continue;
                     };
-                    if payload.is_empty() || payload.len() > MAX_UDP_PAYLOAD_LEN {
-                        continue;
-                    }
-                    if locked_client.is_none() {
-                        locked_client = Some(peer);
-                    }
                     let payload_len = payload.len() as u64;
                     if let Ok(outcome) = pool.send_to(dest, payload.to_vec()).await
                         && !outcome.blocked
@@ -615,14 +624,14 @@ pub struct HttpSingUotContext<'a> {
     pub streams: &'a StreamBudget,
 }
 
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 struct SingUotRelayContext<'a> {
     initial_payload: Vec<u8>,
     is_v2: bool,
     nat_plan: NativeTunUdpNatPlan,
-    udp_dispatcher: Arc<dyn crate::udp_hooks::TunUdpDispatcher>,
-    resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    session_permit: Option<crate::connection_budget::InboundUdpSessionPermit>,
+    udp_dispatcher: Arc<dyn crate::udp_hooks::UdpDispatcher>,
+    resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    session_permit: Option<weneed_platform_net::connection_budget::InboundUdpSessionPermit>,
     inbound_identity: Option<Arc<InboundIdentity>>,
     inbound_tag: Option<&'a str>,
     inbound_protocol: Option<InboundProtocol>,
@@ -664,7 +673,7 @@ pub(super) async fn serve_socks_sing_uot_io(
         cancellation,
         ..
     } = reply_ctx;
-    #[cfg(not(any(feature = "tun-tcp", feature = "experimental-vless-raw-async")))]
+    #[cfg(not(any(feature = "udp-relay", feature = "experimental-vless-raw-async")))]
     {
         let _ = (
             pending,
@@ -696,7 +705,7 @@ pub(super) async fn serve_socks_sing_uot_io(
         };
     }
 
-    #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+    #[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
     {
         let Some(udp_dispatcher) = dispatcher.dyn_udp_dispatcher() else {
             return if commit_reply_io_dyn(
@@ -822,13 +831,13 @@ async fn serve_http_sing_uot_io_dyn(
     dispatcher: &dyn DynSocksControlDispatcher,
     report: &mut dyn DynReportObserver,
 ) -> Result<SocksNonConnectOutcome, AsyncSocksSessionError> {
-    #[cfg(not(any(feature = "tun-tcp", feature = "experimental-vless-raw-async")))]
+    #[cfg(not(any(feature = "udp-relay", feature = "experimental-vless-raw-async")))]
     {
         let _ = (socket, ctx, dispatcher, report);
         return Ok(SocksNonConnectOutcome::Blocked);
     }
 
-    #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+    #[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
     {
         let HttpSingUotContext {
             initial_payload,
@@ -884,7 +893,7 @@ async fn serve_http_sing_uot_io_dyn(
     }
 }
 
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 #[allow(
     clippy::too_many_lines,
     reason = "sing-uot v1/v2 bidirectional relay owns NAT pool, idle timer, policy watch, and stats accounting"
@@ -1115,7 +1124,7 @@ async fn run_sing_uot_relay_io(
     }
 }
 
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 fn record_socks_udp_stats(
     dispatcher: &dyn DynSocksControlDispatcher,
     inbound_tag: Option<&str>,
@@ -1130,7 +1139,7 @@ fn record_socks_udp_stats(
     let mut all_outbounds: HashSet<usize> = up_totals.keys().copied().collect();
     all_outbounds.extend(down_totals.keys().copied());
     let stats_user = authed_username.map(|u| {
-        crate::stats_runtime::stats_user_for_inbound(inbound_protocol, u).account_id()
+        crate::stats_hooks::stats_user_for_inbound(inbound_protocol, u).account_id()
     });
     for idx in all_outbounds {
         let up = up_totals.get(&idx).copied().unwrap_or(0);
@@ -1152,29 +1161,50 @@ fn record_socks_udp_stats(
     report.dyn_counters_mut().downlink.committed_bytes += total_down;
 }
 
-#[cfg(all(test, any(feature = "tun-tcp", feature = "experimental-vless-raw-async")))]
+#[cfg(all(test, any(feature = "udp-relay", feature = "experimental-vless-raw-async")))]
 mod tests {
     use super::*;
     use std::future::Future;
     use std::pin::Pin;
     use tokio::io::AsyncReadExt;
 
+    #[test]
+    fn empty_payload_cannot_claim_or_move_the_udp_peer_lock() {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let peer = SocketAddr::new(ip, 39100);
+        let other = SocketAddr::new(ip, 39101);
+        let foreign = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 39100);
+        let datagram = [0, 0, 0, 1, 127, 0, 0, 1, 0, 53, 7];
+        let empty = &datagram[..10];
+        let mut locked = None;
+        assert!(accept_peer_datagram(ip, &mut locked, foreign, &datagram).is_none());
+        assert!(accept_peer_datagram(ip, &mut locked, other, empty).is_none());
+        assert!(accept_peer_datagram(ip, &mut locked, other, &empty[..9]).is_none());
+        assert!(locked.is_none());
+        assert!(accept_peer_datagram(ip, &mut locked, peer, &datagram).is_some());
+        assert_eq!(locked, Some(peer));
+        assert!(accept_peer_datagram(ip, &mut locked, other, &datagram).is_none());
+        assert!(accept_peer_datagram(ip, &mut locked, other, empty).is_none());
+        assert!(accept_peer_datagram(ip, &mut locked, peer, empty).is_some());
+        assert_eq!(locked, Some(peer));
+    }
+
     struct DummyUdpDispatcher;
-    impl crate::udp_hooks::TunUdpDispatcher for DummyUdpDispatcher {
+    impl crate::udp_hooks::UdpDispatcher for DummyUdpDispatcher {
         fn open_destination<'a>(
             &'a self,
             _req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
             _cancel: &'a CancellationToken,
         ) -> crate::native_socks_transport::NativeFuture<
             'a,
-            Result<crate::udp_hooks::TunUdpOpen, crate::udp_hooks::TunUdpError>,
+            Result<crate::udp_hooks::UdpOpen, crate::udp_hooks::UdpDispatchError>,
         > {
-            Box::pin(async { Err(crate::udp_hooks::TunUdpError::Unsupported) })
+            Box::pin(async { Err(crate::udp_hooks::UdpDispatchError::Unsupported) })
         }
     }
 
     struct DummySocksDispatcher {
-        udp: Arc<dyn crate::udp_hooks::TunUdpDispatcher>,
+        udp: Arc<dyn crate::udp_hooks::UdpDispatcher>,
     }
 
     impl DynSocksControlDispatcher for DummySocksDispatcher {
@@ -1203,22 +1233,22 @@ mod tests {
         fn dyn_live_conn_counters(
             &self,
             _: Option<usize>,
-        ) -> Option<crate::stats_runtime::ActiveConnectionCounters> {
+        ) -> Option<crate::stats_hooks::ActiveConnectionCounters> {
             None
         }
-        fn dyn_stats_collector(&self) -> Option<Arc<crate::stats_runtime::StatsCollector>> {
+        fn dyn_stats_collector(&self) -> Option<crate::stats_hooks::DynStatsCollector> {
             None
         }
         fn dyn_outbound_tag(&self, _: usize) -> Option<&str> {
             None
         }
-        fn dyn_udp_dispatcher(&self) -> Option<Arc<dyn crate::udp_hooks::TunUdpDispatcher>> {
+        fn dyn_udp_dispatcher(&self) -> Option<Arc<dyn crate::udp_hooks::UdpDispatcher>> {
             Some(Arc::clone(&self.udp))
         }
-        fn dyn_resource_budgets(&self) -> Option<Arc<crate::connection_budget::CoreResourceBudgets>> {
+        fn dyn_resource_budgets(&self) -> Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>> {
             None
         }
-        fn dyn_dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack> {
+        fn dyn_dns_hijack(&self) -> Option<weneed_dns::tun_dns::SocketDnsHijack> {
             None
         }
     }
@@ -1249,8 +1279,8 @@ mod tests {
         let (server_stream, peer_addr) = accept_res.unwrap();
         let local_addr = server_stream.local_addr().unwrap();
 
-        let mut endpoint = crate::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, peer_addr);
-        endpoint.provenance = crate::proxy_protocol::ClientProvenance::UnverifiedProxy;
+        let mut endpoint = weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, peer_addr);
+        endpoint.provenance = weneed_stream_transport::proxy_protocol::ClientProvenance::UnverifiedProxy;
         let inbound_io = InboundClientIo::from_plain_with_context(server_stream, Vec::new(), endpoint);
 
         let pending = PendingSocksConnect::new_udp_associate(
@@ -1339,7 +1369,7 @@ mod tests {
             let mut client = client_res.unwrap();
             let (server_stream, peer_addr) = accept_res.unwrap();
             let local_addr = server_stream.local_addr().unwrap();
-            let endpoint = crate::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, peer_addr)
+            let endpoint = weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, peer_addr)
                 .without_physical_socket_options();
             let inbound_io = InboundClientIo::from_plain_with_context(server_stream, Vec::new(), endpoint);
             let pending = PendingSocksConnect::new_udp_associate(
@@ -1393,7 +1423,7 @@ mod tests {
                 netns: Some("weneed-missing-ns".into()),
                 ..weneed_config_adapter::InboundSocketOptions::default()
             };
-            let endpoint = crate::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, peer_addr)
+            let endpoint = weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, peer_addr)
                 .with_physical_socket_options(opts);
             let inbound_io = InboundClientIo::from_plain_with_context(server_stream, Vec::new(), endpoint);
             let pending = PendingSocksConnect::new_udp_associate(
@@ -1443,7 +1473,7 @@ mod tests {
             let mut client = client_res.unwrap();
             let (server_stream, peer_addr) = accept_res.unwrap();
             let local_addr = server_stream.local_addr().unwrap();
-            let endpoint = crate::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, peer_addr)
+            let endpoint = weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, peer_addr)
                 .without_physical_socket_options();
             let inbound_io = InboundClientIo::from_plain_with_context(server_stream, Vec::new(), endpoint);
             let pending = PendingSocksConnect::new_bind(
@@ -1686,28 +1716,28 @@ mod tests {
     )]
     async fn locks_client_only_after_valid_datagram_and_supports_verified_unix_local() {
         struct DirectEchoUdpDispatcher;
-        impl crate::udp_hooks::TunUdpDispatcher for DirectEchoUdpDispatcher {
+        impl crate::udp_hooks::UdpDispatcher for DirectEchoUdpDispatcher {
             fn open_destination<'a>(
                 &'a self,
                 req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
                 _cancel: &'a CancellationToken,
             ) -> crate::native_socks_transport::NativeFuture<
                 'a,
-                Result<crate::udp_hooks::TunUdpOpen, crate::udp_hooks::TunUdpError>,
+                Result<crate::udp_hooks::UdpOpen, crate::udp_hooks::UdpDispatchError>,
             > {
                 Box::pin(async move {
                     let target = match req.logical.host() {
                         weneed_routing_core::Host::Ip(ip) => SocketAddr::new(ip.to_canonical(), req.logical.port()),
-                        weneed_routing_core::Host::Domain(_) => return Err(crate::udp_hooks::TunUdpError::Unsupported),
+                        weneed_routing_core::Host::Domain(_) => return Err(crate::udp_hooks::UdpDispatchError::Unsupported),
                     };
                     let sock = Arc::new(
                         tokio::net::UdpSocket::bind("127.0.0.1:0")
                             .await
-                            .map_err(|e| crate::udp_hooks::TunUdpError::Io(e.kind()))?,
+                            .map_err(|e| crate::udp_hooks::UdpDispatchError::Io(e.kind()))?,
                     );
                     sock.connect(target)
                         .await
-                        .map_err(|e| crate::udp_hooks::TunUdpError::Io(e.kind()))?;
+                        .map_err(|e| crate::udp_hooks::UdpDispatchError::Io(e.kind()))?;
                     let (dn_tx, dn_rx) = tokio::sync::mpsc::channel(16);
                     let (up_tx, mut up_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
                     let s_rx = Arc::clone(&sock);
@@ -1726,9 +1756,9 @@ mod tests {
                             }
                         }
                     });
-                    Ok(crate::udp_hooks::TunUdpOpen {
+                    Ok(crate::udp_hooks::UdpOpen {
                         outbound_index: 0,
-                        connection: Some(crate::udp_hooks::TunUdpConnection::from_channel(
+                        connection: Some(crate::udp_hooks::UdpConnection::from_channel(
                             dn_rx, up_tx,
                         )),
                         stream: None,
@@ -1738,7 +1768,7 @@ mod tests {
             }
         }
 
-        struct EchoControlDispatcher(Arc<dyn crate::udp_hooks::TunUdpDispatcher>);
+        struct EchoControlDispatcher(Arc<dyn crate::udp_hooks::UdpDispatcher>);
         impl super::super::bind_handshake::DynSocksControlDispatcher for EchoControlDispatcher {
             fn dyn_resolve_bind_domain<'a>(
                 &'a self,
@@ -1771,23 +1801,23 @@ mod tests {
             fn dyn_live_conn_counters(
                 &self,
                 _: Option<usize>,
-            ) -> Option<crate::stats_runtime::ActiveConnectionCounters> {
+            ) -> Option<crate::stats_hooks::ActiveConnectionCounters> {
                 None
             }
-            fn dyn_stats_collector(&self) -> Option<Arc<crate::stats_runtime::StatsCollector>> {
+            fn dyn_stats_collector(&self) -> Option<crate::stats_hooks::DynStatsCollector> {
                 None
             }
             fn dyn_outbound_tag(&self, _: usize) -> Option<&str> {
                 Some("direct")
             }
-            #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
-            fn dyn_udp_dispatcher(&self) -> Option<Arc<dyn crate::udp_hooks::TunUdpDispatcher>> {
+            #[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
+            fn dyn_udp_dispatcher(&self) -> Option<Arc<dyn crate::udp_hooks::UdpDispatcher>> {
                 Some(Arc::clone(&self.0))
             }
-            fn dyn_resource_budgets(&self) -> Option<Arc<crate::connection_budget::CoreResourceBudgets>> {
+            fn dyn_resource_budgets(&self) -> Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>> {
                 None
             }
-            fn dyn_dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack> {
+            fn dyn_dns_hijack(&self) -> Option<weneed_dns::tun_dns::SocketDnsHijack> {
                 None
             }
         }
@@ -1861,7 +1891,6 @@ mod tests {
                     let mut empty_frame = Vec::new();
                     assert!(encode_socks5_udp_datagram(&echo_dest, b"", &mut empty_frame));
                     attacker.send_to(&empty_frame, relay_addr).await.unwrap();
-                    tokio::time::sleep(Duration::from_millis(30)).await;
 
                     // Legitimate client sends valid non-empty SOCKS5 UDP datagram -> must lock to legit!
                     let mut valid_frame = Vec::new();
@@ -1870,7 +1899,7 @@ mod tests {
 
                     let mut resp_buf = [0u8; 256];
                     let (rn, _) = tokio::time::timeout(
-                        Duration::from_secs(2),
+                        Duration::from_secs(20),
                         legit.recv_from(&mut resp_buf),
                     )
                     .await
@@ -1879,16 +1908,36 @@ mod tests {
                     let (_, rpayload) = decode_socks5_udp_datagram(&resp_buf[..rn]).unwrap();
                     assert_eq!(rpayload, b"legit-ping");
 
+                    legit
+                        .send_to(&empty_frame, relay_addr)
+                        .await
+                        .expect("send empty payload after peer lock");
+                    let (rn, peer) = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        legit.recv_from(&mut resp_buf),
+                    )
+                    .await
+                    .expect("an established association must relay empty UDP data")
+                    .expect("receive empty payload reply");
+                    assert_eq!(peer, relay_addr);
+                    assert_eq!(&resp_buf[..rn], empty_frame.as_slice());
+
                     // After lock, even a valid frame from attacker must be ignored.
                     let mut attacker_valid = Vec::new();
                     assert!(encode_socks5_udp_datagram(&echo_dest, b"spoof", &mut attacker_valid));
-                    attacker.send_to(&attacker_valid, relay_addr).await.unwrap();
-                    let attacker_recv = tokio::time::timeout(
-                        Duration::from_millis(120),
-                        attacker.recv_from(&mut resp_buf),
+                    attacker.send_to(&attacker_valid, relay_addr).await.expect("unbound source");
+                    legit.send_to(&valid_frame, relay_addr).await.expect("locked source");
+                    let (rn, _) = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        legit.recv_from(&mut resp_buf),
                     )
-                    .await;
-                    assert!(attacker_recv.is_err(), "locked relay must ignore post-lock frames from other port");
+                    .await
+                    .expect("established sender retained the association")
+                    .expect("receive after rejected sender");
+                    assert_eq!(&resp_buf[..rn], valid_frame.as_slice());
+                    let error = attacker.try_recv_from(&mut resp_buf)
+                        .expect_err("unbound sender received a response");
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
                     drop(ctrl_client);
                 },
                 serve_socks_udp_associate_io(
@@ -1926,7 +1975,7 @@ mod tests {
             let mut ctrl_client = client_res.unwrap();
             let (server_stream, _) = accept_res.unwrap();
             let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-            let endpoint = crate::proxy_protocol::InboundEndpointContext::unix_local(local_addr, true)
+            let endpoint = weneed_stream_transport::proxy_protocol::InboundEndpointContext::unix_local(local_addr, true)
                 .with_physical_socket_options(weneed_config_adapter::InboundSocketOptions::default());
             let inbound_io = InboundClientIo::from_plain_with_context(server_stream, Vec::new(), endpoint);
             let pending = PendingSocksConnect::new_udp_associate(
@@ -1981,7 +2030,7 @@ mod tests {
             let mut ctrl_client = client_res.unwrap();
             let (server_stream, _) = accept_res.unwrap();
             let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-            let endpoint = crate::proxy_protocol::InboundEndpointContext::unix_local(local_addr, false)
+            let endpoint = weneed_stream_transport::proxy_protocol::InboundEndpointContext::unix_local(local_addr, false)
                 .with_physical_socket_options(weneed_config_adapter::InboundSocketOptions::default());
             let inbound_io = InboundClientIo::from_plain_with_context(server_stream, Vec::new(), endpoint);
             let pending = PendingSocksConnect::new_udp_associate(
@@ -2023,5 +2072,6 @@ mod tests {
         }
 
         echo_task.abort();
+        assert!(echo_task.await.expect_err("echo cancellation").is_cancelled());
     }
 }

@@ -21,6 +21,7 @@ pub mod device;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod endpoint_runtime;
 pub mod protocol;
+mod shutdown;
 pub mod stack;
 pub(crate) mod weneed_stack;
 
@@ -35,7 +36,7 @@ pub use device::{
     PreHandshakeIpFilter, WgDevice, WgDeviceHandle, WgEndpointDeviceConfig, WgOuterTransport,
     WgPeerSnapshot, WgPeerSpec,
 };
-#[cfg(all(feature = "experimental-vless-raw-async", feature = "tun-tcp"))]
+#[cfg(all(feature = "experimental-vless-raw-async", feature = "udp-relay"))]
 pub use endpoint_runtime::{WgOutboundUdpReader, WgOutboundUdpWriter};
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use endpoint_runtime::{

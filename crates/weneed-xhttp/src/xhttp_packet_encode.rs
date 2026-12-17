@@ -12,7 +12,7 @@ use http::header::{
 };
 use http::{Method, Request, Uri, Version};
 
-use crate::xhttp_h1_codec::{
+use weneed_stream_transport::http1::{
     H1CodecError, H1CodecLimits, H1EncodedRequest, H1Header, H1RequestToEncode, encode_h1_request,
 };
 use crate::{PacketMaterializedHeader, PacketRequestBuildError};

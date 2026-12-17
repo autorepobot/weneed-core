@@ -47,6 +47,21 @@ async fn tun_local_time_is_joined_before_shutdown_or_start_failure_returns() {
 }
 
 #[tokio::test]
+async fn tun_startup_before_packet_owner_rolls_back_started_resources() {
+    let config = parse_native_config_json(&direct_config().to_string()).expect("direct TUN config");
+    let mut prepared = PreparedTunCore::prepare(&config, NoDns, FirstAddress, platform(), policy(), None)
+        .expect("prepare TUN services");
+    let authority = prepared.network_authority();
+    prepared.fail_before_tun_stacks_for_test();
+    let (packets, _peer) = MemoryPacketIo::pair(MTU, 2).expect("packet channel");
+    let result = tokio::time::timeout(BOUND, prepared.start(packets, TunTcpConfig::default()))
+        .await.expect("bounded TUN startup rollback");
+    let error = result.err().expect("injected startup failure");
+    assert_eq!(error.to_string(), "injected failure before TUN stack start");
+    assert!(authority.snapshot().stopped);
+}
+
+#[tokio::test]
 async fn tun_late_physical_node_dns_cannot_dial_after_resolver_view_change() {
     tokio::time::timeout(BOUND, async {
         let raw = raw_server();
@@ -176,15 +191,18 @@ async fn tun_packet_backend_failure_preserves_error_and_closes_once() {
             TunTcpConfig::default(),
         )
         .await
-        .unwrap();
+        .expect("first packet cannot arrive before TUN ownership is published");
     tokio::time::timeout(BOUND, async {
         while !authority.snapshot().stopped {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
-    .unwrap();
-    let report = core.stop().await.unwrap();
+    .expect("packet failure must fence admission");
+    let report = tokio::time::timeout(BOUND, core.stop())
+        .await
+        .expect("packet failure shutdown is bounded")
+        .expect("join the failed packet owner");
     assert_eq!(report.packet_error, Some(io::ErrorKind::PermissionDenied));
     assert!(
         !report.cleanup_clean,

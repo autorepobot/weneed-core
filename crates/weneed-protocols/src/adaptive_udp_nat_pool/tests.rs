@@ -19,13 +19,13 @@ use super::{
     AdaptiveUdpNatConfig, AdaptiveUdpNatPool, AdaptiveUdpReply,
     reserve_inbound_udp_nat_session,
 };
-use crate::connection_budget::CoreResourceBudgets;
+use weneed_platform_net::connection_budget::CoreResourceBudgets;
 use crate::native_socks_transport::NativeFuture;
 use crate::udp_hooks::{
     BoundServerDirectUdpSocket, ProtocolMultiTargetUdpReader,
     ProtocolMultiTargetUdpWriter, ServerDirectUdpBindRequest, ServerProxyUdpAssociation,
-    ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest, TunUdpDispatcher,
-    TunUdpError, TunUdpOpen, UdpRouteBucket,
+    ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest, UdpDispatcher,
+    UdpDispatchError, UdpOpen, UdpRouteBucket,
 };
 
 #[derive(Clone, Default)]
@@ -43,6 +43,7 @@ struct LocalAdaptiveTestDispatcher {
     hosts: Mutex<HashMap<String, IpAddr>>,
     overrides: Mutex<HashMap<String, RouteOverrideRule>>,
     proxy_open_modes: Mutex<Vec<bool>>,
+    proxy_closes: Arc<AtomicU64>,
 }
 
 impl LocalAdaptiveTestDispatcher {
@@ -52,6 +53,7 @@ impl LocalAdaptiveTestDispatcher {
             hosts: Mutex::new(HashMap::new()),
             overrides: Mutex::new(HashMap::new()),
             proxy_open_modes: Mutex::new(Vec::new()),
+            proxy_closes: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -79,49 +81,55 @@ struct ChannelMultiReader(mpsc::Receiver<(Destination, Vec<u8>)>);
 impl ProtocolMultiTargetUdpReader for ChannelMultiReader {
     fn recv_with_addr(
         &mut self,
-    ) -> NativeFuture<'_, Result<(Destination, Vec<u8>), TunUdpError>> {
+    ) -> NativeFuture<'_, Result<(Destination, Vec<u8>), UdpDispatchError>> {
         Box::pin(async move {
             self.0
                 .recv()
                 .await
-                .ok_or(TunUdpError::Io(std::io::ErrorKind::UnexpectedEof))
+                .ok_or(UdpDispatchError::Io(std::io::ErrorKind::UnexpectedEof))
         })
     }
 }
 
-struct EchoMultiWriter(Option<mpsc::Sender<(Destination, Vec<u8>)>>);
+struct EchoMultiWriter {
+    replies: Option<mpsc::Sender<(Destination, Vec<u8>)>>,
+    closes: Arc<AtomicU64>,
+}
 
 impl ProtocolMultiTargetUdpWriter for EchoMultiWriter {
     fn send_to<'a>(
         &'a mut self,
         target: &'a Destination,
         payload: &'a [u8],
-    ) -> NativeFuture<'a, Result<(), TunUdpError>> {
+    ) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
         let target = target.clone();
         let data = payload.to_vec();
         Box::pin(async move {
-            let Some(tx) = self.0.as_ref() else {
-                return Err(TunUdpError::Io(std::io::ErrorKind::BrokenPipe));
+            let Some(tx) = self.replies.as_ref() else {
+                return Err(UdpDispatchError::Io(std::io::ErrorKind::BrokenPipe));
             };
             tx.send((target, data))
                 .await
-                .map_err(|_| TunUdpError::Io(std::io::ErrorKind::BrokenPipe))
+                .map_err(|_| UdpDispatchError::Io(std::io::ErrorKind::BrokenPipe))
         })
     }
 
-    fn close(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>> {
-        self.0 = None;
-        Box::pin(async { Ok(()) })
+    fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
+        Box::pin(async move {
+            self.replies = None;
+            self.closes.fetch_add(1, Ordering::Release);
+            Ok(())
+        })
     }
 }
 
-impl TunUdpDispatcher for LocalAdaptiveTestDispatcher {
+impl UdpDispatcher for LocalAdaptiveTestDispatcher {
     fn open_destination<'a>(
         &'a self,
         _req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
         _cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        Box::pin(async { Err(TunUdpError::Unsupported) })
+    ) -> NativeFuture<'a, Result<UdpOpen, UdpDispatchError>> {
+        Box::pin(async { Err(UdpDispatchError::Unsupported) })
     }
 
     fn group_selection_epoch(&self) -> u64 {
@@ -132,7 +140,7 @@ impl TunUdpDispatcher for LocalAdaptiveTestDispatcher {
         &'a self,
         request: ServerUdpRouteRequest,
         _cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<Option<ServerUdpRoutePlan>, TunUdpError>> {
+    ) -> NativeFuture<'a, Result<Option<ServerUdpRoutePlan>, UdpDispatchError>> {
         Box::pin(async move {
             let host_key = match request.logical.host() {
                 Host::Ip(ip) => ip.to_string(),
@@ -181,7 +189,7 @@ impl TunUdpDispatcher for LocalAdaptiveTestDispatcher {
                     .lock()
                     .unwrap()
                     .get(&dom.as_str().to_ascii_lowercase())
-                    .ok_or(TunUdpError::Io(std::io::ErrorKind::AddrNotAvailable))?,
+                    .ok_or(UdpDispatchError::Io(std::io::ErrorKind::AddrNotAvailable))?,
             };
             let real_remote = SocketAddr::new(resolved_ip, effective_target.port());
             Ok(Some(ServerUdpRoutePlan {
@@ -209,7 +217,7 @@ impl TunUdpDispatcher for LocalAdaptiveTestDispatcher {
         &'a self,
         request: ServerDirectUdpBindRequest,
         _cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<BoundServerDirectUdpSocket, TunUdpError>> {
+    ) -> NativeFuture<'a, Result<BoundServerDirectUdpSocket, UdpDispatchError>> {
         Box::pin(async move {
             let bind_ip = if request.real_remote.is_ipv6() {
                 IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
@@ -232,7 +240,7 @@ impl TunUdpDispatcher for LocalAdaptiveTestDispatcher {
         &'a self,
         req: crate::udp_hooks::UdpOutboundOpenRequest,
         _cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<ServerProxyUdpAssociation, TunUdpError>> {
+    ) -> NativeFuture<'a, Result<ServerProxyUdpAssociation, UdpDispatchError>> {
         self.proxy_open_modes
             .lock()
             .unwrap()
@@ -241,11 +249,113 @@ impl TunUdpDispatcher for LocalAdaptiveTestDispatcher {
             let (tx, rx) = mpsc::channel(32);
             Ok(ServerProxyUdpAssociation::MultiTarget {
                 reader: Box::new(ChannelMultiReader(rx)),
-                writer: Box::new(EchoMultiWriter(Some(tx))),
+                writer: Box::new(EchoMultiWriter {
+                    replies: Some(tx),
+                    closes: Arc::clone(&self.proxy_closes),
+                }),
                 stream: None,
             })
         })
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_first_packets_share_the_opening_association() {
+    const CLIENTS: u8 = 16;
+    let dispatcher = LocalAdaptiveTestDispatcher::new();
+    dispatcher.set_override(
+        "association.test",
+        RouteOverrideRule {
+            outbound_index: 1,
+            proxy_multi_target: true,
+            ..RouteOverrideRule::default()
+        },
+    );
+    let (pool, mut replies) = AdaptiveUdpNatPool::new(AdaptiveUdpNatConfig::new(
+        dispatcher.clone(),
+        None,
+        None,
+        None,
+        None,
+        InboundPrincipal::default(),
+        NativeTunUdpNatPlan::default(),
+        CancellationToken::new(),
+    ));
+    let start = Arc::new(Barrier::new(usize::from(CLIENTS)));
+    let target = domain_dest("association.test", 443);
+    let mut tasks = tokio::task::JoinSet::new();
+    for id in 0..CLIENTS {
+        let pool = Arc::clone(&pool);
+        let start = Arc::clone(&start);
+        let target = target.clone();
+        tasks.spawn(async move {
+            start.wait().await;
+            pool.send_to(target, vec![id]).await.expect("queue packet");
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(next) = tasks.join_next().await {
+            next.expect("packet sender");
+        }
+        let mut seen = Vec::new();
+        for _ in 0..CLIENTS {
+            let reply = replies.recv().await.expect("association remains open");
+            assert_eq!(reply.source, target);
+            assert_eq!(reply.payload.len(), 1);
+            seen.push(reply.payload[0]);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..CLIENTS).collect::<Vec<_>>());
+        let ((), ()) = tokio::join!(pool.close(), pool.close());
+    })
+    .await
+    .expect("concurrent first packets and both close callers must complete");
+    assert_eq!(
+        dispatcher.proxy_open_modes.lock().expect("open modes").len(),
+        1
+    );
+    assert_eq!(dispatcher.proxy_closes.load(Ordering::Acquire), 1);
+    assert_eq!(pool.active_proxy_tasks(), 0);
+    assert_eq!(pool.stats_snapshot().proxy_close_errors, 0);
+    assert_eq!(pool.stats_snapshot().proxy_close_timeouts, 0);
+}
+
+#[tokio::test]
+async fn closing_pool_finishes_the_active_multi_target_writer_once() {
+    let dispatcher = LocalAdaptiveTestDispatcher::new();
+    let closes = Arc::clone(&dispatcher.proxy_closes);
+    dispatcher.set_override(
+        "association.test",
+        RouteOverrideRule {
+            outbound_index: 1,
+            proxy_multi_target: true,
+            ..RouteOverrideRule::default()
+        },
+    );
+    let (pool, mut replies) = AdaptiveUdpNatPool::new(AdaptiveUdpNatConfig::new(
+        dispatcher,
+        None,
+        None,
+        None,
+        None,
+        InboundPrincipal::default(),
+        NativeTunUdpNatPlan::default(),
+        CancellationToken::new(),
+    ));
+    let target = domain_dest("association.test", 443);
+    pool.send_to(target.clone(), Vec::new())
+        .await
+        .expect("submit empty datagram");
+    let reply = recv_reply_timeout(&mut replies, Duration::from_secs(20))
+        .await
+        .expect("writer delivered the datagram");
+    assert_eq!(reply.source, target);
+    assert_eq!(reply.payload, b"");
+    assert_eq!(closes.load(Ordering::Acquire), 0);
+    pool.close().await;
+    pool.close().await;
+    assert_eq!(pool.active_proxy_tasks(), 0);
+    assert_eq!(closes.load(Ordering::Acquire), 1);
 }
 
 fn ip_dest(ip: IpAddr, port: u16) -> Destination {
@@ -333,7 +443,7 @@ async fn filtering_matrix_adf_and_apdf() {
 
     // 1) ADF: same IP different port allowed (DATA_UNMAPPED), stranger IP dropped.
     let (adf_pool, mut adf_rx) = AdaptiveUdpNatPool::new(AdaptiveUdpNatConfig::new(
-        Arc::clone(&dispatcher) as Arc<dyn TunUdpDispatcher>,
+        Arc::clone(&dispatcher) as Arc<dyn UdpDispatcher>,
         None,
         None,
         None,
@@ -437,7 +547,7 @@ async fn mapping_matrix_adm_and_apdm() {
 
     // ADM: same IP shares port across ports; different IP gets different port.
     let (adm_pool, _rx1) = AdaptiveUdpNatPool::new(AdaptiveUdpNatConfig::new(
-        Arc::clone(&dispatcher) as Arc<dyn TunUdpDispatcher>,
+        Arc::clone(&dispatcher) as Arc<dyn UdpDispatcher>,
         None,
         None,
         None,
@@ -653,7 +763,7 @@ async fn route_override_anti_swallowing_and_epoch_invalidation() {
     );
 
     let (pool, mut rx) = AdaptiveUdpNatPool::new(AdaptiveUdpNatConfig::new(
-        Arc::clone(&dispatcher) as Arc<dyn TunUdpDispatcher>,
+        Arc::clone(&dispatcher) as Arc<dyn UdpDispatcher>,
         None,
         None,
         None,

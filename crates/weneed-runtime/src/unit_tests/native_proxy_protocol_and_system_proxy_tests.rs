@@ -7,7 +7,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,7 +29,7 @@ use weneed_vless_wire::{Address, Command, Destination, HeaderAddons, RequestHead
 
 use crate::proxy_protocol::encode_proxy_protocol_header;
 use crate::reality_async::RustlsAsyncStream;
-use crate::sni_router::{SniffOutcome, sniff_client_hello_sni};
+use weneed_protocols::sni_router::{SniffOutcome, sniff_client_hello_sni};
 #[cfg(windows)]
 use crate::system_proxy::{
     ProxyAttr, ProxyValue, SystemProxyBackend, SystemProxyGuard, WindowsRegistryProxyBackend,
@@ -49,7 +49,7 @@ fn free_v4_port() -> u16 {
     crate::test_ports::free_v4_tcp_port()
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn free_v4_udp_port() -> u16 {
     crate::test_ports::free_v4_udp_port()
 }
@@ -940,7 +940,7 @@ fn http_outbound_h1_h2_and_freedom_proxy_protocol() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -1344,7 +1344,7 @@ fn socks_outbounds_4_4a_5_and_udp_native_uot() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[test]
 #[allow(
     clippy::too_many_lines,

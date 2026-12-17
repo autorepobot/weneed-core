@@ -74,7 +74,7 @@ fn build_client_config(
     alpn: &[&[u8]],
     chrome_parrot: bool,
 ) -> quinn::ClientConfig {
-    let provider = crate::browser_tls::provider(
+    let provider = weneed_tls_certs::browser_tls::provider(
         Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         chrome_parrot.then_some(BrowserFingerprint::Chrome133),
     )
@@ -1028,7 +1028,7 @@ fn tls_bridge_and_quic_client_config_fail_closed_on_non_chrome() {
             "tls_bridge must fail closed on {bad_fp:?} for force_tls13/QUIC"
         );
 
-        let provider = crate::browser_tls::provider(
+        let provider = weneed_tls_certs::browser_tls::provider(
             Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             Some(bad_fp),
         )
@@ -1038,7 +1038,7 @@ fn tls_bridge_and_quic_client_config_fail_closed_on_non_chrome() {
             .expect("versions")
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth()
-            .with_client_hello_profile(crate::browser_tls::profile(bad_fp));
+            .with_client_hello_profile(weneed_tls_certs::browser_tls::profile(bad_fp));
         assert!(
             quinn::crypto::rustls::QuicClientConfig::try_from(tls).is_err(),
             "QuicClientConfig must fail closed on {bad_fp:?}"
@@ -1066,7 +1066,7 @@ async fn chrome_quic_parrot_aes_hardware_override_switches_suites_and_grease_ech
             conn.closed().await;
         });
 
-        let provider = crate::browser_tls::provider(
+        let provider = weneed_tls_certs::browser_tls::provider(
             Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             Some(BrowserFingerprint::Chrome133),
         )

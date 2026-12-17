@@ -23,7 +23,7 @@ use weneed_routing_core::{AddressSelector, Dialer, Resolver};
 
 use crate::plain_vless_server::PlainVlessServerPolicy;
 use crate::plain_vless_tcp::VlessTcpService;
-use crate::prefixed_io::PrefixedIo;
+use weneed_platform_net::prefixed_io::PrefixedIo;
 use crate::raw_server_async::{
     RawAsyncServeFatal, RawServerEngine, run_raw_servers, serve_owned_with_worker_stack,
 };
@@ -40,10 +40,10 @@ use crate::reality_server_async_handshake::{
 use crate::reality_server_async_observe::RealityServerAsyncObserver;
 use crate::reality_server_async_session::run_observed_fallback_relay;
 use crate::server_network::ServerNetwork;
-use crate::tcp_inbound::TcpInboundListener;
+use crate::inbound_listener::TcpInboundListener;
 use crate::vless_stream_server::{self, StreamOwner};
-use crate::xhttp_h2_connection::XhttpH2ApplicationDispatchError;
-use crate::xhttp_h2_legacy::{
+use weneed_xhttp::xhttp_h2_connection::XhttpH2ApplicationDispatchError;
+use weneed_xhttp::xhttp_h2_legacy::{
     XhttpH2LegacyApplicationDispatcher, XhttpH2LegacyDispatchError, XhttpH2LegacyExecutor,
 };
 use crate::xhttp_stream_io::XhttpStreamIo;
@@ -175,7 +175,7 @@ impl Options {
         )
         .map_err(|_| "invalid XHTTP parent limits")?;
         let (request, _) =
-            crate::xhttp_application_request::XhttpApplicationRequestPlan::from_config(plan)
+            weneed_xhttp::xhttp_application_request::XhttpApplicationRequestPlan::from_config(plan)
                 .map_err(|_| "invalid XHTTP packet settings")?;
         let codec = H1CodecLimits::default();
         let head = if let Some(limits) = plan.native_header_limits() {
@@ -393,7 +393,7 @@ fn build_http_server(
         )
     })?;
     let (registry_policy, _) =
-        crate::xhttp_session_registry::xhttp_registry_and_transition_policy(
+        weneed_xhttp::xhttp_session_registry::xhttp_registry_and_transition_policy(
             &options.plan,
             fallback_max_sessions,
         );
@@ -673,7 +673,7 @@ impl Server {
         });
         let conn_endpoint = context
             .peer
-            .map(|addr| crate::proxy_protocol::InboundEndpointContext::direct_tcp(conn_local_addr, addr));
+            .map(|addr| weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(conn_local_addr, addr));
         match &self.security {
             Security::Plain => {
                 context.permits.release_handshake();
@@ -723,7 +723,7 @@ impl Server {
         &self,
         socket: tokio::net::TcpStream,
         mut context: RawSessionContext,
-        conn_endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+        conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) {
         let Some(deadline) = context.accepted_at.checked_add(self.handshake) else {
             context
@@ -763,7 +763,7 @@ impl Server {
         socket: tokio::net::TcpStream,
         config: &Arc<ServerConfig>,
         mut context: RawSessionContext,
-        conn_endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+        conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) {
         let deadline = context.accepted_at.checked_add(self.handshake);
         let local_addr = socket.local_addr().ok();
@@ -771,7 +771,7 @@ impl Server {
         let peer_ip = socket.peer_addr().ok().map(|addr| addr.ip());
         let (socket, _) = ObservedAsyncIo::client_tls(socket, &context.observer);
         let established = Box::pin(select_establishment(
-            crate::raw_tls_config::accept_server_tls_for_config_async(
+            crate::tls_bridge::accept_server_tls_for_config_async(
                 socket, config, peer_ip, local_ip, local_addr,
             ),
             deadline,
@@ -779,8 +779,8 @@ impl Server {
         ))
         .await;
         let tls = match established {
-            Ok(crate::raw_tls_config::AcceptServerTlsOutcome::Established(tls)) => tls,
-            Ok(crate::raw_tls_config::AcceptServerTlsOutcome::AcmeChallengeServed) => {
+            Ok(crate::tls_bridge::AcceptServerTlsOutcome::Established(tls)) => tls,
+            Ok(crate::tls_bridge::AcceptServerTlsOutcome::AcmeChallengeServed) => {
                 context.permits.release_handshake();
                 return;
             }
@@ -794,7 +794,7 @@ impl Server {
                 return;
             }
         };
-        let Ok(mtls_admission) = crate::raw_tls_config::client_admission_for_server_config(
+        let Ok(mtls_admission) = weneed_tls_certs::raw_tls_config::client_admission_for_server_config(
             config,
             tls.peer_certificates(),
         ) else {
@@ -829,7 +829,7 @@ impl Server {
         socket: tokio::net::TcpStream,
         reality: RealityConfig<'_>,
         mut context: RawSessionContext,
-        conn_endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+        conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) {
         let Some(cpu) = self.cpu.clone() else {
             context
@@ -881,7 +881,7 @@ impl Server {
         &self,
         handoff: crate::reality_server_async_handshake::RealityAuthenticatedAsyncHandoff,
         context: &RawSessionContext,
-        conn_endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+        conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) {
         let (mut tls, _, _, _) = handoff.into_parts();
         context.observer.tls_handshake_completed();
@@ -913,7 +913,7 @@ impl Server {
         &self,
         io: IO,
         context: &RawSessionContext,
-        conn_endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+        conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) where
         IO: AsyncRead + AsyncWrite + Unpin + Send,
     {
@@ -924,8 +924,8 @@ impl Server {
         &self,
         mut io: IO,
         context: &RawSessionContext,
-        conn_endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
-        mtls_admission: Option<crate::tls_client_auth::ClientCertificateAdmission>,
+        conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
+        mtls_admission: Option<weneed_tls_certs::tls_client_auth::ClientCertificateAdmission>,
     ) where
         IO: AsyncRead + AsyncWrite + Unpin + Send,
     {
@@ -936,13 +936,13 @@ impl Server {
             return;
         };
         Box::pin(
-            crate::xhttp_h1_server::serve_h1_connection_from_endpoint_with_mtls(
+            weneed_xhttp::xhttp_h1_server::serve_h1_connection_from_endpoint_with_mtls(
                 &mut io,
                 Arc::clone(router),
                 context.cancellation.clone(),
                 context.cancellation.clone(),
                 self.h1_policy,
-                crate::xhttp_h1_server::H1EndpointPeerContext {
+                weneed_xhttp::xhttp_h1_server::H1EndpointPeerContext {
                     peer: context.peer,
                     endpoint: conn_endpoint,
                     mtls_admission,
@@ -958,7 +958,7 @@ impl Server {
         &self,
         io: IO,
         context: &RawSessionContext,
-        conn_endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+        conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -969,8 +969,8 @@ impl Server {
         &self,
         io: IO,
         context: &RawSessionContext,
-        conn_endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
-        mtls_admission: Option<crate::tls_client_auth::ClientCertificateAdmission>,
+        conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
+        mtls_admission: Option<weneed_tls_certs::tls_client_auth::ClientCertificateAdmission>,
     ) where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {

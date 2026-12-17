@@ -26,10 +26,10 @@ use super::{
     AdaptiveUdpReply, LogicalDestKey, MAX_ISOLATION_SOCKETS_PER_FAMILY, MAX_UDP_PAYLOAD_LEN,
     PoolCounters, SlotGroupKey,
 };
-use crate::anti_dpi::UdpNoiseSender;
-use crate::connection_budget::ConnectionPermit;
+use weneed_platform_net::anti_dpi::UdpNoiseSender;
+use weneed_platform_net::connection_budget::ConnectionPermit;
 use crate::udp_hooks::{
-    BoundServerDirectUdpSocket, ServerDirectUdpBindRequest, TunUdpDispatcher, TunUdpError,
+    BoundServerDirectUdpSocket, ServerDirectUdpBindRequest, UdpDispatcher, UdpDispatchError,
     UdpRouteBucket,
 };
 use crate::{NetworkAuthority, PathLease, PlatformNetworkError};
@@ -151,7 +151,7 @@ struct DirectSocketPool {
 
 pub(super) struct DirectBucket {
     bucket: UdpRouteBucket,
-    dispatcher: Arc<dyn TunUdpDispatcher>,
+    dispatcher: Arc<dyn UdpDispatcher>,
     source: Option<SocketAddr>,
     reply_tx: mpsc::Sender<AdaptiveUdpReply>,
     max_payload_bytes: usize,
@@ -180,7 +180,7 @@ impl DirectBucket {
     )]
     pub(super) fn new(
         bucket: UdpRouteBucket,
-        dispatcher: Arc<dyn TunUdpDispatcher>,
+        dispatcher: Arc<dyn UdpDispatcher>,
         source: Option<SocketAddr>,
         reply_tx: mpsc::Sender<AdaptiveUdpReply>,
         max_payload_bytes: usize,
@@ -383,7 +383,7 @@ impl DirectBucket {
         route_network_selection: Option<Arc<weneed_routing_core::NetworkSelectionPlan>>,
         route_udp_noise: Option<Arc<weneed_routing_core::UdpNoisePlan>>,
         deadline: Instant,
-    ) -> Result<BoundPoolSocket, TunUdpError> {
+    ) -> Result<BoundPoolSocket, UdpDispatchError> {
         let BoundServerDirectUdpSocket {
             socket,
             lease,
@@ -451,9 +451,9 @@ impl DirectBucket {
         disable_domain_unmapping: bool,
         deadline: Instant,
         payload: &[u8],
-    ) -> Result<(), TunUdpError> {
+    ) -> Result<(), UdpDispatchError> {
         if payload.len() > self.max_payload_bytes {
-            return Err(TunUdpError::Wire);
+            return Err(UdpDispatchError::Wire);
         }
         let real_remote = SocketAddr::new(real_remote.ip().to_canonical(), real_remote.port());
 
@@ -545,7 +545,7 @@ impl DirectBucket {
                 // Atomically try primary socket first, then existing isolation sockets for the same family & group.
                 let selected_existing = {
                     let Some(primary) = pool.primaries.get(&primary_key) else {
-                        return Err(TunUdpError::Platform(
+                        return Err(UdpDispatchError::Platform(
                             PlatformNetworkError::OutboundSocketLimit,
                         ));
                     };
@@ -610,7 +610,7 @@ impl DirectBucket {
                         pool.isolated_v4.len()
                     };
                     if iso_len >= MAX_ISOLATION_SOCKETS_PER_FAMILY {
-                        return Err(TunUdpError::Platform(
+                        return Err(UdpDispatchError::Platform(
                             PlatformNetworkError::OutboundSocketLimit,
                         ));
                     }
@@ -664,7 +664,7 @@ impl DirectBucket {
         if let (Some(lease), Some(authority)) = (handle.lease.as_ref(), handle.authority.as_ref()) {
             authority
                 .with_path_lease_admission(lease, || ())
-                .map_err(|_| TunUdpError::Platform(PlatformNetworkError::Cancelled))?;
+                .map_err(|_| UdpDispatchError::Platform(PlatformNetworkError::Cancelled))?;
         }
         if let Some(ref noise_mtx) = handle.udp_noise {
             let mut sender = noise_mtx.lock().await;

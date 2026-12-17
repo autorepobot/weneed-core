@@ -7,33 +7,19 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(all(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-xhttp-h3",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
+#[cfg(feature = "transport-mkcp")]
 use base64ct::{Base64, Encoding};
-#[cfg(all(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-xhttp-h3",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
+#[cfg(feature = "transport-mkcp")]
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair};
 use serde_json::json;
 use weneed_config_adapter::{CoreConfigPlan, load_core_config_json_at, parse_native_config_json};
@@ -52,9 +38,17 @@ use crate::{
     SocksListenerPolicy, SocksSessionPolicy,
 };
 
-#[cfg(all(feature = "transport-ws", feature = "tun-tcp"))]
+#[cfg(all(feature = "transport-ws", feature = "udp-relay"))]
 #[path = "vmess_ws_udp_lifetime_tests.rs"]
 mod datagram_lifetime;
+
+#[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
+#[path = "vmess_duplex_tests.rs"]
+mod duplex;
+
+#[cfg(feature = "udp-relay")]
+#[path = "vmess_stream_datagram_tests.rs"]
+mod stream_datagram;
 
 const TEST_UUID: &str = "11111111-2222-3333-4444-555555555555";
 const TEST_UUID_BYTES: [u8; 16] = [
@@ -90,15 +84,17 @@ fn free_v4_port() -> u16 {
 
 fn test_policy() -> CoreHostPolicy {
     let poll = Duration::from_millis(15);
+    let bound = crate::loopback::BOUND;
     let session = SocksSessionPolicy::new(
-        SocksHandshakePolicy::new(Duration::from_secs(5), poll).unwrap(),
-        Duration::from_secs(20),
+        SocksHandshakePolicy::new(bound / 2, poll).expect("VMess handshake policy"),
+        bound,
         poll,
     )
-    .unwrap();
-    let listener = SocksListenerPolicy::new(64, 64, poll, Duration::from_secs(8), session).unwrap();
-    CoreHostPolicy::new(32, listener, poll, poll, Duration::from_secs(12))
-        .unwrap()
+    .expect("VMess session policy");
+    let listener = SocksListenerPolicy::new(64, 64, poll, Duration::from_secs(20), session)
+        .expect("VMess listener policy");
+    CoreHostPolicy::new(32, listener, poll, poll, bound)
+        .expect("VMess host policy")
         .with_grpc(GrpcCorePolicy {
             response: GrpcResponsePolicy::Strict,
             rpc_timeout: None,
@@ -211,7 +207,7 @@ impl Drop for EchoTcpServer {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[derive(Debug, Default)]
 struct UdpEchoStats {
     hits: AtomicUsize,
@@ -219,7 +215,7 @@ struct UdpEchoStats {
     failure: std::sync::OnceLock<String>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct EchoUdpServer {
     // Keep the port bound through client shutdown after the worker has stopped.
     socket: Arc<UdpSocket>,
@@ -227,7 +223,7 @@ struct EchoUdpServer {
     worker: Option<weneed_platform_net::test_support::SocketWorker>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl EchoUdpServer {
     fn start() -> Self {
         let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
@@ -281,14 +277,14 @@ impl EchoUdpServer {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[derive(Clone, Copy, Debug)]
 enum ProbeLeg {
     Primary,
     Alternate,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[derive(Debug)]
 struct UdpAttempt {
     source: SocketAddr,
@@ -296,7 +292,7 @@ struct UdpAttempt {
     received_at: Option<tokio::time::Instant>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl UdpAttempt {
     async fn send<'a>(
         relay: SocketAddr,
@@ -356,7 +352,7 @@ impl UdpAttempt {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[derive(Debug, Default)]
 struct UdpProbeTrace {
     primary: Option<UdpAttempt>,
@@ -364,7 +360,7 @@ struct UdpProbeTrace {
     first: std::cell::OnceCell<ProbeLeg>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl UdpProbeTrace {
     fn winner(&self) -> Option<&'static str> {
         self.first.get().map(|leg| match leg {
@@ -384,7 +380,7 @@ impl UdpProbeTrace {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 async fn probe_udp_first_packet(
     relay: SocketAddr,
     message: &str,
@@ -453,7 +449,7 @@ async fn probe_udp_first_packet(
     (result, trace)
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[test]
 fn vmess_udp_probe_uses_observation_order_and_excludes_the_deadline() {
     let now = tokio::time::Instant::now();
@@ -477,7 +473,7 @@ fn vmess_udp_probe_uses_observation_order_and_excludes_the_deadline() {
     assert_eq!(trace.winner(), Some("alternate"));
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[derive(Clone, Copy, Debug)]
 enum RelayReplies {
     PrimaryOnly,
@@ -488,7 +484,7 @@ enum RelayReplies {
     Neither,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 async fn simulate_udp_replies(scenario: RelayReplies) -> (std::io::Result<()>, UdpProbeTrace) {
     let relay = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -543,7 +539,7 @@ async fn simulate_udp_replies(scenario: RelayReplies) -> (std::io::Result<()>, U
     outcome
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[tokio::test]
 async fn vmess_udp_probe_recovers_from_silence_without_warming_the_original_session() {
     for (scenario, winner) in [
@@ -569,7 +565,7 @@ async fn vmess_udp_probe_recovers_from_silence_without_warming_the_original_sess
     assert_eq!(UdpProbeTrace::latency(trace.alternate.as_ref()), "no_reply");
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[tokio::test]
 async fn vmess_udp_probe_keeps_validating_the_primary_after_the_alternate_wins() {
     let (result, trace) = simulate_udp_replies(RelayReplies::AlternateThenPrimary).await;
@@ -586,7 +582,7 @@ async fn vmess_udp_probe_keeps_validating_the_primary_after_the_alternate_wins()
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[tokio::test]
 async fn vmess_udp_probe_single_datagram_cannot_recover_from_silence() {
     let relay = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
@@ -605,7 +601,7 @@ async fn vmess_udp_probe_single_datagram_cannot_recover_from_silence() {
     assert_eq!(UdpProbeTrace::latency(trace.alternate.as_ref()), "not_sent");
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[tokio::test]
 async fn vmess_udp_probe_rejects_wrong_payload_or_source_without_retry() {
     let relay = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1056,11 +1052,16 @@ fn vmess_strict_authenticated_length_roundtrip_and_mismatch() {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[test]
 fn vmess_packet_addr_domain_without_fake_ip() {
     let dir = TempDirGuard::new("packet-addr");
-    let udp_echo = EchoUdpServer::start();
+    let mut udp_echo = EchoUdpServer::start();
+    let transport = if cfg!(feature = "transport-ws") {
+        json!({"type": "ws", "settings": {"path": "/vm"}})
+    } else {
+        json!({"type": "tcp"})
+    };
 
     let vm_port = free_v4_port();
     let cli_udp_port = crate::test_ports::free_v4_udp_port();
@@ -1073,17 +1074,17 @@ fn vmess_packet_addr_domain_without_fake_ip() {
             "final": "hosts"
         },
         "inbound": [{
-            "tag": "vm-ws-in",
+            "tag": "vm-in",
             "protocol": "vmess",
             "listen": { "address": "127.0.0.1", "port": vm_port },
             "settings": { "users": [{ "uuid": TEST_UUID }] },
-            "transport": { "type": "ws", "settings": { "path": "/vm" } }
+            "transport": transport
         }],
         "outbound": [{ "tag": "direct", "protocol": "direct" }],
         "route": { "final": "direct" }
     })
     .to_string();
-    let _srv = start_core(&srv_cfg, &dir.0);
+    let server = start_core(&srv_cfg, &dir.0);
 
     // The direct UDP listener forwards the domain target via `packetAddr`,
     // resolved through client's non-fakeIp hosts DNS (per local-resolution IP-lock contract).
@@ -1108,77 +1109,64 @@ fn vmess_packet_addr_domain_without_fake_ip() {
             "protocol": "vmess",
             "server": { "address": "127.0.0.1", "port": vm_port },
             "settings": { "uuid": TEST_UUID, "udpEncoding": "packetAddr" },
-            "transport": { "type": "ws", "settings": { "path": "/vm" } }
+            "transport": transport
         }],
         "route": { "final": "vm-packet-addr" }
     })
     .to_string();
-    let _cli = start_core(&cli_cfg, &dir.0);
-
-    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let client = start_core(&cli_cfg, &dir.0);
+    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("client socket");
+    sock.set_read_timeout(Some(crate::loopback::BOUND)).expect("response timeout");
     let msg = b"packetAddr-domain-without-fakeIp-hello";
-    sock.send_to(msg, (Ipv4Addr::LOCALHOST, cli_udp_port)).unwrap();
+    let destination = (Ipv4Addr::LOCALHOST, cli_udp_port);
+    assert_eq!(sock.send_to(msg, destination).expect("send"), msg.len());
     let mut recv = [0u8; 256];
-    let (n, _) = sock.recv_from(&mut recv).unwrap();
+    let (n, source) = sock.recv_from(&mut recv).expect("receive reply");
+    assert_eq!(source, destination.into());
     assert_eq!(&recv[..n], msg);
-    assert!(udp_echo.stats.hits.load(Ordering::Acquire) >= 1);
+    assert!(udp_echo.stop_and_join().is_ok(), "UDP fixture panicked");
+    assert!(udp_echo.stats.failure.get().is_none(), "{:?}", udp_echo.stats.failure.get());
+    assert_eq!(udp_echo.stats.hits.load(Ordering::Acquire), 1);
+    assert_eq!(udp_echo.stats.replies.load(Ordering::Acquire), 1);
+    for core in [client, server] {
+        let stopped = core.shutdown().expect("stop core");
+        assert!(stopped.is_clean(), "{stopped:?}");
+    }
 }
 
-#[cfg(all(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-xhttp-h3",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
+#[cfg(feature = "transport-mkcp")]
 struct CarrierTestPki {
     ca: String,
     server_cert: String,
     server_key: String,
 }
 
-#[cfg(all(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-xhttp-h3",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
+#[cfg(feature = "transport-mkcp")]
 fn encode_test_pem(label: &str, der: &[u8]) -> String {
     use std::fmt::Write as _;
 
     let encoded = Base64::encode_string(der);
     let mut out = format!("-----BEGIN {label}-----\n");
     for chunk in encoded.as_bytes().chunks(64) {
-        out.push_str(std::str::from_utf8(chunk).unwrap());
+        out.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
         out.push('\n');
     }
-    let _ = writeln!(out, "-----END {label}-----");
+    writeln!(out, "-----END {label}-----").expect("format certificate");
     out
 }
 
-#[cfg(all(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-xhttp-h3",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
+#[cfg(feature = "transport-mkcp")]
 fn build_carrier_test_pki(sni: &str) -> CarrierTestPki {
-    let ca_key = KeyPair::generate().unwrap();
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    let ca_key = KeyPair::generate().expect("CA key");
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA parameters");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+    let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).expect("issuer");
     let ca_pem = encode_test_pem("CERTIFICATE", issuer.der().as_ref());
 
-    let srv_key = KeyPair::generate().unwrap();
-    let mut srv_params = CertificateParams::new(vec![sni.to_owned()]).unwrap();
+    let srv_key = KeyPair::generate().expect("server key");
+    let mut srv_params = CertificateParams::new(vec![sni.to_owned()]).expect("server SNI");
     srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf = srv_params.signed_by(&srv_key, &issuer).unwrap();
+    let leaf = srv_params.signed_by(&srv_key, &issuer).expect("issue certificate");
     let srv_cert_pem = encode_test_pem("CERTIFICATE", leaf.der().as_ref());
     let srv_key_pem = encode_test_pem("PRIVATE KEY", &srv_key.serialize_der());
     CarrierTestPki {
@@ -1190,7 +1178,6 @@ fn build_carrier_test_pki(sni: &str) -> CarrierTestPki {
 
 #[cfg(feature = "transport-mkcp")]
 struct W2wCarrierCase<'a> {
-    is_udp_carrier: bool,
     srv_port: u16,
     srv_transport: serde_json::Value,
     srv_security: serde_json::Value,
@@ -1230,7 +1217,7 @@ fn verify_carrier_tcp_echo(label: &str, socks_port: u16, echo_port: u16) {
     drop(s);
 }
 
-#[cfg(all(feature = "tun-tcp", feature = "transport-mkcp"))]
+#[cfg(all(feature = "udp-relay", feature = "transport-mkcp"))]
 fn verify_carrier_udp_echo(
     label: &str,
     cli: CoreInstance,
@@ -1344,7 +1331,12 @@ fn run_w2w_carrier_roundtrip(label: &str, case: &W2wCarrierCase<'_>) {
 }
 
 #[cfg(feature = "transport-mkcp")]
-fn run_carrier_probes(label: &str, case: &W2wCarrierCase<'_>, alternate_after: Option<Duration>) {
+fn run_carrier_probes(
+    label: &str,
+    case: &W2wCarrierCase<'_>,
+    #[cfg(feature = "udp-relay")] alternate_after: Option<Duration>,
+    #[cfg(not(feature = "udp-relay"))] _: Option<Duration>,
+) {
     let dir = TempDirGuard::new(label);
     if let Some(ca) = case.ca_pem {
         std::fs::write(dir.0.join("ca.crt"), ca).unwrap();
@@ -1365,34 +1357,16 @@ fn run_carrier_probes(label: &str, case: &W2wCarrierCase<'_>, alternate_after: O
         "route": { "final": "direct" }
     })
     .to_string();
-    let prepared = prepare_core(&srv_cfg, &dir.0);
-    // These carriers require a UDP listener even for a TCP payload. Without
-    // tun-tcp, the native runtime must reject that listener during preparation.
-    #[cfg(not(feature = "tun-tcp"))]
-    if case.is_udp_carrier {
-        assert!(
-            matches!(
-                prepared,
-                Err(crate::CorePrepareError::NativeRawSocks(
-                    crate::CoreNativeRawSocksPrepareError::Unsupported(
-                        "direct UDP inbound requires tun-tcp feature"
-                    )
-                ))
-            ),
-            "{label}: unexpected UDP listener admission"
-        );
-        return;
-    }
-    let _srv = prepared.unwrap().start().unwrap();
-    if case.is_udp_carrier {
-        // QUIC/mKCP bind asynchronously without TCP accept readiness; brief yield avoids cold packet loss.
-        thread::sleep(Duration::from_millis(80));
-    }
+    // A physical UDP socket can carry TCP even in a stream-only build.
+    let server = prepare_core(&srv_cfg, &dir.0)
+        .expect("prepare carrier")
+        .start()
+        .expect("start carrier");
 
     let socks_port = free_v4_port();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp_echo = EchoUdpServer::start();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp_in_port = crate::test_ports::free_v4_udp_port();
     let inbounds = [
         json!({
@@ -1401,7 +1375,7 @@ fn run_carrier_probes(label: &str, case: &W2wCarrierCase<'_>, alternate_after: O
             "listen": { "address": "127.0.0.1", "port": socks_port },
             "settings": { "versions": ["5"], "udpRelay": false }
         }),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         json!({
             "tag": "udp-in",
             "protocol": "direct",
@@ -1420,7 +1394,7 @@ fn run_carrier_probes(label: &str, case: &W2wCarrierCase<'_>, alternate_after: O
             "tag": "vm-out",
             "protocol": "vmess",
             "server": { "address": "127.0.0.1", "port": case.srv_port },
-            "settings": { "uuid": TEST_UUID, "cipher": "aes-128-gcm", "udpRelay": true },
+            "settings": { "uuid": TEST_UUID, "cipher": "aes-128-gcm", "udpRelay": cfg!(feature = "udp-relay") },
             "transport": &case.cli_transport,
             "security": &case.cli_security
         }],
@@ -1431,7 +1405,7 @@ fn run_carrier_probes(label: &str, case: &W2wCarrierCase<'_>, alternate_after: O
 
     verify_carrier_tcp_echo(label, socks_port, tcp_echo.port);
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     verify_carrier_udp_echo(
         label,
         cli,
@@ -1440,14 +1414,18 @@ fn run_carrier_probes(label: &str, case: &W2wCarrierCase<'_>, alternate_after: O
         case.cli_transport["type"] == "mkcp",
         alternate_after,
     );
-    #[cfg(not(feature = "tun-tcp"))]
-    drop((cli, alternate_after));
+    #[cfg(not(feature = "udp-relay"))]
+    {
+        let stopped = cli.shutdown().expect("stop client");
+        assert!(stopped.is_clean(), "{label}: {stopped:?}");
+    }
+    let stopped = server.shutdown().expect("stop server");
+    assert!(stopped.is_clean(), "{label}: {stopped:?}");
 }
 
 #[cfg(feature = "transport-mkcp")]
 fn mkcp_case() -> W2wCarrierCase<'static> {
     W2wCarrierCase {
-        is_udp_carrier: true,
         srv_port: crate::test_ports::free_v4_udp_port(),
         srv_transport: json!({ "type": "mkcp", "settings": { "seed": "mkcp-seed" } }),
         srv_security: json!({ "type": "none" }),
@@ -1457,7 +1435,7 @@ fn mkcp_case() -> W2wCarrierCase<'static> {
     }
 }
 
-#[cfg(all(feature = "tun-tcp", feature = "transport-mkcp"))]
+#[cfg(all(feature = "udp-relay", feature = "transport-mkcp"))]
 #[test]
 fn vmess_mkcp_first_udp_after_tcp_requires_a_single_datagram() {
     // New cores, the same two TCP exchanges, then exactly one UDP datagram.
@@ -1465,9 +1443,9 @@ fn vmess_mkcp_first_udp_after_tcp_requires_a_single_datagram() {
     run_carrier_probes("mkcp-cold", &mkcp_case(), None);
 }
 
-#[cfg(all(feature = "transport-mkcp", not(feature = "tun-tcp")))]
+#[cfg(all(feature = "transport-mkcp", not(feature = "udp-relay")))]
 #[test]
-fn vmess_mkcp_inbound_requires_udp_listener_support() {
+fn vmess_mkcp_carries_tcp_without_a_udp_relay() {
     run_carrier_probes("mkcp", &mkcp_case(), None);
 }
 
@@ -1513,7 +1491,6 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
     };
 
     run_w2w_carrier_roundtrip("http-h2", &W2wCarrierCase {
-        is_udp_carrier: false,
         srv_port: free_v4_port(),
         srv_transport: json!({ "type": "http", "settings": { "host": SNI, "path": "/h", "httpVersions": ["h2"] } }),
         srv_security: tls_in(&["h2"]),
@@ -1522,7 +1499,6 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
         ca_pem: Some(&pki.ca),
     });
     run_w2w_carrier_roundtrip("grpc-gun", &W2wCarrierCase {
-        is_udp_carrier: false,
         srv_port: free_v4_port(),
         srv_transport: json!({ "type": "grpc", "settings": { "serviceName": "VmGrpc" } }),
         srv_security: tls_in(&["h2"]),
@@ -1531,7 +1507,6 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
         ca_pem: Some(&pki.ca),
     });
     run_w2w_carrier_roundtrip("grpc-multi", &W2wCarrierCase {
-        is_udp_carrier: false,
         srv_port: free_v4_port(),
         srv_transport: json!({ "type": "grpc", "settings": { "serviceName": "VmGrpc" } }),
         srv_security: tls_in(&["h2"]),
@@ -1540,7 +1515,6 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
         ca_pem: Some(&pki.ca),
     });
     run_w2w_carrier_roundtrip("xhttp-h2", &W2wCarrierCase {
-        is_udp_carrier: false,
         srv_port: free_v4_port(),
         srv_transport: json!({ "type": "xhttp", "settings": { "path": "/xh2", "httpVersions": ["h2"] } }),
         srv_security: tls_in(&["h2"]),
@@ -1550,7 +1524,6 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
     });
     let xhttp_h3_port = crate::test_ports::free_v4_udp_port();
     run_w2w_carrier_roundtrip("xhttp-h3", &W2wCarrierCase {
-        is_udp_carrier: true,
         srv_port: xhttp_h3_port,
         srv_transport: json!({ "type": "xhttp", "settings": { "path": "/xh3", "httpVersions": ["h3"] } }),
         srv_security: tls_in(&["h3"]),
@@ -1561,7 +1534,6 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
     run_w2w_carrier_roundtrip("mkcp", &mkcp_case());
     let quic_port = crate::test_ports::free_v4_udp_port();
     run_w2w_carrier_roundtrip("quic", &W2wCarrierCase {
-        is_udp_carrier: true,
         srv_port: quic_port,
         srv_transport: json!({ "type": "quic", "settings": { "packetEncryption": "aes-128-gcm", "key": "vmess-quic-key" } }),
         srv_security: tls_in(&["h2"]),
@@ -1571,7 +1543,7 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
     });
 
     // Regression for mKCP + muxCool + XUDP open-session shutdown (must not spin on ErrorKind::Interrupted).
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     {
         let dir = TempDirGuard::new("mkcp-muxcool-xudp");
         let mkcp_mux_port = crate::test_ports::free_v4_udp_port();
@@ -1632,7 +1604,6 @@ fn vmess_spawned_and_udp_inbound_carriers_tcp_udp_roundtrip() {
         })
         .to_string();
         let srv = start_core(&srv_cfg, &dir.0);
-        thread::sleep(Duration::from_millis(80));
         let cli = start_core(&cli_cfg, &dir.0);
 
         let mut s = socks5_tcp_connect(socks_port, Ipv4Addr::LOCALHOST, tcp_echo.port);

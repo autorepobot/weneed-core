@@ -105,9 +105,8 @@ pub trait PlatformCancellation: Sync {
 
     fn cancelled(&self) -> impl Future<Output = ()> + Send + '_;
 
-    fn snapshot_cancellation_set(&self) -> PlatformCancellationSet {
-        PlatformCancellationSet::single(self.first().clone())
-    }
+    /// Preserve the complete set when an operation is deferred to its first write.
+    fn snapshot_cancellation_set(&self) -> PlatformCancellationSet;
 }
 
 impl PlatformCancellation for CancellationToken {
@@ -122,16 +121,56 @@ impl PlatformCancellation for CancellationToken {
     async fn cancelled(&self) {
         CancellationToken::cancelled(self).await;
     }
+
+    fn snapshot_cancellation_set(&self) -> PlatformCancellationSet {
+        PlatformCancellationSet::single(self.clone())
+    }
 }
 
 /// Bounded set of cancellation tokens implementing [`PlatformCancellation`].
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PlatformCancellationSet {
     first: CancellationToken,
     rest: Arc<[CancellationToken]>,
 }
 
+/// Immutable evidence captured where a pending operation observed cancellation.
+#[derive(Debug)]
+pub struct PlatformCancellationObservation {
+    source: PlatformCancellationSet,
+    cancelled: Box<[bool]>,
+}
+
+impl PlatformCancellationObservation {
+    #[must_use]
+    pub fn matches(&self, set: &PlatformCancellationSet) -> bool {
+        self.source.first.same_authority(&set.first) && Arc::ptr_eq(&self.source.rest, &set.rest)
+    }
+
+    #[must_use]
+    pub fn authority_was_cancelled(&self, index: usize) -> bool {
+        self.cancelled.get(index).copied().unwrap_or(false)
+    }
+
+    #[must_use]
+    pub fn authority_matches(&self, index: usize, token: &CancellationToken) -> bool {
+        self.source.tokens().nth(index).is_some_and(|source| source.same_authority(token))
+    }
+}
+
 impl PlatformCancellationSet {
+    fn tokens(&self) -> impl Iterator<Item = &CancellationToken> {
+        std::iter::once(&self.first).chain(self.rest.iter())
+    }
+
+    #[must_use]
+    pub fn observe_cancelled(&self) -> Option<PlatformCancellationObservation> {
+        self.is_cancelled().then(|| PlatformCancellationObservation {
+            source: self.clone(),
+            cancelled: self.tokens().map(CancellationToken::is_cancelled).collect(),
+        })
+    }
+
     #[must_use]
     pub fn single(token: CancellationToken) -> Self {
         Self {
@@ -163,8 +202,7 @@ impl PlatformCancellation for PlatformCancellationSet {
         use std::future::poll_fn;
         use std::task::Poll;
 
-        let mut waits = std::iter::once(&self.first)
-            .chain(self.rest.iter())
+        let mut waits = self.tokens()
             .map(|token| Box::pin(token.cancelled()))
             .collect::<Vec<_>>();
         poll_fn(|context| {

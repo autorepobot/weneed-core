@@ -85,7 +85,7 @@ pub enum NetworkOwnerKind {
     DirectUdp,
     GrpcParent,
     GrpcStream,
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    #[cfg(feature = "quic")]
     QuicParent,
     ConfiguredDoh,
     Unknown,
@@ -105,7 +105,7 @@ impl NetworkOwnerKind {
             Self::DirectUdp => "direct_udp",
             Self::GrpcParent => "grpc_parent",
             Self::GrpcStream => "grpc_stream",
-            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            #[cfg(feature = "quic")]
             Self::QuicParent => "quic_parent",
             Self::ConfiguredDoh => "configured_doh",
             Self::Unknown => "unknown",

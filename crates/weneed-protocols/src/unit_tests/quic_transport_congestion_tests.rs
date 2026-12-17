@@ -133,23 +133,23 @@ fn transport_config_and_endpoints_wire_congestion_mtu_gso_and_reset() {
 
     // 1. Congestion factory outputs for all 4 algorithms (works with transport-quic alone!).
     let now = Instant::now();
-    let bbr_ctrl = crate::quic_shared::congestion_factory(&NativeQuicCongestion::Bbr {
+    let bbr_ctrl = weneed_quic_transport::congestion_factory(&NativeQuicCongestion::Bbr {
         profile: NativeBbrProfile::Aggressive,
         initial_cwnd_packets: NonZeroU32::new(48).expect("48"),
     })
     .build(now, 1200);
     assert_eq!(bbr_ctrl.initial_window(), 48 * 1200);
 
-    let brutal_ctrl = crate::quic_shared::congestion_factory(&NativeQuicCongestion::Brutal {
+    let brutal_ctrl = weneed_quic_transport::congestion_factory(&NativeQuicCongestion::Brutal {
         up_mbps: NonZeroU64::new(80).expect("80"),
         disable_loss_compensation: true,
     })
     .build(now, 1200);
     assert_eq!(brutal_ctrl.metrics().pacing_rate, Some(80_000_000));
 
-    let _cubic_ctrl = crate::quic_shared::congestion_factory(&NativeQuicCongestion::Cubic)
+    let _cubic_ctrl = weneed_quic_transport::congestion_factory(&NativeQuicCongestion::Cubic)
         .build(now, 1200);
-    let _reno_ctrl = crate::quic_shared::congestion_factory(&NativeQuicCongestion::Reno)
+    let _reno_ctrl = weneed_quic_transport::congestion_factory(&NativeQuicCongestion::Reno)
         .build(now, 1200);
 
     // 2. transport_config_with_quic_plan wires initial_mtu, effective_gso, and congestion_controller_factory.
@@ -201,7 +201,7 @@ fn transport_config_and_endpoints_wire_congestion_mtu_gso_and_reset() {
     let StreamSecurityPlan::Tls(srv_tls_plan) = in_stream.security() else {
         panic!("expected server TLS");
     };
-    let srv_tls = crate::raw_tls_config::prepared_server(srv_tls_plan.raw_server().expect("raw srv"))
+    let srv_tls = weneed_tls_certs::raw_tls_config::prepared_server(srv_tls_plan.raw_server().expect("raw srv"))
         .expect("prep server tls");
     let policy = PlainVlessServerPolicy::new(16, 16, Duration::from_millis(20)).expect("policy");
     let srv_cfg = VlessQuicServerConfig::new_with_quic_and_limits(
@@ -292,7 +292,7 @@ async fn run_echo_roundtrip(
     let StreamSecurityPlan::Tls(cli_tls_plan) = out_stream.security() else {
         panic!("expected client TLS");
     };
-    let srv_tls = crate::raw_tls_config::prepared_server(srv_tls_plan.raw_server().expect("raw srv"))
+    let srv_tls = weneed_tls_certs::raw_tls_config::prepared_server(srv_tls_plan.raw_server().expect("raw srv"))
         .expect("prep srv tls");
     let policy = PlainVlessServerPolicy::new(16, 16, Duration::from_millis(20)).expect("policy");
     let srv_cfg = VlessQuicServerConfig::new_with_quic_and_limits(
@@ -529,7 +529,7 @@ async fn probe_stateless_reset(
     let StreamSecurityPlan::Tls(cli_tls_plan) = out_stream.security() else {
         panic!("expected client TLS");
     };
-    let srv_tls = crate::raw_tls_config::prepared_server(srv_tls_plan.raw_server().expect("raw srv"))
+    let srv_tls = weneed_tls_certs::raw_tls_config::prepared_server(srv_tls_plan.raw_server().expect("raw srv"))
         .expect("prep srv tls");
     let policy = PlainVlessServerPolicy::new(16, 16, Duration::from_millis(20)).expect("policy");
     let srv_cfg = VlessQuicServerConfig::new_with_quic_and_limits(

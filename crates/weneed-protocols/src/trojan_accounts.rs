@@ -14,8 +14,8 @@ use weneed_config_adapter::{
 use weneed_reality_server_flight::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::config_driven_dns::state_store::sha256_bytes;
-use crate::ntp_sync::{NtpClock, system_now_unix_ms};
+use weneed_dns::config_driven_dns::state_store::sha256_bytes;
+use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
 use crate::trojan_protocol::{PASSWORD_HASH_HEX_LEN, PasswordHash};
 
 const MAX_TROJAN_LIVE_ACCOUNTS: usize = 1024;
@@ -38,7 +38,7 @@ pub enum TrojanPatchError {
 /// Converts validated closed-interval config `VisionPaddingPlan` to core `PaddingParameters`.
 #[must_use]
 pub fn vision_padding_params(plan: VisionPaddingPlan) -> weneed_vision_core::PaddingParameters {
-    crate::vless::vision_padding_params(plan)
+    weneed_stream_transport::vless::vision_padding_params(plan)
 }
 
 /// Snapshot of an authenticated Trojan inbound user for routing/stats/policy.

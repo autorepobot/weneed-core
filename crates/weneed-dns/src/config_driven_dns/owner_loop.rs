@@ -427,7 +427,7 @@ async fn shutdown_owner_resources(
     owner: OwnerState,
     disk_cache: Option<&disk_cache::DiskCache>,
     counters: &SharedCounters,
-) {
+) -> bool {
     if let Some(pool) = owner.doh_pool.as_ref() {
         pool.shutdown().await;
     }
@@ -449,6 +449,10 @@ async fn shutdown_owner_resources(
             let _ = counters.quic_drain.set(snapshot);
         }
     }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    let deadline = counters.quic_deadline.get().map_or(deadline, |end| deadline.min(*end));
+    let detours_clean = owner.plan.detours.shutdown(deadline).await;
     if let Some(disk_cache) = disk_cache
         && let Err(error) =
             disk_cache.save(&owner.cache, owner.platform.network_authority().resolver_scope())
@@ -468,6 +472,7 @@ async fn shutdown_owner_resources(
     counters
         .bootstrap_last_endpoint_sets
         .store(0, Ordering::Release);
+    detours_clean
 }
 
 fn spawn_pending_refreshes(
@@ -673,8 +678,10 @@ pub(super) async fn run_owner(args: OwnerLoopArgs) -> ConfiguredNetworkReport {
         task.abort();
         let _ = task.await;
     }
-    shutdown_owner_resources(owner, disk_cache.as_ref(), &counters).await;
-    counters.snapshot()
+    let detours_clean = shutdown_owner_resources(owner, disk_cache.as_ref(), &counters).await;
+    let mut report = counters.snapshot();
+    report.detour_cleanup_failed = !detours_clean;
+    report
 }
 
 pub(super) struct CompletedNativeLookup {

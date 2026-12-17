@@ -12,6 +12,31 @@ use crate::ntp_clock::NtpClock;
 #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
 use crate::quic_memory_budget::QuicMemoryBudget;
 
+#[tokio::test]
+async fn deferred_dial_preserves_every_cancellation_source() {
+    let tokens: [CancellationToken; 9] = std::array::from_fn(|_| CancellationToken::new());
+    let cancel = PlatformCancellationSet::from_tokens(tokens.clone());
+    let dial = cancel.snapshot_cancellation_set();
+    assert!(dial.observe_cancelled().is_none());
+    let mut waiting = std::pin::pin!(dial.cancelled());
+    std::future::poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    }).await;
+    tokens[8].cancel();
+    assert!(cancel.is_cancelled());
+    assert!(dial.is_cancelled(), "ninth token was lost while deferring a dial");
+    tokio::time::timeout(Duration::from_secs(30), waiting).await.expect("deferred wake");
+    let evidence = dial.observe_cancelled().expect("cancellation evidence");
+    assert!(evidence.matches(&cancel));
+    assert!(evidence.authority_was_cancelled(8));
+    assert!(evidence.authority_matches(8, &tokens[8]));
+    assert!(!evidence.authority_matches(9, &tokens[8]));
+    tokens[0].cancel();
+    assert!(!evidence.authority_was_cancelled(0));
+    assert!(!evidence.matches(&PlatformCancellationSet::from_tokens(tokens)));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn cancellation_set_triggers_when_any_member_cancels() {
     let primary = CancellationToken::new();

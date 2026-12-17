@@ -129,7 +129,7 @@ pub struct AnyTlsClientOptions {
     pub idle_timeout: Duration,
     pub min_idle: usize,
     pub max_idle: Option<usize>,
-    pub ntp_clock: Option<Arc<crate::ntp_sync::NtpClock>>,
+    pub ntp_clock: Option<Arc<weneed_platform_net::ntp_clock::NtpClock>>,
 }
 
 #[derive(Clone)]
@@ -155,7 +155,7 @@ struct AnyTlsClientInner {
     idle_timeout: Duration,
     min_idle: usize,
     max_idle: Option<usize>,
-    ntp_clock: Mutex<Option<Arc<crate::ntp_sync::NtpClock>>>,
+    ntp_clock: Mutex<Option<Arc<weneed_platform_net::ntp_clock::NtpClock>>>,
     idle_task: Mutex<Option<JoinHandle<()>>>,
     // Each admitted operation owns a receiver until its resources are released.
     work: watch::Sender<()>,
@@ -166,7 +166,6 @@ struct AnyTlsClientInner {
 }
 
 /// Detached observations of one physical connection in an `AnyTLS` pool.
-#[cfg(feature = "tun-tcp")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AnyTlsSessionSnapshot {
     pub session_id: u64,
@@ -179,7 +178,6 @@ pub struct AnyTlsSessionSnapshot {
 }
 
 /// Per-outbound pool state. The snapshot retains no streams, sockets or leases.
-#[cfg(feature = "tun-tcp")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AnyTlsPoolSnapshot {
     pub outbound_index: usize,
@@ -191,10 +189,20 @@ pub struct AnyTlsPoolSnapshot {
     pub sessions: Vec<AnyTlsSessionSnapshot>,
 }
 
-#[cfg(feature = "tun-tcp")]
+impl AnyTlsPoolSnapshot {
+    /// No live sessions remain and every physical owner finished successfully.
+    #[must_use]
+    pub fn clean(&self) -> bool {
+        self.sessions.is_empty()
+            && !self.idle_worker_running
+            && self.physical_started == self.physical_io_joined
+            && self.task_panics == 0
+            && self.task_cancellations == 0
+    }
+}
+
 pub struct AnyTlsPoolObserver(Weak<AnyTlsClientInner>);
 
-#[cfg(feature = "tun-tcp")]
 impl AnyTlsPoolObserver {
     #[must_use]
     pub fn snapshot(&self, outbound_index: usize) -> Option<AnyTlsPoolSnapshot> {
@@ -203,7 +211,6 @@ impl AnyTlsPoolObserver {
 }
 
 impl AnyTlsClientInner {
-    #[cfg(feature = "tun-tcp")]
     fn snapshot(&self, outbound_index: usize) -> AnyTlsPoolSnapshot {
         let sessions = self
             .sessions
@@ -438,7 +445,7 @@ impl AnyTlsClient {
         }
     }
 
-    pub fn set_ntp_clock(&self, clock: Option<Arc<crate::ntp_sync::NtpClock>>) {
+    pub fn set_ntp_clock(&self, clock: Option<Arc<weneed_platform_net::ntp_clock::NtpClock>>) {
         *self
             .inner
             .ntp_clock
@@ -451,7 +458,6 @@ impl AnyTlsClient {
         self.inner.now_unix_secs()
     }
 
-    #[cfg(feature = "tun-tcp")]
     #[must_use]
     pub fn observer(&self) -> AnyTlsPoolObserver {
         AnyTlsPoolObserver(Arc::downgrade(&self.inner))
@@ -757,7 +763,6 @@ enum ControlCommand {
     HeartResponse {
         sid: u32,
     },
-    CloseIdleSession,
 }
 
 struct StreamSlot {
@@ -773,6 +778,12 @@ struct SessionState {
     closing: bool,
     accepting_new: bool,
     cleanup_claimed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SessionRelease {
+    Stream,
+    Borrow(u32),
 }
 
 enum SessionIdleAction {
@@ -824,7 +835,6 @@ pub struct AnyTlsSessionInner {
 }
 
 impl AnyTlsSessionInner {
-    #[cfg(feature = "tun-tcp")]
     fn snapshot(&self) -> AnyTlsSessionSnapshot {
         let state = self.state();
         AnyTlsSessionSnapshot {
@@ -980,51 +990,58 @@ impl AnyTlsSessionInner {
     }
 
     pub fn stream_closed(&self) {
-        let (close_now, max_idle_client) = {
-            let mut state = self.state();
-            let mut close_now = false;
-            if let Some(active) = state.active.checked_sub(1) {
-                state.active = active;
-                if active == 0 && state.borrowed.is_none() {
-                    state.idle_since = Some(Instant::now());
-                    let now_unix = self.client.upgrade().map_or_else(
-                        || {
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-                        },
-                        |c| c.now_unix_secs(),
-                    );
-                    if !state.accepting_new || self.is_stale_or_expired(now_unix) {
-                        state.accepting_new = false;
-                        close_now = true;
-                    }
-                }
-            }
-            let max_idle_client = (!close_now && state.active == 0 && state.borrowed.is_none())
-                .then(|| {
-                    self.client
-                        .upgrade()
-                        .filter(|client| client.max_idle.is_some())
-                })
-                .flatten();
-            (close_now, max_idle_client)
-        };
-        if close_now {
-            let _ = self.controls.try_send(ControlCommand::CloseIdleSession);
-        } else if let Some(client) = max_idle_client {
-            client.cleanup_idle();
-        }
+        self.release(SessionRelease::Stream);
     }
 
     pub fn release_borrow(&self, sid: u32) {
-        let mut state = self.state();
-        if state.borrowed != Some(sid) {
-            return;
-        }
-        state.borrowed = None;
-        if state.active == 0 {
+        self.release(SessionRelease::Borrow(sid));
+    }
+
+    fn release(&self, event: SessionRelease) {
+        // Either the logical stream or the exclusive borrow can finish last.
+        // Commit the idle transition once, under the same lock as admission.
+        let client = self.client.upgrade();
+        let close_now = {
+            let mut state = self.state();
+            match event {
+                SessionRelease::Stream => {
+                    let Some(active) = state.active.checked_sub(1) else {
+                        return;
+                    };
+                    state.active = active;
+                }
+                SessionRelease::Borrow(sid) => {
+                    if state.borrowed != Some(sid) {
+                        return;
+                    }
+                    state.borrowed = None;
+                }
+            }
+            if state.active != 0
+                || state.borrowed.is_some()
+                || state.closing
+                || state.cleanup_claimed
+            {
+                return;
+            }
             state.idle_since = Some(Instant::now());
+            let close = !state.accepting_new
+                || client
+                    .as_ref()
+                    .is_none_or(|pool| self.is_stale_or_expired(pool.now_unix_secs()));
+            if close {
+                state.cleanup_claimed = true;
+                state.closing = true;
+                state.accepting_new = false;
+            }
+            close
+        };
+        // The borrow is returned only after the wire operation and its caller
+        // have retired. No queued control or maintenance tick is needed here.
+        if close_now {
+            self.poison(Phase::Shutdown, Kind::Cancelled);
+        } else if let Some(pool) = client.filter(|pool| pool.max_idle.is_some()) {
+            pool.cleanup_idle();
         }
     }
 
@@ -1848,29 +1865,6 @@ enum WriterEvent {
     Control(Option<ControlCommand>),
 }
 
-fn try_claim_idle_session_close(session: &AnyTlsSessionInner) -> bool {
-    let now_unix = session.client.upgrade().map_or_else(
-        || {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        },
-        |c| c.now_unix_secs(),
-    );
-    let mut state = session.state();
-    if state.active == 0
-        && state.borrowed.is_none()
-        && (!state.accepting_new || session.is_stale_or_expired(now_unix))
-    {
-        state.cleanup_claimed = true;
-        state.closing = true;
-        state.accepting_new = false;
-        true
-    } else {
-        false
-    }
-}
-
 async fn run_writer(
     session: Arc<AnyTlsSessionInner>,
     writer: WriteHalf<BoxAnyTlsIo>,
@@ -1908,13 +1902,6 @@ async fn run_writer(
             }
             WriterEvent::Control(Some(ControlCommand::HeartResponse { sid })) => {
                 owner.heart_response(sid).await.err()
-            }
-            WriterEvent::Control(Some(ControlCommand::CloseIdleSession)) => {
-                if try_claim_idle_session_close(&session) {
-                    session.poison(Phase::Shutdown, Kind::Cancelled);
-                    return;
-                }
-                None
             }
             WriterEvent::Command(Some(SessionCommand::Open {
                 sid,

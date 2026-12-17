@@ -19,10 +19,10 @@ use weneed_config_adapter::NativeDohInboundPlan;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::Network;
 
-use crate::prefixed_io::PrefixedIo;
-use crate::proxy_protocol::ClientProvenance;
-use crate::tun_dns::{MAX_DNS_MESSAGE, TunDns, TunDnsReply};
-use crate::xhttp_h1_codec::{
+use weneed_platform_net::prefixed_io::PrefixedIo;
+use weneed_stream_transport::proxy_protocol::ClientProvenance;
+use weneed_dns::tun_dns::{MAX_DNS_MESSAGE, TunDns, TunDnsReply};
+use weneed_stream_transport::http1::{
     H1BodyFraming, H1ChunkDecoder, H1CodecError, H1CodecLimits, H1HeadDecode, H1Header,
     H1RequestHead, H1ResponseToEncode, decode_h1_request_head, encode_h1_response,
 };
@@ -46,10 +46,10 @@ pub struct DohConnection {
     pub network: Network,
     pub request_timeout: Duration,
     pub stop: CancellationToken,
-    pub certificate: crate::tls_client_auth::ClientCertificateAdmission,
+    pub certificate: weneed_tls_certs::tls_client_auth::ClientCertificateAdmission,
     #[cfg(unix)]
     pub unix_live_acl:
-        Option<Arc<(crate::listener_socket::UnixAclAnchor, std::path::PathBuf)>>,
+        Option<Arc<(weneed_platform_net::listener_socket::UnixAclAnchor, std::path::PathBuf)>>,
 }
 
 enum Input {
@@ -115,18 +115,18 @@ impl DohConnection {
     }
 
     fn loop_servfail_reply(&self, query: &[u8]) -> Option<Vec<u8>> {
-        let qname = crate::config_driven_dns::loop_guard::extract_dns_wire_qname(query)?;
+        let qname = weneed_dns::config_driven_dns::loop_guard::extract_dns_wire_qname(query)?;
         let target_dst = SocketAddr::new(
             IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             self.port,
         );
-        if crate::config_driven_dns::loop_guard::any_active_inbound_loop(
+        if weneed_dns::config_driven_dns::loop_guard::any_active_inbound_loop(
             &qname,
             self.network == Network::Udp,
             self.peer,
             target_dst,
         ) {
-            return crate::config_driven_dns::loop_guard::build_dns_servfail_reply(query);
+            return weneed_dns::config_driven_dns::loop_guard::build_dns_servfail_reply(query);
         }
         None
     }
@@ -729,7 +729,7 @@ fn resolve_doh_client_source(
     provenance: ClientProvenance,
     plan: &NativeDohInboundPlan,
     headers: &HeaderMap,
-    #[cfg(unix)] unix_live_acl: Option<&(crate::listener_socket::UnixAclAnchor, std::path::PathBuf)>,
+    #[cfg(unix)] unix_live_acl: Option<&(weneed_platform_net::listener_socket::UnixAclAnchor, std::path::PathBuf)>,
 ) -> (Option<SocketAddr>, bool) {
     let base_rewritten = provenance.is_source_rewritten();
     match provenance {
@@ -764,7 +764,7 @@ fn resolve_doh_client_source(
         .iter()
         .map(HeaderValue::as_bytes)
         .collect();
-    let resolved = crate::proxy_protocol::strip_trusted_xff_right_to_left(
+    let resolved = weneed_stream_transport::proxy_protocol::strip_trusted_xff_right_to_left(
         proxies,
         lines.into_iter(),
     )

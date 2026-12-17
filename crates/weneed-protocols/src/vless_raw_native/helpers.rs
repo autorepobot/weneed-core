@@ -13,17 +13,15 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, Host};
 use weneed_vless_wire::{Address, Destination as WireDestination};
 
-#[cfg(all(feature = "transport-mkcp", feature = "tun-tcp"))]
-use crate::dial_detour::PlatformNetworkDetourExt;
-use crate::reality_client::{NativeRealityEstablished, RealityClientConnector};
-#[cfg(feature = "tun-tcp")]
+use weneed_stream_transport::reality_client::{NativeRealityEstablished, RealityClientConnector};
+#[cfg(feature = "udp-relay")]
 use crate::socks_raw_async_session::VlessRawUploadReady;
 use crate::vless_raw_io::{OwnedRawIo, RawIo, observed};
 use crate::vless_raw_state::{
     LiveGuard, RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind,
     VlessRawPhase as Phase, VlessRawSecurity,
 };
-use crate::xhttp_request_cancellation::XhttpRequestCancellation;
+use weneed_platform_net::PlatformCancellationSet;
 use crate::{
     PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose, RealityClientDeadlineError,
     RealityClientRuntimeError,
@@ -151,7 +149,7 @@ pub struct VmessUdpIoReady {
     >,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub struct VlessUdpIoReady {
     pub ready: VlessRawUploadReady,
     pub lease: Option<crate::PathLease>,
@@ -249,14 +247,14 @@ async fn finish_reality_established<IO, F>(
     established: NativeRealityEstablished<IO>,
     facts: &RawSessionFacts,
     lease: crate::PathLease,
-    reservation: Option<crate::connection_budget::ConnectionPermit>,
+    reservation: Option<weneed_platform_net::connection_budget::ConnectionPermit>,
     wrap_stream: F,
 ) -> Result<RawIo, VlessRawFailure>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     F: FnOnce(
         Box<
-            crate::reality_async::EstablishedRealityAsyncStream<
+            weneed_stream_transport::reality_async::EstablishedRealityAsyncStream<
                 weneed_transport_core::PhysicalRealityClientConnection,
                 IO,
             >,
@@ -294,10 +292,10 @@ where
 async fn handshake_reality_platform_socket(
     connector: &RealityClientConnector,
     socket: weneed_platform_net::PlatformTcpStream,
-    anti_dpi: Option<crate::anti_dpi::AntiDpiTcpConfig>,
+    anti_dpi: Option<weneed_platform_net::anti_dpi::AntiDpiTcpConfig>,
     ctx: TlsHandshakeContext<'_>,
     lease: crate::PathLease,
-    reservation: Option<crate::connection_budget::ConnectionPermit>,
+    reservation: Option<weneed_platform_net::connection_budget::ConnectionPermit>,
 ) -> Result<RawIo, VlessRawFailure> {
     let hs_deadline = ctx.deadline;
     let cancel = ctx.cancel;
@@ -310,7 +308,7 @@ async fn handshake_reality_platform_socket(
                     *tfo,
                     Some(hs_deadline),
                     &lease,
-                    XhttpRequestCancellation::single(cancel.clone()),
+                    PlatformCancellationSet::single(cancel.clone()),
                 )
                 .await
                 .map_err(|error| reality_failure(error, true))?;
@@ -326,13 +324,13 @@ async fn handshake_reality_platform_socket(
         }
         weneed_platform_net::PlatformTcpStream::Connected(tcp) => {
             if let Some(anti_dpi) = anti_dpi {
-                let wrapped = crate::anti_dpi::AntiDpiTcpStream::new(tcp, anti_dpi);
+                let wrapped = weneed_platform_net::anti_dpi::AntiDpiTcpStream::new(tcp, anti_dpi);
                 let established = connector
                     .handshake_connected_io(
                         wrapped,
                         Some(hs_deadline),
                         &lease,
-                        XhttpRequestCancellation::single(cancel.clone()),
+                        PlatformCancellationSet::single(cancel.clone()),
                     )
                     .await
                     .map_err(|error| reality_failure(error, true))?;
@@ -351,7 +349,7 @@ async fn handshake_reality_platform_socket(
                     tcp,
                     Some(hs_deadline),
                     &lease,
-                    XhttpRequestCancellation::single(cancel.clone()),
+                    PlatformCancellationSet::single(cancel.clone()),
                 )
                 .await
                 .map_err(|error| reality_failure(error, true))?;
@@ -377,6 +375,16 @@ pub async fn connect_reality_client_io_candidates_with_ctx(
     candidates: &[(SocketAddr, Option<IpAddr>)],
     ctx: RawTransportDialContext<'_>,
 ) -> Result<RawIo, VlessRawFailure> {
+    connect_reality_candidates(connector, candidates, ctx)
+        .await
+        .map(|(io, _)| io)
+}
+
+pub(super) async fn connect_reality_candidates(
+    connector: &RealityClientConnector,
+    candidates: &[(SocketAddr, Option<IpAddr>)],
+    ctx: RawTransportDialContext<'_>,
+) -> Result<(RawIo, SocketAddr), VlessRawFailure> {
     let Some(&(server, source)) = candidates.first() else {
         return Err(VlessRawFailure::new(
             Phase::Connect,
@@ -393,7 +401,7 @@ pub async fn connect_reality_client_io_candidates_with_ctx(
             .is_some();
     if needs_multi_or_hooks {
         let (socket, lease, reservation) =
-            crate::raw_native::connect_plain_tcp_platform_candidates(
+            crate::plain_tcp::connect_plain_tcp_platform_candidates(
                 ctx.platform,
                 PlatformNetworkPurpose::RealityTcp,
                 candidates,
@@ -404,6 +412,7 @@ pub async fn connect_reality_client_io_candidates_with_ctx(
                 anti_dpi.is_some(),
             )
             .await?;
+        let peer = super::stream_security::selected_peer(&socket, candidates)?;
         let _handshake = LiveGuard::new(&ctx.counters.handshakes);
         let hs_deadline = ctx
             .platform
@@ -422,12 +431,14 @@ pub async fn connect_reality_client_io_candidates_with_ctx(
             lease,
             reservation,
         )
-        .await;
+        .await
+        .map(|io| (io, peer));
     }
-    connect_reality_client_io(connector, server, source, ctx).await
+    connect_reality_client_io(connector, server, source, ctx)
+        .await
+        .map(|io| (io, server))
 }
 
-/// Connects to one of the candidate server addresses and performs a REALITY handshake.
 /// Connects to a server socket address and performs a REALITY handshake.
 ///
 /// # Errors
@@ -440,7 +451,7 @@ pub async fn connect_reality_client_io(
 ) -> Result<RawIo, VlessRawFailure> {
     let anti_dpi = ctx.platform.effective_tcp_anti_dpi(false, None, None);
     if anti_dpi.is_some() || ctx.platform.should_use_deferred_tfo(false, false) {
-        let (socket, lease, reservation) = crate::raw_native::connect_plain_tcp_platform(
+        let (socket, lease, reservation) = crate::plain_tcp::connect_plain_tcp_platform(
             ctx.platform,
             PlatformNetworkPurpose::RealityTcp,
             server,
@@ -486,7 +497,7 @@ pub async fn connect_reality_client_io(
             Some(ctx.deadline),
             ctx.scope
                 .unwrap_or_else(|| ctx.platform.network_authority().resolver_scope()),
-            XhttpRequestCancellation::single(ctx.cancel.clone()),
+            PlatformCancellationSet::single(ctx.cancel.clone()),
             move |at| {
                 observation.update(|s| s.tcp_connected_at = Some(at));
                 let mut slot = handshake
@@ -515,7 +526,7 @@ pub async fn connect_reality_client_io(
 pub async fn connect_reality_unix_io(
     connector: &RealityClientConnector,
     path: &str,
-    buffers: crate::unix_outbound::UnixDialBuffers,
+    buffers: crate::policy_types::UnixDialBuffers,
     ctx: RawTransportDialContext<'_>,
 ) -> Result<RawIo, VlessRawFailure> {
     #[cfg(not(unix))]
@@ -525,7 +536,7 @@ pub async fn connect_reality_unix_io(
     }
     #[cfg(unix)]
     {
-        let (socket, lease) = crate::unix_outbound::connect_outbound_unix_stream(
+        let (socket, lease) = crate::plain_tcp::connect_outbound_unix_stream(
             ctx.platform,
             path,
             buffers,
@@ -547,7 +558,7 @@ pub async fn connect_reality_unix_io(
                 socket,
                 Some(hs_deadline),
                 &lease,
-                XhttpRequestCancellation::single(ctx.cancel.clone()),
+                PlatformCancellationSet::single(ctx.cancel.clone()),
             )
             .await
             .map_err(|error| reality_failure(error, true))?;
@@ -569,7 +580,7 @@ pub async fn connect_reality_unix_io(
 /// Returns a [`VlessRawFailure`] on non-Unix targets or if connecting or authenticating fails.
 pub async fn connect_unix_transport_with_ctx(
     path: &str,
-    buffers: crate::unix_outbound::UnixDialBuffers,
+    buffers: crate::policy_types::UnixDialBuffers,
     ctx: RawTransportDialContext<'_>,
     reality: Option<&RealityClientConnector>,
     tls: Option<&PreparedTlsClient>,
@@ -596,7 +607,7 @@ pub async fn connect_unix_transport_with_ctx(
                 .await?;
             return Ok(RawIo::with_tcp_socket(RawIo::UnixTls(Box::new(stream)), lease, None));
         }
-        let (socket, lease) = crate::unix_outbound::connect_outbound_unix_stream(
+        let (socket, lease) = crate::plain_tcp::connect_outbound_unix_stream(
             ctx.platform,
             path,
             buffers,
@@ -625,7 +636,7 @@ pub async fn connect_reality_destination_io(
     target: weneed_routing_core::Destination,
     ctx: RawTransportDialContext<'_>,
 ) -> Result<(RawIo, usize), VlessRawFailure> {
-    let (socket, lease, reservation, locked_member) = crate::raw_native::connect_detour_plain_tcp(
+    let (socket, lease, reservation, locked_member) = crate::plain_tcp::connect_detour_plain_tcp(
         ctx.platform,
         target,
         ctx.deadline,
@@ -640,7 +651,7 @@ pub async fn connect_reality_destination_io(
             socket,
             Some(ctx.deadline),
             &lease,
-            XhttpRequestCancellation::single(ctx.cancel.clone()),
+            PlatformCancellationSet::single(ctx.cancel.clone()),
         )
         .await
         .map_err(|error| reality_failure(error, true))?;
@@ -676,7 +687,7 @@ pub async fn connect_detour_destination_transport_with_ctx(
         .await?;
         return Ok((RawIo::with_tcp_socket(io, lease, reservation), locked_member));
     }
-    let (socket, lease, reservation, locked_member) = crate::raw_native::connect_detour_plain_tcp(
+    let (socket, lease, reservation, locked_member) = crate::plain_tcp::connect_detour_plain_tcp(
         ctx.platform,
         target,
         ctx.deadline,
@@ -721,7 +732,7 @@ pub async fn connect_detour_resolved_target_transport_with_ctx(
         crate::server_resolution::ResolvedServerTarget::Socket { candidates, .. } => {
             let (_, _, he_interleave, _) = ctx.platform.happy_eyeballs_settings();
             let ip_strategy = ctx.platform.outbound_dial().and_then(|c| c.ip_strategy);
-            let ordered = crate::raw_native::order_socket_addrs_rfc8305(
+            let ordered = crate::plain_tcp::order_socket_addrs_rfc8305(
                 candidates,
                 ip_strategy,
                 he_interleave,
@@ -802,305 +813,6 @@ pub async fn connect_detour_resolved_target_transport_with_ctx(
     }
 }
 
-#[cfg(feature = "transport-mkcp")]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MkcpDialSources {
-    pub legacy: Option<IpAddr>,
-    pub native: weneed_config_adapter::DirectDialSources,
-}
-
-#[cfg(feature = "transport-mkcp")]
-impl MkcpDialSources {
-    #[must_use]
-    pub const fn new(
-        legacy: Option<IpAddr>,
-        native: weneed_config_adapter::DirectDialSources,
-    ) -> Self {
-        Self { legacy, native }
-    }
-
-    #[must_use]
-    pub const fn from_single(source: Option<IpAddr>) -> Self {
-        Self {
-            legacy: source,
-            native: weneed_config_adapter::DirectDialSources {
-                ipv4: None,
-                ipv6: None,
-            },
-        }
-    }
-
-    #[must_use]
-    pub fn for_addr(self, server: SocketAddr) -> Option<IpAddr> {
-        self.legacy.or_else(|| self.native.for_address(server.ip()))
-    }
-}
-
-#[cfg(feature = "transport-mkcp")]
-#[derive(Clone, Copy)]
-pub(super) struct MkcpDialParams<'a> {
-    pub(super) platform: &'a PlatformNetwork,
-    pub(super) options: &'a crate::mkcp::Options,
-    pub(super) deadline: Instant,
-    pub(super) cancel: &'a CancellationToken,
-}
-
-#[cfg(feature = "transport-mkcp")]
-pub(super) type PreparedMkcpAttempt = (
-    crate::mkcp::Stream,
-    crate::mkcp::BoxedDriver,
-    crate::PathLease,
-);
-
-#[cfg(feature = "transport-mkcp")]
-pub(super) fn mkcp_ordered_candidates(
-    platform: &PlatformNetwork,
-    candidates: &[SocketAddr],
-) -> Vec<SocketAddr> {
-    let ip_strategy = platform.outbound_dial().and_then(|c| c.ip_strategy);
-    crate::dial_failover::select_failover_socket_addrs_with_strategy(candidates, ip_strategy)
-}
-
-#[cfg(all(feature = "transport-mkcp", feature = "tun-tcp"))]
-pub(super) async fn prepare_mkcp_detour_destination(
-    params: &MkcpDialParams<'_>,
-    detour: &crate::dial_detour::DetourDialer,
-    dest: Destination,
-    scope: Option<crate::ResolverScope>,
-) -> Result<PreparedMkcpAttempt, VlessRawFailure> {
-    if params.cancel.is_cancelled() {
-        return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
-    }
-    if Instant::now() >= params.deadline {
-        return Err(VlessRawFailure::new(Phase::Connect, Kind::Deadline));
-    }
-    let authority = params.platform.network_authority();
-    let candidate = authority
-        .begin_candidate_scoped(scope)
-        .map_err(|error| {
-            VlessRawFailure::new(
-                Phase::Connect,
-                Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
-            )
-        })?;
-    let lease = authority.commit_candidate(candidate).map_err(|error| {
-        VlessRawFailure::new(
-            Phase::Connect,
-            Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
-        )
-    })?;
-    let open = detour
-        .open_udp(dest, params.deadline, params.cancel.clone())
-        .await
-        .map_err(|error| VlessRawFailure::new(Phase::Connect, Kind::Platform(error)))?;
-    let Some(conn) = open.connection else {
-        return Err(VlessRawFailure::io(
-            Phase::Connect,
-            &io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "detour outbound blackholed mKCP UDP",
-            ),
-        ));
-    };
-    authority.publish_candidate(&lease).map_err(|error| {
-        VlessRawFailure::new(
-            Phase::Connect,
-            Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
-        )
-    })?;
-    let (reader, writer) = conn.split();
-    let (io, driver) = crate::mkcp::prepare_dial_detour(
-        reader,
-        writer,
-        authority.clone(),
-        lease.clone(),
-        open.stream,
-        params.options.clone(),
-        params.cancel.clone(),
-    )
-    .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
-    Ok((io, driver, lease))
-}
-
-#[cfg(feature = "transport-mkcp")]
-pub(super) fn prepare_mkcp_direct_candidate(
-    params: &MkcpDialParams<'_>,
-    server: SocketAddr,
-    source: Option<IpAddr>,
-    scope: Option<crate::ResolverScope>,
-) -> Result<PreparedMkcpAttempt, VlessRawFailure> {
-    if params.cancel.is_cancelled() {
-        return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
-    }
-    if Instant::now() >= params.deadline {
-        return Err(VlessRawFailure::new(Phase::Connect, Kind::Deadline));
-    }
-    let (socket, lease, udp_noise, peer_ip) = params
-        .platform
-        .connect_udp_with_lease(
-            PlatformNetworkPurpose::VlessMkcpUdp,
-            server,
-            source,
-            params.deadline,
-            params.cancel,
-            scope,
-        )
-        .map_err(|error| VlessRawFailure::new(Phase::Connect, Kind::Platform(error)))?
-        .into_parts_with_udp_noise();
-    params.options.apply_udp_socket_buffers(&*socket);
-    let udp = crate::mkcp::LeasedUdp {
-        socket,
-        authority: params.platform.network_authority().clone(),
-        lease: lease.clone(),
-        udp_noise,
-        peer_ip,
-    };
-    let (io, driver) = crate::mkcp::prepare_dial(udp, params.options.clone(), params.cancel.clone())
-        .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
-    Ok((io, driver, lease))
-}
-
-#[cfg(all(feature = "transport-mkcp", feature = "tun-tcp"))]
-async fn dial_mkcp_detour_target(
-    params: &MkcpDialParams<'_>,
-    detour: &crate::dial_detour::DetourDialer,
-    target: &crate::server_resolution::ResolvedServerTarget,
-    owner: &crate::mkcp::client::ClientDriverHandle,
-) -> Result<(crate::mkcp::Stream, crate::PathLease), VlessRawFailure> {
-    match target {
-        crate::server_resolution::ResolvedServerTarget::DetourDomain {
-            domain,
-            port,
-            scope,
-        } => {
-            let dest = Destination::new(
-                weneed_routing_core::Network::Udp,
-                Host::Domain(domain.clone()),
-                *port,
-            );
-            let (io, driver, lease) =
-                prepare_mkcp_detour_destination(params, detour, dest, *scope).await?;
-            owner
-                .spawn(driver)
-                .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
-            Ok((io, lease))
-        }
-        crate::server_resolution::ResolvedServerTarget::Socket {
-            candidates, scope, ..
-        } => {
-            let ordered = mkcp_ordered_candidates(params.platform, candidates);
-            if ordered.is_empty() {
-                return Err(VlessRawFailure::new(
-                    Phase::Connect,
-                    Kind::Io(io::ErrorKind::HostUnreachable),
-                ));
-            }
-            let total = ordered.len();
-            let mut last_err = None;
-            for (idx, server) in ordered.into_iter().enumerate() {
-                let dest = Destination::new(
-                    weneed_routing_core::Network::Udp,
-                    Host::Ip(server.ip().to_canonical()),
-                    server.port(),
-                );
-                match prepare_mkcp_detour_destination(params, detour, dest, *scope).await {
-                    Ok((io, driver, lease)) => {
-                        owner
-                            .spawn(driver)
-                            .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
-                        return Ok((io, lease));
-                    }
-                    Err(err) => {
-                        if crate::dial_failover::is_local_unreachable_vless_failure(&err)
-                            && idx + 1 < total
-                        {
-                            last_err = Some(err);
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-            Err(last_err.unwrap_or_else(|| {
-                VlessRawFailure::new(Phase::Connect, Kind::Io(io::ErrorKind::HostUnreachable))
-            }))
-        }
-    }
-}
-
-#[cfg(feature = "transport-mkcp")]
-fn dial_mkcp_direct_target(
-    params: &MkcpDialParams<'_>,
-    target: &crate::server_resolution::ResolvedServerTarget,
-    sources: MkcpDialSources,
-    owner: &crate::mkcp::client::ClientDriverHandle,
-) -> Result<(crate::mkcp::Stream, crate::PathLease), VlessRawFailure> {
-    let crate::server_resolution::ResolvedServerTarget::Socket {
-        candidates, scope, ..
-    } = target
-    else {
-        return Err(VlessRawFailure::new(Phase::Connect, Kind::Internal));
-    };
-    let ordered = mkcp_ordered_candidates(params.platform, candidates);
-    if ordered.is_empty() {
-        return Err(VlessRawFailure::new(
-            Phase::Connect,
-            Kind::Io(io::ErrorKind::HostUnreachable),
-        ));
-    }
-    let total = ordered.len();
-    let mut last_err = None;
-    for (idx, server) in ordered.into_iter().enumerate() {
-        let source = sources.for_addr(server);
-        match prepare_mkcp_direct_candidate(params, server, source, *scope) {
-            Ok((io, driver, lease)) => {
-                owner
-                    .spawn(driver)
-                    .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
-                return Ok((io, lease));
-            }
-            Err(err) => {
-                if crate::dial_failover::is_local_unreachable_vless_failure(&err)
-                    && idx + 1 < total
-                {
-                    last_err = Some(err);
-                    continue;
-                }
-                return Err(err);
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| {
-        VlessRawFailure::new(Phase::Connect, Kind::Io(io::ErrorKind::HostUnreachable))
-    }))
-}
-
-#[cfg(feature = "transport-mkcp")]
-pub(super) async fn dial_mkcp_target_with_sources(
-    platform: &PlatformNetwork,
-    target: &crate::server_resolution::ResolvedServerTarget,
-    sources: MkcpDialSources,
-    options: &crate::mkcp::Options,
-    owner: &crate::mkcp::client::ClientDriverHandle,
-    deadline: Instant,
-    cancel: &CancellationToken,
-) -> Result<(crate::mkcp::Stream, crate::PathLease), VlessRawFailure> {
-    let _owner_stop = owner
-        .check_admissible()
-        .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
-    let params = MkcpDialParams {
-        platform,
-        options,
-        deadline,
-        cancel,
-    };
-    #[cfg(feature = "tun-tcp")]
-    if let Some(detour) = platform.detour_dialer() {
-        return dial_mkcp_detour_target(&params, &detour, target, owner).await;
-    }
-    dial_mkcp_direct_target(&params, target, sources, owner)
-}
-
 pub(super) fn reality_failure(error: RealityClientRuntimeError, tcp_connected: bool) -> VlessRawFailure {
     let phase = if tcp_connected {
         Phase::Authentication
@@ -1136,7 +848,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::net::TcpListener;
-    use crate::platform_network::OutboundDialConfig;
+    use weneed_platform_net::platform_network::OutboundDialConfig;
     use weneed_config_adapter::{RealityClientPlan, RealityPlan, StreamSecurityPlan};
     use weneed_platform_net::{
         AllowAllSocketPolicy, PlatformNetworkCoverage, PlatformNetworkError,
@@ -1188,7 +900,7 @@ mod tests {
             [1, 0, 0],
             provider,
             verifier,
-            crate::deadline::RealityClientDeadlinePolicy::new(
+            weneed_stream_transport::deadline::RealityClientDeadlinePolicy::new(
                 Duration::from_secs(5),
                 Duration::from_secs(2),
                 Duration::from_secs(2),

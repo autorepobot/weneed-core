@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
-use weneed_xhttp::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 
 const WAIT: Duration = Duration::from_secs(8);
 const NAME: &str = "edge.example";
@@ -165,14 +165,12 @@ async fn connect(
     tfo: bool,
 ) -> Result<RawIo, VlessRawFailure> {
     let facts = Arc::new(RawSessionFacts::new());
-    let io = endpoint
-        .connect_tcp_at_candidates(
-            &endpoint.platform,
-            &[(address, None)],
-            None,
-            (Instant::now() + WAIT, &CancellationToken::new()),
+    let io = endpoint.dial
+        .connect_resolved(
+            &crate::server_resolution::ResolvedServerTarget::single_socket(address, None),
+            Instant::now() + WAIT,
+            &CancellationToken::new(),
             &facts,
-            endpoint.tls.as_ref(),
         )
         .await?;
     assert_eq!(io.negotiated_alpn(), Some(alpn));
@@ -233,9 +231,17 @@ async fn run(version: &str, fingerprint: &str, tfo: bool) {
     });
     let mut ep = endpoint(address, version, fingerprint, &ca, tfo);
     let generation = Arc::new(AtomicU64::new(1));
-    ep.tls.as_mut().unwrap().tls_auth_gen = Some(Arc::clone(&generation));
+    let super::physical::Security::Stream(super::StreamSecurity::Tls(tls)) =
+        &mut Arc::make_mut(&mut ep.dial).security
+    else {
+        panic!("expected the TLS dial path");
+    };
+    Arc::make_mut(tls).tls_auth_gen = Some(Arc::clone(&generation));
     let tasks = Arc::new(XhttpTcpTasks::new());
     ep.set_xhttp_tcp_registry(&tasks);
+    let super::transport::Transport::Xhttp(plan) = &ep.transport else {
+        panic!("expected an XHTTP transport");
+    };
     let cancel = CancellationToken::new();
     let mut h1_holder = None;
     for (index, body) in [b"first".as_slice(), b"second", b"third"]
@@ -246,7 +252,9 @@ async fn run(version: &str, fingerprint: &str, tfo: bool) {
             generation.fetch_add(1, Ordering::AcqRel);
         }
         if version == "h1" {
-            let client = ep.xhttp_h1_packet.as_ref().unwrap();
+            let super::xhttp_plan::Upload::Http1(super::xhttp_plan::H1::Packet(client)) = &plan.upload else {
+                panic!("expected an HTTP/1 packet plan");
+            };
             let slot = client.reserve(address, None, true).unwrap();
             let post = client
                 .prepare_upload(
@@ -274,7 +282,9 @@ async fn run(version: &str, fingerprint: &str, tfo: bool) {
                 h1_holder = Some(io);
             }
         } else {
-            let client = ep.xhttp_h2_upload.as_ref().unwrap();
+            let super::xhttp_plan::Upload::Http2 { plan: client, .. } = &plan.upload else {
+                panic!("expected an HTTP/2 plan");
+            };
             let dial = Dial {
                 server: address,
                 scope: None,
@@ -302,13 +312,13 @@ async fn run(version: &str, fingerprint: &str, tfo: bool) {
             assert_eq!(&echo, b"verified-h2");
         }
         assert_eq!(
-            ep.platform.report().connects_completed(),
+            ep.dial.platform.report().connects_completed(),
             if index == 2 { 2 } else { 1 }
         );
     }
     drop(h1_holder);
-    assert_eq!(ep.counters.handshakes.values(), (0, 0));
-    assert_eq!(ep.counters.tls_handshakes.values().0, 0);
+    assert_eq!(ep.dial.counters.handshakes.values(), (0, 0));
+    assert_eq!(ep.dial.counters.tls_handshakes.values().0, 0);
     drop(ep);
     assert!(tasks.shutdown(WAIT).await);
     assert_eq!(tasks.snapshot().started, tasks.snapshot().joined);
@@ -386,7 +396,7 @@ async fn explicit_h2_rejects_missing_or_h1_alpn_and_untrusted_tls_before_http() 
             .err()
             .unwrap();
         assert_eq!(error.kind, Kind::Cancelled);
-        assert_eq!(ep.platform.report().sockets_created(), 0);
+        assert_eq!(ep.dial.platform.report().sockets_created(), 0);
         let error = ep
             .begin(
                 &dest,
@@ -406,7 +416,7 @@ async fn explicit_h2_rejects_missing_or_h1_alpn_and_untrusted_tls_before_http() 
                 "untrusted TLS lost its original error"
             );
         }
-        assert_eq!(ep.platform.report().connects_completed(), 1);
+        assert_eq!(ep.dial.platform.report().connects_completed(), 1);
         drop(ep);
         assert!(tasks.shutdown(WAIT).await);
         assert_eq!(
@@ -482,8 +492,8 @@ async fn a_silent_xhttp_tls_handshake_ends_on_caller_stop_owner_stop_or_the_orig
             .expect("peer close read failed");
         assert_eq!(read, 0);
         assert_eq!(tail, Vec::<u8>::new());
-        assert_eq!(ep.counters.tls_handshakes.values().0, 0);
-        assert_eq!(ep.platform.report().sockets_created(), 1);
+        assert_eq!(ep.dial.counters.tls_handshakes.values().0, 0);
+        assert_eq!(ep.dial.platform.report().sockets_created(), 1);
         drop(ep);
         assert!(tasks.shutdown(WAIT).await);
     }

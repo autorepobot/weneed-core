@@ -5,6 +5,7 @@
 
 pub mod client;
 mod codec;
+pub(crate) mod framed_tls;
 mod session;
 mod socket;
 
@@ -12,7 +13,7 @@ pub use client::MkcpClientSnapshot;
 use codec::Codec;
 pub use codec::{MAX_UDP_DATAGRAM, Packet};
 pub use session::MkcpDriverFailure;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub use session::{dial_detour, prepare_dial_detour};
 pub use session::{BoxedDriver, PacketIo, Stream, accept, dial, is_peer_write_closed, prepare_dial};
 pub use socket::LeasedUdp;

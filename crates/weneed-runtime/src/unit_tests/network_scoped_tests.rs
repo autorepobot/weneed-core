@@ -19,7 +19,7 @@ use crate::reality_client::native_tests::{
 use crate::reality_client::{NativeRealityEstablished, RealityClientConnector};
 use crate::server_resolution::{LegacyWorkerTestHandle, legacy_worker_handles_for_test};
 use crate::ws_resolution::ScopedServerResolver;
-use crate::xhttp_request_cancellation::XhttpRequestCancellation;
+use weneed_platform_net::PlatformCancellationSet;
 use crate::{
     CancellationToken, NetworkAdmissionError, NetworkAuthority, NetworkPath, NetworkSourceSnapshot,
     PathId, PlatformNetwork, PlatformNetworkError, RealityServer, TcpDispatchError,
@@ -197,7 +197,7 @@ async fn exchange(
             None,
             Some(Instant::now() + Duration::from_secs(5)),
             resolved.scope(),
-            XhttpRequestCancellation::single(CancellationToken::new()),
+            PlatformCancellationSet::single(CancellationToken::new()),
             |_| {},
         )
         .await
@@ -677,7 +677,7 @@ async fn silent_reality_handshake_is_woken_by_path_removal_and_stop() {
                     None,
                     Some(Instant::now() + Duration::from_secs(10)),
                     scope,
-                    XhttpRequestCancellation::single(cancellation),
+                    PlatformCancellationSet::single(cancellation),
                     move |_| {
                         if let Some(sender) = connected_tx.lock().unwrap().take() {
                             sender.send(()).unwrap();

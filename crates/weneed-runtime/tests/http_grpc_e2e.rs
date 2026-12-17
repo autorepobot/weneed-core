@@ -11,7 +11,7 @@
 
 #![forbid(unsafe_code)]
 #![cfg(all(
-    feature = "tun-tcp",
+    feature = "udp-relay",
     feature = "transport-legacy-http",
     feature = "transport-grpc"
 ))]

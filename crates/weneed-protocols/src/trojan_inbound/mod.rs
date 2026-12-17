@@ -18,25 +18,11 @@
 
 mod prepare;
 mod carriers;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
+#[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
 mod transports;
 mod wire_session;
 mod udp_mux;
 
-pub use prepare::{TrojanRealitySlot, TrojanInboundSecurity, TrojanInboundCarrier, PreparedTrojanInbound};
-#[cfg(feature = "transport-grpc")]
-pub use prepare::TrojanGrpcConfig;
-#[cfg(feature = "transport-xhttp")]
-pub use prepare::TrojanXhttpSlot;
-pub use carriers::serve_trojan_direct_listener;
-#[cfg(feature = "transport-quic")]
-pub use transports::run_trojan_quic_listener;
-#[cfg(feature = "transport-mkcp")]
-pub use transports::run_trojan_mkcp_listener;
+pub use prepare::PreparedTrojanInbound;
+pub(crate) use carriers::serve_trojan_direct_listener;
 pub use wire_session::AutoFlushIo;

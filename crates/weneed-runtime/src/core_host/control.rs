@@ -108,12 +108,30 @@ impl CoreControl {
         self.shared.log_runtime()
     }
 
+    pub(crate) fn tcp_admission(&self) -> Option<crate::native_socks_frontend::AdmissionHandle> {
+        lock_recover(&self.shared.state)
+            .native_raw_observer.as_ref()
+            .and_then(|observer| observer.admission())
+    }
+
     pub(crate) fn stop_accepting_listeners(&self) {
         self.shared.stop_accepting_listeners();
     }
 
+    pub(crate) fn release_listeners(&self, timeout: std::time::Duration) -> bool {
+        self.shared.listeners.stop(timeout)
+    }
+
+    pub(crate) fn listeners_released(&self) -> bool {
+        self.shared.listeners.released()
+    }
+
     pub(crate) fn skip_shutdown_drain(&self) {
         self.shared.skip_shutdown_drain();
+    }
+
+    pub(crate) fn retire_after_drain(&self, grace: Option<std::time::Duration>) {
+        self.shared.retire_after_drain(grace);
     }
 
     pub(crate) fn has_active_sessions(&self) -> bool {
@@ -273,7 +291,7 @@ impl CoreControl {
     }
 
     /// Shared connection buffer reservations, including retiring transports.
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    #[cfg(feature = "quic")]
     #[must_use]
     pub fn quic_memory_snapshot(&self) -> weneed_platform_net::quic_memory_budget::QuicMemorySnapshot {
         self.shared.resource_budgets.quic_memory.snapshot()
@@ -295,6 +313,10 @@ impl CoreControl {
     #[must_use]
     pub fn api_listener_addrs(&self) -> Box<[SocketAddr]> {
         self.shared.api_addrs()
+    }
+
+    pub(crate) fn rule_updates(&self) -> Option<crate::rule_set_manager::UpdateLease> {
+        self.shared.rule_updates()
     }
 
     pub(crate) fn api_handoff_handle(&self) -> Option<crate::api_runtime::ApiHandoffHandle> {

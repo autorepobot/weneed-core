@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Platform network policy, socket descriptor, error, coverage, and telemetry types.
+//! Platform network socket descriptors, errors and telemetry.
 
 use std::fmt;
 use std::error::Error;
@@ -15,12 +15,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use socket2::{Domain, Socket};
 
+use super::PlatformNetworkPurpose;
+
 #[cfg(any(
-    feature = "tun-tcp",
+    feature = "udp-relay",
     feature = "transport-httpupgrade",
     feature = "transport-legacy-http",
     feature = "transport-mkcp",
-    feature = "transport-quic",
+    feature = "quic",
     feature = "transport-xhttp"
 ))]
 pub(super) enum ConnectedUdpPurpose {
@@ -28,84 +30,12 @@ pub(super) enum ConnectedUdpPurpose {
         feature = "transport-httpupgrade",
         feature = "transport-legacy-http",
         feature = "transport-mkcp",
-        feature = "transport-quic",
+        feature = "quic",
         feature = "transport-xhttp"
     ))]
     ServerApplication,
-    #[cfg(any(feature = "tun-tcp", feature = "transport-mkcp", feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    #[cfg(any(feature = "udp-relay", feature = "transport-mkcp", feature = "quic"))]
     Client(PlatformNetworkPurpose),
-}
-
-/// Physical outbound purpose used for policy coverage and audit accounting.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum PlatformNetworkPurpose {
-    /// Direct/Freedom target TCP.
-    FreedomTcp,
-    /// Application UDP, independently covered and audited from DNS UDP.
-    FreedomUdp,
-    /// VLESS mKCP carrier UDP, independently covered from application UDP.
-    #[cfg(feature = "transport-mkcp")]
-    VlessMkcpUdp,
-    /// VLESS QUIC carrier UDP, with a separate protection purpose.
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    VlessQuicUdp,
-    /// Reality physical TCP.
-    RealityTcp,
-    /// Explicit VLESS raw physical TCP (without Reality).
-    #[cfg(feature = "experimental-vless-raw-async")]
-    VlessRawTcp,
-    /// `AnyTLS` physical TCP, independently covered from VLESS raw TCP.
-    #[cfg(feature = "transport-anytls")]
-    AnyTlsTcp,
-    /// `Hysteria 2` carrier UDP, independently covered from VLESS QUIC/DNS UDP.
-    #[cfg(feature = "transport-hysteria2")]
-    Hysteria2Udp,
-    /// `TUIC v5` carrier UDP, independently covered from Hysteria 2 / VLESS QUIC / DNS UDP.
-    #[cfg(feature = "transport-tuic")]
-    TuicUdp,
-    /// Trojan raw physical TCP carrying ordinary TLS for both TCP and UDP sessions.
-    #[cfg(feature = "experimental-vless-raw-async")]
-    TrojanRawTcp,
-    /// Explicit `VMess` native raw physical TCP.
-    #[cfg(feature = "experimental-vless-raw-async")]
-    VmessRawTcp,
-    /// Shadowsocks native raw physical TCP.
-    #[cfg(feature = "experimental-vless-raw-async")]
-    ShadowsocksRawTcp,
-    /// Classic DNS UDP.
-    DnsClassicUdp,
-    /// Classic or configured DNS TCP.
-    DnsTcp,
-    /// DNS-over-HTTPS physical TCP.
-    DohTcp,
-    /// DNS over QUIC uses its own protected UDP socket.
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    DnsQuicUdp,
-}
-
-impl PlatformNetworkPurpose {
-    pub(super) const fn socket_kind(self) -> PlatformSocketKind {
-        match self {
-            Self::DnsClassicUdp | Self::FreedomUdp => PlatformSocketKind::Udp,
-            #[cfg(feature = "transport-mkcp")]
-            Self::VlessMkcpUdp => PlatformSocketKind::Udp,
-            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-            Self::VlessQuicUdp | Self::DnsQuicUdp => PlatformSocketKind::Udp,
-            #[cfg(feature = "transport-hysteria2")]
-            Self::Hysteria2Udp => PlatformSocketKind::Udp,
-            #[cfg(feature = "transport-tuic")]
-            Self::TuicUdp => PlatformSocketKind::Udp,
-            #[cfg(feature = "experimental-vless-raw-async")]
-            Self::VlessRawTcp | Self::TrojanRawTcp | Self::VmessRawTcp | Self::ShadowsocksRawTcp => {
-                PlatformSocketKind::Tcp
-            }
-            #[cfg(feature = "transport-anytls")]
-            Self::AnyTlsTcp => PlatformSocketKind::Tcp,
-            Self::FreedomTcp | Self::RealityTcp | Self::DnsTcp | Self::DohTcp => {
-                PlatformSocketKind::Tcp
-            }
-        }
-    }
 }
 
 /// Transport kind visible to an injected protection policy.
@@ -302,133 +232,6 @@ impl PlatformSocketPolicy for AllowAllSocketPolicy {
         _socket: PlatformSocketRef<'_>,
     ) -> Result<(), PlatformPolicyError> {
         Ok(())
-    }
-}
-
-/// Immutable set of outbound purposes covered by one policy.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct PlatformNetworkCoverage {
-    bits: u32,
-}
-
-impl PlatformNetworkCoverage {
-    const FREEDOM_TCP: u32 = 1 << 0;
-    const REALITY_TCP: u32 = 1 << 1;
-    const DNS_CLASSIC_UDP: u32 = 1 << 2;
-    const DNS_TCP: u32 = 1 << 3;
-    const DOH_TCP: u32 = 1 << 4;
-    #[cfg(feature = "experimental-vless-raw-async")]
-    const RAW_TCP: u32 = 1 << 5;
-    #[cfg(not(feature = "experimental-vless-raw-async"))]
-    const RAW_TCP: u32 = 0;
-    const FREEDOM_UDP: u32 = 1 << 6;
-    #[cfg(feature = "transport-anytls")]
-    const ANYTLS_TCP: u32 = 1 << 7;
-    #[cfg(not(feature = "transport-anytls"))]
-    const ANYTLS_TCP: u32 = 0;
-    #[cfg(feature = "experimental-vless-raw-async")]
-    const TROJAN_RAW_TCP: u32 = 1 << 8;
-    #[cfg(not(feature = "experimental-vless-raw-async"))]
-    const TROJAN_RAW_TCP: u32 = 0;
-    #[cfg(feature = "experimental-vless-raw-async")]
-    const VMESS_RAW_TCP: u32 = 1 << 9;
-    #[cfg(not(feature = "experimental-vless-raw-async"))]
-    const VMESS_RAW_TCP: u32 = 0;
-    #[cfg(feature = "experimental-vless-raw-async")]
-    const SHADOWSOCKS_RAW_TCP: u32 = 1 << 14;
-    #[cfg(not(feature = "experimental-vless-raw-async"))]
-    const SHADOWSOCKS_RAW_TCP: u32 = 0;
-    #[cfg(feature = "transport-mkcp")]
-    const MKCP_UDP: u32 = 1 << 10;
-    #[cfg(not(feature = "transport-mkcp"))]
-    const MKCP_UDP: u32 = 0;
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    const QUIC_UDP: u32 = 1 << 11;
-    #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
-    const QUIC_UDP: u32 = 0;
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    const DNS_QUIC_UDP: u32 = 1 << 12;
-    #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
-    const DNS_QUIC_UDP: u32 = 0;
-    #[cfg(feature = "transport-hysteria2")]
-    const HYSTERIA2_UDP: u32 = 1 << 13;
-    #[cfg(not(feature = "transport-hysteria2"))]
-    const HYSTERIA2_UDP: u32 = 0;
-    #[cfg(feature = "transport-tuic")]
-    const TUIC_UDP: u32 = 1 << 15;
-    #[cfg(not(feature = "transport-tuic"))]
-    const TUIC_UDP: u32 = 0;
-    const ALL: u32 = Self::FREEDOM_TCP
-        | Self::REALITY_TCP
-        | Self::DNS_CLASSIC_UDP
-        | Self::DNS_TCP
-        | Self::DOH_TCP
-        | Self::RAW_TCP
-        | Self::FREEDOM_UDP
-        | Self::ANYTLS_TCP
-        | Self::TROJAN_RAW_TCP
-        | Self::VMESS_RAW_TCP
-        | Self::SHADOWSOCKS_RAW_TCP
-        | Self::MKCP_UDP
-        | Self::QUIC_UDP
-        | Self::DNS_QUIC_UDP
-        | Self::HYSTERIA2_UDP
-        | Self::TUIC_UDP;
-
-    /// Empty coverage.
-    #[must_use]
-    pub const fn none() -> Self {
-        Self { bits: 0 }
-    }
-
-    /// Coverage for every core physical socket purpose.
-    #[must_use]
-    pub const fn all() -> Self {
-        Self { bits: Self::ALL }
-    }
-
-    /// Return a copy additionally covering `purpose`.
-    #[must_use]
-    pub const fn with(mut self, purpose: PlatformNetworkPurpose) -> Self {
-        self.bits |= purpose_bit(purpose);
-        self
-    }
-
-    /// Test one exact purpose.
-    #[must_use]
-    pub const fn supports(self, purpose: PlatformNetworkPurpose) -> bool {
-        self.bits & purpose_bit(purpose) != 0
-    }
-}
-
-const fn purpose_bit(purpose: PlatformNetworkPurpose) -> u32 {
-    match purpose {
-        PlatformNetworkPurpose::FreedomTcp => PlatformNetworkCoverage::FREEDOM_TCP,
-        PlatformNetworkPurpose::FreedomUdp => PlatformNetworkCoverage::FREEDOM_UDP,
-        #[cfg(feature = "transport-mkcp")]
-        PlatformNetworkPurpose::VlessMkcpUdp => PlatformNetworkCoverage::MKCP_UDP,
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-        PlatformNetworkPurpose::VlessQuicUdp => PlatformNetworkCoverage::QUIC_UDP,
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-        PlatformNetworkPurpose::DnsQuicUdp => PlatformNetworkCoverage::DNS_QUIC_UDP,
-        #[cfg(feature = "transport-hysteria2")]
-        PlatformNetworkPurpose::Hysteria2Udp => PlatformNetworkCoverage::HYSTERIA2_UDP,
-        #[cfg(feature = "transport-tuic")]
-        PlatformNetworkPurpose::TuicUdp => PlatformNetworkCoverage::TUIC_UDP,
-        PlatformNetworkPurpose::RealityTcp => PlatformNetworkCoverage::REALITY_TCP,
-        PlatformNetworkPurpose::DnsClassicUdp => PlatformNetworkCoverage::DNS_CLASSIC_UDP,
-        PlatformNetworkPurpose::DnsTcp => PlatformNetworkCoverage::DNS_TCP,
-        PlatformNetworkPurpose::DohTcp => PlatformNetworkCoverage::DOH_TCP,
-        #[cfg(feature = "experimental-vless-raw-async")]
-        PlatformNetworkPurpose::VlessRawTcp => PlatformNetworkCoverage::RAW_TCP,
-        #[cfg(feature = "transport-anytls")]
-        PlatformNetworkPurpose::AnyTlsTcp => PlatformNetworkCoverage::ANYTLS_TCP,
-        #[cfg(feature = "experimental-vless-raw-async")]
-        PlatformNetworkPurpose::TrojanRawTcp => PlatformNetworkCoverage::TROJAN_RAW_TCP,
-        #[cfg(feature = "experimental-vless-raw-async")]
-        PlatformNetworkPurpose::VmessRawTcp => PlatformNetworkCoverage::VMESS_RAW_TCP,
-        #[cfg(feature = "experimental-vless-raw-async")]
-        PlatformNetworkPurpose::ShadowsocksRawTcp => PlatformNetworkCoverage::SHADOWSOCKS_RAW_TCP,
     }
 }
 

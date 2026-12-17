@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use weneed_reality_server_flight::CancellationToken;
 
-use crate::connection_budget::ConnectionPermit;
+use weneed_platform_net::connection_budget::ConnectionPermit;
 use crate::server_resolution::ResolvedServerTarget;
 use crate::vless_raw_native::PhysicalServer;
 use crate::vless_raw_state::{
@@ -130,7 +130,7 @@ pub async fn resolve_server(
 #[must_use]
 pub fn effective_connect_deadline(platform: &PlatformNetwork, deadline: Instant) -> Instant {
     match platform.connect_timeout() {
-        Some(timeout) => crate::deadline::constrain_deadline(deadline, Instant::now(), timeout),
+        Some(timeout) => weneed_stream_transport::deadline::constrain_deadline(deadline, Instant::now(), timeout),
         None => deadline,
     }
 }

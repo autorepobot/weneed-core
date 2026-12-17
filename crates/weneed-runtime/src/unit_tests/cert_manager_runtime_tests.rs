@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{self, SHA1_FOR_LEGACY_USE_ONLY};
@@ -262,7 +262,7 @@ fn dns01_timeout_zero_default_resolvers_and_detour() {
             &platform,
             None,
             None,
-            &Arc::new(OnceLock::new()),
+            &mut weneed_routing_core::DetourGroups::default(),
         )
         .unwrap();
         let transport = Arc::new(RuntimeCertUrlTransport::new(

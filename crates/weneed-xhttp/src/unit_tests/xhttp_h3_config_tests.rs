@@ -148,7 +148,7 @@ fn native_h3_transport_config_fallback_writes_effective_quic_windows() {
     );
     assert_eq!(
         cost,
-        crate::quic_shared::QuicMemoryBudget::connection_cost(1_024_000, 768_000)
+        weneed_quic_transport::QuicMemoryBudget::connection_cost(1_024_000, 768_000)
     );
     let debug = format!("{transport:?}");
     assert!(
@@ -180,7 +180,7 @@ fn native_h3_transport_config_fallback_writes_effective_quic_windows() {
     );
     assert_eq!(
         default_cost,
-        crate::quic_shared::QuicMemoryBudget::connection_cost(20_971_520, 10_485_760)
+        weneed_quic_transport::QuicMemoryBudget::connection_cost(20_971_520, 10_485_760)
     );
     let default_debug = format!("{default_transport:?}");
     assert!(default_debug.contains("send_window: 10485760"), "{default_debug}");

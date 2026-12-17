@@ -11,12 +11,12 @@ use weneed_routing_core::{DomainName, FirstAddress, ResolveQuery};
 
 use super::network_evolution::{network_pool, network_snapshot};
 use super::*;
-use crate::reality_client::native_tests::{
+use weneed_stream_transport::reality_client::native_tests::{
     ORDINARY_ROOT, Peer, connector, deadlines, listener, observation_peer, reality_plan,
 };
-use crate::reality_client::{NativeRealityEstablished, RealityClientConnector};
+use weneed_stream_transport::reality_client::{NativeRealityEstablished, RealityClientConnector};
 use crate::ws_resolution::ScopedServerResolver;
-use crate::xhttp_request_cancellation::XhttpRequestCancellation;
+use weneed_platform_net::PlatformCancellationSet;
 use crate::{
     NetworkAdmissionError, NetworkAuthority, PathId, PathLease, PlatformNetwork, RealityServer,
     PlatformNetworkPurpose,
@@ -163,7 +163,7 @@ async fn reality_connect(
             None,
             Some(Instant::now() + BOUND),
             resolved.scope(),
-            XhttpRequestCancellation::single(CancellationToken::new()),
+            PlatformCancellationSet::single(CancellationToken::new()),
             |_| {},
         )
         .await
@@ -351,7 +351,7 @@ async fn reality_handshake_completion_cannot_publish_an_old_view() {
                 None,
                 Some(Instant::now() + Duration::from_secs(5)),
                 resolved.scope(),
-                XhttpRequestCancellation::single(CancellationToken::new()),
+                PlatformCancellationSet::single(CancellationToken::new()),
                 |_| {},
             )
             .await

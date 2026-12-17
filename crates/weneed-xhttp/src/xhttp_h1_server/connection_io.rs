@@ -19,7 +19,7 @@ pub(super) struct H1ServerReadContext<'a> {
     pub(super) forced: &'a CancellationToken,
     pub(super) policy: H1ServerPolicy,
     pub(super) peer: Option<SocketAddr>,
-    pub(super) endpoint: Option<&'a crate::proxy_protocol::InboundEndpointContext>,
+    pub(super) endpoint: Option<&'a weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     pub(super) bytes_read: &'a mut u64,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) diagnostic: Option<&'a mut ConnectionDiagnosticGuard>,

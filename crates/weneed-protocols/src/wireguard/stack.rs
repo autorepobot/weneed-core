@@ -649,12 +649,18 @@ impl WgVirtualStack {
     }
 
     pub async fn stop(mut self) {
-        let _ = self.stop_tx.send(true);
+        let mut shutdown = super::shutdown::Shutdown::new(std::time::Duration::MAX);
+        self.drain(&mut shutdown).await;
+        if !shutdown.clean() {
+            eprintln!("WireGuard stack worker failed during stop");
+        }
+    }
+
+    pub(super) async fn drain(&mut self, shutdown: &mut super::shutdown::Shutdown) {
+        self.stop_tx.send_replace(true);
         self.handle.cmd_notify.notify_waiters();
         self.handle.ingress_notify.notify_waiters();
-        if let Some(t) = self.task.take() {
-            let _ = t.await;
-        }
+        shutdown.join(&mut self.task).await;
     }
 }
 

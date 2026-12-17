@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,9 +39,11 @@ pub(super) mod remote;
 mod singbox;
 #[path = "rules_srs.rs"]
 mod srs;
-
-
+mod local;
 mod matchers;
+pub(super) mod source_path;
+
+use local::{LoadedLocalRules, LocalRuleFiles, LocalRuleSet};
 
 pub(super) use domain_skip::{SkippedDomains, external_hostname, is_skippable_domain_syntax};
 #[cfg(test)]
@@ -62,7 +62,7 @@ use weneed_routing_core::DomainName;
 use self::remote::{
     NativeLocalReloadPlan, NativeRemoteDeclarationPlan, NativeRemoteGroupPlan,
     NativeRuleRuntimePlan, NativeRuleSetFormatPlan, ParsedRuleSetPayload, ParsedRemoteTemplate,
-    StagedRemoteEntry, append_fetch_identity, resolve_rule_path,
+    StagedRemoteEntry, append_fetch_identity,
 };
 
 #[derive(Clone, Copy)]
@@ -95,6 +95,8 @@ struct SafetyRefRecord {
 struct StagedLocalReload {
     tag: Box<str>,
     path: PathBuf,
+    initial_sha256: [u8; 32],
+    auto_reload: bool,
     format: NativeRuleSetFormatPlan,
     live: Arc<LiveRuleSet>,
     safety_consumers: Vec<Arc<LiveIpSet>>,
@@ -284,6 +286,8 @@ pub(super) struct RuleSets {
     materialized_ips: HashMap<String, Arc<IpSet>>,
     source_without_ip: Vec<String>,
     dns_pure_ip_refs: Vec<String>,
+    inline_tags: Vec<Box<str>>,
+    fixed_local_tags: Vec<Box<str>>,
     local_reloads: Vec<StagedLocalReload>,
     remote_entries: Vec<StagedRemoteEntry>,
     safety_refs: Vec<SafetyRefRecord>,
@@ -557,12 +561,14 @@ impl RuleSets {
         certificates: &mut Certificates<'_>,
         state: Option<&NativeStatePlan>,
         default_user_agent: &str,
+        management: &super::api::PendingApi,
         warnings: &mut Vec<ConfigWarning>,
     ) -> Result<Self, ConfigError> {
         let mut result = Self {
             config_dir: directory.map(Path::to_path_buf),
             ..Self::default()
         };
+        let allow_manual = management.can_refresh_rule_sets();
         let mut files = LocalRuleFiles::default();
         for (index, value) in values.into_iter().enumerate() {
             let path = format!("$.ruleSets[{index}]");
@@ -617,23 +623,29 @@ impl RuleSets {
             object.finish()?;
             for (tag, tag_path) in tags {
                 let entry = match &source {
-                    RuleSource::Inline(condition) => RuleEntry {
-                        tag_path,
-                        condition: Arc::clone(condition),
-                        kind: RuleEntryKind::Static,
-                        domain_only: !condition.has_ip_predicate(),
-                    },
+                    RuleSource::Inline(condition) => {
+                        if management.is_enabled() {
+                            result.inline_tags.push(tag.as_str().into());
+                        }
+                        RuleEntry {
+                            tag_path,
+                            condition: Arc::clone(condition),
+                            kind: RuleEntryKind::Static,
+                            domain_only: !condition.has_ip_predicate(),
+                        }
+                    }
                     RuleSource::Local(local) => {
-                        let (path, format_plan, parsed) =
-                            local.read(directory, &tag, warnings, &mut files)?;
-                        let domain_only = local.format.is_domain_only(&parsed.condition);
+                        let LoadedLocalRules {
+                            path, format, payload: parsed, initial_sha256, auto_reload,
+                        } = local.read(directory, &tag, allow_manual, warnings, &mut files)?;
+                        let domain_only = format.format.is_domain_only(&parsed.condition);
                         if parsed.is_empty {
                             warnings.push(ConfigWarning {
                                 path: tag_path.clone(),
                                 message: "local rule set is empty".into(),
                             });
                         }
-                        if local.auto_reload {
+                        if let Some(initial_sha256) = initial_sha256 {
                             let live = Arc::new(LiveRuleSet::new_loaded(
                                 tag.as_str(),
                                 Arc::clone(&parsed.condition),
@@ -643,7 +655,9 @@ impl RuleSets {
                             result.local_reloads.push(StagedLocalReload {
                                 tag: tag.as_str().into(),
                                 path,
-                                format: format_plan,
+                                initial_sha256,
+                                auto_reload,
+                                format,
                                 live,
                                 safety_consumers: Vec::new(),
                             });
@@ -654,6 +668,9 @@ impl RuleSets {
                                 domain_only,
                             }
                         } else {
+                            if management.is_enabled() {
+                                result.fixed_local_tags.push(tag.as_str().into());
+                            }
                             RuleEntry {
                                 tag_path,
                                 condition: parsed.condition,
@@ -821,7 +838,11 @@ impl RuleSets {
         dns_references.validate_final_self_loops()?;
         self.warn_unused(warnings);
 
-        if self.local_reloads.is_empty() && self.remote_entries.is_empty() {
+        if self.local_reloads.is_empty()
+            && self.remote_entries.is_empty()
+            && self.inline_tags.is_empty()
+            && self.fixed_local_tags.is_empty()
+        {
             return Ok(None);
         }
 
@@ -831,6 +852,8 @@ impl RuleSets {
             .map(|local| NativeLocalReloadPlan {
                 tag: local.tag,
                 path: local.path,
+                initial_sha256: local.initial_sha256,
+                auto_reload: local.auto_reload,
                 format: local.format,
                 live: local.live,
                 safety_consumers: local.safety_consumers.into_boxed_slice(),
@@ -935,6 +958,8 @@ impl RuleSets {
 
         Ok(Some(NativeRuleRuntimePlan {
             state,
+            inline_tags: self.inline_tags.into_boxed_slice(),
+            fixed_local_tags: self.fixed_local_tags.into_boxed_slice(),
             local_reloads,
             remote_groups: remote_groups.into_boxed_slice(),
             shared_route_env: Arc::clone(&self.shared_route_env),
@@ -1274,21 +1299,6 @@ impl RulePayloadFormat {
     }
 }
 
-#[derive(Default)]
-struct LocalRuleFiles {
-    bytes: HashMap<PathBuf, Arc<[u8]>>,
-    mmdb: HashMap<PathBuf, Arc<MmdbDatabase>>,
-}
-
-struct LocalRuleSet {
-    source: String,
-    path: String,
-    max_size: u64,
-    format: RulePayloadFormat,
-    template: bool,
-    auto_reload: bool,
-}
-
 fn parse_max_size(object: &mut JsonObject, size_path: &str) -> Result<u64, ConfigError> {
     let max_size = object
         .take_exact("maxSizeBytes")
@@ -1299,155 +1309,6 @@ fn parse_max_size(object: &mut JsonObject, size_path: &str) -> Result<u64, Confi
         return Err(invalid(size_path, "rule set byte limit must be positive"));
     }
     Ok(max_size)
-}
-
-impl LocalRuleSet {
-    fn parse(mut object: JsonObject, template: bool) -> Result<Self, ConfigError> {
-        let path = object.field_path("path");
-        let source = required_string(&mut object, "path")?;
-        let format = RulePayloadFormat::parse(&mut object)?;
-        let select_template = matches!(
-            &format,
-            RulePayloadFormat::Geodata { select, .. } | RulePayloadFormat::Mmdb { select, .. }
-                if select.contains("{tag}")
-        );
-        if template && !source.contains("{tag}") && !select_template {
-            return Err(invalid(
-                &path,
-                "the local file path or geodata selector must include {tag}",
-            ));
-        }
-        let size_path = object.field_path("maxSizeBytes");
-        let max_size = parse_max_size(&mut object, &size_path)?;
-        let auto_reload = optional_bool(&mut object, "autoReload")?.unwrap_or(false);
-        object.finish()?;
-        Ok(Self {
-            source,
-            path,
-            max_size,
-            format,
-            template,
-            auto_reload,
-        })
-    }
-
-    fn read(
-        &self,
-        directory: Option<&Path>,
-        tag: &str,
-        warnings: &mut Vec<ConfigWarning>,
-        files: &mut LocalRuleFiles,
-    ) -> Result<(PathBuf, NativeRuleSetFormatPlan, ParsedRuleSetPayload), ConfigError> {
-        let source = if self.template {
-            self.source.replace("{tag}", tag)
-        } else {
-            self.source.clone()
-        };
-        let resolved = resolve_rule_path(&source, &self.path, directory)?;
-        let path = resolved
-            .canonicalize()
-            .map_err(|_| invalid(&self.path, "cannot inspect local rule set file"))?;
-        let format_expanded = self.format.expand(tag, self.template);
-        let format_plan = NativeRuleSetFormatPlan {
-            tag: tag.into(),
-            path_hint: self.path.clone().into(),
-            max_size_bytes: self.max_size,
-            format: format_expanded.clone(),
-        };
-        if let RulePayloadFormat::Mmdb {
-            select,
-            select_path,
-        } = &format_expanded
-        {
-            let database = if let Some(database) = files.mmdb.get(&path) {
-                if database.byte_len() > self.max_size {
-                    return Err(invalid(&self.path, "MMDB exceeds its byte limit"));
-                }
-                Arc::clone(database)
-            } else {
-                let metadata = std::fs::metadata(&path)
-                    .map_err(|_| invalid(&self.path, "cannot inspect local rule set file"))?;
-                if !metadata.is_file() || metadata.len() == 0 || metadata.len() > self.max_size {
-                    return Err(invalid(
-                        &self.path,
-                        if metadata.is_file() && metadata.len() == 0 {
-                            "rule set file is empty"
-                        } else {
-                            "local rule set must be a regular file within its byte limit"
-                        },
-                    ));
-                }
-                let file =
-                    File::open(&path).map_err(|_| invalid(&self.path, "cannot open MMDB file"))?;
-                let database = Arc::new(
-                    MmdbDatabase::from_file(file, self.max_size)
-                        .map_err(|error| invalid(&self.path, error))?,
-                );
-                files.mmdb.insert(path.clone(), Arc::clone(&database));
-                database
-            };
-            let selection = MmdbSelection::new(Arc::clone(&database), select)
-                .map_err(|error| invalid(select_path, error))?;
-            let payload = ParsedRuleSetPayload {
-                condition: Arc::new(Condition::Mmdb(Arc::new(selection))),
-                is_empty: false,
-                warnings: Vec::new(),
-                mmdb: Some(database),
-            };
-            return Ok((path, format_plan, payload));
-        }
-        let bytes = self.read_bytes(&path, &mut files.bytes)?;
-        let (parsed, cfg_err) =
-            parse_payload_inner(tag, &self.path, &format_expanded, self.max_size, &bytes, None);
-        if let Some(err) = cfg_err {
-            return Err(err);
-        }
-        let payload = parsed.map_err(|msg| {
-            // Unreachable when ConfigError branch ran; safeguard.
-            ConfigError::new(&self.path, ConfigErrorKind::UnsupportedField { field: msg })
-        })?;
-        for w in &payload.warnings {
-            warnings.push(ConfigWarning {
-                path: self.path.clone(),
-                message: w.clone().into(),
-            });
-        }
-        Ok((path, format_plan, payload))
-    }
-
-    fn read_bytes(
-        &self,
-        path: &Path,
-        files: &mut HashMap<PathBuf, Arc<[u8]>>,
-    ) -> Result<Arc<[u8]>, ConfigError> {
-        if let Some(bytes) = files.get(path) {
-            if bytes.len() as u64 > self.max_size {
-                return Err(invalid(&self.path, "local rule set exceeds its byte limit"));
-            }
-            return Ok(Arc::clone(bytes));
-        }
-        let metadata = std::fs::metadata(path)
-            .map_err(|_| invalid(&self.path, "cannot inspect local rule set file"))?;
-        if !metadata.is_file() || metadata.len() > self.max_size {
-            return Err(invalid(
-                &self.path,
-                "local rule set must be a regular file within its byte limit",
-            ));
-        }
-        let mut bytes = Vec::new();
-        File::open(path)
-            .and_then(|file| {
-                file.take(self.max_size.saturating_add(1))
-                    .read_to_end(&mut bytes)
-            })
-            .map_err(|_| invalid(&self.path, "cannot read local rule set file"))?;
-        if bytes.len() as u64 > self.max_size {
-            return Err(invalid(&self.path, "local rule set exceeds its byte limit"));
-        }
-        let bytes: Arc<[u8]> = bytes.into();
-        files.insert(path.to_owned(), Arc::clone(&bytes));
-        Ok(bytes)
-    }
 }
 
 pub(super) fn parse_payload_bytes(

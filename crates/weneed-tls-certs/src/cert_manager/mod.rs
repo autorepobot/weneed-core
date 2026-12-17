@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
@@ -25,7 +26,7 @@ use weneed_platform_net::log_runtime::LogRuntime;
 use weneed_platform_net::platform_network::PlatformNetwork;
 use weneed_reality_server_flight::CancellationToken;
 
-use crate::accept_stop::AcceptStopSignal;
+use weneed_platform_net::accept_stop::AcceptStopSignal;
 use crate::cert_crypto::ManagedSigningKey;
 use crate::cert_http::{CertHttpClient, CertHttpTrust};
 use crate::live_reload::{CertProviderBackend, LiveReloadRegistry, LiveServerCertResolver};
@@ -62,8 +63,6 @@ use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use std::net::{IpAddr, Ipv4Addr};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(test)]
-use std::time::{Duration, Instant};
 #[cfg(test)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(test)]
@@ -114,7 +113,7 @@ pub struct PreparedCertificateManager {
     cf_entries: Vec<PreparedCfMeta>,
     acme_entries: Vec<PreparedAcmeMeta>,
     url_transport: Option<Arc<dyn CertUrlTransport>>,
-    runtime_state: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    detour_groups: weneed_routing_core::DetourGroups,
     platform: Option<PlatformNetwork>,
     live_reload: Arc<LiveReloadRegistry>,
     user_agent: Box<str>,
@@ -213,7 +212,7 @@ impl PreparedCertificateManager {
             cf_entries,
             acme_entries,
             url_transport: None,
-            runtime_state: None,
+            detour_groups: weneed_routing_core::DetourGroups::default(),
             platform: None,
             live_reload: Arc::clone(live_reload),
             user_agent: config.user_agent().into(),
@@ -241,16 +240,22 @@ impl PreparedCertificateManager {
         &mut self,
         platform: PlatformNetwork,
         url_transport: Arc<dyn CertUrlTransport>,
-        runtime_state: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        detour_groups: weneed_routing_core::DetourGroups,
     ) {
         self.platform = Some(platform);
         self.url_transport = Some(url_transport);
-        self.runtime_state = runtime_state;
+        self.detour_groups = detour_groups;
     }
 
-    #[must_use]
-    pub fn runtime_state(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
-        self.runtime_state.as_ref()
+    /// Supply the live selector before the certificate workers can issue requests.
+    ///
+    /// # Errors
+    /// A group detour must be bound to exactly one instance.
+    pub fn bind_detour_groups(
+        &self,
+        selector: Option<Arc<dyn weneed_routing_core::DetourSelector>>,
+    ) -> Result<(), weneed_routing_core::DetourGroupError> {
+        self.detour_groups.bind(selector)
     }
 
     #[must_use]
@@ -271,6 +276,9 @@ impl PreparedCertificateManager {
         log_runtime: Option<Arc<LogRuntime>>,
         parent_cancel: CancellationToken,
     ) -> Result<CertificateRuntimeManager, String> {
+        if !self.detour_groups.is_ready() {
+            return Err("certificate provider detour group is unbound".to_owned());
+        }
         let inline_ocsp = self.live_reload.inline_ocsp_resolvers();
         if self.static_entries.is_empty()
             && self.cf_entries.is_empty()
@@ -311,8 +319,9 @@ impl PreparedCertificateManager {
                     .enable_all()
                     .build()
                 else {
-                    return;
+                    return false;
                 };
+                let transport = self.url_transport.clone();
                 rt.block_on(async move {
                     let cancel_link = tokio::spawn(async move {
                         tokio::select! {
@@ -320,7 +329,7 @@ impl PreparedCertificateManager {
                             () = link_stop.cancelled() => {}
                         }
                     });
-                    Box::pin(run_certificate_manager_loop(
+                    let workers_clean = Box::pin(run_certificate_manager_loop(
                         self,
                         PreparedChallengeListeners {
                             std_http01,
@@ -334,8 +343,13 @@ impl PreparedCertificateManager {
                     ))
                     .await;
                     cancel_link.abort();
-                    let _ = cancel_link.await;
-                });
+                    let link_clean = cancel_link.await.map_or_else(|error| error.is_cancelled(), |()| true);
+                    let transport_clean = match transport {
+                        Some(transport) => transport.shutdown(Instant::now() + Duration::from_secs(5)).await,
+                        None => true,
+                    };
+                    workers_clean && link_clean && transport_clean
+                })
             })
             .map_err(|e| format!("failed spawning certificate manager thread: {e}"))?;
 
@@ -530,7 +544,7 @@ fn build_alpn01_fallback_config() -> Result<Arc<ServerConfig>, String> {
 pub struct CertificateRuntimeManager {
     stop: CancellationToken,
     accept_stop: AcceptStopSignal,
-    join: Option<JoinHandle<()>>,
+    join: Option<JoinHandle<bool>>,
     bound_challenge_addrs: Box<[SocketAddr]>,
 }
 
@@ -544,27 +558,27 @@ impl CertificateRuntimeManager {
         self.stop.cancel();
     }
 
-    pub fn stop_accepting_handle(&self) -> impl Fn() + Send + Sync + 'static {
-        let signal = self.accept_stop.clone();
-        let stop = self.stop.clone();
-        move || {
-            signal.trigger_and_wait(|| stop.is_cancelled());
-        }
+    #[must_use]
+    pub fn accept_stop_signal(&self) -> AcceptStopSignal {
+        self.accept_stop.clone()
     }
 
-    pub fn finish(mut self) {
-        self.stop.cancel();
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+    /// Stops certificate work and reports whether the worker joined normally.
+    #[must_use]
+    pub fn finish(mut self) -> bool {
+        self.join()
+    }
+
+    fn join(&mut self) -> bool {
+        self.cancel();
+        self.join.take().is_none_or(|handle| handle.join().is_ok_and(std::convert::identity))
     }
 }
 
 impl Drop for CertificateRuntimeManager {
     fn drop(&mut self) {
-        self.stop.cancel();
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        if !self.join() {
+            eprintln!("certificate worker panicked during rollback");
         }
     }
 }
@@ -690,7 +704,7 @@ async fn run_certificate_manager_loop(
     log: Option<Arc<LogRuntime>>,
     stop: CancellationToken,
     accept_stop: AcceptStopSignal,
-) {
+) -> bool {
     let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     handles.push(spawn_challenge_listeners(
         &prep,
@@ -786,9 +800,15 @@ async fn run_certificate_manager_loop(
     );
 
     stop.cancelled().await;
+    let mut workers_clean = true;
     for h in handles {
-        let _ = h.await;
+        if let Err(error) = h.await
+            && !error.is_cancelled()
+        {
+            workers_clean = false;
+        }
     }
+    workers_clean
 }
 
 #[cfg(test)]

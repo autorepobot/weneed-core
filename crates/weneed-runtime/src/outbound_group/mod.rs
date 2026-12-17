@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
@@ -24,9 +24,6 @@ use crate::tcp_dispatcher::TcpDispatchError;
 const STICKY_CACHE_CAPACITY: usize = 4096;
 const UNHEALTHY_WAKE_COOLDOWN_MS: u64 = 2000;
 const MAX_UNIFIED_DELAY_DRAIN_BYTES: usize = 64 * 1024;
-
-static OUTBOUND_GROUP_REGISTRIES: Mutex<Vec<(usize, Weak<OutboundGroupRegistry>)>> =
-    Mutex::new(Vec::new());
 
 pub use weneed_protocols::policy_types::GroupCancellation;
 
@@ -469,6 +466,24 @@ pub struct OutboundGroupRegistry {
     event_bus: Mutex<Option<Arc<crate::EventBus>>>,
 }
 
+pub(crate) fn detour_selector(
+    registry: Option<&Arc<OutboundGroupRegistry>>,
+) -> Option<Arc<dyn weneed_routing_core::DetourSelector>> {
+    registry.map(|groups| Arc::clone(groups) as Arc<dyn weneed_routing_core::DetourSelector>)
+}
+
+impl weneed_routing_core::DetourSelector for OutboundGroupRegistry {
+    fn select_leaf(&self, group: usize, destination: &Destination) -> Option<usize> {
+        self.resolve_outbound(group, destination, &IngressContext::default())
+            .ok()
+            .map(|(leaf, _)| leaf)
+    }
+
+    fn selection_epoch(&self) -> u64 {
+        Self::selection_epoch(self)
+    }
+}
+
 impl OutboundGroupRegistry {
     pub(crate) fn set_event_bus(&self, bus: Arc<crate::EventBus>) {
         *self
@@ -477,28 +492,9 @@ impl OutboundGroupRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bus);
     }
 
-    pub(crate) fn register_for_config(config: &CoreConfigPlan, registry: &Arc<Self>) {
-        let key = config.outbounds().as_ptr() as usize;
-        let mut table = OUTBOUND_GROUP_REGISTRIES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        table.retain(|(_, weak)| weak.strong_count() > 0);
-        if let Some(existing) = table.iter_mut().find(|(k, _)| *k == key) {
-            existing.1 = Arc::downgrade(registry);
-        } else {
-            table.push((key, Arc::downgrade(registry)));
-        }
-    }
-
-    pub(crate) fn lookup_registry_for_config_ptr(outbounds_ptr: usize) -> Option<Arc<Self>> {
-        let mut table = OUTBOUND_GROUP_REGISTRIES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        table.retain(|(_, weak)| weak.strong_count() > 0);
-        table
-            .iter()
-            .find(|(k, _)| *k == outbounds_ptr)
-            .and_then(|(_, w)| w.upgrade())
+    pub(crate) fn for_plan(config: &CoreConfigPlan) -> Option<Arc<Self>> {
+        config.outbounds().iter().any(|node| node.group().is_some())
+            .then(|| Arc::new(Self::from_config(config)))
     }
 
     #[must_use]
@@ -881,7 +877,7 @@ impl OutboundGroupRegistry {
         }
     }
 
-    #[cfg(any(test, feature = "tun-tcp"))]
+    #[cfg(any(test, feature = "udp-relay"))]
     pub(crate) fn record_udp_result(&self, leaf_outbound_index: usize, ok: bool) {
         for slot in self.slots.iter().flatten() {
             let max_failed_times = slot
@@ -943,7 +939,7 @@ impl OutboundGroupRegistry {
         }
     }
 
-    #[cfg(any(test, feature = "tun-tcp"))]
+    #[cfg(any(test, feature = "udp-relay"))]
     pub(crate) fn record_icmp_result(&self, leaf_outbound_index: usize, ok: bool) {
         for slot in self.slots.iter().flatten() {
             let max_failed_times = slot

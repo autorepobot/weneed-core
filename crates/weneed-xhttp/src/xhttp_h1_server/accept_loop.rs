@@ -44,7 +44,7 @@ pub(super) trait DynH1ServerHandler: Send + Sync + 'static {
         &self,
         head: &H1RequestHead,
         peer: Option<SocketAddr>,
-        endpoint: Option<&crate::proxy_protocol::InboundEndpointContext>,
+        endpoint: Option<&weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) -> Option<H1DuplexResponse>;
 
     fn dyn_handle_with_lifetime(
@@ -63,7 +63,7 @@ impl<H: H1ServerHandler> DynH1ServerHandler for H {
         &self,
         head: &H1RequestHead,
         peer: Option<SocketAddr>,
-        endpoint: Option<&crate::proxy_protocol::InboundEndpointContext>,
+        endpoint: Option<&weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) -> Option<H1DuplexResponse> {
         H1ServerHandler::open_duplex_from_endpoint(self, head, peer, endpoint)
     }
@@ -90,8 +90,8 @@ pub(super) struct H1ServerOwnerContext {
     pub(super) draining: CancellationToken,
     pub(super) forced: CancellationToken,
     pub(super) observer: Arc<H1ServerObserver>,
-    pub(super) resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    pub(super) inbound_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    pub(super) resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    pub(super) inbound_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
 }
 
 pub(super) fn h1_server_owner<F, H>(
@@ -170,8 +170,8 @@ pub(super) struct H1EndpointRunParams {
     pub(super) draining: CancellationToken,
     pub(super) forced: CancellationToken,
     pub(super) observer: Arc<H1ServerObserver>,
-    pub(super) resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    pub(super) inbound_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    pub(super) resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    pub(super) inbound_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
 }
 
 pub(super) struct H1ServeOptions {
@@ -179,7 +179,7 @@ pub(super) struct H1ServeOptions {
     pub(super) forced: CancellationToken,
     pub(super) policy: H1ServerPolicy,
     pub(super) peer: Option<SocketAddr>,
-    pub(super) endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+    pub(super) endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     pub(super) observer: Option<Arc<H1ServerObserver>>,
     pub(super) mtls_admission: Option<weneed_tls_certs::tls_client_auth::ClientCertificateAdmission>,
     #[cfg(any(test, feature = "test-support"))]
@@ -377,7 +377,7 @@ pub(super) async fn serve_h1_transport_connection(
                 }
                 handshake = timeout(
                     handshake_timeout,
-                    crate::raw_tls_config::accept_server_tls_for_config_async(
+                    weneed_stream_transport::hooks::accept_server_tls_for_config_async(
                         stream,
                         &config,
                         peer_ip,
@@ -389,8 +389,8 @@ pub(super) async fn serve_h1_transport_connection(
                 }
             };
             let mut secure = match handshake {
-                Ok(Ok(crate::raw_tls_config::AcceptServerTlsOutcome::Established(secure))) => secure,
-                Ok(Ok(crate::raw_tls_config::AcceptServerTlsOutcome::AcmeChallengeServed)) => {
+                Ok(Ok(weneed_stream_transport::hooks::AcceptServerTlsOutcome::Established(secure))) => secure,
+                Ok(Ok(weneed_stream_transport::hooks::AcceptServerTlsOutcome::AcmeChallengeServed)) => {
                     return finish_observed_connection_report(
                         connection_report(H1ServerConnectionEnd::PeerClosed, 0, 0, 0),
                         #[cfg(any(test, feature = "test-support"))]
@@ -412,7 +412,7 @@ pub(super) async fn serve_h1_transport_connection(
                     options.diagnostic,
                 );
             }
-            let Ok(mtls_admission) = crate::raw_tls_config::client_admission_for_server_config(
+            let Ok(mtls_admission) = weneed_tls_certs::raw_tls_config::client_admission_for_server_config(
                 &config,
                 secure.peer_certificates(),
             ) else {
@@ -531,7 +531,7 @@ pub async fn serve_h1_connection_from_endpoint<I, H>(
     forced: CancellationToken,
     policy: H1ServerPolicy,
     peer: Option<SocketAddr>,
-    endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+    endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
 ) -> H1ServerConnectionReport
 where
     I: AsyncRead + AsyncWrite + Unpin + Send,
@@ -555,7 +555,7 @@ where
 /// Peer address, optional PROXY-protocol endpoint, and optional mTLS admission for an H1 server connection.
 pub struct H1EndpointPeerContext {
     pub peer: Option<SocketAddr>,
-    pub endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+    pub endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     pub mtls_admission: Option<weneed_tls_certs::tls_client_auth::ClientCertificateAdmission>,
 }
 
@@ -676,7 +676,7 @@ pub(super) struct H1ConnectionExecution<'a> {
     pub(super) forced: CancellationToken,
     pub(super) policy: H1ServerPolicy,
     pub(super) peer: Option<SocketAddr>,
-    pub(super) endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+    pub(super) endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     pub(super) observer: Option<Arc<H1ServerObserver>>,
     pub(super) mtls_admission: Option<weneed_tls_certs::tls_client_auth::ClientCertificateAdmission>,
     #[cfg(any(test, feature = "test-support"))]

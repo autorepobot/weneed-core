@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -33,11 +33,11 @@ use weneed_routing_core::FirstAddress;
 use crate::cert_crypto::{SanEntry, sign_local_ca_leaf, validate_and_load_local_ca};
 use crate::fallback_capture::{CaptureTcpServer, ProxyHeader};
 use crate::reality_async::{RustlsAsyncStream, TlsFailureSource};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::trojan_protocol::{
     Address, Command, Destination, UdpDecoder, encode_native_udp_packet, encode_request_header,
 };
-#[cfg(not(feature = "tun-tcp"))]
+#[cfg(not(feature = "udp-relay"))]
 use crate::trojan_protocol::{Address, Command, Destination, encode_request_header};
 use crate::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
@@ -94,7 +94,7 @@ fn free_v4_port() -> u16 {
 }
 
 #[cfg(any(
-    feature = "tun-tcp",
+    feature = "udp-relay",
     feature = "transport-quic",
     feature = "transport-mkcp",
     feature = "transport-xhttp-h3"
@@ -109,7 +109,7 @@ fn reserve_v4_udp_port() -> (u16, std::net::UdpSocket) {
     (port, sock)
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn free_v4_udp_port() -> u16 {
     reserve_v4_udp_port().0
 }
@@ -431,7 +431,7 @@ impl Drop for EchoTcpServer {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_platform_net::test_support::UdpEchoServer;
 
 struct RealityObservationTarget {
@@ -622,7 +622,7 @@ fn socks5_tcp_echo_retry(
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn udp_direct_roundtrip_once(udp_in_port: u16, payload: &[u8]) -> std::io::Result<Vec<u8>> {
     let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     sock.set_read_timeout(Some(Duration::from_millis(1200)))?;
@@ -632,7 +632,7 @@ fn udp_direct_roundtrip_once(udp_in_port: u16, payload: &[u8]) -> std::io::Resul
     Ok(buf[..n].to_vec())
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn udp_direct_echo_retry(udp_in_port: u16, payload: &[u8]) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -1036,7 +1036,7 @@ fn trojan_native_group1_security_transports_and_sni_router() {
     let _ = srv.shutdown();
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -1327,6 +1327,15 @@ fn trojan_native_group3_fallbacks_fast_fail_and_proxy_protocol() {
     fb_default.finish();
 }
 
+#[cfg(any(
+    feature = "transport-mkcp",
+    feature = "transport-xhttp",
+    feature = "transport-quic",
+    feature = "transport-ws",
+    feature = "transport-httpupgrade",
+    feature = "transport-legacy-http",
+    feature = "transport-grpc"
+))]
 #[allow(
     clippy::too_many_arguments,
     reason = "shared Trojan carrier roundtrip test fixture covering inbound/outbound transport, security, and listener overrides"
@@ -1341,12 +1350,12 @@ fn run_carrier_roundtrip(
     server_json: &str,
     pki_ca_pem: &str,
     reserved_sockets: Vec<std::net::UdpSocket>,
-    #[cfg(feature = "tun-tcp")] test_udp: bool,
+    #[cfg(feature = "udp-relay")] test_udp: bool,
 ) {
     let dir = TempDirGuard::new(tag);
     std::fs::write(dir.0.join("ca.crt"), pki_ca_pem).unwrap();
     let echo_tcp = EchoTcpServer::start();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let echo_udp = if test_udp {
         Some(UdpEchoServer::start())
     } else {
@@ -1371,9 +1380,9 @@ fn run_carrier_roundtrip(
     let srv = start_core(&srv_cfg, &dir.0);
 
     let socks_port = free_v4_port();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp_in_port = free_v4_udp_port();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp_inbound_json = if let Some(ref u) = echo_udp {
         format!(
             r#", {{"tag": "u-{tag}", "protocol": "direct", "listen": {{"address": "127.0.0.1", "port": {udp_in_port}, "networks": ["udp"]}}, "settings": {{"overrideAddress": "127.0.0.1", "overridePort": {up}, "udpTimeoutSecs": 5}}}}"#,
@@ -1382,7 +1391,7 @@ fn run_carrier_roundtrip(
     } else {
         String::new()
     };
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let udp_inbound_json = "";
 
     let cli_cfg = format!(
@@ -1410,7 +1419,7 @@ fn run_carrier_roundtrip(
         payload.as_bytes(),
         "TCP failed for carrier {tag}"
     );
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     if echo_udp.is_some() {
         let upayload = format!("carrier-udp-{tag}");
         assert_eq!(
@@ -1424,6 +1433,15 @@ fn run_carrier_roundtrip(
     let _ = srv.shutdown();
 }
 
+#[cfg(any(
+    feature = "transport-mkcp",
+    feature = "transport-xhttp",
+    feature = "transport-quic",
+    feature = "transport-ws",
+    feature = "transport-httpupgrade",
+    feature = "transport-legacy-http",
+    feature = "transport-grpc"
+))]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -1431,18 +1449,31 @@ fn run_carrier_roundtrip(
 )]
 fn trojan_native_group4_non_tcp_carriers() {
     let pki = build_test_pki(&["carrier.trojan.test"], None);
-    let cert_j = json_str(&pki.srv_cert_pem);
-    let key_j = json_str(&pki.srv_key_pem);
-    let tls_in = format!(
-        r#""security": {{"type": "tls", "settings": {{"certificates": [{{"cert": {cert_j}, "key": {key_j}}}]}}}},"#
-    );
-    let tls_out = r#""security": {"type": "tls", "settings": {"serverName": "carrier.trojan.test", "trust": {"caCertFiles": ["ca.crt"]}, "trustAutoReload": false}},"#;
     #[cfg(any(
+        feature = "transport-xhttp",
+        feature = "transport-quic",
         feature = "transport-ws",
         feature = "transport-httpupgrade",
         feature = "transport-legacy-http",
         feature = "transport-grpc"
     ))]
+    let cert_j = json_str(&pki.srv_cert_pem);
+    #[cfg(any(
+        feature = "transport-xhttp",
+        feature = "transport-quic",
+        feature = "transport-ws",
+        feature = "transport-httpupgrade",
+        feature = "transport-legacy-http",
+        feature = "transport-grpc"
+    ))]
+    let key_j = json_str(&pki.srv_key_pem);
+    #[cfg(any(feature = "transport-xhttp", feature = "transport-quic"))]
+    let tls_in = format!(
+        r#""security": {{"type": "tls", "settings": {{"certificates": [{{"cert": {cert_j}, "key": {key_j}}}]}}}},"#
+    );
+    #[cfg(any(feature = "transport-xhttp", feature = "transport-quic"))]
+    let tls_out = r#""security": {"type": "tls", "settings": {"serverName": "carrier.trojan.test", "trust": {"caCertFiles": ["ca.crt"]}, "trustAutoReload": false}},"#;
+    #[cfg(any(feature = "transport-ws", feature = "transport-httpupgrade"))]
     let tls13_in = format!(
         r#""security": {{"type": "tls", "settings": {{"minVersion": "1.3", "sessionTickets": false, "certificates": [{{"cert": {cert_j}, "key": {key_j}}}]}}}},"#
     );
@@ -1462,7 +1493,7 @@ fn trojan_native_group4_non_tcp_carriers() {
             &format!(r#""server": {{"address": "127.0.0.1", "port": {port}}},"#),
             &pki.ca_pem,
             Vec::new(),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             true,
         );
     }
@@ -1480,7 +1511,7 @@ fn trojan_native_group4_non_tcp_carriers() {
             &format!(r#""server": {{"address": "127.0.0.1", "port": {port}}},"#),
             &pki.ca_pem,
             Vec::new(),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             true,
         );
     }
@@ -1488,7 +1519,6 @@ fn trojan_native_group4_non_tcp_carriers() {
     #[cfg(feature = "transport-legacy-http")]
     {
         let port = free_v4_port();
-        let _ = &tls13_in;
         run_carrier_roundtrip(
             "h2",
             r#""transport": {"type": "http", "settings": {"httpVersions": ["h2"], "host": "carrier.trojan.test", "path": "/h2"}},"#,
@@ -1501,7 +1531,7 @@ fn trojan_native_group4_non_tcp_carriers() {
             &format!(r#""server": {{"address": "127.0.0.1", "port": {port}}},"#),
             &pki.ca_pem,
             Vec::new(),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             true,
         );
     }
@@ -1521,7 +1551,7 @@ fn trojan_native_group4_non_tcp_carriers() {
             &format!(r#""server": {{"address": "127.0.0.1", "port": {p_tun}}},"#),
             &pki.ca_pem,
             Vec::new(),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             true,
         );
         let p_multi = free_v4_port();
@@ -1537,7 +1567,7 @@ fn trojan_native_group4_non_tcp_carriers() {
             &format!(r#""server": {{"address": "127.0.0.1", "port": {p_multi}}},"#),
             &pki.ca_pem,
             Vec::new(),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             true,
         );
     }
@@ -1558,7 +1588,7 @@ fn trojan_native_group4_non_tcp_carriers() {
             &format!(r#""server": {{"address": "127.0.0.1", "port": {p_xh2}}},"#),
             &pki.ca_pem,
             Vec::new(),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             true,
         );
     }
@@ -1576,7 +1606,7 @@ fn trojan_native_group4_non_tcp_carriers() {
             &format!(r#""server": {{"address": "127.0.0.1", "port": {p_mixed}}},"#),
             &pki.ca_pem,
             Vec::new(),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             true,
         );
         let (h1, h2, h_reserved) = free_v4_udp_pair();
@@ -1592,7 +1622,7 @@ fn trojan_native_group4_non_tcp_carriers() {
             "",
             &pki.ca_pem,
             h_reserved,
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             true,
         );
     }
@@ -1610,7 +1640,7 @@ fn trojan_native_group4_non_tcp_carriers() {
             &format!(r#""server": {{"address": "127.0.0.1", "port": {qport}}},"#),
             &pki.ca_pem,
             vec![q_sock],
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             true,
         );
     }
@@ -1628,7 +1658,7 @@ fn trojan_native_group4_non_tcp_carriers() {
             &format!(r#""server": {{"address": "127.0.0.1", "port": {mport}}},"#),
             &pki.ca_pem,
             vec![m_sock],
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             true,
         );
     }
@@ -1647,7 +1677,7 @@ fn trojan_native_group5_three_way_mux_xudp_limits_anti_nesting() {
     let key_j = json_str(&pki.srv_key_pem);
 
     let echo_tcp = EchoTcpServer::start();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let echo_udp = UdpEchoServer::start();
 
     let p_smux_on = free_v4_port();
@@ -1657,9 +1687,9 @@ fn trojan_native_group5_three_way_mux_xudp_limits_anti_nesting() {
     let s_sing = free_v4_port();
     let s_mcool = free_v4_port();
     let s_lim = free_v4_port();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let u_sing = free_v4_udp_port();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let u_mcool = free_v4_udp_port();
 
     let srv1_dns_lookups = Arc::new(AtomicUsize::new(0));
@@ -1708,20 +1738,20 @@ fn trojan_native_group5_three_way_mux_xudp_limits_anti_nesting() {
         },
     );
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp_cli_inbounds = format!(
         r#",
         {{"tag": "u-sing", "protocol": "direct", "listen": {{"address": "127.0.0.1", "port": {u_sing}, "networks": ["udp"]}}, "settings": {{"overrideAddress": "127.0.0.1", "overridePort": {up}, "udpTimeoutSecs": 5}}}},
         {{"tag": "u-mcool", "protocol": "direct", "listen": {{"address": "127.0.0.1", "port": {u_mcool}, "networks": ["udp"]}}, "settings": {{"overrideAddress": "127.0.0.1", "overridePort": {up}, "udpTimeoutSecs": 5}}}}"#,
         up = echo_udp.port
     );
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let udp_cli_inbounds = "";
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp_cli_routes = r#",
         {"when": {"inbound": ["u-sing"]}, "action": {"type": "route", "outbound": "o-sing"}},
         {"when": {"inbound": ["u-mcool"]}, "action": {"type": "route", "outbound": "o-mcool"}}"#;
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let udp_cli_routes = "";
 
     let cli = start_core(
@@ -1780,7 +1810,7 @@ fn trojan_native_group5_three_way_mux_xudp_limits_anti_nesting() {
         socks5_tcp_echo_retry(s_mcool, "127.0.0.1", echo_tcp.port, b"mux-cool-tcp"),
         b"mux-cool-tcp"
     );
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     {
         assert_eq!(udp_direct_echo_retry(u_sing, b"sing-mux-udp"), b"sing-mux-udp");
         assert_eq!(udp_direct_echo_retry(u_mcool, b"mux-cool-udp"), b"mux-cool-udp");
@@ -2072,7 +2102,7 @@ fn trojan_native_group6_shadowsocks_layer_and_relay_flags() {
     }
 
     // 6c. udpRelay=false blocks UDP on inbound, tcpRelay=false blocks TCP on outbound.
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     {
         let echo_udp = UdpEchoServer::start();
         let p_rel = free_v4_port();

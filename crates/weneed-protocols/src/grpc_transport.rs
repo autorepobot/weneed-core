@@ -17,7 +17,7 @@ use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
 
-use crate::grpc_wire::{
+use weneed_stream_transport::grpc_wire::{
     DecodeStep, GrpcMode, MessageDecoder, ResponseCompletion, ResponseError, ResponseState,
     StatusPolicy, WireError, WireLimits, encode_chunk, encode_message,
 };

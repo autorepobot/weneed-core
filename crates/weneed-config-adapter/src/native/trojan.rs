@@ -497,7 +497,6 @@ pub struct NativeTrojanInboundPlan {
     default_flow: Option<VlessFlow>,
     default_vision_padding: VisionPaddingPlan,
     allows_vision: bool,
-    unix_listen: Option<(Box<str>, Option<u32>)>,
 }
 
 impl NativeTrojanInboundPlan {
@@ -549,18 +548,6 @@ impl NativeTrojanInboundPlan {
     #[must_use]
     pub const fn allows_vision(&self) -> bool {
         self.allows_vision
-    }
-
-    #[must_use]
-    pub fn unix_listen(&self) -> Option<(&str, Option<u32>)> {
-        self.unix_listen
-            .as_ref()
-            .map(|(path, mode)| (path.as_ref(), *mode))
-    }
-
-    pub(super) fn with_unix_listen(mut self, unix_listen: Option<(Box<str>, Option<u32>)>) -> Self {
-        self.unix_listen = unix_listen;
-        self
     }
 }
 
@@ -1093,7 +1080,6 @@ pub(super) fn parse_inbound(
             default_flow,
             default_vision_padding,
             allows_vision,
-            unix_listen: None,
         },
         stream,
     ))

@@ -11,7 +11,9 @@ use weneed_routing_core::{
     IngressContext, Network, OutboundPreparation, ResolveQuery, Resolver, prepare_outbound,
 };
 
-use super::{NativeStepRouteOutcome, UdpAccessMeta};
+use super::NativeStepRouteOutcome;
+#[cfg(feature = "udp-relay")]
+use super::UdpAccessMeta;
 use super::{
     DirectSocketTarget, PreparedTcpOutboundKind, RoutedTcpTarget, TcpDispatchError, TcpDispatcher,
     classify_outbound_error, classify_resolve_error, classify_route_error,
@@ -108,7 +110,9 @@ where
                 matched_asn: None,
                 result: "rejected",
             });
-        } else if self.log_runtime.is_none()
+        }
+        #[cfg(feature = "udp-relay")]
+        if self.log_runtime.is_none()
             && target.network() == Network::Udp
             && ingress.route_network != Some(weneed_routing_core::RouteNetwork::Icmp)
         {
@@ -144,7 +148,9 @@ where
                 matched_asn: None,
                 result: "hijacked",
             });
-        } else if self.log_runtime.is_none()
+        }
+        #[cfg(feature = "udp-relay")]
+        if self.log_runtime.is_none()
             && target.network() == Network::Udp
             && ingress.route_network != Some(weneed_routing_core::RouteNetwork::Icmp)
         {
@@ -227,7 +233,9 @@ where
                 matched_asn: matched_asn.as_deref(),
                 result: "accepted",
             });
-        } else if self.log_runtime.is_none()
+        }
+        #[cfg(feature = "udp-relay")]
+        if self.log_runtime.is_none()
             && dial_target.network() == Network::Udp
             && ingress.route_network != Some(weneed_routing_core::RouteNetwork::Icmp)
         {
@@ -585,7 +593,9 @@ where
                 matched_asn: selected.matched_asn.as_deref(),
                 result: "accepted",
             });
-        } else if self.log_runtime.is_none()
+        }
+        #[cfg(feature = "udp-relay")]
+        if self.log_runtime.is_none()
             && selected.dial_target.network() == Network::Udp
             && ingress.route_network != Some(weneed_routing_core::RouteNetwork::Icmp)
         {
@@ -684,16 +694,19 @@ where
         }
     }
 
+    #[cfg(feature = "udp-relay")]
     pub(crate) fn outbound_tag_at(&self, index: usize) -> &str {
         self.outbounds
             .get(index)
             .map_or("", |outbound| outbound.tag.as_ref())
     }
 
+    #[cfg(feature = "udp-relay")]
     pub(crate) const fn has_log_runtime(&self) -> bool {
         self.log_runtime.is_some()
     }
 
+    #[cfg(feature = "udp-relay")]
     fn record_udp_access_meta(&self, meta: UdpAccessMeta) {
         let now = Instant::now();
         let mut guard = self
@@ -712,6 +725,7 @@ where
         guard.push_back((now, meta));
     }
 
+    #[cfg(feature = "udp-relay")]
     pub(crate) fn take_udp_access_meta(
         &self,
         outbound_index: Option<usize>,

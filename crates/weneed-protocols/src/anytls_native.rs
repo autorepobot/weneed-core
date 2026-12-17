@@ -9,33 +9,23 @@ use std::time::{Duration, Instant};
 
 use weneed_anytls_session::{PaddingScheme, TargetAddress};
 use weneed_config_adapter::{
-    AnyTlsUdpEncoding, DirectDialSources, OutboundHandlerPlan, OutboundServerEndpointPlan,
-    OutboundProtocolPlan, RealityPlan, SendThroughAddressPlan, StreamNetwork, StreamSecurityPlan,
+    AnyTlsUdpEncoding, OutboundHandlerPlan, OutboundProtocolPlan, StreamNetwork,
 };
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{AddressSelector, Destination, Host};
+use weneed_routing_core::{Destination, Host};
 
-use crate::anytls_client::{
-    AnyTlsClient, AnyTlsClientOptions, AnyTlsConnection, AnyTlsConnector,
-};
-#[cfg(feature = "tun-tcp")]
+use crate::anytls_client::{AnyTlsClient, AnyTlsClientOptions, AnyTlsConnection, AnyTlsConnector};
 use crate::anytls_client::{AnyTlsPoolObserver, AnyTlsPoolSnapshot};
 use crate::anytls_stream::AnyTlsUploadReady;
-#[cfg(unix)]
-use crate::unix_outbound::UnixDialBuffers;
 use crate::vless_raw_io::{EstablishmentAdmission, OwnedRawIo, RawIo};
-#[cfg(unix)]
-use crate::vless_raw_native::connect_unix_transport_with_ctx;
 use crate::vless_raw_native::{
-    PreparedTlsClient, RawTransportDialContext, TlsHandshakeContext, VlessRawPrepareError,
-    connect_detour_destination_transport_with_ctx, connect_reality_client_io_candidates_with_ctx,
+    PhysicalDial, RawEndpointPrepareContext, StreamSecurity, VlessRawPrepareError,
 };
-use crate::CoreVlessClientConfig;
 use crate::vless_raw_state::{
     LiveGuard, RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind,
     VlessRawPhase as Phase, VlessRawSecurity, record_protocol_failure,
 };
-use crate::{PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose, RealityClientConnector};
+use crate::{PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
 
 #[derive(Clone, Default)]
 pub struct AnyTlsRegistry {
@@ -47,7 +37,6 @@ impl AnyTlsRegistry {
         self.clients.push((outbound_index, client));
     }
 
-    #[cfg(feature = "tun-tcp")]
     #[must_use]
     pub fn observers(&self) -> Vec<(usize, AnyTlsPoolObserver)> {
         self.clients
@@ -56,7 +45,6 @@ impl AnyTlsRegistry {
             .collect()
     }
 
-    #[cfg(feature = "tun-tcp")]
     #[must_use]
     pub fn snapshot(&self) -> Vec<AnyTlsPoolSnapshot> {
         self.observers()
@@ -80,24 +68,7 @@ pub struct AnyTlsEndpoint {
     tcp_relay: bool,
     udp_relay: bool,
     udp_encoding: AnyTlsUdpEncoding,
-    security: AnyTlsSecurityTag,
-}
-
-#[derive(Clone, Copy)]
-enum AnyTlsSecurityTag {
-    Plain,
-    Tls,
-    Reality,
-}
-
-impl From<AnyTlsSecurityTag> for VlessRawSecurity {
-    fn from(tag: AnyTlsSecurityTag) -> Self {
-        match tag {
-            AnyTlsSecurityTag::Plain => Self::Plain,
-            AnyTlsSecurityTag::Tls => Self::Tls,
-            AnyTlsSecurityTag::Reality => Self::Reality,
-        }
-    }
+    security: VlessRawSecurity,
 }
 
 impl AnyTlsEndpoint {
@@ -105,17 +76,9 @@ impl AnyTlsEndpoint {
     ///
     /// # Errors
     /// Returns [`VlessRawPrepareError`] if the transport, security, padding scheme, or platform coverage is unsupported or invalid.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "matches endpoint preparation ownership; the connector receives independent platform clones"
-    )]
     pub fn prepare(
         outbound: &OutboundHandlerPlan,
-        platform: PlatformNetwork,
-        client_cfg: Option<&CoreVlessClientConfig>,
-        counters: Arc<RawCounters>,
-        resolution_backend: Option<crate::server_resolution::ServerResolutionBackend>,
-        selector: Arc<dyn AddressSelector>,
+        ctx: RawEndpointPrepareContext<'_>,
     ) -> Result<Self, VlessRawPrepareError> {
         let unsupported = VlessRawPrepareError::Unsupported;
         if outbound
@@ -135,88 +98,24 @@ impl AnyTlsEndpoint {
                 return Err(unsupported("stream address/port override"));
             }
         }
-        let legacy_source = match outbound.send_through() {
-            None => None,
-            Some(source) if source.prefix().is_some() => {
-                return Err(unsupported("sendThrough prefix"));
-            }
-            Some(source) => match source.address() {
-                SendThroughAddressPlan::Ip(ip) => Some(*ip),
-                _ => return Err(unsupported("sendThrough must be an IP literal")),
-            },
-        };
-
-        let dial_opts = outbound.dial_options();
-        let target = match anytls.endpoint() {
-            OutboundServerEndpointPlan::Tcp {
-                address,
-                port,
-                discovery,
-            } => {
-                let pass_domain_to_detour =
-                    dial_opts.detour.is_some() && !dial_opts.has_explicit_domain_resolver;
-                let resolver = crate::server_resolution::ServerEndpointResolver::new(
-                    address.clone(),
-                    *port,
-                    discovery.clone(),
-                    anytls.domain_resolver(),
-                    pass_domain_to_detour,
-                    true,
-                    dial_opts.ip_strategy,
-                    resolution_backend,
-                    selector,
-                    platform.network_authority().clone(),
-                );
-                PhysicalTarget::Tcp(PhysicalServer::Endpoint(resolver))
-            }
-            #[cfg(unix)]
-            OutboundServerEndpointPlan::Unix { path, .. } => PhysicalTarget::Unix(Box::from(path.as_ref())),
-            #[cfg(not(unix))]
-            OutboundServerEndpointPlan::Unix { .. } => {
-                return Err(unsupported("unixPath outbound requires Unix"));
-            }
-        };
-        let (security, security_tag) = match outbound
-            .stream()
-            .map(weneed_config_adapter::StreamPlan::security)
-        {
-            None | Some(StreamSecurityPlan::None) => {
-                (AnyTlsOutboundSecurity::Plain, AnyTlsSecurityTag::Plain)
-            }
-            Some(StreamSecurityPlan::Tls(tls)) => {
-                let raw = tls
-                    .raw_client()
-                    .ok_or(unsupported("raw TLS client configuration required"))?;
-                (
-                    AnyTlsOutboundSecurity::Tls(Box::new(PreparedTlsClient::prepare(raw)?)),
-                    AnyTlsSecurityTag::Tls,
-                )
-            }
-            Some(StreamSecurityPlan::Reality(RealityPlan::Client(plan))) => {
-                let cfg = client_cfg.ok_or(VlessRawPrepareError::Configuration(
-                    "Reality client dependencies required",
-                ))?;
-                let connector = RealityClientConnector::from_plan_with_platform_and_alpn(
-                    plan,
-                    cfg.client_version(),
-                    Arc::clone(cfg.crypto_provider()),
-                    Arc::clone(cfg.fallback_verifier()),
-                    cfg.reality_deadlines(),
-                    platform.clone(),
-                    &[b"h2", b"http/1.1"],
-                )
-                .map_err(|_| VlessRawPrepareError::Configuration("invalid Reality client plan"))?;
-                (
-                    AnyTlsOutboundSecurity::Reality(Arc::new(connector)),
-                    AnyTlsSecurityTag::Reality,
-                )
-            }
-            _ => return Err(unsupported("AnyTLS supports only none, tls, or client reality")),
-        };
+        let security = StreamSecurity::prepare(
+            outbound
+                .stream()
+                .map(weneed_config_adapter::StreamPlan::security),
+            ctx.client,
+            &ctx.platform,
+            &[b"h2", b"http/1.1"],
+        )?;
+        let security_tag = security.kind();
+        let physical = PhysicalDial::prepare_stream(
+            outbound,
+            &ctx,
+            security,
+            PlatformNetworkPurpose::AnyTlsTcp,
+        )?;
         let scheme = Arc::new(
-            PaddingScheme::parse_strict_lines(anytls.padding_scheme()).map_err(|_| {
-                VlessRawPrepareError::Configuration("invalid AnyTLS paddingScheme")
-            })?,
+            PaddingScheme::parse_strict_lines(anytls.padding_scheme())
+                .map_err(|_| VlessRawPrepareError::Configuration("invalid AnyTLS paddingScheme"))?,
         );
         let pool = anytls.session_pool();
         let mut client_metadata = Vec::new();
@@ -232,43 +131,37 @@ impl AnyTlsEndpoint {
             idle_timeout: Duration::from_secs(pool.idle_timeout_secs),
             min_idle: pool.min_idle_sessions,
             max_idle: (pool.max_idle_sessions > 0).then_some(pool.max_idle_sessions),
-            ntp_clock: crate::live_reload::current_registry().map(|reg| reg.ntp_clock()),
+            ntp_clock: ctx
+                .runtime
+                .as_ref()
+                .map(|owner| Arc::clone(owner.ntp_clock)),
         };
 
-        if matches!(target, PhysicalTarget::Tcp(_)) {
-            platform
-                .validate_coverage(&[PlatformNetworkPurpose::AnyTlsTcp])
-                .map_err(VlessRawPrepareError::Platform)?;
-            if matches!(security_tag, AnyTlsSecurityTag::Reality) {
-                platform
-                    .validate_coverage(&[PlatformNetworkPurpose::RealityTcp])
-                    .map_err(VlessRawPrepareError::Platform)?;
-            }
-        }
-
-        let physical = PhysicalAnyTlsEndpoint {
-            target,
-            #[cfg(unix)]
-            unix_buffers: UnixDialBuffers::from_dial_options(outbound.dial_options()),
-            legacy_source,
-            native_sources: anytls.dial_sources(),
-            security,
-            platform,
-        };
+        let platform = ctx.platform;
+        let counters = ctx.counters;
         let connector_counters = Arc::clone(&counters);
         let connector: AnyTlsConnector =
             Arc::new(move |deadline, cancel, facts, expected_scope| {
-                let physical = physical.clone();
+                let physical = Arc::clone(&physical);
                 let counters = Arc::clone(&connector_counters);
+                let platform = platform.clone();
                 Box::pin(async move {
-                    physical
-                        .connect(deadline, &cancel, &facts, expected_scope, &counters)
-                        .await
+                    let result = physical
+                        .connect_parent(deadline, &cancel, &facts, expected_scope)
+                        .await;
+                    result
+                        .and_then(|(io, scope, meta)| {
+                            build_anytls_connection(&platform, io, scope, &facts, &counters, meta)
+                        })
                         .map_err(|failure| failure.with_protocol_if_unset("anytls"))
                 })
             });
-        let client =
-            AnyTlsClient::new_with_options(connector, Arc::clone(&counters), anytls.password().as_bytes(), options);
+        let client = AnyTlsClient::new_with_options(
+            connector,
+            Arc::clone(&counters),
+            anytls.password().as_bytes(),
+            options,
+        );
         Ok(Self {
             client,
             counters,
@@ -299,7 +192,7 @@ impl AnyTlsEndpoint {
         self.client.clone()
     }
 
-    pub fn set_ntp_clock(&mut self, clock: Option<Arc<crate::ntp_sync::NtpClock>>) {
+    pub fn set_ntp_clock(&mut self, clock: Option<Arc<weneed_platform_net::ntp_clock::NtpClock>>) {
         self.client.set_ntp_clock(clock);
     }
 
@@ -323,7 +216,7 @@ impl AnyTlsEndpoint {
                 "anytls",
             ));
         }
-        facts.update(|state| state.security = Some(self.security.into()));
+        facts.update(|state| state.security = Some(self.security));
         let target = anytls_target(target)
             .map_err(|failure| record_protocol_failure(&facts, failure, "anytls"))?;
         self.client
@@ -335,15 +228,15 @@ impl AnyTlsEndpoint {
     /// Opens a single-target `AnyTLS` UDP-over-TCP stream.
     ///
     /// # Errors
-    /// Returns [`crate::tun_udp_outbound::TunUdpError`] if UDP relay is disabled or stream setup fails.
-    #[cfg(feature = "tun-tcp")]
+    /// Returns [`crate::udp_hooks::UdpDispatchError`] if UDP relay is disabled or stream setup fails.
+    #[cfg(feature = "udp-relay")]
     pub async fn open_udp(
         &self,
         logical: &Destination,
         deadline: Instant,
         cancel: &CancellationToken,
         expected_scope: Option<crate::ResolverScope>,
-    ) -> Result<crate::tun_udp_outbound::TunUdpConnection, crate::tun_udp_outbound::TunUdpError> {
+    ) -> Result<crate::udp_hooks::UdpConnection, crate::udp_hooks::UdpDispatchError> {
         self.open_udp_with_mode(logical, false, deadline, cancel, expected_scope)
             .await
     }
@@ -359,9 +252,9 @@ impl AnyTlsEndpoint {
     /// single-target wrapping (v1).
     ///
     /// # Errors
-    /// Returns [`crate::tun_udp_outbound::TunUdpError`] if UDP relay is disabled, address encoding fails,
+    /// Returns [`crate::udp_hooks::UdpDispatchError`] if UDP relay is disabled, address encoding fails,
     /// or opening the underlying `AnyTLS` stream fails.
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub async fn open_udp_with_mode(
         &self,
         logical: &Destination,
@@ -369,18 +262,18 @@ impl AnyTlsEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         expected_scope: Option<crate::ResolverScope>,
-    ) -> Result<crate::tun_udp_outbound::TunUdpConnection, crate::tun_udp_outbound::TunUdpError> {
+    ) -> Result<crate::udp_hooks::UdpConnection, crate::udp_hooks::UdpDispatchError> {
         use crate::anytls_uot::{
             AnyTlsUdpClientReader, AnyTlsUdpClientWriter, AnyTlsUdpMultiReader,
             AnyTlsUdpMultiWriter, encode_addr_parser_dest, encode_socks5_addr,
         };
-        use crate::tun_udp_outbound::{TunUdpConnection, TunUdpError};
+        use crate::udp_hooks::{UdpConnection, UdpDispatchError};
 
         if !self.supports_udp() {
-            return Err(TunUdpError::Unsupported);
+            return Err(UdpDispatchError::Unsupported);
         }
         let facts = Arc::new(RawSessionFacts::new());
-        facts.update(|state| state.security = Some(self.security.into()));
+        facts.update(|state| state.security = Some(self.security));
         let use_multi = allow_multi_target;
         let (target, initial_payload, fixed_addr) = match self.udp_encoding {
             AnyTlsUdpEncoding::SingUotV2 if use_multi => {
@@ -391,13 +284,13 @@ impl AnyTlsEndpoint {
                     Host::Ip(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
                     0,
                 );
-                encode_socks5_addr(&mut init, &dummy).map_err(|_| TunUdpError::Wire)?;
+                encode_socks5_addr(&mut init, &dummy).map_err(|_| UdpDispatchError::Wire)?;
                 (TargetAddress::uot_v2(), init, Vec::new())
             }
             AnyTlsUdpEncoding::SingUotV2 => {
                 let mut init = Vec::with_capacity(64);
                 init.push(0x01); // isConnect = 1
-                encode_socks5_addr(&mut init, logical).map_err(|_| TunUdpError::Wire)?;
+                encode_socks5_addr(&mut init, logical).map_err(|_| UdpDispatchError::Wire)?;
                 (TargetAddress::uot_v2(), init, Vec::new())
             }
             AnyTlsUdpEncoding::SingUotV1 if use_multi => {
@@ -406,7 +299,7 @@ impl AnyTlsEndpoint {
             AnyTlsUdpEncoding::SingUotV1 => {
                 let mut fixed_addr = Vec::with_capacity(64);
                 encode_addr_parser_dest(&mut fixed_addr, logical)
-                    .map_err(|_| TunUdpError::Wire)?;
+                    .map_err(|_| UdpDispatchError::Wire)?;
                 (TargetAddress::uot_v1(), Vec::new(), fixed_addr)
             }
         };
@@ -415,13 +308,13 @@ impl AnyTlsEndpoint {
             .open_with_initial_payload(target, &initial_payload, deadline, cancel, facts, expected_scope)
             .await
             .map_err(|failure| match failure.kind {
-                Kind::Cancelled => TunUdpError::Dispatch(crate::TcpDispatchError::Cancelled),
-                Kind::Deadline => TunUdpError::Dispatch(crate::TcpDispatchError::DeadlineExceeded),
-                Kind::Platform(err) => TunUdpError::Platform(err),
-                _ => TunUdpError::Wire,
+                Kind::Cancelled => UdpDispatchError::Dispatch(crate::TcpDispatchError::Cancelled),
+                Kind::Deadline => UdpDispatchError::Dispatch(crate::TcpDispatchError::DeadlineExceeded),
+                Kind::Platform(err) => UdpDispatchError::Platform(err),
+                _ => UdpDispatchError::Wire,
             })?;
         if use_multi {
-            return Ok(TunUdpConnection::from_boxed(Box::new(AnyTlsMultiUdpConnection {
+            return Ok(UdpConnection::from_boxed(Box::new(AnyTlsMultiUdpConnection {
                 reader: AnyTlsUdpMultiReader::new(ready.reader),
                 writer: AnyTlsUdpMultiWriter::new(ready.writer),
                 default_target: logical.clone(),
@@ -437,7 +330,7 @@ impl AnyTlsEndpoint {
                 AnyTlsUdpClientWriter::v1(ready.writer, fixed_addr),
             ),
         };
-        Ok(TunUdpConnection::from_parts(
+        Ok(UdpConnection::from_parts(
             Box::new(AnyTlsUdpReaderAdapter(reader)),
             Box::new(AnyTlsUdpWriterAdapter(writer)),
             None,
@@ -447,48 +340,48 @@ impl AnyTlsEndpoint {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct AnyTlsMultiReaderAdapter(crate::anytls_uot::AnyTlsUdpMultiReader);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolMultiTargetUdpReader for AnyTlsMultiReaderAdapter {
     fn recv_with_addr(
         &mut self,
     ) -> crate::native_socks_transport::NativeFuture<
         '_,
-        Result<(Destination, Vec<u8>), crate::tun_udp_outbound::TunUdpError>,
+        Result<(Destination, Vec<u8>), crate::udp_hooks::UdpDispatchError>,
     > {
         Box::pin(async move { self.0.recv_with_addr().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct AnyTlsMultiWriterAdapter(crate::anytls_uot::AnyTlsUdpMultiWriter);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolMultiTargetUdpWriter for AnyTlsMultiWriterAdapter {
     fn send_to<'a>(
         &'a mut self,
         target: &'a Destination,
         payload: &'a [u8],
-    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), crate::tun_udp_outbound::TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), crate::udp_hooks::UdpDispatchError>> {
         Box::pin(async move { self.0.send_to(target, payload).await.map_err(Into::into) })
     }
     fn close(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), crate::tun_udp_outbound::TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), crate::udp_hooks::UdpDispatchError>> {
         Box::pin(async move { self.0.close().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct AnyTlsMultiSingleReaderAdapter(crate::anytls_uot::AnyTlsUdpMultiReader);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpReader for AnyTlsMultiSingleReaderAdapter {
     fn recv(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<Vec<u8>, crate::tun_udp_outbound::TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<Vec<u8>, crate::udp_hooks::UdpDispatchError>> {
         Box::pin(async move {
             self.0
                 .recv_with_addr()
@@ -499,18 +392,18 @@ impl crate::udp_hooks::ProtocolUdpReader for AnyTlsMultiSingleReaderAdapter {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct AnyTlsMultiSingleWriterAdapter {
     writer: crate::anytls_uot::AnyTlsUdpMultiWriter,
     default_target: Destination,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpWriter for AnyTlsMultiSingleWriterAdapter {
     fn send<'a>(
         &'a mut self,
         payload: &'a [u8],
-    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), crate::tun_udp_outbound::TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), crate::udp_hooks::UdpDispatchError>> {
         Box::pin(async move {
             self.writer
                 .send_to(&self.default_target, payload)
@@ -520,37 +413,37 @@ impl crate::udp_hooks::ProtocolUdpWriter for AnyTlsMultiSingleWriterAdapter {
     }
     fn close(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), crate::tun_udp_outbound::TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), crate::udp_hooks::UdpDispatchError>> {
         Box::pin(async move { self.writer.close().await.map_err(Into::into) })
     }
     fn finish(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), crate::tun_udp_outbound::TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), crate::udp_hooks::UdpDispatchError>> {
         Box::pin(async move { self.writer.close().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct AnyTlsMultiUdpConnection {
     reader: crate::anytls_uot::AnyTlsUdpMultiReader,
     writer: crate::anytls_uot::AnyTlsUdpMultiWriter,
     default_target: Destination,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpConnection for AnyTlsMultiUdpConnection {
     fn lease(&self) -> Option<crate::PathLease> {
         None
     }
     fn split_boxed(
         self: Box<Self>,
-    ) -> (crate::udp_hooks::TunUdpReader, crate::udp_hooks::TunUdpWriter) {
+    ) -> (crate::udp_hooks::UdpReader, crate::udp_hooks::UdpWriter) {
         let conn = *self;
         (
-            crate::udp_hooks::TunUdpReader::new(Box::new(AnyTlsMultiSingleReaderAdapter(
+            crate::udp_hooks::UdpReader::new(Box::new(AnyTlsMultiSingleReaderAdapter(
                 conn.reader,
             ))),
-            crate::udp_hooks::TunUdpWriter::new(Box::new(AnyTlsMultiSingleWriterAdapter {
+            crate::udp_hooks::UdpWriter::new(Box::new(AnyTlsMultiSingleWriterAdapter {
                 writer: conn.writer,
                 default_target: conn.default_target,
             })),
@@ -579,328 +472,38 @@ impl crate::udp_hooks::ProtocolUdpConnection for AnyTlsMultiUdpConnection {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct AnyTlsUdpReaderAdapter(crate::anytls_uot::AnyTlsUdpClientReader);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpReader for AnyTlsUdpReaderAdapter {
     fn recv(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<Vec<u8>, crate::tun_udp_outbound::TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<Vec<u8>, crate::udp_hooks::UdpDispatchError>> {
         Box::pin(async move { self.0.recv().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct AnyTlsUdpWriterAdapter(crate::anytls_uot::AnyTlsUdpClientWriter);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpWriter for AnyTlsUdpWriterAdapter {
     fn send<'a>(
         &'a mut self,
         payload: &'a [u8],
-    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), crate::tun_udp_outbound::TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), crate::udp_hooks::UdpDispatchError>> {
         Box::pin(async move { self.0.send(payload).await.map_err(Into::into) })
     }
     fn close(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), crate::tun_udp_outbound::TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), crate::udp_hooks::UdpDispatchError>> {
         Box::pin(async move { self.0.close().await.map_err(Into::into) })
     }
     fn finish(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), crate::tun_udp_outbound::TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), crate::udp_hooks::UdpDispatchError>> {
         Box::pin(async move { self.0.close().await.map_err(Into::into) })
-    }
-}
-
-#[derive(Clone)]
-enum PhysicalTarget {
-    Tcp(PhysicalServer),
-    #[cfg(unix)]
-    Unix(Box<str>),
-}
-
-#[derive(Clone)]
-enum AnyTlsOutboundSecurity {
-    Plain,
-    Tls(Box<PreparedTlsClient>),
-    Reality(Arc<RealityClientConnector>),
-}
-
-#[derive(Clone)]
-struct PhysicalAnyTlsEndpoint {
-    target: PhysicalTarget,
-    #[cfg(unix)]
-    unix_buffers: UnixDialBuffers,
-    legacy_source: Option<IpAddr>,
-    native_sources: DirectDialSources,
-    security: AnyTlsOutboundSecurity,
-    platform: PlatformNetwork,
-}
-
-impl PhysicalAnyTlsEndpoint {
-    fn security_refs(&self) -> (Option<&RealityClientConnector>, Option<&PreparedTlsClient>) {
-        match &self.security {
-            AnyTlsOutboundSecurity::Plain => (None, None),
-            AnyTlsOutboundSecurity::Tls(tls) => (None, Some(tls.as_ref())),
-            AnyTlsOutboundSecurity::Reality(connector) => (Some(connector.as_ref()), None),
-        }
-    }
-
-    #[cfg(unix)]
-    async fn connect_unix(
-        &self,
-        path: &str,
-        deadline: Instant,
-        cancel: &CancellationToken,
-        facts: &Arc<RawSessionFacts>,
-        expected_scope: Option<crate::ResolverScope>,
-        counters: &Arc<RawCounters>,
-    ) -> Result<AnyTlsConnection, VlessRawFailure> {
-        let (reality, tls) = self.security_refs();
-        let io = connect_unix_transport_with_ctx(
-            path,
-            self.unix_buffers,
-            RawTransportDialContext {
-                platform: &self.platform,
-                scope: expected_scope,
-                deadline,
-                cancel,
-                facts,
-                counters,
-            },
-            reality,
-            tls,
-        )
-        .await?;
-        let meta = tls.map_or_default(|prepared| prepared.capture_raw_io_meta(&io));
-        build_anytls_connection(
-            &self.platform,
-            io,
-            expected_scope,
-            facts,
-            counters,
-            meta,
-        )
-    }
-
-    async fn connect_detour_domain(
-        &self,
-        destination: weneed_routing_core::Destination,
-        scope: Option<crate::ResolverScope>,
-        deadline: Instant,
-        cancel: &CancellationToken,
-        facts: &Arc<RawSessionFacts>,
-        counters: &Arc<RawCounters>,
-    ) -> Result<AnyTlsConnection, VlessRawFailure> {
-        let (reality, tls) = self.security_refs();
-        let (io, _) = connect_detour_destination_transport_with_ctx(
-            destination,
-            RawTransportDialContext {
-                platform: &self.platform,
-                scope,
-                deadline,
-                cancel,
-                facts,
-                counters,
-            },
-            reality,
-            tls,
-        )
-        .await?;
-        let meta = tls.map_or_default(|prepared| prepared.capture_raw_io_meta(&io));
-        build_anytls_connection(&self.platform, io, scope, facts, counters, meta)
-    }
-
-    async fn connect(
-        &self,
-        deadline: Instant,
-        cancel: &CancellationToken,
-        facts: &Arc<RawSessionFacts>,
-        expected_scope: Option<crate::ResolverScope>,
-        counters: &Arc<RawCounters>,
-    ) -> Result<AnyTlsConnection, VlessRawFailure> {
-        if cancel.is_cancelled() {
-            return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
-        }
-        if Instant::now() >= deadline {
-            return Err(VlessRawFailure::new(Phase::Connect, Kind::Deadline));
-        }
-        #[cfg(unix)]
-        let server = match &self.target {
-            PhysicalTarget::Unix(path) => {
-                return self
-                    .connect_unix(path, deadline, cancel, facts, expected_scope, counters)
-                    .await;
-            }
-            PhysicalTarget::Tcp(server) => server,
-        };
-        #[cfg(not(unix))]
-        let PhysicalTarget::Tcp(server) = &self.target;
-        let _ = self
-            .platform
-            .network_authority()
-            .begin_candidate_scoped(expected_scope)
-            .map_err(|error| {
-                VlessRawFailure::new(
-                    Phase::Connect,
-                    Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
-                )
-            })?;
-        let target = server.resolve(deadline, cancel, expected_scope).await?;
-        let (candidates, scope) = match target {
-            crate::server_resolution::ResolvedServerTarget::Socket {
-                candidates, scope, ..
-            } => (candidates, scope),
-            crate::server_resolution::ResolvedServerTarget::DetourDomain {
-                domain,
-                port,
-                scope,
-            } => {
-                let destination = weneed_routing_core::Destination::new(
-                    weneed_routing_core::Network::Tcp,
-                    Host::Domain(domain),
-                    port,
-                );
-                return self
-                    .connect_detour_domain(destination, scope, deadline, cancel, facts, counters)
-                    .await;
-            }
-        };
-        let paired: Vec<(std::net::SocketAddr, Option<IpAddr>)> = candidates
-            .iter()
-            .map(|&addr| {
-                let src = self
-                    .legacy_source
-                    .filter(|s| s.is_ipv4() == addr.is_ipv4())
-                    .or_else(|| self.native_sources.for_address(addr.ip()));
-                (addr, src)
-            })
-            .collect();
-        self.connect_tcp_candidates(&paired, scope, deadline, cancel, facts, counters)
-            .await
-    }
-
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Drives per-candidate TCP dial, TLS/ECH/REALITY handshake, and fallback error classification"
-    )]
-    async fn connect_tcp_candidates(
-        &self,
-        paired: &[(std::net::SocketAddr, Option<IpAddr>)],
-        scope: Option<crate::ResolverScope>,
-        deadline: Instant,
-        cancel: &CancellationToken,
-        facts: &Arc<RawSessionFacts>,
-        counters: &Arc<RawCounters>,
-    ) -> Result<AnyTlsConnection, VlessRawFailure> {
-        let (io, meta, lease_override) = match &self.security {
-            AnyTlsOutboundSecurity::Plain => {
-                let anti_dpi = self.platform.effective_tcp_anti_dpi(false, None, None);
-                let (socket, lease, reservation) =
-                    crate::raw_native::connect_plain_tcp_platform_candidates(
-                        &self.platform,
-                        PlatformNetworkPurpose::AnyTlsTcp,
-                        paired,
-                        deadline,
-                        scope,
-                        cancel,
-                        facts,
-                        anti_dpi.is_some(),
-                    )
-                    .await?;
-                self.platform
-                    .network_authority()
-                    .publish_candidate(&lease)
-                    .map_err(|error| {
-                        VlessRawFailure::new(
-                            Phase::Connect,
-                            Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
-                        )
-                    })?;
-                facts.update(|s| s.tcp_or_tls_ready_at = s.tcp_connected_at);
-                let io = RawIo::with_tcp_socket(
-                    RawIo::from_platform_tcp(socket, anti_dpi),
-                    lease.clone(),
-                    reservation,
-                );
-                (io, crate::vless_raw_native::TlsSessionMeta::default(), Some(lease))
-            }
-            AnyTlsOutboundSecurity::Tls(tls) => {
-                let (io, lease, reservation, _) = tls
-                    .connect_and_authenticate_candidates_with_ctx(
-                        &self.platform,
-                        PlatformNetworkPurpose::AnyTlsTcp,
-                        paired,
-                        scope,
-                        TlsHandshakeContext {
-                            deadline,
-                            cancel,
-                            facts,
-                            counters,
-                        },
-                    )
-                    .await?;
-                let meta = tls.capture_raw_io_meta(&io);
-                let io = RawIo::with_tcp_socket(io, lease.clone(), reservation);
-                (io, meta, Some(lease))
-            }
-            AnyTlsOutboundSecurity::Reality(connector) => {
-                let io = connect_reality_client_io_candidates_with_ctx(
-                    connector,
-                    paired,
-                    RawTransportDialContext {
-                        platform: &self.platform,
-                        scope,
-                        deadline,
-                        cancel,
-                        facts,
-                        counters,
-                    },
-                )
-                .await?;
-                let lease = io
-                    .network_lease()
-                    .cloned()
-                    .ok_or_else(|| VlessRawFailure::new(Phase::Authentication, Kind::Internal))?;
-                (io, crate::vless_raw_native::TlsSessionMeta::default(), Some(lease))
-            }
-        };
-        let lease = match lease_override {
-            Some(lease) => lease,
-            None => io
-                .network_lease()
-                .cloned()
-                .ok_or_else(|| VlessRawFailure::new(Phase::Connect, Kind::Internal))?,
-        };
-        let admission = EstablishmentAdmission::new(
-            self.platform.network_authority().clone(),
-            scope,
-            Some(lease.clone()),
-            true,
-        );
-        let owned = OwnedRawIo::new(io, Arc::clone(facts), counters)
-            .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?
-            .with_establishment_admission(admission.clone());
-        let conn = AnyTlsConnection::new_with_network(
-            Box::new(owned),
-            Some(admission),
-            self.platform.network_authority().clone(),
-            lease,
-        );
-        Ok(if meta.tls_auth_gen.is_some()
-            || meta.client_cert_gen.is_some()
-            || meta.cert_not_after_unix_secs.is_some()
-        {
-            conn.with_tls_meta(
-                meta.tls_auth_gen,
-                meta.client_cert_gen,
-                meta.cert_not_after_unix_secs,
-            )
-        } else {
-            conn
-        })
     }
 }
 
@@ -916,6 +519,15 @@ fn build_anytls_connection(
         .network_lease()
         .cloned()
         .ok_or_else(|| VlessRawFailure::new(Phase::Connect, Kind::Internal))?;
+    platform
+        .network_authority()
+        .publish_candidate(&lease)
+        .map_err(|error| {
+            VlessRawFailure::new(
+                Phase::Connect,
+                Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
+            )
+        })?;
     let admission = EstablishmentAdmission::new(
         platform.network_authority().clone(),
         scope,
@@ -931,50 +543,20 @@ fn build_anytls_connection(
         platform.network_authority().clone(),
         lease,
     );
-    Ok(if meta.tls_auth_gen.is_some()
-        || meta.client_cert_gen.is_some()
-        || meta.cert_not_after_unix_secs.is_some()
-    {
-        conn.with_tls_meta(
-            meta.tls_auth_gen,
-            meta.client_cert_gen,
-            meta.cert_not_after_unix_secs,
-        )
-    } else {
-        conn
-    })
-}
-
-#[derive(Clone)]
-enum PhysicalServer {
-    Endpoint(crate::server_resolution::ServerEndpointResolver),
-}
-
-impl PhysicalServer {
-    async fn resolve(
-        &self,
-        deadline: Instant,
-        cancel: &CancellationToken,
-        expected_scope: Option<crate::ResolverScope>,
-    ) -> Result<crate::server_resolution::ResolvedServerTarget, VlessRawFailure> {
-        match self {
-            Self::Endpoint(resolver) => resolver
-                .resolve_target(deadline, cancel, expected_scope)
-                .await
-                .map_err(|error| match error {
-                    crate::TcpDispatchError::Cancelled => {
-                        VlessRawFailure::new(Phase::Connect, Kind::Cancelled)
-                    }
-                    crate::TcpDispatchError::DeadlineExceeded => {
-                        VlessRawFailure::new(Phase::Connect, Kind::Deadline)
-                    }
-                    crate::TcpDispatchError::Platform(err) => {
-                        VlessRawFailure::new(Phase::Connect, Kind::Platform(err))
-                    }
-                    _ => VlessRawFailure::new(Phase::Connect, Kind::Internal),
-                }),
-        }
-    }
+    Ok(
+        if meta.tls_auth_gen.is_some()
+            || meta.client_cert_gen.is_some()
+            || meta.cert_not_after_unix_secs.is_some()
+        {
+            conn.with_tls_meta(
+                meta.tls_auth_gen,
+                meta.client_cert_gen,
+                meta.cert_not_after_unix_secs,
+            )
+        } else {
+            conn
+        },
+    )
 }
 
 fn anytls_target(target: &Destination) -> Result<TargetAddress, VlessRawFailure> {
@@ -997,7 +579,7 @@ mod protocol_label_tests {
     use super::*;
     use std::net::Ipv4Addr;
     use weneed_config_adapter::parse_native_config_json;
-    use weneed_routing_core::{FirstAddress, Network};
+    use weneed_routing_core::Network;
 
     use crate::{AllowAllSocketPolicy, PlatformNetworkCoverage};
 
@@ -1026,13 +608,9 @@ mod protocol_label_tests {
         let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), coverage);
         let endpoint = AnyTlsEndpoint::prepare(
             outbound,
-            platform,
-            None,
-            Arc::new(RawCounters::default()),
-            None,
-            Arc::new(FirstAddress),
+            RawEndpointPrepareContext::standalone(platform, Arc::new(RawCounters::default())),
         )
-        .unwrap();
+        .expect("prepare local AnyTLS client");
 
         let dest = Destination::new(Network::Tcp, Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)), 443);
         let facts = Arc::new(RawSessionFacts::new());
@@ -1051,7 +629,10 @@ mod protocol_label_tests {
             .err()
             .expect("pre-cancelled AnyTLS begin_scoped must fail");
         assert_eq!(failure.protocol, Some("anytls"));
-        assert_eq!(facts.snapshot().first_failure.unwrap().protocol, Some("anytls"));
+        assert_eq!(
+            facts.snapshot().first_failure.unwrap().protocol,
+            Some("anytls")
+        );
         let rendered = failure.to_string();
         assert!(
             rendered.starts_with("anytls "),

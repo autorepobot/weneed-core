@@ -296,10 +296,9 @@ impl Client {
         let padded = self.padding.then(|| query.with_padding());
         let wire = padded.as_ref().unwrap_or(query);
         saturating_increment(&io.counters.configured_tcp_queries);
-        if io
-            .extra
-            .is_some_and(|e| e.unix_path.is_some() || e.detour_domain.is_some())
-        {
+        if io.extra.is_some_and(|extra| {
+            extra.unix_path.is_some() || extra.detour_domain.is_some() || extra.detour_client.is_some()
+        }) {
             let res = self.query_direct_h2(wire, endpoint, scope, io).await;
             if res.is_err() {
                 saturating_increment(&io.counters.configured_tcp_failures);

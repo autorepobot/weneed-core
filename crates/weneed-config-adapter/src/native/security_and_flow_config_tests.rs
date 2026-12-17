@@ -209,7 +209,7 @@ fn security_none_forbids_handshake_timeout_across_all_8_inbound_types() {
 }
 
 #[test]
-fn quic_h3_min_version_12_and_mixed_h1_h2_alpn_subsets() {
+fn quic_h3_min_version_12_and_legacy_http_alpn_subsets() {
     // Positive: QUIC outbound & inbound accept minVersion "1.2" with omitted or "1.3" maxVersion.
     let ok_quic = minimal_doc(
         json!([{
@@ -253,22 +253,8 @@ fn quic_h3_min_version_12_and_mixed_h1_h2_alpn_subsets() {
     );
     assert!(parse_native_config_json(&bad_quic_max).is_err());
 
-    // Positive: mixed H1+H2 inbound ALPN allows single-token subsets ["h2"] and ["http/1.1"].
+    // Legacy HTTP retains its separate subset policy.
     for alpn in [json!(["h2"]), json!(["http/1.1"]), json!(["h2", "http/1.1"])] {
-        let ok_xhttp = minimal_doc(
-            json!([{
-                "tag": "xh-in",
-                "protocol": "vless",
-                "listen": {"address": "127.0.0.1", "port": 24203},
-                "transport": {"type": "xhttp", "settings": {"httpVersions": ["h1", "h2"]}},
-                "security": tls_server_sec(json!({"alpn": alpn})),
-                "settings": {"users": [{"uuid": UUID}]}
-            }]),
-            json!([{"tag": "d", "protocol": "direct"}]),
-        );
-        parse_native_config_json(&ok_xhttp)
-            .unwrap_or_else(|e| panic!("mixed H1+H2 XHTTP inbound must accept alpn={alpn}: {e}"));
-
         let valid_http_doc = minimal_doc(
             json!([{
                 "tag": "http-in",
@@ -284,23 +270,112 @@ fn quic_h3_min_version_12_and_mixed_h1_h2_alpn_subsets() {
             .unwrap_or_else(|e| panic!("mixed H1+H2 HTTP inbound must accept alpn={alpn}: {e}"));
     }
 
-    // Negative: mixed H1+H2 rejects empty ALPN, duplicates, and foreign tokens like "h3".
-    for bad_alpn in [json!([]), json!(["h3"]), json!(["h2", "h3"]), json!(["h2", "h2"])] {
-        let bad_xhttp = minimal_doc(
-            json!([{
-                "tag": "xh-in",
-                "protocol": "vless",
-                "listen": {"address": "127.0.0.1", "port": 24205},
-                "transport": {"type": "xhttp", "settings": {"httpVersions": ["h1", "h2"]}},
-                "security": tls_server_sec(json!({"alpn": bad_alpn})),
-                "settings": {"users": [{"uuid": UUID}]}
-            }]),
-            json!([{"tag": "d", "protocol": "direct"}]),
+}
+
+fn xhttp_listener_alpn_doc(transport: &serde_json::Value, tls: serde_json::Value) -> String {
+    minimal_doc(
+        json!([{
+            "tag": "xhttp-listener",
+            "protocol": "vless",
+            "listen": {"address": "127.0.0.1", "port": 24205},
+            "transport": {"type": "xhttp", "settings": transport},
+            "security": tls_server_sec(tls),
+            "settings": {"users": [{"uuid": UUID}]}
+        }]),
+        json!([{"tag": "direct", "protocol": "direct"}]),
+    )
+}
+
+#[test]
+fn xhttp_listener_alpn_keeps_configured_order_and_default_versions() {
+    for (versions, tls, expected) in [
+        (json!({}), json!({}), vec!["h2", "http/1.1"]),
+        (json!({"httpVersions": ["h1"]}), json!({"alpn": []}), vec![]),
+        (json!({}), json!({"alpn": ["http/1.1", "h2"]}), vec!["http/1.1", "h2"]),
+    ] {
+        let doc = xhttp_listener_alpn_doc(&versions, tls);
+        let plan = parse_native_config_json(&doc).expect("valid XHTTP ALPN");
+        let stream = plan.inbounds()[0].stream().expect("XHTTP stream");
+        let crate::StreamSecurityPlan::Tls(tls) = stream.security() else {
+            panic!("expected XHTTP TLS");
+        };
+        assert_eq!(
+            tls.alpn().iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+            expected
         );
-        assert!(
-            parse_native_config_json(&bad_xhttp).is_err(),
-            "mixed H1+H2 XHTTP inbound must reject alpn={bad_alpn}"
+    }
+}
+
+#[test]
+fn xhttp_listener_alpn_cannot_add_or_drop_http_versions() {
+    for alpn in [json!([]), json!(["h2"]), json!(["http/1.1"]), json!(["h3"]),
+        json!(["h2", "h3"]), json!(["h2", "h2"])] {
+        let doc = xhttp_listener_alpn_doc(&json!({}), json!({"alpn": alpn}));
+        let error = parse_native_config_json(&doc).expect_err("invalid XHTTP ALPN");
+        assert!(error.to_string().contains("httpVersions"), "{error}");
+    }
+}
+
+#[cfg(feature = "experimental-h3")]
+#[test]
+fn xhttp_listener_mixed_h3_alpn_covers_every_enabled_version() {
+    let versions = json!({"httpVersions": ["h1", "h2", "h3"]});
+    let good = xhttp_listener_alpn_doc(&versions, json!({"alpn": ["http/1.1", "h3", "h2"]}));
+    let plan = parse_native_config_json(&good).expect("complete mixed ALPN");
+    let stream = plan.inbounds()[0].stream().expect("XHTTP stream");
+    let crate::StreamSecurityPlan::Tls(tls) = stream.security() else {
+        panic!("expected XHTTP TLS");
+    };
+    assert_eq!(
+        tls.alpn().iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+        ["http/1.1", "h3", "h2"]
+    );
+    let bad = xhttp_listener_alpn_doc(&versions, json!({"alpn": ["h3", "h2"]}));
+    let error = parse_native_config_json(&bad).expect_err("incomplete mixed ALPN");
+    assert!(error.to_string().contains("httpVersions"), "{error}");
+}
+
+fn xhttp_auto_alpn_doc(tls: &serde_json::Value) -> String {
+    minimal_doc(
+        json!([{"tag": "socks", "protocol": "socks",
+            "listen": {"address": "127.0.0.1", "port": 24206}}]),
+        json!([{
+            "tag": "xhttp-peer",
+            "protocol": "vless",
+            "server": {"address": "127.0.0.1", "port": 24207},
+            "transport": {"type": "xhttp", "settings": {"httpVersion": "auto"}},
+            "security": {"type": "tls", "settings": tls},
+            "settings": {"uuid": UUID}
+        }]),
+    )
+}
+
+#[test]
+fn xhttp_auto_alpn_is_limited_to_tcp_negotiation() {
+    for (settings, expected) in [
+        (json!({}), vec!["h2", "http/1.1"]),
+        (json!({"alpn": []}), vec![]),
+        (json!({"alpn": ["http/1.1", "h2"]}), vec!["http/1.1", "h2"]),
+    ] {
+        let doc = xhttp_auto_alpn_doc(&settings);
+        let plan = parse_native_config_json(&doc).expect("valid XHTTP auto ALPN");
+        let stream = plan.outbounds()[0].stream().expect("XHTTP stream");
+        let crate::StreamSecurityPlan::Tls(tls) = stream.security() else {
+            panic!("expected XHTTP TLS");
+        };
+        assert_eq!(
+            tls.alpn().iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+            expected
         );
+    }
+    for (alpn, diagnostic) in [
+        (json!(["h3"]), "set httpVersion to"),
+        (json!(["unknown"]), "unique"),
+        (json!(["h2", "h2"]), "unique"),
+    ] {
+        let doc = xhttp_auto_alpn_doc(&json!({"alpn": alpn}));
+        let error = parse_native_config_json(&doc).expect_err("invalid XHTTP auto ALPN");
+        assert!(error.to_string().contains(diagnostic), "{error}");
     }
 }
 

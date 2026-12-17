@@ -9,49 +9,25 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_reality_server_runtime::{DeadlineError, RuntimeError};
-use crate::connection_budget::StreamBudget;
+use weneed_platform_net::connection_budget::StreamBudget;
 use crate::native_socks_transport::{NativeFrontendReport, NativeTcpDispatcher};
 use crate::raw_server_async_session::select_establishment;
-use crate::raw_tls_config::{AcceptServerTlsOutcome, accept_server_tls_async};
+use crate::tls_bridge::{AcceptServerTlsOutcome, accept_server_tls_async};
 use crate::reality_server_async_handshake::{RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix};
 use crate::reality_server_async_session::run_observed_fallback_relay;
-use crate::sni_router::{HandshakeDropGuard, SniRouterServices};
+use crate::inbound::{HandshakeDropGuard, InboundServices, InboundStream, PendingStream};
 use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver};
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawUploadReady};
-use crate::socks_session::{SocksSessionError, SocksSessionPolicy};
+use crate::socks_session::SocksSessionError;
 use crate::{SocksHandshakeIoError, TcpDispatchError};
-use super::prepare::{BareTcpRstIo, ShadowsocksInboundSecurity, ShadowsocksInboundCarrier, PreparedShadowsocksInbound};
+use crate::inbound::transport::InboundTransport;
+use super::prepare::{BareTcpRstIo, PreparedShadowsocksInbound};
+use crate::inbound::InboundSecurity;
 #[cfg(feature = "transport-grpc")]
 use super::transports::run_shadowsocks_grpc_h2;
 #[cfg(feature = "transport-legacy-http")]
 use super::transports::run_shadowsocks_legacy_http_h2;
-#[cfg(feature = "transport-xhttp")]
-use super::transports::{run_shadowsocks_xhttp_h1, run_shadowsocks_xhttp_h2};
 use super::wire_tcp::serve_shadowsocks_wire_io;
-
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-quic",
-    feature = "transport-mkcp"
-))]
-pub(super) struct RegisteredShadowsocksObserver(pub(super) crate::outbound_mux_pool::MuxRegistryGuard);
-
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-quic",
-    feature = "transport-mkcp"
-))]
-impl AsyncSocksSessionObserver for RegisteredShadowsocksObserver {
-    fn core_session_id(&self) -> Option<usize> {
-        Some(self.0.id)
-    }
-
-    fn observe(&self, _event: AsyncSocksSessionEvent, _at: Instant) {}
-}
 
 pub(super) fn handshake_read_err(kind: io::ErrorKind) -> AsyncSocksSessionError {
     SocksSessionError::Handshake(SocksHandshakeIoError::Read { kind }).into()
@@ -79,29 +55,23 @@ pub(super) fn observe_cancel<O: AsyncSocksSessionObserver + ?Sized>(
 /// Returns `AsyncSocksSessionError` if establishment deadlines overflow, outer TLS/REALITY or
 /// carrier handshakes fail, or downstream SOCKS/protocol dispatch returns a fatal error.
 #[allow(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "public direct listener entry point preserves flat runtime parameters and dispatches Plain/TLS/REALITY security"
+    reason = "The three security branches retain one admission through carrier handoff"
 )]
-pub async fn serve_shadowsocks_direct_listener<D, O>(
-    socket: crate::listener_socket::InboundStreamIo,
-    prebuf: Vec<u8>,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+pub(crate) async fn serve_shadowsocks_direct_listener(
+    request: PendingStream<'_>,
     prepared: &Arc<PreparedShadowsocksInbound>,
-    services: &Arc<SniRouterServices>,
-    dispatcher: &D,
-    admitted_at: Instant,
-    session_policy: SocksSessionPolicy,
-    cancellation: &CancellationToken,
-    observer: &O,
-    streams: &StreamBudget,
+    services: &Arc<InboundServices>,
     report: &mut AsyncRawSocksSessionReport,
-    handshake_guard: HandshakeDropGuard<'_, O>,
-) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
-where
-    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
-    O: AsyncSocksSessionObserver + ?Sized,
-{
+) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+    let PendingStream {
+        stream: InboundStream {
+            socket, endpoint, admitted_at, policy: session_policy, cancellation, observer, streams,
+        },
+        prefix: prebuf,
+        guard: handshake_guard,
+    } = request;
+    let dispatcher = services.tcp_dispatcher.as_ref();
     let verified_client = endpoint.verified_client();
     let verified_ip = endpoint.verified_client_ip();
     let route_local = endpoint.route_local();
@@ -128,8 +98,8 @@ where
         return Err(SocksSessionError::EstablishmentDeadlineOverflow.into());
     };
     match &prepared.security {
-        ShadowsocksInboundSecurity::None => match socket {
-            crate::listener_socket::InboundStreamIo::Tcp(tcp) if prepared.is_pure_tcp => {
+        InboundSecurity::None => match socket {
+            weneed_platform_net::listener_socket::InboundStreamIo::Tcp(tcp) if matches!(prepared.transport, InboundTransport::Tcp(None)) => {
                 let bare_io = BareTcpRstIo::with_prefix(tcp, prebuf);
                 let mut rst_holder = None;
                 let res = Box::pin(serve_shadowsocks_wire_io(
@@ -154,7 +124,7 @@ where
                 res
             }
             other => {
-                let prefixed = crate::prefixed_io::PrefixedIo {
+                let prefixed = weneed_platform_net::prefixed_io::PrefixedIo {
                     io: other,
                     prefix: Bytes::from(prebuf),
                 };
@@ -178,11 +148,11 @@ where
                 .await
             }
         },
-        ShadowsocksInboundSecurity::Tls {
+        InboundSecurity::Tls {
             tls,
             reject_unknown_sni,
         } => {
-            let prefixed = crate::prefixed_io::PrefixedIo {
+            let prefixed = weneed_platform_net::prefixed_io::PrefixedIo {
                 io: socket,
                 prefix: Bytes::from(prebuf),
             };
@@ -221,7 +191,7 @@ where
                 return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
             };
             if *reject_unknown_sni
-                && !crate::api_runtime::sni_or_local_ip_matches_cert(
+                && !crate::tls_bridge::sni_or_local_ip_matches_cert(
                     tls,
                     tls_stream.requested_server_name(),
                     Some(socket_local.ip()),
@@ -231,7 +201,7 @@ where
                 return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
             }
             let (mtls_cancel, _mtls_guard) =
-                crate::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
+                weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             let conn_sni = tls_stream
                 .requested_server_name()
                 .unwrap_or_default()
@@ -258,8 +228,8 @@ where
             ))
             .await
         }
-        ShadowsocksInboundSecurity::Reality(slot) => {
-            let Some(live) = slot.live.get() else {
+        InboundSecurity::Reality(slot) => {
+            let Some(live) = slot.get() else {
                 drop(handshake_guard);
                 return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
             };
@@ -355,11 +325,11 @@ pub(super) async fn serve_shadowsocks_carrier_stream<IO, D, O>(
     io: IO,
     conn_sni: String,
     conn_alpn: String,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     local_addr: SocketAddr,
     deadline: Instant,
     prepared: &Arc<PreparedShadowsocksInbound>,
-    services: &Arc<SniRouterServices>,
+    services: &Arc<InboundServices>,
     dispatcher: &D,
     admitted_at: Instant,
     cancellation: &CancellationToken,
@@ -402,26 +372,26 @@ async fn serve_shadowsocks_carrier_stream_dyn(
     io: Box<dyn crate::hooks::BoxedSyncAsyncIo>,
     conn_sni: String,
     conn_alpn: String,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     local_addr: SocketAddr,
     deadline: Instant,
     prepared: &Arc<PreparedShadowsocksInbound>,
-    services: &Arc<SniRouterServices>,
+    services: &Arc<InboundServices>,
     dispatcher: &dyn NativeTcpDispatcher<Session = RawUploadReady>,
     admitted_at: Instant,
     cancellation: &CancellationToken,
     observer: &dyn AsyncSocksSessionObserver,
     streams: &StreamBudget,
     report: &mut AsyncRawSocksSessionReport,
-    handshake_guard: Option<crate::sni_router::DynHandshakeDropGuard<'_>>,
+    handshake_guard: Option<crate::inbound::DynHandshakeDropGuard<'_>>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
-    let is_tls = !matches!(prepared.security, ShadowsocksInboundSecurity::None);
-    let is_reality = matches!(prepared.security, ShadowsocksInboundSecurity::Reality(_));
+    let is_tls = !matches!(prepared.security, InboundSecurity::None);
+    let is_reality = matches!(prepared.security, InboundSecurity::Reality(_));
     let _ = (&conn_sni, &conn_alpn, is_tls, is_reality);
-    match &prepared.carrier {
-        ShadowsocksInboundCarrier::Tcp(Some(tcp_header)) => {
+    match &prepared.transport {
+        InboundTransport::Tcp(Some(tcp_header)) => {
             let io = match select_establishment(
-                crate::tcp_http_header::accept_server(io, tcp_header),
+                weneed_stream_transport::tcp_http_header::accept_server(io, tcp_header),
                 Some(deadline),
                 cancellation,
             )
@@ -456,7 +426,7 @@ async fn serve_shadowsocks_carrier_stream_dyn(
             ))
             .await
         }
-        ShadowsocksInboundCarrier::Tcp(None) => Box::pin(serve_shadowsocks_wire_io(
+        InboundTransport::Tcp(None) => Box::pin(serve_shadowsocks_wire_io(
             io,
             false,
             None,
@@ -475,7 +445,7 @@ async fn serve_shadowsocks_carrier_stream_dyn(
         ))
         .await,
         #[cfg(feature = "transport-ws")]
-        ShadowsocksInboundCarrier::Ws(ws_opts) => {
+        InboundTransport::Ws(ws_opts) => {
             if is_tls && !conn_alpn.is_empty() && conn_alpn != "http/1.1" {
                 drop(handshake_guard);
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
@@ -483,26 +453,22 @@ async fn serve_shadowsocks_carrier_stream_dyn(
             if let Some(g) = handshake_guard {
                 drop(g);
             }
-            let Ok(ws_stream) = Box::pin(crate::ws_transport::server_upgrade(
-                io,
-                ws_opts.clone(),
+            let admission = crate::inbound_carrier::Admission::new(
+                &endpoint,
+                prepared.trusted_proxies.as_deref(),
+                (&services.log_runtime, &prepared.tag),
                 deadline,
-                cancellation.clone(),
-            ))
-            .await
+                cancellation,
+            );
+            let Ok(crate::inbound_carrier::Upgraded { shared, maintenance, endpoint }) =
+                Box::pin(admission.websocket(io, ws_opts)).await
             else {
                 if cancellation.is_cancelled() {
                     return Ok(observe_cancel(report, observer, admitted_at));
                 }
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
             };
-            let endpoint = endpoint.with_resolved_http_xff(
-                prepared.trusted_proxies.as_deref(),
-                ws_stream.xff_headers().iter().map(String::as_bytes),
-                Some((services.log_runtime.as_ref(), prepared.tag.as_ref())),
-            );
-            let (shared, maintenance) = crate::ws_transport::shared_with_maintenance(ws_stream);
-            let mut serve_fut = Box::pin(serve_shadowsocks_wire_io(
+            let serve = Box::pin(serve_shadowsocks_wire_io(
                 shared,
                 false,
                 None,
@@ -519,17 +485,12 @@ async fn serve_shadowsocks_carrier_stream_dyn(
                 report,
                 None,
             ));
-            tokio::pin!(maintenance);
-            let res = tokio::select! {
-                biased;
-                res = &mut serve_fut => res,
-                () = &mut maintenance => Err(handshake_read_err(io::ErrorKind::ConnectionAborted)),
-            };
-            let _ = maintenance.as_mut().get_mut().join_retirement().await;
-            res
+            let (result, _closure) =
+                crate::inbound_carrier::supervise(maintenance, serve, observer).await;
+            result.unwrap_or_else(|| Err(handshake_read_err(io::ErrorKind::ConnectionAborted)))
         }
         #[cfg(feature = "transport-httpupgrade")]
-        ShadowsocksInboundCarrier::HttpUpgrade(hu_plan) => {
+        InboundTransport::HttpUpgrade(hu_plan) => {
             if is_tls && !conn_alpn.is_empty() && conn_alpn != "http/1.1" {
                 drop(handshake_guard);
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
@@ -537,23 +498,20 @@ async fn serve_shadowsocks_carrier_stream_dyn(
             if let Some(g) = handshake_guard {
                 drop(g);
             }
-            let Ok((upgraded, xff_headers)) = select_establishment(
-                crate::http_upgrade::accept_with_xff(io, hu_plan),
-                Some(deadline),
+            let admission = crate::inbound_carrier::Admission::new(
+                &endpoint,
+                prepared.trusted_proxies.as_deref(),
+                (&services.log_runtime, &prepared.tag),
+                deadline,
                 cancellation,
-            )
-            .await
+            );
+            let Ok((upgraded, endpoint)) = admission.http_upgrade(io, hu_plan).await
             else {
                 if cancellation.is_cancelled() {
                     return Ok(observe_cancel(report, observer, admitted_at));
                 }
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
             };
-            let endpoint = endpoint.with_resolved_http_xff(
-                prepared.trusted_proxies.as_deref(),
-                xff_headers.iter().map(String::as_bytes),
-                Some((services.log_runtime.as_ref(), prepared.tag.as_ref())),
-            );
             Box::pin(serve_shadowsocks_wire_io(
                 upgraded,
                 false,
@@ -574,14 +532,14 @@ async fn serve_shadowsocks_carrier_stream_dyn(
             .await
         }
         #[cfg(feature = "transport-legacy-http")]
-        ShadowsocksInboundCarrier::LegacyHttp(http_plan) => {
+        InboundTransport::Http1(http_plan) | InboundTransport::H2(http_plan) => {
             use weneed_config_adapter::LegacyHttpVersions;
             if let Some(g) = handshake_guard {
                 drop(g);
             }
             let versions = http_plan.versions();
             let is_ordinary_tls = !is_reality
-                && matches!(prepared.security, ShadowsocksInboundSecurity::Tls { .. });
+                && matches!(prepared.security, InboundSecurity::Tls { .. });
             if is_ordinary_tls {
                 let valid = match versions {
                     LegacyHttpVersions::H1Only => conn_alpn.is_empty() || conn_alpn == "http/1.1",
@@ -715,7 +673,7 @@ async fn serve_shadowsocks_carrier_stream_dyn(
             .await
         }
         #[cfg(feature = "transport-grpc")]
-        ShadowsocksInboundCarrier::Grpc(grpc_cfg) => {
+        InboundTransport::Grpc { options: grpc_cfg, .. } => {
             if let Some(g) = handshake_guard {
                 drop(g);
             }
@@ -726,7 +684,7 @@ async fn serve_shadowsocks_carrier_stream_dyn(
                 ) {
                     return Err(handshake_read_err(io::ErrorKind::InvalidData));
                 }
-            } else if !matches!(prepared.security, ShadowsocksInboundSecurity::None)
+            } else if !matches!(prepared.security, InboundSecurity::None)
                 && conn_alpn != "h2"
             {
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
@@ -745,134 +703,23 @@ async fn serve_shadowsocks_carrier_stream_dyn(
             Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
         }
         #[cfg(feature = "transport-xhttp")]
-        ShadowsocksInboundCarrier::Xhttp(slot) => {
-            if let Some(g) = handshake_guard {
-                drop(g);
+        InboundTransport::Xhttp(slot) => {
+            drop(handshake_guard);
+            let negotiated = (!conn_alpn.is_empty()).then_some(conn_alpn.as_bytes());
+            let outcome = Box::pin(crate::inbound::transport::serve_xhttp_tcp(
+                io, slot, negotiated, endpoint, deadline, cancellation,
+            )).await;
+            if matches!(outcome, Ok(AsyncRawSocksSessionTermination::Cancelled)) {
+                return Ok(observe_cancel(report, observer, admitted_at));
             }
-            let Some(xhttp_rt) = slot.live.get() else {
-                return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
-            };
-            if matches!(prepared.security, ShadowsocksInboundSecurity::None) {
-                let mut io = io;
-                if xhttp_rt.allows_h2 && xhttp_rt.has_h1 {
-                    let (is_h2, preface_bytes) = select_establishment(
-                        crate::xhttp_server::read_http_preface(&mut io),
-                        Some(deadline),
-                        cancellation,
-                    )
-                    .await
-                    .map_err(|e| handshake_read_err(e.kind()))?;
-                    let prefixed = crate::prefixed_io::PrefixedIo {
-                        io,
-                        prefix: preface_bytes,
-                    };
-                    if is_h2 {
-                        Box::pin(run_shadowsocks_xhttp_h2(
-                            prefixed,
-                            xhttp_rt,
-                            endpoint,
-                            cancellation,
-                        ))
-                        .await;
-                    } else {
-                        Box::pin(run_shadowsocks_xhttp_h1(
-                            prefixed,
-                            xhttp_rt,
-                            endpoint,
-                            cancellation,
-                            prepared.shutdown_timeout,
-                        ))
-                        .await;
-                    }
-                } else if xhttp_rt.allows_h2 {
-                    Box::pin(run_shadowsocks_xhttp_h2(
-                        io,
-                        xhttp_rt,
-                        endpoint,
-                        cancellation,
-                    ))
-                    .await;
-                } else if xhttp_rt.has_h1 {
-                    Box::pin(run_shadowsocks_xhttp_h1(
-                        io,
-                        xhttp_rt,
-                        endpoint,
-                        cancellation,
-                        prepared.shutdown_timeout,
-                    ))
-                    .await;
-                } else {
-                    return Err(handshake_read_err(io::ErrorKind::InvalidData));
-                }
-            } else if is_reality {
-                let mut io = io;
-                let (is_h2, prefix) = match select_establishment(
-                    crate::xhttp_server::read_reality_preface(
-                        &mut io,
-                        Some(conn_alpn.as_bytes()),
-                        xhttp_rt.has_h1,
-                        xhttp_rt.allows_h2,
-                    ),
-                    Some(deadline),
-                    cancellation,
-                )
-                .await
-                {
-                    Ok(preface) => preface,
-                    Err(_) if cancellation.is_cancelled() => {
-                        return Ok(observe_cancel(report, observer, admitted_at));
-                    }
-                    Err(err) => return Err(handshake_read_err(err.kind())),
-                };
-                let io = crate::prefixed_io::PrefixedIo { io, prefix };
-                if is_h2 {
-                    Box::pin(run_shadowsocks_xhttp_h2(io, xhttp_rt, endpoint, cancellation)).await;
-                } else {
-                    Box::pin(run_shadowsocks_xhttp_h1(
-                        io,
-                        xhttp_rt,
-                        endpoint,
-                        cancellation,
-                        prepared.shutdown_timeout,
-                    ))
-                    .await;
-                }
-            } else {
-                match conn_alpn.as_str() {
-                    "h2" if xhttp_rt.allows_h2 => {
-                        Box::pin(run_shadowsocks_xhttp_h2(
-                            io,
-                            xhttp_rt,
-                            endpoint,
-                            cancellation,
-                        ))
-                        .await;
-                    }
-                    "http/1.1" | "" if xhttp_rt.has_h1 => {
-                        Box::pin(run_shadowsocks_xhttp_h1(
-                            io,
-                            xhttp_rt,
-                            endpoint,
-                            cancellation,
-                            prepared.shutdown_timeout,
-                        ))
-                        .await;
-                    }
-                    _ => return Err(handshake_read_err(io::ErrorKind::InvalidData)),
-                }
-            }
-            if cancellation.is_cancelled() {
-                Ok(observe_cancel(report, observer, admitted_at))
-            } else {
-                Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
-            }
+            outcome
         }
         #[cfg(feature = "transport-quic")]
-        ShadowsocksInboundCarrier::Quic(_) => {
+        InboundTransport::Quic(_) => {
             Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into())
         }
         #[cfg(feature = "transport-mkcp")]
-        ShadowsocksInboundCarrier::Mkcp(_) => {
+        InboundTransport::Mkcp(_) => {
             Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into())
         }
     }

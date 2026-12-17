@@ -19,7 +19,7 @@ use weneed_runtime::{
     H1ServerPolicy, PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy,
     SocksListenerPolicy, SocksSessionPolicy, XhttpH1PacketApplicationRouter,
 };
-use weneed_xhttp::vless_encryption_handshake::ServerEncryptionRuntime;
+use weneed_stream_transport::vless_encryption_handshake::ServerEncryptionRuntime;
 use weneed_xhttp::xhttp_h2_legacy::{LegacyDownlinkWriter, XhttpH2LegacyApplicationUpload};
 
 const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";

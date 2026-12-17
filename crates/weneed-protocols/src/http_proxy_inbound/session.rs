@@ -12,8 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weneed_config_adapter::{ConnectReplyMode, MixedInboundPlan};
 use weneed_reality_server_flight::CancellationToken;
 
-use crate::connection_budget::StreamBudget;
-use crate::listener_socket::InboundStreamIo;
+use weneed_platform_net::connection_budget::StreamBudget;
+use weneed_platform_net::listener_socket::InboundStreamIo;
 use crate::native_socks_relay::{
     AsyncPolicyMonitor, HttpSingUotContext, SocksSessionContext, serve_native_socks_io,
 };
@@ -21,13 +21,13 @@ use crate::native_socks_transport::{
     NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeSocksRead,
     NativeStreamingWrite, NativeUploadReady,
 };
-use crate::outbound_group::GroupCancellation;
+use crate::policy_types::GroupCancellation;
 use crate::socks_async_auth::SocksAsyncAuthHandle;
 use crate::socks_async_session::{
     AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver,
 };
 use crate::socks_handshake::{PendingSocksConnect, SocksConnectHost, SocksReplyVersion};
-use crate::stats_runtime::stats_user_for_inbound;
+use crate::stats_hooks::stats_user_for_inbound;
 use crate::{
     PolicyRejectReason, SocksHandshakeIoError, SocksSessionError, SocksSessionPolicy,
     TcpDispatchError,
@@ -432,7 +432,7 @@ where
 
         let now_ms = dispatcher
             .ntp_clock()
-            .map_or_else(crate::ntp_sync::system_now_unix_ms, |c| c.now_unix_ms());
+            .map_or_else(weneed_platform_net::ntp_clock::system_now_unix_ms, |c| c.now_unix_ms());
         let skip_auth = plan.skips_auth(peer_ip);
         let auth_required = plan.user_store().auth_required();
         let authed_username: Option<Box<str>> = if !skip_auth && auth_required {

@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::sync::atomic::AtomicU16;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,20 +26,20 @@ use http::{HeaderValue, Method, Response, StatusCode};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use rustls::pki_types::CertificateDer;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use weneed_config_adapter::{
     InboundAccessControl, InboundHandlerPlan, NativeHysteria2InboundPlan, NativeQuicCongestion,
     NativeQuicGeneralPlan, GeneralQuicLimits, mbps_to_bps,
 };
-use weneed_h3_transport::congestion::{
+use weneed_quic_transport::congestion::{
     BbrProfile, CongestionStrategy, ProfiledBbrConfig, SwitchableCongestionFactory,
     SwitchableCongestionHandle,
 };
 use weneed_h3_transport::{h3, h3_quinn};
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::Network;
 use weneed_routing_core::{Host, InboundIdentity, InboundProtocol};
 
@@ -52,25 +52,25 @@ use super::protocol::{
     HEADER_CC_RX, HEADER_PADDING, HEADER_UDP, parse_cc_rx_header, parse_host_port,
     random_padding_ascii, read_tcp_request_after_type, read_varint, write_tcp_response,
 };
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::protocol::{
     DEFAULT_MAX_DATAGRAM_FRAME_SIZE, UdpDatagramFrame, UdpDefragmenter, encode_fragmented_udp,
     parse_destination,
 };
 use crate::connection_policy::AdmittedPolicySession;
 use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeUploadReady};
-use crate::ntp_sync::NtpClock;
-use crate::outbound_mux_pool::{MuxRegistryGuard, NullMuxObserver};
-use crate::quic_shared::{
+use weneed_platform_net::ntp_clock::NtpClock;
+use crate::hooks::NullMuxObserver;
+use weneed_quic_transport::{
     MultiSocketUdpAdapter, QuicMemoryBudget, QuicTransportSpec, QuicWindowDefaults,
     build_transport_windows, prepare_endpoint_config,
 };
-use crate::raw_tls_config::{PreparedServerTls, prepared_server_with_admission};
-use crate::sni_router::SniRouterServices;
+use weneed_tls_certs::raw_tls_config::{PreparedServerTls, prepared_server_with_admission};
+use crate::inbound::InboundServices;
 use crate::socks_handshake::{PendingSocksConnect, SocksConnectHost, SocksReplyVersion};
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
-use crate::stats_runtime::NewConnectionMetadata;
-use crate::tls_client_auth::ClientCertificateAdmission;
+use crate::stats_hooks::NewConnectionMetadata;
+use weneed_tls_certs::tls_client_auth::ClientCertificateAdmission;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MASQ_BODY_CAP: usize = 512 * 1024;
 const UNATTENDED_MASQ_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -169,7 +169,7 @@ impl rustls::server::ResolvesServerCert for ScopedAddrCertResolver {
         &self,
         client_hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        let _guard = crate::raw_tls_config::enter_tls_handshake_addrs(self.peer_ip, self.local_ip);
+        let _guard = weneed_tls_certs::raw_tls_config::enter_tls_handshake_addrs(self.peer_ip, self.local_ip);
         self.inner.resolve(client_hello)
     }
 }
@@ -387,12 +387,6 @@ impl PreparedHysteria2Inbound {
     }
 }
 
-pub struct BoundHy2Socket {
-    pub socket: std::net::UdpSocket,
-    pub local_addr: SocketAddr,
-    pub access_control: Option<Arc<InboundAccessControl>>,
-}
-
 /// Return tuple of [`prepare_hysteria2_endpoint`]: bound QUIC endpoint, primary ACL, per-connection cost, and optional Realm demux socket.
 pub type PreparedHysteria2Endpoint = (
     quinn::Endpoint,
@@ -402,14 +396,14 @@ pub type PreparedHysteria2Endpoint = (
 );
 
 /// Binds the QUIC/H3 endpoint synchronously on the active tokio runtime BEFORE reporting ready,
-/// returning a serving future that runs until `stop` or `parent` is cancelled.
+/// returning a serving future that runs until the session stop signal is cancelled.
 ///
 /// # Errors
 /// Returns an I/O error if no sockets are provided, TLS/obfuscation setup fails, or QUIC endpoint binding fails.
 pub fn prepare_hysteria2_endpoint(
     prepared: &PreparedHysteria2Inbound,
-    bound_sockets: Vec<BoundHy2Socket>,
-    services: &SniRouterServices,
+    bound_sockets: Vec<crate::inbound::BoundDatagram>,
+    services: &InboundServices,
     max_active_sessions: usize,
     max_pending_handshakes: usize,
 ) -> io::Result<PreparedHysteria2Endpoint> {
@@ -444,7 +438,7 @@ pub fn prepare_hysteria2_endpoint(
         let bound_addr = bs.socket.local_addr().unwrap_or(bs.local_addr);
         let acl = bs.access_control;
         let base = quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, bs.socket)?;
-        let filtered = crate::vless_quic::wrap_abstract_udp_socket(base, socket_quic_general);
+        let filtered = crate::quic_socket::wrap_abstract_udp_socket(base, socket_quic_general);
         let under_obfs: Arc<dyn quinn::AsyncUdpSocket> = if has_realm {
             let demux = crate::hysteria_realm::RealmDemuxUdpSocket::wrap(filtered);
             if realm_demux.is_none() {
@@ -562,7 +556,7 @@ fn build_server_transport_config(
         max_concurrent_uni_streams: Some(64),
         congestion_override: Some(factory),
     });
-    let cost = crate::vless_quic::configure_datagram_budget(
+    let cost = weneed_quic_transport::runtime::configure_datagram_budget(
         &mut transport, windows, prepared.plan.datagram_queues(),
     );
     ((transport, cost), cc_handle)
@@ -574,7 +568,7 @@ fn select_per_conn_tls_config(
     local_ip: Option<IpAddr>,
     raw_hello: Option<&[u8]>,
 ) -> rustls::ServerConfig {
-    let base_tls = crate::raw_tls_config::refresh_server_config_ech_for_hello(
+    let base_tls = weneed_tls_certs::raw_tls_config::refresh_server_config_ech_for_hello(
         &prepared.tls.config,
         raw_hello,
     );
@@ -597,7 +591,7 @@ fn build_per_conn_server_config(
     peer_addr: SocketAddr,
     origin: &ListenPacketOrigin,
     raw_hello: Option<&[u8]>,
-    services: &SniRouterServices,
+    services: &InboundServices,
     max_pending_handshakes: usize,
 ) -> (quinn::ServerConfig, SwitchableCongestionHandle) {
     let per_conn_tls =
@@ -632,17 +626,17 @@ fn spawn_realm_agent_task(
     prepared: &PreparedHysteria2Inbound,
     realm_demux: Option<Arc<crate::hysteria_realm::RealmDemuxUdpSocket>>,
     local_addr: SocketAddr,
-    services: &Arc<SniRouterServices>,
-    parent: &CancellationToken,
+    services: &Arc<InboundServices>,
+    accept_stop: &CancellationToken,
     realm_stop: &CancellationToken,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let (realm_plan, demux) = (prepared.plan.realm().cloned()?, realm_demux?);
     let r_stop = realm_stop.clone();
-    let r_parent = parent.clone();
+    let r_admission = accept_stop.clone();
     let r_svc = Arc::clone(services);
     Some(tokio::spawn(async move {
         tokio::select! {
-            () = r_parent.cancelled() => {},
+            () = r_admission.cancelled() => {},
             () = run_realm_server_agent(realm_plan, demux, local_addr, r_svc, r_stop) => {},
         }
     }))
@@ -687,13 +681,13 @@ pub async fn run_hysteria2_endpoint(
     primary_acl: Option<Arc<InboundAccessControl>>,
     per_conn_cost: u64,
     local_addr: SocketAddr,
-    services: Arc<SniRouterServices>,
-    listener_budget: Arc<crate::connection_budget::ConnectionBudget>,
+    services: Arc<InboundServices>,
+    listener_budget: Arc<weneed_platform_net::connection_budget::ConnectionBudget>,
     max_active_sessions: usize,
     max_pending_handshakes: usize,
     memory_budget: Arc<QuicMemoryBudget>,
     realm_demux: Option<Arc<crate::hysteria_realm::RealmDemuxUdpSocket>>,
-    parent: CancellationToken,
+    accept_stop: CancellationToken,
     stop: CancellationToken,
 ) {
     let mut tls_cfg = (*prepared.tls.current_config()).clone();
@@ -713,20 +707,25 @@ pub async fn run_hysteria2_endpoint(
         realm_demux,
         local_addr,
         &services,
-        &parent,
+        &accept_stop,
         &realm_stop,
     );
 
     let active_connections = Arc::new(AtomicUsize::new(0));
     let mut tasks = JoinSet::new();
     let max_conns = max_active_sessions.max(1);
+    let mut accepting = true;
 
     loop {
         tokio::select! {
             biased;
-            () = parent.cancelled() => break,
             () = stop.cancelled() => break,
-            incoming = endpoint.accept() => {
+            () = accept_stop.cancelled(), if accepting => {
+                accepting = false;
+                endpoint.set_server_config(None);
+            }
+            _ = tasks.join_next(), if !tasks.is_empty() => {}
+            incoming = endpoint.accept(), if accepting => {
                 let Some(incoming) = incoming else { break };
                 let peer_addr = SocketAddr::new(
                     incoming.remote_address().ip().to_canonical(),
@@ -763,6 +762,10 @@ pub async fn run_hysteria2_endpoint(
                     None => Ok(None),
                 };
 
+                let Some(activity) = services.registry.admit_ingress(&accept_stop) else {
+                    incoming.refuse();
+                    continue;
+                };
                 active_connections.fetch_add(1, Ordering::AcqRel);
                 let active_ref = Arc::clone(&active_connections);
                 let prep_c = Arc::clone(&prepared);
@@ -789,6 +792,7 @@ pub async fn run_hysteria2_endpoint(
                             continue;
                         };
                         tasks.spawn(async move {
+                            let _activity = activity;
                             let _conn_count = ActiveCountGuard(active_ref);
                             let _mem_guard = mem_guard;
                             serve_hy2_connection(
@@ -809,6 +813,7 @@ pub async fn run_hysteria2_endpoint(
                         let quic_crypto_c = Arc::clone(&quic_crypto);
                         let dcid_vec = orig_dcid.as_ref().to_vec();
                         tasks.spawn(async move {
+                            let _activity = activity;
                             let _conn_count = ActiveCountGuard(active_ref);
                             let _mem_guard = mem_guard;
                             let raw_hello = if let Some(cache) = prep_c.ech_cache.as_ref() {
@@ -865,7 +870,7 @@ struct RealmAgentEnv<'a> {
     http_client: &'a crate::hysteria_realm::RealmHttpClient,
     local_addr: SocketAddr,
     mapped_addr: Option<SocketAddr>,
-    services: &'a SniRouterServices,
+    services: &'a InboundServices,
     stop: &'a CancellationToken,
 }
 
@@ -1051,7 +1056,7 @@ async fn run_realm_server_agent(
     realm: weneed_config_adapter::NativeHysteria2RealmPlan,
     demux: Arc<crate::hysteria_realm::RealmDemuxUdpSocket>,
     local_addr: SocketAddr,
-    services: Arc<SniRouterServices>,
+    services: Arc<InboundServices>,
     stop: CancellationToken,
 ) {
     let Ok(http_client) = crate::hysteria_realm::RealmHttpClient::new(
@@ -1169,7 +1174,7 @@ async fn discover_realm_server_addrs(
     demux: &Arc<crate::hysteria_realm::RealmDemuxUdpSocket>,
     local_addr: SocketAddr,
     mapped_addr: Option<SocketAddr>,
-    services: &SniRouterServices,
+    services: &InboundServices,
     timeout: Duration,
     stop: &CancellationToken,
 ) -> Vec<String> {
@@ -1229,8 +1234,8 @@ async fn serve_hy2_connection(
     local_addr: SocketAddr,
     acl: Option<Arc<InboundAccessControl>>,
     prepared: Arc<PreparedHysteria2Inbound>,
-    services: Arc<SniRouterServices>,
-    listener_budget: Arc<crate::connection_budget::ConnectionBudget>,
+    services: Arc<InboundServices>,
+    listener_budget: Arc<weneed_platform_net::connection_budget::ConnectionBudget>,
     cc_handle: SwitchableCongestionHandle,
     stop: CancellationToken,
 ) {
@@ -1274,9 +1279,9 @@ async fn serve_hy2_connection(
         return;
     };
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp_advertised = prepared.plan.udp_relay() && services.udp_dispatcher.is_some();
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let udp_advertised = false;
 
     let Ok(Some(auth_user)) = authenticate_or_masquerade(
@@ -1330,6 +1335,7 @@ async fn serve_hy2_connection(
     let ctx = Arc::new(Hy2SessionContext {
         inbound_tag: prepared.tag.clone(),
         identity: Arc::clone(&prepared.identity),
+        #[cfg(feature = "udp-relay")]
         udp_nat: prepared.plan.udp_nat(),
         local_addr,
         acl: acl.clone(),
@@ -1349,7 +1355,7 @@ async fn serve_hy2_connection(
     ) as usize;
     let tcp_fut = run_server_tcp_loop(tcp_conn, tcp_ctx, max_streams, tcp_cancel);
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp_fut = {
         let udp_conn = conn.clone();
         let udp_ctx = Arc::clone(&ctx);
@@ -1383,7 +1389,7 @@ async fn serve_hy2_connection(
             }
         }
     };
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let udp_fut = std::future::pending::<()>();
 
     let uni_conn = conn.clone();
@@ -1457,7 +1463,7 @@ async fn authenticate_or_masquerade(
     peer_addr: SocketAddr,
     udp_advertised: bool,
     cc_handle: &SwitchableCongestionHandle,
-    services: &SniRouterServices,
+    services: &InboundServices,
     stop: &CancellationToken,
 ) -> Result<Option<Hysteria2AuthenticatedUser>, ()> {
     let mut deadline = Instant::now() + UNATTENDED_MASQ_IDLE_TIMEOUT;
@@ -1570,7 +1576,7 @@ fn resolve_hy2_handshake_timeout_from_parts(
 
 fn resolve_hy2_handshake_timeout(
     prepared: &PreparedHysteria2Inbound,
-    services: &SniRouterServices,
+    services: &InboundServices,
 ) -> Duration {
     resolve_hy2_handshake_timeout_from_parts(
         prepared.plan.handshake_timeout_secs(),
@@ -1644,14 +1650,15 @@ fn negotiate_server_cc(
 struct Hy2SessionContext {
     inbound_tag: Box<str>,
     identity: Arc<InboundIdentity>,
+    #[cfg(feature = "udp-relay")]
     udp_nat: weneed_config_adapter::NativeTunUdpNatPlan,
     local_addr: SocketAddr,
     acl: Option<Arc<InboundAccessControl>>,
     client_admission: ClientCertificateAdmission,
     auth_user: Hysteria2AuthenticatedUser,
     admitted_policy: Option<Arc<AdmittedPolicySession>>,
-    services: Arc<SniRouterServices>,
-    session_permit: Mutex<crate::connection_budget::InboundSessionPermit>,
+    services: Arc<InboundServices>,
+    session_permit: Mutex<weneed_platform_net::connection_budget::InboundSessionPermit>,
 }
 
 impl Hy2SessionContext {
@@ -1841,13 +1848,14 @@ async fn handle_hy2_tcp_stream(
         Vec::new(),
         Some(Arc::clone(&ctx.identity)),
         weneed_routing_core::InboundPrincipal::authenticated(
-            weneed_routing_core::OwnedInboundUser::Hysteria2 {
+            weneed_routing_core::OwnedInboundUser::Account {
+                protocol: weneed_routing_core::AccountProtocol::Hysteria2,
                 account_id: ctx.auth_user.account_id.clone(),
                 name: ctx.auth_user.name.clone(),
             },
         ),
     )
-    .with_endpoint_context(crate::proxy_protocol::InboundEndpointContext::direct_tcp(
+    .with_endpoint_context(weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(
         ctx.local_addr,
         peer_addr,
     ));
@@ -1892,7 +1900,7 @@ async fn handle_hy2_tcp_stream(
         }
     }
 
-    let reg_guard = MuxRegistryGuard::register(&ctx.services.registry);
+    let reg_guard = ctx.services.registry.register();
     let mut sniff_source = Hy2SniffSource {
         recv: &mut recv,
         send: &mut send,
@@ -1903,7 +1911,7 @@ async fn handle_hy2_tcp_stream(
     let outcome = dispatcher
         .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
             pending: &pending,
-            session_id: Some(reg_guard.id),
+            session_id: Some(reg_guard.id()),
             deadline: setup_deadline,
             cancel: &cancel,
             scope: None,
@@ -2001,14 +2009,14 @@ async fn handle_hy2_tcp_stream(
     );
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct Hy2AdaptiveSession {
     tx: mpsc::Sender<(weneed_routing_core::Destination, Vec<u8>)>,
     pool: Arc<crate::adaptive_udp_nat_pool::AdaptiveUdpNatPool>,
     cancel: CancellationToken,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn format_hy2_reply_addr(dest: &weneed_routing_core::Destination) -> String {
     match dest.host() {
         weneed_routing_core::Host::Ip(IpAddr::V4(v4)) => format!("{v4}:{}", dest.port()),
@@ -2017,7 +2025,7 @@ fn format_hy2_reply_addr(dest: &weneed_routing_core::Destination) -> String {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct Hy2UdpRelayArgs {
     session_id: u32,
     rx: mpsc::Receiver<(weneed_routing_core::Destination, Vec<u8>)>,
@@ -2031,7 +2039,7 @@ struct Hy2UdpRelayArgs {
     _sub_policy: Option<AdmittedPolicySession>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_arguments,
     clippy::option_option,
@@ -2041,7 +2049,7 @@ fn open_hy2_udp_session(
     session_id: u32,
     current_peer: SocketAddr,
     first_pkt: (weneed_routing_core::Destination, Vec<u8>),
-    udp_dispatcher: &Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>,
+    udp_dispatcher: &Arc<dyn crate::udp_hooks::UdpDispatcher>,
     conn: &quinn::Connection,
     ctx: &Arc<Hy2SessionContext>,
     udp_idle_base: Option<Duration>,
@@ -2076,7 +2084,8 @@ fn open_hy2_udp_session(
             Some(current_peer),
             None,
             weneed_routing_core::InboundPrincipal::authenticated(
-                weneed_routing_core::OwnedInboundUser::Hysteria2 {
+                weneed_routing_core::OwnedInboundUser::Account {
+                    protocol: weneed_routing_core::AccountProtocol::Hysteria2,
                     account_id: ctx.auth_user.account_id.clone(),
                     name: ctx.auth_user.name.clone(),
                 },
@@ -2114,7 +2123,7 @@ fn open_hy2_udp_session(
     })
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::option_option,
     reason = "3-state explicit UDP idle timeout: None=inherit, Some(None)=unlimited (0s), Some(Some(d))=finite"
@@ -2211,7 +2220,7 @@ async fn run_server_udp_loop(
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 async fn relay_server_udp_session(args: Hy2UdpRelayArgs) {
     let Hy2UdpRelayArgs {
         session_id,
@@ -2616,7 +2625,7 @@ mod tests {
         use super::{
             PreparedHysteria2Inbound, build_server_transport_config, initial_server_strategy,
         };
-        use crate::quic_shared::{QuicMemoryBudget, QuicTransportSpec, QuicWindowDefaults, build_transport_config};
+        use weneed_quic_transport::{QuicMemoryBudget, QuicTransportSpec, QuicWindowDefaults, build_transport_config};
         use std::net::{Ipv4Addr, SocketAddr};
         use std::sync::Arc;
         use std::time::Duration;

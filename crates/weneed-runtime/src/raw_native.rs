@@ -9,7 +9,15 @@ use weneed_config_adapter::{OutboundHandlerPlan, OutboundProtocolPlan};
 
 use crate::vless_raw_native::{RawEndpoint, RawEndpointPrepareContext, VlessRawPrepareError};
 
+mod adapter;
+mod clients;
+mod resources;
 mod stream;
+
+#[cfg(feature = "udp-relay")]
+pub(crate) use adapter::DatagramAdapter;
+pub(crate) use adapter::RelayRequest;
+pub(crate) use resources::RelayOwners;
 #[cfg(test)]
 mod tests;
 pub(crate) use stream::{OpenPurpose, StreamOpenError, StreamRequest};
@@ -35,14 +43,7 @@ pub(crate) struct RawNativeEndpoint {
 #[derive(Clone)]
 pub(crate) enum EndpointTransport {
     Stream(Arc<RawEndpoint>),
-    #[cfg(feature = "transport-anytls")]
-    AnyTls(Arc<crate::anytls_native::AnyTlsEndpoint>),
-    #[cfg(feature = "transport-hysteria2")]
-    Hysteria2(Arc<crate::hysteria2::Hysteria2OutboundEndpoint>),
-    #[cfg(feature = "transport-tuic")]
-    Tuic(Arc<crate::tuic::TuicOutboundEndpoint>),
-    Http(Arc<crate::proxy_outbound::HttpOutboundEndpoint>),
-    Socks(Arc<crate::proxy_outbound::SocksOutboundEndpoint>),
+    Relay(adapter::Binding),
     VlessReverse(Arc<crate::vless_reverse::PortalOutboundEndpoint>),
     Wireguard(Arc<crate::wireguard::WireguardEndpointRuntime>),
 }
@@ -84,7 +85,7 @@ impl RawNativeEndpoint {
         &self.transport
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(crate) const fn relay_capabilities(&self) -> weneed_config_adapter::RelayCapabilities {
         self.descriptor.capabilities
     }
@@ -92,14 +93,11 @@ impl RawNativeEndpoint {
     pub(crate) fn prepare(
         outbound: &OutboundHandlerPlan,
         inputs: RawEndpointPrepareContext<'_>,
+        registration: Option<(&mut RelayOwners, usize)>,
     ) -> Result<Self, RawNativePrepareError> {
         crate::protocols_runtime_bridge::ensure_protocols_runtime_hooks_installed();
         let descriptor = outbound.protocol().descriptor();
-        #[cfg(any(
-            feature = "transport-anytls",
-            feature = "transport-hysteria2",
-            feature = "transport-tuic"
-        ))]
+        #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
         let clock = inputs
             .runtime
             .as_ref()
@@ -113,17 +111,12 @@ impl RawNativeEndpoint {
                 .map_err(RawNativePrepareError::Transport),
             #[cfg(feature = "transport-anytls")]
             OutboundProtocolPlan::AnyTls(_) => {
-                let mut endpoint = crate::anytls_native::AnyTlsEndpoint::prepare(
-                    outbound,
-                    inputs.platform,
-                    inputs.client,
-                    inputs.counters,
-                    inputs.resolution_backend,
-                    inputs.selector,
-                )
-                .map_err(RawNativePrepareError::Transport)?;
-                endpoint.set_ntp_clock(clock);
-                Ok(EndpointTransport::AnyTls(Arc::new(endpoint)))
+                let endpoint = crate::anytls_native::AnyTlsEndpoint::prepare(outbound, inputs)
+                    .map_err(RawNativePrepareError::Transport)?;
+                if let Some((owners, index)) = registration {
+                    owners.anytls.register(index, endpoint.client());
+                }
+                Ok(EndpointTransport::Relay(adapter::Binding::new(endpoint)))
             }
             #[cfg(feature = "transport-hysteria2")]
             OutboundProtocolPlan::Hysteria2(plan) => {
@@ -133,7 +126,11 @@ impl RawNativeEndpoint {
                 )
                 .map_err(RawNativePrepareError::Transport)?;
                 endpoint.set_ntp_clock(clock);
-                Ok(EndpointTransport::Hysteria2(Arc::new(endpoint)))
+                if let Some((owners, _)) = registration {
+                    endpoint.register_pool(&mut owners.quic).map_err(RawNativePrepareError::Transport)?;
+                    owners.pending_dispatchers.push(endpoint.clone());
+                }
+                Ok(EndpointTransport::Relay(adapter::Binding::new(endpoint)))
             }
             #[cfg(feature = "transport-tuic")]
             OutboundProtocolPlan::Tuic(plan) => {
@@ -143,18 +140,26 @@ impl RawNativeEndpoint {
                 )
                 .map_err(RawNativePrepareError::Transport)?;
                 endpoint.set_ntp_clock(clock);
-                Ok(EndpointTransport::Tuic(Arc::new(endpoint)))
+                if let Some((owners, _)) = registration {
+                    endpoint.register_pool(&mut owners.quic).map_err(RawNativePrepareError::Transport)?;
+                }
+                Ok(EndpointTransport::Relay(adapter::Binding::new(endpoint)))
             }
-            OutboundProtocolPlan::Http(_) => crate::proxy_outbound::HttpOutboundEndpoint::prepare(
-                outbound,
-                inputs.platform,
-                inputs.client,
-                inputs.counters,
-                inputs.resolution_backend,
-                inputs.selector,
-            )
-            .map(|ep| EndpointTransport::Http(Arc::new(ep)))
-            .map_err(RawNativePrepareError::Transport),
+            OutboundProtocolPlan::Http(_) => {
+                let endpoint = crate::proxy_outbound::HttpOutboundEndpoint::prepare(
+                    outbound,
+                    inputs.platform,
+                    inputs.client,
+                    inputs.counters,
+                    inputs.resolution_backend,
+                    inputs.selector,
+                )
+                .map_err(RawNativePrepareError::Transport)?;
+                if let Some((owners, _)) = registration {
+                    owners.http.push(endpoint.clone());
+                }
+                Ok(EndpointTransport::Relay(adapter::Binding::new(endpoint)))
+            }
             OutboundProtocolPlan::Socks(_) => {
                 crate::proxy_outbound::SocksOutboundEndpoint::prepare(
                     outbound,
@@ -164,7 +169,7 @@ impl RawNativeEndpoint {
                     inputs.resolution_backend,
                     inputs.selector,
                 )
-                .map(|ep| EndpointTransport::Socks(Arc::new(ep)))
+                .map(|ep| EndpointTransport::Relay(adapter::Binding::new(ep)))
                 .map_err(RawNativePrepareError::Transport)
             }
             OutboundProtocolPlan::VlessReverse(rev) => {
@@ -191,6 +196,32 @@ impl RawNativeEndpoint {
                 "outbound uses a dedicated route or network endpoint",
             )),
         }?;
+        Self::bind(descriptor, transport)
+    }
+
+    fn bind(
+        descriptor: weneed_config_adapter::OutboundDescriptor,
+        transport: EndpointTransport,
+    ) -> Result<Self, RawNativePrepareError> {
+        if descriptor.capabilities.icmp && matches!(&transport, EndpointTransport::Relay(_)) {
+            return Err(RawNativePrepareError::Unsupported(
+                "ICMP capability requires a network endpoint",
+            ));
+        }
+        #[cfg(feature = "udp-relay")]
+        let transport = match transport {
+            EndpointTransport::Relay(mut binding) => {
+                if !descriptor.capabilities.udp {
+                    binding.datagrams = None;
+                } else if binding.datagrams.is_none() {
+                    return Err(RawNativePrepareError::Unsupported(
+                        "UDP capability requires a datagram adapter",
+                    ));
+                }
+                EndpointTransport::Relay(binding)
+            }
+            other => other,
+        };
         Ok(Self {
             descriptor,
             transport,
@@ -216,10 +247,8 @@ impl RawNativeEndpoint {
     #[cfg(feature = "transport-grpc")]
     pub(crate) fn grpc_mut(&mut self) -> Option<&mut crate::grpc_client::GrpcClientPool> {
         match &mut self.transport {
-            EndpointTransport::Stream(endpoint) => Arc::make_mut(endpoint).grpc.as_mut(),
+            EndpointTransport::Stream(endpoint) => Arc::make_mut(endpoint).grpc_pool_mut(),
             _ => None,
         }
     }
 }
-
-pub(crate) use weneed_protocols::plain_tcp::connect_plain_tcp_platform_candidates;

@@ -17,6 +17,8 @@ use super::*;
 
 #[path = "closure_observation_tests.rs"]
 mod closure_observation_tests;
+#[path = "terminal_order_tests.rs"]
+mod terminal_order_tests;
 
 // The stream checks std::time::Instant as well as the Tokio timer. Leave room
 // for preemption between arming a real deadline and polling the blocked IO.
@@ -2292,7 +2294,7 @@ async fn local_carrier_shutdown_error_keeps_its_original_typed_source_after_ws_c
 )]
 async fn strict_real_tls13_ws_close_flushes_local_carrier_before_releasing_tcp() {
     use crate::raw_tls_async::RawTlsAsyncStream;
-    use crate::reality_async::RustlsAsyncStream;
+    use weneed_stream_transport::reality_async::RustlsAsyncStream;
     use crate::vless_raw_state::RawSessionFacts;
     use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
     let certificate = rcgen::generate_simple_self_signed(vec!["ws-retire.test".into()]).unwrap();
@@ -2499,7 +2501,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for WsTlsShutdownGate<IO> {
 )]
 async fn real_tls_close_keeps_physical_owner_while_peer_notify_is_gated() {
     use crate::raw_tls_async::RawTlsAsyncStream;
-    use crate::reality_async::RustlsAsyncStream;
+    use weneed_stream_transport::reality_async::RustlsAsyncStream;
     use crate::vless_raw_state::RawSessionFacts;
     use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 

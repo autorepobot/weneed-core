@@ -9,17 +9,17 @@
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use weneed_routing_core::{Destination as RouteDest, Host};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::Network;
 use weneed_vless_wire::{Address, Destination};
 
@@ -269,7 +269,7 @@ fn vless_addr_to_connect_host(addr: &Address) -> Result<SocksConnectHost, TcpDis
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn vless_dest_to_route_udp(dest: &Destination) -> Result<RouteDest, TcpDispatchError> {
     let host = match &dest.address {
         Address::Ipv4(v4) => Host::Ip(IpAddr::V4(*v4)),
@@ -282,7 +282,7 @@ fn vless_dest_to_route_udp(dest: &Destination) -> Result<RouteDest, TcpDispatchE
     Ok(RouteDest::new(Network::Udp, host, dest.port))
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn mux_target_to_route_udp(target: &MuxTarget) -> Result<RouteDest, TcpDispatchError> {
     let host = match &target.addr {
         MuxAddr::Ipv4(v4) => Host::Ip(IpAddr::V4(Ipv4Addr::from(*v4))),
@@ -295,7 +295,7 @@ fn mux_target_to_route_udp(target: &MuxTarget) -> Result<RouteDest, TcpDispatchE
     Ok(RouteDest::new(Network::Udp, host, target.port))
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn random_non_zero_global_id() -> [u8; 8] {
     let rng = SystemRandom::new();
     let mut gid = [0u8; 8];
@@ -352,7 +352,7 @@ impl MuxWireMsg {
         }
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     const fn with_global_id(frame: MuxFrame, global_id: Option<[u8; 8]>) -> Self {
         Self { frame, global_id }
     }
@@ -521,16 +521,17 @@ pub(crate) async fn read_forward_mux_frame<R: AsyncRead + Unpin>(
 }
 
 mod client;
+#[cfg(feature = "udp-relay")]
+mod migration;
 mod pool;
 mod server_mux_cool;
 mod server_sing_mux;
 
 pub(crate) use client::MuxUploadReady;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(crate) use client::{MuxUdpReader, MuxUdpWriter};
 pub(crate) use pool::OutboundMuxPool;
 pub(crate) use server_mux_cool::serve_inbound_forward_mux_cool_io;
-pub(crate) use server_sing_mux::{XudpMigrationTable, serve_inbound_sing_mux_io};
-pub(crate) use weneed_protocols::hooks::{
-    MuxRegistryGuard, NullMuxObserver, XudpMigrationTableHandle,
-};
+#[cfg(feature = "udp-relay")]
+pub(crate) use migration::MigrationOwner;
+pub(crate) use server_sing_mux::serve_inbound_sing_mux_io;

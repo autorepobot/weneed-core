@@ -26,14 +26,12 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use weneed_config_adapter::{NativeTrustPlan, StreamSecurityPlan, parse_native_config_json};
 
-use crate::ech_client::PreparedClientEch;
-use crate::ktls_stream::{KtlsTestBackend, ktls_fallback_warning_count, test_take_ktls_fallback_attempts};
-use crate::live_reload::{CertProviderBackend, LiveReloadRegistry, enter_prepare_scope};
-use crate::raw_tls_config::{
-    AcceptServerTlsOutcome, accept_server_tls_async, prepared_client_meta,
-    prepared_server_with_admission, read_client_roots,
-};
-use crate::reality_async::RustlsAsyncStream;
+use weneed_tls_certs::ech_client::PreparedClientEch;
+use weneed_tls_certs::ktls_stream::{KtlsTestBackend, ktls_fallback_warning_count, test_take_ktls_fallback_attempts};
+use weneed_tls_certs::live_reload::{CertProviderBackend, LiveReloadRegistry, enter_prepare_scope};
+use crate::tls_bridge::{AcceptServerTlsOutcome, accept_server_tls_async};
+use weneed_tls_certs::raw_tls_config::{prepared_client_meta, prepared_server_with_admission, read_client_roots};
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 
 const TEST_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -295,7 +293,7 @@ fn parse_plans(
 }
 
 async fn run_async_loopback_handshake(
-    server_tls: Arc<crate::raw_tls_config::PreparedServerTls>,
+    server_tls: Arc<weneed_tls_certs::raw_tls_config::PreparedServerTls>,
     client_plan: &weneed_config_adapter::RawTlsClientPlan,
     override_sni: Option<&str>,
     peer_ip: Option<IpAddr>,
@@ -1029,7 +1027,7 @@ fn assert_valid_nss_keylog(content: &str) {
 async fn verify_ktls_roundtrip<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static>(
     client_io: IO,
     server_io: IO,
-    prepared_srv: &crate::raw_tls_config::PreparedServerTls,
+    prepared_srv: &weneed_tls_certs::raw_tls_config::PreparedServerTls,
     cli_plan: &weneed_config_adapter::RawTlsClientPlan,
     addr: Option<SocketAddr>,
     payload: &[u8],
@@ -1280,7 +1278,7 @@ async fn client_tls_ech_over_detour_uses_ech_and_retries_without_plaintext_sni_d
             obs_clone.lock().unwrap().push(o.clone());
         })),
     }));
-    let endpoint = crate::raw_tls_config::ServerTlsEndpoint {
+    let endpoint = weneed_tls_certs::raw_tls_config::ServerTlsEndpoint {
         config: Arc::new(cfg),
         inplace_acme_tags: Arc::from([]),
         reject_unknown_sni: false,
@@ -1829,7 +1827,7 @@ async fn assert_dynamic_vision_override_keeps_rustls() {
     let srv_task = tokio::spawn(async move {
         let (sock, _) = listener.accept().await.expect("accept client");
         let AcceptServerTlsOutcome::Established(mut tls) = Box::pin(
-            crate::raw_tls_config::accept_server_tls_async_with_vision(
+            crate::tls_bridge::accept_server_tls_async_with_vision(
                 sock,
                 &ep,
                 None,

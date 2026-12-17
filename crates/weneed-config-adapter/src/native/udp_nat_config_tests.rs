@@ -35,6 +35,52 @@ fn tls_client_security() -> Value {
 }
 
 #[test]
+fn physical_ports_and_forwarded_udp_are_independent() {
+    use weneed_routing_core::InboundProtocol;
+
+    for (kind, protocol, user, outer_udp) in [
+        ("anytls", InboundProtocol::AnyTls, json!({"password":"local"}), false),
+        ("trojan", InboundProtocol::Trojan, json!({"password":"local"}), false),
+        ("hysteria2", InboundProtocol::Hysteria2, json!({"name":"user","password":"local"}), true),
+        ("tuic", InboundProtocol::Tuic, json!({"name":"user","uuid":TEST_UUID,"password":"local"}), true),
+    ] {
+        for relay in [true, false] {
+            let doc = json!({
+                "general":{"schema":{"major":1,"minor":0}},
+                "inbound":[{
+                    "tag":"entry","protocol":kind,
+                    "listen":{"address":"127.0.0.1","port":1080},
+                    "settings":{"users":[user],"udpRelay":relay},
+                    "security":tls_server_security()
+                }],
+                "outbound":[{"tag":"exit","protocol":"direct"}],
+                "route":{"final":"exit"}
+            });
+            let plan = parse_native_config_json(&doc.to_string()).expect("valid inbound");
+            let node = &plan.inbounds()[0];
+            let identity = node.descriptor();
+            assert_eq!(identity.protocol, Some(protocol), "{kind}");
+            assert!(identity.capabilities.tcp, "{kind}");
+            assert_eq!(identity.capabilities.udp, relay, "{kind}");
+            assert_eq!(node.requires_udp_dispatcher(), relay, "{kind}");
+            assert_eq!(super::inbound_detour_source_l4(node), (true, relay), "{kind}");
+            assert_eq!(node.has_tcp_listener(), !outer_udp, "{kind}");
+            assert_eq!(node.has_udp_listener(), outer_udp, "{kind}");
+            let expected = if outer_udp {
+                weneed_routing_core::Network::Udp
+            } else {
+                weneed_routing_core::Network::Tcp
+            };
+            assert_eq!(
+                super::listen::listener_networks(node.protocol(), node.stream()),
+                &[expected],
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines, reason = "defaults.inbound.udpNat inheritance and Rule-4 skip matrix")]
 fn defaults_inbound_udp_nat_inheritance_reset_and_rule4_skip() {
     // Global default: ADM / APDF / maxSessions = 128.

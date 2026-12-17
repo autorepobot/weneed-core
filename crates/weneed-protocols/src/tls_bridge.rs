@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Protocol-layer TLS/ACME accept, remote TLS client builder, kTLS socket probing,
-//! and `weneed-xhttp` observer trait bridges for `weneed-protocols`.
+//! and transport observers for `weneed-protocols`.
 
 use std::any::Any;
 use std::io;
@@ -25,7 +25,7 @@ use weneed_tls_certs::raw_tls_config::{
 };
 use weneed_transport_core::PhysicalRealityClientConnection;
 
-use crate::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 
 // =========================================================================
 // 1. Server TLS SAN Matching & Remote Client TLS Config Builder
@@ -59,7 +59,7 @@ fn tls_provider_for_remote(plan: Option<&NativeRemoteTlsPlan>) -> Result<Arc<Cry
     let disable_pq = plan.is_some_and(|p| p.disable_pq_key_exchange);
     let key_exchange_groups = plan.and_then(|p| p.key_exchange_groups.as_deref());
     let tls12_cipher_suites = plan.and_then(|p| p.tls12_cipher_suites.as_deref());
-    crate::browser_tls::provider_with_overrides(
+    weneed_tls_certs::browser_tls::provider_with_overrides(
         &default_provider,
         fingerprint,
         disable_pq,
@@ -78,7 +78,7 @@ pub fn build_remote_ech_outer_verifier(
     plan: Option<&NativeRemoteTlsPlan>,
 ) -> Result<Arc<dyn ServerCertVerifier>, String> {
     let provider = tls_provider_for_remote(plan)?;
-    crate::client_tls_verifier::build_remote_ech_outer_verifier(plan, &provider)
+    weneed_tls_certs::client_tls_verifier::build_remote_ech_outer_verifier(plan, &provider)
 }
 
 /// Builds a `rustls::ClientConfig` for remote outbound TLS connections with browser fingerprinting,
@@ -123,10 +123,10 @@ pub fn build_remote_tls_client_config(
         }
     };
 
-    let registry = crate::live_reload::current_registry();
+    let registry = weneed_tls_certs::live_reload::current_registry();
     let is_initial_origin = options.is_initial_origin;
     let verifier =
-        crate::client_tls_verifier::build_remote_client_verifier(plan, is_initial_origin, &provider)?;
+        weneed_tls_certs::client_tls_verifier::build_remote_client_verifier(plan, is_initial_origin, &provider)?;
 
     let time_provider = registry.as_ref().map_or_else(
         || {
@@ -173,7 +173,7 @@ pub fn build_remote_tls_client_config(
     let chrome_quic_parrot = options.force_tls13
         && plan.and_then(|p| p.fingerprint) == Some(BrowserFingerprint::Chrome133);
     if options.apply_http1_browser_profile {
-        cfg = crate::browser_tls::apply_native(
+        cfg = weneed_tls_certs::browser_tls::apply_native(
             cfg,
             plan.and_then(|p| p.fingerprint),
             true,
@@ -188,17 +188,17 @@ pub fn build_remote_tls_client_config(
                 ));
             }
             let desired_alpn = cfg.alpn_protocols.clone();
-            cfg = cfg.with_client_hello_profile(crate::browser_tls::profile(fp));
+            cfg = cfg.with_client_hello_profile(weneed_tls_certs::browser_tls::profile(fp));
             cfg.alpn_protocols = desired_alpn;
             cfg.resumption = rustls::client::Resumption::disabled();
             cfg.enable_early_data = false;
         }
     } else if let Some(fp) = plan.and_then(|p| p.fingerprint) {
-        cfg = crate::browser_tls::apply_native(cfg, Some(fp), false, supports_tls12_and_13)
+        cfg = weneed_tls_certs::browser_tls::apply_native(cfg, Some(fp), false, supports_tls12_and_13)
             .map_err(|e| format!("TLS fingerprint incompatible with TLS versions: {e}"))?;
     }
     if let Some(p) = plan {
-        cfg = crate::browser_tls::apply_client_overrides(
+        cfg = weneed_tls_certs::browser_tls::apply_client_overrides(
             cfg,
             p.disable_pq_key_exchange,
             p.key_exchange_groups.as_deref(),
@@ -210,7 +210,7 @@ pub fn build_remote_tls_client_config(
         && plan.is_none_or(|p| p.session_tickets)
     {
         if let Some(reg) = registry.as_ref() {
-            cfg.resumption = Arc::new(crate::live_reload::GenerationClientSessionStore::new(
+            cfg.resumption = Arc::new(weneed_tls_certs::live_reload::GenerationClientSessionStore::new(
                 reg.tls_auth_gen_handle(),
                 client_cert_gen,
             ))
@@ -342,12 +342,12 @@ where
     if is_acme_alpn {
         let sni = ch.server_name();
         let looked_up = if endpoint.inplace_acme_tags.is_empty() && endpoint.registry.is_none() {
-            crate::live_reload::LiveReloadRegistry::lookup_acme_for_server_config(&endpoint.config)
+            weneed_tls_certs::live_reload::LiveReloadRegistry::lookup_acme_for_server_config(&endpoint.config)
         } else {
             None
         };
         let (effective_reg, effective_tags): (
-            Option<&crate::live_reload::LiveReloadRegistry>,
+            Option<&weneed_tls_certs::live_reload::LiveReloadRegistry>,
             &[Box<str>],
         ) = match &looked_up {
             Some((reg, tags)) => (Some(reg.as_ref()), tags.as_ref()),
@@ -361,7 +361,7 @@ where
                 effective_reg
                     .and_then(|r| r.cert_backend().cloned())
                     .or_else(|| {
-                        crate::live_reload::current_registry()
+                        weneed_tls_certs::live_reload::current_registry()
                             .and_then(|r| r.cert_backend().cloned())
                     })
             })
@@ -502,9 +502,9 @@ pub fn register_runtime_ktls_probe_fallback(probe: DynRuntimeKtlsProbe) {
     ensure_protocol_ktls_probe_installed();
 }
 
-/// Idempotently installs `weneed-protocols`'s kTLS wrapper socket probe into `weneed-xhttp`.
+/// Idempotently installs `weneed-protocols`'s kTLS wrapper socket probe into `weneed-stream-transport`.
 pub fn ensure_protocol_ktls_probe_installed() {
-    weneed_xhttp::hooks::register_runtime_ktls_socket_probe(probe_ktls_socket_any);
+    weneed_stream_transport::hooks::register_runtime_ktls_socket_probe(probe_ktls_socket_any);
 }
 
 pub fn probe_ktls_socket_any(any: &dyn Any) -> Option<(&TcpStream, bool)> {
@@ -516,9 +516,9 @@ pub fn probe_ktls_socket_any(any: &dyn Any) -> Option<(&TcpStream, bool)> {
     }
     #[cfg(feature = "experimental-vless-raw-async")]
     if let Some(obs) = any.downcast_ref::<crate::raw_server_async_observe::ObservedAsyncIo<
-        crate::listener_socket::InboundStreamIo,
+        weneed_platform_net::listener_socket::InboundStreamIo,
     >>() {
-        return if let crate::listener_socket::InboundStreamIo::Tcp(tcp) = obs.inner_ref() {
+        return if let weneed_platform_net::listener_socket::InboundStreamIo::Tcp(tcp) = obs.inner_ref() {
             Some((tcp, false))
         } else {
             None
@@ -530,7 +530,7 @@ pub fn probe_ktls_socket_any(any: &dyn Any) -> Option<(&TcpStream, bool)> {
     }
     #[cfg(feature = "experimental-vless-raw-async")]
     if let Some(bounded) =
-        any.downcast_ref::<crate::raw_tls_async::BoundedIo<crate::anti_dpi::AntiDpiTcpStream>>()
+        any.downcast_ref::<crate::raw_tls_async::BoundedIo<weneed_platform_net::anti_dpi::AntiDpiTcpStream>>()
     {
         return bounded
             .inner_io()
@@ -556,7 +556,7 @@ pub fn probe_ktls_socket_any(any: &dyn Any) -> Option<(&TcpStream, bool)> {
     }
     #[cfg(feature = "experimental-vless-raw-async")]
     if let Some(bounded) =
-        any.downcast_ref::<crate::raw_tls_async::BoundedIo<crate::anti_dpi::MaybeAntiDpiTcpStream>>()
+        any.downcast_ref::<crate::raw_tls_async::BoundedIo<weneed_platform_net::anti_dpi::MaybeAntiDpiTcpStream>>()
     {
         return bounded.inner_io().and_then(|maybe| {
             maybe
@@ -564,15 +564,15 @@ pub fn probe_ktls_socket_any(any: &dyn Any) -> Option<(&TcpStream, bool)> {
                 .map(|tcp| (tcp, maybe.blocks_post_handshake_ktls()))
         });
     }
-    if let Some(dns_stream) = any.downcast_ref::<crate::config_driven_dns::DnsTcpTransportStream>()
+    if let Some(dns_stream) = any.downcast_ref::<weneed_dns::config_driven_dns::DnsTcpTransportStream>()
     {
         return match dns_stream {
-            crate::config_driven_dns::DnsTcpTransportStream::Tcp(tcp) => tcp
+            weneed_dns::config_driven_dns::DnsTcpTransportStream::Tcp(tcp) => tcp
                 .connected_tcp_stream()
                 .map(|stream| (stream, tcp.blocks_post_handshake_ktls())),
             #[cfg(unix)]
-            crate::config_driven_dns::DnsTcpTransportStream::Unix(_) => None,
-            crate::config_driven_dns::DnsTcpTransportStream::Detour(stream) => {
+            weneed_dns::config_driven_dns::DnsTcpTransportStream::Unix(_) => None,
+            weneed_dns::config_driven_dns::DnsTcpTransportStream::Detour(stream) => {
                 #[cfg(target_os = "linux")]
                 {
                     stream.ktls_tcp_socket()
@@ -676,11 +676,11 @@ pub fn try_activate_reality_client_ktls<IO: 'static>(
 }
 
 // =========================================================================
-// 4. `weneed-xhttp` Observer Bridges for `RawServerAsyncObserver`
+// Transport observer implementations for `RawServerAsyncObserver`
 // =========================================================================
 
 #[cfg(feature = "experimental-vless-raw-async")]
-impl weneed_xhttp::hooks::RealityCloseObserver
+impl weneed_stream_transport::hooks::RealityCloseObserver
     for crate::raw_server_async_observe::RawServerAsyncObserver
 {
     fn close_notify_sent(&self) {
@@ -717,8 +717,8 @@ impl weneed_xhttp::hooks::H3CoreObserver
 #[must_use]
 pub fn reality_server_run_report_from_async_observer(
     observer: &crate::raw_server_async_observe::RawServerAsyncObserver,
-) -> weneed_xhttp::RealityServerRunReport {
-    use weneed_xhttp::server_service::{RealityServerRunReport, RealityServerRunReportInit};
+) -> weneed_stream_transport::RealityServerRunReport {
+    use weneed_stream_transport::server_service::{RealityServerRunReport, RealityServerRunReportInit};
 
     let raw = observer.snapshot();
     let reality = raw.reality.unwrap_or_default();

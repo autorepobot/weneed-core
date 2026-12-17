@@ -748,7 +748,7 @@ impl XhttpH2ConnectionService {
     pub fn with_trusted_proxies(
         mut self,
         trusted_proxies: Option<Arc<weneed_config_adapter::SourceList>>,
-        unix_error_log: Option<(Arc<crate::log_runtime::LogRuntime>, Box<str>)>,
+        unix_error_log: Option<(Arc<weneed_platform_net::log_runtime::LogRuntime>, Box<str>)>,
     ) -> Self {
         self.envelope = self.envelope.with_trusted_proxies(trusted_proxies, unix_error_log);
         self
@@ -828,7 +828,7 @@ impl XhttpH2ConnectionService {
     {
         let endpoint = peer.map(|addr| {
             let local = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
-            crate::proxy_protocol::InboundEndpointContext::direct_tcp(local, addr)
+            weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(local, addr)
         });
         self.serve_with_connection_cancellation_and_endpoint(
             io,
@@ -849,7 +849,7 @@ impl XhttpH2ConnectionService {
         legacy: L,
         connection_cancellation: CancellationToken,
         connection_cancellation_poll: Duration,
-        endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+        endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) -> Result<XhttpH2ConnectionReport, XhttpH2ConnectionError>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -875,7 +875,7 @@ impl XhttpH2ConnectionService {
         io: IO,
         legacy: L,
         connection_cancellation: (CancellationToken, Duration),
-        endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+        endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
         mtls_admission: Option<ClientCertificateAdmission>,
     ) -> Result<XhttpH2ConnectionReport, XhttpH2ConnectionError>
     where
@@ -895,7 +895,7 @@ impl XhttpH2ConnectionService {
     }
 
     fn observe_graceful_shutdown(report: &XhttpH2ConnectionReport, inflight: usize) {
-        crate::h2_diag_observe::note_lifecycle_event("server:graceful_shutdown", || format!(
+        weneed_transport_core::diag_observe::note_lifecycle_event("server:graceful_shutdown", || format!(
             "accepted={};completed={};route_failures={};legacy_failures={};inflight_requests={}",
             report.accepted_requests, report.completed_requests,
             report.route_failures, report.legacy_failures, inflight,
@@ -907,7 +907,7 @@ impl XhttpH2ConnectionService {
     ) {
         #[cfg(any(test, feature = "test-support"))]
         observe_test_connection_error(source, tcp, report);
-        crate::h2_diag_observe::note_lifecycle_event("server:accept_error", || format!(
+        weneed_transport_core::diag_observe::note_lifecycle_event("server:accept_error", || format!(
             "{}|accepted={};route_failures={};legacy_failures={}",
             diag_detail_of_h2_error(source), report.accepted_requests,
             report.route_failures, report.legacy_failures,
@@ -1012,7 +1012,7 @@ impl XhttpH2ConnectionService {
                 }
                 first_settings_result = &mut first_settings, if *awaiting_first_settings => {
                     if first_settings_result.is_err() {
-                        crate::h2_diag_observe::note_lifecycle_event(
+                        weneed_transport_core::diag_observe::note_lifecycle_event(
                             "server:abrupt_settings_timeout",
                             || format!("accepted={}", report.accepted_requests),
                         );
@@ -1138,7 +1138,7 @@ impl XhttpH2ConnectionService {
         io: IO,
         legacy: L,
         connection_cancellation: Option<(CancellationToken, Duration)>,
-        endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+        endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
         mtls_admission: Option<ClientCertificateAdmission>,
     ) -> Result<XhttpH2ConnectionReport, XhttpH2ConnectionError>
     where
@@ -1167,7 +1167,7 @@ impl XhttpH2ConnectionService {
         io: BoxedH2ServerIo,
         legacy: DynLegacyHandler,
         connection_cancellation: Option<(CancellationToken, Duration)>,
-        endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+        endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
         mtls_admission: Option<ClientCertificateAdmission>,
     ) -> Result<XhttpH2ConnectionReport, XhttpH2ConnectionError> {
         let envelope = self.envelope.with_packet_connection_endpoint(
@@ -1258,10 +1258,10 @@ fn observe_test_connection_error(
     tcp: Option<crate::h2_legacy_reset_test_proof::TcpTuple>,
     report: &XhttpH2ConnectionReport,
 ) {
-    if !crate::h2_diag_observe::enabled() {
+    if !weneed_transport_core::diag_observe::enabled() {
         return;
     }
-    crate::h2_diag_observe::note_lifecycle_event("server:accept_error_source", || {
+    weneed_transport_core::diag_observe::note_lifecycle_event("server:accept_error_source", || {
         let detail: String = format!("{error:?}").chars().take(512).collect();
         let io = error.get_io().map(|source| (source.kind(), source.raw_os_error()));
         format!(
@@ -1439,7 +1439,7 @@ async fn drain_connection(
             () = tokio::time::sleep_until(deadline) => {
                 report.drain_timeouts += 1;
                 if !connection_closed {
-                    crate::h2_diag_observe::note_lifecycle_event(
+                    weneed_transport_core::diag_observe::note_lifecycle_event(
                         "server:drain_timeout",
                         || format!(
                             "accepted={};completed={};route_failures={};legacy_failures={}",

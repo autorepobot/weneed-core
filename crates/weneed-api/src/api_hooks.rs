@@ -5,7 +5,7 @@
 //! `weneed-runtime` (`outbound_group`, `route_mode`, and detour-aware UI archive dialing).
 //!
 //! Strictly acyclic: `weneed-api` depends only on `weneed-platform-net`, `weneed-tls-certs`,
-//! `weneed-dns`, `weneed-xhttp`, `weneed-protocols`, and frozen lower-layer crates.
+//! `weneed-dns`, `weneed-stream-transport`, `weneed-protocols`, and frozen lower-layer crates.
 
 use std::error::Error;
 use std::fmt;
@@ -154,6 +154,11 @@ pub trait ApiUiStreamDialer: Send + Sync + 'static {
         deadline: Instant,
         cancel: &'a CancellationToken,
     ) -> ApiStreamDialFuture<'a>;
+
+    /// Retire downloader-specific dial owners before dropping its runtime.
+    fn shutdown(&self, _deadline: Instant) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
 }
 
 #[cfg(test)]
@@ -350,9 +355,9 @@ mod seam_tests {
 
     #[test]
     fn api_generation_state_and_reload_prepare_scope_inheritance() {
-        let gen_state = RuntimeGenerationState::default();
+        let gen_state = Arc::new(RuntimeGenerationState::default());
         assert_eq!(gen_state.snapshot(), (1, false));
-        let next_gen = gen_state.commit_reload();
+        let next_gen = gen_state.reserve_reload(None, false).expect("reserve reload").commit();
         assert_eq!(next_gen, 2);
         assert_eq!(gen_state.snapshot(), (2, false));
 

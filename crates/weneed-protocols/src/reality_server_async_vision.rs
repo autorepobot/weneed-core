@@ -14,14 +14,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::raw_server_async_observe::{ObservedAsyncIo, RawServerAsyncObserver, TlsBoundaryObserver};
 use crate::raw_server_async_session::RawAsyncServerEof;
-use crate::reality_async::RustlsAsyncStream;
-use crate::reality_direct::RealityDirectControl;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_direct::RealityDirectControl;
 use crate::reality_server_async_handshake::AuthenticatedRealityServerProof;
-use crate::vision_transforms::{
+use weneed_stream_transport::vision_transforms::{
     VisionDownlink, VisionUplink, vision_direction_transforms_with_options,
 };
 #[cfg(test)]
-use crate::vision_transforms::vision_direction_transforms;
+use weneed_stream_transport::vision_transforms::vision_direction_transforms;
 
 const RELAY_BYTES: usize = 16 * 1024;
 const RELAY_POLL_OPERATIONS: usize = 16;

@@ -5,10 +5,12 @@
 use super::runtime_api;
 use aws_lc_rs::digest::{SHA256, digest};
 #[cfg(feature = "transport-xhttp")]
-use runtime_api::CoreRunReport;
 use runtime_api::{
-    AllowAllSocketPolicy, CoreHostPolicy, CoreInstanceBuilder,
-    CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose,
+    AllowAllSocketPolicy, CoreInstanceBuilder, CoreRunReport, PlatformNetwork,
+    PlatformNetworkCoverage, PlatformNetworkPurpose,
+};
+use runtime_api::{
+    CoreHostPolicy, CoreVlessClientConfig,
     RealityClientDeadlinePolicy, SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
 use rustls::client::WebPkiServerVerifier;
@@ -25,8 +27,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "transport-xhttp")]
 use weneed_config_adapter::parse_native_config_json;
-use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
+#[cfg(feature = "transport-xhttp")]
+use weneed_routing_core::FirstAddress;
+use weneed_routing_core::{DomainName, ResolveError, ResolveQuery, Resolver};
 
 const ORDINARY_LEAF: &[u8] =
     include_bytes!("../../../weneed-reality-wire/tests/fixtures/ordinary-ecdsa-leaf.der");

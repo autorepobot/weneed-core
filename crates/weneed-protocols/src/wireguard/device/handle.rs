@@ -146,7 +146,7 @@ pub struct WgEndpointDeviceConfig {
     pub amnezia: AmneziaWireConfig,
     pub peers: Vec<WgPeerSpec>,
     pub pre_handshake_filter: Option<PreHandshakeIpFilter>,
-    pub ntp_clock: Option<Arc<crate::ntp_sync::NtpClock>>,
+    pub ntp_clock: Option<Arc<weneed_platform_net::ntp_clock::NtpClock>>,
 }
 
 /// Snapshot telemetry for tests and stats surfaces.
@@ -454,16 +454,19 @@ impl WgDevice {
     }
 
     pub async fn stop(mut self) {
-        let _ = self.stop_tx.send(true);
-        if let Some(t) = self.task.take() {
-            let _ = t.await;
+        let mut shutdown = super::super::shutdown::Shutdown::new(std::time::Duration::MAX);
+        self.drain(&mut shutdown).await;
+        if !shutdown.clean() {
+            eprintln!("WireGuard device worker failed during stop");
         }
-        for t in self.udp_rx_tasks.drain(..) {
-            t.abort();
-            let _ = t.await;
-        }
-        if let Some(stack) = self.stack.take() {
-            stack.stop().await;
+    }
+
+    pub(in crate::wireguard) async fn drain(&mut self, shutdown: &mut super::super::shutdown::Shutdown) {
+        self.stop_tx.send_replace(true);
+        shutdown.join(&mut self.task).await;
+        shutdown.stop_helpers(&mut self.udp_rx_tasks).await;
+        if let Some(stack) = &mut self.stack {
+            stack.drain(shutdown).await;
         }
     }
 }

@@ -87,7 +87,7 @@ where
             Err(error) => return Err(error.into()),
         };
         let body_mode = established.body_mode();
-        let vision_padding = crate::vless::vision_padding_params(established.vision_padding());
+        let vision_padding = weneed_stream_transport::vless::vision_padding_params(established.vision_padding());
         let mut session = established.into_inner();
         session.get_mut().set_handshake_cancellation(false);
         let (_permit, target) = target.into_parts();
@@ -204,7 +204,7 @@ where
 
 impl<S, E> RelayDuplexClient for VisionStream<S, E>
 where
-    S: RelayDuplexClient + crate::vision_direct::VisionDirectIo,
+    S: RelayDuplexClient + weneed_stream_transport::vision_direct::VisionDirectIo,
     E: PaddingEntropy,
     E::Error: Error + Send + Sync + 'static,
 {

@@ -26,8 +26,8 @@ use serde_json::{Value, json};
 use weneed_config_adapter::parse_native_config_json;
 use weneed_protocols::EncryptedVlessStream;
 use weneed_protocols::hooks::VisionMuxCarrierIo;
-use weneed_protocols::vision_stream::vision_client_halves_with_options;
-use weneed_protocols::vision_transforms::vision_direction_transforms_with_capability;
+use weneed_stream_transport::vision_stream::vision_client_halves_with_options;
+use weneed_stream_transport::vision_transforms::vision_direction_transforms_with_capability;
 use weneed_runtime::VlessRawUploadEnd;
 use weneed_vision_core::{FrameEncoder, PaddingParameters, RawBypassCapability, VisionCommand};
 use weneed_vless_encryption::{

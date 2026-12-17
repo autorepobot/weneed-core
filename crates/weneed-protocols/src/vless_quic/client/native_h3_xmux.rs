@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 use weneed_config_adapter::{NativeXmuxCapacity, NativeXmuxPlan};
 
 use super::{Activity, Admission, Kind, Parent, Phase, VlessRawFailure, failure};
-use crate::connection_budget::{ConnectionBudget, ConnectionPermit};
+use weneed_platform_net::connection_budget::{ConnectionBudget, ConnectionPermit};
 use weneed_xhttp::xhttp_client_request::sample_native_xmux;
 
 pub(super) struct NativeXmux {

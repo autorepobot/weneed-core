@@ -1,4 +1,4 @@
-#![cfg(feature = "tun-tcp")]
+#![cfg(feature = "udp-relay")]
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 

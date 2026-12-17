@@ -503,6 +503,7 @@ fn chrome_fingerprint_tls12_13_session_tickets_and_min_version_enforcement() {
     let payload = b"chrome-tls12-session-ticket-check";
     assert_eq!(socks5_tcp_echo_retry(socks_ok_port, echo.port, payload), payload);
     assert_eq!(socks5_tcp_echo_retry(socks_ok_port, echo.port, payload), payload);
+    assert!(echo.hits.load(Ordering::Acquire) >= 2, "both TCP connections reached the target");
     drop(c_ok);
 
     let c_strict = start_core(&cli_chrome_min13.to_string(), &dir.0);

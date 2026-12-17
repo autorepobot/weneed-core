@@ -17,6 +17,7 @@ use crate::connection_budget::{ConnectionBudget, ConnectionPermit};
 mod connect_attempt;
 mod dial_selection;
 pub mod owned_socket;
+mod purpose;
 mod socket_options;
 mod tcp_connect;
 mod tfo_stream;
@@ -29,34 +30,35 @@ pub use dial_selection::{
     resolve_udp_client_bind_from_snapshot, sample_ip_prefix_csprng,
 };
 pub use owned_socket::OutboundSocket;
+pub use purpose::{PlatformNetworkCoverage, PlatformNetworkPurpose};
 pub use tfo_stream::{DEFAULT_TFO_READ_GRACE, DeferredTfoTcpStream, PlatformTcpStream};
 pub use types::*;
 
 #[cfg(any(
-    feature = "tun-tcp",
+    feature = "udp-relay",
     feature = "transport-httpupgrade",
     feature = "transport-legacy-http",
     feature = "transport-mkcp",
-    feature = "transport-quic",
+    feature = "quic",
     feature = "transport-xhttp"
 ))]
 pub mod leased_udp;
 #[cfg(any(
-    feature = "tun-tcp",
+    feature = "udp-relay",
     feature = "transport-httpupgrade",
     feature = "transport-legacy-http",
     feature = "transport-mkcp",
-    feature = "transport-quic",
+    feature = "quic",
     feature = "transport-xhttp"
 ))]
 pub use leased_udp::{LeasedUdpSocket, PreparedUdpSocket};
 
 #[cfg(any(
-    feature = "tun-tcp",
+    feature = "udp-relay",
     feature = "transport-httpupgrade",
     feature = "transport-legacy-http",
     feature = "transport-mkcp",
-    feature = "transport-quic",
+    feature = "quic",
     feature = "transport-xhttp"
 ))]
 use connect_attempt::check_lifetime_with_lease;

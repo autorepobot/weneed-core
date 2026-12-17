@@ -250,7 +250,11 @@ fn vmess_public_exposure_warnings_unix_and_live_user() {
     );
     let linux =
         parse_native_config_json_for_platform(&unix_cfg, None, TunHostPlatform::Linux).unwrap();
-    assert_eq!(linux.inbounds()[0].vmess().unwrap().unix_listen(), Some(("/tmp/vmess.sock", None)));
+    let inbound = &linux.inbounds()[0];
+    assert!(inbound.vmess().is_some());
+    assert_eq!(inbound.unix_listeners().len(), 1);
+    let socket = inbound.unix_listeners().first().expect("Unix listener");
+    assert_eq!((socket.path(), socket.mode()), ("/tmp/vmess.sock", None));
     let OutboundProtocolPlan::Vmess(vm_out) = linux.outbounds()[0].protocol() else { panic!() };
     assert_eq!(vm_out.endpoint().unix_path(), Some("/tmp/vmess.sock"));
     assert!(

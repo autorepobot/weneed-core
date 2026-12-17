@@ -4,6 +4,7 @@
 use super::*;
 use serde_json::json;
 use weneed_config_adapter::OutboundProtocolPlan;
+use weneed_routing_core::Network;
 
 fn parse_tuic_outbound(outbound: &serde_json::Value) -> NativeTuicOutboundPlan {
     let cfg = weneed_config_adapter::parse_native_config_json(

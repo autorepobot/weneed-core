@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #![cfg(all(
-    feature = "tun-tcp",
+    feature = "udp-relay",
     feature = "transport-quic",
     feature = "transport-xhttp-h3"
 ))]

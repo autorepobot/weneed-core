@@ -29,7 +29,7 @@ use crate::vless_raw_state::{VlessRawFailure, VlessRawPhase};
 use weneed_xhttp::xhttp_client_request::{
     PreparedRequestSet, XhttpDownloadStream, prepare_requests, resolve_fetch_headers,
 };
-use crate::xhttp_packet_request::{
+use weneed_xhttp::xhttp_packet_request::{
     PacketHttpEndpoint, PacketRequestTemplate, SystemPacketRequestRandom, XhttpStreamRequestKind,
     XhttpStreamRequestTemplate,
 };

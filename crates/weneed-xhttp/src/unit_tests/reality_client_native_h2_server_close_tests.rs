@@ -3,10 +3,24 @@
 
 //! Real Reality/TCP, original H2 GOAWAY, and production server `serve_scoped`.
 //! The only gate delays the client's first actual TLS shutdown delegation.
-use super::*;
+use std::io::{self, Read};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
+use std::time::{Duration, Instant};
+
 use bytes::Bytes;
-use crate::reality_async::EstablishedRealityAsyncStream;
-use crate::reality_client::NativeRealityEstablished;
+use rustls::ServerConnection;
+use weneed_platform_net::PlatformCancellationSet;
+use weneed_reality_server_flight::CancellationToken;
+use weneed_reality_server_runtime::{AcceptedConnection, RealityServerAlpnProfile};
+use weneed_stream_transport::reality_async::EstablishedRealityAsyncStream;
+use weneed_stream_transport::reality_client::NativeRealityEstablished;
+use weneed_stream_transport::reality_client::native_tests::{
+    OBSERVATION_BOUND, ORDINARY_ROOT, Peer, RecordingPolicy, connector, deadlines,
+    listener, observation_peer, reality_plan,
+};
+use weneed_stream_transport::{PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose, RealityServer};
 use crate::{XhttpH2ConnectionReport, XhttpH2ConnectionService, XhttpH2LegacyRequest};
 use std::io::Cursor;
 use std::pin::Pin;
@@ -292,7 +306,7 @@ async fn run_close(mode: CloseMode) -> io::Result<()> {
     let connector = connector(key, None, deadlines(), platform, ORDINARY_ROOT);
     let stop = CancellationToken::new();
     let handshake_deadline = Instant::now() + OBSERVATION_BOUND;
-    let established = connector.connect_native(address, None, Some(handshake_deadline), XhttpRequestCancellation::single(stop.clone())).await.map_err(io::Error::other)?;
+    let established = connector.connect_native(address, None, Some(handshake_deadline), PlatformCancellationSet::single(stop.clone())).await.map_err(io::Error::other)?;
     let NativeRealityEstablished::RealityAuthenticated(stream) = established else { return Err(io::Error::other("client Reality authentication missing")); };
     trace.facts.lock().unwrap().client_tcp = Some((stream.inner_ref().local_addr()?,stream.inner_ref().peer_addr()?));
     let (sender, mut connection) = tokio::time::timeout_at(handshake_deadline.into(), h2::client::handshake(HeldClient { inner: stream, trace: Arc::clone(&trace) }))
@@ -302,7 +316,7 @@ async fn run_close(mode: CloseMode) -> io::Result<()> {
     let shutdown_timeout = crate::XhttpH2ConnectionPolicy::default().shutdown_timeout();
     let watchdog = if mode == CloseMode::Complete { OBSERVATION_BOUND } else { shutdown_timeout + OBSERVATION_BOUND };
     let deadline = Instant::now() + watchdog;
-    let ordering = tokio::time::timeout_at(deadline.into(), original_close(&trace, sender, mode, &peer.cancellation, shutdown_timeout)).await
+    let ordering = tokio::time::timeout_at(deadline.into(), original_close(&trace, sender, mode, peer.cancellation(), shutdown_timeout)).await
         .map_err(|_| io::Error::other("fixture watchdog expired before original server close result")).and_then(|x| x);
     trace.release();
     let (client_result, client_aborted) = if let Ok(result) = tokio::time::timeout_at(deadline.into(), &mut client).await {
@@ -310,7 +324,7 @@ async fn run_close(mode: CloseMode) -> io::Result<()> {
     } else {
         client.abort(); (client.await, true)
     };
-    if ordering.is_err() { peer.cancellation.cancel(); target.cancellation.cancel(); }
+    if ordering.is_err() { peer.cancellation().cancel(); target.cancellation().cancel(); }
     let server_result = peer.join();
     let target_result = target.join();
     eprintln!("SERVER_CLOSE174_RAW|mode={mode:?}|ordering={ordering:?}|client={client_result:?}|client_forced_abort={client_aborted}|server={server_result:?}|target={target_result:?}|client_cancelled={}", stop.is_cancelled());

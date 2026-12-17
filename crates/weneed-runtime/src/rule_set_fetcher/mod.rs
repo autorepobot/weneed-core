@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use weneed_config_adapter::{DirectDialSources, NativeRemoteGroupPlan, RemoteOrigin};
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{DomainName, EgressFilter};
+use weneed_routing_core::{DetourSelection, DomainName, EgressFilter};
 
 use crate::config_driven_dns::ConfiguredDnsResolver;
 use crate::connection_budget::ConnectionPermit;
@@ -44,22 +44,8 @@ use http_and_tls::{
 const MAX_REDIRECTS: usize = 5;
 pub(super) const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 
-#[derive(Clone, Default)]
-pub(crate) struct DetourTransportOwners {
-    #[cfg(feature = "transport-grpc")]
-    pub(crate) _grpc: Option<Arc<std::sync::Mutex<crate::grpc_client::GrpcClientRegistry>>>,
-    #[cfg(feature = "transport-mkcp")]
-    pub(crate) _mkcp: Option<Arc<crate::mkcp::client::ClientDrivers>>,
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    pub(crate) _quic: Option<Arc<crate::vless_quic::client::ClientRegistry>>,
-    #[cfg(feature = "transport-xhttp")]
-    pub(crate) _xhttp_tasks: Option<Arc<crate::xhttp_tcp_tasks::XhttpTcpTasks>>,
-    pub(crate) _ntp_clock: Option<Arc<crate::ntp_sync::NtpClock>>,
-    // Only externally held leaves and their in-flight uploads retain the backend.
-    // Cached leaves share the transport registries without owning the cache.
-    pub(crate) _detour_backend: Option<Arc<dyn crate::dial_detour::DetourBackend>>,
-    pub(crate) _detour_hub: Option<Arc<crate::dial_detour::DetourHub>>,
-}
+mod transport_owners;
+pub(crate) use transport_owners::DetourTransportOwners;
 
 #[derive(Clone, Debug)]
 pub(crate) struct StartupWsTarget {
@@ -233,6 +219,7 @@ impl std::fmt::Display for DialFailure {
 pub(crate) enum PreparedDetour {
     Direct {
         meta: DetourMeta,
+        upstream_selection: Option<Arc<DetourSelection>>,
         platform: Box<PlatformNetwork>,
         sources: DirectDialSources,
         send_through: Option<IpAddr>,
@@ -242,6 +229,7 @@ pub(crate) enum PreparedDetour {
     },
     Proxy {
         meta: DetourMeta,
+        upstream_selection: Option<Arc<DetourSelection>>,
         endpoint: Arc<RawNativeEndpoint>,
         counters: Arc<RawCounters>,
         startup_ws_target: Option<StartupWsTarget>,
@@ -250,8 +238,7 @@ pub(crate) enum PreparedDetour {
     },
     Group {
         meta: DetourMeta,
-        registry: Arc<std::sync::OnceLock<Arc<crate::OutboundGroupRegistry>>>,
-        fallback: Arc<crate::OutboundGroupRegistry>,
+        selection: Arc<DetourSelection>,
         group_index: usize,
         leaves: std::collections::BTreeMap<usize, PreparedDetour>,
     },
@@ -264,6 +251,26 @@ pub(crate) enum PreparedDetour {
 }
 
 impl PreparedDetour {
+    pub(crate) fn transport_owners(&self) -> Option<&Arc<DetourTransportOwners>> {
+        match self {
+            Self::Proxy { _owners: owners, .. } => Some(owners),
+            Self::Group { leaves, .. } | Self::StaticGroup { leaves, .. } => {
+                leaves.values().find_map(Self::transport_owners)
+            }
+            Self::Direct { .. } => None,
+        }
+    }
+
+    pub(crate) fn selection(&self) -> Option<&Arc<DetourSelection>> {
+        match self {
+            Self::Direct { upstream_selection, .. } | Self::Proxy { upstream_selection, .. } => {
+                upstream_selection.as_ref()
+            }
+            Self::Group { selection, .. } => Some(selection),
+            Self::StaticGroup { .. } => None,
+        }
+    }
+
     pub(crate) fn meta(&self) -> &DetourMeta {
         match self {
             Self::Direct { meta, .. }

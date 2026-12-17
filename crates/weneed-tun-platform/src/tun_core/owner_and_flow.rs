@@ -109,7 +109,7 @@ pub async fn run_owner(
                         let inbound = ch.inbound.clone();
                         let req_stop = child_stop.clone();
                         in_flight.spawn(async move {
-                            let call = crate::tun_udp_outbound::TunIcmpEchoRequest {
+                            let call = weneed_protocols::udp_hooks::IcmpEchoRequest {
                                 source: Some(SocketAddr::new(req.source, 0)),
                                 inbound,
                                 principal: weneed_routing_core::InboundPrincipal::default(),
@@ -161,7 +161,6 @@ pub async fn run_owner(
         }
         Some(rx)
     };
-    let mut next_registry_id: usize = 1;
     let has_dns_ingress = services.has_dns_ingress();
     loop {
         tokio::select! { biased;
@@ -221,18 +220,11 @@ pub async fn run_owner(
                     });
                     continue;
                 }
-                let Some(id) = next_registry_id.checked_add(1).map(|next| {
-                    let current = next_registry_id;
-                    next_registry_id = next;
-                    current
-                }) else {
-                    flow.abort.abort();
-                    continue;
-                };
-                bundle.registry.insert(id);
+                let registration = bundle.registry.register();
+                let id = registration.id();
                 { let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                   state.snapshot.active += 1; state.snapshot.tasks_started += 1; }
-                let guard = FlowOwner { id, registry: bundle.registry.clone(), state: state.clone(), abort: flow.abort.clone(), complete: false };
+                let guard = FlowOwner { registration, state: state.clone(), abort: flow.abort.clone(), complete: false };
                 let bundle = bundle.clone(); let stop = stop.clone(); let dns = dev_dns.cloned();
                 flows.spawn(async move {
                     let mut guard = guard;
@@ -366,6 +358,7 @@ pub async fn run_owner(
             .and_then(weneed_dns::ConfiguredNetworkReport::quic_drain)
             .is_none_or(|q| q.clean)
         && aux.dns_ingress_clean
+        && aux.background_clean
         && dns_clean
         && udp.clean()
         && network_active_leases == 0
@@ -387,30 +380,15 @@ pub async fn run_owner(
     let cleanup_clean = cleanup_clean && aux.xhttp_tcp_clean;
     #[cfg(feature = "transport-grpc")]
     let cleanup_clean = cleanup_clean
-        && aux.grpc.is_none_or(|s| {
-            s.physical_connections == 0
-                && s.active_streams == 0
-                && s.pending_admission == 0
-                && s.pending_stream_reservations == 0
-                && s.buffered_wire_and_data_bytes == 0
-                && s.parent_task_panics == 0
-                && s.parent_tasks_started == s.parent_tasks_finished
-                && s.parent_tasks_started == s.parent_tasks_joined
-        });
+        && aux.grpc.is_none_or(weneed_protocols::grpc_client::GrpcClientSnapshot::clean);
     #[cfg(feature = "transport-anytls")]
     let cleanup_clean = cleanup_clean
-        && aux.anytls_pool.iter().all(|pool| {
-            pool.sessions.is_empty()
-                && !pool.idle_worker_running
-                && pool.physical_started == pool.physical_io_joined
-                && pool.task_panics == 0
-                && pool.task_cancellations == 0
-        });
+        && aux.anytls_pool.iter().all(weneed_protocols::anytls_client::AnyTlsPoolSnapshot::clean);
     #[cfg(feature = "transport-mkcp")]
     let cleanup_clean = cleanup_clean && aux.mkcp.is_none_or(crate::mkcp::MkcpClientSnapshot::clean);
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    #[cfg(feature = "quic")]
     let cleanup_clean =
-        cleanup_clean && aux.quic.is_none_or(crate::vless_quic::QuicTransportSnapshot::clean);
+        cleanup_clean && aux.quic.is_none_or(weneed_protocols::QuicTransportSnapshot::clean);
     TunCoreReport {
         dns: dns_report,
         configured_dns: aux.configured_dns,
@@ -432,7 +410,7 @@ pub async fn run_owner(
         grpc: aux.grpc,
         #[cfg(feature = "transport-mkcp")]
         mkcp: aux.mkcp,
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+        #[cfg(feature = "quic")]
         quic: aux.quic,
         #[cfg(feature = "transport-anytls")]
         anytls_pool: aux.anytls_pool,
@@ -600,7 +578,7 @@ async fn run_flow(
                     dns.serve_tcp(source, Some(destination.port()), &mut flow.io, stop, None)
                         .await
                 } else {
-                    let mut prefixed = weneed_protocols::prefixed_io::PrefixedIo {
+                    let mut prefixed = weneed_platform_net::prefixed_io::PrefixedIo {
                         io: &mut flow.io,
                         prefix: sniff_prefix.into(),
                     };

@@ -8,25 +8,11 @@
 
 mod prepare;
 mod carriers;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
+#[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
 mod transports;
 mod wire_tcp;
 mod udp;
 
-pub use prepare::{ShadowsocksRealitySlot, ShadowsocksInboundSecurity, ShadowsocksInboundCarrier, PreparedShadowsocksInbound};
-#[cfg(feature = "transport-grpc")]
-pub use prepare::ShadowsocksGrpcConfig;
-#[cfg(feature = "transport-xhttp")]
-pub use prepare::ShadowsocksXhttpSlot;
-pub use carriers::serve_shadowsocks_direct_listener;
-#[cfg(feature = "transport-quic")]
-pub use transports::run_shadowsocks_quic_listener;
-#[cfg(feature = "transport-mkcp")]
-pub use transports::run_shadowsocks_mkcp_listener;
+pub use prepare::PreparedShadowsocksInbound;
+pub(crate) use carriers::serve_shadowsocks_direct_listener;
 pub use udp::run_shadowsocks_bare_udp_listener;

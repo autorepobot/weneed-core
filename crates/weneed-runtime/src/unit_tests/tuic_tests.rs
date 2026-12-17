@@ -177,7 +177,7 @@ fn tuic_accounts_live_crud_redaction_and_isolation() {
     let _ = Bytes::new();
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[test]
 #[allow(
     clippy::too_many_lines,

@@ -10,29 +10,29 @@ use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_config_adapter::VlessUdpEncoding;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::Destination as RouteDest;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_vless_wire::Destination;
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::TcpDispatchError;
 use crate::native_socks_transport::{
     NativeSocksRead, NativeSocksWrite, NativeStreamingWrite,
 };
 use crate::sing_mux::{SingMuxClientStream, TrackedMuxStream};
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::TunUdpError;
+#[cfg(feature = "udp-relay")]
+use weneed_protocols::udp_hooks::UdpDispatchError;
 use crate::vless_raw_io::VlessRawUploadEnd;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::vless_reverse::{MAX_MUX_UDP_PAYLOAD, MuxTarget};
 use crate::vless_reverse::{
     MAX_MUX_TCP_CHUNK, MUX_OPT_DATA, MuxFrame, MuxNet, MuxStatus, encode_mux_frame,
 };
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::{
     mux_target_to_route_udp, random_non_zero_global_id, route_dest_to_vless,
     vless_dest_to_route_udp,
@@ -86,7 +86,7 @@ impl MuxCoolCloser {
 #[derive(Clone)]
 pub(super) enum MuxCoolSubstreamTx {
     Tcp(mpsc::Sender<Vec<u8>>),
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     Udp(mpsc::Sender<(Option<MuxTarget>, Vec<u8>)>),
 }
 
@@ -95,7 +95,7 @@ pub(crate) struct MuxCoolClientSession {
     pub(super) substreams: Arc<Mutex<HashMap<u16, MuxCoolSubstreamTx>>>,
     pub(super) active_streams: Arc<AtomicUsize>,
     pub(super) next_sid: AtomicU32,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(super) udp_encoding: Option<VlessUdpEncoding>,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) cancel: CancellationToken,
@@ -178,7 +178,7 @@ where
                             MuxCoolSubstreamTx::Tcp(tx) => {
                                 let _ = tx.send(payload).await;
                             }
-                            #[cfg(feature = "tun-tcp")]
+                            #[cfg(feature = "udp-relay")]
                             MuxCoolSubstreamTx::Udp(tx) => {
                                 let _ = tx.send((frame.target, payload)).await;
                             }
@@ -195,7 +195,7 @@ where
                                 MuxCoolSubstreamTx::Tcp(tx) => {
                                     let _ = tx.send(payload).await;
                                 }
-                                #[cfg(feature = "tun-tcp")]
+                                #[cfg(feature = "udp-relay")]
                                 MuxCoolSubstreamTx::Udp(tx) => {
                                     let _ = tx.send((frame.target, payload)).await;
                                 }
@@ -215,7 +215,7 @@ where
 impl MuxCoolClientSession {
     pub(super) fn start<IO>(
         io: IO,
-        #[cfg(feature = "tun-tcp")] udp_encoding: Option<VlessUdpEncoding>,
+        #[cfg(feature = "udp-relay")] udp_encoding: Option<VlessUdpEncoding>,
         cancel: CancellationToken,
     ) -> Self
     where
@@ -246,7 +246,7 @@ impl MuxCoolClientSession {
             substreams,
             active_streams,
             next_sid: AtomicU32::new(1),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             udp_encoding,
             closed,
             cancel,
@@ -312,7 +312,7 @@ impl MuxCoolClientSession {
         ))
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(super) async fn open_udp_with_mode(
         &self,
         target: &RouteDest,
@@ -593,7 +593,7 @@ pub(crate) struct MuxUploadReady {
     pub(crate) writer: MuxTcpStreamWriter,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(crate) enum MuxUdpReader {
     SingMux {
         rx: mpsc::Receiver<io::Result<(Destination, Vec<u8>)>>,
@@ -610,7 +610,7 @@ pub(crate) enum MuxUdpReader {
     },
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl Drop for MuxUdpReader {
     fn drop(&mut self) {
         if let Self::MuxCool { active, .. } = self {
@@ -619,7 +619,7 @@ impl Drop for MuxUdpReader {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl MuxUdpReader {
     pub(crate) const fn supports_multi_target(&self) -> bool {
         match self {
@@ -629,12 +629,12 @@ impl MuxUdpReader {
         }
     }
 
-    pub(crate) async fn recv(&mut self) -> Result<Vec<u8>, TunUdpError> {
+    pub(crate) async fn recv(&mut self) -> Result<Vec<u8>, UdpDispatchError> {
         match self {
             Self::SingMux { rx, cancel, .. } => {
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled)),
+                    () = cancel.cancelled() => Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled)),
                     item = rx.recv() => match item {
                         Some(Ok((_src, pkt))) => Ok(pkt),
                         Some(Err(err)) => Err(err.into()),
@@ -650,8 +650,8 @@ impl MuxUdpReader {
             } => {
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled)),
-                    () = carrier_cancel.cancelled() => Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled)),
+                    () = cancel.cancelled() => Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled)),
+                    () = carrier_cancel.cancelled() => Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled)),
                     item = rx.recv() => match item {
                         Some((_target, pkt)) => Ok(pkt),
                         None => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
@@ -661,7 +661,7 @@ impl MuxUdpReader {
         }
     }
 
-    pub(crate) async fn recv_with_addr(&mut self) -> Result<(RouteDest, Vec<u8>), TunUdpError> {
+    pub(crate) async fn recv_with_addr(&mut self) -> Result<(RouteDest, Vec<u8>), UdpDispatchError> {
         match self {
             Self::SingMux {
                 rx,
@@ -669,15 +669,15 @@ impl MuxUdpReader {
                 cancel,
             } => {
                 if !*multi_target {
-                    return Err(TunUdpError::Unsupported);
+                    return Err(UdpDispatchError::Unsupported);
                 }
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled)),
+                    () = cancel.cancelled() => Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled)),
                     item = rx.recv() => match item {
                         Some(Ok((src, pkt))) => {
                             let route_src =
-                                vless_dest_to_route_udp(&src).map_err(|_| TunUdpError::Wire)?;
+                                vless_dest_to_route_udp(&src).map_err(|_| UdpDispatchError::Wire)?;
                             Ok((route_src, pkt))
                         }
                         Some(Err(err)) => Err(err.into()),
@@ -694,16 +694,16 @@ impl MuxUdpReader {
                 ..
             } => {
                 if !*multi_target {
-                    return Err(TunUdpError::Unsupported);
+                    return Err(UdpDispatchError::Unsupported);
                 }
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled)),
-                    () = carrier_cancel.cancelled() => Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled)),
+                    () = cancel.cancelled() => Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled)),
+                    () = carrier_cancel.cancelled() => Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled)),
                     item = rx.recv() => match item {
                         Some((target, pkt)) => {
                             let route_src = match target {
-                                Some(t) => mux_target_to_route_udp(&t).map_err(|_| TunUdpError::Wire)?,
+                                Some(t) => mux_target_to_route_udp(&t).map_err(|_| UdpDispatchError::Wire)?,
                                 None => default_dest.clone(),
                             };
                             Ok((route_src, pkt))
@@ -716,7 +716,7 @@ impl MuxUdpReader {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(crate) enum MuxUdpWriter {
     SingMux {
         tx: mpsc::Sender<(Destination, Vec<u8>)>,
@@ -736,7 +736,7 @@ pub(crate) enum MuxUdpWriter {
     },
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl Drop for MuxUdpWriter {
     fn drop(&mut self) {
         match self {
@@ -751,20 +751,20 @@ impl Drop for MuxUdpWriter {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl MuxUdpWriter {
-    pub(crate) async fn send(&mut self, payload: &[u8]) -> Result<(), TunUdpError> {
+    pub(crate) async fn send(&mut self, payload: &[u8]) -> Result<(), UdpDispatchError> {
         if payload.len() > MAX_MUX_UDP_PAYLOAD {
-            return Err(TunUdpError::Wire);
+            return Err(UdpDispatchError::Wire);
         }
         match self {
             Self::SingMux { tx, target, cancel, .. } => {
                 if cancel.is_cancelled() {
-                    return Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled));
+                    return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
                 }
                 tx.send((target.clone(), payload.to_vec()))
                     .await
-                    .map_err(|_| TunUdpError::Io(io::ErrorKind::BrokenPipe))
+                    .map_err(|_| UdpDispatchError::Io(io::ErrorKind::BrokenPipe))
             }
             Self::MuxCool {
                 session_id,
@@ -775,7 +775,7 @@ impl MuxUdpWriter {
                 ..
             } => {
                 if cancel.is_cancelled() {
-                    return Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled));
+                    return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
                 }
                 writer_tx
                     .send(MuxWireMsg::with_global_id(
@@ -790,7 +790,7 @@ impl MuxUdpWriter {
                         *global_id,
                     ))
                     .await
-                    .map_err(|_| TunUdpError::Io(io::ErrorKind::BrokenPipe))
+                    .map_err(|_| UdpDispatchError::Io(io::ErrorKind::BrokenPipe))
             }
         }
     }
@@ -799,9 +799,9 @@ impl MuxUdpWriter {
         &mut self,
         dest: &RouteDest,
         payload: &[u8],
-    ) -> Result<(), TunUdpError> {
+    ) -> Result<(), UdpDispatchError> {
         if payload.len() > MAX_MUX_UDP_PAYLOAD {
-            return Err(TunUdpError::Wire);
+            return Err(UdpDispatchError::Wire);
         }
         match self {
             Self::SingMux {
@@ -811,14 +811,14 @@ impl MuxUdpWriter {
                 ..
             } => {
                 if !*multi_target {
-                    return Err(TunUdpError::Unsupported);
+                    return Err(UdpDispatchError::Unsupported);
                 }
                 if cancel.is_cancelled() {
-                    return Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled));
+                    return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
                 }
                 tx.send((route_dest_to_vless(dest), payload.to_vec()))
                     .await
-                    .map_err(|_| TunUdpError::Io(io::ErrorKind::BrokenPipe))
+                    .map_err(|_| UdpDispatchError::Io(io::ErrorKind::BrokenPipe))
             }
             Self::MuxCool {
                 session_id,
@@ -829,10 +829,10 @@ impl MuxUdpWriter {
                 ..
             } => {
                 if !*multi_target {
-                    return Err(TunUdpError::Unsupported);
+                    return Err(UdpDispatchError::Unsupported);
                 }
                 if cancel.is_cancelled() {
-                    return Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled));
+                    return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
                 }
                 writer_tx
                     .send(MuxWireMsg::with_global_id(
@@ -847,12 +847,12 @@ impl MuxUdpWriter {
                         *global_id,
                     ))
                     .await
-                    .map_err(|_| TunUdpError::Io(io::ErrorKind::BrokenPipe))
+                    .map_err(|_| UdpDispatchError::Io(io::ErrorKind::BrokenPipe))
             }
         }
     }
 
-    pub(crate) async fn close(&mut self) -> Result<(), TunUdpError> {
+    pub(crate) async fn close(&mut self) -> Result<(), UdpDispatchError> {
         match self {
             Self::SingMux { cancel, driver, .. } => {
                 cancel.cancel();

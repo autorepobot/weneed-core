@@ -19,8 +19,10 @@ use super::{RuleSetEventSink, TunExcludeDnsMonitor};
 /// Performs zero disk or network I/O until `RuleSetManager::start` runs.
 pub(crate) struct PreparedRuleSets {
     pub(super) runtime: NativeRuleRuntimePlan,
+    pub(super) controls: super::control::Controls,
+    pub(crate) updates: super::UpdateLease,
     pub(super) detours: HashMap<usize, Arc<PreparedDetour>>,
-    pub(super) group_registry_slot: Arc<OnceLock<Arc<crate::OutboundGroupRegistry>>>,
+    pub(super) detour_groups: weneed_routing_core::DetourGroups,
     pub(super) platform: PlatformNetwork,
     pub(super) dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
     pub(super) live_reload: Option<Arc<crate::live_reload::LiveReloadRegistry>>,
@@ -33,6 +35,7 @@ pub(super) struct RuleSetDetourBackend {
     pub(super) prepared: std::sync::Mutex<HashMap<usize, PreparedDetour>>,
     pub(super) dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
     pub(super) shutdown: CancellationToken,
+    pub(super) relays: Arc<crate::dial_detour::DetourRelays>,
 }
 
 impl Drop for RuleSetDetourBackend {
@@ -65,6 +68,7 @@ impl RuleSetDetourBackend {
             prepared: std::sync::Mutex::new(HashMap::new()),
             dns_slot,
             shutdown: CancellationToken::new(),
+            relays: Arc::new(crate::dial_detour::DetourRelays::new()),
         }
     }
 
@@ -84,37 +88,6 @@ impl RuleSetDetourBackend {
     }
 }
 
-pub(super) async fn bind_loopback_pair()
--> Result<(tokio::net::TcpStream, tokio::net::TcpStream), crate::PlatformNetworkError> {
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .map_err(|e| crate::PlatformNetworkError::Bind {
-            kind: e.kind().into(),
-        })?;
-    let local_addr = listener.local_addr().map_err(|e| crate::PlatformNetworkError::Bind {
-        kind: e.kind().into(),
-    })?;
-    let accept_fut = async {
-        loop {
-            let (stream, peer_addr) = listener.accept().await?;
-            if peer_addr.ip().is_loopback() {
-                return Ok::<tokio::net::TcpStream, std::io::Error>(stream);
-            }
-        }
-    };
-    let (accept_res, connect_res) =
-        tokio::join!(accept_fut, tokio::net::TcpStream::connect(local_addr));
-    let server_stream = accept_res.map_err(|e| crate::PlatformNetworkError::Connect {
-        kind: e.kind().into(),
-    })?;
-    let client_stream = connect_res.map_err(|e| crate::PlatformNetworkError::Connect {
-        kind: e.kind().into(),
-    })?;
-    let _ = client_stream.set_nodelay(true);
-    let _ = server_stream.set_nodelay(true);
-    Ok((server_stream, client_stream))
-}
-
 impl RuleSetDetourBackend {
     fn resolve_detour_entry(
         &self,
@@ -130,20 +103,14 @@ impl RuleSetDetourBackend {
         };
         match entry {
             PreparedDetour::Group {
-                registry,
-                fallback,
+                selection,
                 group_index,
                 leaves,
                 ..
             } => {
-                let reg = registry.get().map_or(fallback.as_ref(), Arc::as_ref);
-                let (leaf_idx, _) = reg
-                    .resolve_outbound(
-                        group_index,
-                        dest,
-                        &weneed_routing_core::IngressContext::default(),
-                    )
-                    .map_err(|_| PlatformNetworkError::Connect {
+                let leaf_idx = selection
+                    .select_leaf(group_index, dest)
+                    .ok_or(PlatformNetworkError::Connect {
                         kind: PlatformIoErrorKind::ConnectionRefused,
                     })?;
                 leaves.get(&leaf_idx).cloned().ok_or(PlatformNetworkError::Connect {
@@ -208,9 +175,9 @@ impl RuleSetDetourBackend {
                 None,
             )
             .await?;
-        let (mut server_stream, client_stream) = bind_loopback_pair().await?;
+        let (mut server_stream, client_stream) = crate::dial_detour::bind_loopback_pair(deadline, &cancel, &self.shutdown).await?;
         let relay_cancel = self.shutdown.clone();
-        tokio::spawn(async move {
+        self.relays.spawn(async move {
             let _hold_lease = lease;
             let _hold_permit = permit;
             tokio::select! {
@@ -219,7 +186,7 @@ impl RuleSetDetourBackend {
                 () = cancel.cancelled() => {}
                 _ = tokio::io::copy_bidirectional(&mut server_stream, &mut remote_stream) => {}
             }
-        });
+        })?;
         Ok(client_stream)
     }
 
@@ -231,7 +198,7 @@ impl RuleSetDetourBackend {
         cancel: CancellationToken,
     ) -> Result<tokio::net::TcpStream, crate::PlatformNetworkError> {
         use crate::native_socks_transport::NativeFrontendReport as _;
-        use crate::outbound_mux_pool::NullMuxObserver;
+        use weneed_protocols::hooks::NullMuxObserver;
         use crate::platform_network::{PlatformIoErrorKind, PlatformNetworkError};
         use crate::socks_handshake::SocksReplyVersion;
         use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
@@ -279,14 +246,13 @@ impl RuleSetDetourBackend {
                 }
             }
         })?;
-        let (server_stream, client_stream) = bind_loopback_pair().await?;
-        let local_addr = server_stream
-            .local_addr()
-            .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+        let (server_stream, client_stream) = crate::dial_detour::bind_loopback_pair(deadline, &cancel, &self.shutdown).await?;
+        let local_addr = server_stream.local_addr().map_err(|error| PlatformNetworkError::Connect {
+            kind: error.kind().into(),
+        })?;
         let relay_cancel = self.shutdown.clone();
         let owners = proxy.owners;
-        tokio::spawn(async move {
-            let _keep_owners = owners;
+        owners.spawn_relay(async move {
             let task_cancel = CancellationToken::new();
             let (mut rd, mut wr) = tokio::io::split(server_stream);
             let mut report = AsyncRawSocksSessionReport::new_report();
@@ -315,7 +281,7 @@ impl RuleSetDetourBackend {
                 task_cancel.cancel();
                 let _ = serve.await;
             }
-        });
+        })?;
         Ok(client_stream)
     }
 }
@@ -433,7 +399,7 @@ impl crate::dial_detour::DetourBackend for RuleSetDetourBackend {
         })
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     fn open_udp<'a>(
         &'a self,
         outbound_index: usize,
@@ -443,7 +409,7 @@ impl crate::dial_detour::DetourBackend for RuleSetDetourBackend {
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = Result<crate::tun_udp_outbound::TunUdpOpen, crate::PlatformNetworkError>,
+                    Output = Result<weneed_protocols::udp_hooks::UdpOpen, crate::PlatformNetworkError>,
                 > + Send
                 + 'a,
         >,

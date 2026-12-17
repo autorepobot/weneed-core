@@ -22,9 +22,9 @@ use super::super::device::{
     WgUdpNoiseConfig,
 };
 use super::super::stack::{WgStackConfig, WgUdpNatMode, WgVirtualStackHandle};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::super::stack::{WgUdpReader, WgUdpWriter};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::peers_helpers::run_detour_outer_pump;
 use super::peers_helpers::{
     amnezia_plan_to_config, build_pre_handshake_filter, peer_plan_to_spec,
@@ -33,20 +33,20 @@ use super::types::{
     DEFAULT_MAX_FLOWS, LivePeersState, PreparedSockets, RunningState, WireguardEndpointRuntime,
     WireguardStartServices,
 };
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::types::{
     WgDomainNatTable, WgMultiUdpReader, WgMultiUdpWriter, WgOutboundUdpReader, WgOutboundUdpWriter,
 };
-#[cfg(feature = "tun-tcp")]
-use crate::connection_budget::ConnectionBudget;
-use crate::connection_budget::{ConnectionPermit, StreamBudget};
-#[cfg(feature = "tun-tcp")]
-use crate::dial_detour::PlatformNetworkDetourExt;
+#[cfg(feature = "udp-relay")]
+use weneed_platform_net::connection_budget::ConnectionBudget;
+use weneed_platform_net::connection_budget::{ConnectionPermit, StreamBudget};
+#[cfg(feature = "udp-relay")]
+use crate::dial_detour_hooks::PlatformNetworkDetourExt;
 use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_raw_async_session::{RawUploadReady, VlessRawUploadReady};
-use crate::stats_runtime::StatsCollector;
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::{TunUdpConnection, TunUdpError};
+use crate::stats_hooks::DynStatsCollector;
+#[cfg(feature = "udp-relay")]
+use crate::udp_hooks::{UdpConnection, UdpDispatchError};
 use crate::vless_raw_io::{self, OwnedRawIo, RawIo};
 use crate::vless_raw_state::{
     RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind,
@@ -65,11 +65,11 @@ impl WireguardEndpointRuntime {
     pub fn new(
         plan: Arc<NativeWireguardEndpointPlan>,
         platform: PlatformNetwork,
-        #[cfg(target_os = "linux")] netns: Option<Arc<crate::tcp_outbound::raw::LinuxNetnsHandle>>,
+        #[cfg(target_os = "linux")] netns: Option<Arc<crate::policy_types::LinuxNetnsHandle>>,
         resolution_backend: ServerResolutionBackend,
         policy_enforcer: Arc<PolicyEnforcer>,
-        stats: Arc<StatsCollector>,
-        ntp_clock: Arc<crate::ntp_sync::NtpClock>,
+        stats: DynStatsCollector,
+        ntp_clock: Arc<weneed_platform_net::ntp_clock::NtpClock>,
         streams: StreamBudget,
         counters: Arc<RawCounters>,
     ) -> Self {
@@ -77,7 +77,7 @@ impl WireguardEndpointRuntime {
             plan.tag.clone(),
             InboundProtocol::Wireguard,
         ));
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         let udp_sessions = plan
             .settings
             .udp_nat
@@ -98,12 +98,13 @@ impl WireguardEndpointRuntime {
             stats,
             ntp_clock,
             streams,
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             udp_sessions,
-            resource_budgets: crate::connection_budget::current_resource_budgets(),
+            resource_budgets: weneed_platform_net::connection_budget::current_resource_budgets(),
             _counters: counters,
             peers,
             prepared_sockets: Mutex::new(None),
+            io_owner: std::sync::OnceLock::new(),
             running: tokio::sync::Mutex::new(None),
             device_handle: Mutex::new(None),
             stack_handle: Mutex::new(None),
@@ -120,23 +121,23 @@ impl WireguardEndpointRuntime {
         &self.plan
     }
 
-    /// Attaches a Core [`crate::dial_detour::DetourHub`] so outbound dials lazily delegate to
+    /// Attaches a Core [`crate::dial_detour_hooks::DetourHub`] so outbound dials lazily delegate to
     /// the Core's canonical running `WireguardEndpointRuntime` instead of starting a duplicate.
     #[must_use]
     pub fn with_canonical_hub(
         mut self,
-        hub: Option<Arc<crate::dial_detour::DetourHub>>,
+        hub: Option<Arc<crate::dial_detour_hooks::DetourHub>>,
     ) -> Self {
         self.canonical_hub = hub;
         self
     }
 
-    /// Attaches explicit Core [`crate::connection_budget::CoreResourceBudgets`] (wiring
+    /// Attaches explicit Core [`weneed_platform_net::connection_budget::CoreResourceBudgets`] (wiring
     /// `general.limits.maxMemoryBytes` into the `weneed-netstack` `MemoryGovernor`).
     #[must_use]
     pub fn with_resource_budgets(
         mut self,
-        resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
+        resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
     ) -> Self {
         self.resource_budgets = resource_budgets;
         self
@@ -674,6 +675,20 @@ impl WireguardEndpointRuntime {
         Ok(client_sockets)
     }
 
+    /// Pin lazy client starts to the runtime that is responsible for device shutdown.
+    /// A short-lived rule fetcher must never become the lifetime owner of the actor.
+    pub fn bind_io_owner(
+        &self,
+        owner: &tokio::runtime::Handle,
+        stop: &CancellationToken,
+    ) -> io::Result<()> {
+        let (attached, _) = self.io_owner.get_or_init(|| (owner.clone(), stop.clone()));
+        if attached.id() != owner.id() {
+            return Err(io::Error::other("WireGuard endpoint belongs to a different runtime"));
+        }
+        Ok(())
+    }
+
     /// Starts the WireGuard device and stack inside an active Tokio runtime.
     pub async fn start(
         self: &Arc<Self>,
@@ -681,8 +696,20 @@ impl WireguardEndpointRuntime {
         parent_cancel: CancellationToken,
     ) -> io::Result<()> {
         let mut running_guard = self.running.lock().await;
-        if running_guard.is_some() {
-            return Ok(());
+        if let Some((owner, stop)) = self.io_owner.get() {
+            if stop.is_cancelled() || parent_cancel.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "WireGuard owner stopped"));
+            }
+            if owner.id() != tokio::runtime::Handle::current().id() {
+                return Err(io::Error::other("WireGuard start outside its I/O owner"));
+            }
+        }
+        if let Some(state) = &*running_guard {
+            return if state.shutdown.is_some() {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "WireGuard endpoint is stopping"))
+            } else {
+                Ok(())
+            };
         }
 
         let stop = CancellationToken::new();
@@ -781,14 +808,14 @@ impl WireguardEndpointRuntime {
 
         let mut tasks = tokio::task::JoinSet::new();
         let mut permits = Vec::new();
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         let mut detour_pump_args: Option<(
-            crate::dial_detour::DetourDialer,
+            crate::dial_detour_hooks::DetourDialer,
             tokio::sync::mpsc::Receiver<(usize, SocketAddr, Vec<u8>)>,
             tokio::sync::mpsc::Sender<(usize, SocketAddr, Vec<u8>)>,
         )> = None;
         let outer = if let Some(detour_idx) = self.plan.dial.options.detour_index {
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             {
                 let detour = self
                     .platform
@@ -813,11 +840,11 @@ impl WireguardEndpointRuntime {
                     socket_local_addrs: vec![Some(dummy_addr)],
                 }
             }
-            #[cfg(not(feature = "tun-tcp"))]
+            #[cfg(not(feature = "udp-relay"))]
             {
                 let _ = detour_idx;
                 return Err(io::Error::other(
-                    "WireGuard dial.detour requires `tun-tcp` feature",
+                    "WireGuard dial.detour requires `udp-relay` feature",
                 ));
             }
         } else {
@@ -836,9 +863,9 @@ impl WireguardEndpointRuntime {
                 }
                 vec
             } else if !self.plan.settings.listen.is_empty() {
-                drop(running_guard);
+                // The synchronous binder uses only the prepared-socket lock. Keep
+                // the async lifecycle lock so another start cannot take the sockets.
                 self.bind_listeners()?;
-                running_guard = self.running.lock().await;
                 let mut pre = self
                     .prepared_sockets
                     .lock()
@@ -902,7 +929,7 @@ impl WireguardEndpointRuntime {
         )
         .map_err(|e| io::Error::other(format!("WireGuard device start failed: {e}")))?;
         let handle = device.handle.clone();
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         if let Some((detour, out_rx, in_tx)) = detour_pump_args {
             tasks.spawn(run_detour_outer_pump(
                 detour,
@@ -913,15 +940,6 @@ impl WireguardEndpointRuntime {
                 parent_cancel.clone(),
             ));
         }
-        *self
-            .device_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.clone());
-        *self
-            .stack_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.stack.clone());
-
         // Map runtime peer_id -> account_id.
         let initial_snaps = handle.list_peers().await;
         {
@@ -938,11 +956,6 @@ impl WireguardEndpointRuntime {
         }
 
         // Initial outer peer endpoint resolution (dial.domainResolver + dial.ipStrategy).
-        *self
-            .runtime_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(tokio::runtime::Handle::current());
         self.resolve_and_update_peer_endpoints(&handle, &stop).await;
         handle.initiate_keepalive_handshakes().await;
 
@@ -994,10 +1007,26 @@ impl WireguardEndpointRuntime {
             drop(accepted);
         }
 
+        // Publish only after the asynchronous setup is complete. If an initiating
+        // request is dropped during setup, no later dial may observe a partial stack.
+        *self
+            .runtime_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(tokio::runtime::Handle::current());
+        *self
+            .device_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.clone());
+        *self
+            .stack_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.stack.clone());
         *running_guard = Some(RunningState {
             device,
             stop,
             tasks,
+            shutdown: None,
             _permits: permits,
         });
         Ok(())
@@ -1184,7 +1213,7 @@ impl WireguardEndpointRuntime {
         }
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(super) async fn resolve_inner_target(
         &self,
         target: &Destination,
@@ -1200,7 +1229,26 @@ impl WireguardEndpointRuntime {
             .ok_or(TcpDispatchError::DnsNoAddress)
     }
 
-    /// Ensures client-only endpoint runtime is started inside Tokio if called lazily in unit tests.
+    async fn start_client(self: &Arc<Self>) -> io::Result<()> {
+        let Some((owner, stop)) = self.io_owner.get() else {
+            return self.start(None, CancellationToken::new()).await;
+        };
+        if stop.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "WireGuard owner stopped"));
+        }
+        if owner.id() == tokio::runtime::Handle::current().id() {
+            return self.start(None, stop.clone()).await;
+        }
+        let endpoint = Arc::clone(self);
+        let parent = stop.clone();
+        let mut launch = tokio::task::JoinSet::new();
+        launch.spawn_on(async move { endpoint.start(None, parent).await }, owner);
+        launch.join_next().await
+            .ok_or_else(|| io::Error::other("missing WireGuard start task"))?
+            .map_err(io::Error::other)?
+    }
+
+    /// A client can be needed during bootstrap, before application listeners start.
     pub(super) async fn ensure_stack(self: &Arc<Self>) -> io::Result<WgVirtualStackHandle> {
         if let Some(stack) = self
             .stack_handle
@@ -1211,7 +1259,7 @@ impl WireguardEndpointRuntime {
             return Ok(stack);
         }
         if !self.plan.settings.accept_inbound {
-            self.start(None, CancellationToken::new()).await?;
+            self.start_client().await?;
             if let Some(stack) = self
                 .stack_handle
                 .lock()
@@ -1297,40 +1345,40 @@ impl WireguardEndpointRuntime {
         .map_err(|err| crate::vless_raw_state::record_protocol_failure(&err_facts, err, "wireguard"))
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub async fn open_outbound_udp(
         self: &Arc<Self>,
         target: &Destination,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<TunUdpConnection, TunUdpError> {
+    ) -> Result<UdpConnection, UdpDispatchError> {
         self.open_outbound_udp_with_mode(target, false, deadline, cancel)
             .await
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub async fn open_outbound_udp_with_mode(
         self: &Arc<Self>,
         target: &Destination,
         allow_multi_target: bool,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<TunUdpConnection, TunUdpError> {
+    ) -> Result<UdpConnection, UdpDispatchError> {
         if !self.plan.settings.udp_relay {
-            return Err(TunUdpError::Unsupported);
+            return Err(UdpDispatchError::Unsupported);
         }
         let rt = self.resolve_canonical_for_dial()?;
         if !rt.plan.settings.udp_relay {
-            return Err(TunUdpError::Unsupported);
+            return Err(UdpDispatchError::Unsupported);
         }
         let resolved_addr = rt
             .resolve_inner_target(target, deadline, cancel)
             .await
-            .map_err(TunUdpError::Dispatch)?;
+            .map_err(UdpDispatchError::Dispatch)?;
         let stack = rt.ensure_stack().await?;
         let udp_socket = stack.open_udp().await?;
         let (reader, writer) = udp_socket.into_split();
-        Ok(TunUdpConnection::from_boxed(Box::new(
+        Ok(UdpConnection::from_boxed(Box::new(
             WgOutboundUdpConnection {
                 reader,
                 writer,
@@ -1463,79 +1511,79 @@ fn platform_network_err_to_io(err: PlatformNetworkError) -> io::Error {
     io::Error::new(kind, format!("WireGuard UDP bind failed: {err:?}"))
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct WgUdpReaderAdapter(WgOutboundUdpReader);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpReader for WgUdpReaderAdapter {
     fn recv(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<Vec<u8>, TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<Vec<u8>, UdpDispatchError>> {
         Box::pin(async move { self.0.recv().await })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct WgUdpWriterAdapter(WgOutboundUdpWriter);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpWriter for WgUdpWriterAdapter {
     fn send<'a>(
         &'a mut self,
         payload: &'a [u8],
-    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), UdpDispatchError>> {
         Box::pin(async move { self.0.send(payload).await })
     }
 
     fn close(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(async move { self.0.close().await })
     }
 
     fn finish(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(async move { self.0.finish().await })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct WgMultiUdpReaderAdapter(WgMultiUdpReader);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolMultiTargetUdpReader for WgMultiUdpReaderAdapter {
     fn recv_with_addr(
         &mut self,
     ) -> crate::native_socks_transport::NativeFuture<
         '_,
-        Result<(Destination, Vec<u8>), TunUdpError>,
+        Result<(Destination, Vec<u8>), UdpDispatchError>,
     > {
         Box::pin(async move { self.0.recv_with_addr().await })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct WgMultiUdpWriterAdapter(WgMultiUdpWriter);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolMultiTargetUdpWriter for WgMultiUdpWriterAdapter {
     fn send_to<'a>(
         &'a mut self,
         target: &'a Destination,
         payload: &'a [u8],
-    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), UdpDispatchError>> {
         Box::pin(async move { self.0.send_to(target, payload).await })
     }
 
     fn close(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(std::future::ready(Ok(())))
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct WgOutboundUdpConnection {
     reader: WgUdpReader,
     writer: WgUdpWriter,
@@ -1546,7 +1594,7 @@ struct WgOutboundUdpConnection {
     cancel: CancellationToken,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpConnection for WgOutboundUdpConnection {
     fn lease(&self) -> Option<crate::PathLease> {
         None
@@ -1560,18 +1608,18 @@ impl crate::udp_hooks::ProtocolUdpConnection for WgOutboundUdpConnection {
     fn split_boxed(
         self: Box<Self>,
     ) -> (
-        crate::udp_hooks::TunUdpReader,
-        crate::udp_hooks::TunUdpWriter,
+        crate::udp_hooks::UdpReader,
+        crate::udp_hooks::UdpWriter,
     ) {
         let this = *self;
         (
-            crate::udp_hooks::TunUdpReader::new(Box::new(WgUdpReaderAdapter(
+            crate::udp_hooks::UdpReader::new(Box::new(WgUdpReaderAdapter(
                 WgOutboundUdpReader {
                     reader: this.reader,
                     target: this.initial_target,
                 },
             ))),
-            crate::udp_hooks::TunUdpWriter::new(Box::new(WgUdpWriterAdapter(
+            crate::udp_hooks::UdpWriter::new(Box::new(WgUdpWriterAdapter(
                 WgOutboundUdpWriter {
                     writer: this.writer,
                     target: this.initial_target,

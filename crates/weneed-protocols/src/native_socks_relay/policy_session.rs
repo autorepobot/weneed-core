@@ -21,7 +21,7 @@ use super::bind_handshake::{
 };
 use super::directions::{observe_cancellation, observe_cancellation_dyn};
 use super::udp_associate::{serve_socks_sing_uot_io, serve_socks_udp_associate_io};
-use crate::connection_budget::StreamBudget;
+use weneed_platform_net::connection_budget::StreamBudget;
 use crate::connection_policy::{EffectiveStreamTimeouts, PolicyRateLimiter};
 use crate::http_proxy_inbound::InboundClientIo;
 use crate::native_socks_transport::{
@@ -268,7 +268,7 @@ where
         }
     };
     let peer_addr = client.peer_addr().unwrap_or(local_addr);
-    let endpoint = crate::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, peer_addr)
+    let endpoint = weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, peer_addr)
         .with_physical_socket_options(socket_options)
         .with_brutal_tcp(&client);
     #[cfg(target_os = "linux")]
@@ -928,7 +928,7 @@ where
             if let Some(stats) = dispatcher.stats_collector() {
                 let outbound_tag = selected_outbound.and_then(|idx| dispatcher.outbound_tag(idx));
                 let account_id = authed_username.as_deref().map(|u| {
-                    crate::stats_runtime::stats_user_for_inbound(inbound_protocol, u).account_id()
+                    crate::stats_hooks::stats_user_for_inbound(inbound_protocol, u).account_id()
                 });
                 let counters = report.counters_mut();
                 stats.record_bytes(

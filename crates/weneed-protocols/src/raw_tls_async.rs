@@ -17,7 +17,7 @@ use rustls::ClientConnection;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-use crate::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 use crate::vless_raw_state::{RawSessionFacts, VlessRawFailure, VlessRawPhase};
 
 // Separate directional budgets ensure a backpressured TLS flush cannot use
@@ -237,11 +237,14 @@ impl fmt::Display for RawTlsEof {
 }
 impl std::error::Error for RawTlsEof {}
 
-#[cfg(feature = "transport-ws")]
+#[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum TlsShutdownStage {
     Combined,
+    #[cfg(feature = "transport-ws")]
     WssNotifyFlushed,
+    #[cfg(feature = "transport-mkcp")]
+    FramedSession,
 }
 
 pub struct RawTlsAsyncStream<IO = TcpStream> {
@@ -249,7 +252,7 @@ pub struct RawTlsAsyncStream<IO = TcpStream> {
     schedule: Arc<IoSchedule>,
     facts: Arc<RawSessionFacts>,
     closing: bool,
-    #[cfg(feature = "transport-ws")]
+    #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
     shutdown_stage: TlsShutdownStage,
     write_closed: bool,
     failed: bool,
@@ -279,7 +282,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawTlsAsyncStream<IO> {
             schedule,
             facts,
             closing: false,
-            #[cfg(feature = "transport-ws")]
+            #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
             shutdown_stage: TlsShutdownStage::Combined,
             write_closed: false,
             failed: false,
@@ -345,7 +348,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawTlsAsyncStream<IO> {
     /// was already sent, the backend is transitioning, or Vision is enabled on kTLS.
     pub fn client_tls_direct_control_if_available(
         &mut self,
-    ) -> io::Result<Option<crate::reality_direct::RealityDirectControl>> {
+    ) -> io::Result<Option<weneed_stream_transport::reality_direct::RealityDirectControl>> {
         self.inner.client_tls_direct_control_if_available()
     }
 
@@ -364,7 +367,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawTlsAsyncStream<IO> {
     }
 
     #[cfg(any(feature = "transport-ws", test))]
-    pub fn closure_snapshot(&self) -> crate::reality_async::TlsClosureSnapshot {
+    pub fn closure_snapshot(&self) -> weneed_stream_transport::reality_async::TlsClosureSnapshot {
         self.inner.closure_snapshot()
     }
 
@@ -393,7 +396,20 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawTlsAsyncStream<IO> {
         result
     }
 
+    #[cfg(feature = "transport-mkcp")]
+    pub(crate) fn close_after_both_terminals(&mut self) {
+        self.shutdown_stage = TlsShutdownStage::FramedSession;
+    }
+
     fn poll_transport_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        #[cfg(feature = "transport-mkcp")]
+        if self.shutdown_stage == TlsShutdownStage::FramedSession {
+            let result = crate::mkcp::framed_tls::poll_retire(&mut self.inner, cx);
+            if let Some(at) = self.inner.closure_snapshot().peer_close_notify_at {
+                self.facts.update(|state| state.tls_peer_close_notify_at = Some(at));
+            }
+            return result;
+        }
         #[cfg(all(any(test, feature = "test-support"), feature = "transport-ws"))]
         if self.shutdown_stage == TlsShutdownStage::WssNotifyFlushed
             && let Some(behavior) = self.test_native_shutdown

@@ -1,28 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use weneed_reality_server_flight::CancellationToken;
 
-use crate::native_socks_transport::{
-    NativeSocksRead, NativeSocksWrite, NativeStreamingWrite,
-};
-use crate::vision_transforms::{VisionDownlink, VisionUplink};
+use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite, NativeStreamingWrite};
 use crate::vless_raw_io::{RawReader, RawWriter, VlessRawUploadEnd};
+use weneed_stream_transport::vision_transforms::{VisionDownlink, VisionUplink};
 
-use super::super::ledger::WorkerPoolLedger;
 use super::super::wire::{
     MAX_MUX_META_LEN, MAX_MUX_TCP_CHUNK, MAX_MUX_UDP_PAYLOAD, MUX_OPT_DATA, MuxFrame, MuxStatus,
     MuxTarget, ReverseWireError, decode_mux_metadata, encode_mux_frame,
 };
+use super::substreams::SubstreamCloser;
 
 fn copy_prefix(src: &[u8], dst: &mut [u8]) -> usize {
     let n = src.len().min(dst.len());
@@ -102,43 +97,41 @@ impl WorkerReadHalf {
                 uplink,
                 fill,
                 eof,
-            } => {
-                loop {
-                    if !uplink.output().is_empty() {
-                        let avail = uplink.output();
-                        let n = copy_prefix(avail, out);
-                        uplink.consume(n).map_err(io::Error::other)?;
-                        if uplink.is_direct() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "Vision direct bypass forbidden on vlessReverse",
-                            ));
-                        }
-                        return Ok(n);
+            } => loop {
+                if !uplink.output().is_empty() {
+                    let avail = uplink.output();
+                    let n = copy_prefix(avail, out);
+                    uplink.consume(n).map_err(io::Error::other)?;
+                    if uplink.is_direct() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Vision direct bypass forbidden on vlessReverse",
+                        ));
                     }
-                    if *eof {
-                        return Ok(0);
-                    }
-                    if !prefix.is_empty() {
-                        let p = std::mem::take(prefix);
-                        uplink.push(&p).map_err(io::Error::other)?;
-                        continue;
-                    }
-                    let n = io.read(fill).await?;
-                    if n == 0 {
-                        *eof = true;
-                        uplink.finish().map_err(io::Error::other)?;
-                    } else {
-                        let Some(slice) = fill.get(..n) else {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "Vision read exceeded fill buffer",
-                            ));
-                        };
-                        uplink.push(slice).map_err(io::Error::other)?;
-                    }
+                    return Ok(n);
                 }
-            }
+                if *eof {
+                    return Ok(0);
+                }
+                if !prefix.is_empty() {
+                    let p = std::mem::take(prefix);
+                    uplink.push(&p).map_err(io::Error::other)?;
+                    continue;
+                }
+                let n = io.read(fill).await?;
+                if n == 0 {
+                    *eof = true;
+                    uplink.finish().map_err(io::Error::other)?;
+                } else {
+                    let Some(slice) = fill.get(..n) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Vision read exceeded fill buffer",
+                        ));
+                    };
+                    uplink.push(slice).map_err(io::Error::other)?;
+                }
+            },
             Self::ClientRaw { reader, buf, off } => {
                 if let Some(avail) = buf.get(*off..).filter(|s| !s.is_empty()) {
                     let n = copy_prefix(avail, out);
@@ -273,186 +266,9 @@ impl WorkerWriteHalf {
     }
 }
 
-/// Dedicated multi-threaded Tokio runtime owning all reverse worker loops.
-/// Dropped safely from either sync or async contexts.
-pub struct ReverseIoRuntime {
-    pub(super) runtime: Mutex<Option<tokio::runtime::Runtime>>,
-    pub(super) active_tasks: Arc<AtomicUsize>,
-    pub(super) idle_notify: Arc<Notify>,
-}
-
-pub(super) struct TaskTrackGuard {
-    pub(super) active_tasks: Arc<AtomicUsize>,
-    pub(super) idle_notify: Arc<Notify>,
-}
-
-impl Drop for TaskTrackGuard {
-    fn drop(&mut self) {
-        if self.active_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.idle_notify.notify_waiters();
-        }
-    }
-}
-
-impl ReverseIoRuntime {
-    /// Builds a dedicated multi-threaded Tokio runtime for reverse worker loops.
-    ///
-    /// # Errors
-    /// Returns an [`io::Error`] if Tokio fails to spawn the worker threads.
-    pub fn new(label: &str) -> io::Result<Arc<Self>> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name(label)
-            .thread_stack_size(8 * 1024 * 1024)
-            .enable_all()
-            .build()?;
-        Ok(Arc::new(Self {
-            runtime: Mutex::new(Some(runtime)),
-            active_tasks: Arc::new(AtomicUsize::new(0)),
-            idle_notify: Arc::new(Notify::new()),
-        }))
-    }
-
-    pub(super) fn spawn_tracked<F>(&self, fut: F)
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        let guard = self
-            .runtime
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(rt) = guard.as_ref() else {
-            return;
-        };
-        self.active_tasks.fetch_add(1, Ordering::AcqRel);
-        let track = TaskTrackGuard {
-            active_tasks: Arc::clone(&self.active_tasks),
-            idle_notify: Arc::clone(&self.idle_notify),
-        };
-        rt.spawn(async move {
-            let _track = track;
-            Box::pin(fut).await;
-        });
-    }
-
-    pub(super) fn wait_idle_sync(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let guard = self
-            .runtime
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(rt) = guard.as_ref() else {
-            return true;
-        };
-        rt.block_on(async {
-            while self.active_tasks.load(Ordering::Acquire) > 0 {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    return false;
-                };
-                let notified = self.idle_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if self.active_tasks.load(Ordering::Acquire) == 0 {
-                    return true;
-                }
-                let _ = tokio::time::timeout(rem, notified).await;
-            }
-            true
-        })
-    }
-}
-
-impl Drop for ReverseIoRuntime {
-    fn drop(&mut self) {
-        let Some(rt) = self
-            .runtime
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        else {
-            return;
-        };
-        if tokio::runtime::Handle::try_current().is_ok() {
-            let _ = std::thread::Builder::new()
-                .name("weneed-reverse-drop".to_owned())
-                .spawn(move || {
-                    rt.shutdown_timeout(Duration::from_secs(2));
-                });
-        } else {
-            rt.shutdown_timeout(Duration::from_secs(2));
-        }
-    }
-}
-
 // -----------------------------------------------------------------------
 // Outbound TCP/UDP Substream Adapters (used by PortalOutboundEndpoint)
 // -----------------------------------------------------------------------
-
-#[derive(Clone)]
-pub(super) struct SubstreamCloser {
-    pub(super) session_id: u16,
-    pub(super) worker_id: u64,
-    pub(super) writer_tx: mpsc::Sender<MuxFrame>,
-    pub(super) ledger: Arc<Mutex<WorkerPoolLedger>>,
-    pub(super) substreams: Arc<Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>>,
-    pub(super) drain_notify: Arc<Notify>,
-    pub(super) ended: Arc<AtomicBool>,
-}
-
-impl SubstreamCloser {
-    pub(super) fn emit_end(&self) {
-        if !self.ended.swap(true, Ordering::AcqRel) {
-            let _ = self.writer_tx.try_send(MuxFrame {
-                session_id: self.session_id,
-                status: MuxStatus::End,
-                opt: 0,
-                target: None,
-                endpoints: None,
-                payload: None,
-            });
-            self.substreams
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&self.session_id);
-            let reap = self
-                .ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .substream_ended(self.worker_id);
-            if reap {
-                self.drain_notify.notify_waiters();
-            }
-        }
-    }
-
-    pub(super) async fn finish_end(&self) {
-        if !self.ended.swap(true, Ordering::AcqRel) {
-            let _ = self
-                .writer_tx
-                .send(MuxFrame {
-                    session_id: self.session_id,
-                    status: MuxStatus::End,
-                    opt: 0,
-                    target: None,
-                    endpoints: None,
-                    payload: None,
-                })
-                .await;
-            self.substreams
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&self.session_id);
-            let reap = self
-                .ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .substream_ended(self.worker_id);
-            if reap {
-                self.drain_notify.notify_waiters();
-            }
-        }
-    }
-}
 
 pub struct ReverseStreamReader {
     pub(super) rx: mpsc::Receiver<Vec<u8>>,
@@ -506,12 +322,6 @@ pub struct ReverseStreamWriter {
     pub(super) end_at: Option<Instant>,
 }
 
-impl Drop for ReverseStreamWriter {
-    fn drop(&mut self) {
-        self.closer.emit_end();
-    }
-}
-
 impl NativeSocksWrite for ReverseStreamWriter {
     fn session_id(&self) -> Option<&str> {
         None
@@ -538,10 +348,9 @@ impl NativeSocksWrite for ReverseStreamWriter {
         Ok(input.len())
     }
 
-
-    async fn close_session(&mut self) -> io::Result<()> {
-        self.closer.finish_end().await;
-        Ok(())
+    fn close_session(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
+        self.closer.emit_end();
+        std::future::ready(Ok(()))
     }
 
     fn abort_session(&self) {
@@ -553,10 +362,12 @@ impl NativeSocksWrite for ReverseStreamWriter {
 impl NativeStreamingWrite for ReverseStreamWriter {
     type EndObservation = VlessRawUploadEnd;
 
-    async fn finish_upload(&mut self) -> io::Result<Self::EndObservation> {
-        self.closer.finish_end().await;
+    fn finish_upload(
+        &mut self,
+    ) -> impl Future<Output = io::Result<Self::EndObservation>> + Send + '_ {
+        self.closer.emit_end();
         let at = *self.end_at.get_or_insert_with(Instant::now);
-        Ok(VlessRawUploadEnd::TcpWriteShutdown { at })
+        std::future::ready(Ok(VlessRawUploadEnd::TcpWriteShutdown { at }))
     }
 }
 
@@ -592,12 +403,6 @@ pub struct ReverseUdpWriter {
     pub(super) cancel: CancellationToken,
 }
 
-impl Drop for ReverseUdpWriter {
-    fn drop(&mut self) {
-        self.closer.emit_end();
-    }
-}
-
 impl ReverseUdpWriter {
     /// Sends one UDP datagram payload over the reverse mux substream.
     ///
@@ -626,17 +431,8 @@ impl ReverseUdpWriter {
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
     }
 
-    /// Gracefully ends the reverse UDP substream.
-    ///
-    /// # Errors
-    /// Currently infallible; returns [`io::Result`] to match the protocol UDP writer interface.
-    pub async fn close(&mut self) -> io::Result<()> {
-        self.closer.finish_end().await;
-        Ok(())
+    /// Publish the terminal frame through the stream's reserved slot.
+    pub fn close(&mut self) {
+        self.closer.emit_end();
     }
 }
-
-// -----------------------------------------------------------------------
-// Portal Pool & Worker Engine
-// -----------------------------------------------------------------------
-

@@ -162,7 +162,7 @@ async fn an_unusable_response_body_retires_the_h1_socket_after_the_final_status(
         .unwrap();
     assert!(matches!(
         upgrade.get_ref().and_then(|source| source.downcast_ref()),
-        Some(weneed_xhttp::xhttp_h1_codec::H1CodecError::UnsupportedUpgrade)
+        Some(weneed_stream_transport::http1::H1CodecError::UnsupportedUpgrade)
     ));
     let malformed = post([Step::Data(
         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
@@ -174,7 +174,7 @@ async fn an_unusable_response_body_retires_the_h1_socket_after_the_final_status(
         malformed
             .get_ref()
             .unwrap()
-            .is::<weneed_xhttp::xhttp_h1_codec::H1CodecError>()
+            .is::<weneed_stream_transport::http1::H1CodecError>()
     );
 }
 

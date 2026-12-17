@@ -208,6 +208,13 @@ pub struct BodyEncoder {
 }
 
 impl BodyEncoder {
+    /// Whether finishing the upload emits a distinct terminal frame.
+    /// Unchunked streams still rely on the underlying transport for EOF.
+    #[must_use]
+    pub const fn has_terminal_frame(&self) -> bool {
+        self.options.chunk_stream
+    }
+
     #[cfg(test)]
     pub(crate) fn new(security: Security, key: [u8; 16], iv: [u8; 16]) -> Self {
         Self::new_configured(

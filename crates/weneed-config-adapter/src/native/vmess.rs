@@ -145,7 +145,6 @@ pub struct NativeVmessInboundPlan {
     udp_nat: super::tun::NativeTunUdpNatPlan,
     max_replays: usize,
     multiplex: Option<NativeInboundMultiplexPlan>,
-    unix_listen: Option<(Box<str>, Option<u32>)>,
 }
 
 impl NativeVmessInboundPlan {
@@ -184,20 +183,6 @@ impl NativeVmessInboundPlan {
     pub const fn multiplex(&self) -> Option<&NativeInboundMultiplexPlan> {
         self.multiplex.as_ref()
     }
-
-    /// Returns optional `(unixPath, unixMode)` Unix domain listener configuration.
-    #[must_use]
-    pub fn unix_listen(&self) -> Option<(&str, Option<u32>)> {
-        self.unix_listen
-            .as_ref()
-            .map(|(path, mode)| (path.as_ref(), *mode))
-    }
-
-    #[must_use]
-    pub(crate) fn with_unix_listen(mut self, unix: Option<(Box<str>, Option<u32>)>) -> Self {
-        self.unix_listen = unix;
-        self
-    }
 }
 
 impl fmt::Debug for NativeVmessInboundPlan {
@@ -210,7 +195,6 @@ impl fmt::Debug for NativeVmessInboundPlan {
             .field("udp_nat", &self.udp_nat)
             .field("max_replays", &self.max_replays)
             .field("multiplex", &self.multiplex)
-            .field("unix_listen", &self.unix_listen)
             .finish()
     }
 }
@@ -506,7 +490,6 @@ pub(super) fn parse_inbound(
             udp_nat,
             max_replays,
             multiplex,
-            unix_listen: None,
         },
         stream,
     ))

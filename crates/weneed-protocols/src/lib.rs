@@ -19,95 +19,8 @@
 //! DNS inbounds, and shared protocol infrastructure for Weneed-Core.
 //!
 //! Strictly acyclic in the workspace DAG: depends on `weneed-platform-net`,
-//! `weneed-tls-certs`, `weneed-dns`, `weneed-xhttp`, and lower wire/session crates,
+//! `weneed-tls-certs`, `weneed-dns`, `weneed-stream-transport`, XHTTP, and wire/session crates,
 //! with zero dependency on `weneed-runtime`.
-
-// =========================================================================
-// Lower-crate compatible module aliases & re-exports
-// =========================================================================
-
-pub use weneed_dns::config_driven_dns;
-pub use weneed_dns::configured_doh;
-pub use weneed_dns::dns_edns;
-pub use weneed_dns::dns_ttl;
-pub use weneed_dns::h2_peer_settings;
-pub use weneed_dns::tun_dns;
-
-pub use weneed_platform_net::anti_dpi;
-pub use weneed_platform_net::connection_budget;
-pub use weneed_platform_net::event_bus;
-pub use weneed_platform_net::listener_socket;
-pub use weneed_platform_net::log_runtime;
-pub use weneed_platform_net::netns_runtime;
-pub use weneed_platform_net::network_authority;
-pub use weneed_platform_net::network_causal;
-pub use weneed_platform_net::network_monitor;
-pub use weneed_platform_net::platform_network;
-pub use weneed_platform_net::prefixed_io;
-pub use weneed_platform_net::process_info;
-pub use weneed_platform_net::system_proxy;
-
-pub use weneed_tls_certs::browser_tls;
-pub use weneed_tls_certs::cert_crypto;
-pub use weneed_tls_certs::cert_http;
-pub use weneed_tls_certs::cert_manager;
-pub use weneed_tls_certs::chrome_roots;
-pub use weneed_tls_certs::client_tls_verifier;
-pub use weneed_tls_certs::ech_client;
-pub use weneed_tls_certs::live_reload;
-pub use weneed_tls_certs::tls_client_auth;
-
-pub use weneed_xhttp::deadline;
-#[cfg(feature = "experimental-vless-raw-async")]
-pub use weneed_xhttp::encryption_direct;
-pub use weneed_xhttp::error;
-#[cfg(any(feature = "transport-grpc", feature = "transport-xhttp"))]
-pub use weneed_xhttp::grpc_activity;
-#[cfg(feature = "transport-grpc")]
-pub use weneed_xhttp::grpc_wire;
-#[cfg(feature = "transport-httpupgrade")]
-pub use weneed_xhttp::http_upgrade;
-#[cfg(feature = "experimental-vless-raw-async")]
-pub use weneed_xhttp::native_frontend_owner;
-pub use weneed_xhttp::proxy_protocol;
-#[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-pub use weneed_xhttp::quic_shared;
-pub use weneed_xhttp::reality_async;
-pub use weneed_xhttp::reality_client;
-pub use weneed_xhttp::reality_direct;
-pub use weneed_xhttp::reality_server;
-pub use weneed_xhttp::server_service;
-pub use weneed_xhttp::sing_mux;
-pub use weneed_xhttp::tcp;
-pub use weneed_xhttp::tcp_http_header;
-#[cfg(any(feature = "transport-quic", feature = "transport-mkcp"))]
-pub use weneed_xhttp::udp_fake_header;
-pub use weneed_xhttp::vision_direct;
-pub use weneed_xhttp::vision_transforms;
-pub use weneed_xhttp::vision_stream;
-pub use weneed_xhttp::vless;
-pub use weneed_xhttp::vless_encryption_handshake;
-pub use weneed_xhttp::vless_encryption_stream;
-pub use weneed_xhttp::xhttp_application_request;
-pub use weneed_xhttp::xhttp_h1_application_router;
-#[cfg(feature = "experimental-h1-async")]
-pub use weneed_xhttp::xhttp_h1_close_observation;
-pub use weneed_xhttp::xhttp_h1_codec;
-pub use weneed_xhttp::xhttp_h1_packet_backpressure;
-pub use weneed_xhttp::xhttp_h1_server;
-pub use weneed_xhttp::xhttp_h2_application_router;
-pub use weneed_xhttp::xhttp_h2_connection;
-pub use weneed_xhttp::xhttp_h2_legacy;
-pub use weneed_xhttp::xhttp_h2_packet_backpressure;
-pub use weneed_xhttp::xhttp_h2_request_envelope;
-pub use weneed_xhttp::xhttp_packet_application;
-pub use weneed_xhttp::xhttp_packet_materialize;
-#[cfg(feature = "transport-xhttp")]
-pub use weneed_xhttp::xhttp_packet_pipeline;
-pub use weneed_xhttp::xhttp_packet_request;
-pub use weneed_xhttp::xhttp_packet_up_server;
-pub use weneed_xhttp::xhttp_request_cancellation;
-pub use weneed_xhttp::xhttp_session_registry;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod h2_legacy_reset_test_proof {
@@ -166,111 +79,37 @@ mod vless_raw_vision_tests {
 // Seam modules bridging `weneed-protocols` <-> `weneed-runtime`
 // =========================================================================
 
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 pub mod adaptive_udp_nat_pool;
 pub mod dial_detour_hooks;
 pub mod dial_failover;
+#[cfg(feature = "udp-relay")]
+mod framed_udp;
 pub mod hooks;
 pub mod inbound_listener;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod plain_tcp;
 pub mod policy_types;
-#[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+#[cfg(any(
+    feature = "transport-quic",
+    feature = "transport-xhttp-h3",
+    feature = "transport-tuic",
+    feature = "transport-hysteria2"
+))]
 pub mod quic_happy_eyeballs;
 pub mod stats_hooks;
 pub mod tcp_session;
 pub mod tls_bridge;
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
+pub mod tproxy_udp_nat;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "macos"),
+    feature = "experimental-vless-raw-async"
+))]
+pub mod transparent_inbound;
+#[cfg(feature = "udp-relay")]
+pub mod udp_association;
+#[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
 pub mod udp_hooks;
-
-// Compatible facade aliases so extracted protocol files preserve `crate::...` paths cleanly.
-pub mod api_runtime {
-    pub use crate::tls_bridge::sni_or_local_ip_matches_cert;
-}
-pub mod rule_set_fetcher {
-    pub use crate::tls_bridge::{
-        RemoteTlsClientOptions, build_remote_ech_outer_verifier, build_remote_tls_client_config,
-    };
-}
-pub mod core_host {
-    pub use crate::policy_types::{
-        AcceptStopSignal, CoreHostPolicy, CoreHostPolicyError, CoreVlessClientConfig,
-        MAX_CORE_INBOUNDS,
-    };
-}
-pub mod outbound_group {
-    pub use crate::policy_types::GroupCancellation;
-}
-pub mod tcp_outbound {
-    pub mod raw {
-        #[cfg(target_os = "linux")]
-        pub use crate::policy_types::LinuxNetnsHandle;
-    }
-}
-pub mod unix_outbound {
-    pub use crate::policy_types::UnixDialBuffers;
-    #[cfg(all(unix, feature = "experimental-vless-raw-async"))]
-    pub use crate::plain_tcp::connect_outbound_unix_stream;
-}
-pub mod tcp_inbound {
-    pub use crate::inbound_listener::*;
-}
-pub mod tcp_dispatcher {
-    pub use crate::policy_types::DirectSocketTarget;
-    pub use crate::tcp_session::*;
-    pub use weneed_xhttp::socks_types::TcpDispatchError;
-}
-pub mod dial_detour {
-    pub use crate::dial_detour_hooks::*;
-}
-#[cfg(feature = "experimental-vless-raw-async")]
-pub mod raw_native {
-    pub use crate::plain_tcp::*;
-}
-pub mod stats_runtime {
-    pub use crate::stats_hooks::*;
-    pub type StatsCollector = dyn crate::stats_hooks::ProtocolStatsSink;
-}
-#[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
-pub mod tun_udp_outbound {
-    pub use crate::udp_hooks::*;
-}
-pub mod outbound_mux_pool {
-    pub use crate::hooks::{
-        NonSpinningMuxIo, OutboundMuxPoolHandle, XudpMigrationTableHandle,
-    };
-    #[cfg(feature = "experimental-vless-raw-async")]
-    pub use crate::hooks::{
-        InboundMuxDispatchContext, MuxRegistryGuard, NullMuxObserver, VisionMuxCarrierIo,
-        serve_inbound_forward_mux_cool_io, serve_inbound_sing_mux_io,
-    };
-    pub type OutboundMuxPool = dyn crate::hooks::OutboundMuxPoolHandle;
-    pub type XudpMigrationTable = dyn crate::hooks::XudpMigrationTableHandle;
-}
-pub mod ntp_sync {
-    pub use weneed_platform_net::ntp_clock::*;
-}
-pub mod routing_resolution {
-    pub use crate::server_resolution::RequestResolver;
-}
-pub mod xhttp_runtime_bridge {
-    #[cfg(feature = "experimental-vless-raw-async")]
-    pub use crate::tls_bridge::reality_server_run_report_from_async_observer;
-}
-pub mod raw_tls_config {
-    pub use weneed_tls_certs::raw_tls_config::*;
-    pub use crate::tls_bridge::{
-        AcceptServerTlsOutcome, accept_server_tls_async, accept_server_tls_async_with_vision,
-        accept_server_tls_for_config_async,
-    };
-}
-pub mod ktls_stream {
-    pub use weneed_tls_certs::ktls_stream::*;
-    pub use crate::tls_bridge::{
-        probe_ktls_socket, try_activate_client_ktls, try_activate_reality_client_ktls,
-        try_activate_server_ktls,
-    };
-}
 
 // =========================================================================
 // Extracted Protocol, Server, Inbound, and Upper-Transport Modules
@@ -301,8 +140,13 @@ pub mod anytls_native;
 pub mod anytls_stream;
 pub mod anytls_uot;
 
-#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+#[cfg(feature = "quic")]
 pub mod quic_endpoint;
+#[cfg(feature = "quic")]
+pub mod quic_socket;
+#[cfg(all(test, any(feature = "transport-tuic", feature = "transport-hysteria2")))]
+#[path = "unit_tests/pooled_quic_tests.rs"]
+mod pooled_quic_tests;
 
 // Hysteria 2 & Realm
 pub mod hysteria2;
@@ -418,6 +262,13 @@ pub mod vless_stream_server;
 pub mod direct_inbound;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod http_proxy_inbound;
+#[cfg(all(
+    feature = "experimental-vless-raw-async",
+    any(feature = "transport-ws", feature = "transport-httpupgrade")
+))]
+mod inbound_carrier;
+#[cfg(feature = "experimental-vless-raw-async")]
+pub mod inbound;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod inbound_detour;
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -484,7 +335,7 @@ pub mod xhttp_h2_outbound;
 #[cfg(feature = "transport-xhttp-h3")]
 pub mod xhttp_h3_outbound;
 #[cfg(feature = "experimental-h3")]
-#[path = "."]
+#[cfg_attr(feature = "transport-xhttp-h3", path = ".")]
 pub mod xhttp_h3_server {
     pub use weneed_xhttp::xhttp_h3_server::*;
     #[cfg(feature = "transport-xhttp-h3")]
@@ -497,13 +348,28 @@ pub mod xhttp_server;
 pub mod xhttp_stream_io;
 #[cfg(feature = "transport-xhttp")]
 pub mod xhttp_tcp_tasks;
+#[cfg(any(
+    test,
+    feature = "test-support",
+    feature = "transport-xhttp",
+    feature = "experimental-h1-async",
+    feature = "experimental-h3"
+))]
 pub mod xhttp_vless_application;
+#[cfg(any(
+    test,
+    feature = "test-support",
+    feature = "transport-xhttp",
+    feature = "experimental-h1-async",
+    feature = "experimental-h3"
+))]
+pub mod xhttp;
 
 // =========================================================================
-// Crate-root re-exports (mirroring `weneed-runtime` crate-root imports)
+// Public protocol types and service interfaces
 // =========================================================================
 
-pub use config_driven_dns::{
+pub use weneed_dns::config_driven_dns::{
     ConfigDrivenDnsCapabilityError, ConfiguredDnsResolver, ConfiguredNetworkOwnerFailure,
     ConfiguredNetworkReport, ConfiguredNetworkSpawnError, ConfiguredRealityTargetError,
     ConfiguredTcpDialer, PreparedDnsPlan,
@@ -511,14 +377,14 @@ pub use config_driven_dns::{
 pub use connection_policy::{
     AdmittedPolicySession, PolicyEnforcer, PolicyRejectReason, UdpRateDrop,
 };
-pub use deadline::{RealityClientDeadlinePolicy, RealityClientPhase, RealityClientPolicyError};
+pub use weneed_stream_transport::deadline::{RealityClientDeadlinePolicy, RealityClientPhase, RealityClientPolicyError};
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use encryption_server_async_buffer::EncryptionServerBufferSnapshot;
-pub use error::{
+pub use weneed_stream_transport::error::{
     RealityClientBuildError, RealityClientDeadlineError, RealityClientRuntimeError,
     RealityServerBuildError,
 };
-pub use event_bus::{EventBus, EventDelivery, EventRecord, EventSubscription};
+pub use weneed_platform_net::event_bus::{EventBus, EventDelivery, EventRecord, EventSubscription};
 pub use grpc_policy::{
     GrpcCorePolicy, GrpcFailureKind, GrpcRemoteReset, GrpcRequestEnd, GrpcResponseCompletion,
     GrpcResponsePolicy, GrpcSendSnapshot,
@@ -529,28 +395,28 @@ pub use grpc_client::GrpcClientSnapshot;
 pub use grpc_server::GrpcServerRunReport;
 #[cfg(feature = "transport-grpc")]
 pub use grpc_transport::GrpcDeadlineHandle;
-pub use live_reload::ResourceReloadSnapshot;
-pub use log_runtime::{AccessLogRecord, DnsQueryLogRecord, LogRuntime};
+pub use weneed_tls_certs::live_reload::ResourceReloadSnapshot;
+pub use weneed_platform_net::log_runtime::{AccessLogRecord, DnsQueryLogRecord, LogRuntime};
 #[cfg(feature = "transport-mkcp")]
 pub use mkcp::{MkcpClientSnapshot, MkcpDriverFailure};
-pub use network_authority::{
+pub use weneed_platform_net::network_authority::{
     ConfirmedBindingLoss, NetworkAdmissionError, NetworkAuthority, NetworkAuthoritySnapshot,
     NetworkCandidate, NetworkInterfaceIdentity, NetworkPath, NetworkSource, NetworkSourceError,
     NetworkSourceSnapshot, NetworkUpdateOutcome, PathId, PathLease, ResolverScope,
 };
-pub use network_causal::{
+pub use weneed_platform_net::network_causal::{
     NETWORK_CAUSAL_EVENT_CAPACITY, NETWORK_CAUSAL_EXPORT_LIMIT, NetworkCancellationCause,
     NetworkCausalEvent, NetworkCausalEventKind, NetworkCausalExport, NetworkCausalSummary,
     NetworkOwnerKind, NetworkTransportOperation,
 };
-pub use network_monitor::{
+pub use weneed_platform_net::network_monitor::{
     Completeness as NetworkCompleteness, FactScope as NetworkFactScope, NetworkChangeNotifier,
     NetworkChangeSource, NetworkFactReducer, NetworkMonitor, NetworkMonitorObserver,
     NetworkMonitorStatus, Observation as NetworkObservation, ScopeSnapshot as NetworkScopeSnapshot,
 };
 #[cfg(windows)]
-pub use network_monitor::WindowsNetworkSource;
-pub use ntp_sync::{NtpClock, NtpSnapshot};
+pub use weneed_platform_net::network_monitor::WindowsNetworkSource;
+pub use weneed_platform_net::ntp_clock::{NtpClock, NtpSnapshot};
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use plain_vless_server::{
     PlainVlessServer, PlainVlessServerBuildError, PlainVlessServerPolicy,
@@ -561,7 +427,7 @@ pub use plain_vless_tcp::{
     PlainVlessTcpService, PlainVlessTcpServiceBuildError, PlainVlessTcpServiceError,
     VlessTcpService,
 };
-pub use platform_network::{
+pub use weneed_platform_net::platform_network::{
     AllowAllSocketPolicy, PlatformAddressFamily, PlatformIoErrorKind, PlatformNetwork,
     PlatformNetworkCoverage, PlatformNetworkError, PlatformNetworkPurpose, PlatformNetworkReport,
     PlatformPolicyError, PlatformSocketDescriptor, PlatformSocketKind, PlatformSocketPolicy,
@@ -575,8 +441,8 @@ pub use policy_types::{
 pub use policy_types::LinuxNetnsHandle;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use raw_server_async_observe::RawServerAsyncSnapshot;
-pub use reality_client::{EstablishedRealityClient, RealityClientConnector, RealityClientStream};
-pub use reality_server::RealityServer;
+pub use weneed_stream_transport::reality_client::{EstablishedRealityClient, RealityClientConnector, RealityClientStream};
+pub use weneed_stream_transport::reality_server::RealityServer;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use reality_server_async_buffer::RealityHandshakeBufferSnapshot;
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -586,7 +452,7 @@ pub use reality_server_async_observe::RealityServerAsyncSnapshot;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use reality_server_plan::{RealityVlessServer, RealityVlessServerBuildError};
 pub use server_resolution::{LegacyResolutionSnapshot, legacy_resolution_snapshot};
-pub use server_service::{
+pub use weneed_stream_transport::server_service::{
     RealityServerExecutionLimits, RealityServerExecutionPolicyError, RealityServerRunReport,
     RealityServerServeError,
 };
@@ -621,20 +487,20 @@ pub use stats_hooks::{
     StatsConnectionsDisabledError, StatsRuntimeSnapshot, StatsUserKey, StatsUserRef,
     UserCounterSnapshot, format_vless_account_id,
 };
-pub use tcp_dispatcher::TcpDispatchError;
+pub use weneed_stream_transport::socks_types::TcpDispatchError;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use tls_vless_server::{
     TlsVlessServer, TlsVlessServerBuildError, TlsVlessServerPolicy, TlsVlessServerPolicyError,
     TlsVlessServerRunReport, TlsVlessServerServeError,
 };
-pub use vision_direct::VisionDirectIo;
-pub use vision_transforms::VisionRelayError;
-pub use vision_stream::{
+pub use weneed_stream_transport::vision_direct::VisionDirectIo;
+pub use weneed_stream_transport::vision_transforms::VisionRelayError;
+pub use weneed_stream_transport::vision_stream::{
     SystemPaddingEntropy, SystemPaddingEntropyError, VisionClientReadHalf, VisionClientWriteHalf,
     VisionStream, vision_client_halves,
 };
 #[cfg(feature = "experimental-vless-raw-async")]
-pub use vless::DecryptedVlessRequest;
+pub use weneed_stream_transport::vless::DecryptedVlessRequest;
 pub use anytls_accounts::{
     AnyTlsAuthOutcome, AnyTlsAuthenticatedUser, AnyTlsInboundRuntime, AnyTlsPatchError,
     AnyTlsUserView,
@@ -660,16 +526,16 @@ pub use vmess_accounts::{
 pub use shadowsocks_accounts::{
     ShadowsocksInboundRuntime, ShadowsocksPatchError, ShadowsocksUserView,
 };
-pub use vless::{
+pub use weneed_stream_transport::vless::{
     AcceptedPlainVlessInbound, AcceptedVlessInbound, EstablishedPlainVlessInbound,
     EstablishedPlainVlessOutbound, EstablishedVlessInbound, PendingPlainVlessOutbound,
     PlainVlessInboundRuntime, PlainVlessOutboundRuntime, VlessBodyMode, VlessEncryptionError,
     VlessInboundRuntime, VlessOutboundRuntime, VlessPatchError, VlessRuntimeBuildError,
     VlessRuntimeError, VlessTransport, VlessUserView,
 };
-pub use vless_encryption_stream::{EncryptedVlessStream, EncryptedVlessStreamBuildError};
-#[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-pub use vless_quic::QuicTransportSnapshot;
+pub use weneed_stream_transport::vless_encryption_stream::{EncryptedVlessStream, EncryptedVlessStreamBuildError};
+#[cfg(feature = "quic")]
+pub use weneed_quic_transport::QuicTransportSnapshot;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use vless_raw_io::VlessRawUploadEnd;
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -700,77 +566,26 @@ pub use ws_transport::{
     WsPeerCloseObservation, WsProtocolCloseBoundary, WsRetirementError, WsRetirementErrorSource,
     WsRetirementOutcome,
 };
-pub use xhttp_application_request::XhttpApplicationRequestPlanError;
-pub use xhttp_h1_application_router::{
-    H1PacketBackpressureSnapshot, XhttpH1ApplicationRouterBuildError,
-    XhttpH1PacketApplicationRouter, XhttpH1PacketEndpointBuildError, XhttpH1PacketEndpointReport,
-    XhttpH1PacketServerEndpoint, XhttpH1VlessApplication,
-};
-#[cfg(feature = "experimental-h1-async")]
-pub use xhttp_h1_close_observation::H1CloseObservation;
-pub use xhttp_h1_codec::{
+#[cfg(any(
+    test,
+    feature = "test-support",
+    feature = "transport-xhttp",
+    feature = "experimental-h1-async",
+    feature = "experimental-h3"
+))]
+pub use xhttp::*;
+pub use weneed_stream_transport::http1::{
     H1BodyFraming, H1ChunkDecoder, H1ChunkProgress, H1CodecError, H1CodecLimits,
     H1CodecLimitsError, H1EncodedRequest, H1HeadDecode, H1Header, H1RequestHead, H1RequestToEncode,
     H1ResponseHead, H1ResponseToEncode, H1StreamingResponseToEncode, H1Version,
     decode_h1_request_head, decode_h1_response_head, encode_h1_request, encode_h1_response,
     encode_h1_streaming_response_head,
 };
-pub use xhttp_h1_server::{
-    H1ServerConnectionEnd, H1ServerConnectionReport, H1ServerEndpoint, H1ServerEndpointBuildError,
-    H1ServerEndpointReport, H1ServerEndpointShutdownError, H1ServerHandler, H1ServerLifecycle,
-    H1ServerPolicy, H1ServerPolicyError, H1ServerRequest, H1ServerResponse, H1ServerSnapshot,
-    H1ServerTimeouts, H1ServerTimeoutsError, serve_h1_connection,
-};
 #[cfg(any(test, feature = "test-support"))]
-pub use xhttp_h1_server::{
+pub use weneed_xhttp::xhttp_h1_server::{
     H1_SERVER_CONNECTION_DIAGNOSTIC_MAX_EVENTS, H1_SERVER_CONNECTION_DIAGNOSTIC_MAX_TARGET_BYTES,
     H1ServerConnectionDiagnostic, H1ServerConnectionDiagnosticPhase,
     H1ServerConnectionDiagnosticReport, H1ServerConnectionDiagnostics,
-};
-pub use xhttp_h2_application_router::{
-    XhttpH2ApplicationRoute, XhttpH2ApplicationRouter, XhttpH2ApplicationRouterBuildError,
-    XhttpH2ApplicationRouterError, XhttpH2HandledRequest, XhttpH2LegacyKind, XhttpH2LegacyRequest,
-    XhttpH2RequestOutcome,
-};
-pub use xhttp_h2_connection::{
-    XhttpH2ConnectionError, XhttpH2ConnectionPolicy, XhttpH2ConnectionPolicyError,
-    XhttpH2ConnectionReport, XhttpH2ConnectionService, XhttpH2ConnectionServiceBuildError,
-};
-pub use xhttp_h2_packet_backpressure::{H2PacketBackpressureSnapshot, H2PacketRequestEnd};
-pub use xhttp_h2_request_envelope::{XhttpH2RequestEnvelope, XhttpH2RequestEnvelopeBuildError};
-#[cfg(feature = "experimental-h3")]
-pub use weneed_xhttp::xhttp_h3_config::{
-    H3_KEEP_ALIVE_INTERVAL, H3_MAX_CONCURRENT_BIDI_STREAMS, H3_MAX_CONCURRENT_UNI_STREAMS,
-    H3_MAX_IDLE_TIMEOUT, H3_RESPONSE_BODY_DRAIN_CAP, H3ClientEndpointPlan,
-};
-#[cfg(feature = "experimental-h3")]
-pub use xhttp_h3_server::{
-    H3AdmissionObservation, H3ConnectionCloseObservation, H3LifecycleStage,
-    H3RequestFailureObservation, H3RequestFailureScope, H3RequestOperation,
-    H3ServerLifecycleSnapshot, XhttpH3ApplicationRouterBuildError, XhttpH3PacketApplicationRouter,
-    XhttpH3PacketEndpointBuildError, XhttpH3PacketEndpointObserver, XhttpH3PacketEndpointReport,
-    XhttpH3PacketEndpointShutdownError, XhttpH3PacketServerEndpoint,
-};
-#[cfg(feature = "transport-xhttp-h3")]
-pub use xhttp_h3_server::inbound::XhttpH3RequestCounts;
-pub use xhttp_packet_application::PacketAdmissionRejection;
-pub use xhttp_packet_materialize::{PacketMaterializedHeader, PacketRequestParts};
-pub use xhttp_packet_request::{
-    PacketHeader, PacketHttpEndpoint, PacketHttpScheme, PacketMetadataMutation, PacketPaddingMutation,
-    PacketPayloadMutation, PacketRequestBuildError, PacketRequestMutation, PacketRequestRandom,
-    PacketRequestRandomError, PacketRequestTemplate, PacketUpSelection, ResolvedPacketFetchHeaders,
-};
-pub use xhttp_packet_up_server::{
-    PacketUpServerError, PacketUpServerInbox, PacketUpServerPolicy, PacketUpServerPolicyError,
-    PacketUpServerReader,
-};
-pub use xhttp_session_registry::{
-    XhttpH2ApplicationPolicy, XhttpH2ApplicationPolicyError, XhttpSessionRegistry,
-    XhttpSessionRegistryError, XhttpSessionRegistryPolicy,
-};
-pub use xhttp_vless_application::{
-    XhttpVlessApplicationError, XhttpVlessApplicationTermination, XhttpVlessDirection,
-    XhttpVlessDirectionError,
 };
 
 // =========================================================================

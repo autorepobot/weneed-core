@@ -20,10 +20,14 @@ mod vision_observation_tests {
 
     #[test]
     fn observation_registration_is_early_idempotent_and_bound_to_actual_core_session_id() {
-        let registry = RawRegistry::default();
+        let registry = std::sync::Arc::new(RawRegistry::default());
         assert!(registry.vision_observation_snapshot().is_none());
         assert!(registry.enable_vision_observation());
-        registry.insert(23);
+        for id in 1..23 {
+            assert_eq!(registry.register().id(), id);
+        }
+        let observed = registry.register();
+        assert_eq!(observed.id(), 23);
         let facts = registry.get(23).unwrap();
         let session = facts.vision_observation.clone().unwrap();
         let mut decoder = VisionFrameDecoder::new([0x3a; 16]);
@@ -39,14 +43,15 @@ mod vision_observation_tests {
         let recorded = registry.vision_observation_snapshot().unwrap();
         assert!(!recorded.records.is_empty(), "enabled observation must record rows: {recorded:?}");
         assert!(recorded.records.iter().all(|row| row.session_id == 23));
-        registry.remove(23);
+        drop(observed);
         assert!(registry.enable_vision_observation());
         assert_eq!(registry.vision_observation_snapshot().unwrap(), recorded);
 
-        let other_core = RawRegistry::default();
-        other_core.insert(1);
+        let other_core = std::sync::Arc::new(RawRegistry::default());
+        let first = other_core.register();
+        assert_eq!(first.id(), 1);
         assert!(other_core.get(1).unwrap().vision_observation.is_none());
-        other_core.remove(1);
+        drop(first);
         assert!(!other_core.enable_vision_observation());
         assert!(other_core.vision_observation_snapshot().is_none());
     }

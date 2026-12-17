@@ -16,7 +16,7 @@ mod types;
 
 #[cfg(test)]
 pub(super) use lifecycle::dial_inner_tcp_candidates;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub use types::{WgOutboundUdpReader, WgOutboundUdpWriter};
 pub use types::{
     WgIcmpRouteRequest, WgIcmpRouteTarget, WgIcmpRouter, WireguardEndpointRuntime, WireguardStartServices,

@@ -9,7 +9,7 @@ use super::super::{
     H1ServerPolicy, H1ServerRequest, H1ServerResponse, H1ServerTimeouts,
 };
 use super::*;
-use crate::xhttp_h1_codec::H1CodecLimits;
+use weneed_stream_transport::http1::H1CodecLimits;
 
 const SERVER_LIFETIME: Duration = Duration::from_millis(200);
 

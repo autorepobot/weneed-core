@@ -62,9 +62,9 @@ pub struct XhttpH2RequestEnvelope {
     router: XhttpH2ApplicationRouter,
     entropy: Arc<dyn XhttpPaddingEntropy>,
     peer: Option<XhttpRequestPeer>,
-    conn_endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+    conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     trusted_proxies: Option<Arc<weneed_config_adapter::SourceList>>,
-    unix_error_log: Option<(Arc<crate::log_runtime::LogRuntime>, Box<str>)>,
+    unix_error_log: Option<(Arc<weneed_platform_net::log_runtime::LogRuntime>, Box<str>)>,
 }
 
 struct PreparedXhttpH2RequestEnvelope {
@@ -88,7 +88,7 @@ impl XhttpH2RequestEnvelope {
     pub fn with_trusted_proxies(
         mut self,
         trusted_proxies: Option<Arc<weneed_config_adapter::SourceList>>,
-        unix_error_log: Option<(Arc<crate::log_runtime::LogRuntime>, Box<str>)>,
+        unix_error_log: Option<(Arc<weneed_platform_net::log_runtime::LogRuntime>, Box<str>)>,
     ) -> Self {
         self.trusted_proxies = trusted_proxies;
         self.unix_error_log = unix_error_log;
@@ -112,7 +112,7 @@ impl XhttpH2RequestEnvelope {
     pub fn with_packet_connection_endpoint(
         &self,
         token: Option<weneed_reality_server_flight::CancellationToken>,
-        endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+        endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) -> Self {
         let mut clone = self.clone();
         clone.router = self.router.with_packet_connection_cancellation(token);
@@ -125,7 +125,7 @@ impl XhttpH2RequestEnvelope {
 
     pub fn resolve_request_peer(
         &self,
-        conn_endpoint: Option<&crate::proxy_protocol::InboundEndpointContext>,
+        conn_endpoint: Option<&weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
         fallback_peer: Option<SocketAddr>,
         headers: &HeaderMap,
     ) -> Option<SocketAddr> {
@@ -138,7 +138,7 @@ impl XhttpH2RequestEnvelope {
                 .verified_client()
         } else if let Some(addr) = fallback_peer {
             let local = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
-            crate::proxy_protocol::InboundEndpointContext::direct_tcp(local, addr)
+            weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(local, addr)
                 .with_resolved_header_map_xff(self.trusted_proxies.as_deref(), headers, log_ref)
                 .verified_client()
         } else {
@@ -1036,7 +1036,7 @@ fn request_host<T>(request: &Request<T>) -> Option<&str> {
 }
 
 fn parse_host_and_port(raw: &str, allow_unbracketed_ipv6: bool) -> Option<(&str, Option<u16>)> {
-    crate::http_authority::parse_host_authority_with_options(raw, allow_unbracketed_ipv6)
+    weneed_stream_transport::http_authority::parse_host_authority_with_options(raw, allow_unbracketed_ipv6)
 }
 
 fn hosts_equal(request_host: &str, configured_host: &str) -> bool {

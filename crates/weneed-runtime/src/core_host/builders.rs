@@ -55,10 +55,29 @@ fn bind_cert_manager_network(
     dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
 ) -> Result<(), CorePrepareError> {
     cert_manager
-        .bind_network(config, platform, vless_client, dns_slot, None)
+        .bind_network(config, platform, vless_client, dns_slot)
         .map_err(|_| CorePrepareError::CertificateProvider {
             reason: "certificate provider outbound detour binding failed",
         })
+}
+
+fn finish_network_plan(
+    mut plan: PreparedCorePlan,
+    cert_manager: crate::cert_manager::PreparedCertificateManager,
+    source: Option<Arc<dyn crate::NetworkChangeSource>>,
+    live_reload: Arc<crate::live_reload::LiveReloadRegistry>,
+) -> Result<PreparedCorePlan, CorePrepareError> {
+    cert_manager
+        .bind_detour_groups(crate::outbound_group::detour_selector(plan.outbound_groups.as_ref()))
+        .map_err(|_| CorePrepareError::CertificateProvider {
+            reason: "certificate provider detour group binding failed",
+        })?;
+    plan.acme_addrs = cert_manager.planned_challenge_addrs().to_vec().into_boxed_slice();
+    plan.bind_inventory.extend_tcp_stoppable(&plan.acme_addrs);
+    plan.cert_manager = Some(cert_manager);
+    plan.network_notifications = source;
+    plan.shared.set_live_reload(live_reload);
+    Ok(plan)
 }
 
 fn needs_proxy_runtime(config: &CoreConfigPlan) -> bool {
@@ -446,16 +465,8 @@ where
                 .map_err(|_| CorePrepareError::CertificateProvider {
                     reason: "certificate provider preparation failed",
                 })?;
-        self.prepare_without_notifications(&mut cert_manager)
-            .map(|mut plan| {
-                cert_manager.set_outbound_groups(plan.outbound_groups.as_ref());
-                plan.acme_addrs = cert_manager.planned_challenge_addrs().to_vec().into_boxed_slice();
-                plan.bind_inventory.extend_tcp_stoppable(&plan.acme_addrs);
-                plan.cert_manager = Some(cert_manager);
-                plan.network_notifications = source;
-                plan.shared.set_live_reload(live_reload);
-                plan
-            })
+        let plan = self.prepare_without_notifications(&mut cert_manager)?;
+        finish_network_plan(plan, cert_manager, source, live_reload)
     }
 
     pub(super) fn prepare_without_notifications(
@@ -769,16 +780,8 @@ where
                 .map_err(|_| CorePrepareError::CertificateProvider {
                     reason: "certificate provider preparation failed",
                 })?;
-        self.prepare_without_notifications(&mut cert_manager)
-            .map(|mut plan| {
-                cert_manager.set_outbound_groups(plan.outbound_groups.as_ref());
-                plan.acme_addrs = cert_manager.planned_challenge_addrs().to_vec().into_boxed_slice();
-                plan.bind_inventory.extend_tcp_stoppable(&plan.acme_addrs);
-                plan.cert_manager = Some(cert_manager);
-                plan.network_notifications = source;
-                plan.shared.set_live_reload(live_reload);
-                plan
-            })
+        let plan = self.prepare_without_notifications(&mut cert_manager)?;
+        finish_network_plan(plan, cert_manager, source, live_reload)
     }
 
     pub(super) fn prepare_without_notifications(

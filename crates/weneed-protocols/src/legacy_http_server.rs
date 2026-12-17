@@ -32,9 +32,8 @@ use crate::raw_server_async_session::{
     RawSessionContext, RawSessionPermits, is_raw_async_cancellation, run_plain_encrypted_session,
     select_establishment,
 };
-use crate::raw_tls_config::{
-    AcceptServerTlsOutcome, PreparedServerTls, accept_server_tls_async,
-};
+use crate::tls_bridge::{AcceptServerTlsOutcome, accept_server_tls_async};
+use weneed_tls_certs::raw_tls_config::PreparedServerTls;
 use crate::reality_server_async_cpu::RealityCpuHandle;
 use crate::reality_server_async_handshake::{
     RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, RealityAsyncTargetEndpoint,
@@ -229,7 +228,7 @@ pub async fn run<R, D, S>(
                 return;
             };
             if *reject_unknown_sni
-                && !crate::api_runtime::sni_or_local_ip_matches_cert(
+                && !crate::tls_bridge::sni_or_local_ip_matches_cert(
                     tls,
                     tls_stream.requested_server_name(),
                     local_ip,
@@ -259,7 +258,7 @@ pub async fn run<R, D, S>(
                 return;
             }
             let (mtls_cancel, _mtls_guard) =
-                crate::tls_client_auth::bind_mtls_cancellation(&owner.cancel, &mtls_admission);
+                weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(&owner.cancel, &mtls_admission);
             let mut owner = owner;
             owner.cancel = mtls_cancel;
             owner.observer.tls_handshake_completed();
@@ -494,7 +493,7 @@ async fn serve_h1_io<R, D, S, IO>(
                 .peer
                 .address()
                 .and_then(|addr| {
-                    crate::proxy_protocol::InboundEndpointContext::direct_tcp(
+                    weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(
                         conn_local_addr,
                         addr,
                     )
@@ -549,7 +548,7 @@ async fn run_h2<R, D, S, IO>(
     IO: AsyncRead + AsyncWrite + Unpin,
 {
     let base_ep = owner.peer.address().map(|addr| {
-        crate::proxy_protocol::InboundEndpointContext::direct_tcp(conn_local_addr, addr)
+        weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(conn_local_addr, addr)
     });
     let session = StreamOwner {
         cancel: CancellationToken::new(),

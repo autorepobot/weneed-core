@@ -22,9 +22,9 @@ pub mod uot;
 
 pub use accounts::{TuicAuthOutcome, TuicAuthenticatedUser, TuicInboundRuntime, TuicPatchError, TuicUserView};
 #[cfg(feature = "transport-tuic")]
-pub use client::{TuicOutboundEndpoint, TuicRegistry, TuicUploadReady};
-#[cfg(feature = "tun-tcp")]
+pub use client::{TuicOutboundEndpoint, TuicUploadReady};
+#[cfg(feature = "udp-relay")]
 #[cfg(feature = "transport-tuic")]
 pub use client::{TuicUdpReader, TuicUdpWriter};
 #[cfg(feature = "transport-tuic")]
-pub use server::{BoundTuicSocket, PreparedTuicInbound, prepare_tuic_endpoint, run_tuic_endpoint};
+pub use server::{PreparedTuicInbound, prepare_tuic_endpoint, run_tuic_endpoint};

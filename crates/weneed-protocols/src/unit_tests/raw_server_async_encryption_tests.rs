@@ -39,7 +39,7 @@ use crate::plain_vless_server::{
 };
 use crate::raw_server_async_observe::{RawServerAsyncObserver, RawServerAsyncSnapshot};
 use crate::raw_server_async_session::is_raw_async_cancellation;
-use crate::vless_encryption_handshake::{
+use weneed_stream_transport::vless_encryption_handshake::{
     ClientEncryptionRuntime, EncryptionRuntimeError, ServerEncryptionRuntime,
 };
 use crate::vless_encryption_server_async::{
@@ -1886,8 +1886,8 @@ fn encrypted_async_write_pending_then_hard_error_is_terminal() {
     reason = "End-to-end encrypted Vision and gRPC custom visionPadding propagation test"
 )]
 fn encrypted_async_vision_and_grpc_relays_propagate_custom_vision_padding() {
-    use crate::encryption_direct::EncryptionDirectControl;
-    use crate::platform_network::OutboundSocket;
+    use weneed_stream_transport::encryption_direct::EncryptionDirectControl;
+    use weneed_platform_net::platform_network::OutboundSocket;
     use crate::server_network::ServerTargetLease;
     use crate::vless_encryption_server_async_vision::relay_encrypted_vision;
     use weneed_config_adapter::{VisionPaddingPlan, parse_native_config_json};
@@ -2005,7 +2005,7 @@ fn encrypted_async_vision_and_grpc_relays_propagate_custom_vision_padding() {
             panic!("expected VlessBodyMode::Vision");
         };
         let padding = override_padding
-            .unwrap_or_else(|| crate::vless::vision_padding_params(parsed.request.vision_padding()));
+            .unwrap_or_else(|| weneed_stream_transport::vless::vision_padding_params(parsed.request.vision_padding()));
 
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await

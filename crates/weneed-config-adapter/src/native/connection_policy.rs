@@ -939,17 +939,16 @@ pub(crate) fn sha256_bytes(input: &[u8]) -> [u8; 32] {
         0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab,
         0x5be0_cd19,
     ];
-    let rem = input.len() % 64;
-    let pad_blocks = if rem < 56 { 1 } else { 2 };
-    let total_len = input.len() - rem + pad_blocks * 64;
-    let mut padded = Vec::with_capacity(total_len);
-    padded.extend_from_slice(input);
-    padded.push(0x80);
-    padded.resize(total_len - 8, 0);
+    // Keep the final one or two padding blocks on the stack, including for large rule files.
+    let (blocks, remainder) = input.as_chunks::<64>();
+    let mut tail = [0_u8; 128];
+    let end = if remainder.len() < 56 { 64 } else { 128 };
+    tail[..remainder.len()].copy_from_slice(remainder);
+    tail[remainder.len()] = 0x80;
     let bit_len = (input.len() as u64).wrapping_mul(8);
-    padded.extend_from_slice(&bit_len.to_be_bytes());
+    tail[end - 8..end].copy_from_slice(&bit_len.to_be_bytes());
     let mut schedule = [0u32; 64];
-    for block in padded.as_chunks::<64>().0 {
+    for block in blocks.iter().chain(tail[..end].as_chunks::<64>().0) {
         for (dst, &word_bytes) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
             *dst = u32::from_be_bytes(word_bytes);
         }

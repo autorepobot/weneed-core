@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -294,7 +294,6 @@ impl PreparedHealthCheck {
             fallback_resolver,
             dns_slot,
         } = inputs;
-        OutboundGroupRegistry::register_for_config(config, &registry);
         let active_tun_subnets = ActiveTunSubnets::from_config(config);
         let leaves = config
             .outbounds()
@@ -344,9 +343,9 @@ impl PreparedHealthCheck {
 
 /// Active background manager probing `urlTest`, `fallback`, and `loadBalance` group members.
 pub(crate) struct HealthCheckManager {
-    pub(super) stop: CancellationToken,
-    pub(super) wake_tx: watch::Sender<u64>,
-    pub(super) join: Mutex<Option<JoinHandle<()>>>,
+    stop: CancellationToken,
+    abort: CancellationToken,
+    join: Option<JoinHandle<()>>,
 }
 
 impl HealthCheckManager {
@@ -356,8 +355,9 @@ impl HealthCheckManager {
     ) -> io::Result<Self> {
         let stop = CancellationToken::new();
         let worker_stop = stop.clone();
-        let wake_tx = prepared.registry.wake_tx.clone();
-        let wake_rx = wake_tx.subscribe();
+        let abort = CancellationToken::new();
+        let worker_abort = abort.clone();
+        let wake_rx = prepared.registry.wake_tx.subscribe();
         let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<Result<(), io::Error>>(1);
         let join = thread::Builder::new()
             .name("weneed-hc".to_owned())
@@ -370,21 +370,24 @@ impl HealthCheckManager {
                     let _ = started_tx.send(Err(io::Error::other("health check tokio runtime init failed")));
                     return;
                 };
-                let _ = started_tx.send(Ok(()));
-                runtime.block_on(run_health_check_loop(
-                    prepared,
-                    worker_stop,
-                    parent_cancel,
-                    wake_rx,
-                ));
+                if started_tx.send(Ok(())).is_err() {
+                    return;
+                }
+                runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        () = worker_abort.cancelled() => {}
+                        () = run_health_check_loop(prepared, worker_stop, parent_cancel, wake_rx) => {}
+                    }
+                });
                 runtime.shutdown_timeout(Duration::from_secs(2));
             })
             .map_err(io::Error::other)?;
         match started_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 stop,
-                wake_tx,
-                join: Mutex::new(Some(join)),
+                abort,
+                join: Some(join),
             }),
             Ok(Err(err)) => {
                 let _ = join.join();
@@ -397,30 +400,28 @@ impl HealthCheckManager {
         }
     }
 
+    /// Signalling must never block an I/O owner that is running one of our probes.
     pub(crate) fn cancel(&self) {
         self.stop.cancel();
-        let next = self.wake_tx.borrow().wrapping_add(1);
-        let _ = self.wake_tx.send(next);
-        if tokio::runtime::Handle::try_current().is_err()
-            && let Some(join) = self
-                .join
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-        {
-            let _ = join.join();
-        }
     }
 
-    pub(crate) fn finish(mut self) {
+    pub(crate) fn finish(mut self) -> thread::Result<()> {
         self.cancel();
-        if let Some(join) = self
-            .join
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = join.join();
+        self.join.take().map_or(Ok(()), JoinHandle::join)
+    }
+}
+
+impl Drop for HealthCheckManager {
+    fn drop(&mut self) {
+        if let Some(join) = self.join.take() {
+            // Startup or owner unwind can drop us inside the very runtime that runs
+            // the probes. Drop the scheduling future and its JoinSet there instead
+            // of waiting on another poll of that runtime. Normal finish drains it.
+            self.stop.cancel();
+            self.abort.cancel();
+            if join.join().is_err() {
+                eprintln!("health check worker panicked during rollback");
+            }
         }
     }
 }

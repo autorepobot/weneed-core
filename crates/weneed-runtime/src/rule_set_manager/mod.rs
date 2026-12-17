@@ -58,6 +58,8 @@ pub struct RuleSetManagerSnapshot {
     pub local_reloads: usize,
     pub safety_rejects: usize,
     pub warning_count: usize,
+    pub watch_cleanup_failures: usize,
+    pub detour_cleanup_failed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -313,10 +315,14 @@ pub(super) fn check_tun_dns_encroachment(
 }
 
 
+mod authority;
+mod control;
 mod detour_backend;
 mod detour_prepare;
 mod worker;
 
+pub(crate) use authority::{PausedUpdates, UpdateLease};
+pub(crate) use control::attach_management;
 pub(crate) use detour_backend::PreparedRuleSets;
 pub(crate) use detour_prepare::{prepare_detours_map, prepare_dns_detours_from_outbounds};
 pub(crate) use worker::RuleSetManager;

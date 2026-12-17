@@ -3,149 +3,29 @@
 
 #[cfg(feature = "transport-grpc")]
 use std::io;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp"
-))]
 use std::net::SocketAddr;
-#[cfg(any(
-    feature = "transport-xhttp",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
-use std::sync::Arc;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-mkcp"
-))]
-use std::time::Duration;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-mkcp"
-))]
-use std::time::Instant;
-
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp"
-))]
+use std::time::{Duration,Instant};
 use bytes::Bytes;
-#[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
-use tokio::io::{AsyncRead, AsyncWrite};
-#[cfg(feature = "transport-xhttp")]
-use tokio::io::AsyncReadExt;
-#[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+use tokio::io::{AsyncRead,AsyncWrite};
+#[cfg(feature = "transport-legacy-http")]
 use tokio::task::JoinSet;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp"
-))]
 use weneed_reality_server_flight::CancellationToken;
-
-#[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
-use crate::connection_budget::StreamBudget;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
+use weneed_platform_net::connection_budget::StreamBudget;
+use weneed_stream_transport::proxy_protocol::InboundEndpointContext;
+use crate::inbound::{HandshakeDropGuard, InboundServices, child_session::ChildSession};
 use crate::native_socks_transport::NativeFrontendReport;
-#[cfg(feature = "transport-xhttp")]
-use crate::prefixed_io::PrefixedIo;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
-use crate::proxy_protocol::InboundEndpointContext;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-mkcp"
-))]
 use crate::raw_server_async_session::select_establishment;
-#[cfg(feature = "transport-mkcp")]
-use crate::raw_tls_config::{AcceptServerTlsOutcome, accept_server_tls_async};
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
-use crate::sni_router::HandshakeDropGuard;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp"
-))]
-use crate::sni_router::SniRouterServices;
-#[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
 use crate::socks_async_session::AsyncSocksSessionError;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
-use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
-#[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
-use crate::socks_raw_async_session::AsyncRawSocksSessionTermination;
-#[cfg(feature = "transport-grpc")]
-use crate::socks_session::SocksSessionError;
-#[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
+use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination};
 use crate::socks_session::SocksSessionPolicy;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-xhttp",
-    feature = "transport-mkcp"
-))]
-use crate::vmess_inbound::VmessInboundSecurity;
-#[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
-use crate::vmess_inbound::handshake_read_err;
-#[cfg(feature = "transport-xhttp")]
-use crate::vmess_inbound_transports::VmessInboundTransport;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
-use crate::vmess_inbound_transports::VmessStreamObserver;
 #[cfg(feature = "transport-grpc")]
-use crate::TcpDispatchError;
-
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
+use crate::{TcpDispatchError, SocksSessionError};
+#[cfg(feature = "transport-legacy-http")]
+use crate::inbound::InboundSecurity;
+use crate::vmess_inbound::handshake_read_err;
 use super::listener::PreparedVlessInbound;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-mkcp",
-    feature = "transport-quic"
-))]
-use super::protocol_tcp::{VlessCarrierMeta, VlessSessionContext, serve_vless_protocol_io};
+use super::protocol_tcp::{VlessCarrierMeta, VlessSessionContext};
 
-#[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
 pub(super) struct VlessH2CarrierContext<'a> {
     pub outer_is_tls13_or_reality: bool,
     pub conn_sni: &'a str,
@@ -154,19 +34,10 @@ pub(super) struct VlessH2CarrierContext<'a> {
     pub local_addr: SocketAddr,
     pub deadline: Instant,
     pub prepared: &'a PreparedVlessInbound,
-    pub services: &'a SniRouterServices,
+    pub services: &'a InboundServices,
     pub policy: SocksSessionPolicy,
     pub cancellation: &'a CancellationToken,
     pub streams: &'a StreamBudget,
-}
-
-#[cfg(feature = "transport-xhttp")]
-pub struct VlessXhttpAppConfig {
-    pub local_addr: SocketAddr,
-    pub handshake: Duration,
-    pub drain: Duration,
-    pub stop: CancellationToken,
-    pub raw_observer: crate::raw_server_async_observe::RawServerAsyncObserver,
 }
 
 #[cfg(feature = "transport-legacy-http")]
@@ -226,17 +97,53 @@ where
         .inbound_handshake_timeout(Some(&prepared.tag))
         .unwrap_or_else(|| policy.handshake().timeout());
     let stream_budget_timeout = policy.establishment_timeout().max(hs_timeout);
-    let is_plain_security = matches!(prepared.security, VmessInboundSecurity::None);
+    let is_plain_security = matches!(prepared.security, InboundSecurity::None);
     let child_cancel = CancellationToken::new();
+    let reverse_cancel = CancellationToken::new();
     let idle_timeout = crate::legacy_http::h2_idle_timeout(plan);
     let mut tasks = JoinSet::new();
+    let parent = super::reverse_h2::Parent::new(&services.portal_registry, &prepared.tag);
+    let mut handed_off = false;
     let graceful = loop {
+        if handed_off && tasks.is_empty() {
+            if parent.active() {
+                parent.transfer(connection, &reverse_cancel).map_err(|e| handshake_read_err(e.kind()))?;
+                return Ok(AsyncRawSocksSessionTermination::DirectionsClosed);
+            }
+            break true;
+        }
         tokio::select! {
             biased;
-            () = cancellation.cancelled() => break true,
+            () = parent.replaced(), if !handed_off => {
+                handed_off = true;
+                connection.graceful_shutdown();
+            }
+            () = cancellation.cancelled() => {
+                if handed_off && parent.active() {
+                    let transfer = parent.transfer_after_deadline(connection, &child_cancel, &reverse_cancel);
+                    // We reached the retiring generation's deadline. The shared
+                    // carrier is driven by the reverse owner; give cancelled
+                    // ordinary streams a short bounded drain before aborting.
+                    if tokio::time::timeout(Duration::from_millis(250), async {
+                        while tasks.join_next().await.is_some() {}
+                    })
+                    .await
+                    .is_err()
+                    {
+                        tasks.shutdown().await;
+                    }
+                    transfer.map_err(|e| handshake_read_err(e.kind()))?;
+                    return Ok(AsyncRawSocksSessionTermination::DirectionsClosed);
+                }
+                break true;
+            }
             _ = tasks.join_next(), if !tasks.is_empty() => {}
             req = connection.accept() => match req {
                 Some(Ok((request, mut send))) => {
+                    if handed_off {
+                        send.send_reset(h2::Reason::REFUSED_STREAM);
+                        continue;
+                    }
                     let status = crate::legacy_http::validate_h2_request(
                         plan,
                         &request,
@@ -268,15 +175,22 @@ where
                     let prep = prepared.clone();
                     let svc = services.clone();
                     let cancel = child_cancel.clone();
+                    let reverse_cancel = reverse_cancel.clone();
                     let st = streams.clone();
                     let sni = conn_sni.to_owned();
                     let alpn = conn_alpn.to_owned();
                     let admitted = Instant::now();
+                    let lease_source = parent.lease_source();
                     tasks.spawn(async move {
-                        let obs = VmessStreamObserver::empty(&svc.registry);
+                        let obs = ChildSession::register(&svc.registry);
                         let mut rep = AsyncRawSocksSessionReport::new_report();
-                        let guard = HandshakeDropGuard(&obs);
-                        let _ = serve_vless_protocol_io(
+                        let guard = HandshakeDropGuard::new(&obs);
+                        let mut reverse = None;
+                        let mut lease = None;
+                        let mut acquire_parent = || {
+                            lease = lease_source.as_ref().map(tokio::sync::watch::Sender::subscribe);
+                        };
+                        let _result = super::protocol_tcp::serve_with_handoff(
                             body_io,
                             VlessCarrierMeta {
                                 outer_is_tls13_or_reality,
@@ -298,16 +212,28 @@ where
                             },
                             &mut rep,
                             guard,
+                            Some(super::protocol_tcp::ReverseSessionHandoff {
+                                session: &mut reverse,
+                                cancellation: &reverse_cancel,
+                                acquire_parent: Some(&mut acquire_parent),
+                            }),
                         )
                         .await;
+                        if let Some(worker) = reverse {
+                            worker.supervise(move |work| async move {
+                                let _lease = lease;
+                                work.await;
+                            });
+                        }
                     });
                 }
                 Some(Err(_)) | None => break false,
             },
-            () = crate::legacy_http::wait_h2_idle(idle_timeout), if tasks.is_empty() && idle_timeout.is_some() => break true,
+            () = crate::legacy_http::wait_h2_idle(idle_timeout), if tasks.is_empty() && !parent.active() && idle_timeout.is_some() => break true,
         }
     };
     child_cancel.cancel();
+    reverse_cancel.cancel();
     if graceful {
         connection.abrupt_shutdown(h2::Reason::NO_ERROR);
         let _ = tokio::time::timeout(
@@ -342,7 +268,7 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     use std::future::poll_fn;
-    use crate::grpc_activity::{H2ActivityIo, H2Keepalive, H2ReadRole};
+    use weneed_stream_transport::grpc_activity::{H2ActivityIo, H2Keepalive, H2ReadRole};
     use crate::raw_server_async_session::wait_optional_deadline;
 
     let VlessH2CarrierContext {
@@ -402,18 +328,50 @@ where
         .unwrap_or_else(|| policy.handshake().timeout());
     let rpc_budget = policy.establishment_timeout().max(hs_timeout);
     let conn_cancel = CancellationToken::new();
+    let reverse_cancel = CancellationToken::new();
     let grpc = &prepared.state.grpc;
     let raw = &prepared.state.raw;
     let Some(capacity) = prepared.state.rpc_capacity.as_ref() else {
         return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
     };
     let mut rpcs = capacity.tasks();
-
+    let parent = super::reverse_h2::Parent::new(&services.portal_registry, &prepared.tag);
+    let mut handed_off = false;
     loop {
+        if handed_off && rpcs.is_empty() {
+            if parent.active() {
+                parent.transfer(connection, &reverse_cancel).map_err(|e| handshake_read_err(e.kind()))?;
+                return Ok(AsyncRawSocksSessionTermination::DirectionsClosed);
+            }
+            break;
+        }
         tokio::select! {
             biased;
             joined = rpcs.join_next(), if !rpcs.is_empty() => { if let Some(joined) = joined { grpc.rpc_joined(joined, raw); } }
+            () = parent.replaced(), if !handed_off => {
+                handed_off = true;
+                connection.graceful_shutdown();
+            }
             () = cancellation.cancelled() => {
+                if handed_off && parent.active() {
+                    let transfer = parent.transfer_after_deadline(connection, &conn_cancel, &reverse_cancel);
+                    let ordinary_drain = drain_budget.min(Duration::from_millis(250));
+                    let drained = tokio::time::timeout(ordinary_drain, async {
+                        while let Some(joined) = rpcs.join_next().await {
+                            grpc.rpc_joined(joined, raw);
+                        }
+                    })
+                    .await
+                    .is_ok();
+                    if !drained {
+                        rpcs.abort_all();
+                        while let Some(joined) = rpcs.join_next().await {
+                            grpc.rpc_joined(joined, raw);
+                        }
+                    }
+                    transfer.map_err(|e| handshake_read_err(e.kind()))?;
+                    return Ok(AsyncRawSocksSessionTermination::DirectionsClosed);
+                }
                 connection.graceful_shutdown();
                 break;
             }
@@ -427,6 +385,10 @@ where
                 let Some(Ok((request, mut response))) = incoming else {
                     break;
                 };
+                if handed_off {
+                    response.send_reset(h2::Reason::REFUSED_STREAM);
+                    continue;
+                }
                 grpc.request(parent_id, request.body().stream_id().as_u32());
                 let started = Instant::now();
                 let (mode, rpc_deadline) = match crate::grpc_server::request_specification(&request, options, started) {
@@ -460,6 +422,8 @@ where
                 let sni = conn_sni.to_owned();
                 let alpn = conn_alpn.to_owned();
                 let parent_cancel = conn_cancel.clone();
+                let reverse_cancel = reverse_cancel.clone();
+                let lease_source = parent.lease_source();
                 rpcs.spawn(async move {
                     let _task = guard;
                     let Some(permits) = queued.admit(&mut response, &capacity, &prep.state.raw, stream_dl, &parent_cancel).await else {
@@ -480,62 +444,92 @@ where
                         rpc_deadline,
                     );
                     let (rpc_io, control) = crate::grpc_server_session::GrpcRpcIo::new(stream);
+                    let completion = super::reverse_h2::RpcCompletion {
+                        control,
+                        observer: prep.state.grpc.clone(),
+                    };
                     let rpc_cancel = CancellationToken::new();
-                    let obs = VmessStreamObserver::with_permits(&svc.registry, permits);
+                    let reverse_local = CancellationToken::new();
+                    let obs = ChildSession::with_permits(&svc.registry, permits);
                     let mut rep = AsyncRawSocksSessionReport::new_report();
-                    let guard = HandshakeDropGuard(&obs);
-                    let sess = serve_vless_protocol_io(
-                        rpc_io,
-                        VlessCarrierMeta {
-                            outer_is_tls13_or_reality,
-                            reality_direct: None,
-                            conn_sni: sni,
-                            conn_alpn: alpn,
-                            endpoint: rpc_endpoint,
-                        },
-                        VlessSessionContext {
-                            local_addr,
-                            deadline: stream_dl,
-                            prepared: &prep,
-                            services: &svc,
-                            dispatcher: svc.tcp_dispatcher.as_ref(),
-                            admitted_at: started,
-                            cancellation: &rpc_cancel,
-                            observer: &obs,
-                            streams: &st,
-                        },
-                        &mut rep,
-                        guard,
-                    );
-                    tokio::pin!(sess);
-                    tokio::select! {
-                        biased;
-                        _ = &mut sess => {}
-                        reset = poll_fn(|cx| control.poll_reset(cx)) => {
-                            prep.state.raw.relay_failure(format!("gRPC peer reset: {reset:?}"));
-                            rpc_cancel.cancel();
-                            control.cancel();
-                            let _ = sess.await;
-                        }
-                        () = wait_optional_deadline(rpc_deadline) => {
-                            prep.state.raw.relay_failure("gRPC total RPC deadline expired".into());
-                            rpc_cancel.cancel();
-                            control.cancel();
-                            let _ = sess.await;
-                        }
-                        () = parent_cancel.cancelled() => {
-                            rpc_cancel.cancel();
-                            control.cancel();
-                            let _ = sess.await;
+                    let guard = HandshakeDropGuard::new(&obs);
+                    let mut reverse = None;
+                    let mut lease = None;
+                    {
+                        let mut acquire_parent = || {
+                            lease = lease_source.as_ref().map(tokio::sync::watch::Sender::subscribe);
+                        };
+                        let sess = super::protocol_tcp::serve_with_handoff(
+                            rpc_io,
+                            VlessCarrierMeta {
+                                outer_is_tls13_or_reality,
+                                reality_direct: None,
+                                conn_sni: sni,
+                                conn_alpn: alpn,
+                                endpoint: rpc_endpoint,
+                            },
+                            VlessSessionContext {
+                                local_addr,
+                                deadline: stream_dl,
+                                prepared: &prep,
+                                services: &svc,
+                                dispatcher: svc.tcp_dispatcher.as_ref(),
+                                admitted_at: started,
+                                cancellation: &rpc_cancel,
+                                observer: &obs,
+                                streams: &st,
+                            },
+                            &mut rep,
+                            guard,
+                            Some(super::protocol_tcp::ReverseSessionHandoff {
+                                session: &mut reverse,
+                                cancellation: &reverse_local,
+                                acquire_parent: Some(&mut acquire_parent),
+                            }),
+                        );
+                        tokio::pin!(sess);
+                        tokio::select! {
+                            biased;
+                            _ = &mut sess => {}
+                            reset = poll_fn(|cx| completion.control.poll_reset(cx)) => {
+                                prep.state.raw.relay_failure(format!("gRPC peer reset: {reset:?}"));
+                                rpc_cancel.cancel();
+                                completion.control.cancel();
+                                let _result = sess.await;
+                            }
+                            () = wait_optional_deadline(rpc_deadline) => {
+                                prep.state.raw.relay_failure("gRPC total RPC deadline expired".into());
+                                rpc_cancel.cancel();
+                                completion.control.cancel();
+                                let _result = sess.await;
+                            }
+                            () = parent_cancel.cancelled() => {
+                                rpc_cancel.cancel();
+                                completion.control.cancel();
+                                let _result = sess.await;
+                            }
                         }
                     }
-                    prep.state.grpc.completed(&control);
+                    if let Some(worker) = reverse {
+                        if rpc_cancel.is_cancelled() {
+                            reverse_local.cancel();
+                        }
+                        let rpc = super::reverse_h2::Rpc {
+                            parent: reverse_cancel,
+                            local: reverse_local,
+                            completion,
+                            deadline: rpc_deadline,
+                            lease,
+                        };
+                        worker.supervise(move |work| rpc.supervise(work));
+                    }
                 });
             }
         }
     }
 
     conn_cancel.cancel();
+    reverse_cancel.cancel();
     connection.graceful_shutdown();
     let drain = async {
         let mut closed = false;
@@ -556,409 +550,5 @@ where
     } else {
         Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
     }
-}
-
-#[cfg(feature = "transport-xhttp")]
-#[allow(
-    clippy::too_many_lines,
-    reason = "Public XHTTP application pump owns queue intake, per-stream dispatch, and bounded drain"
-)]
-pub async fn run_vless_xhttp_applications(
-    mut queue: tokio::sync::mpsc::Receiver<crate::xhttp_server::QueuedApplication>,
-    prepared: Arc<PreparedVlessInbound>,
-    services: Arc<SniRouterServices>,
-    config: VlessXhttpAppConfig,
-) {
-    let VlessXhttpAppConfig {
-        local_addr,
-        handshake,
-        drain,
-        stop,
-        raw_observer,
-    } = config;
-    let streams = services.resource_budgets.streams.clone();
-    let mut tasks = JoinSet::new();
-    let xhttp_tls13 = match (&prepared.security, &prepared.transport) {
-        (VmessInboundSecurity::Reality(_), _) => true,
-        (VmessInboundSecurity::None, VmessInboundTransport::Xhttp(xhttp)) => {
-            #[cfg(feature = "transport-xhttp-h3")]
-            {
-                xhttp.h3_config.is_some()
-            }
-            #[cfg(not(feature = "transport-xhttp-h3"))]
-            {
-                let _ = xhttp;
-                false
-            }
-        }
-        _ => false,
-    };
-    loop {
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => break,
-            _ = tasks.join_next(), if !tasks.is_empty() => {}
-            Some(application) = queue.recv() => {
-                let crate::xhttp_server::QueuedApplication {
-                    mut io,
-                    admitted_at,
-                    _permit: active_permit,
-                    handshake: pending,
-                } = application;
-                let Some(deadline) = admitted_at.checked_add(handshake) else {
-                    raw_observer.handshake_failure("XHTTP application deadline overflow".to_owned());
-                    continue;
-                };
-                let prep = Arc::clone(&prepared);
-                let svc = Arc::clone(&services);
-                let st = streams.clone();
-                let cancel = stop.clone();
-                tasks.spawn(async move {
-                    let _active_permit = active_permit;
-                    let obs = VmessStreamObserver::with_xhttp_handshake(
-                        &svc.registry,
-                        pending,
-                        None,
-                    );
-                    let mut rep = AsyncRawSocksSessionReport::new_report();
-                    let guard = HandshakeDropGuard(&obs);
-                    let mut first_byte = [0u8; 1];
-                    let first_read = match select_establishment(
-                        io.read(&mut first_byte),
-                        Some(deadline),
-                        &cancel,
-                    )
-                    .await
-                    {
-                        Ok(n) if n > 0 => n,
-                        _ => {
-                            drop(guard);
-                            return;
-                        }
-                    };
-                    let peer = io.application_peer().address();
-                    let endpoint = if let Some(addr) = peer {
-                        InboundEndpointContext::direct_tcp(local_addr, addr)
-                    } else {
-                        let mut ep = InboundEndpointContext::unix_local(local_addr, false);
-                        if prep.trusted_proxies.is_some() {
-                            ep.provenance =
-                                crate::proxy_protocol::ClientProvenance::UnverifiedProxy;
-                        }
-                        ep
-                    };
-                    let prefixed = PrefixedIo {
-                        io,
-                        prefix: Bytes::copy_from_slice(
-                            first_byte.get(..first_read).unwrap_or(&first_byte),
-                        ),
-                    };
-                    let _ = serve_vless_protocol_io(
-                        prefixed,
-                        VlessCarrierMeta {
-                            outer_is_tls13_or_reality: xhttp_tls13,
-                            reality_direct: None,
-                            conn_sni: String::new(),
-                            conn_alpn: String::new(),
-                            endpoint,
-                        },
-                        VlessSessionContext {
-                            local_addr,
-                            deadline,
-                            prepared: &prep,
-                            services: &svc,
-                            dispatcher: svc.tcp_dispatcher.as_ref(),
-                            admitted_at,
-                            cancellation: &cancel,
-                            observer: &obs,
-                            streams: &st,
-                        },
-                        &mut rep,
-                        guard,
-                    )
-                    .await;
-                });
-            }
-        }
-    }
-    drop(queue);
-    if tokio::time::timeout(drain, async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-        raw_observer.frontend_drain_timed_out();
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-    }
-}
-
-#[cfg(feature = "transport-mkcp")]
-#[allow(
-    clippy::too_many_lines,
-    reason = "Public mKCP listener entrypoint drives per-stream None/TLS dispatch"
-)]
-pub async fn serve_vless_mkcp_listener(
-    std_socket: std::net::UdpSocket,
-    options: crate::mkcp::Options,
-    max_active_sessions: usize,
-    drain: Duration,
-    prepared: Arc<PreparedVlessInbound>,
-    ctx: crate::vmess_inbound_transports::UdpCarrierListenerContext,
-) {
-    let crate::vmess_inbound_transports::UdpCarrierListenerContext {
-        establishment_timeout,
-        local_addr,
-        services,
-        listener_budget,
-        access_control,
-        stop,
-    } = ctx;
-    let _lease = prepared.state.listener();
-    options.apply_udp_socket_buffers(&std_socket);
-    if std_socket.set_nonblocking(true).is_err() {
-        return;
-    }
-    let Ok(socket) = tokio::net::UdpSocket::from_std(std_socket) else {
-        return;
-    };
-    let streams = services.resource_budgets.streams.clone();
-    let budgets = Some((Arc::clone(&services.resource_budgets), listener_budget));
-    let state = prepared.state.clone();
-    let failure = crate::raw_server_async::serve_mkcp_streams_async(
-        socket,
-        options,
-        max_active_sessions,
-        drain,
-        stop,
-        access_control,
-        budgets,
-        move |stream, peer, local_stop| {
-            prepared.state.raw.connection_accepted();
-            let prep = Arc::clone(&prepared);
-            let svc = Arc::clone(&services);
-            let st = streams.clone();
-            async move {
-                let admitted_at = Instant::now();
-                let Some(deadline) = admitted_at.checked_add(establishment_timeout) else {
-                    return;
-                };
-                let obs = VmessStreamObserver::empty(&svc.registry);
-                let mut rep = AsyncRawSocksSessionReport::new_report();
-                let guard = HandshakeDropGuard(&obs);
-                let endpoint = InboundEndpointContext::direct_udp_or_detour(local_addr, peer);
-                let tls_peer_ip = endpoint.verified_client_ip();
-                let tls_local = endpoint.route_local();
-                match &prep.security {
-                    VmessInboundSecurity::None => {
-                        let _ = serve_vless_protocol_io(
-                            stream,
-                            VlessCarrierMeta {
-                                outer_is_tls13_or_reality: false,
-                                reality_direct: None,
-                                conn_sni: String::new(),
-                                conn_alpn: String::new(),
-                                endpoint,
-                            },
-                            VlessSessionContext {
-                                local_addr,
-                                deadline,
-                                prepared: &prep,
-                                services: &svc,
-                                dispatcher: svc.tcp_dispatcher.as_ref(),
-                                admitted_at,
-                                cancellation: &local_stop,
-                                observer: &obs,
-                                streams: &st,
-                            },
-                            &mut rep,
-                            guard,
-                        )
-                        .await;
-                    }
-                    VmessInboundSecurity::Tls {
-                        tls,
-                        reject_unknown_sni,
-                    } => {
-                        let tls_endpoint = tls.endpoint();
-                        let Ok(AcceptServerTlsOutcome::Established(tls_stream)) =
-                            Box::pin(select_establishment(
-                                accept_server_tls_async(
-                                    stream,
-                                    &tls_endpoint,
-                                    tls_peer_ip,
-                                    Some(tls_local.ip()),
-                                    Some(tls_local),
-                                ),
-                                Some(deadline),
-                                &local_stop,
-                            ))
-                            .await
-                        else {
-                            drop(guard);
-                            return;
-                        };
-                        let Ok(mtls_admission) =
-                            tls.client_admission(tls_stream.peer_certificates())
-                        else {
-                            drop(guard);
-                            return;
-                        };
-                        if *reject_unknown_sni
-                            && !crate::api_runtime::sni_or_local_ip_matches_cert(
-                                tls,
-                                tls_stream.requested_server_name(),
-                                Some(local_addr.ip()),
-                            )
-                        {
-                            drop(guard);
-                            return;
-                        }
-                        let (mtls_cancel, _mtls_guard) =
-                            crate::tls_client_auth::bind_mtls_cancellation(
-                                &local_stop,
-                                &mtls_admission,
-                            );
-                        let outer_is_tls13 = tls_stream.negotiated_protocol_version()
-                            == Some(rustls::ProtocolVersion::TLSv1_3);
-                        let conn_sni = tls_stream
-                            .requested_server_name()
-                            .unwrap_or_default()
-                            .to_owned();
-                        let conn_alpn = tls_stream
-                            .negotiated_server_alpn()
-                            .map_or_else(String::new, |raw| {
-                                String::from_utf8_lossy(raw).into_owned()
-                            });
-                        let _ = serve_vless_protocol_io(
-                            tls_stream,
-                            VlessCarrierMeta {
-                                outer_is_tls13_or_reality: outer_is_tls13,
-                                reality_direct: None,
-                                conn_sni,
-                                conn_alpn,
-                                endpoint,
-                            },
-                            VlessSessionContext {
-                                local_addr,
-                                deadline,
-                                prepared: &prep,
-                                services: &svc,
-                                dispatcher: svc.tcp_dispatcher.as_ref(),
-                                admitted_at,
-                                cancellation: &mtls_cancel,
-                                observer: &obs,
-                                streams: &st,
-                            },
-                            &mut rep,
-                            guard,
-                        )
-                        .await;
-                    }
-                    VmessInboundSecurity::Reality(_) => {
-                        drop(guard);
-                    }
-                }
-            }
-        },
-    )
-    .await;
-    if failure.is_some() { state.raw.accept_failed(); }
-}
-
-#[cfg(feature = "transport-quic")]
-pub async fn serve_vless_quic_listener(
-    std_socket: std::net::UdpSocket,
-    quic: Arc<crate::vmess_inbound_transports::VmessQuicInbound>,
-    prepared: Arc<PreparedVlessInbound>,
-    ctx: crate::vmess_inbound_transports::UdpCarrierListenerContext,
-) {
-    let crate::vmess_inbound_transports::UdpCarrierListenerContext {
-        establishment_timeout,
-        local_addr,
-        services,
-        listener_budget,
-        access_control,
-        stop,
-    } = ctx;
-    let state = prepared.state.clone();
-    let _lease = state.listener();
-    let Ok(config) = crate::vless_quic::server::Config::new_with_prepared_tls_and_limits(
-        quic.tls.clone(),
-        &quic.quic_plan,
-        quic.limits,
-        true,
-        access_control,
-        quic.general_quic,
-        services.resource_budgets.quic_limits(),
-        services.max_streams_per_connection,
-        Some(Arc::clone(&services.resource_budgets)),
-    ) else {
-        state.raw.accept_failed();
-        return;
-    };
-    let config = config.with_listener_budget(listener_budget);
-    let monitor = config.monitor();
-    let raw_observer = state.raw.clone();
-    let streams = services.resource_budgets.streams.clone();
-    let failure = crate::vless_quic::server::serve_accepted_streams(
-        std_socket,
-        config,
-        quic.limits,
-        quic.drain_budget,
-        stop,
-        raw_observer,
-        move |stream, peer, permits, admitted_at, cancel| {
-            let prep = Arc::clone(&prepared);
-            let svc = Arc::clone(&services);
-            let st = streams.clone();
-            async move {
-                let Some(deadline) = admitted_at.checked_add(establishment_timeout) else {
-                    return;
-                };
-                let obs = VmessStreamObserver::with_permits(&svc.registry, permits);
-                let mut rep = AsyncRawSocksSessionReport::new_report();
-                let guard = HandshakeDropGuard(&obs);
-                let endpoint = InboundEndpointContext::direct_udp_or_detour(local_addr, peer);
-                let _ = serve_vless_protocol_io(
-                    stream,
-                    VlessCarrierMeta {
-                        outer_is_tls13_or_reality: true,
-                        reality_direct: None,
-                        conn_sni: String::new(),
-                        conn_alpn: String::new(),
-                        endpoint,
-                    },
-                    VlessSessionContext {
-                        local_addr,
-                        deadline,
-                        prepared: &prep,
-                        services: &svc,
-                        dispatcher: svc.tcp_dispatcher.as_ref(),
-                        admitted_at,
-                        cancellation: &cancel,
-                        observer: &obs,
-                        streams: &st,
-                    },
-                    &mut rep,
-                    guard,
-                )
-                .await;
-            }
-        },
-    )
-    .await;
-    if failure.is_some() { state.raw.accept_failed(); }
-    let terminal = monitor();
-    let mut total = state.quic.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    total.include_pool(terminal);
-    total.streams += terminal.streams;
-    total.streams_opened += terminal.streams_opened;
-    total.workers_started += terminal.workers_started;
-    total.workers_joined += terminal.workers_joined;
-    total.worker_budget_exceeded |= terminal.worker_budget_exceeded;
-    total.last_local_port = terminal.last_local_port;
-    total.h3_driver_failures += terminal.h3_driver_failures;
 }
 

@@ -19,6 +19,7 @@ pub struct CoreInstance {
     pub(super) api_addrs: Box<[SocketAddr]>,
     pub(super) acme_addrs: Box<[SocketAddr]>,
     pub(super) bind_inventory: super::ReloadBindInventory,
+    pub(crate) recovery: Option<crate::core_reload::RecoverySource>,
     pub(super) owner_armed: bool,
 }
 
@@ -200,16 +201,12 @@ pub(crate) struct CoreOwned {
     pub(super) network_monitor_observer: Option<crate::NetworkMonitorObserver>,
     pub(super) configured_network: Option<ConfiguredNetworkOwner>,
     pub(super) state_store: Option<Arc<crate::config_driven_dns::state_store::StateStore>>,
-    pub(super) rule_sets: Option<crate::rule_set_manager::RuleSetManager>,
-    pub(super) cert_manager: Option<crate::cert_manager::CertificateRuntimeManager>,
-    pub(super) resource_reload: Option<crate::live_reload::ResourceReloadManager>,
-    pub(super) health_check: Option<crate::outbound_group::HealthCheckManager>,
-    pub(super) ntp_sync: Option<crate::ntp_sync::NtpSyncManager>,
-    pub(super) local_time: Option<crate::local_timezone::LocalTimeWorker>,
+    pub(super) workers: crate::host_workers::HostWorkers,
     pub(super) log_runtime: Option<Arc<crate::LogRuntime>>,
     pub(super) dns_ingress: Option<crate::dns_inbound::DnsIngressOwner>,
     pub(super) api_server: Option<crate::api_runtime::ApiServerOwner>,
     pub(super) system_proxy: Option<crate::system_proxy::SystemProxyGuard>,
+    pub(super) startup_io: Option<crate::core_host_raw_native::StartupIo>,
     pub(super) native_raw_socks: Option<NativeRawCoreService>,
     #[cfg(all(windows, feature = "tun-tcp"))]
     pub(super) windows_tun: Option<Box<crate::windows_wintun_runtime::WindowsSystemTunOwner>>,
@@ -255,16 +252,12 @@ impl CoreOwned {
             network_monitor_observer: None,
             configured_network: None,
             state_store: None,
-            rule_sets: None,
-            cert_manager: None,
-            resource_reload: None,
-            health_check: None,
-            ntp_sync: None,
-            local_time: None,
+            workers: crate::host_workers::HostWorkers::default(),
             log_runtime: None,
             dns_ingress: None,
             api_server: None,
             system_proxy: None,
+            startup_io: None,
             native_raw_socks: None,
             #[cfg(all(windows, feature = "tun-tcp"))]
             windows_tun: None,
@@ -378,33 +371,12 @@ impl CoreOwned {
         // classify shutdown as cancellation rather than transport/DNS failure.
         let mut cleanup_failures = Vec::new();
         let mut cleanup_failures_truncated = false;
-        self.request_auxiliary_owners_stop();
-        if let Some(hc) = self.health_check.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| hc.finish()));
-        }
-        if let Some(rule_sets) = self.rule_sets.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| rule_sets.finish()));
-        }
-        if let Some(cert_mgr) = self.cert_manager.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| cert_mgr.finish()));
-        }
-        if let Some(reload) = self.resource_reload.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| reload.finish()));
-        }
-        if let Some(ntp) = self.ntp_sync.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| ntp.finish()));
-        }
-        if let Some(worker) = self.local_time.take()
-            && worker.finish().is_err()
-        {
+        for failure in self.stop_background_consumers() {
             push_cleanup_failure(
                 &mut cleanup_failures,
                 &mut cleanup_failures_truncated,
-                CoreCleanupFailure::LocalTimeZonePanicked,
+                failure,
             );
-        }
-        if let Some(api) = self.api_server.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| api.shutdown()));
         }
         if let Some(owner) = self.dns_ingress.take()
             && let Err(error) = owner.shutdown()
@@ -418,28 +390,7 @@ impl CoreOwned {
         if let Some(shared) = shared {
             shared.cancel_services();
         }
-        self.request_native_shutdown();
-        #[cfg(all(windows, feature = "tun-tcp"))]
-        if let Some(tun) = &self.windows_tun {
-            tun.request_stop();
-        }
-        #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
-        if let Some(tun) = &self.linux_tun {
-            tun.request_stop();
-        }
-        #[cfg(all(target_os = "android", feature = "tun-tcp"))]
-        if let Some(tun) = &self.android_tun {
-            tun.request_stop();
-        }
-        #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
-        if let Some(tun) = &self.darwin_tun {
-            tun.request_stop();
-        }
-        #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
-        if let Some(tun) = &self.freebsd_tun {
-            tun.request_stop();
-        }
-        self.platform.network_authority().stop();
+        self.signal_primary_owners();
         if let Some(failure) = self.stop_network_notifications() {
             push_cleanup_failure(
                 &mut cleanup_failures,
@@ -498,6 +449,13 @@ impl CoreOwned {
         let configured_network = self.configured_network.take().and_then(|network| {
             match catch_unwind(AssertUnwindSafe(|| network.finish())) {
                 Ok(Ok(report)) => {
+                    if report.detour_cleanup_failed() {
+                        push_cleanup_failure(
+                            &mut cleanup_failures,
+                            &mut cleanup_failures_truncated,
+                            CoreCleanupFailure::DnsDetourDrain,
+                        );
+                    }
                     if report.quic_drain().is_some_and(|drain| !drain.clean) {
                         push_cleanup_failure(
                             &mut cleanup_failures,
@@ -562,6 +520,11 @@ impl CoreOwned {
 
 
     pub(super) fn finish_native_raw(&mut self, failures: &mut Vec<CoreCleanupFailure>, truncated: &mut bool) {
+        if let Some(mut startup) = self.startup_io.take()
+            && !matches!(catch_unwind(AssertUnwindSafe(|| startup.rollback())), Ok(true))
+        {
+            push_cleanup_failure(failures, truncated, CoreCleanupFailure::NativeRawSocksCleanup);
+        }
         if let Some(service) = self.native_raw_socks.take() {
             match catch_unwind(AssertUnwindSafe(|| service.shutdown())) {
                 Ok(report) => self.native_raw_report = Some(report),
@@ -622,31 +585,20 @@ impl CoreOwned {
         }
     }
 
-    fn request_auxiliary_owners_stop(&self) {
+    fn stop_background_consumers(&mut self) -> Vec<CoreCleanupFailure> {
         if let Some(api) = &self.api_server {
             api.cancel_sessions();
         }
-        if let Some(rule_sets) = &self.rule_sets {
-            rule_sets.cancel();
+        let mut failures = self.workers.finish();
+        if let Some(api) = self.api_server.take()
+            && !matches!(catch_unwind(AssertUnwindSafe(|| api.shutdown())), Ok(true))
+        {
+            failures.push(CoreCleanupFailure::ApiShutdownPanicked);
         }
-        if let Some(cert_mgr) = &self.cert_manager {
-            cert_mgr.cancel();
-        }
-        if let Some(reload) = &self.resource_reload {
-            reload.cancel();
-        }
-        if let Some(ntp) = &self.ntp_sync {
-            ntp.cancel();
-        }
-        if let Some(worker) = &self.local_time {
-            worker.cancel();
-        }
-        if let Some(hc) = &self.health_check {
-            hc.cancel();
-        }
+        failures
     }
 
-    fn request_primary_owners_stop(&mut self) {
+    fn signal_primary_owners(&self) {
         self.request_native_shutdown();
         #[cfg(all(windows, feature = "tun-tcp"))]
         if let Some(tun) = &self.windows_tun {
@@ -669,10 +621,6 @@ impl CoreOwned {
             tun.request_stop();
         }
         self.platform.network_authority().stop();
-        let _notification_cleanup = self.stop_network_notifications();
-        if let Some(network) = &self.configured_network {
-            network.cancel();
-        }
     }
 
     #[cfg(all(
@@ -722,28 +670,18 @@ impl CoreOwned {
         if let Some(store) = &self.state_store {
             store.retire_selections();
         }
-        self.request_auxiliary_owners_stop();
-        if let Some(hc) = self.health_check.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| hc.finish()));
-        }
-        if let Some(rule_sets) = self.rule_sets.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| rule_sets.finish()));
-        }
-        if let Some(cert_mgr) = self.cert_manager.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| cert_mgr.finish()));
-        }
-        if let Some(reload) = self.resource_reload.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| reload.finish()));
-        }
-        if let Some(ntp) = self.ntp_sync.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| ntp.finish()));
-        }
-        drop(self.local_time.take());
-        if let Some(api) = self.api_server.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| api.shutdown()));
+        for failure in self.stop_background_consumers() {
+            eprintln!("Core background shutdown failed during rollback: {failure:?}");
         }
         drop(self.dns_ingress.take());
-        self.request_primary_owners_stop();
+        self.signal_primary_owners();
+        if let Some(failure) = self.stop_network_notifications() {
+            eprintln!("Network shutdown failed during rollback: {failure:?}");
+        }
+        if let Some(network) = &self.configured_network {
+            network.cancel();
+        }
+        drop(self.startup_io.take());
         if let Some(service) = self.native_raw_socks.take()
             && let Ok(report) = catch_unwind(AssertUnwindSafe(|| service.shutdown()))
         {

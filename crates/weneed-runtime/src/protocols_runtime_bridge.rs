@@ -6,10 +6,8 @@
 //! `happy_eyeballs`, `unix_outbound`, `transparent_inbound`, `rule_set_fetcher`).
 
 use std::any::Any;
-use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -19,7 +17,7 @@ use weneed_config_adapter::{NativeOutboundMultiplexPlan, VlessUdpEncoding};
 use weneed_protocols::hooks::{
     BoxedAsyncIo, BoxedNativeRead, BoxedNativeWrite, DynNativeRead, DynNativeWrite,
     ExternalUploadReady, InboundMuxDispatchContext, OutboundMuxPoolHandle, RuntimeDialHooks,
-    RuntimeMuxHooks, XudpMigrationTableHandle, register_runtime_dial_hooks,
+    RuntimeMuxHooks, register_runtime_dial_hooks,
     register_runtime_mux_hooks,
 };
 use weneed_protocols::native_socks_transport::{
@@ -34,7 +32,7 @@ use weneed_reality_server_flight::CancellationToken;
 
 use crate::connection_budget::ConnectionPermit;
 use crate::outbound_mux_pool::{
-    MuxUploadReady, OutboundMuxPool, XudpMigrationTable, serve_inbound_forward_mux_cool_io,
+    MuxUploadReady, OutboundMuxPool, serve_inbound_forward_mux_cool_io,
     serve_inbound_sing_mux_io,
 };
 use crate::proxy_outbound::ProxyUploadReady;
@@ -56,12 +54,12 @@ pub(crate) fn probe_runtime_only_ktls_socket(any: &dyn Any) -> Option<(&TcpStrea
     None
 }
 
-/// Idempotently installs all runtime-side callbacks required by `weneed-protocols` and `weneed-xhttp`.
+/// Install the shared protocol and stream transport callbacks once per process.
 pub(crate) fn ensure_protocols_runtime_hooks_installed() {
     weneed_protocols::tls_bridge::register_runtime_ktls_probe_fallback(
         probe_runtime_only_ktls_socket,
     );
-    weneed_xhttp::hooks::register_runtime_ktls_socket_probe(
+    weneed_stream_transport::hooks::register_runtime_ktls_socket_probe(
         weneed_protocols::tls_bridge::probe_ktls_socket_any,
     );
     {
@@ -200,16 +198,6 @@ impl OutboundMuxPoolHandle for OutboundMuxPool {
     }
 }
 
-impl XudpMigrationTableHandle for XudpMigrationTable {
-    fn as_any(&self) -> &(dyn Any + Send + Sync) {
-        self
-    }
-
-    fn shutdown_boxed<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(Self::shutdown(self))
-    }
-}
-
 pub(crate) fn downcast_mux_pool(pool: Arc<dyn OutboundMuxPoolHandle>) -> Option<Arc<OutboundMuxPool>> {
     Arc::downcast::<OutboundMuxPool>(pool.as_any_arc()).ok()
 }
@@ -220,10 +208,18 @@ impl RuntimeMuxHooks for RuntimeMuxBridge {
     fn create_outbound_mux_pool(
         &self,
         plan: NativeOutboundMultiplexPlan,
+        #[cfg(feature = "udp-relay")]
         udp_encoding: Option<VlessUdpEncoding>,
+        #[cfg(not(feature = "udp-relay"))]
+        _: Option<VlessUdpEncoding>,
         carrier: RawEndpoint,
     ) -> Arc<dyn OutboundMuxPoolHandle> {
-        Arc::new(OutboundMuxPool::new(plan, udp_encoding, carrier))
+        Arc::new(OutboundMuxPool::new(
+            plan,
+            #[cfg(feature = "udp-relay")]
+            udp_encoding,
+            carrier,
+        ))
     }
 
     fn serve_inbound_sing_mux_io<'a>(

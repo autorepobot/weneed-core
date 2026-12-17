@@ -375,7 +375,7 @@ fn tun_rules_without_explicit_dns_reuse_handed_off_profile() -> io::Result<()> {
             prepared.omit_dns_plan_for_test();
         }
         let modes = prepared.route_mode_arc();
-        let handoff = enter_handoff(Some(Arc::clone(&previous)));
+        let mut handoff = enter_handoff(Some(Arc::clone(&previous)));
         if let Some(instance) = predecessor.take() {
             let report = instance.shutdown().expect("stop native predecessor");
             assert!(report.is_clean(), "{report:?}");
@@ -394,7 +394,7 @@ fn tun_rules_without_explicit_dns_reuse_handed_off_profile() -> io::Result<()> {
         let candidate = modes.attached_store().expect("TUN profile attached");
         assert_eq!(candidate.directory(), previous.directory());
         assert!(candidate.begin_selection().is_err());
-        handoff.commit();
+        handoff.commit().expect("publish TUN state writer");
         assert!(previous.begin_selection().is_err());
         assert_eq!(core.route_mode_snapshot().active_mode.as_deref(), Some(expected));
         assert_eq!(core.select_route_mode(next), Ok((next.to_owned(), true)));

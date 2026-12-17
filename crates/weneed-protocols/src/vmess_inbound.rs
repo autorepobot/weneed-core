@@ -13,62 +13,47 @@
 //! `packetAddr`), `Command::Mux` (`Mux.Cool`/`XUDP`), and `sing-mux` without
 //! nested muxing.
 
-#[cfg(feature = "tun-tcp")]
-use std::collections::{HashMap, HashSet};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};
-#[cfg(feature = "tun-tcp")]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-#[cfg(feature = "transport-xhttp")]
-use tokio::task::JoinSet;
 use weneed_config_adapter::{
     InboundAccessControl, InboundHandlerPlan, NativeVmessInboundPlan, VmessInboundCipherPolicy,
 };
-use crate::outbound_mux_pool::NonSpinningMuxIo as NonSpinningAsyncIo;
+use crate::hooks::NonSpinningMuxIo as NonSpinningAsyncIo;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_reality_server_runtime::{DeadlineError, RuntimeError};
-#[cfg(feature = "tun-tcp")]
-use weneed_routing_core::{DomainName, Host, Network};
 use weneed_routing_core::{InboundIdentity, InboundProtocol};
-#[cfg(feature = "tun-tcp")]
-use weneed_vmess_wire::{
-    PACKET_ADDR_MAGIC_DOMAIN, decode_packet_addr, encode_packet_addr, is_packet_addr_destination,
-};
 use weneed_vmess_wire::{
     BodyDecoder, BodyEncoder, Command, Destination as WireDestination, ParsedServerRequest,
     ServerSession, VmessError, open_header_length, open_request_header,
 };
 
-use crate::connection_budget::StreamBudget;
+use weneed_platform_net::connection_budget::StreamBudget;
 use crate::connection_policy::AdmittedPolicySession;
-use crate::inbound_reality::{InboundRealitySlot, InboundRealityStartParams};
+use crate::inbound::InboundSecurity;
 use crate::native_socks_transport::{
     NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
-use crate::ntp_sync::NtpClock;
-use crate::outbound_mux_pool::{
+use weneed_platform_net::ntp_clock::NtpClock;
+use crate::hooks::{
     InboundMuxDispatchContext, serve_inbound_forward_mux_cool_io, serve_inbound_sing_mux_io,
 };
-use crate::prefixed_io::PrefixedIo;
+use weneed_platform_net::prefixed_io::PrefixedIo;
 use crate::raw_server_async_session::select_establishment;
-use crate::raw_tls_config::{
-    AcceptServerTlsOutcome, PreparedServerTls, accept_server_tls_async,
-};
-use crate::reality_server_async_cpu::RealityCpuOwner;
+use crate::tls_bridge::{AcceptServerTlsOutcome, accept_server_tls_async};
 use crate::reality_server_async_handshake::{
     RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix,
 };
 use crate::reality_server_async_session::run_observed_fallback_relay;
-use crate::sni_router::{HandshakeDropGuard, SniRouterServices};
+use crate::inbound::{HandshakeDropGuard, InboundServices, InboundStream, PendingStream};
 use crate::socks_async_session::{
     AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver,
 };
@@ -79,18 +64,19 @@ use crate::socks_raw_async_session::{
     AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawUploadReady,
 };
 use crate::socks_session::{SocksSessionError, SocksSessionPolicy};
-use crate::stats_runtime::NewConnectionMetadata;
+use crate::stats_hooks::NewConnectionMetadata;
 use crate::vmess_accounts::{
     VmessAuthOutcome, VmessAuthenticatedUser, VmessHeaderAuthOutcome, VmessInboundRuntime,
 };
-use crate::vmess_inbound_transports::{
-    VmessCarrierContext, VmessInboundTransport, dispatch_transport_carrier,
-    prepare_transport_and_security, validate_reality_transport_alpn, validate_tls_transport_alpn,
+use crate::vmess_inbound_transports::{VmessCarrierContext, dispatch_transport_carrier};
+use crate::inbound::transport::{
+    InboundTransport, InboundTransportError, PreparedTransport, TransportRequirements,
+    validate_reality_transport_alpn, validate_tls_transport_alpn,
 };
 use crate::TcpDispatchError;
 
-#[cfg(feature = "tun-tcp")]
-mod datagram;
+#[cfg(feature = "udp-relay")]
+mod association;
 mod response;
 pub(crate) use response::ResponseEnd;
 use response::VmessServerWriteHalf;
@@ -147,16 +133,6 @@ where
     }
 }
 
-#[derive(Clone)]
-pub enum VmessInboundSecurity {
-    None,
-    Tls {
-        tls: PreparedServerTls,
-        reject_unknown_sni: bool,
-    },
-    Reality(Arc<InboundRealitySlot>),
-}
-
 /// Prepared immutable configuration, runtime credential/replay state, and outer security for one
 /// `VMess` inbound.
 #[derive(Clone)]
@@ -165,8 +141,8 @@ pub struct PreparedVmessInbound {
     pub plan: NativeVmessInboundPlan,
     pub runtime: VmessInboundRuntime,
     pub identity: Arc<InboundIdentity>,
-    pub security: VmessInboundSecurity,
-    pub transport: VmessInboundTransport,
+    pub security: InboundSecurity,
+    pub transport: InboundTransport,
     pub access_control: Option<Arc<InboundAccessControl>>,
     pub trusted_proxies: Option<Arc<weneed_config_adapter::SourceList>>,
 }
@@ -217,13 +193,9 @@ impl PreparedVmessInbound {
             .vmess()
             .ok_or("expected validated VMess inbound plan")?
             .clone();
-        let (security, transport) = prepare_transport_and_security(
-            handler,
-            !handler.unix_listeners().is_empty(),
-            policy,
-            quic,
-            quic_limits,
-        )?;
+        let PreparedTransport { security, transport, .. } = PreparedTransport::prepare(
+            handler, policy, quic, quic_limits, TransportRequirements::default(),
+        ).map_err(InboundTransportError::description)?;
         let runtime = VmessInboundRuntime::from_plan(&plan).with_clock(Arc::clone(ntp_clock));
         let tag: Box<str> = handler.tag().into();
         let identity = Arc::new(InboundIdentity::new(tag.clone(), InboundProtocol::Vmess));
@@ -241,55 +213,8 @@ impl PreparedVmessInbound {
         })
     }
 
-    /// Starts the XHTTP runtime and background application dispatcher when this inbound uses XHTTP.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if XHTTP listener startup fails.
-    #[cfg(feature = "transport-xhttp")]
-    pub fn start_xhttp_if_needed(
-        self: &Arc<Self>,
-        services: &Arc<SniRouterServices>,
-        local_addr: SocketAddr,
-        stop: &CancellationToken,
-        app_tasks: &mut JoinSet<()>,
-    ) -> io::Result<()> {
-        if let VmessInboundTransport::Xhttp(xhttp) = &self.transport {
-            xhttp.start_runtime(
-                Arc::clone(self),
-                Arc::clone(services),
-                local_addr,
-                stop.clone(),
-                app_tasks,
-            )?;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "transport-xhttp")]
-    pub fn close_xhttp_legacy(&self) {
-        if let VmessInboundTransport::Xhttp(xhttp) = &self.transport {
-            xhttp.close_legacy();
-        }
-    }
-
-    /// Starts the REALITY runtime and CPU worker pool when this inbound uses REALITY security.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if REALITY slot startup fails.
-    pub fn start_reality_if_needed(
-        &self,
-        params: &InboundRealityStartParams<'_>,
-    ) -> io::Result<Option<RealityCpuOwner>> {
-        match &self.security {
-            VmessInboundSecurity::Reality(slot) => slot.start(params),
-            VmessInboundSecurity::None | VmessInboundSecurity::Tls { .. } => Ok(None),
-        }
-    }
-
     const fn outer_encrypted(&self) -> bool {
-        !matches!(self.security, VmessInboundSecurity::None)
+        !matches!(self.security, InboundSecurity::None)
     }
 
     fn cipher_allowed(&self, sec: weneed_vmess_wire::Security) -> bool {
@@ -301,27 +226,14 @@ impl PreparedVmessInbound {
     }
 }
 
-/// Shared per-connection context for direct and `sniRouter`-dispatched `VMess` sessions.
-pub struct VmessDirectListenerContext<'a, D: ?Sized, O: ?Sized> {
-    pub endpoint: crate::proxy_protocol::InboundEndpointContext,
-    pub prepared: &'a PreparedVmessInbound,
-    pub services: &'a SniRouterServices,
-    pub dispatcher: &'a D,
-    pub admitted_at: Instant,
-    pub policy: SocksSessionPolicy,
-    pub cancellation: &'a CancellationToken,
-    pub observer: &'a O,
-    pub streams: &'a StreamBudget,
-}
-
 /// Shared session context for handling an established `VMess` protocol byte stream.
 pub struct VmessProtocolSessionContext<'a, D: ?Sized, O: ?Sized> {
     pub raw_tcp_plain: bool,
-    pub endpoint: crate::proxy_protocol::InboundEndpointContext,
+    pub endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     pub local_addr: SocketAddr,
     pub deadline: Instant,
     pub prepared: &'a PreparedVmessInbound,
-    pub services: &'a SniRouterServices,
+    pub services: &'a InboundServices,
     pub dispatcher: &'a D,
     pub admitted_at: Instant,
     pub cancellation: &'a CancellationToken,
@@ -332,11 +244,11 @@ pub struct VmessProtocolSessionContext<'a, D: ?Sized, O: ?Sized> {
 pub(crate) struct VmessDynSessionContext<'a> {
     pub raw_tcp_plain: bool,
     pub response_end: ResponseEnd,
-    pub endpoint: crate::proxy_protocol::InboundEndpointContext,
+    pub endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     pub local_addr: SocketAddr,
     pub deadline: Instant,
     pub prepared: &'a PreparedVmessInbound,
-    pub services: &'a SniRouterServices,
+    pub services: &'a InboundServices,
     pub dispatcher: &'a dyn NativeTcpDispatcher<Session = RawUploadReady>,
     pub admitted_at: Instant,
     pub cancellation: &'a CancellationToken,
@@ -354,48 +266,24 @@ struct VmessDecodedStream {
 }
 
 /// Serves one accepted TCP socket (directly or via `sniRouter` with prefixed `ClientHello`) on a `VMess` inbound.
-pub fn serve_vmess_direct_listener<'a, D, O>(
-    socket: crate::listener_socket::InboundStreamIo,
-    wire_buf: Vec<u8>,
-    ctx: VmessDirectListenerContext<'a, D, O>,
-    report: &'a mut AsyncRawSocksSessionReport,
-    handshake_guard: HandshakeDropGuard<'a, O>,
-) -> Pin<Box<dyn Future<Output = Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>> + Send + 'a>>
-where
-    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
-    O: AsyncSocksSessionObserver + ?Sized + 'a,
-{
-    Box::pin(async move {
-        serve_vmess_direct_listener_inner(socket, wire_buf, ctx, report, handshake_guard).await
-    })
-}
-
 #[allow(
     clippy::too_many_lines,
-    reason = "direct listener inner handler handles Plain, TLS/mTLS, and REALITY handshakes with shared session context"
+    reason = "The three security branches retain one admission through carrier handoff"
 )]
-async fn serve_vmess_direct_listener_inner<D, O>(
-    socket: crate::listener_socket::InboundStreamIo,
-    wire_buf: Vec<u8>,
-    ctx: VmessDirectListenerContext<'_, D, O>,
+pub(crate) async fn serve_vmess_direct_listener(
+    request: PendingStream<'_>,
+    prepared: &PreparedVmessInbound,
+    services: &InboundServices,
     report: &mut AsyncRawSocksSessionReport,
-    handshake_guard: HandshakeDropGuard<'_, O>,
-) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
-where
-    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
-    O: AsyncSocksSessionObserver + ?Sized,
-{
-    let VmessDirectListenerContext {
-        endpoint,
-        prepared,
-        services,
-        dispatcher,
-        admitted_at,
-        policy,
-        cancellation,
-        observer,
-        streams,
-    } = ctx;
+) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+    let PendingStream {
+        stream: InboundStream {
+            socket, endpoint, admitted_at, policy, cancellation, observer, streams,
+        },
+        prefix: wire_buf,
+        guard: handshake_guard,
+    } = request;
+    let dispatcher = services.tcp_dispatcher.as_ref();
     let verified_client = endpoint.verified_client();
     let verified_ip = endpoint.verified_client_ip();
     let route_local = endpoint.route_local();
@@ -410,8 +298,8 @@ where
     };
 
     match &prepared.security {
-        VmessInboundSecurity::None => {
-            let raw_tcp_plain = matches!(socket, crate::listener_socket::InboundStreamIo::Tcp(_));
+        InboundSecurity::None => {
+            let raw_tcp_plain = matches!(socket, weneed_platform_net::listener_socket::InboundStreamIo::Tcp(_));
             let io = PrefixedIo {
                 io: socket,
                 prefix: Bytes::from(wire_buf),
@@ -438,7 +326,7 @@ where
             )
             .await
         }
-        VmessInboundSecurity::Tls {
+        InboundSecurity::Tls {
             tls,
             reject_unknown_sni,
         } => {
@@ -481,7 +369,7 @@ where
                 return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
             };
             if *reject_unknown_sni
-                && !crate::api_runtime::sni_or_local_ip_matches_cert(
+                && !crate::tls_bridge::sni_or_local_ip_matches_cert(
                     tls,
                     tls_stream.requested_server_name(),
                     Some(socket_local.ip()),
@@ -496,7 +384,7 @@ where
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
             }
             let (mtls_cancel, _mtls_guard) =
-                crate::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
+                weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             dispatch_transport_carrier(
                 tls_stream,
                 alpn.as_deref(),
@@ -519,7 +407,7 @@ where
             )
             .await
         }
-        VmessInboundSecurity::Reality(slot) => {
+        InboundSecurity::Reality(slot) => {
             let Some(live) = slot.get() else {
                 drop(handshake_guard);
                 return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
@@ -623,6 +511,59 @@ async fn drain_deterministic_raw_tcp(
     }
 }
 
+#[cfg(any(feature = "transport-xhttp", feature = "transport-quic", feature = "transport-mkcp"))]
+impl<IO: crate::hooks::BoxedAsyncIo> crate::inbound::transport::StreamHandler<IO> for PreparedVmessInbound {
+    fn serve<'a>(&'a self, app: crate::inbound::transport::StreamRequest<'a, IO>)
+        -> crate::inbound::transport::SessionFuture<'a>
+    {
+        serve_vmess_protocol_io(
+            app.io,
+            VmessProtocolSessionContext {
+                raw_tcp_plain: false,
+                endpoint: app.endpoint,
+                local_addr: app.local_addr,
+                deadline: app.deadline,
+                prepared: self,
+                services: app.services,
+                dispatcher: app.services.tcp_dispatcher.as_ref(),
+                admitted_at: app.admitted_at,
+                cancellation: app.cancellation,
+                observer: app.observer,
+                streams: &app.services.resource_budgets.streams,
+            },
+            app.report,
+            app.guard,
+        )
+    }
+}
+
+#[cfg(feature = "transport-mkcp")]
+impl crate::inbound::transport::MkcpHandler for PreparedVmessInbound {
+    fn serve_tls<'a>(
+        &'a self,
+        app: crate::inbound::transport::StreamRequest<'a, crate::mkcp::framed_tls::Accepted>,
+    ) -> crate::inbound::transport::SessionFuture<'a> {
+        let (stream, retirement) = crate::mkcp::framed_tls::Inbound::new(app.io);
+        let context = VmessDynSessionContext {
+            raw_tcp_plain: false,
+            response_end: ResponseEnd::MkcpTls(retirement),
+            endpoint: app.endpoint,
+            local_addr: app.local_addr,
+            deadline: app.deadline,
+            prepared: self,
+            services: app.services,
+            dispatcher: app.services.tcp_dispatcher.as_ref(),
+            admitted_at: app.admitted_at,
+            cancellation: app.cancellation,
+            observer: app.observer,
+            streams: &app.services.resource_budgets.streams,
+        };
+        Box::pin(serve_vmess_protocol_io_inner(
+            Box::new(stream), context, app.report, app.guard.into_dyn(),
+        ))
+    }
+}
+
 /// Core `VMess` AEAD protocol handler over any decrypted transport stream.
 ///
 /// `ctx.raw_tcp_plain` MUST be `true` only for raw plaintext TCP (`security: "none"` and plain TCP),
@@ -684,14 +625,12 @@ pub(crate) async fn serve_vmess_protocol_io_inner(
     mut io: Box<dyn crate::hooks::BoxedAsyncIo>,
     ctx: VmessDynSessionContext<'_>,
     report: &mut AsyncRawSocksSessionReport,
-    handshake_guard: crate::sni_router::DynHandshakeDropGuard<'_>,
+    handshake_guard: crate::inbound::DynHandshakeDropGuard<'_>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     let raw_tcp_plain = ctx.raw_tcp_plain;
     let endpoint = &ctx.endpoint;
     let deadline = ctx.deadline;
     let prepared = ctx.prepared;
-    let services = ctx.services;
-    let _ = services;
     let dispatcher = ctx.dispatcher;
     let admitted_at = ctx.admitted_at;
     let cancellation = ctx.cancellation;
@@ -899,7 +838,7 @@ pub(crate) async fn serve_vmess_protocol_io_inner(
         auth_user,
         admitted_policy,
     };
-    let allow_udp = cfg!(feature = "tun-tcp") && prepared.plan.udp_relay();
+    let allow_udp = cfg!(feature = "udp-relay") && prepared.plan.udp_relay();
 
     match parsed.command {
         Command::Mux => {
@@ -935,12 +874,12 @@ pub(crate) async fn serve_vmess_protocol_io_inner(
         }
         Command::Udp => {
             drop(handshake_guard);
-            #[cfg(not(feature = "tun-tcp"))]
+            #[cfg(not(feature = "udp-relay"))]
             {
                 let _ = (stream, allow_udp);
                 Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into())
             }
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             {
                 if !prepared.plan.udp_relay() {
                     return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
@@ -950,27 +889,7 @@ pub(crate) async fn serve_vmess_protocol_io_inner(
                         SocksSessionError::Dispatch(TcpDispatchError::InvalidDestination).into(),
                     );
                 };
-                let Some(udp_dispatcher) = services.udp_dispatcher.as_ref() else {
-                    return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
-                };
-                if is_packet_addr_destination(&wire_dest) {
-                    Box::pin(dispatch_vmess_packet_addr_udp(
-                        stream,
-                        udp_dispatcher,
-                        &ctx,
-                        report,
-                    ))
-                    .await
-                } else {
-                    Box::pin(dispatch_vmess_native_udp(
-                        stream,
-                        wire_dest,
-                        udp_dispatcher,
-                        &ctx,
-                        report,
-                    ))
-                    .await
-                }
+                Box::pin(association::serve(stream, wire_dest, &ctx, report)).await
             }
         }
     }
@@ -994,25 +913,6 @@ fn vmess_addr_to_connect_host(addr: &weneed_vmess_wire::Address) -> SocksConnect
     }
 }
 
-#[cfg(feature = "tun-tcp")]
-fn vmess_dest_to_route_udp(
-    dest: &WireDestination,
-) -> Result<weneed_routing_core::Destination, AsyncSocksSessionError> {
-    let host = match &dest.address {
-        weneed_vmess_wire::Address::Ipv4(ip) => Host::Ip(IpAddr::V4(*ip)),
-        weneed_vmess_wire::Address::Ipv6(ip) => Host::Ip(IpAddr::V6(*ip)),
-        weneed_vmess_wire::Address::Domain(d) => Host::Domain(
-            DomainName::new(d.clone())
-                .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::InvalidDestination))?,
-        ),
-    };
-    Ok(weneed_routing_core::Destination::new(
-        Network::Udp,
-        host,
-        dest.port,
-    ))
-}
-
 #[allow(
     clippy::too_many_lines,
     reason = "VMess TCP dispatch coordinates route precheck, DNS hijack, sniffing, account cancellation, and stats accounting"
@@ -1022,7 +922,7 @@ async fn dispatch_vmess_tcp(
     wire_dest: WireDestination,
     ctx: &VmessDynSessionContext<'_>,
     report: &mut AsyncRawSocksSessionReport,
-    handshake_guard: crate::sni_router::DynHandshakeDropGuard<'_>,
+    handshake_guard: crate::inbound::DynHandshakeDropGuard<'_>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     let VmessDecodedStream {
         io,
@@ -1089,10 +989,10 @@ async fn dispatch_vmess_tcp(
     let fallback_reg_guard = observer
         .core_session_id()
         .is_none()
-        .then(|| crate::outbound_mux_pool::MuxRegistryGuard::register(&services.registry));
+        .then(|| services.registry.register());
     let core_session_id = observer
         .core_session_id()
-        .or_else(|| fallback_reg_guard.as_ref().map(|g| g.id));
+        .or_else(|| fallback_reg_guard.as_ref().map(crate::vless_raw_state::SessionRegistration::id));
 
     let (rd, wr) = tokio::io::split(io);
     let mut cr = VmessServerReadHalf::new(rd, decoder);
@@ -1213,6 +1113,14 @@ async fn dispatch_vmess_tcp(
             timeouts.with_live_counters(dispatcher.live_conn_counters(core_session_id))
         });
     let session = session.with_policy_guard(admitted_policy, stream_timeouts);
+    #[cfg(feature = "transport-ws")]
+    {
+        cr.frame_order = cw.enable_stream_half_close();
+    }
+    #[cfg(feature = "transport-mkcp")]
+    if matches!(prepared.transport, InboundTransport::Mkcp(_)) {
+        cw.enable_mkcp_half_close();
+    }
     let initial_payload = sniff_prefix;
     let res = link_account_cancel(
         Box::pin(session.serve_ready_split_io(
@@ -1245,16 +1153,22 @@ async fn dispatch_vmess_tcp(
             counters.downlink.committed_bytes,
         );
     }
+    #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
+    if matches!(res, Ok(AsyncRawSocksSessionTermination::DirectionsClosed))
+        && !cw.retire_stream(cancellation, &auth_user.account_cancel).await?
+    {
+        return Ok(observe_cancel(report, observer, admitted_at));
+    }
     res
 }
 
 fn make_vmess_mux_ctx(
     prepared: &PreparedVmessInbound,
     auth_user: &VmessAuthenticatedUser,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     local_addr: SocketAddr,
     allow_udp: bool,
-    services: &SniRouterServices,
+    services: &InboundServices,
     streams: &StreamBudget,
 ) -> InboundMuxDispatchContext {
     let effective_peer = endpoint.verified_client();
@@ -1280,7 +1194,7 @@ fn make_vmess_mux_ctx(
         account_user_id: auth_user.uuid,
         dispatcher: Arc::clone(&services.tcp_dispatcher),
         registry: Arc::clone(&services.registry),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         udp_dispatcher: services.udp_dispatcher.clone(),
         stats: Arc::clone(&services.stats),
         outbound_tags: Arc::clone(&services.outbound_tags),
@@ -1482,425 +1396,6 @@ async fn dispatch_vmess_sing_mux(
     Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
 }
 
-#[cfg(feature = "tun-tcp")]
-#[allow(
-    clippy::too_many_lines,
-    reason = "native VMess UDP dispatch coordinates DNS hijack fallback, bidirectional packet relay, cancellation, and stats"
-)]
-async fn dispatch_vmess_native_udp(
-    stream: VmessDecodedStream,
-    wire_dest: WireDestination,
-    udp_dispatcher: &Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>,
-    ctx: &VmessDynSessionContext<'_>,
-    report: &mut AsyncRawSocksSessionReport,
-) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
-    let VmessDecodedStream {
-        io,
-        response_header,
-        decoder,
-        encoder,
-        auth_user,
-        admitted_policy,
-    } = stream;
-    let endpoint = &ctx.endpoint;
-    let effective_peer = endpoint.verified_client();
-    let deadline = ctx.deadline;
-    let prepared = ctx.prepared;
-    let services = ctx.services;
-    let _ = services;
-    let cancellation = ctx.cancellation;
-    let streams = ctx.streams;
-    if wire_dest.port == 0 {
-        return Err(SocksSessionError::Dispatch(TcpDispatchError::InvalidDestination).into());
-    }
-    let route_dest = vmess_dest_to_route_udp(&wire_dest)?;
-    let _stream_permit = streams
-        .reserve()
-        .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;
-    let _udp_session_permit = crate::adaptive_udp_nat_pool::reserve_inbound_udp_nat_session(
-        Some(&services.resource_budgets),
-        &prepared.tag,
-        prepared.plan.udp_nat(),
-    )
-    .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;
-    let udp_cancel = CancellationToken::new();
-    let stats_kick = CancellationToken::new();
-    let _active_conn = services.stats.open_connection_with_cancel(
-        NewConnectionMetadata {
-            inbound_tag: Some(prepared.tag.clone()),
-            outbound_tag: None,
-            network: "udp",
-            source: effective_peer,
-            target: crate::stats_runtime::format_destination(&route_dest).into_boxed_str(),
-            account_id: Some(auth_user.account_id.clone()),
-            account_name: (!auth_user.name.is_empty()).then(|| auth_user.name.clone()),
-            matched_asn: None,
-        },
-        Some(stats_kick.clone()),
-    );
-    let target_port = route_dest.port();
-    let capture_domain = endpoint.netns_capture_domain();
-    let open = match link_account_cancel(
-        udp_dispatcher.open_destination(
-            crate::udp_hooks::UdpDestinationOpenRequest {
-                logical: route_dest,
-                deadline,
-                scope: None,
-                source: effective_peer,
-                inbound: Some(Arc::clone(&prepared.identity)),
-                origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
-                    unassigned_host: false,
-                },
-                principal: weneed_routing_core::InboundPrincipal::authenticated(
-                    weneed_routing_core::OwnedInboundUser::Vmess {
-                        uuid: auth_user.uuid,
-                        name: auth_user.name.clone(),
-                    },
-                ),
-                initial_payload: None,
-                dscp: None,
-            },
-            &udp_cancel,
-        ),
-        cancellation,
-        &auth_user.account_cancel,
-        &udp_cancel,
-    )
-    .await
-    {
-        Ok(open) => open,
-        Err(crate::tun_udp_outbound::TunUdpError::Dispatch(TcpDispatchError::DnsIntercept))
-            if udp_dispatcher.dns_hijack().is_some() =>
-        {
-            let user = weneed_routing_core::InboundPrincipal::authenticated(
-                weneed_routing_core::OwnedInboundUser::Vmess {
-                    uuid: auth_user.uuid,
-                    name: auth_user.name.clone(),
-                },
-            );
-            crate::udp_hooks::TunUdpConnection::open_dns_hijack(
-                udp_dispatcher.dns_hijack(),
-                crate::udp_hooks::UdpDnsHijackRequest {
-                    identity: Arc::clone(&prepared.identity),
-                    source: effective_peer,
-                    target_port,
-                    source_rewritten: endpoint.is_source_rewritten(),
-                    principal: &user,
-                    capture_domain,
-                },
-                udp_cancel.clone(),
-            )
-            .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::DnsIntercept))?
-        }
-        Err(err) => {
-            return Err(match err {
-                crate::tun_udp_outbound::TunUdpError::Dispatch(d) => {
-                    SocksSessionError::Dispatch(d).into()
-                }
-                crate::tun_udp_outbound::TunUdpError::Platform(p) => {
-                    AsyncSocksSessionError::from(SocksSessionError::Dispatch(
-                        TcpDispatchError::Platform(p),
-                    ))
-                }
-                crate::tun_udp_outbound::TunUdpError::Unsupported
-                | crate::tun_udp_outbound::TunUdpError::Selected { .. }
-                | crate::tun_udp_outbound::TunUdpError::Wire
-                | crate::tun_udp_outbound::TunUdpError::Trojan(_)
-                | crate::tun_udp_outbound::TunUdpError::Io(_) => {
-                    SocksSessionError::Dispatch(TcpDispatchError::Internal).into()
-                }
-                #[cfg(feature = "transport-mkcp")]
-                crate::tun_udp_outbound::TunUdpError::MkcpUploadClosed
-                | crate::tun_udp_outbound::TunUdpError::MkcpEof => {
-                    SocksSessionError::Dispatch(TcpDispatchError::Internal).into()
-                }
-            });
-        }
-    };
-
-    let Some(conn) = open.connection else {
-        return Ok(AsyncRawSocksSessionTermination::Blocked);
-    };
-    let _open_permit = open.stream;
-    let outbound_idx = open.outbound_index;
-
-    let (rd, wr) = tokio::io::split(NonSpinningAsyncIo(io));
-    let mut cr = VmessServerReadHalf::new(rd, decoder);
-    let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header, ctx.response_end.clone());
-    let control = datagram::DatagramControl::new(
-        cancellation,
-        &auth_user.account_cancel,
-        &stats_kick,
-        admitted_policy.as_ref(),
-    );
-    if !control.send_header(&mut cw, ctx.deadline).await? {
-        return Ok(observe_cancel(report, ctx.observer, ctx.admitted_at));
-    }
-
-    let (mut udp_rd, mut udp_wr) = conn.split();
-    let up_bytes = AtomicU64::new(0);
-    let down_bytes = AtomicU64::new(0);
-    let rate_limiter = admitted_policy
-        .as_ref()
-        .and_then(|p| p.rate_limiter().cloned());
-    let udp_idle = udp_dispatcher
-        .effective_udp_idle_timeout(
-            Some(&prepared.tag),
-            auth_user.control.policy.as_deref(),
-            Some(outbound_idx),
-        )
-        .unwrap_or(Some(crate::connection_policy::DEFAULT_UDP_IDLE_TIMEOUT));
-
-    let relay = control.run(async {
-        let mut up_done = false;
-        let whole_close = ctx.response_end.whole_close();
-        let mut last_active = tokio::time::Instant::now();
-        loop {
-            let idle_deadline = udp_idle.map(|d| last_active + d);
-            tokio::select! {
-                biased;
-                () = crate::connection_policy::sleep_until_optional(idle_deadline) => break,
-                pkt = cr.read_datagram_or_close(up_done), if !up_done || whole_close => {
-                    match pkt {
-                        Ok(Some(data)) => {
-                            if let Some(limiter) = rate_limiter.as_ref()
-                                && limiter.try_consume_udp_upload(data.len()).is_err()
-                            {
-                                continue;
-                            }
-                            if udp_wr.send(&data).await.is_err() {
-                                break;
-                            }
-                            last_active = tokio::time::Instant::now();
-                            up_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                        }
-                        Ok(None) if up_done => break,
-                        Ok(None) => {
-                            up_done = true;
-                        }
-                        Err(error) => return Err(datagram::read_failure(&error)),
-                    }
-                }
-                dn = udp_rd.recv() => {
-                    match dn {
-                        Ok(data) => {
-                            if let Some(limiter) = rate_limiter.as_ref()
-                                && limiter.try_consume_udp_download(data.len()).is_err()
-                            {
-                                continue;
-                            }
-                            cw.write_packet(&data).await
-                                .map_err(|error| datagram::write_failure(&error))?;
-                            last_active = tokio::time::Instant::now();
-                            down_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-        Ok(())
-    }).await;
-    let up = up_bytes.load(Ordering::Relaxed);
-    let down = down_bytes.load(Ordering::Relaxed);
-    report.counters_mut().uplink.committed_bytes += up;
-    report.counters_mut().downlink.committed_bytes += down;
-    let outbound_tag = services.outbound_tags.get(outbound_idx).map(Box::as_ref);
-    services.stats.record_bytes(
-        Some(&prepared.tag),
-        outbound_tag,
-        Some(&auth_user.account_id),
-        up,
-        down,
-    );
-
-    if control.finish(&mut cw, relay).await? {
-        Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
-    } else {
-        Ok(observe_cancel(report, ctx.observer, ctx.admitted_at))
-    }
-}
-
-#[cfg(feature = "tun-tcp")]
-#[allow(
-    clippy::too_many_lines,
-    reason = "VMess packetAddr UDP dispatch coordinates AdaptiveUdpNatPool, packet framing, revocation, and stats"
-)]
-async fn dispatch_vmess_packet_addr_udp(
-    stream: VmessDecodedStream,
-    udp_dispatcher: &Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>,
-    ctx: &VmessDynSessionContext<'_>,
-    report: &mut AsyncRawSocksSessionReport,
-) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
-    let VmessDecodedStream {
-        io,
-        response_header,
-        decoder,
-        encoder,
-        auth_user,
-        admitted_policy,
-    } = stream;
-    let endpoint = &ctx.endpoint;
-    let effective_peer = endpoint.verified_client();
-    let prepared = ctx.prepared;
-    let services = ctx.services;
-    let _ = services;
-    let cancellation = ctx.cancellation;
-    let streams = ctx.streams;
-    let source_rewritten = endpoint.is_source_rewritten();
-    let local_addr = {
-        let addr = endpoint.socket_local();
-        (!addr.ip().is_unspecified() || addr.port() != 0).then_some(addr)
-    };
-    let capture_domain = endpoint.netns_capture_domain();
-    let _stream_permit = streams
-        .reserve()
-        .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;
-    let nat_plan = prepared.plan.udp_nat();
-    let session_permit = crate::adaptive_udp_nat_pool::reserve_inbound_udp_nat_session(
-        Some(&services.resource_budgets),
-        &prepared.tag,
-        nat_plan,
-    )
-    .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;
-    let stats_kick = CancellationToken::new();
-    let _active_conn = services.stats.open_connection_with_cancel(
-        NewConnectionMetadata {
-            inbound_tag: Some(prepared.tag.clone()),
-            outbound_tag: None,
-            network: "udp-packetaddr",
-            source: effective_peer,
-            target: PACKET_ADDR_MAGIC_DOMAIN.into(),
-            account_id: Some(auth_user.account_id.clone()),
-            account_name: (!auth_user.name.is_empty()).then(|| auth_user.name.clone()),
-            matched_asn: None,
-        },
-        Some(stats_kick.clone()),
-    );
-
-    let (rd, wr) = tokio::io::split(NonSpinningAsyncIo(io));
-    let mut cr = VmessServerReadHalf::new(rd, decoder);
-    let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header, ctx.response_end.clone());
-    let control = datagram::DatagramControl::new(
-        cancellation,
-        &auth_user.account_cancel,
-        &stats_kick,
-        admitted_policy.as_ref(),
-    );
-    if !control.send_header(&mut cw, ctx.deadline).await? {
-        return Ok(observe_cancel(report, ctx.observer, ctx.admitted_at));
-    }
-
-    let session_cancel = CancellationToken::new();
-    let rate_limiter = admitted_policy
-        .as_ref()
-        .and_then(|p| p.rate_limiter().cloned());
-    let udp_idle_base = udp_dispatcher
-        .effective_udp_idle_timeout(
-            Some(&prepared.tag),
-            auth_user.control.policy.as_deref(),
-            None,
-        )
-        .unwrap_or(Some(crate::connection_policy::DEFAULT_UDP_IDLE_TIMEOUT));
-    let (pool, mut reply_rx) = crate::adaptive_udp_nat_pool::AdaptiveUdpNatPool::new(
-        crate::adaptive_udp_nat_pool::AdaptiveUdpNatConfig::new(
-            Arc::clone(udp_dispatcher),
-            Some(Arc::clone(&services.resource_budgets)),
-            Some(Arc::clone(&prepared.identity)),
-            effective_peer,
-            None,
-            weneed_routing_core::InboundPrincipal::authenticated(
-                weneed_routing_core::OwnedInboundUser::Vmess {
-                    uuid: auth_user.uuid,
-                    name: auth_user.name.clone(),
-                },
-            ),
-            nat_plan,
-            session_cancel.clone(),
-        )
-        .with_dns_hijack(udp_dispatcher.dns_hijack())
-        .with_local_addr(local_addr)
-        .with_capture_domain(capture_domain)
-        .with_establishment_timeout(services.establishment_timeout)
-        .with_source_rewritten(source_rewritten)
-        .with_session_permit(session_permit)
-        .with_rate_limiter(rate_limiter)
-        .with_udp_idle_policy(udp_idle_base, None),
-    );
-    let mut up_totals: HashMap<usize, u64> = HashMap::new();
-    let mut down_totals: HashMap<usize, u64> = HashMap::new();
-
-    let relay = control.run(async {
-        loop {
-            let idle_deadline = pool.next_policy_idle_deadline();
-            tokio::select! {
-                biased;
-                () = crate::connection_policy::sleep_until_optional(idle_deadline) => {
-                    pool.evict_idle_by_policy().await;
-                    if pool.is_session_idle_expired() {
-                        break;
-                    }
-                }
-                pkt = reply_rx.recv() => {
-                    let Some(reply) = pkt else { break };
-                    let Host::Ip(ip) = reply.source.host() else { continue };
-                    let src = SocketAddr::new(ip.to_canonical(), reply.source.port());
-                    let packet_wire = encode_packet_addr(src, &reply.payload);
-                    cw.write_packet(&packet_wire).await
-                        .map_err(|error| datagram::write_failure(&error))?;
-                    *down_totals.entry(reply.outbound_index).or_insert(0) += reply.payload.len() as u64;
-                }
-                rec = cr.read_packet() => {
-                    let Some(chunk) = rec.map_err(|error| datagram::read_failure(&error))? else {
-                        break;
-                    };
-                    let Ok((target_addr, payload)) = decode_packet_addr(&chunk) else {
-                        break;
-                    };
-                    if target_addr.port() == 0 {
-                        continue;
-                    }
-                    let route_dst = weneed_routing_core::Destination::new(
-                        Network::Udp,
-                        Host::Ip(target_addr.ip().to_canonical()),
-                        target_addr.port(),
-                    );
-                    let plen = payload.len() as u64;
-                    if let Ok(outcome) = pool.send_to(route_dst, payload.to_vec()).await
-                        && !outcome.blocked
-                    {
-                        *up_totals.entry(outcome.outbound_index).or_insert(0) += plen;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }).await;
-
-    session_cancel.cancel();
-    pool.close().await;
-
-    let mut all_outbounds: HashSet<usize> = up_totals.keys().copied().collect();
-    all_outbounds.extend(down_totals.keys().copied());
-    for idx in all_outbounds {
-        let up = up_totals.get(&idx).copied().unwrap_or(0);
-        let down = down_totals.get(&idx).copied().unwrap_or(0);
-        let outbound_tag = services.outbound_tags.get(idx).map(Box::as_ref);
-        services.stats.record_bytes(
-            Some(&prepared.tag),
-            outbound_tag,
-            Some(&auth_user.account_id),
-            up,
-            down,
-        );
-    }
-    if control.finish(&mut cw, relay).await? {
-        Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
-    } else {
-        Ok(observe_cancel(report, ctx.observer, ctx.admitted_at))
-    }
-}
-
 /// Chunk-boundary-preserving server reader over decrypted `VMess` body chunks.
 struct VmessServerReadHalf<R> {
     inner: R,
@@ -1909,6 +1404,8 @@ struct VmessServerReadHalf<R> {
     front_offset: usize,
     raw_buf: Vec<u8>,
     eof: bool,
+    #[cfg(feature = "transport-ws")]
+    frame_order: Option<crate::ws_transport::WsDeadlineHandle>,
 }
 
 impl<R: AsyncRead + Unpin> VmessServerReadHalf<R> {
@@ -1920,12 +1417,14 @@ impl<R: AsyncRead + Unpin> VmessServerReadHalf<R> {
             front_offset: 0,
             raw_buf: vec![0u8; 8192],
             eof: false,
+            #[cfg(feature = "transport-ws")]
+            frame_order: None,
         }
     }
 
     /// A `VMess` terminal only ends the upload. Keep accepting late datagrams
     /// until the whole carrier actually closes or the association times out.
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     async fn read_datagram_or_close(&mut self, up_done: bool) -> io::Result<Option<Vec<u8>>> {
         if !up_done {
             return self.read_packet().await;
@@ -1939,7 +1438,7 @@ impl<R: AsyncRead + Unpin> VmessServerReadHalf<R> {
         Ok(None)
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     async fn read_packet(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
             if let Some(mut front) = self.chunks.pop_front() {
@@ -1998,6 +1497,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for VmessServerReadHalf<R> {
                 return Poll::Ready(Ok(()));
             }
             if this.eof || this.decoder.is_terminated() {
+                #[cfg(feature = "transport-ws")]
+                if this.decoder.is_terminated() && let Some(order) = this.frame_order.take() {
+                    order.received_terminal();
+                }
                 return Poll::Ready(Ok(()));
             }
             let mut rb = ReadBuf::new(&mut this.raw_buf);
@@ -2045,16 +1548,16 @@ mod vmess_inbound_edge_tests {
                 tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
             let _cli = cli_res.unwrap();
             let (srv_tcp, _) = acc_res.unwrap();
-            let tcp_io = crate::listener_socket::InboundStreamIo::Tcp(srv_tcp);
+            let tcp_io = weneed_platform_net::listener_socket::InboundStreamIo::Tcp(srv_tcp);
             assert!(
-                matches!(tcp_io, crate::listener_socket::InboundStreamIo::Tcp(_)),
+                matches!(tcp_io, weneed_platform_net::listener_socket::InboundStreamIo::Tcp(_)),
                 "bare TCP socket must keep raw_tcp_plain = true"
             );
 
             let (d1, _d2) = tokio::io::duplex(64);
-            let non_tcp_io = crate::listener_socket::InboundStreamIo::Duplex(d1);
+            let non_tcp_io = weneed_platform_net::listener_socket::InboundStreamIo::Duplex(d1);
             assert!(
-                !matches!(non_tcp_io, crate::listener_socket::InboundStreamIo::Tcp(_)),
+                !matches!(non_tcp_io, weneed_platform_net::listener_socket::InboundStreamIo::Tcp(_)),
                 "non-TCP / unixPath / duplex socket must have raw_tcp_plain = false (no bare-TCP drain)"
             );
         });

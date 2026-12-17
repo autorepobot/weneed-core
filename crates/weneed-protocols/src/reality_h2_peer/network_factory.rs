@@ -9,7 +9,7 @@ use std::time::Duration;
 use weneed_config_adapter::RealityTargetPlan;
 use weneed_routing_core::{AddressSelector, Dialer, FirstAddress, Resolver};
 
-use crate::config_driven_dns::{
+use weneed_dns::config_driven_dns::{
     ConfiguredDnsResolver, ConfiguredNetworkOwner, ConfiguredNetworkSpawnError,
     ConfiguredRealityTargetError, ConfiguredTcpDialer, PreparedDnsPlan,
     configured_network_cancellation_bound, spawn_configured_network,
@@ -350,6 +350,7 @@ impl ConfigDrivenNetworkFactory for ConfigDrivenDnsNetworkFactory {
                 | ConfiguredNetworkSpawnError::StartupChannelClosed
                 | ConfiguredNetworkSpawnError::DohTlsProfile
                 | ConfiguredNetworkSpawnError::RemoteDispatcherUnavailable
+                | ConfiguredNetworkSpawnError::DetourUnavailable
                 | ConfiguredNetworkSpawnError::StateDirectory
                 | ConfiguredNetworkSpawnError::StateLock
                 | ConfiguredNetworkSpawnError::StateBusy

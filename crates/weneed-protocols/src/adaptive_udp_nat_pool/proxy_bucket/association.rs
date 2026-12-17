@@ -1,0 +1,216 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! An established association owns its writer until protocol termination.
+//! Any in-flight packet may be interrupted, including a blocked reply enqueue.
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+use weneed_config_adapter::NativeTunUdpNatPolicy;
+use weneed_reality_server_flight::CancellationToken;
+use weneed_routing_core::{Destination, Host};
+
+use super::{
+    AdaptiveUdpReply, LogicalDestKey, PoolCounters, ProxyAssocDatagram, ProxyReplyReverseTable,
+};
+use crate::connection_policy::PolicyRateLimiter;
+use crate::udp_hooks::{
+    ProtocolMultiTargetUdpReader, ProtocolMultiTargetUdpWriter, UdpDispatchError, UdpReader,
+    UdpWriter,
+};
+
+pub(super) const CLOSE_LIMIT: Duration = Duration::from_secs(5);
+
+pub(super) struct ReplyPath {
+    pub outbound_index: usize,
+    pub max_payload: usize,
+    pub replies: mpsc::Sender<AdaptiveUdpReply>,
+    pub counters: Arc<PoolCounters>,
+    pub last_active: Arc<AtomicU64>,
+    pub bucket_active: Option<Arc<AtomicU64>>,
+    pub rate_limiter: Option<Arc<PolicyRateLimiter>>,
+    pub created_at: Instant,
+}
+
+pub(super) enum FixedInput {
+    Routed {
+        target: LogicalDestKey,
+        packets: mpsc::Receiver<ProxyAssocDatagram>,
+    },
+    Fallback(mpsc::Receiver<Vec<u8>>),
+}
+
+impl FixedInput {
+    async fn next(&mut self, counters: &PoolCounters) -> Option<Vec<u8>> {
+        match self {
+            Self::Routed { target, packets } => loop {
+                let packet = packets.recv().await?;
+                if LogicalDestKey::from_destination(&packet.effective_dest) == *target {
+                    return Some(packet.payload);
+                }
+                // The dispatcher returned a fixed writer for a shared request.
+                counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
+            },
+            Self::Fallback(packets) => packets.recv().await,
+        }
+    }
+}
+
+pub(super) struct AddressedInput {
+    pub first: ProxyAssocDatagram,
+    pub packets: mpsc::Receiver<ProxyAssocDatagram>,
+    pub filtering: NativeTunUdpNatPolicy,
+    pub domain_only: bool,
+}
+
+impl ReplyPath {
+    async fn deliver(&self, origin: Option<(Destination, bool)>, payload: Vec<u8>) -> bool {
+        let Some((source, mapped)) = origin else {
+            self.counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
+            return true;
+        };
+        if payload.len() > self.max_payload
+            || self
+                .rate_limiter
+                .as_ref()
+                .is_some_and(|limiter| limiter.try_consume_udp_download(payload.len()).is_err())
+        {
+            self.counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        let counter = if mapped {
+            &self.counters.mapped_replies
+        } else {
+            &self.counters.unmapped_replies
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        let ns = super::super::duration_ns(self.created_at.elapsed());
+        if let Some(active) = &self.bucket_active {
+            active.store(ns, Ordering::Release);
+        }
+        self.last_active.store(ns, Ordering::Release);
+        self.replies
+            .send(AdaptiveUdpReply {
+                source,
+                payload,
+                outbound_index: self.outbound_index,
+            })
+            .await
+            .is_ok()
+    }
+
+    pub(super) async fn finish(&self, close: impl Future<Output = Result<(), UdpDispatchError>>) {
+        match tokio::time::timeout(CLOSE_LIMIT, close).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.counters
+                    .proxy_close_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.counters
+                    .proxy_close_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) async fn fixed(
+        self,
+        cancel: &CancellationToken,
+        mut input: FixedInput,
+        first: Vec<u8>,
+        source: Destination,
+        mut reader: UdpReader,
+        mut writer: UdpWriter,
+    ) {
+        let relay = async {
+            if writer.send(&first).await.is_err() {
+                return;
+            }
+            loop {
+                tokio::task::consume_budget().await;
+                tokio::select! {
+                    packet = input.next(&self.counters) => {
+                        let Some(data) = packet else { break };
+                        if writer.send(&data).await.is_err() { break; }
+                    }
+                    packet = reader.recv() => {
+                        let Ok(data) = packet else { break };
+                        if !self.deliver(Some((source.clone(), true)), data).await { break; }
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {}
+            () = relay => {}
+        }
+        self.finish(writer.close()).await;
+    }
+
+    pub(super) async fn addressed(
+        self,
+        cancel: &CancellationToken,
+        mut input: AddressedInput,
+        mut reader: Box<dyn ProtocolMultiTargetUdpReader>,
+        mut writer: Box<dyn ProtocolMultiTargetUdpWriter>,
+    ) {
+        let relay = async {
+            let mut table = ProxyReplyReverseTable::default();
+            let mut next = Some(input.first);
+            loop {
+                tokio::task::consume_budget().await;
+                if let Some(data) = next.take() {
+                    table.record_outbound(
+                        &data.original_dest,
+                        &data.effective_dest,
+                        data.disable_domain_unmapping,
+                    );
+                    if writer
+                        .send_to(&data.effective_dest, &data.payload)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                tokio::select! {
+                    packet = input.packets.recv() => {
+                        let Some(data) = packet else { break };
+                        next = Some(data);
+                    }
+                    packet = reader.recv_with_addr() => {
+                        let Ok((address, data)) = packet else { break };
+                        let reply = table.resolve_reply(&address, input.filtering, input.domain_only);
+                        if !self.deliver(reply, data).await { break; }
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {}
+            () = relay => {}
+        }
+        self.finish(writer.close()).await;
+    }
+}
+
+pub(super) fn fixed_source(first: &ProxyAssocDatagram) -> Destination {
+    if first.disable_domain_unmapping
+        && matches!(first.original_dest.host(), Host::Domain(_))
+        && matches!(first.effective_dest.host(), Host::Ip(_))
+    {
+        first.effective_dest.clone()
+    } else {
+        first.original_dest.clone()
+    }
+}

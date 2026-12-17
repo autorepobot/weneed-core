@@ -4,10 +4,8 @@
 //! Narrow runtime orchestration seams decoupling `weneed-tun-platform` from `weneed-runtime`
 //! and `weneed-api`.
 //!
-//! All 6-platform TUN adapters, the TUN packet engine (`tun_core`), the TUN bounded UDP session
-//! owner (`tun_udp`), the TUN client Adaptive Full-Cone engine (`tun_udp_adaptive`), and
-//! transparent Redirect/TPROXY inbounds live inside `weneed-tun-platform` and communicate with
-//! `weneed-runtime` exclusively through these object-safe traits.
+//! Device adapters, the packet engine and bounded UDP sessions use these
+//! object-safe traits to call the host without depending on its runtime.
 
 use std::fmt;
 use std::io;
@@ -35,7 +33,7 @@ use weneed_protocols::native_socks_transport::NativeFuture;
 use weneed_protocols::policy_types::CoreHostPolicy;
 use weneed_tls_certs::live_reload::LiveReloadRegistry;
 #[cfg(feature = "tun-tcp")]
-use weneed_xhttp::socks_types::TcpDispatcherReport;
+use weneed_stream_transport::socks_types::TcpDispatcherReport;
 
 #[cfg(feature = "tun-tcp")]
 use crate::tun_core::{
@@ -190,6 +188,7 @@ pub trait SystemTunCoreHost<M, E>: Send + Sync + 'static {
     reason = "independent auxiliary shutdown observations are separate audit receipts"
 )]
 pub struct TunAuxiliaryShutdownReport {
+    pub background_clean: bool,
     pub cohosted_clean: bool,
     pub dns_ingress_clean: bool,
     pub configured_dns: Option<ConfiguredNetworkReport>,
@@ -203,8 +202,8 @@ pub struct TunAuxiliaryShutdownReport {
     pub grpc: Option<weneed_protocols::grpc_client::GrpcClientSnapshot>,
     #[cfg(feature = "transport-mkcp")]
     pub mkcp: Option<weneed_protocols::mkcp::MkcpClientSnapshot>,
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    pub quic: Option<weneed_protocols::vless_quic::QuicTransportSnapshot>,
+    #[cfg(feature = "quic")]
+    pub quic: Option<weneed_protocols::QuicTransportSnapshot>,
     #[cfg(feature = "transport-anytls")]
     pub anytls_pool: Vec<weneed_protocols::anytls_client::AnyTlsPoolSnapshot>,
     #[cfg(feature = "transport-xhttp")]

@@ -25,22 +25,31 @@ use crate::raw_tls_config::{PreparedServerTls, RawTlsConfigError};
 use crate::tls_client_auth::ClientCertificateAdmission;
 
 mod bridge;
+mod events;
+mod generation;
 mod grpc_wire;
 mod handlers;
 mod http_wire;
 mod listener_io;
 mod outbounds;
+mod rule_sets;
+mod selection;
 mod server;
 pub mod ui_bundle;
 mod ws_wire;
 
 pub use bridge::{
     ApiBackendHandles, ApiClashConfigSummary, ApiClashLeafProxy, ApiControlBridge,
-    ApiReloadCallback, ApiReloadFailure, ApiReloadInvoke, ApiReloadOutcome, ApiRuleSetEntry,
-    ReloadPrepareGuard, RuntimeGenerationState, RuntimeMutationError, api_rule_set_entries,
+    ApiReloadCallback, ApiReloadFailure, ApiReloadFuture, ApiReloadInvoke, ApiReloadOutcome,
+    ReloadPrepareGuard,
     current_or_new_event_bus, enter_reload_prepare_scope,
 };
+pub use generation::{ReloadReservation, RuntimeGenerationState, RuntimeMutationError};
 pub use outbounds::ApiOutboundCatalog;
+pub use rule_sets::{
+    ApiRuleSetControl, ApiRuleSetEntry, RuleSetCheck, RuleSetConsumerStatus, RuleSetRefreshError,
+    RuleSetRefreshFuture, RuleSetStatus,
+};
 pub use server::{
     ApiHandoffGuard, ApiHandoffHandle, ApiHandoffSet, ApiPhysicalListener,
     ApiServerOwner, PreparedApiServer, enter_api_handoff,
@@ -53,6 +62,9 @@ pub use ui_bundle::{ApiUiNetworkContext, UiBundleManager};
 pub(super) const WS_TICKET_TTL_SECS: u64 = 30;
 const WS_TICKET_MAX_PENDING: usize = 256;
 const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+// Permit the already authenticated reload response after releasing the
+// listening FD. New requests do not inherit this retirement allowance.
+const API_RELOAD_REPLY_TIMEOUT: Duration = Duration::from_secs(65);
 const MAX_API_CONNS_PER_LISTENER: usize = 256;
 
 
@@ -246,7 +258,10 @@ impl ConnSessionMeta {
     }
 
     pub(super) fn still_authorized(&self, state: &ApiEndpointState) -> bool {
-        if state.acl_revoked || self.conn_auth_gen != state.auth_gen {
+        if state.acl_revoked
+            || state.auth_revoke.is_cancelled()
+            || self.conn_auth_gen != state.auth_gen
+        {
             return false;
         }
         if let Some(handle) = &state.server_client_auth_gen_handle

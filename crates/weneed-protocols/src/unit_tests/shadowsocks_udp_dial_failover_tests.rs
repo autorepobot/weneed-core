@@ -1,12 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use super::*;
 use std::future::Future;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::{PhysicalServer, RawEndpoint};
+use crate::{PlatformNetwork, PlatformNetworkError};
+use crate::dial_detour_hooks::PlatformNetworkDetourExt as _;
+use weneed_reality_server_flight::CancellationToken;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use weneed_config_adapter::{AddressPlan, OutboundProtocolPlan, parse_native_config_json};
@@ -15,15 +19,15 @@ use weneed_platform_net::{
     PlatformSocketDescriptor, PlatformSocketKind, PlatformSocketPolicy, PlatformSocketRef,
 };
 use weneed_routing_core::{
-    DomainName, FirstAddress, Network, ResolveError, ResolveQuery, Resolver,
+    Destination, DomainName, FirstAddress, Host, Network, ResolveError, ResolveQuery, Resolver,
 };
 
-use crate::dial_detour::{DetourBackend, DetourHub};
+use crate::dial_detour_hooks::{DetourBackend, DetourHub};
 use crate::server_resolution::{ServerEndpointResolver, ServerResolutionBackend};
 use crate::shadowsocks_udp::{
     ServerUdpDecodeOutcome, decode_server_udp_packet, encode_server_udp_reply,
 };
-use crate::tun_udp_outbound::{TunUdpConnection, TunUdpOpen};
+use crate::udp_hooks::{UdpConnection, UdpOpen};
 use crate::vless_raw_native::types::{RawEndpointPrepareContext, WsDomainResolutionMode};
 use crate::vless_raw_state::RawCounters;
 
@@ -259,7 +263,7 @@ async fn shadowsocks_native_udp_direct_stops_on_hard_policy_denial() {
         .expect("hard policy Denied must fail without advancing");
     assert_eq!(
         err,
-        crate::tun_udp_outbound::TunUdpError::Platform(PlatformNetworkError::PolicyDenied {
+        crate::udp_hooks::UdpDispatchError::Platform(PlatformNetworkError::PolicyDenied {
             reason: PlatformPolicyError::Denied,
         })
     );
@@ -299,7 +303,7 @@ impl DetourBackend for RecordingDetourBackend {
         target: Destination,
         _deadline: Instant,
         _cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<TunUdpOpen, PlatformNetworkError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<UdpOpen, PlatformNetworkError>> + Send + 'a>> {
         Box::pin(async move {
             self.opened
                 .lock()
@@ -313,9 +317,9 @@ impl DetourBackend for RecordingDetourBackend {
                 });
             }
             let (tx, rx) = mpsc::channel(4);
-            Ok(TunUdpOpen {
+            Ok(UdpOpen {
                 outbound_index,
-                connection: Some(TunUdpConnection::from_channel(rx, tx)),
+                connection: Some(UdpConnection::from_channel(rx, tx)),
                 stream: None,
                 udp_timeout_secs_override: None,
             })
@@ -344,7 +348,7 @@ async fn shadowsocks_native_udp_detour_handles_domain_resolver_failover() {
         v6_1, v6_2, live_v4, v4_2,
     ])));
     let mut ep_resolved = prepare_ss_udp_endpoint(8388, platform1.clone(), Some(dns_backend.clone()));
-    ep_resolved.server = PhysicalServer::Endpoint(ServerEndpointResolver::new(
+    Arc::make_mut(&mut ep_resolved.dial).server = PhysicalServer::Endpoint(ServerEndpointResolver::new(
         AddressPlan::Domain("ss-detour.test".to_owned()),
         8388,
         None,
@@ -415,7 +419,7 @@ async fn shadowsocks_native_udp_detour_preserves_domain_passthrough_without_reso
         platform2.clone(),
         Some(ServerResolutionBackend::legacy(Arc::new(StaticResolver(vec![live_v4])))),
     );
-    ep_passthrough.server = PhysicalServer::Endpoint(ServerEndpointResolver::new(
+    Arc::make_mut(&mut ep_passthrough.dial).server = PhysicalServer::Endpoint(ServerEndpointResolver::new(
         AddressPlan::Domain("ss-passthrough.test".to_owned()),
         8388,
         None,

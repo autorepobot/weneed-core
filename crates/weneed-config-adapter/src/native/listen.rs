@@ -29,7 +29,45 @@ use super::{
     required_string, rules, take_object, wrong_type,
 };
 
-pub(super) fn listener_networks(stream: Option<&crate::StreamPlan>) -> &'static [Network] {
+/// Ordinary proxy listeners only. Transparent and reverse inbounds have
+/// dedicated binding rules and cannot supply TCP certificate listeners.
+pub(super) fn listener_networks(
+    protocol: &crate::InboundProtocolPlan,
+    stream: Option<&StreamPlan>,
+) -> &'static [Network] {
+    use crate::InboundProtocolPlan as Plan;
+
+    match protocol {
+        Plan::Hysteria2(_) | Plan::Tuic(_) => &[Network::Udp],
+        Plan::Redirect(_) | Plan::Tproxy(_) | Plan::VlessReverse(_) => &[],
+        Plan::Direct(d) => match (d.owns_tcp(), d.owns_udp()) {
+            (true, true) => &[Network::Tcp, Network::Udp],
+            (true, false) => &[Network::Tcp],
+            (false, true) => &[Network::Udp],
+            (false, false) => &[],
+        },
+        Plan::Shadowsocks(ss)
+            if stream.is_some_and(super::shadowsocks::bare_stream) && ss.udp_relay() =>
+        {
+            if ss.owns_tcp() {
+                &[Network::Tcp, Network::Udp]
+            } else {
+                &[Network::Udp]
+            }
+        }
+        Plan::HysteriaRealm(_)
+        | Plan::SniRouter(_)
+        | Plan::AnyTls(_)
+        | Plan::Http(_)
+        | Plan::Mixed(_)
+        | Plan::Socks(_) => &[Network::Tcp],
+        Plan::Vless(_) | Plan::Vmess(_) | Plan::Trojan(_) | Plan::Shadowsocks(_) => {
+            stream_networks(stream)
+        }
+    }
+}
+
+fn stream_networks(stream: Option<&StreamPlan>) -> &'static [Network] {
     let Some(stream) = stream else {
         return &[Network::Tcp];
     };

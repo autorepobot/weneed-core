@@ -13,7 +13,7 @@ use weneed_config_adapter::{
 };
 use weneed_reality_server_flight::CancellationToken;
 
-use crate::ntp_sync::NtpClock;
+use weneed_platform_net::ntp_clock::NtpClock;
 
 /// Result of attempting to admit a proxy connection / UDP session under `general.connectionPolicy`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1194,7 +1194,7 @@ pub enum QuicMigrationRejectReason {
 pub fn revalidate_quic_path_migration<F>(
     new_ip: IpAddr,
     acl: Option<&weneed_config_adapter::InboundAccessControl>,
-    session_permit: Option<&mut crate::connection_budget::InboundSessionPermit>,
+    session_permit: Option<&mut weneed_platform_net::connection_budget::InboundSessionPermit>,
     admitted_policy: Option<&AdmittedPolicySession>,
     auth_exempt_via_skip_auth_ips: bool,
     skips_auth_for_ip: F,
@@ -1227,7 +1227,7 @@ where
 #[must_use]
 pub fn default_quic_server_peer_allowed(
     acls: &[Option<Arc<weneed_config_adapter::InboundAccessControl>>],
-    per_ip: &crate::connection_budget::PerIpConnectionBudget,
+    per_ip: &weneed_platform_net::connection_budget::PerIpConnectionBudget,
     peer: std::net::SocketAddr,
 ) -> bool {
     let ip = peer.ip().to_canonical();
@@ -1272,7 +1272,7 @@ pub struct EffectiveStreamTimeouts {
     /// User-space forwarding buffer size in bytes (`bufferBytes: 0` -> 16 KiB).
     pub buffer_bytes: usize,
     /// Optional active connection live byte counters for live API/Clash telemetry.
-    pub live_counters: Option<crate::stats_runtime::ActiveConnectionCounters>,
+    pub live_counters: Option<crate::stats_hooks::ActiveConnectionCounters>,
 }
 
 impl PartialEq for EffectiveStreamTimeouts {
@@ -1324,7 +1324,7 @@ impl EffectiveStreamTimeouts {
     #[must_use]
     pub fn with_live_counters(
         mut self,
-        live_counters: Option<crate::stats_runtime::ActiveConnectionCounters>,
+        live_counters: Option<crate::stats_hooks::ActiveConnectionCounters>,
     ) -> Self {
         if live_counters.is_some() {
             self.live_counters = live_counters;
@@ -1762,7 +1762,7 @@ mod tests {
         .unwrap();
         let acl1 = cfg.inbounds()[0].access_control().cloned().unwrap();
         let acl2 = cfg.inbounds()[1].access_control().cloned().unwrap();
-        let per_ip = crate::connection_budget::PerIpConnectionBudget::new(1);
+        let per_ip = weneed_platform_net::connection_budget::PerIpConnectionBudget::new(1);
 
         let p_10: std::net::SocketAddr = "10.1.2.3:40000".parse().unwrap();
         let p_192: std::net::SocketAddr = "192.168.1.9:40000".parse().unwrap();

@@ -367,36 +367,6 @@ pub(in crate::api_runtime) fn render_weneed_mode(state: &ApiEndpointState) -> St
     s
 }
 
-pub(super) fn render_weneed_rulesets_array(state: &ApiEndpointState) -> String {
-    let handles = state.bridge.handles();
-    let mut s = String::from("[");
-    for (i, item) in handles.rule_sets.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str("{\"tag\":");
-        push_json_str(&mut s, &item.tag);
-        s.push_str(",\"source\":");
-        push_json_str(&mut s, item.source);
-        let version = item.live.as_ref().map_or(1, |l| l.version());
-        let _ = write!(
-            s,
-            ",\"loaded\":{},\"version\":{version},\"autoReload\":{}}}",
-            version > 0,
-            item.auto_reload
-        );
-    }
-    s.push(']');
-    s
-}
-
-pub(in crate::api_runtime) fn render_weneed_rulesets(state: &ApiEndpointState) -> String {
-    let mut s = String::from("{\"ruleSets\":");
-    s.push_str(&render_weneed_rulesets_array(state));
-    s.push('}');
-    s
-}
-
 pub(in crate::api_runtime) fn render_clash_configs(state: &ApiEndpointState) -> String {
     let handles = state.bridge.handles();
     let snap = handles
@@ -770,12 +740,9 @@ fn append_prom_dns_and_rulesets(out: &mut String, handles: &crate::api_runtime::
         );
     }
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
     let mut updated_sets: Vec<(&str, u64)> = Vec::new();
     for rs in &handles.rule_sets {
-        if let Some(ts) = rs.refresh_updated_unix_secs(now_secs) {
+        if let Some(ts) = rs.snapshot().last_updated {
             updated_sets.push((rs.tag.as_ref(), ts));
         }
     }

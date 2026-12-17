@@ -21,8 +21,8 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::Network;
 
 use crate::shadowsocks_crypto::AesEcbBlockCipher;
-use crate::tls_client_auth::ClientCertificateAdmission;
-use crate::tun_dns::{TunDns, has_doq_keepalive};
+use weneed_tls_certs::tls_client_auth::ClientCertificateAdmission;
+use weneed_dns::tun_dns::{TunDns, has_doq_keepalive};
 use crate::{RawTlsConfigError, SocksListenerPolicy};
 
 const FIN_GRACE: Duration = Duration::from_secs(2);
@@ -483,7 +483,7 @@ impl QuicEchHelloCache {
 
 pub(crate) fn server_config_has_ech(cfg: &Arc<rustls::ServerConfig>) -> bool {
     cfg.ech_config.is_some()
-        || crate::raw_tls_config::lookup_server_config_extras(cfg)
+        || weneed_tls_certs::raw_tls_config::lookup_server_config_extras(cfg)
             .is_some_and(|e| e.watched_ech.is_some() || e.inline_ech.is_some())
 }
 
@@ -589,11 +589,11 @@ struct Limits {
     query_timeout: Duration,
     max_streams: usize,
     max_pending_handshakes: usize,
-    tls: crate::raw_tls_config::PreparedServerTls,
+    tls: weneed_tls_certs::raw_tls_config::PreparedServerTls,
     base_transport: Arc<quinn::TransportConfig>,
     acl: Option<Arc<InboundAccessControl>>,
-    resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    listener_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
     memory_cost: u64,
     ech_cache: Option<Arc<QuicEchHelloCache>>,
 }
@@ -602,7 +602,7 @@ impl Limits {
     fn client_admission(
         &self,
         connection: &Connection,
-    ) -> Result<ClientCertificateAdmission, crate::tls_client_auth::ClientCertRejected> {
+    ) -> Result<ClientCertificateAdmission, weneed_tls_certs::tls_client_auth::ClientCertRejected> {
         if self.tls.client_auth.is_none() {
             return Ok(ClientCertificateAdmission::default());
         }
@@ -610,7 +610,7 @@ impl Limits {
             .peer_identity()
             .map(|peer| {
                 peer.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
-                    .map_err(|_| crate::tls_client_auth::ClientCertRejected)
+                    .map_err(|_| weneed_tls_certs::tls_client_auth::ClientCertRejected)
             })
             .transpose()?;
         self.tls
@@ -664,7 +664,7 @@ impl QuicDnsConfig {
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
         handshake_timeout_override: Option<Duration>,
     ) -> Result<Self, RawTlsConfigError> {
-        let resource_budgets = crate::connection_budget::current_resource_budgets();
+        let resource_budgets = weneed_platform_net::connection_budget::current_resource_budgets();
         let listener_budget = resource_budgets
             .as_ref()
             .map(|budgets| budgets.new_inbound_listener_budget());
@@ -695,10 +695,10 @@ impl QuicDnsConfig {
         application: QuicDnsApplication,
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
         handshake_timeout_override: Option<Duration>,
-        resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-        listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+        resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+        listener_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
     ) -> Result<Self, RawTlsConfigError> {
-        let rustls = crate::raw_tls_config::prepared_server_with_admission(tls)?;
+        let rustls = weneed_tls_certs::raw_tls_config::prepared_server_with_admission(tls)?;
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(rustls.current_config())
             .map_err(|_| RawTlsConfigError::TlsConfiguration)?;
         let max_streams = policy.max_active_sessions().min(64);
@@ -717,12 +717,8 @@ impl QuicDnsConfig {
             ))
             // A single slot lets the service classify a received illegal stream
             // with the DoQ application error.
-            .max_concurrent_uni_streams(quinn::VarInt::from_u32(if doq { 1 } else { 32 }))
-            .stream_receive_window(crate::vless_quic::clamp_quic_varint(resolved.init_stream))
-            .max_stream_receive_window(crate::vless_quic::clamp_quic_varint(resolved.max_stream))
-            .receive_window(crate::vless_quic::clamp_quic_varint(resolved.init_conn))
-            .max_receive_window(crate::vless_quic::clamp_quic_varint(resolved.max_conn))
-            .send_window(resolved.send)
+            .max_concurrent_uni_streams(quinn::VarInt::from_u32(if doq { 1 } else { 32 }));
+        weneed_quic_transport::apply_windows(&mut transport, resolved)
             .datagram_receive_buffer_size(None)
             .datagram_send_buffer_size(0)
             .enable_segmentation_offload(quic.gso);
@@ -826,10 +822,10 @@ impl QuicDnsConfig {
             memory_cost: self.limits.memory_cost,
             ech_cache: ech_cache.clone(),
         });
-        let drivers = crate::vless_quic::ListenerDrivers::new();
+        let drivers = weneed_quic_transport::runtime::ListenerDrivers::new();
         let endpoint = if let Some(cache) = ech_cache {
             let tracked = quinn::Runtime::wrap_udp_socket(&*drivers.runtime(), socket)?;
-            let base_sock = crate::vless_quic::socket::wrap_abstract_udp_socket(tracked, self.quic);
+            let base_sock = crate::quic_socket::wrap_abstract_udp_socket(tracked, self.quic);
             let peek_sock = QuicEchPeekUdpSocket::wrap(base_sock, cache);
             quinn::Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),
@@ -839,7 +835,7 @@ impl QuicDnsConfig {
             )?
         } else if !self.quic.gso || !self.quic.ecn {
             let tracked = quinn::Runtime::wrap_udp_socket(&*drivers.runtime(), socket)?;
-            let wrapped = crate::vless_quic::socket::wrap_abstract_udp_socket(tracked, self.quic);
+            let wrapped = crate::quic_socket::wrap_abstract_udp_socket(tracked, self.quic);
             quinn::Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),
                 Some(server),
@@ -866,7 +862,7 @@ impl QuicDnsConfig {
 
 pub struct QuicDnsListener {
     endpoint: quinn::Endpoint,
-    drivers: crate::vless_quic::ListenerDrivers,
+    drivers: weneed_quic_transport::runtime::ListenerDrivers,
     shutdown_timeout: Duration,
     limits: Arc<Limits>,
     application: QuicDnsApplication,
@@ -956,9 +952,9 @@ fn build_per_conn_quic_dns_config(
     let peer_ip = remote_address.ip().to_canonical();
     let local_ip = arrived.local_ip().map(|ip| ip.to_canonical());
     let base_tls = limits.tls.current_config();
-    let active_tls = crate::raw_tls_config::refresh_server_config_ech_for_hello(&base_tls, raw_hello);
+    let active_tls = weneed_tls_certs::raw_tls_config::refresh_server_config_ech_for_hello(&base_tls, raw_hello);
     let mut per_conn_tls = (*active_tls).clone();
-    per_conn_tls.cert_resolver = Arc::new(crate::raw_tls_config::ScopedAddrCertResolver {
+    per_conn_tls.cert_resolver = Arc::new(weneed_tls_certs::raw_tls_config::ScopedAddrCertResolver {
         inner: Arc::clone(&active_tls.cert_resolver),
         peer_ip: Some(peer_ip),
         local_ip,
@@ -1096,15 +1092,15 @@ struct Doh3ServeContext {
 #[cfg(feature = "transport-xhttp-h3")]
 enum Doh3RecvOutcome<R> {
     Request(R),
-    MtlsInvalidated(crate::tls_client_auth::ClientAuthStatus),
+    MtlsInvalidated(weneed_tls_certs::tls_client_auth::ClientAuthStatus),
     Stop,
 }
 
 #[cfg(feature = "transport-xhttp-h3")]
 struct AdmittedH3Parent {
     parent: weneed_h3_transport::server::H3ServerConnection,
-    _memory_guard: Option<crate::quic_shared::QuicMemoryGuard>,
-    session_permit: Option<crate::connection_budget::InboundSessionPermit>,
+    _memory_guard: Option<weneed_quic_transport::QuicMemoryGuard>,
+    session_permit: Option<weneed_platform_net::connection_budget::InboundSessionPermit>,
     certificate: ClientCertificateAdmission,
 }
 
@@ -1239,7 +1235,7 @@ async fn wait_for_h3_stream_slot<F>(
     mut mtls: H3MtlsWaitState<'_, F>,
 ) -> bool
 where
-    F: std::future::Future<Output = crate::tls_client_auth::ClientAuthStatus>,
+    F: std::future::Future<Output = weneed_tls_certs::tls_client_auth::ClientAuthStatus>,
 {
     tokio::select! {
         biased;
@@ -1249,7 +1245,7 @@ where
             *mtls.draining = true;
             let revoked = matches!(
                 mtls_status,
-                crate::tls_client_auth::ClientAuthStatus::GenerationRotated {
+                weneed_tls_certs::tls_client_auth::ClientAuthStatus::GenerationRotated {
                     still_verified: false
                 }
             );
@@ -1270,7 +1266,7 @@ async fn recv_next_h3_outcome<F>(
     Result<weneed_h3_transport::server::H3Request, weneed_h3_transport::error::H3Error>,
 >
 where
-    F: std::future::Future<Output = crate::tls_client_auth::ClientAuthStatus>,
+    F: std::future::Future<Output = weneed_tls_certs::tls_client_auth::ClientAuthStatus>,
 {
     let receive = parent.recv_request(counts);
     tokio::pin!(receive);
@@ -1304,7 +1300,7 @@ fn spawn_h3_request_task(
         service: ctx.service.clone(),
         plan: Arc::clone(&ctx.plan),
         peer,
-        provenance: crate::proxy_protocol::ClientProvenance::Direct(peer),
+        provenance: weneed_stream_transport::proxy_protocol::ClientProvenance::Direct(peer),
         port: ctx.port,
         network: Network::Udp,
         request_timeout: ctx.limits.query_timeout,
@@ -1321,7 +1317,7 @@ fn spawn_h3_request_task(
 #[cfg(feature = "transport-xhttp-h3")]
 async fn begin_h3_mtls_status_drain(
     parent: &mut weneed_h3_transport::server::H3ServerConnection,
-    mtls_status: crate::tls_client_auth::ClientAuthStatus,
+    mtls_status: weneed_tls_certs::tls_client_auth::ClientAuthStatus,
     streams_empty: bool,
     mtls_draining: &mut bool,
     mtls_drain_timer: std::pin::Pin<&mut tokio::time::Sleep>,
@@ -1330,7 +1326,7 @@ async fn begin_h3_mtls_status_drain(
     *mtls_draining = true;
     let revoked = matches!(
         mtls_status,
-        crate::tls_client_auth::ClientAuthStatus::GenerationRotated {
+        weneed_tls_certs::tls_client_auth::ClientAuthStatus::GenerationRotated {
             still_verified: false
         }
     );
@@ -1340,11 +1336,11 @@ async fn begin_h3_mtls_status_drain(
 #[cfg(feature = "transport-xhttp-h3")]
 async fn wait_h3_mtls_invalidation(
     certificate: ClientCertificateAdmission,
-) -> crate::tls_client_auth::ClientAuthStatus {
+) -> weneed_tls_certs::tls_client_auth::ClientAuthStatus {
     if certificate.needs_monitoring() {
         certificate.wait_invalidated().await
     } else {
-        std::future::pending::<crate::tls_client_auth::ClientAuthStatus>().await
+        std::future::pending::<weneed_tls_certs::tls_client_auth::ClientAuthStatus>().await
     }
 }
 
@@ -1372,7 +1368,7 @@ async fn serve_h3(
     let mtls_monitoring = certificate.needs_monitoring();
     let mut mtls_draining = false;
     let mtls_drain_cap =
-        crate::tls_client_auth::mtls_drain_timeout(Some(ctx.limits.query_timeout));
+        weneed_tls_certs::tls_client_auth::mtls_drain_timeout(Some(ctx.limits.query_timeout));
     let mtls_drain_timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(mtls_drain_timer);
     let mtls_wait = wait_h3_mtls_invalidation(certificate.clone());
@@ -1464,8 +1460,8 @@ struct DoqConnection {
     limits: Arc<Limits>,
     dangling: AtomicUsize,
     certificate: ClientCertificateAdmission,
-    _memory_guard: Option<crate::quic_shared::QuicMemoryGuard>,
-    session_permit: Mutex<Option<crate::connection_budget::InboundSessionPermit>>,
+    _memory_guard: Option<weneed_quic_transport::QuicMemoryGuard>,
+    session_permit: Mutex<Option<weneed_platform_net::connection_budget::InboundSessionPermit>>,
 }
 
 impl DoqConnection {
@@ -1546,12 +1542,12 @@ impl DoqConnection {
             ),
             self.local_port,
         );
-        if let Some(qname) = crate::config_driven_dns::loop_guard::extract_dns_wire_qname(request)
-            && crate::config_driven_dns::loop_guard::any_active_inbound_loop(
+        if let Some(qname) = weneed_dns::config_driven_dns::loop_guard::extract_dns_wire_qname(request)
+            && weneed_dns::config_driven_dns::loop_guard::any_active_inbound_loop(
                 &qname, true, peer, target_dst,
             )
             && let Some(servfail) =
-                crate::config_driven_dns::loop_guard::build_dns_servfail_reply(request)
+                weneed_dns::config_driven_dns::loop_guard::build_dns_servfail_reply(request)
             && let Ok(length) = u16::try_from(servfail.len())
         {
             let mut frame = Vec::with_capacity(servfail.len() + 2);
@@ -1898,14 +1894,14 @@ mod quic_dns_edge_tests {
             Arc::new(crate::AllowAllSocketPolicy),
             crate::PlatformNetworkCoverage::all(),
         );
-        let dns_plan = crate::config_driven_dns::prepare_dns_plan(parsed.dns()).unwrap();
+        let dns_plan = weneed_dns::config_driven_dns::prepare_dns_plan(parsed.dns()).unwrap();
         let dns_parts =
-            crate::config_driven_dns::spawn_configured_network_with_platform(&dns_plan, platform.clone())
+            weneed_dns::config_driven_dns::spawn_configured_network_with_platform(&dns_plan, platform.clone())
                 .unwrap();
         let dns_svc = TunDns::new(
             dns_parts.resolver,
             platform.network_authority().clone(),
-            crate::tun_dns::TunDnsConfig::default(),
+            weneed_dns::tun_dns::TunDnsConfig::default(),
         )
         .unwrap();
         let stop = CancellationToken::new();
@@ -2013,7 +2009,7 @@ mod quic_dns_edge_tests {
             panic!("expected TLS plan");
         };
         let prepared =
-            crate::raw_tls_config::prepared_server_with_admission(srv_tls_plan.raw_server().unwrap())
+            weneed_tls_certs::raw_tls_config::prepared_server_with_admission(srv_tls_plan.raw_server().unwrap())
                 .unwrap();
 
         let quic_crypto =
@@ -2064,14 +2060,14 @@ mod quic_dns_edge_tests {
             Arc::new(crate::AllowAllSocketPolicy),
             crate::PlatformNetworkCoverage::all(),
         );
-        let dns_plan = crate::config_driven_dns::prepare_dns_plan(parsed.dns()).unwrap();
+        let dns_plan = weneed_dns::config_driven_dns::prepare_dns_plan(parsed.dns()).unwrap();
         let dns_parts =
-            crate::config_driven_dns::spawn_configured_network_with_platform(&dns_plan, platform.clone())
+            weneed_dns::config_driven_dns::spawn_configured_network_with_platform(&dns_plan, platform.clone())
                 .unwrap();
         let doq_dns_svc = TunDns::new(
             dns_parts.resolver,
             platform.network_authority().clone(),
-            crate::tun_dns::TunDnsConfig::default(),
+            weneed_dns::tun_dns::TunDnsConfig::default(),
         )
         .unwrap();
         let doq_task = tokio::spawn(
@@ -2168,10 +2164,10 @@ mod quic_dns_edge_tests {
         let sess = crate::SocksSessionPolicy::new(hs, Duration::from_secs(2), poll).unwrap();
         let lp = SocksListenerPolicy::new(8, 16, poll, Duration::from_secs(2), sess).unwrap();
 
-        let no_budgets = Arc::new(crate::connection_budget::CoreResourceBudgets::from_limits(
+        let no_budgets = Arc::new(weneed_platform_net::connection_budget::CoreResourceBudgets::from_limits(
             GeneralLimits::default(),
         ));
-        let tight_budgets = Arc::new(crate::connection_budget::CoreResourceBudgets::from_limits(
+        let tight_budgets = Arc::new(weneed_platform_net::connection_budget::CoreResourceBudgets::from_limits(
             GeneralLimits {
                 quic: GeneralQuicLimits {
                     max_memory_bytes: 0,
@@ -2182,7 +2178,7 @@ mod quic_dns_edge_tests {
                 ..GeneralLimits::default()
             },
         ));
-        let large_budgets = Arc::new(crate::connection_budget::CoreResourceBudgets::from_limits(
+        let large_budgets = Arc::new(weneed_platform_net::connection_budget::CoreResourceBudgets::from_limits(
             GeneralLimits {
                 quic: GeneralQuicLimits {
                     max_memory_bytes: 0,

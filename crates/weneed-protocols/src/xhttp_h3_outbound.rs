@@ -36,8 +36,8 @@ use weneed_xhttp::xhttp_packet_encode::{PreparedRequest, prepare_native_packet, 
 use weneed_xhttp::xhttp_h3_config::{
     H3_RESPONSE_BODY_DRAIN_CAP, H3ClientEndpointPlan, native_h3_transport_config,
 };
-use crate::xhttp_packet_pipeline::{Direction, PacketFlight, PacketFlights, PostPacing, PostStart};
-use crate::xhttp_packet_request::{
+use weneed_xhttp::xhttp_packet_pipeline::{Direction, PacketFlight, PacketFlights, PostPacing, PostStart};
+use weneed_xhttp::xhttp_packet_request::{
     NativePacketLayout, PacketHttpEndpoint, PacketHttpScheme, PacketRequestTemplate,
     SystemPacketRequestRandom, XhttpStreamRequestKind, XhttpStreamRequestTemplate,
 };
@@ -123,7 +123,7 @@ impl ClientPlan {
         client: &CoreVlessClientConfig,
         shared_roots: Option<&RootCertStore>,
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
-        role: Option<crate::ech_client::EchPairRole>,
+        role: Option<weneed_tls_certs::ech_client::EchPairRole>,
     ) -> Result<Self, VlessRawPrepareError> {
         Self::prepare_with_quic_limits_and_role(
             outbound,
@@ -148,7 +148,7 @@ impl ClientPlan {
         shared_roots: Option<&RootCertStore>,
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
         quic_limits: weneed_config_adapter::GeneralQuicLimits,
-        role: Option<crate::ech_client::EchPairRole>,
+        role: Option<weneed_tls_certs::ech_client::EchPairRole>,
     ) -> Result<Self, VlessRawPrepareError> {
         let invalid = VlessRawPrepareError::Configuration;
         let fallback_address = match outbound.protocol() {
@@ -226,23 +226,23 @@ impl ClientPlan {
         requests_per_flow: u32,
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
         quic_limits: weneed_config_adapter::GeneralQuicLimits,
-        role: Option<crate::ech_client::EchPairRole>,
+        role: Option<weneed_tls_certs::ech_client::EchPairRole>,
     ) -> Result<Client, VlessRawPrepareError> {
         let invalid = VlessRawPrepareError::Configuration;
         if let Some(raw) = tls.raw_client() {
-            crate::client_tls_verifier::effective_client_server_name(raw, None)
+            weneed_tls_certs::client_tls_verifier::effective_client_server_name(raw, None)
                 .map_err(VlessRawPrepareError::TlsConfiguration)?;
         } else {
             ServerName::try_from(name).map_err(|_| invalid("invalid XHTTP/H3 TLS server name"))?;
         }
         let (tls_config, tls_meta) = if let Some(raw) = tls.raw_client() {
             let prepared = if let Some(roots) = shared_roots {
-                crate::raw_tls_config::prepared_client_with_roots_meta(raw, roots)
+                weneed_tls_certs::raw_tls_config::prepared_client_with_roots_meta(raw, roots)
             } else {
-                crate::raw_tls_config::prepared_client_meta(raw)
+                weneed_tls_certs::raw_tls_config::prepared_client_meta(raw)
             }
             .map_err(VlessRawPrepareError::TlsConfiguration)?;
-            let meta = crate::raw_tls_config::ClientTlsSessionTemplate {
+            let meta = weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate {
                 tls_auth_gen: prepared.tls_auth_gen,
                 client_cert_gen: prepared.client_cert_gen,
                 client_cert_resolver: prepared.client_cert_resolver,
@@ -267,13 +267,13 @@ impl ClientPlan {
         }
         let transport = Arc::new(transport_cfg);
         let quic_ech = if let Some(raw) = tls.raw_client() {
-            crate::ech_client::PreparedClientEch::prepare_raw(raw, shared_roots, true, false)
+            weneed_tls_certs::ech_client::PreparedClientEch::prepare_raw(raw, shared_roots, true, false)
                 .map_err(VlessRawPrepareError::TlsConfiguration)?
                 .map(|e| match &role {
                     Some(r) => e.with_role(r.clone()),
                     None => e,
                 })
-                .or_else(|| role.clone().map(crate::ech_client::PreparedClientEch::gate_only))
+                .or_else(|| role.clone().map(weneed_tls_certs::ech_client::PreparedClientEch::gate_only))
                 .map(|e| {
                     crate::vless_quic::client::QuicEchConfig::h3(
                         e,
@@ -284,7 +284,7 @@ impl ClientPlan {
         } else {
             role.map(|r| {
                 crate::vless_quic::client::QuicEchConfig::h3(
-                    crate::ech_client::PreparedClientEch::gate_only(r),
+                    weneed_tls_certs::ech_client::PreparedClientEch::gate_only(r),
                     Arc::new(tls_config.clone()),
                     Arc::clone(&transport),
                 )
@@ -762,7 +762,7 @@ impl DownloadPlan {
         client: &CoreVlessClientConfig,
         shared_roots: Option<&RootCertStore>,
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
-        role: Option<crate::ech_client::EchPairRole>,
+        role: Option<weneed_tls_certs::ech_client::EchPairRole>,
     ) -> Result<Self, VlessRawPrepareError> {
         Self::prepare_with_quic_limits_and_role(
             leg,
@@ -785,7 +785,7 @@ impl DownloadPlan {
         shared_roots: Option<&RootCertStore>,
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
         quic_limits: weneed_config_adapter::GeneralQuicLimits,
-        role: Option<crate::ech_client::EchPairRole>,
+        role: Option<weneed_tls_certs::ech_client::EchPairRole>,
     ) -> Result<Self, VlessRawPrepareError> {
         let invalid = VlessRawPrepareError::Configuration;
         let StreamSecurityPlan::Tls(tls) = &leg.security else {

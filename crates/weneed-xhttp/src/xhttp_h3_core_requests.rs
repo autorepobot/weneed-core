@@ -50,9 +50,9 @@ pub struct CoreRequests {
     pub max_requests_per_connection: usize,
     pub header_limit: u64,
     pub establishment_timeout: Duration,
-    pub memory_budget: Option<(Arc<crate::quic_shared::QuicMemoryBudget>, u64)>,
-    pub resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    pub listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    pub memory_budget: Option<(Arc<weneed_quic_transport::QuicMemoryBudget>, u64)>,
+    pub resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    pub listener_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
 }
 
 impl CoreRequests {
@@ -125,7 +125,7 @@ impl CoreRequests {
             )
             .await;
         }
-        let base_ep = crate::proxy_protocol::InboundEndpointContext::direct_udp_or_detour(
+        let base_ep = weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_udp_or_detour(
             self.local_addr,
             request.admitted_peer(),
         );

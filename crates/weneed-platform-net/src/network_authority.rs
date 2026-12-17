@@ -671,8 +671,7 @@ struct AuthorityState {
 #[cfg_attr(
     not(any(
         feature = "transport-grpc",
-        feature = "transport-quic",
-        feature = "transport-xhttp-h3"
+        feature = "quic"
     )),
     allow(
         dead_code,
@@ -1283,7 +1282,7 @@ impl NetworkAuthority {
         feature = "transport-httpupgrade",
         feature = "transport-legacy-http",
         feature = "transport-mkcp",
-        feature = "transport-quic",
+        feature = "quic",
         feature = "transport-xhttp"
     ))]
     pub fn begin_server_udp_candidate(
@@ -1419,8 +1418,7 @@ impl NetworkAuthority {
     /// invalidate the expected scope.
     #[cfg(any(
         feature = "transport-grpc",
-        feature = "transport-quic",
-        feature = "transport-xhttp-h3"
+        feature = "quic"
     ))]
     pub async fn wait_for_scope_invalidation(&self, expected: ResolverScope) {
         let mut receiver = self.inner.admission.subscribe();

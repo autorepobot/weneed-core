@@ -743,7 +743,7 @@ async fn tun_dns_identity_scope_is_required_even_for_as_is_blackhole() {
         json!([{"when":{"domain":["identity.test"]},"action":{"type":"reject"}}]),
     );
     let config = parse_native_config_json(&value.to_string()).unwrap();
-    let bundle = crate::tcp_outbound::raw::prepare_tun(
+    let bundle = crate::tcp_outbound::raw::prepare_packet_frontend(
         &config,
         NoDns,
         FirstAddress,
@@ -781,7 +781,7 @@ async fn tun_dns_identity_scope_is_required_even_for_as_is_blackhole() {
         .await;
     assert!(matches!(
         current,
-        Err(crate::tun_udp_outbound::TunUdpError::Dispatch(
+        Err(weneed_protocols::udp_hooks::UdpDispatchError::Dispatch(
             TcpDispatchError::RouteRejected
         ))
     ));
@@ -808,7 +808,7 @@ async fn tun_dns_identity_scope_is_required_even_for_as_is_blackhole() {
         .await;
     assert!(matches!(
         stale,
-        Err(crate::tun_udp_outbound::TunUdpError::Dispatch(
+        Err(weneed_protocols::udp_hooks::UdpDispatchError::Dispatch(
             TcpDispatchError::Platform(PlatformNetworkError::NetworkAdmission(
                 NetworkAdmissionError::StaleResolverScope
             ))
@@ -836,7 +836,7 @@ async fn tun_dns_identity_scope_is_required_even_for_as_is_blackhole() {
         .await;
     assert!(matches!(
         explicit,
-        Err(crate::tun_udp_outbound::TunUdpError::Dispatch(
+        Err(weneed_protocols::udp_hooks::UdpDispatchError::Dispatch(
             TcpDispatchError::Platform(PlatformNetworkError::NetworkAdmission(
                 NetworkAdmissionError::StaleResolverScope
             ))

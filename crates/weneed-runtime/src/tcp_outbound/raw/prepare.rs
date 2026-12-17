@@ -11,11 +11,7 @@ use weneed_routing_core::{
     AddressSelector, DomainName, InboundIdentity, InboundProtocol, Resolver,
 };
 
-#[cfg(feature = "transport-anytls")]
-use crate::anytls_native::AnyTlsRegistry;
 use crate::dial_detour::PlatformNetworkDetourExt as _;
-#[cfg(feature = "transport-hysteria2")]
-use crate::hysteria2::Hysteria2Registry;
 use crate::native_socks_transport::NativeTcpDispatcher;
 use crate::raw_native::{
     EndpointTransport, RawNativeEndpoint, RawNativePrepareError, raw_physical_target,
@@ -24,14 +20,12 @@ use crate::routing_resolution::NativeRoutePlanner;
 use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_raw_async_session::RawUploadReady;
 use crate::tcp_dispatcher::DispatcherCounters;
-#[cfg(feature = "transport-tuic")]
-use crate::tuic::TuicRegistry;
 use crate::vless_raw_native::{VlessRawPrepareError, WsDomainResolutionMode};
 use crate::vless_raw_state::{RawCounters, RawRegistry};
 use crate::ws_resolution::{SharedWsResolver, SharedWsSelector, WsPhysicalResolution};
 use crate::{CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork, TcpDispatcher};
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::ActiveTunSubnets;
 use super::dispatcher::RawDispatcher;
 use super::platforms::{
@@ -40,14 +34,14 @@ use super::platforms::{
 };
 use super::{
     CoreNativeRawSocksPrepareError, InboundPolicyMeta, MAX_NATIVE_OUTBOUNDS, OutboundPolicyMeta,
-    RawDispatchBundle, ResolutionContext,
+    DispatchContext, RawDispatchBundle,
 };
 
 #[allow(
     clippy::too_many_lines,
     reason = "One preparation transaction takes owned capability snapshots and installs endpoint-owned clones across feature-specific routes"
 )]
-pub(super) fn prepare_inner<R, S>(
+pub(crate) fn prepare_dispatch<R, S>(
     config: &CoreConfigPlan,
     resolver: R,
     selector: S,
@@ -66,7 +60,7 @@ pub(super) fn prepare_inner<R, S>(
     )]
     policy: CoreHostPolicy,
     client: Option<&CoreVlessClientConfig>,
-    resolution: ResolutionContext,
+    context: DispatchContext,
 ) -> Result<RawDispatchBundle, CoreNativeRawSocksPrepareError>
 where
     R: Resolver + Send + Sync + 'static,
@@ -75,11 +69,11 @@ where
     let resource_budgets = crate::connection_budget::current_or_new_resource_budgets(config);
     let _budget_scope =
         crate::connection_budget::enter_resource_budget_scope(Arc::clone(&resource_budgets));
-    #[cfg(feature = "tun-tcp")]
-    let packet_frontend = resolution.packet_frontend;
-    let resolution_backend = resolution.backend;
+    #[cfg(feature = "udp-relay")]
+    let packet_frontend = context.packet_frontend;
+    let resolution_backend = context.backend;
     let ws_domain_mode = WsDomainResolutionMode::Scoped;
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let has_direct_udp = !config.endpoints().is_empty()
         || config.outbounds().iter().any(|outbound| {
             outbound.dial_options().detour_index.is_some()
@@ -89,8 +83,8 @@ where
             dns.resolvers().any(|r| r.server().is_some_and(|s| s.detour_index.is_some()))
         })
         || config.inbounds().iter().any(weneed_config_adapter::InboundHandlerPlan::requires_udp_dispatcher);
-    #[cfg(feature = "tun-tcp")]
-    let tun_udp_enabled = (packet_frontend
+    #[cfg(feature = "udp-relay")]
+    let udp_dispatch_enabled = (packet_frontend
         && config
             .tun()
             .is_none_or(weneed_config_adapter::NativeTunPlan::udp_enabled))
@@ -123,11 +117,15 @@ where
         Arc::clone(&ntp_clock),
     ));
     let event_bus = crate::api_runtime::current_or_new_event_bus();
-    let groups = Arc::new(crate::OutboundGroupRegistry::from_config(config));
-    groups.set_event_bus(Arc::clone(&event_bus));
+    let groups = crate::OutboundGroupRegistry::for_plan(config);
+    if let Some(registry) = &groups {
+        registry.set_event_bus(Arc::clone(&event_bus));
+    }
     let route_mode = Arc::new(crate::RouteModeController::from_config(config));
     route_mode.set_event_bus(Arc::clone(&event_bus));
-    let stats = Arc::new(crate::stats_runtime::StatsCollector::from_plan(config.stats()));
+    let stats = context.stats.unwrap_or_else(|| {
+        Arc::new(crate::stats_runtime::StatsCollector::from_plan(config.stats()))
+    });
     let log_runtime = crate::LogRuntime::new_prepared(config.log());
     let resolver = Arc::new(resolver);
     let selector = Arc::new(selector);
@@ -162,7 +160,7 @@ where
         .iter()
         .map(|outbound| outbound.dial_options().netns.as_deref().map(Box::from))
         .collect();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let active_tun_subnets = ActiveTunSubnets::from_config(config);
     let (routes, native_indices) = TcpDispatcher::from_native_plans(
         effective_outbounds,
@@ -178,7 +176,7 @@ where
         routes
             .with_inbound(inbound.clone())
             .with_fake_ip_backend(Some(resolution_backend.clone()))
-            .with_groups(Some(Arc::clone(&groups)))
+            .with_groups(groups.clone())
             .with_log_runtime(Some(Arc::clone(&log_runtime)))
             .with_event_bus(Some(Arc::clone(&event_bus)))
             .with_ntp_clock(Some(Arc::clone(&ntp_clock))),
@@ -221,12 +219,7 @@ where
             _ => true,
         });
     let mut physical_resolution = Vec::new();
-    #[cfg(feature = "transport-anytls")]
-    let mut anytls = AnyTlsRegistry::default();
-    #[cfg(feature = "transport-hysteria2")]
-    let mut hysteria2 = Hysteria2Registry::default();
-    #[cfg(feature = "transport-tuic")]
-    let mut tuic = TuicRegistry::default();
+    let mut relays = crate::raw_native::RelayOwners::default();
     #[cfg(feature = "transport-grpc")]
     let mut grpc = crate::grpc_client::GrpcClientRegistry::default();
     #[cfg(feature = "transport-mkcp")]
@@ -241,9 +234,9 @@ where
         })
         .then(|| {
             let capacity = policy.listener().max_active_sessions();
-            #[cfg(feature = "tun-tcp")]
-            let capacity = if tun_udp_enabled {
-                capacity.saturating_add(crate::tun_udp::MAX_TUN_UDP_SESSIONS)
+            #[cfg(feature = "udp-relay")]
+            let capacity = if udp_dispatch_enabled {
+                capacity.saturating_add(weneed_protocols::udp_hooks::MAX_BOUNDED_UDP_SESSIONS)
             } else {
                 capacity
             };
@@ -267,9 +260,9 @@ where
         })
         .then(|| {
             let capacity = policy.listener().max_active_sessions();
-            #[cfg(feature = "tun-tcp")]
-            let capacity = if tun_udp_enabled {
-                capacity.saturating_add(crate::tun_udp::MAX_TUN_UDP_SESSIONS)
+            #[cfg(feature = "udp-relay")]
+            let capacity = if udp_dispatch_enabled {
+                capacity.saturating_add(weneed_protocols::udp_hooks::MAX_BOUNDED_UDP_SESSIONS)
             } else {
                 capacity
             };
@@ -328,6 +321,7 @@ where
                     ..crate::vless_raw_native::RawEndpointRuntime::new(&ntp_clock)
                 }),
             },
+            Some((&mut relays, index)),
         )
         .map_err(|error| match error {
             RawNativePrepareError::Unsupported(reason) => unsupported(reason),
@@ -362,18 +356,6 @@ where
                 .with_named_resolver(physical_resolver),
             );
         }
-        #[cfg(feature = "transport-anytls")]
-        if let EndpointTransport::AnyTls(endpoint) = endpoint.transport() {
-            anytls.register(index, endpoint.client());
-        }
-        #[cfg(feature = "transport-hysteria2")]
-        if let EndpointTransport::Hysteria2(endpoint) = endpoint.transport() {
-            hysteria2.register(index, (**endpoint).clone());
-        }
-        #[cfg(feature = "transport-tuic")]
-        if let EndpointTransport::Tuic(endpoint) = endpoint.transport() {
-            tuic.register(index, (**endpoint).clone());
-        }
         endpoints.insert(index, endpoint);
     }
     let (portal_registry, _) = crate::vless_reverse::PortalRegistry::from_config(
@@ -394,17 +376,17 @@ where
     let grpc = (!grpc.is_empty()).then_some(grpc);
     let counters = Arc::new(DispatcherCounters::default());
     let registry = Arc::new(RawRegistry::default());
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let streams = if packet_frontend || has_direct_udp {
         resource_budgets.streams.clone()
     } else {
         crate::connection_budget::StreamBudget::default()
     };
-    #[cfg(not(feature = "tun-tcp"))]
-    let streams = if !config.endpoints().is_empty() {
-        resource_budgets.streams.clone()
-    } else {
+    #[cfg(not(feature = "udp-relay"))]
+    let streams = if config.endpoints().is_empty() {
         crate::connection_budget::StreamBudget::default()
+    } else {
+        resource_budgets.streams.clone()
     };
     let mut wireguard_endpoints: BTreeMap<Box<str>, Arc<crate::wireguard::WireguardEndpointRuntime>> =
         BTreeMap::new();
@@ -459,8 +441,8 @@ where
             })
         })
         .flatten();
-    #[cfg(feature = "tun-tcp")]
-    let udp = if tun_udp_enabled {
+    #[cfg(feature = "udp-relay")]
+    let udp = if udp_dispatch_enabled {
         let (udp_routes, _) = TcpDispatcher::from_native_plans(
             effective_outbounds,
             config.routing(),
@@ -469,12 +451,12 @@ where
             &platform,
         )
         .map_err(CoreNativeRawSocksPrepareError::Dispatcher)?;
-        let udp = crate::tun_udp_outbound::Dispatcher::new(
+        let udp = crate::udp_outbound::Dispatcher::new(
             NativeRoutePlanner::new(
                 udp_routes
                     .with_inbound(inbound)
                     .with_fake_ip_backend(Some(resolution_backend.clone()))
-                    .with_groups(Some(Arc::clone(&groups)))
+                    .with_groups(groups.clone())
                     .with_event_bus(Some(Arc::clone(&event_bus)))
                     .with_ntp_clock(Some(Arc::clone(&ntp_clock))),
                 resolution_backend.clone(),
@@ -490,18 +472,17 @@ where
         .with_outbound_platforms(Arc::clone(&outbound_platforms))
         .with_active_tun_subnets(active_tun_subnets.clone(), Arc::clone(&outbound_netns))
         .with_stream_budget(streams.clone())
-        .with_log_runtime(Arc::clone(&log_runtime))
-        .with_outbound_groups(&groups);
-        Some(Arc::new(udp) as Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>)
+        .with_log_runtime(Arc::clone(&log_runtime));
+        Some(Arc::new(udp) as Arc<dyn weneed_protocols::udp_hooks::UdpDispatcher>)
     } else {
         None
     };
     let (io_owner, ready) = tokio::sync::watch::channel(None);
-    let health_check = groups.needs_health_check().then(|| {
+    let health_check = groups.as_ref().filter(|registry| registry.needs_health_check()).map(|registry| {
         crate::outbound_group::PreparedHealthCheck::from_config(
             config,
             crate::outbound_group::HealthCheckConfigInputs {
-                registry: Arc::clone(&groups),
+                registry: Arc::clone(registry),
                 platform: &platform,
                 live_reload: crate::live_reload::current_registry(),
                 raw_endpoints: &endpoints,
@@ -551,13 +532,6 @@ where
     let bundle_resolution_backend = resolution_backend.clone();
     let bundle_selector: Arc<dyn AddressSelector> = selector;
     let bundle_outbound_tags = Arc::clone(&outbound_tags);
-    let http_endpoints: Box<[crate::proxy_outbound::HttpOutboundEndpoint]> = endpoints
-        .values()
-        .filter_map(|endpoint| match endpoint.transport() {
-            EndpointTransport::Http(ep) => Some((**ep).clone()),
-            _ => None,
-        })
-        .collect();
     let mux_pools: Box<[Arc<crate::outbound_mux_pool::OutboundMuxPool>]> = endpoints
         .values()
         .flat_map(|endpoint| match endpoint.transport() {
@@ -590,9 +564,9 @@ where
         policy_enforcer: Arc::clone(&policy_enforcer),
         inbound_policy_meta,
         outbound_policy_meta,
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         active_tun_subnets: active_tun_subnets.clone(),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         udp_dispatcher: udp.clone(),
         dns_hijack,
         resource_budgets: Arc::clone(&resource_budgets),
@@ -603,7 +577,7 @@ where
     {
         let disp_dyn: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>> =
             dispatcher.clone();
-        hysteria2.install_dispatcher(&Arc::downgrade(&disp_dyn));
+        relays.attach_dispatcher(&disp_dyn);
     }
     let detour_shutdown = CancellationToken::new();
     let detour_backend = {
@@ -611,7 +585,7 @@ where
             dispatcher.clone();
         crate::dial_detour::DispatcherDetourBackend::new(
             &disp_dyn,
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             udp.as_ref(),
             detour_shutdown.clone(),
         )
@@ -619,19 +593,30 @@ where
     let detour = super::DetourBackendLease::new(detour_backend, detour_shutdown);
     detour.install_into(&detour_hub);
     let icmp_router: Arc<dyn crate::wireguard::WgIcmpRouter> = dispatcher.clone();
+    #[cfg(feature = "quic")]
+    relays.bind_owner(&ready);
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    {
-        #[cfg(feature = "transport-hysteria2")]
-        hysteria2.bind_owner(&ready);
-        #[cfg(feature = "transport-tuic")]
-        tuic.bind_owner(&ready);
-        if let Some(registry) = &quic {
-            registry.bind_owner(ready);
-        }
+    if let Some(registry) = &quic {
+        registry.bind_owner(ready);
     }
     Ok(RawDispatchBundle {
-        io_owner,
-        #[cfg(feature = "tun-tcp")]
+        transports: Some(super::TransportOwner {
+            io_owner,
+            relays,
+            #[cfg(feature = "transport-grpc")]
+            grpc,
+            #[cfg(feature = "transport-mkcp")]
+            mkcp,
+            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            quic,
+            #[cfg(feature = "transport-xhttp")]
+            xhttp_tasks,
+            mux_pools,
+            wireguard: wireguard_start_order.into_vec(),
+            endpoints_clean: true,
+            detour,
+        }),
+        #[cfg(feature = "udp-relay")]
         udp,
         #[cfg(feature = "tun-tcp")]
         streams,
@@ -641,20 +626,6 @@ where
         io_counters,
         stats,
         physical_resolution,
-        #[cfg(feature = "transport-anytls")]
-        anytls,
-        #[cfg(feature = "transport-hysteria2")]
-        hysteria2,
-        #[cfg(feature = "transport-tuic")]
-        tuic,
-        #[cfg(feature = "transport-grpc")]
-        grpc,
-        #[cfg(feature = "transport-mkcp")]
-        mkcp,
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-        quic,
-        #[cfg(feature = "transport-xhttp")]
-        xhttp_tasks,
         groups,
         health_check,
         ntp_clock,
@@ -670,12 +641,8 @@ where
         portal_registry,
         #[cfg(feature = "tun-tcp")]
         active_tun_subnets,
-        http_endpoints,
-        mux_pools,
         wireguard_endpoints,
-        wireguard_start_order,
         icmp_router,
-        detour,
     })
 }
 

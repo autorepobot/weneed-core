@@ -1,12 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::cell::RefCell;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak, mpsc as std_mpsc};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use weneed_config_adapter::{
@@ -155,14 +154,41 @@ impl StartContext<'_> {
         })
     }
 
+    #[cfg(unix)]
+    fn stage_named_unix_acl(
+        &self,
+        item: &StagedListener,
+        previous: &ApiEndpointState,
+    ) -> Result<Option<crate::listener_socket::UnixAclChange>, ApiStartError> {
+        let NativeApiListenEndpoint::Unix { path, mode, is_abstract: false } =
+            &item.endpoint_plan.endpoint
+        else {
+            return Ok(None);
+        };
+        let identity = previous.unix_identity.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let anchor = identity.as_ref().ok_or(ApiStartError::UnixPermissions)?;
+        let strict = !item.endpoint_plan.read_only && self.plan.secret.is_none();
+        anchor.stage_acl(std::path::Path::new(path.as_ref()), mode.unwrap_or(0o600), strict)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::PermissionDenied => ApiStartError::UnixPermissions,
+                kind => ApiStartError::BindFailed(kind),
+            })
+    }
+
+    #[cfg_attr(not(unix), expect(clippy::unnecessary_wraps, reason = "Reusing a Unix listener can fail its ACL transition"))]
     fn prepare_reused_listener_state(
         &self,
         item: &StagedListener,
         reused: &Arc<ApiPhysicalListener>,
         auth_fp: &AuthFingerprint,
-    ) -> (Arc<ApiEndpointState>, Arc<ApiEndpointState>, bool, Option<SocketAddr>) {
+    ) -> Result<(handoff::Replacement, Option<SocketAddr>), ApiStartError> {
         let (listener_id, prev_state) = reused.snapshot_meta();
         let auth_changed = prev_state.auth_fingerprint != *auth_fp || prev_state.acl_revoked;
+        #[cfg(unix)]
+        let acl_change = self.stage_named_unix_acl(item, &prev_state)?;
+        #[cfg(unix)]
+        let auth_changed = auth_changed || acl_change.is_some();
         let next_auth_gen = if auth_changed {
             prev_state.auth_gen.saturating_add(1)
         } else {
@@ -181,7 +207,11 @@ impl StartContext<'_> {
             }
             #[cfg(unix)]
             {
-                st.unix_identity = Arc::clone(&prev_state.unix_identity);
+                if let Some(change) = &acl_change {
+                    st.unix_identity = Arc::new(Mutex::new(Some(change.anchor().clone())));
+                } else {
+                    st.unix_identity = Arc::clone(&prev_state.unix_identity);
+                }
             }
         }
         let actual = reused.actual_tcp_addr();
@@ -190,7 +220,14 @@ impl StartContext<'_> {
         {
             st.listen_port = addr.port();
         }
-        (prev_state, next_state, auth_changed, actual)
+        Ok((handoff::Replacement {
+            physical: Arc::clone(reused),
+            previous: prev_state,
+            next: next_state,
+            auth_changed,
+            #[cfg(unix)]
+            acl_change,
+        }, actual))
     }
 }
 
@@ -199,7 +236,7 @@ fn spawn_ui_downloader(
     mgr: Arc<UiBundleManager>,
     live_handles: &ApiBackendHandles,
     core_stop: CancellationToken,
-) -> (CancellationToken, Option<JoinHandle<()>>) {
+) -> (CancellationToken, Option<JoinHandle<bool>>) {
     let ui_dl_stop = CancellationToken::new();
     let worker_stop = ui_dl_stop.clone();
     let ui_net = live_handles.ui_network.clone();
@@ -212,7 +249,7 @@ fn spawn_ui_downloader(
                 .enable_all()
                 .build()
             else {
-                return;
+                return false;
             };
             rt.block_on(async move {
                 let linked = worker_stop.clone();
@@ -220,17 +257,22 @@ fn spawn_ui_downloader(
                     core_stop.cancelled().await;
                     linked.cancel();
                 });
-                let _ = mgr
-                    .ensure_downloaded(
-                        &ui_plan,
-                        ui_net.as_ref(),
-                        live_reload.as_ref(),
-                        log_runtime.as_ref(),
-                        &worker_stop,
-                    )
-                    .await;
+                // The download reports its own outcome and preserves the prior UI on failure.
+                drop(mgr.ensure_downloaded(
+                    &ui_plan,
+                    ui_net.as_ref(),
+                    live_reload.as_ref(),
+                    log_runtime.as_ref(),
+                    &worker_stop,
+                ).await);
                 cancel_watcher.abort();
-            });
+                let watcher_clean = cancel_watcher.await.map_or_else(|error| error.is_cancelled(), |()| true);
+                let transport_clean = match ui_net.as_ref().and_then(|net| net.dialer.as_ref()) {
+                    Some(dialer) => dialer.shutdown(Instant::now() + Duration::from_secs(5)).await,
+                    None => true,
+                };
+                watcher_clean && transport_clean
+            })
         })
         .ok();
     (ui_dl_stop, ui_dl_join)
@@ -328,7 +370,7 @@ impl PreparedApiServer {
 
     fn adopt_ui_bundle(
         &self,
-        existing_handoff: Option<&Arc<ApiHandoffSet>>,
+        existing_handoff: Option<&ApiHandoffSet>,
     ) -> Option<Arc<UiBundleManager>> {
         let handoff = existing_handoff?;
         let want_dir = self.plan.ui.as_ref().map(|u| &u.dir)?;
@@ -364,9 +406,7 @@ impl PreparedApiServer {
             .as_ref()
             .map_or(1, |h| h.load(Ordering::Acquire));
 
-        let existing_handoff = API_HANDOFF_STACK.with(|stack| stack.borrow().last().cloned());
-        let effective_ui_bundle = self
-            .adopt_ui_bundle(existing_handoff.as_ref())
+        let effective_ui_bundle = handoff::with_previous(|active| self.adopt_ui_bundle(active))
             .or(self.ui_bundle);
 
         let ctx = StartContext {
@@ -378,23 +418,29 @@ impl PreparedApiServer {
             current_client_auth_gen,
         };
 
-        let mut physicals = Vec::with_capacity(self.staged.len());
+        let mut bindings = ApiHandoffSet {
+            listeners: Vec::with_capacity(self.staged.len()),
+        };
+        let (activate, activation) = tokio::sync::watch::channel(false);
         let mut bound_addrs = Vec::new();
         let mut fresh_to_bind = Vec::new();
         let mut pending_swaps = Vec::new();
 
         for item in self.staged {
             let auth_fp = ctx.build_auth_fingerprint(&item.endpoint_plan);
-            if let Some(handoff) = existing_handoff.as_ref()
-                && let Some(reused) = handoff.find(&item.key)
-            {
-                let (prev_state, next_state, auth_changed, actual) =
-                    ctx.prepare_reused_listener_state(&item, &reused, &auth_fp);
+            if let Some(reused) = handoff::with_previous(|active| {
+                active.and_then(|bindings| bindings.find(&item.key))
+            }) {
+                let (replacement, actual) =
+                    ctx.prepare_reused_listener_state(&item, &reused, &auth_fp)?;
                 if let Some(addr) = actual {
                     bound_addrs.push(addr);
                 }
-                pending_swaps.push((Arc::clone(&reused), prev_state, next_state, auth_changed));
-                physicals.push(reused);
+                if !reused.try_retain() {
+                    return Err(ApiStartError::Cancelled);
+                }
+                pending_swaps.push(replacement);
+                bindings.listeners.push(reused);
             } else {
                 let listener_id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed) + 1;
                 let state = ctx.build_endpoint_state(
@@ -408,29 +454,24 @@ impl PreparedApiServer {
             }
         }
 
-        // Bind any newly introduced physical listeners BEFORE revoking old auth / committing swaps.
+        // A staged socket may be bound but must not dispatch before every bind
+        // succeeds. The set owns rollback even if a later bind returns early.
         for (key, endpoint_plan, state) in fresh_to_bind {
-            let bound = ApiPhysicalListener::start(key, endpoint_plan, state)?;
+            let bound = ApiPhysicalListener::start(key, endpoint_plan, state, activation.clone())?;
             if let Some(actual) = bound.actual_tcp_addr() {
                 bound_addrs.push(actual);
             }
-            physicals.push(bound);
+            bindings.listeners.push(bound);
+        }
+        if core_stop.is_cancelled() {
+            return Err(ApiStartError::Cancelled);
         }
 
-        // Commit swaps cleanly now that all new listeners have bound without error!
-        let mut any_auth_changed = false;
-        for (phys, prev_state, next_state, auth_changed) in pending_swaps {
-            phys.owner_count.fetch_add(1, Ordering::AcqRel);
-            phys.swap_state(next_state);
-            if auth_changed {
-                any_auth_changed = true;
-                prev_state.auth_revoke.cancel();
-            }
-        }
-        if any_auth_changed {
-            let _ = self.bridge.event_bus.advance_auth_boundary();
-        }
-
+        handoff::stage(handoff::Publication {
+            replacements: pending_swaps,
+            bridge: Arc::clone(&self.bridge),
+            activate,
+        })?;
         let (ui_dl_stop, ui_dl_join) =
             if let (Some(ui_plan), Some(mgr)) = (self.plan.ui, effective_ui_bundle.clone())
                 && ui_plan.download_url.is_some()
@@ -440,7 +481,7 @@ impl PreparedApiServer {
                 (CancellationToken::new(), None)
             };
         Ok(ApiServerOwner {
-            listeners: physicals,
+            bindings,
             addrs: bound_addrs.into_boxed_slice(),
             _ui_bundle: effective_ui_bundle,
             ui_dl_stop,
@@ -451,31 +492,49 @@ impl PreparedApiServer {
 
 static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
-    static API_HANDOFF_STACK: RefCell<Vec<Arc<ApiHandoffSet>>> = const { RefCell::new(Vec::new()) };
-}
+mod handoff;
+pub use handoff::{ApiHandoffGuard, enter_api_handoff};
 
+#[derive(Default)]
 pub struct ApiHandoffSet {
     listeners: Vec<Arc<ApiPhysicalListener>>,
 }
 
 impl Drop for ApiHandoffSet {
     fn drop(&mut self) {
-        let listeners = std::mem::take(&mut self.listeners);
-        let mut sole_owners = Vec::new();
-        for phys in listeners {
-            if phys.owner_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-                phys.stop_accepting();
-                sole_owners.push(phys);
-            }
-        }
-        for sole in sole_owners {
-            sole.shutdown_if_sole_owner();
+        if !self.release() {
+            eprintln!("API listener failed during binding rollback or handoff release");
         }
     }
 }
 
 impl ApiHandoffSet {
+    /// Join a retired set without making its caller wait for outstanding replies.
+    pub fn try_finish(&mut self) -> Option<bool> {
+        self.listeners.iter().all(|listener| listener.worker_finished()).then(|| self.release())
+    }
+
+    /// Final host shutdown joins any retained response workers.
+    #[must_use]
+    pub fn finish(mut self) -> bool {
+        self.release()
+    }
+
+    fn release(&mut self) -> bool {
+        let mut last = Vec::new();
+        for listener in self.listeners.drain(..).rev() {
+            if listener.release_owner() {
+                last.push(listener);
+            }
+        }
+        // Signal every listener before joining any of their OS threads.
+        let mut clean = true;
+        for listener in last {
+            clean &= listener.join();
+        }
+        clean
+    }
+
     fn find(&self, key: &PhysicalEndpointKey) -> Option<Arc<ApiPhysicalListener>> {
         self.listeners.iter().find(|l| &l.key == key).cloned()
     }
@@ -485,6 +544,17 @@ impl ApiHandoffSet {
 #[derive(Clone, Default)]
 pub struct ApiHandoffHandle {
     listeners: Vec<Weak<ApiPhysicalListener>>,
+}
+
+impl ApiHandoffHandle {
+    /// A replaced listener may still owe an already admitted request its reply.
+    #[must_use]
+    pub fn retiring_with_active_sessions(&self) -> bool {
+        self.listeners.iter().filter_map(Weak::upgrade).any(|listener| {
+            listener.stop.is_cancelled() && listener.has_active_sessions()
+        })
+    }
+
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -503,41 +573,6 @@ impl ApiHandoffHandle {
     }
 }
 
-/// RAII scope letting a reloading generation adopt active `ApiPhysicalListener` sockets.
-pub struct ApiHandoffGuard {
-    pushed: bool,
-}
-
-impl Drop for ApiHandoffGuard {
-    fn drop(&mut self) {
-        if self.pushed {
-            let _ = API_HANDOFF_STACK.try_with(|stack| {
-                let _ = stack.borrow_mut().pop();
-            });
-        }
-    }
-}
-
-pub fn enter_api_handoff(handle: Option<&ApiHandoffHandle>) -> ApiHandoffGuard {
-    let Some(handle) = handle else {
-        return ApiHandoffGuard { pushed: false };
-    };
-    let live: Vec<_> = handle
-        .listeners
-        .iter()
-        .filter_map(Weak::upgrade)
-        .collect();
-    if live.is_empty() {
-        return ApiHandoffGuard { pushed: false };
-    }
-    for phys in &live {
-        phys.owner_count.fetch_add(1, Ordering::AcqRel);
-    }
-    let set = Arc::new(ApiHandoffSet { listeners: live });
-    API_HANDOFF_STACK.with(|stack| stack.borrow_mut().push(set));
-    ApiHandoffGuard { pushed: true }
-}
-
 /// Shared physical API listener capable of zero-downtime hot-reload generation swaps.
 pub struct ApiPhysicalListener {
     pub(super) key: PhysicalEndpointKey,
@@ -545,18 +580,51 @@ pub struct ApiPhysicalListener {
     pub(super) state: RwLock<Arc<ApiEndpointState>>,
     pub(super) stop: CancellationToken,
     pub(super) session_stop: CancellationToken,
-    pub(super) active_sessions: Arc<std::sync::atomic::AtomicUsize>,
-    owner_count: std::sync::atomic::AtomicUsize,
+    pub(super) active_sessions: Arc<AtomicUsize>,
+    accept_released: (Mutex<bool>, Condvar),
+    reload_replies: AtomicUsize,
+    owners: Mutex<usize>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for ApiPhysicalListener {
     fn drop(&mut self) {
-        self.shutdown_if_sole_owner();
+        self.stop.cancel();
+        if !self.join() {
+            eprintln!("API listener thread failed during rollback");
+        }
     }
 }
 
 impl ApiPhysicalListener {
+    // The worker itself owns an Arc. Upgrading a Weak cannot by itself reserve
+    // a reusable socket after the last host has begun listener shutdown.
+    fn try_retain(&self) -> bool {
+        let mut count = self.owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *count == 0 || self.stop.is_cancelled() || self.session_stop.is_cancelled() {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    fn release_owner(&self) -> bool {
+        let mut count = self.owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count -= 1;
+        if *count == 0 {
+            self.stop_accepting();
+            return true;
+        }
+        false
+    }
+
+    fn if_exclusive(&self, operation: impl FnOnce(&Self)) {
+        let count = self.owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *count == 1 {
+            operation(self);
+        }
+    }
+
     fn snapshot_meta(&self) -> (u64, Arc<ApiEndpointState>) {
         let g = self
             .state
@@ -588,6 +656,7 @@ impl ApiPhysicalListener {
         key: PhysicalEndpointKey,
         endpoint_plan: NativeApiListenPlan,
         mut initial_state: Arc<ApiEndpointState>,
+        activation: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Arc<Self>, ApiStartError> {
         let stop = CancellationToken::new();
         let worker_stop = stop.clone();
@@ -624,7 +693,9 @@ impl ApiPhysicalListener {
             stop: stop.clone(),
             session_stop: session_stop.clone(),
             active_sessions,
-            owner_count: std::sync::atomic::AtomicUsize::new(1),
+            accept_released: (Mutex::new(false), Condvar::new()),
+            reload_replies: AtomicUsize::new(0),
+            owners: Mutex::new(1),
             join: Mutex::new(None),
         });
         let worker_phys = Arc::clone(&phys);
@@ -647,6 +718,7 @@ impl ApiPhysicalListener {
                         worker_stop,
                         worker_session_stop,
                         tx,
+                        activation,
                     )
                     .await;
                 });
@@ -680,6 +752,34 @@ impl ApiPhysicalListener {
         self.stop.cancel();
     }
 
+    pub(super) fn accept_released(&self) {
+        let (guard, changed) = &self.accept_released;
+        *guard.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        changed.notify_all();
+    }
+
+    pub(super) fn wait_accept_released(&self, timeout: Duration) -> bool {
+        let (guard, changed) = &self.accept_released;
+        let guard = guard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (released, _) = changed.wait_timeout_while(guard, timeout, |released| !*released)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *released
+    }
+
+    pub(super) fn reload_reply(&self) -> ReloadReply<'_> {
+        self.reload_replies.fetch_add(1, Ordering::AcqRel);
+        ReloadReply(&self.reload_replies)
+    }
+
+    pub(super) fn has_reload_reply(&self) -> bool {
+        self.reload_replies.load(Ordering::Acquire) != 0
+    }
+
+    fn worker_finished(&self) -> bool {
+        self.join.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     pub(super) fn cancel_sessions(&self) {
         self.session_stop.cancel();
     }
@@ -688,33 +788,40 @@ impl ApiPhysicalListener {
         self.active_sessions.load(Ordering::Acquire) > 0
     }
 
-    fn shutdown_if_sole_owner(&self) {
-        self.stop.cancel();
-        let join = self
-            .join
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(handle) = join {
-            let _ = handle.join();
-        }
+    fn join(&self) -> bool {
+        let worker = self.join.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        worker.is_none_or(|handle| handle.join().is_ok())
+    }
+}
+
+#[must_use]
+pub(super) struct ReloadReply<'a>(&'a AtomicUsize);
+
+impl Drop for ReloadReply<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 /// Active ownership handle for all physical listeners started by one Core generation.
 pub struct ApiServerOwner {
-    listeners: Vec<Arc<ApiPhysicalListener>>,
+    bindings: ApiHandoffSet,
     addrs: Box<[SocketAddr]>,
     _ui_bundle: Option<Arc<UiBundleManager>>,
     ui_dl_stop: CancellationToken,
-    ui_dl_join: Option<JoinHandle<()>>,
+    ui_dl_join: Option<JoinHandle<bool>>,
 }
 
 impl ApiServerOwner {
+    #[cfg(test)]
+    pub(super) fn authority_snapshot(&self) -> Option<Arc<ApiEndpointState>> {
+        self.bindings.listeners.first().map(|listener| listener.current_state())
+    }
+
     #[must_use]
     pub fn disabled() -> Self {
         Self {
-            listeners: Vec::new(),
+            bindings: ApiHandoffSet { listeners: Vec::new() },
             addrs: Box::new([]),
             _ui_bundle: None,
             ui_dl_stop: CancellationToken::new(),
@@ -729,60 +836,48 @@ impl ApiServerOwner {
 
     pub fn handoff_handle(&self) -> ApiHandoffHandle {
         ApiHandoffHandle {
-            listeners: self.listeners.iter().map(Arc::downgrade).collect(),
+            listeners: self.bindings.listeners.iter().map(Arc::downgrade).collect(),
         }
     }
 
     pub fn stop_accepting(&self) {
-        for phys in &self.listeners {
-            if phys.owner_count.load(Ordering::Acquire) == 1 {
-                phys.stop_accepting();
-            }
+        for phys in &self.bindings.listeners {
+            phys.if_exclusive(ApiPhysicalListener::stop_accepting);
         }
     }
 
     pub fn cancel_sessions(&self) {
-        for phys in &self.listeners {
-            if phys.owner_count.load(Ordering::Acquire) == 1 {
-                phys.cancel_sessions();
-            }
+        for phys in &self.bindings.listeners {
+            phys.if_exclusive(ApiPhysicalListener::cancel_sessions);
         }
     }
 
     #[must_use]
     pub fn has_active_sessions(&self) -> bool {
-        self.listeners.iter().any(|phys| {
-            phys.owner_count.load(Ordering::Acquire) == 1 && phys.has_active_sessions()
+        self.bindings.listeners.iter().any(|phys| {
+            *phys.owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == 1
+                && phys.has_active_sessions()
         })
     }
 
-    pub fn shutdown(mut self) {
-        self.shutdown_inner();
+    /// Release only this generation's shares and report worker join failures.
+    #[must_use]
+    pub fn shutdown(mut self) -> bool {
+        self.shutdown_inner()
     }
 
-    fn shutdown_inner(&mut self) {
+    fn shutdown_inner(&mut self) -> bool {
         self.ui_dl_stop.cancel();
-        if let Some(handle) = self.ui_dl_join.take() {
-            let _ = handle.join();
-        }
-        let listeners = std::mem::take(&mut self.listeners);
-        let mut sole_owners = Vec::with_capacity(listeners.len());
-        for phys in listeners {
-            // Only shut down the OS thread/socket if this Core generation is the final owner
-            // (i.e. NOT handed off to a succeeding reloaded Core generation!).
-            if phys.owner_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-                phys.stop_accepting();
-                sole_owners.push(phys);
-            }
-        }
-        for sole in sole_owners {
-            sole.shutdown_if_sole_owner();
-        }
+        let joined = self.ui_dl_join.take()
+            .is_none_or(|handle| handle.join().is_ok_and(std::convert::identity));
+        self.bindings.release() && joined
     }
 }
 
 impl Drop for ApiServerOwner {
     fn drop(&mut self) {
-        self.shutdown_inner();
+        if !self.shutdown_inner() {
+            eprintln!("API worker failed during owner rollback");
+        }
     }
 }

@@ -1611,7 +1611,7 @@ fn ech_dns_transports_dot_doh_doq_doh3() {
     };
 
     let wrong_b64 = Base64::encode_string(&wrong_ech);
-    let mut resolvers = vec![
+    let resolvers = vec![
         json!({
             "tag": "dot", "type": "tls",
             "server": {"address": "127.0.0.1", "port": tls_dns_addr.port()},
@@ -1628,13 +1628,15 @@ fn ech_dns_transports_dot_doh_doq_doh3() {
             "tls": {"serverName": "dns-secret.example", "alpn": ["http/1.1"], "trust": {"caCertFiles": [ca_file.to_string_lossy()]}, "ech": {"enabled": true, "config": wrong_b64}}
         }),
     ];
-    let mut rules = vec![
+    let rules = vec![
         json!({"when": {"domain": ["dot.test"]}, "action": {"type": "route", "resolver": "dot"}}),
         json!({"when": {"domain": ["doh-h2.test"]}, "action": {"type": "route", "resolver": "doh-h2"}}),
         json!({"when": {"domain": ["doh-h1.test"]}, "action": {"type": "route", "resolver": "doh-h1"}}),
     ];
     #[cfg(feature = "transport-xhttp-h3")]
-    {
+    let (resolvers, rules) = {
+        let mut resolvers = resolvers;
+        let mut rules = rules;
         resolvers.push(json!({
             "tag": "doq", "type": "quic",
             "server": {"address": "127.0.0.1", "port": quic_dns_addr.port()},
@@ -1647,7 +1649,8 @@ fn ech_dns_transports_dot_doh_doq_doh3() {
         }));
         rules.push(json!({"when": {"domain": ["doq.test"]}, "action": {"type": "route", "resolver": "doq"}}));
         rules.push(json!({"when": {"domain": ["doh3.test"]}, "action": {"type": "route", "resolver": "doh3"}}));
-    }
+        (resolvers, rules)
+    };
 
     let cfg = json!({
         "general": {"schema": {"major": 1, "minor": 0}},

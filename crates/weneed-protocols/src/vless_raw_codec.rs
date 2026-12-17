@@ -9,7 +9,7 @@ use std::sync::Arc;
 use weneed_vless_session::{OutboundRequestSent, OutboundSession, SessionError};
 use weneed_vless_wire::{Destination, WireError, decode_response};
 
-use crate::vless::{PendingPlainVlessOutbound, VlessOutboundRuntime, VlessRuntimeError};
+use weneed_stream_transport::vless::{PendingPlainVlessOutbound, VlessOutboundRuntime, VlessRuntimeError};
 
 // Existing VLESS v0 response prefix: version, bounded addons length, addons.
 const MAX_RESPONSE_PREFIX: usize = 257;

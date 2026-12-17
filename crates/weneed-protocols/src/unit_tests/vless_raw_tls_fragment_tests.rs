@@ -3,7 +3,7 @@
 
 //! Real TCP record fragmentation of the shared TLS byte adapter. This is a
 //! lower-layer control, not a new ordinary-TLS Core transport or Reality proof.
-use crate::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::pin::Pin;

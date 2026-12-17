@@ -25,7 +25,7 @@ use crate::tcp_dispatcher::{
 use crate::vless_raw_state::{RawCounters, RawRegistry};
 use crate::{PendingSocksConnect, PlatformNetwork, SocksConnectHost, TcpDispatchError};
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::ActiveTunSubnets;
 use super::{InboundPolicyMeta, OutboundPolicyMeta};
 
@@ -53,10 +53,10 @@ pub(super) struct RawDispatcher<R, S> {
     pub(super) policy_enforcer: Arc<crate::PolicyEnforcer>,
     pub(super) inbound_policy_meta: BTreeMap<Box<str>, InboundPolicyMeta>,
     pub(super) outbound_policy_meta: Box<[OutboundPolicyMeta]>,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(super) active_tun_subnets: ActiveTunSubnets,
-    #[cfg(feature = "tun-tcp")]
-    pub(super) udp_dispatcher: Option<Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>>,
+    #[cfg(feature = "udp-relay")]
+    pub(super) udp_dispatcher: Option<Arc<dyn weneed_protocols::udp_hooks::UdpDispatcher>>,
     pub(super) dns_hijack: Option<crate::tun_dns::SocketDnsHijack>,
     pub(super) resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
     pub(super) outbound_netns: Arc<[Option<Box<str>>]>,
@@ -254,12 +254,12 @@ where
         Some(Arc::clone(&self.registry))
     }
 
-    fn udp_dispatcher(&self) -> Option<Arc<dyn weneed_protocols::udp_hooks::TunUdpDispatcher>> {
-        #[cfg(feature = "tun-tcp")]
+    fn udp_dispatcher(&self) -> Option<Arc<dyn weneed_protocols::udp_hooks::UdpDispatcher>> {
+        #[cfg(feature = "udp-relay")]
         {
             self.udp_dispatcher.clone()
         }
-        #[cfg(not(feature = "tun-tcp"))]
+        #[cfg(not(feature = "udp-relay"))]
         {
             None
         }
@@ -624,7 +624,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<(), TcpDispatchError> {
-        #[cfg(all(test, feature = "tun-tcp"))]
+        #[cfg(all(test, feature = "udp-relay"))]
         if let Ok(observer) = super::REJECT_DELAYS.try_with(Clone::clone) {
             observer.send(delay).expect("test delay observer is alive");
         }
@@ -711,12 +711,12 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
             dial.route_options.network_selection.as_deref(),
             he_delay_ms,
         )?;
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         let netns = self
             .outbound_netns
             .get(dial.selected)
             .and_then(Option::as_deref);
-        #[cfg(not(feature = "tun-tcp"))]
+        #[cfg(not(feature = "udp-relay"))]
         let _ = &self.outbound_netns;
         let anti_dpi_active = outbound_platform
             .effective_tcp_anti_dpi(
@@ -746,7 +746,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
             Some(&dial.facts.cancellation),
             anti_dpi_active || route_suppresses_tfo,
             |t| {
-                #[cfg(feature = "tun-tcp")]
+                #[cfg(feature = "udp-relay")]
                 if self.active_tun_subnets.is_self_loop(netns, t.address.ip()) {
                     return Err(TcpDispatchError::Platform(
                         crate::PlatformNetworkError::Connect {
@@ -754,7 +754,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
                         },
                     ));
                 }
-                #[cfg(not(feature = "tun-tcp"))]
+                #[cfg(not(feature = "udp-relay"))]
                 let _ = t;
                 Ok(())
             },

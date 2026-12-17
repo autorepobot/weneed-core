@@ -5,7 +5,7 @@
 use super::super::{UdpState, report, snapshot};
 use super::*;
 use crate::native_socks_transport::NativeFuture;
-use crate::tun_udp_outbound::{TunUdpError, TunUdpOpen};
+use weneed_protocols::udp_hooks::{UdpDispatchError, UdpOpen};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::task::JoinSet;
 use weneed_tun_tcp::test_support::encode_udp_packet;
@@ -38,12 +38,12 @@ struct Opening {
     live: Arc<AtomicUsize>,
     panic: bool,
 }
-impl TunUdpDispatcher for Opening {
+impl UdpDispatcher for Opening {
     fn open_destination<'a>(
         &'a self,
         _req: weneed_protocols::udp_hooks::UdpDestinationOpenRequest<'a>,
         _: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
+    ) -> NativeFuture<'a, Result<UdpOpen, UdpDispatchError>> {
         Box::pin(async move {
             self.live.fetch_add(1, Ordering::SeqCst);
             let _guard = OpeningGuard(self.live.clone());
@@ -145,17 +145,17 @@ async fn udp_session_panic_reclaims_buffers_joins_and_records_unclean() {
 }
 
 struct Direct(crate::PlatformNetwork);
-impl TunUdpDispatcher for Direct {
+impl UdpDispatcher for Direct {
     fn open_destination<'a>(
         &'a self,
         req: weneed_protocols::udp_hooks::UdpDestinationOpenRequest<'a>,
         cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
+    ) -> NativeFuture<'a, Result<UdpOpen, UdpDispatchError>> {
         Box::pin(async move {
             let deadline = req.deadline;
             let weneed_protocols::udp_hooks::UdpDestinationOrigin::Packet(target) = req.origin
             else {
-                return Err(TunUdpError::Unsupported);
+                return Err(UdpDispatchError::Unsupported);
             };
             let socket = self
                 .0
@@ -167,11 +167,11 @@ impl TunUdpDispatcher for Direct {
                     cancel,
                     None,
                 )
-                .map_err(TunUdpError::Platform)?;
-            Ok(TunUdpOpen {
+                .map_err(UdpDispatchError::Platform)?;
+            Ok(UdpOpen {
                 outbound_index: 0,
                 stream: None,
-                connection: Some(crate::tun_udp_adaptive::direct_leased_udp_connection(
+                connection: Some(weneed_protocols::udp_association::direct_leased_udp_connection(
                     Arc::new(socket),
                 )),
                 udp_timeout_secs_override: None,
@@ -201,7 +201,7 @@ async fn udp_global_response_queue_pressure_drops_without_blocking_stop() {
             crate::PlatformNetworkCoverage::all(),
         );
         let authority = network.network_authority().clone();
-        let dispatcher: Arc<dyn TunUdpDispatcher> = Arc::new(Direct(network));
+        let dispatcher: Arc<dyn UdpDispatcher> = Arc::new(Direct(network));
         let stop = CancellationToken::new();
         let (replies, receiver) = mpsc::channel(1);
         let mut tasks = JoinSet::new();
@@ -277,12 +277,12 @@ async fn udp_global_response_queue_pressure_drops_without_blocking_stop() {
 async fn connected_udp_session_applies_route_udp_timeout_override_and_zero_unlimited() {
     struct OverrideDispatcher(Option<u64>);
 
-    impl TunUdpDispatcher for OverrideDispatcher {
+    impl UdpDispatcher for OverrideDispatcher {
         fn open_destination<'a>(
             &'a self,
             _req: weneed_protocols::udp_hooks::UdpDestinationOpenRequest<'a>,
             _cancel: &'a CancellationToken,
-        ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
+        ) -> NativeFuture<'a, Result<UdpOpen, UdpDispatchError>> {
             let override_secs = self.0;
             Box::pin(async move {
                 let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(4);
@@ -291,9 +291,9 @@ async fn connected_udp_session_applies_route_udp_timeout_override_and_zero_unlim
                     let _keep_downlink = dn_tx;
                     while up_rx.recv().await.is_some() {}
                 });
-                Ok(TunUdpOpen {
+                Ok(UdpOpen {
                     outbound_index: 0,
-                    connection: Some(weneed_protocols::udp_hooks::TunUdpConnection::from_channel(
+                    connection: Some(weneed_protocols::udp_hooks::UdpConnection::from_channel(
                         dn_rx, up_tx,
                     )),
                     stream: None,

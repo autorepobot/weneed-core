@@ -424,7 +424,7 @@ pub(super) fn prepare_resolved_server_work(
         detour_client: work
             .server
             .detour_index
-            .and_then(|idx| work.view.plan.detour_clients.get(&idx).cloned()),
+            .and_then(|idx| work.view.plan.detours.client(idx)),
         trusted_peer: work.server.trusted_peer,
         local_ingress: Some(Arc::clone(&work.view.local_ingress)),
         bind_sources: work.server.native_server.as_ref().map_or_else(

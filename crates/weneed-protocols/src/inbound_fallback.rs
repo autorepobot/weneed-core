@@ -19,11 +19,12 @@ use weneed_config_adapter::{
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::AddressSelector;
 
-use crate::proxy_protocol::encode_proxy_protocol_header;
-use crate::raw_native::connect_plain_tcp_candidates;
+use weneed_stream_transport::proxy_protocol::encode_proxy_protocol_header;
+use crate::plain_tcp::connect_plain_tcp_candidates;
 use crate::raw_server_async_session::select_establishment;
 use crate::server_resolution::ServerResolutionBackend;
-use crate::sni_router::{HandshakeDropGuard, SniRouterServices, resolve_dest_addrs};
+use crate::inbound::{HandshakeDropGuard, InboundServices};
+use crate::sni_router::resolve_dest_addrs;
 use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionObserver};
 use crate::socks_handshake::SocksHandshakeIoError;
 use crate::socks_raw_async_session::AsyncRawSocksSessionTermination;
@@ -430,7 +431,7 @@ pub async fn handle_inbound_fallback<IO, O>(
     conn_alpn: String,
     verified_peer: Option<SocketAddr>,
     deadline: Instant,
-    services: &SniRouterServices,
+    services: &InboundServices,
     cancellation: &CancellationToken,
     handshake_guard: HandshakeDropGuard<'_, O>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
@@ -470,9 +471,9 @@ async fn handle_inbound_fallback_dyn(
     conn_alpn: String,
     verified_peer: Option<SocketAddr>,
     deadline: Instant,
-    services: &SniRouterServices,
+    services: &InboundServices,
     cancellation: &CancellationToken,
-    handshake_guard: crate::sni_router::DynHandshakeDropGuard<'_>,
+    handshake_guard: crate::inbound::DynHandshakeDropGuard<'_>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     if fallbacks.is_empty() {
         drop(handshake_guard);
@@ -507,7 +508,7 @@ async fn handle_inbound_fallback_dyn(
     };
 
     drop(handshake_guard);
-    let timeouts = resolve_inbound_fallback_timeouts(&services.config, inbound_tag);
+    let timeouts = resolve_inbound_fallback_timeouts(services.table.config(), inbound_tag);
     let dial_deadline = deadline.max(Instant::now() + Duration::from_secs(5));
 
     match &fb.dest {
@@ -598,7 +599,7 @@ async fn handle_inbound_fallback_dyn(
             #[cfg(unix)]
             {
                 let mut upstream = match select_establishment(
-                    crate::listener_socket::connect_unix_stream(path.as_ref()),
+                    weneed_platform_net::listener_socket::connect_unix_stream(path.as_ref()),
                     Some(dial_deadline),
                     cancellation,
                 )

@@ -14,29 +14,19 @@
     )
 )]
 
-//! Multi-platform TUN device adapters, TUN packet engine, TUN bounded UDP & Adaptive Full-Cone
-//! engine, and transparent Redirect/TPROXY inbound layer extracted from `weneed-runtime`.
-//!
-//! Strictly acyclic domain crate depending only on `weneed-platform-net`, `weneed-tls-certs`,
-//! `weneed-dns`, `weneed-xhttp`, `weneed-protocols`, `weneed-tun-tcp`, optional
-//! `weneed-windows-tun`, and frozen lower-layer crates. Zero `unsafe` code; zero dependency on
-//! `weneed-runtime` or `weneed-api`.
+//! Multi-platform TUN device adapters, the packet engine and bounded flow owners.
+//! Protocol and outbound association services are supplied by lower layers.
 
 pub mod linux_auto_redirect;
 pub mod tun_hooks;
-
-// =========================================================================
-// Internal lower-layer compatibility re-exports for moved modules
-// =========================================================================
 
 #[cfg(feature = "tun-tcp")]
 pub(crate) use {
     weneed_dns::config_driven_dns,
     weneed_platform_net::{
-        anti_dpi, platform_network,
-        network_authority::{NetworkAuthority, PathLease, ResolverScope},
+        network_authority::{NetworkAuthority, PathLease},
         network_monitor::{NetworkMonitor, NetworkMonitorStatus},
-        platform_network::{PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose},
+        platform_network::PlatformNetwork,
     },
     weneed_protocols::{
         connection_policy::PolicyEnforcer,
@@ -46,7 +36,7 @@ pub(crate) use {
         socks_raw_async_session::{self, AsyncRawSocksSessionTermination},
         vless_raw_state,
     },
-    weneed_xhttp::socks_types::TcpDispatcherReport,
+    weneed_stream_transport::socks_types::TcpDispatcherReport,
 };
 #[cfg(all(
     any(
@@ -62,18 +52,7 @@ pub(crate) use {
     weneed_platform_net::{event_bus::EventBus, log_runtime::LogRuntime},
     weneed_tls_certs::live_reload,
 };
-#[cfg(any(
-    feature = "tun-tcp",
-    all(
-        any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "freebsd",
-            target_os = "macos"
-        ),
-        feature = "experimental-vless-raw-async"
-    )
-))]
+#[cfg(feature = "tun-tcp")]
 pub(crate) use {
     weneed_dns::tun_dns,
     weneed_platform_net::connection_budget,
@@ -81,33 +60,9 @@ pub(crate) use {
         native_socks_relay, native_socks_transport,
         socks_handshake::SocksConnectHost,
     },
-    weneed_xhttp::socks_types::{SocksSessionError, TcpDispatchError},
+    weneed_stream_transport::socks_types::{SocksSessionError, TcpDispatchError},
 };
-#[cfg(all(
-    any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "freebsd",
-        target_os = "macos"
-    ),
-    feature = "experimental-vless-raw-async"
-))]
-pub(crate) use weneed_protocols::{
-    http_proxy_inbound,
-    socks_async_session,
-    socks_handshake,
-    socks_raw_async_session::AsyncRawSocksSessionReport,
-    socks_session::SocksSessionPolicy,
-};
-#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun-tcp"))]
-pub(crate) use weneed_protocols::{
-    connection_policy::AdmittedPolicySession,
-    stats_hooks::DynStatsCollector,
-};
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "tun-tcp", feature = "experimental-vless-raw-async")
-))]
+#[cfg(all(target_os = "linux", feature = "tun-tcp"))]
 pub(crate) use weneed_platform_net::netns_runtime;
 #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
 pub(crate) use weneed_platform_net::{freebsd_fib_planner, log_runtime};
@@ -129,27 +84,13 @@ pub(crate) use weneed_protocols::anytls_client;
 pub(crate) use weneed_protocols::grpc_client;
 #[cfg(all(feature = "tun-tcp", feature = "transport-mkcp"))]
 pub(crate) use weneed_protocols::mkcp;
-#[cfg(all(
-    feature = "tun-tcp",
-    any(feature = "transport-quic", feature = "transport-xhttp-h3")
-))]
-pub(crate) use weneed_protocols::vless_quic;
 #[cfg(all(test, feature = "tun-tcp"))]
 pub(crate) use weneed_platform_net::platform_network::{
-    AllowAllSocketPolicy, PlatformNetworkCoverage,
+    AllowAllSocketPolicy, PlatformNetworkCoverage, PlatformNetworkPurpose,
 };
 
-#[cfg(feature = "tun-tcp")]
-pub(crate) mod tun_udp_outbound {
-    #[cfg(test)]
-    pub(crate) use weneed_protocols::udp_hooks::TunUdpOpen;
-    pub(crate) use weneed_protocols::udp_hooks::{
-        TunIcmpEchoRequest, TunUdpDispatcher, TunUdpError, TunUdpFullConePacket, UdpRouteBucket,
-    };
-}
-
 // =========================================================================
-// Extracted TUN & Transparent Proxy Domain Modules
+// TUN device and packet processing modules
 // =========================================================================
 
 #[cfg(feature = "tun-tcp")]
@@ -158,9 +99,6 @@ pub mod tun_core;
 pub mod tun_device_verify;
 #[cfg(feature = "tun-tcp")]
 pub mod tun_udp;
-#[cfg(feature = "tun-tcp")]
-pub mod tun_udp_adaptive;
-pub mod tproxy_udp_nat;
 #[cfg(all(unix, feature = "tun-tcp"))]
 pub mod unix_tun_helpers;
 #[cfg(all(windows, feature = "tun-tcp"))]
@@ -185,13 +123,3 @@ pub use darwin_tun_runtime::DarwinSystemTunOptions;
 pub mod freebsd_tun_runtime;
 #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
 pub use freebsd_tun_runtime::FreeBsdSystemTunOptions;
-#[cfg(all(
-    any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "freebsd",
-        target_os = "macos"
-    ),
-    feature = "experimental-vless-raw-async"
-))]
-pub mod transparent_inbound;

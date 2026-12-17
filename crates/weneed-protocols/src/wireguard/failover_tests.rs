@@ -33,7 +33,7 @@ fn v4_cidr(ip: &str, prefix: u8) -> (IpAddr, u8) {
     )
 }
 
-#[cfg(all(feature = "experimental-vless-raw-async", feature = "tun-tcp"))]
+#[cfg(all(feature = "experimental-vless-raw-async", feature = "udp-relay"))]
 fn v6_cidr(ip: &str, prefix: u8) -> (IpAddr, u8) {
     (
         IpAddr::V6(ip.parse::<std::net::Ipv6Addr>().expect("valid IPv6 test address")),
@@ -707,26 +707,26 @@ mod endpoint_runtime_failover_tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     use std::time::Instant;
     use std::time::Duration;
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use weneed_config_adapter::parse_native_config_json;
     use weneed_reality_server_flight::CancellationToken;
     use weneed_routing_core::{DomainName, ResolveError, ResolveQuery, Resolver};
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     use weneed_routing_core::{Destination, Host, Network};
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     use super::v6_cidr;
     use super::{make_peer_spec, v4_cidr};
-    use crate::connection_budget::StreamBudget;
+    use weneed_platform_net::connection_budget::StreamBudget;
     use crate::server_resolution::ServerResolutionBackend;
-    use crate::stats_runtime::StatsCollector;
+    use crate::stats_hooks::DynStatsCollector;
     use crate::vless_raw_state::RawCounters;
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     use crate::vless_raw_state::RawSessionFacts;
     use crate::wireguard::crypto::WgSecretKey;
     use crate::wireguard::device::{WgDevice, WgEndpointDeviceConfig, WgOuterTransport};
@@ -785,12 +785,12 @@ mod endpoint_runtime_failover_tests {
             records: resolver_map,
             query_count,
         }));
-        let ntp = Arc::new(crate::ntp_sync::NtpClock::new(false));
+        let ntp = Arc::new(weneed_platform_net::ntp_clock::NtpClock::new(false));
         let policy = Arc::new(PolicyEnforcer::new(
             plan.connection_policy().clone(),
             Arc::clone(&ntp),
         ));
-        let stats: Arc<StatsCollector> = Arc::new(crate::stats_hooks::NoopStatsSink);
+        let stats: DynStatsCollector = Arc::new(crate::stats_hooks::NoopStatsSink);
         Arc::new(WireguardEndpointRuntime::new(
             wg_plan,
             platform,
@@ -981,27 +981,27 @@ mod endpoint_runtime_failover_tests {
         dev_b.stop().await;
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     #[tokio::test]
     async fn wireguard_runtime_detour_rotates_on_local_unreachable_and_skips_local_sockets() {
         use std::future::Future;
         use std::pin::Pin;
 
-        use crate::dial_detour::{DetourBackend, DetourHub, PlatformNetworkDetourExt};
+        use crate::dial_detour_hooks::{DetourBackend, DetourHub, PlatformNetworkDetourExt};
         use crate::native_socks_transport::NativeFuture;
-        use crate::platform_network::{PlatformIoErrorKind, PlatformNetworkError};
+        use weneed_platform_net::platform_network::{PlatformIoErrorKind, PlatformNetworkError};
         use crate::udp_hooks::{
-            ProtocolUdpConnection, ProtocolUdpReader, ProtocolUdpWriter, TunUdpConnection,
-            TunUdpError, TunUdpOpen, TunUdpReader, TunUdpWriter,
+            ProtocolUdpConnection, ProtocolUdpReader, ProtocolUdpWriter, UdpConnection,
+            UdpDispatchError, UdpOpen, UdpReader, UdpWriter,
         };
 
         struct LocalUdpReader(Arc<tokio::net::UdpSocket>);
         impl ProtocolUdpReader for LocalUdpReader {
-            fn recv(&mut self) -> NativeFuture<'_, Result<Vec<u8>, TunUdpError>> {
+            fn recv(&mut self) -> NativeFuture<'_, Result<Vec<u8>, UdpDispatchError>> {
                 let sock = Arc::clone(&self.0);
                 Box::pin(async move {
                     let mut buf = vec![0u8; 65536];
-                    let n = sock.recv(&mut buf).await.map_err(TunUdpError::from)?;
+                    let n = sock.recv(&mut buf).await.map_err(UdpDispatchError::from)?;
                     buf.truncate(n);
                     Ok(buf)
                 })
@@ -1010,19 +1010,19 @@ mod endpoint_runtime_failover_tests {
 
         struct LocalUdpWriter(Arc<tokio::net::UdpSocket>);
         impl ProtocolUdpWriter for LocalUdpWriter {
-            fn send<'a>(&'a mut self, payload: &'a [u8]) -> NativeFuture<'a, Result<(), TunUdpError>> {
+            fn send<'a>(&'a mut self, payload: &'a [u8]) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
                 let sock = Arc::clone(&self.0);
                 Box::pin(async move {
-                    sock.send(payload).await.map_err(TunUdpError::from)?;
+                    sock.send(payload).await.map_err(UdpDispatchError::from)?;
                     Ok(())
                 })
             }
 
-            fn close(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>> {
+            fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
                 Box::pin(std::future::ready(Ok(())))
             }
 
-            fn finish(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>> {
+            fn finish(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
                 Box::pin(std::future::ready(Ok(())))
             }
         }
@@ -1038,10 +1038,10 @@ mod endpoint_runtime_failover_tests {
                 None
             }
 
-            fn split_boxed(self: Box<Self>) -> (TunUdpReader, TunUdpWriter) {
+            fn split_boxed(self: Box<Self>) -> (UdpReader, UdpWriter) {
                 (
-                    TunUdpReader::new(Box::new(LocalUdpReader(Arc::clone(&self.0)))),
-                    TunUdpWriter::new(Box::new(LocalUdpWriter(self.0))),
+                    UdpReader::new(Box::new(LocalUdpReader(Arc::clone(&self.0)))),
+                    UdpWriter::new(Box::new(LocalUdpWriter(self.0))),
                 )
             }
 
@@ -1065,24 +1065,24 @@ mod endpoint_runtime_failover_tests {
 
         struct FailingSendUdpWriter;
         impl ProtocolUdpWriter for FailingSendUdpWriter {
-            fn send<'a>(&'a mut self, _payload: &'a [u8]) -> NativeFuture<'a, Result<(), TunUdpError>> {
-                Box::pin(std::future::ready(Err(TunUdpError::Io(
+            fn send<'a>(&'a mut self, _payload: &'a [u8]) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
+                Box::pin(std::future::ready(Err(UdpDispatchError::Io(
                     std::io::ErrorKind::HostUnreachable,
                 ))))
             }
 
-            fn close(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>> {
+            fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
                 Box::pin(std::future::ready(Ok(())))
             }
 
-            fn finish(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>> {
+            fn finish(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
                 Box::pin(std::future::ready(Ok(())))
             }
         }
 
         struct PendingUdpReader;
         impl ProtocolUdpReader for PendingUdpReader {
-            fn recv(&mut self) -> NativeFuture<'_, Result<Vec<u8>, TunUdpError>> {
+            fn recv(&mut self) -> NativeFuture<'_, Result<Vec<u8>, UdpDispatchError>> {
                 Box::pin(std::future::pending())
             }
         }
@@ -1098,10 +1098,10 @@ mod endpoint_runtime_failover_tests {
                 None
             }
 
-            fn split_boxed(self: Box<Self>) -> (TunUdpReader, TunUdpWriter) {
+            fn split_boxed(self: Box<Self>) -> (UdpReader, UdpWriter) {
                 (
-                    TunUdpReader::new(Box::new(PendingUdpReader)),
-                    TunUdpWriter::new(Box::new(FailingSendUdpWriter)),
+                    UdpReader::new(Box::new(PendingUdpReader)),
+                    UdpWriter::new(Box::new(FailingSendUdpWriter)),
                 )
             }
 
@@ -1150,7 +1150,7 @@ mod endpoint_runtime_failover_tests {
                 target: Destination,
                 _deadline: Instant,
                 _cancel: CancellationToken,
-            ) -> Pin<Box<dyn Future<Output = Result<TunUdpOpen, PlatformNetworkError>> + Send + 'a>>
+            ) -> Pin<Box<dyn Future<Output = Result<UdpOpen, PlatformNetworkError>> + Send + 'a>>
             {
                 let live_target = self.live_target;
                 let send_fail_target = self.send_fail_target;
@@ -1167,9 +1167,9 @@ mod endpoint_runtime_failover_tests {
                     };
                     let addr = SocketAddr::new(*ip, target.port());
                     if addr == send_fail_target {
-                        return Ok(TunUdpOpen {
+                        return Ok(UdpOpen {
                             outbound_index: 0,
-                            connection: Some(TunUdpConnection::from_boxed(Box::new(
+                            connection: Some(UdpConnection::from_boxed(Box::new(
                                 FailingSendUdpConn,
                             ))),
                             stream: None,
@@ -1191,9 +1191,9 @@ mod endpoint_runtime_failover_tests {
                         .map_err(|err| PlatformNetworkError::Connect {
                             kind: PlatformIoErrorKind::from_io_error(&err),
                         })?;
-                    Ok(TunUdpOpen {
+                    Ok(UdpOpen {
                         outbound_index: 0,
-                        connection: Some(TunUdpConnection::from_boxed(Box::new(LocalUdpConn(
+                        connection: Some(UdpConnection::from_boxed(Box::new(LocalUdpConn(
                             Arc::new(sock),
                         )))),
                         stream: None,
@@ -1347,7 +1347,7 @@ mod endpoint_runtime_failover_tests {
         dev_b.stop().await;
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     #[tokio::test]
     async fn wireguard_inner_tcp_bounded_multi_ip_failover_and_inner_udp_family_filtering() {
         use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite};
@@ -1727,7 +1727,7 @@ mod endpoint_runtime_failover_tests {
         assert!(
             matches!(
                 v6_err,
-                Err(crate::tun_udp_outbound::TunUdpError::Dispatch(
+                Err(crate::udp_hooks::UdpDispatchError::Dispatch(
                     crate::TcpDispatchError::DnsNoAddress
                 ))
             ),
@@ -1783,7 +1783,7 @@ mod endpoint_runtime_failover_tests {
         assert!(
             matches!(
                 multi_v6_err,
-                Err(crate::tun_udp_outbound::TunUdpError::Dispatch(
+                Err(crate::udp_hooks::UdpDispatchError::Dispatch(
                     crate::TcpDispatchError::DnsNoAddress
                 ))
             ),
@@ -1855,7 +1855,7 @@ mod endpoint_runtime_failover_tests {
         assert!(
             matches!(
                 v4_err,
-                Err(crate::tun_udp_outbound::TunUdpError::Dispatch(
+                Err(crate::udp_hooks::UdpDispatchError::Dispatch(
                     crate::TcpDispatchError::DnsNoAddress
                 ))
             ),

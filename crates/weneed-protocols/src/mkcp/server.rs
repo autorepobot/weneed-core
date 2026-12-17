@@ -30,7 +30,8 @@ use crate::raw_server_async_session::{
     RawSessionContext, RawSessionPermits, SessionTaskGuard, classify_accept_error,
     dispatch_respond_tail, is_raw_async_cancellation, record_relay_result, select_establishment,
 };
-use crate::raw_tls_config::{AcceptServerTlsOutcome, PreparedServerTls, accept_server_tls_async};
+use crate::tls_bridge::{AcceptServerTlsOutcome, accept_server_tls_async};
+use weneed_tls_certs::raw_tls_config::PreparedServerTls;
 use tokio::io::{AsyncRead, AsyncWrite};
 use weneed_config_adapter::InboundAccessControl;
 
@@ -72,7 +73,7 @@ where
         let resource_budgets = service
             .network()
             .and_then(|net| net.resource_budgets().cloned())
-            .or_else(crate::connection_budget::current_resource_budgets)
+            .or_else(weneed_platform_net::connection_budget::current_resource_budgets)
             .map(|budgets| {
                 let listener_budget = budgets.new_inbound_listener_budget();
                 (budgets, listener_budget)
@@ -95,18 +96,18 @@ where
 }
 
 type InboundBudgetPair = (
-    Arc<crate::connection_budget::CoreResourceBudgets>,
-    Arc<crate::connection_budget::ConnectionBudget>,
+    Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>,
+    Arc<weneed_platform_net::connection_budget::ConnectionBudget>,
 );
 
 fn admit_outer_permit(
     resource_budgets: Option<&InboundBudgetPair>,
     local_addr: Option<SocketAddr>,
     peer: SocketAddr,
-) -> Result<Option<crate::connection_budget::InboundSessionPermit>, ()> {
+) -> Result<Option<weneed_platform_net::connection_budget::InboundSessionPermit>, ()> {
     let eff_ip = local_addr.map_or_else(
         || Some(peer.ip().to_canonical()),
-        |local| crate::proxy_protocol::effective_udp_peer_ip(local, peer),
+        |local| weneed_stream_transport::proxy_protocol::effective_udp_peer_ip(local, peer),
     );
     match resource_budgets {
         Some((budgets, listener_budget)) => budgets
@@ -121,15 +122,21 @@ async fn drain_stream_tasks(
     cancellation: &CancellationToken,
     drain: Duration,
     tasks: &mut JoinSet<()>,
-) {
+) -> io::Result<()> {
     cancellation.cancel();
-    if tokio::time::timeout(drain, async { while tasks.join_next().await.is_some() {} })
-        .await
-        .is_err()
-    {
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
+    let mut failure = None;
+    let drained = async {
+        while let Some(joined) = tasks.join_next().await {
+            if let Err(error) = joined {
+                failure.get_or_insert_with(|| io::Error::other(error));
+            }
+        }
+    };
+    if tokio::time::timeout(drain, drained).await.is_err() {
+        tasks.shutdown().await;
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "mKCP stream drain exceeded its deadline"));
     }
+    failure.map_or(Ok(()), Err)
 }
 
 fn try_decode_packet(
@@ -142,7 +149,7 @@ fn try_decode_packet(
 ) -> Option<Packet> {
     let eff_ip = local_addr.map_or_else(
         || Some(peer.ip().to_canonical()),
-        |local| crate::proxy_protocol::effective_udp_peer_ip(local, peer),
+        |local| weneed_stream_transport::proxy_protocol::effective_udp_peer_ip(local, peer),
     );
     if access_control.is_some_and(|control| !eff_ip.is_some_and(|ip| control.allows(ip))) {
         return None;
@@ -152,37 +159,43 @@ fn try_decode_packet(
         .and_then(|wire| options.codec.decode(wire))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Public stream-accepting UDP server entrypoint keeps explicit policy and callback parameters"
-)]
+/// Accepts conversations and joins each driver with its application.
+///
+/// # Errors
+/// Returns the first listener, worker, or drain error.
+#[allow(clippy::too_many_arguments, reason = "The socket and all listener policies belong to one receive loop")]
 pub async fn serve_streams<F, Fut>(
     listener: UdpSocket,
     options: Options,
-    max_active_sessions: usize,
+    limits: PlainVlessServerPolicy,
     drain: Duration,
     cancellation: CancellationToken,
+    admission_stop: Option<CancellationToken>,
     access_control: Option<Arc<InboundAccessControl>>,
     resource_budgets: Option<InboundBudgetPair>,
     on_stream: F,
-) -> Option<io::Error>
+) -> io::Result<()>
 where
-    F: Fn(mkcp::Stream, SocketAddr, CancellationToken) -> Fut + Send + Sync + 'static,
+    F: Fn(mkcp::Stream, SocketAddr, CancellationToken, tokio::sync::OwnedSemaphorePermit, Instant) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
     options.apply_udp_socket_buffers(&listener);
-    let local_addr = listener.local_addr().ok();
+    let local_addr = Some(listener.local_addr()?);
     let listener = Arc::new(listener);
-    let active = Arc::new(Semaphore::new(max_active_sessions.max(1)));
+    let max_active_sessions = limits.max_active_connections();
+    let handshakes = Arc::new(Semaphore::new(limits.max_pending_handshakes()));
     let mut tasks = JoinSet::new();
     let mut sessions = HashMap::<(SocketAddr, u16), mpsc::Sender<Packet>>::new();
     let mut buffer = vec![0; mkcp::MAX_UDP_DATAGRAM];
+    let listener_stop = CancellationToken::new();
     let fatal = loop {
         tokio::select! {
             biased;
             () = cancellation.cancelled() => break None,
             joined = tasks.join_next(), if !tasks.is_empty() => {
-                let _ = joined;
+                if let Some(Err(error)) = joined {
+                    break Some(io::Error::other(error));
+                }
                 sessions.retain(|_, tx| !tx.is_closed());
             }
             received = listener.recv_from(&mut buffer) => {
@@ -202,35 +215,45 @@ where
                     continue;
                 };
                 let key = (peer, packet.conversation);
-                if let Some(sender) = sessions.get(&key) {
-                    let _ = sender.try_send(packet);
+                let packet = if let Some(sender) = sessions.get(&key) {
+                    // mKCP handles congestion loss by retransmission. A finished
+                    // conversation must not prevent a fresh SYN with the same key.
+                    if let Err(mpsc::error::TrySendError::Closed(first)) = sender.try_send(packet) {
+                        sessions.remove(&key);
+                        if !first.starts_stream() {continue;}
+                        first
+                    } else {
+                        continue;
+                    }
+                } else { packet };
+                if admission_stop.as_ref().is_some_and(CancellationToken::is_cancelled)
+                    || !packet.starts_stream() || tasks.len() >= max_active_sessions {
                     continue;
                 }
-                if !packet.starts_stream() || tasks.len() >= max_active_sessions.max(1) {
-                    continue;
-                }
-                let Ok(permit) = Arc::clone(&active).try_acquire_owned() else { continue; };
+                let Ok(handshake) = Arc::clone(&handshakes).try_acquire_owned() else { continue; };
+                let admitted_at = Instant::now();
                 let Ok(outer_permit) = admit_outer_permit(resource_budgets.as_ref(), local_addr, peer) else { continue; };
                 let (sender, packets) = mpsc::channel(PACKETS_PER_SESSION);
-                if sender.try_send(packet).is_err() { continue; }
+                if sender.try_send(packet).is_err() {
+                    break Some(io::Error::other("new mKCP queue rejected its first packet"));
+                }
                 sessions.insert(key, sender);
                 let local_stop = CancellationToken::new();
                 let (stream, driver) = mkcp::accept(
                     PacketIo::Accepted { socket: Arc::clone(&listener), peer, packets },
-                    options.clone(), key.1, cancellation.clone(), None,
+                    options.clone(), key.1, listener_stop.clone(), None,
                 );
-                let app_fut = on_stream(stream, peer, local_stop.clone());
-                let parent = cancellation.clone();
+                let app_fut = on_stream(stream, peer, local_stop.clone(), handshake, admitted_at);
+                let parent = listener_stop.clone();
                 tasks.spawn(async move {
                     let _outer_permit = outer_permit;
-                    let _permit = permit;
                     join_session(driver, Box::pin(app_fut), &parent, &local_stop, drain).await;
                 });
             }
         }
     };
-    drain_stream_tasks(&cancellation, drain, &mut tasks).await;
-    fatal
+    let drained = drain_stream_tasks(&listener_stop, drain, &mut tasks).await;
+    fatal.map_or(drained, Err)
 }
 
 fn build_session_context(
@@ -287,6 +310,7 @@ where
     let mut tasks = JoinSet::new();
     let mut sessions = HashMap::<(SocketAddr, u16), mpsc::Sender<Packet>>::new();
     let mut buffer = vec![0; mkcp::MAX_UDP_DATAGRAM];
+    let listener_stop = CancellationToken::new();
     let fatal = loop {
         tokio::select! {
             biased;
@@ -332,15 +356,15 @@ where
                 let local_stop = CancellationToken::new();
                 let (stream, driver) = mkcp::accept(
                     PacketIo::Accepted { socket: Arc::clone(&listener), peer, packets },
-                    options.clone(), key.1, cancellation.clone(), None,
+                    options.clone(), key.1, listener_stop.clone(), None,
                 );
                 let effective_peer = local_addr
-                    .and_then(|local| crate::proxy_protocol::lookup_detour_udp_peer(local, peer))
+                    .and_then(|local| weneed_stream_transport::proxy_protocol::lookup_detour_udp_peer(local, peer))
                     .map_or(Some(peer), |meta| meta.source);
                 let (task, context) = build_session_context(active, handshake, effective_peer, &local_stop, observer, &bridge);
                 let service = Arc::clone(&service);
                 let tls = tls.clone();
-                let parent = cancellation.clone();
+                let parent = listener_stop.clone();
                 tasks.spawn(async move {
                     let _outer_permit = outer_permit;
                     let _task = task;
@@ -356,7 +380,7 @@ where
             }
         }
     };
-    finish_run_drain(cancellation, observer, drain, &mut tasks).await;
+    finish_run_drain(&listener_stop, observer, drain, &mut tasks).await;
     fatal
 }
 
@@ -465,7 +489,7 @@ async fn application<R, D, S>(
             return;
         };
         if reject_unknown_sni
-            && !crate::api_runtime::sni_or_local_ip_matches_cert(
+            && !crate::tls_bridge::sni_or_local_ip_matches_cert(
                 &prepared_tls,
                 tls_stream.requested_server_name(),
                 local_addr.map(|a| a.ip()),
@@ -478,7 +502,7 @@ async fn application<R, D, S>(
             return;
         }
         let (mtls_cancel, _mtls_guard) =
-            crate::tls_client_auth::bind_mtls_cancellation(&context.cancellation, &mtls_admission);
+            weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(&context.cancellation, &mtls_admission);
         context.cancellation = mtls_cancel;
         context.observer.tls_handshake_completed();
         context

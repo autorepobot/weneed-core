@@ -53,6 +53,15 @@ struct RuntimeDetourUiStreamDialer {
 }
 
 impl ApiUiStreamDialer for RuntimeDetourUiStreamDialer {
+    fn shutdown(&self, deadline: Instant) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            match self.detour.as_ref().and_then(|detour| detour.transport_owners()) {
+                Some(owners) => owners.shutdown(deadline).await,
+                None => true,
+            }
+        })
+    }
+
     fn dial_url_stream<'a>(
         &'a self,
         raw_url: &'a str,
@@ -98,21 +107,21 @@ pub(crate) fn build_api_ui_network(
     if !api.enabled || ui.download_url.is_none() {
         return Ok(None);
     }
-    let group_slot = Arc::new(OnceLock::new());
-    if let Some(groups) = outbound_groups {
-        let _ = group_slot.set(Arc::clone(groups));
-    }
     let detour = if let Some(idx) = ui.detour_index {
+        let mut groups = weneed_routing_core::DetourGroups::default();
         let map = prepare_detours_map(
             config,
             [idx],
             platform,
             client,
             dns_slot.as_ref(),
-            &group_slot,
+            &mut groups,
         )
         .map_err(|err| format!("failed preparing general.api.ui detour: {err}"))?;
-        map.get(&idx).cloned()
+        groups
+            .bind(crate::outbound_group::detour_selector(outbound_groups))
+            .map_err(|err| format!("failed binding general.api.ui detour: {err}"))?;
+        Some(map.get(&idx).cloned().ok_or("missing prepared general.api.ui detour")?)
     } else {
         None
     };

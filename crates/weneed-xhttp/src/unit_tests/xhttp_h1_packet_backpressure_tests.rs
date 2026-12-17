@@ -13,7 +13,7 @@ use weneed_config_adapter::parse_native_config_json;
 use weneed_transport_core::{PacketInboxError, PacketInboxLimits, PacketUpAccept};
 
 use super::*;
-use crate::xhttp_h1_codec::{
+use weneed_stream_transport::http1::{
     H1BodyFraming, H1CodecLimits, H1HeadDecode, H1ResponseHead, decode_h1_response_head,
 };
 use crate::xhttp_h1_server::{

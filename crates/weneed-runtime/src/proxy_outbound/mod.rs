@@ -14,8 +14,7 @@ use std::time::Instant;
 
 use bytes::{Buf, Bytes};
 use weneed_config_adapter::{
-    AddressPlan, DirectDialSources, OutboundHandlerPlan, RealityPlan, SendThroughAddressPlan,
-    StreamNetwork, StreamSecurityPlan,
+    AddressPlan, DirectDialSources, OutboundHandlerPlan, SendThroughAddressPlan, StreamNetwork,
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{
@@ -23,35 +22,31 @@ use weneed_routing_core::{
 };
 
 use crate::native_socks_transport::{
-    CaptureNativeWrite, NativeSocksRead, NativeSocksWrite,
-    NativeStreamingWrite, StreamingRelayReport,
+    CaptureNativeWrite, NativeSocksRead, NativeSocksWrite, NativeStreamingWrite,
+    StreamingRelayReport,
 };
-use crate::reality_client::RealityClientConnector;
 use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 #[cfg(unix)]
 use crate::unix_outbound::UnixDialBuffers;
 use crate::vless_raw_io::{RawIo, RawReader, RawWriter, VlessRawUploadEnd, observed};
-#[cfg(unix)]
-use crate::vless_raw_native::connect_unix_transport_with_ctx;
-use crate::vless_raw_native::{
-    PreparedTlsClient, RawTransportDialContext, TlsHandshakeContext, VlessRawPrepareError,
-    connect_detour_resolved_target_transport_with_ctx,
-    connect_reality_client_io_candidates_with_ctx,
-};
+use crate::vless_raw_native::{RawTransportDialContext, StreamSecurity, VlessRawPrepareError};
 use crate::vless_raw_state::{
     RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind,
     VlessRawPhase as Phase, VlessRawSecurity,
 };
-use crate::{CoreVlessClientConfig, NetworkAuthority, PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
+use crate::{
+    CoreVlessClientConfig, NetworkAuthority, PlatformNetwork, PlatformNetworkError,
+    PlatformNetworkPurpose,
+};
 
 const MAX_HTTP_CONNECT_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_H2_DATA_CHUNK: usize = 16 * 1024;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 const MAX_UDP_FRAME: usize = 65_535;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 const SING_UOT_V1_DOMAIN: &str = "sp.udp-over-tcp.arpa";
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 const SING_UOT_V2_DOMAIN: &str = "sp.v2.udp-over-tcp.arpa";
 
 #[derive(Clone)]
@@ -81,9 +76,11 @@ impl ProxyPhysicalServer {
             authority,
         } = init;
         let (address, port, discovery) = match endpoint {
-            weneed_config_adapter::OutboundServerEndpointPlan::Tcp { address, port, discovery } => {
-                (address, *port, discovery.as_ref())
-            }
+            weneed_config_adapter::OutboundServerEndpointPlan::Tcp {
+                address,
+                port,
+                discovery,
+            } => (address, *port, discovery.as_ref()),
             #[cfg(unix)]
             weneed_config_adapter::OutboundServerEndpointPlan::Unix { path, .. } => {
                 return Ok(Self::Unix(path.clone()));
@@ -98,9 +95,8 @@ impl ProxyPhysicalServer {
         let pass_domain_to_detour =
             dial_options.detour.is_some() && !dial_options.has_explicit_domain_resolver;
         if let AddressPlan::Domain(domain) = address {
-            DomainName::new(domain.clone()).map_err(|_| {
-                VlessRawPrepareError::Configuration("invalid proxy server domain")
-            })?;
+            DomainName::new(domain.clone())
+                .map_err(|_| VlessRawPrepareError::Configuration("invalid proxy server domain"))?;
         }
         let needs_backend = discovery.is_some()
             || (matches!(address, AddressPlan::Domain(_)) && !pass_domain_to_detour);
@@ -158,15 +154,8 @@ impl ProxyPhysicalServer {
     }
 }
 
-struct TargetDialMeta {
-    effective_control_target: Option<Host>,
-    locked_detour_member: Option<usize>,
-}
-
-struct Socks5BoundAddr {
-    host: Host,
-    port: u16,
-}
+/// Network control peer and optional detour member. Local sockets have no IP target.
+type TargetDialMeta = Option<(Host, Option<usize>)>;
 
 fn map_server_dispatch_error(error: crate::TcpDispatchError) -> VlessRawFailure {
     match error {
@@ -205,11 +194,7 @@ fn map_resolve_failure(
 }
 
 #[derive(Clone)]
-enum OuterTransportSecurity {
-    Plain,
-    Tls(Box<PreparedTlsClient>),
-    Reality(Arc<RealityClientConnector>),
-}
+struct OuterTransportSecurity(StreamSecurity);
 
 struct ProxyTargetDial<'a> {
     server_plan: &'a ProxyPhysicalServer,
@@ -227,11 +212,7 @@ struct ProxyTargetDial<'a> {
 
 impl OuterTransportSecurity {
     const fn raw_security(&self) -> VlessRawSecurity {
-        match self {
-            Self::Plain => VlessRawSecurity::Plain,
-            Self::Tls(_) => VlessRawSecurity::Tls,
-            Self::Reality(_) => VlessRawSecurity::Reality,
-        }
+        self.0.kind()
     }
 
     fn prepare(
@@ -254,44 +235,19 @@ impl OuterTransportSecurity {
         {
             return Err(unsupported("proxy outbound requires raw TCP stream"));
         }
-        let sec = match outbound
-            .stream()
-            .map(weneed_config_adapter::StreamPlan::security)
-        {
-            None | Some(StreamSecurityPlan::None) => Self::Plain,
-            Some(StreamSecurityPlan::Tls(plan)) => {
-                let raw = plan
-                    .raw_client()
-                    .ok_or(unsupported("proxy TLS outbound requires client configuration"))?;
-                Self::Tls(Box::new(PreparedTlsClient::prepare(raw)?))
-            }
-            Some(StreamSecurityPlan::Reality(RealityPlan::Client(plan))) => {
-                let client = client.ok_or(VlessRawPrepareError::Configuration(
-                    "Reality client dependencies required",
-                ))?;
-                let connector = RealityClientConnector::from_plan_with_platform_and_alpn(
-                    plan,
-                    client.client_version(),
-                    Arc::clone(client.crypto_provider()),
-                    Arc::clone(client.fallback_verifier()),
-                    client.reality_deadlines(),
-                    platform.clone(),
-                    reality_alpn,
-                )
-                .map_err(|_| VlessRawPrepareError::Configuration("invalid Reality client plan"))?;
-                Self::Reality(Arc::new(connector))
-            }
-            Some(_) => {
-                return Err(unsupported(
-                    "proxy outbound supports only none, tls, or reality security",
-                ));
-            }
+        let security = StreamSecurity::prepare(
+            outbound
+                .stream()
+                .map(weneed_config_adapter::StreamPlan::security),
+            client,
+            platform,
+            reality_alpn,
+        )?;
+        let purpose = match security.kind() {
+            VlessRawSecurity::Plain | VlessRawSecurity::Tls => PlatformNetworkPurpose::VlessRawTcp,
+            VlessRawSecurity::Reality => PlatformNetworkPurpose::RealityTcp,
         };
-        let purpose = match sec {
-            Self::Plain | Self::Tls(_) => PlatformNetworkPurpose::VlessRawTcp,
-            Self::Reality(_) => PlatformNetworkPurpose::RealityTcp,
-        };
-        Ok((sec, purpose))
+        Ok((Self(security), purpose))
     }
 
     fn validate_tcp_purpose(
@@ -305,16 +261,6 @@ impl OuterTransportSecurity {
                 .map_err(VlessRawPrepareError::Platform)?;
         }
         Ok(())
-    }
-
-    fn transport_connectors(
-        &self,
-    ) -> (Option<&RealityClientConnector>, Option<&PreparedTlsClient>) {
-        match self {
-            Self::Plain => (None, None),
-            Self::Tls(tls) => (None, Some(tls.as_ref())),
-            Self::Reality(connector) => (Some(connector.as_ref()), None),
-        }
     }
 
     async fn connect_target(
@@ -333,49 +279,25 @@ impl OuterTransportSecurity {
         if let ProxyPhysicalServer::Unix(path) = dial.server_plan {
             dial.facts
                 .update(|state| state.security = Some(self.raw_security()));
-            let (reality, tls) = self.transport_connectors();
-            let io = connect_unix_transport_with_ctx(
-                path,
-                dial.unix_buffers,
-                make_ctx(dial.scope),
-                reality,
-                tls,
-            )
-            .await?;
-            return Ok((
-                io,
-                TargetDialMeta {
-                    effective_control_target: None,
-                    locked_detour_member: None,
-                },
-                dial.scope,
-            ));
+            let io = self
+                .0
+                .connect_unix(path, dial.unix_buffers, make_ctx(dial.scope))
+                .await?;
+            return Ok((io, None, dial.scope));
         }
         let target = dial
             .server_plan
             .resolve_target(dial.platform, dial.deadline, dial.cancel, dial.scope)
             .await?;
         let resolved_scope = target.scope();
+        dial.facts
+            .update(|state| state.security = Some(self.raw_security()));
         if dial.platform.detour_dialer().is_some() {
-            dial.facts
-                .update(|state| state.security = Some(self.raw_security()));
-            let (reality, tls) = self.transport_connectors();
-            let (io, locked_member, winning_host) =
-                connect_detour_resolved_target_transport_with_ctx(
-                    &target,
-                    make_ctx(resolved_scope),
-                    reality,
-                    tls,
-                )
+            let (io, locked_member, winning_host) = self
+                .0
+                .connect_detour(&target, make_ctx(resolved_scope))
                 .await?;
-            return Ok((
-                io,
-                TargetDialMeta {
-                    effective_control_target: Some(winning_host),
-                    locked_detour_member: Some(locked_member),
-                },
-                resolved_scope,
-            ));
+            return Ok((io, Some((winning_host, Some(locked_member))), resolved_scope));
         }
         let crate::server_resolution::ResolvedServerTarget::Socket { candidates, .. } = target
         else {
@@ -388,105 +310,24 @@ impl OuterTransportSecurity {
             }
         }
         if paired.is_empty() {
-            // Preserve the exact family mismatch error from the primary candidate.
-            if let Some(&first) = candidates.first() {
-                let _ = select_dial_source(dial.legacy_source, dial.dial_sources, first)?;
-            }
             return Err(VlessRawFailure::new(
                 Phase::Connect,
                 Kind::Io(io::ErrorKind::AddrNotAvailable),
             ));
         }
         let (io, peer) = self
-            .connect_candidates(dial, &paired, resolved_scope)
+            .0
+            .connect_candidates(
+                PlatformNetworkPurpose::VlessRawTcp,
+                &paired,
+                make_ctx(resolved_scope),
+            )
             .await?;
         Ok((
             io,
-            TargetDialMeta {
-                effective_control_target: Some(Host::Ip(peer.ip().to_canonical())),
-                locked_detour_member: None,
-            },
+            Some((Host::Ip(peer.ip().to_canonical()), None)),
             resolved_scope,
         ))
-    }
-
-    async fn connect_candidates(
-        &self,
-        dial: &ProxyTargetDial<'_>,
-        candidates: &[(SocketAddr, Option<IpAddr>)],
-        scope: Option<crate::ResolverScope>,
-    ) -> Result<(RawIo, SocketAddr), VlessRawFailure> {
-        let Some(&(fallback_peer, _)) = candidates.first() else {
-            return Err(VlessRawFailure::new(
-                Phase::Connect,
-                Kind::Io(io::ErrorKind::AddrNotAvailable),
-            ));
-        };
-        dial.facts
-            .update(|state| state.security = Some(self.raw_security()));
-        match self {
-            Self::Plain => {
-                let anti_dpi = dial.platform.effective_tcp_anti_dpi(false, None, None);
-                let (socket, lease, reservation) =
-                    crate::raw_native::connect_plain_tcp_platform_candidates(
-                        dial.platform,
-                        PlatformNetworkPurpose::VlessRawTcp,
-                        candidates,
-                        dial.deadline,
-                        scope,
-                        dial.cancel,
-                        dial.facts,
-                        anti_dpi.is_some(),
-                    )
-                    .await?;
-                let peer = socket
-                    .peer_addr()
-                    .map_or(fallback_peer, |a| SocketAddr::new(a.ip().to_canonical(), a.port()));
-                dial.facts
-                    .update(|s| s.tcp_or_tls_ready_at = s.tcp_connected_at);
-                Ok((
-                    RawIo::with_tcp_socket(
-                        RawIo::from_platform_tcp(socket, anti_dpi),
-                        lease,
-                        reservation,
-                    ),
-                    peer,
-                ))
-            }
-            Self::Tls(tls) => {
-                let (io, lease, reservation, peer) = tls
-                    .connect_and_authenticate_candidates_with_ctx(
-                        dial.platform,
-                        PlatformNetworkPurpose::VlessRawTcp,
-                        candidates,
-                        scope,
-                        TlsHandshakeContext {
-                            deadline: dial.deadline,
-                            cancel: dial.cancel,
-                            facts: dial.facts,
-                            counters: dial.counters,
-                        },
-                    )
-                    .await?;
-                Ok((RawIo::with_tcp_socket(io, lease, reservation), peer))
-            }
-            Self::Reality(connector) => {
-                let io = connect_reality_client_io_candidates_with_ctx(
-                    connector,
-                    candidates,
-                    RawTransportDialContext {
-                        platform: dial.platform,
-                        scope,
-                        deadline: dial.deadline,
-                        cancel: dial.cancel,
-                        facts: dial.facts,
-                        counters: dial.counters,
-                    },
-                )
-                .await?;
-                Ok((io, fallback_peer))
-            }
-        }
     }
 }
 
@@ -907,10 +748,10 @@ mod socks_udp;
 pub(crate) use http_outbound::HttpOutboundEndpoint;
 pub(crate) use socks_outbound::SocksOutboundEndpoint;
 pub(crate) use socks_udp::map_proxy_failure_to_dispatch;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(crate) use socks_udp::{SocksUdpConnectionKind, SocksUdpReader, SocksUdpWriter};
 
-#[cfg(all(test, feature = "tun-tcp"))]
+#[cfg(all(test, feature = "udp-relay"))]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1261,7 +1102,7 @@ mod tests {
             .expect_err("hard policy Denied must not advance to second relay candidate");
         assert_eq!(
             denied_err,
-            crate::tun_udp_outbound::TunUdpError::Platform(PlatformNetworkError::PolicyDenied {
+            weneed_protocols::udp_hooks::UdpDispatchError::Platform(PlatformNetworkError::PolicyDenied {
                 reason: PlatformPolicyError::Denied,
             }),
             "expected exact PolicyDenied::Denied on hard policy denial"
@@ -1347,7 +1188,7 @@ mod tests {
                 let cfg = Arc::clone(&srv_cfg);
                 let hs = Arc::clone(&hs_srv);
                 tokio::spawn(async move {
-                    let mut tls = weneed_protocols::reality_async::RustlsAsyncStream::from_server(
+                    let mut tls = weneed_stream_transport::reality_async::RustlsAsyncStream::from_server(
                         tcp,
                         rustls::ServerConnection::new(cfg).unwrap(),
                     );

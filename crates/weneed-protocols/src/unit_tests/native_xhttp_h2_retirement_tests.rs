@@ -15,7 +15,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use weneed_reality_server_runtime::{AcceptedConnection, RealityServerAlpnProfile};
-use weneed_xhttp::reality_client::native_tests::{
+use weneed_stream_transport::reality_client::native_tests::{
     ORDINARY_ROOT, Peer, connector, deadlines, listener, observation_peer, reality_plan,
 };
 
@@ -542,4 +542,74 @@ async fn natural_h2_retirement_drains_the_sibling_then_waits_for_the_original_re
             .unwrap_or_else(|_| panic!("H2 retirement stalled for {close:?}"))
             .unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reality_stream_reports_the_actual_tcp_winner_after_refusal() -> io::Result<()> {
+    use crate::vless_raw_native::StreamSecurity;
+    use weneed_platform_net::test_support::ReservedClosedTcpEndpoint;
+
+    let (listener, destination) = listener();
+    let target = observation_peer(listener, false);
+    let mut server = RealityServer::bind_with_alpn_profile(
+        &reality_plan(destination, false),
+        destination,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        RealityServerAlpnProfile::H2,
+    )
+    .map_err(io::Error::other)?;
+    let address = server.local_addr().map_err(io::Error::other)?;
+    let key = server.public_key();
+    let (release, finish) = mpsc::sync_channel(1);
+    let peer = Peer::spawn(move |cancel| -> io::Result<SocketAddr> {
+        let pending = server.accept(cancel.clone()).map_err(io::Error::other)?;
+        let AcceptedConnection::Authenticated(session) =
+            pending.handshake().map_err(io::Error::other)?
+        else {
+            return Err(io::Error::other("expected authenticated secondary peer"));
+        };
+        let handoff = (*session)
+            .with_cancellation_poll(cancel, Duration::from_millis(20))?
+            .into_relay_handoff()
+            .map_err(io::Error::other)?;
+        let (_, socket, _, _) = handoff.into_parts();
+        finish
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(io::Error::other)?;
+        socket.local_addr()
+    });
+    let platform = PlatformNetwork::default();
+    let security = StreamSecurity::Reality(Arc::new(connector(
+        key,
+        None,
+        deadlines(),
+        platform.clone(),
+        ORDINARY_ROOT,
+    )));
+    let refused = ReservedClosedTcpEndpoint::reserve_loopback_ipv4();
+    let (stream, winner) = security
+        .connect_candidates(
+            crate::PlatformNetworkPurpose::VlessRawTcp,
+            &[(refused.addr(), None), (address, None)],
+            RawTransportDialContext {
+                platform: &platform,
+                scope: None,
+                deadline: Instant::now() + Duration::from_secs(30),
+                cancel: &CancellationToken::new(),
+                facts: &Arc::new(RawSessionFacts::new()),
+                counters: &Arc::new(RawCounters::default()),
+            },
+        )
+        .await
+        .map_err(io::Error::other)?;
+    assert_eq!(stream.negotiated_alpn(), Some(b"h2".as_slice()));
+    assert_eq!(winner, address);
+    assert_ne!(winner, refused.addr());
+    release.send(()).map_err(io::Error::other)?;
+    drop(stream);
+    let (remote, observed) =
+        tokio::task::spawn_blocking(move || (peer.join(), target.join())).await?;
+    assert_eq!(remote?, winner);
+    observed?;
+    Ok(())
 }

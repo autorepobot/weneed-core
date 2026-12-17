@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -15,8 +15,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use weneed_reality_server_flight::CancellationToken;
 
 use super::client::Dial;
-use super::drivers::Counters;
-use crate::platform_network::PreparedUdpSocket;
+use weneed_quic_transport::runtime::Counters;
+use weneed_platform_net::platform_network::PreparedUdpSocket;
 use crate::{PlatformNetworkError, PlatformNetworkPurpose};
 
 const MAX_WORKERS: usize = 2;
@@ -69,7 +69,7 @@ impl Workers {
                 .spawn(move || worker(&queue, &counters, index))
             {
                 Ok(handle) => {
-                    workers.counters.workers_started.fetch_add(1, Relaxed);
+                    workers.counters.record_worker_start();
                     workers.threads.push(handle);
                 }
                 Err(error) => {
@@ -94,7 +94,7 @@ impl Workers {
         while !self.threads.is_empty() {
             let now = Instant::now();
             if budget.is_some_and(|deadline| now >= deadline) {
-                self.counters.worker_budget_exceeded.store(true, Relaxed);
+                self.counters.record_worker_expiry();
                 budget = None;
             }
             while let Some(index) = self.threads.iter().position(JoinHandle::is_finished) {
@@ -114,16 +114,39 @@ impl Workers {
 
     fn join(&self, handle: JoinHandle<()>) {
         if handle.join().is_err() {
-            self.counters.task_failures.fetch_add(1, Relaxed);
+            self.counters.record_task_failure();
         }
-        self.counters.workers_joined.fetch_add(1, Relaxed);
+        self.counters.record_worker_join();
     }
 }
 
 impl Drop for Workers {
     fn drop(&mut self) {
         self.close();
-        // Explicit stop joins asynchronously. Unwind still keeps ownership.
+        // Explicit shutdown owns and waits for all workers. The emergency
+        // unwind path must not block the async thread that released the registry.
+        if tokio::runtime::Handle::try_current().is_ok()
+            && self.threads.iter().any(|handle| !handle.is_finished())
+        {
+            let handles = std::mem::take(&mut self.threads);
+            let counters = Arc::clone(&self.counters);
+            if let Err(error) = thread::Builder::new()
+                .name("quic-worker-reaper".to_owned())
+                .spawn(move || {
+                    for handle in handles {
+                        if handle.join().is_err() {
+                            counters.record_task_failure();
+                        }
+                        counters.record_worker_join();
+                    }
+                })
+            {
+                // The prepare queue is already closed; workers still exit.
+                self.counters.record_task_failure();
+                eprintln!("unable to start QUIC worker reaper: {error}");
+            }
+            return;
+        }
         while let Some(handle) = self.threads.pop() {
             self.join(handle);
         }
@@ -259,7 +282,7 @@ fn worker(queue: &Queue, counters: &Counters, index: usize) {
     while let Some(job) = queue.next(index) {
         if !job.reply.is_closed() {
             let result = catch_unwind(AssertUnwindSafe(job.prepare)).unwrap_or_else(|_| {
-                counters.task_failures.fetch_add(1, Relaxed);
+                counters.record_task_failure();
                 Err(PlatformNetworkError::Finalize {
                     kind: io::ErrorKind::Other.into(),
                 })

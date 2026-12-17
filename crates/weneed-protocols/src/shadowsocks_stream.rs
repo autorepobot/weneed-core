@@ -17,7 +17,7 @@ use weneed_routing_core::{Destination, DomainName, Host, Network};
 use zeroize::Zeroizing;
 
 use crate::anytls_uot::encode_socks5_addr;
-use crate::ntp_sync::{NtpClock, system_now_unix_ms};
+use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
 use crate::shadowsocks_crypto::{
     AEAD_TAG_LEN, AesEcbBlockCipher, MAX_SS2022_PADDING_LEN, ShadowsocksAeadCipher,
     derive_legacy_subkey, derive_ss2022_identity_subkey, derive_ss2022_session_subkey, fill_random,
@@ -1360,14 +1360,14 @@ impl<W: AsyncWrite + Unpin> ServerStreamWriter<W> {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl<R: AsyncRead + Unpin> crate::anytls_uot::UotAsyncRead for ClientStreamReader<R> {
     async fn uot_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.read_payload(buf).await
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl<W: AsyncWrite + Unpin> crate::anytls_uot::UotAsyncWrite for ClientStreamWriter<W> {
     async fn uot_write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         self.write_payload(buf).await

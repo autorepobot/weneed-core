@@ -86,13 +86,7 @@ impl PreparedUdpSocket {
     ///
     /// # Errors
     /// Returns [`PlatformNetworkError::Connect`] if cancelled, timed out, or the OS send fails.
-    #[cfg(any(
-        feature = "transport-quic",
-        feature = "transport-xhttp-h3",
-        feature = "transport-hysteria2",
-        feature = "transport-tuic",
-        test
-    ))]
+    #[cfg(any(feature = "quic", test))]
     pub async fn emit_initial_udp_noise(&mut self) -> Result<(), PlatformNetworkError> {
         let (Some(noise_arc), Some(peer_ip)) = (self.udp_noise.as_ref(), self.peer_ip) else {
             return Ok(());
@@ -181,12 +175,7 @@ pub struct LeasedUdpSocket {
 }
 
 /// Deconstructed components of a [`LeasedUdpSocket`] including its optional async `udpNoise` state.
-#[cfg(any(
-    feature = "transport-mkcp",
-    feature = "transport-quic",
-    feature = "transport-xhttp-h3",
-    test
-))]
+#[cfg(any(feature = "transport-mkcp", feature = "quic", test))]
 pub type LeasedUdpNoiseParts = (
     OutboundSocket<tokio::net::UdpSocket>,
     PathLease,
@@ -206,32 +195,17 @@ impl LeasedUdpSocket {
         self
     }
 
-    #[cfg(any(
-        feature = "transport-mkcp",
-        feature = "transport-quic",
-        feature = "transport-xhttp-h3"
-    ))]
+    #[cfg(any(feature = "transport-mkcp", feature = "quic"))]
     pub fn into_parts(self) -> (OutboundSocket<tokio::net::UdpSocket>, PathLease) {
         (self.socket, self.lease)
     }
 
-    #[cfg(any(
-        feature = "transport-mkcp",
-        feature = "transport-quic",
-        feature = "transport-xhttp-h3",
-        test
-    ))]
+    #[cfg(any(feature = "transport-mkcp", feature = "quic", test))]
     pub fn into_parts_with_udp_noise(self) -> LeasedUdpNoiseParts {
         (self.socket, self.lease, self.udp_noise, self.peer_ip)
     }
 
-    #[cfg(any(
-        feature = "transport-quic",
-        feature = "transport-xhttp-h3",
-        feature = "transport-hysteria2",
-        feature = "transport-tuic",
-        test
-    ))]
+    #[cfg(any(feature = "quic", test))]
     pub fn into_parts_with_sync_udp_noise(
         self,
     ) -> (
@@ -253,7 +227,7 @@ impl LeasedUdpSocket {
             feature = "transport-httpupgrade",
             feature = "transport-legacy-http",
             feature = "transport-mkcp",
-            feature = "transport-quic",
+            feature = "quic",
             feature = "transport-xhttp"
         )
     ))]

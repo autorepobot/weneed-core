@@ -132,7 +132,7 @@ fn spawn_mkcp_tls_echo_server(
                         let Ok(tls_server) = rustls::ServerConnection::new(cfg) else {
                             return;
                         };
-                        let mut tls = crate::reality_async::RustlsAsyncStream::new(
+                        let mut tls = weneed_stream_transport::reality_async::RustlsAsyncStream::new(
                             stream,
                             tls_server,
                         );
@@ -202,15 +202,13 @@ async fn mkcp_plain_dial_skips_local_unreachable_interleaved_candidates() {
     let monitor = drivers.monitor();
     let cancel = CancellationToken::new();
 
-    let (stream, _lease) = super::super::helpers::dial_mkcp_target_with_sources(
-        &platform,
-        &target,
-        MkcpDialSources::default(),
-        &options,
-        &owner,
-        Instant::now() + Duration::from_secs(5),
-        &cancel,
-    )
+    let stream = MkcpPath {
+        platform: &platform,
+        options: &options,
+        owner: &owner,
+        sources: MkcpDialSources::default(),
+    }
+    .plain(&target, Instant::now() + Duration::from_secs(5), &cancel)
     .await
     .expect("mKCP plain dial should skip unreachable IPv6 and connect to interleaved IPv4");
     drop(stream);
@@ -266,15 +264,13 @@ async fn mkcp_plain_dial_caps_failover_candidates_at_four() {
     );
     let drivers_cap = crate::mkcp::client::ClientDrivers::new(4);
     assert!(
-        super::super::helpers::dial_mkcp_target_with_sources(
-            &cap_platform,
-            &cap_target,
-            MkcpDialSources::default(),
-            &options,
-            &drivers_cap.handle(),
-            Instant::now() + Duration::from_secs(5),
-            &CancellationToken::new(),
-        )
+        MkcpPath {
+            platform: &cap_platform,
+            options: &options,
+            owner: &drivers_cap.handle(),
+            sources: MkcpDialSources::default(),
+        }
+        .plain(&cap_target, Instant::now() + Duration::from_secs(5), &CancellationToken::new())
         .await
         .is_err()
     );
@@ -310,15 +306,13 @@ async fn mkcp_plain_dial_stops_immediately_on_hard_policy_denial() {
         scope: None,
     };
     let drivers_denied = crate::mkcp::client::ClientDrivers::new(4);
-    let err = super::super::helpers::dial_mkcp_target_with_sources(
-        &denied_platform,
-        &denied_target,
-        MkcpDialSources::default(),
-        &options,
-        &drivers_denied.handle(),
-        Instant::now() + Duration::from_secs(5),
-        &CancellationToken::new(),
-    )
+    let err = MkcpPath {
+        platform: &denied_platform,
+        options: &options,
+        owner: &drivers_denied.handle(),
+        sources: MkcpDialSources::default(),
+    }
+    .plain(&denied_target, Instant::now() + Duration::from_secs(5), &CancellationToken::new())
     .await
     .err()
     .expect("hard policy Denied must fail without advancing");

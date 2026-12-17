@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::network_authority::{NetworkPath, NetworkSourceSnapshot, PathId};
+use weneed_platform_net::network_authority::{NetworkPath, NetworkSourceSnapshot, PathId};
 use crate::{NetworkAuthority, PlatformNetwork, PlatformNetworkPurpose};
 
 pub(super) fn network_snapshot(

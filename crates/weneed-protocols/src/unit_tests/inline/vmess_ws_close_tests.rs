@@ -102,6 +102,9 @@ async fn run_client(socket: TcpStream, closing: Closing) {
         Arc::clone(&facts),
         Arc::clone(&counters),
     );
+    let stop = writer.carrier_upload_stop().expect("physical close signal");
+    assert!(!writer.whole_connection_close());
+    assert!(!writer.response_end_stops_upload());
     let mut bytes = [0; 64];
     let n = reader
         .read(&mut bytes)
@@ -124,6 +127,7 @@ async fn run_client(socket: TcpStream, closing: Closing) {
         })
         .await;
     }
+    assert_eq!(stop.is_cancelled(), closing != Closing::Client);
     if closing == Closing::LateData {
         let error = writer
             .write(b"uncommitted")
@@ -140,11 +144,18 @@ async fn run_client(socket: TcpStream, closing: Closing) {
             .await
             .expect("orderly upload shutdown");
         assert_eq!(writer.finish_upload().await.expect("repeat closure"), end);
+        if closing == Closing::Client {
+            assert!(matches!(end, crate::vless_raw_io::VlessRawUploadEnd::RequestTerminalFlushed { .. }));
+            assert!(facts.snapshot().write_shutdown_at.is_none());
+        } else {
+            assert!(matches!(end, crate::vless_raw_io::VlessRawUploadEnd::WebSocketConnectionClosed { .. }));
+        }
     }
     writer
         .close_session()
         .await
         .expect("release WebSocket carrier");
+    assert!(stop.is_cancelled(), "late Close did not reach upload admission");
     let snapshot = facts.snapshot();
     assert_eq!(
         snapshot.first_failure.is_some(),

@@ -92,7 +92,7 @@ impl PortMappingGuard {
         {
             Ok(Some((k, ext))) => (Some(k), Some(ext)),
             Ok(None) => {
-                crate::log_runtime::emit_global_runtime_warn(
+                weneed_platform_net::log_runtime::emit_global_runtime_warn(
                     "protocol.hysteria2",
                     &format!(
                         "hysteria2 realm port mapping failed for {local_addr}; continuing with STUN candidates only"
@@ -101,7 +101,7 @@ impl PortMappingGuard {
                 (None, None)
             }
             Err(_) => {
-                crate::log_runtime::emit_global_runtime_warn(
+                weneed_platform_net::log_runtime::emit_global_runtime_warn(
                     "protocol.hysteria2",
                     &format!(
                         "hysteria2 realm port mapping timed out after {}s for {local_addr}; continuing with STUN candidates only",
@@ -134,7 +134,7 @@ impl PortMappingGuard {
                             )
                             .await;
                             if !matches!(renewed, Ok(true)) {
-                                crate::log_runtime::emit_global_runtime_warn(
+                                weneed_platform_net::log_runtime::emit_global_runtime_warn(
                                     "protocol.hysteria2",
                                     &format!(
                                         "hysteria2 realm port mapping renewal failed for internal UDP port {internal_port}"
@@ -688,9 +688,9 @@ async fn http_simple_request(
                 deadline,
                 || {
                     if cancel.is_cancelled() {
-                        Err(crate::platform_network::PlatformNetworkError::Cancelled)
+                        Err(weneed_platform_net::platform_network::PlatformNetworkError::Cancelled)
                     } else if Instant::now() >= deadline {
-                        Err(crate::platform_network::PlatformNetworkError::DeadlineExceeded)
+                        Err(weneed_platform_net::platform_network::PlatformNetworkError::DeadlineExceeded)
                     } else {
                         Ok(())
                     }

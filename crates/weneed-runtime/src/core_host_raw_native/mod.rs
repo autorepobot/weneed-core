@@ -11,13 +11,11 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use weneed_reality_server_flight::CancellationToken;
-
 use crate::native_socks_frontend::NativeFrontendAccounting;
-use crate::native_socks_results::{
-    CoreNativeSocksMemorySnapshot, RecordHeap, SessionRecords,
+use crate::native_socks_results::{CoreNativeSocksMemorySnapshot, RecordHeap, SessionRecords};
+use crate::socks_async_auth::{
+    SocksAsyncAuthObserver, SocksAsyncAuthReport, SocksAsyncAuthSnapshot,
 };
-use crate::socks_async_auth::{SocksAsyncAuthObserver, SocksAsyncAuthReport, SocksAsyncAuthSnapshot};
 use crate::socks_async_session::AsyncSocksSessionEvent;
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination};
 use crate::tcp_outbound::raw::RawDispatchBundle;
@@ -33,7 +31,7 @@ pub struct CoreNativeRawSocksSnapshot {
     pub grpc: Option<crate::grpc_client::GrpcClientSnapshot>,
     #[cfg(feature = "transport-mkcp")]
     pub mkcp: Option<crate::MkcpClientSnapshot>,
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    #[cfg(feature = "quic")]
     pub quic: Option<crate::QuicTransportSnapshot>,
     pub listener_alive: bool,
     pub owner_alive: bool,
@@ -118,6 +116,7 @@ pub struct CoreNativeRawSocksReport {
     pub auth: Option<SocksAsyncAuthReport>,
     pub shutdown_duration: Duration,
     pub frontend_drain: crate::DrainOutcome,
+    pub listener_tasks: ListenerTaskReport,
     pub shutdown_bound_exceeded: bool,
     pub resource_cleanup_clean: bool,
     pub clean: bool,
@@ -186,6 +185,7 @@ pub(crate) struct CoreNativeRawSocksObserver {
     record_capacity: usize,
     state: Mutex<ObservationState>,
     stop_at: OnceLock<Instant>,
+    admission: OnceLock<crate::native_socks_frontend::AdmissionHandle>,
     auth: OnceLock<SocksAsyncAuthObserver>,
     registry: Arc<RawRegistry>,
     counters: Arc<RawCounters>,
@@ -194,8 +194,8 @@ pub(crate) struct CoreNativeRawSocksObserver {
     grpc: Option<crate::grpc_client::GrpcClientMonitor>,
     #[cfg(feature = "transport-mkcp")]
     mkcp: Option<crate::mkcp::client::ClientDriverMonitor>,
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    quic: Option<Arc<crate::vless_quic::client::ClientRegistry>>,
+    #[cfg(feature = "quic")]
+    quic: Option<weneed_quic_transport::runtime::Monitor>,
 }
 impl ObservationState {
     fn new(active_capacity: usize, handshake_capacity: usize) -> Self {
@@ -232,22 +232,23 @@ impl CoreNativeRawSocksObserver {
                 policy.listener().max_pending_handshakes(),
             )),
             stop_at: OnceLock::new(),
+            admission: OnceLock::new(),
             auth: OnceLock::new(),
             registry: Arc::clone(&bundle.registry),
             counters: Arc::clone(&bundle.io_counters),
             workers: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "transport-grpc")]
             grpc: bundle
-                .grpc
-                .as_ref()
-                .map(crate::grpc_client::GrpcClientRegistry::monitor),
+                .transports()
+                .and_then(crate::tcp_outbound::raw::TransportOwner::grpc_monitor),
             #[cfg(feature = "transport-mkcp")]
             mkcp: bundle
-                .mkcp
-                .as_ref()
-                .map(crate::mkcp::client::ClientDrivers::monitor),
-            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-            quic: bundle.quic.clone(),
+                .transports()
+                .and_then(crate::tcp_outbound::raw::TransportOwner::mkcp_monitor),
+            #[cfg(feature = "quic")]
+            quic: bundle
+                .transports()
+                .map(crate::tcp_outbound::raw::TransportOwner::quic_monitor),
         }
     }
     fn update(&self, f: impl FnOnce(&mut CoreNativeRawSocksSnapshot)) {
@@ -257,6 +258,19 @@ impl CoreNativeRawSocksObserver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .snapshot);
     }
+
+    pub(crate) fn admission(&self) -> Option<crate::native_socks_frontend::AdmissionHandle> {
+        self.admission.get().cloned()
+    }
+
+    pub(crate) fn has_active_ingress(&self) -> bool {
+        let snapshot = self.snapshot();
+        snapshot.active > 0
+            || snapshot.registry_entries > 0
+            || snapshot.raw_io > 0
+            || self.registry.draining_ingress() > 0
+    }
+
     pub(crate) fn snapshot(&self) -> CoreNativeRawSocksSnapshot {
         let mut s = self
             .state
@@ -278,9 +292,9 @@ impl CoreNativeRawSocksObserver {
                 .as_ref()
                 .map(crate::mkcp::client::ClientDriverMonitor::snapshot);
         }
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-        {
-            s.quic = self.quic.as_deref().map(crate::vless_quic::client::ClientRegistry::snapshot);
+        #[cfg(feature = "quic")]
+        if let Some(transport) = &self.quic {
+            s.quic = transport.snapshot();
         }
         s.registry_entries = self.registry.len();
         (s.establishment_attempts, s.establishment_peak) = self.counters.attempts.values();
@@ -300,7 +314,9 @@ impl CoreNativeRawSocksObserver {
         s
     }
     fn state(&self) -> std::sync::MutexGuard<'_, ObservationState> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn memory_snapshot(&self) -> CoreNativeSocksMemorySnapshot {
@@ -312,7 +328,9 @@ impl CoreNativeRawSocksObserver {
     }
 
     pub(crate) fn take_session(&self) -> Option<CoreNativeRawSocksSessionRecord> {
-        self.state().records.pop(CoreNativeRawSocksSessionRecord::heap)
+        self.state()
+            .records
+            .pop(CoreNativeRawSocksSessionRecord::heap)
     }
 
     pub(crate) fn drain_sessions(&self) -> Vec<CoreNativeRawSocksSessionRecord> {
@@ -388,11 +406,12 @@ impl NativeFrontendAccounting for CoreNativeRawSocksObserver {
             }
         });
     }
-    fn session_admitted(&self) -> usize {
-        let mut id = 0;
+    fn session_admitted(&self) -> crate::vless_raw_state::SessionRegistration {
+        let registration = self
+            .registry
+            .register_with_report_details(self.record_capacity != 0);
         self.update(|s| {
             s.accepted += 1;
-            id = s.accepted;
             s.active += 1;
             s.active_peak = s.active_peak.max(s.active);
             s.handshakes += 1;
@@ -400,9 +419,7 @@ impl NativeFrontendAccounting for CoreNativeRawSocksObserver {
             s.sockets += 1;
             s.tasks_started += 1;
         });
-        self.registry
-            .insert_with_report_details(id, self.record_capacity != 0);
-        id
+        registration
     }
     fn handshake_released(&self) {
         self.update(|s| s.handshakes -= 1);
@@ -414,13 +431,6 @@ impl NativeFrontendAccounting for CoreNativeRawSocksObserver {
             s.tasks_finished += 1;
         });
     }
-    fn session_finished_id(&self, id: usize) {
-        self.registry.remove(id);
-        self.session_finished();
-    }
-    fn session_cancellation(&self, id: usize) -> Option<CancellationToken> {
-        self.registry.get(id).map(|f| f.cancellation.clone())
-    }
     fn session_future_started(&self, bytes: usize) {
         self.update(|s| {
             s.session_future_bytes += bytes;
@@ -429,6 +439,10 @@ impl NativeFrontendAccounting for CoreNativeRawSocksObserver {
     }
     fn session_future_finished(&self, bytes: usize) {
         self.update(|s| s.session_future_bytes -= bytes);
+    }
+    #[cfg(feature = "transport-ws")]
+    fn observe_inbound_ws(&self, snapshot: &crate::WsClosureSnapshot) {
+        self.state().totals.inbound_ws.observe(snapshot);
     }
     fn observe_session(&self, event: AsyncSocksSessionEvent, _at: Instant) {
         self.update(|s| match event {
@@ -496,7 +510,9 @@ impl NativeFrontendAccounting for CoreNativeRawSocksObserver {
         state.totals.record(sample);
         let s = &mut state.snapshot;
         s.reports_completed = s.reports_completed.saturating_add(1);
-        s.close_errors = s.close_errors.saturating_add(usize::from(report.close_error.is_some()));
+        s.close_errors = s
+            .close_errors
+            .saturating_add(usize::from(report.close_error.is_some()));
         match report.result {
             Ok(AsyncRawSocksSessionTermination::Blocked) => s.blocked += 1,
             Ok(AsyncRawSocksSessionTermination::AddressRejected) => s.address_rejected += 1,
@@ -508,7 +524,12 @@ impl NativeFrontendAccounting for CoreNativeRawSocksObserver {
             return;
         }
         let result = state.records.try_push_with(self.record_capacity, || {
-            let record = CoreNativeRawSocksSessionRecord { id, admitted_at, peer_addr, report };
+            let record = CoreNativeRawSocksSessionRecord {
+                id,
+                admitted_at,
+                peer_addr,
+                report,
+            };
             let heap = record.heap();
             (record, heap)
         });
@@ -520,11 +541,23 @@ impl NativeFrontendAccounting for CoreNativeRawSocksObserver {
     }
 }
 
-mod prepared;
-mod listeners;
+mod admission;
+mod listener_tasks;
+pub use listener_tasks::ListenerTaskReport;
+mod bindings;
+mod completion;
+mod datagram_listeners;
 mod inbound_setup;
+mod listeners;
 mod owner;
-mod unix_and_udp;
+mod prepared;
+mod session_tasks;
+mod startup_io;
+#[cfg(feature = "transport-xhttp")]
+mod xhttp_listeners;
+pub(crate) use startup_io::StartupIo;
+#[cfg(unix)]
+mod unix;
 
 pub(crate) use listeners::NativeRawCoreService;
 pub(crate) use prepared::PreparedNativeRawCore;
@@ -534,3 +567,7 @@ pub(crate) use prepared::RawCoreTestFault;
 #[cfg(all(test, feature = "transport-xhttp"))]
 #[path = "../unit_tests/core_host_raw_memory_tests.rs"]
 mod memory_tests;
+
+#[cfg(all(test, feature = "tun-tcp"))]
+#[path = "../unit_tests/inbound_budgets.rs"]
+mod inbound_budgets;

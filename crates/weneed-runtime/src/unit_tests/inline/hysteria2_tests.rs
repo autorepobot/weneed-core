@@ -50,7 +50,7 @@ fn accounts_crud_redaction_and_live_kick() {
     assert!(authed.account_cancel.is_cancelled());
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -260,7 +260,7 @@ fn loopback_gecko_tcp_udp_and_masquerade() {
     server_core.shutdown().unwrap();
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[test]
 #[allow(
     clippy::too_many_lines,

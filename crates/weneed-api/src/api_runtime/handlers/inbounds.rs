@@ -196,8 +196,7 @@ pub(super) fn handle_inbound_subroute(
             };
             let res = state
                 .bridge
-                .generation_state()
-                .try_mutate(expected, |_| mgr.set_auth_mode(&tag, &parsed));
+                .mutate_accounts(expected, &mgr, &state.auth_revoke, || mgr.set_auth_mode(&tag, &parsed));
             match res {
                 Ok((
                     new_gen,
@@ -299,8 +298,7 @@ pub(super) fn handle_inbound_subroute(
             };
             let res = state
                 .bridge
-                .generation_state()
-                .try_mutate(expected, |_| mgr.add_user(&tag, &parsed));
+                .mutate_accounts(expected, &mgr, &state.auth_revoke, || mgr.add_user(&tag, &parsed));
             match res {
                 Ok((
                     new_gen,
@@ -398,8 +396,7 @@ pub(super) fn handle_inbound_subroute(
                 };
                 let res = state
                     .bridge
-                    .generation_state()
-                    .try_mutate(expected, |_| mgr.patch_user(&tag, &id, &parsed));
+                    .mutate_accounts(expected, &mgr, &state.auth_revoke, || mgr.patch_user(&tag, &id, &parsed));
                 return match res {
                     Ok((
                         new_gen,
@@ -456,8 +453,7 @@ pub(super) fn handle_inbound_subroute(
                 };
                 let res = state
                     .bridge
-                    .generation_state()
-                    .try_mutate(expected, |_| mgr.delete_user(&tag, &id, &parsed));
+                    .mutate_accounts(expected, &mgr, &state.auth_revoke, || mgr.delete_user(&tag, &id, &parsed));
                 return match res {
                     Ok((
                         new_gen,

@@ -72,7 +72,7 @@ fn free_v4_tcp_udp_port() -> u16 {
     crate::test_ports::free_v4_tcp_udp_port()
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn free_v4_udp_port() -> u16 {
     crate::test_ports::free_v4_udp_port()
 }
@@ -298,7 +298,7 @@ impl Drop for EchoTcpServer {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_platform_net::test_support::UdpEchoServer;
 
 struct RealityObservationTarget {
@@ -553,7 +553,7 @@ fn socks5_tcp_echo_retry(socks_port: u16, host: &str, target_port: u16, payload:
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn udp_direct_roundtrip_once(udp_in_port: u16, payload: &[u8]) -> std::io::Result<Vec<u8>> {
     let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     sock.set_read_timeout(Some(Duration::from_millis(800)))?;
@@ -563,7 +563,7 @@ fn udp_direct_roundtrip_once(udp_in_port: u16, payload: &[u8]) -> std::io::Resul
     Ok(buf[..n].to_vec())
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn udp_direct_echo_retry(udp_in_port: u16, payload: &[u8]) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
@@ -894,17 +894,17 @@ fn anytls_native_group2_tcp_and_uot_dataplane() {
     let srv_port = free_v4_port();
     let socks_v2 = free_v4_port();
     let socks_v1 = free_v4_port();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp1 = UdpEchoServer::start();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp2 = UdpEchoServer::start();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let (udp_v2_port, udp_v1_port) = (free_v4_udp_port(), free_v4_udp_port());
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let (udp_v2_port, udp_v1_port) = (0u16, 0u16);
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp1_port = udp1.port;
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let udp1_port = 9u16;
 
     let srv = start_core(
@@ -930,7 +930,7 @@ fn anytls_native_group2_tcp_and_uot_dataplane() {
         json!({"when": {"inbound": ["s-v2"]}, "action": {"type": "route", "outbound": "o-v2"}}),
         json!({"when": {"inbound": ["s-v1"]}, "action": {"type": "route", "outbound": "o-v1"}}),
     ];
-    if cfg!(feature = "tun-tcp") {
+    if cfg!(feature = "udp-relay") {
         inbounds.push(json!({
             "tag": "u-v2", "protocol": "direct",
             "listen": {"address": "127.0.0.1", "port": udp_v2_port, "networks": ["udp"]},
@@ -984,7 +984,7 @@ fn anytls_native_group2_tcp_and_uot_dataplane() {
         h.join().unwrap();
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     {
         assert_eq!(udp_direct_echo_retry(udp_v2_port, b"uot-v2-connect-echo"), b"uot-v2-connect-echo");
         assert_eq!(udp_direct_echo_retry(udp_v1_port, b"uot-v1-echo"), b"uot-v1-echo");
@@ -1361,13 +1361,13 @@ fn anytls_native_group5_udp_relay_disabled() {
         .to_string(),
         &dir.0,
     );
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp_echo = UdpEchoServer::start();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp_in_port = free_v4_udp_port();
     let g5_inbounds = [
         json!({"tag": "s", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": socks_port}, "settings": {"versions": ["5"], "udpRelay": false}}),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         json!({
             "tag": "u-in", "protocol": "direct",
             "listen": {"address": "127.0.0.1", "port": udp_in_port, "networks": ["udp"]},
@@ -1393,7 +1393,7 @@ fn anytls_native_group5_udp_relay_disabled() {
 
     assert_eq!(socks5_tcp_echo_retry(socks_port, "127.0.0.1", echo.port, b"tcp-still-works"), b"tcp-still-works");
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     {
         assert!(udp_direct_roundtrip_once(udp_in_port, b"blocked").is_err());
         assert_eq!(udp_echo.hits.load(Ordering::Acquire), 0);
@@ -1783,7 +1783,7 @@ fn anytls_native_group7_session_pool_and_eviction() {
         drop(s1);
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert_eq!(dial_seq.load(Ordering::Acquire), 1);
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         assert!(client.observer().snapshot(0).unwrap().sessions.len() <= 1);
 
         // Reuse while gens match
@@ -2425,7 +2425,7 @@ fn anytls_native_group10_full_core_linkage() {
     let dns_srv_port = free_v4_port();
     let dns_socks_port = free_v4_port();
     let dns_in_port = free_v4_tcp_udp_port();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let dns_udp_relay_port = free_v4_udp_port();
     let srv_dns = start_core(
         &json!({
@@ -2449,7 +2449,7 @@ fn anytls_native_group10_full_core_linkage() {
     let cli_dns_inbounds = [
         json!({"tag": "dns-in", "protocol": "dns", "listen": {"address": "127.0.0.1", "port": dns_in_port}}),
         json!({"tag": "s-dns", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": dns_socks_port}, "settings": {"versions": ["5"], "udpRelay": false}}),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         json!({
             "tag": "dns-udp-in", "protocol": "direct",
             "listen": {"address": "127.0.0.1", "port": dns_udp_relay_port, "networks": ["udp"]},
@@ -2513,7 +2513,7 @@ fn anytls_native_group10_full_core_linkage() {
     assert_eq!(parse_dns_first_a(&rbody), Some(Ipv4Addr::new(127, 0, 0, 77)));
 
     // Relay raw DNS UDP query over sing-UoTv2 through AnyTLS
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     {
         let uresp = udp_direct_echo_retry(dns_udp_relay_port, &build_dns_a_query(0x9999, "udp.example"));
         assert_eq!(parse_dns_first_a(&uresp), Some(Ipv4Addr::LOCALHOST));

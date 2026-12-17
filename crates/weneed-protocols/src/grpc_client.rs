@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 use weneed_config_adapter::GrpcPlan;
 
 use crate::grpc_transport::{GrpcStream, StreamLease};
-use crate::grpc_wire::{GrpcMode, StatusPolicy, encode_timeout};
+use weneed_stream_transport::grpc_wire::{GrpcMode, StatusPolicy, encode_timeout};
 use crate::vless_raw_io::RawIo;
 use crate::{GrpcCorePolicy, GrpcResponsePolicy};
 
@@ -115,6 +115,22 @@ pub struct GrpcClientSnapshot {
     /// Later health checks which reused an already unacknowledged h2 PING.
     pub retained_probe_checks: usize,
 }
+
+impl GrpcClientSnapshot {
+    /// All physical connections, outstanding stream reservations and parent jobs retired.
+    #[must_use]
+    pub const fn clean(self) -> bool {
+        self.physical_connections == 0
+            && self.active_streams == 0
+            && self.pending_admission == 0
+            && self.pending_stream_reservations == 0
+            && self.buffered_wire_and_data_bytes == 0
+            && self.parent_task_panics == 0
+            && self.parent_tasks_started == self.parent_tasks_finished
+            && self.parent_tasks_started == self.parent_tasks_joined
+    }
+}
+
 #[derive(Default)]
 struct CounterValues {
     panics: AtomicUsize,
@@ -204,7 +220,7 @@ struct Parent {
     changed: Notify,
     counters: Arc<CounterValues>,
     network_lease: Option<crate::PathLease>,
-    tls_guard: Option<crate::raw_tls_config::ClientTlsSessionGuard>,
+    tls_guard: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard>,
 }
 struct Lease {
     parent: Arc<Parent>,
@@ -534,7 +550,7 @@ impl GrpcClientPool {
         if parent
             .tls_guard
             .as_ref()
-            .is_some_and(crate::raw_tls_config::ClientTlsSessionGuard::is_stale)
+            .is_some_and(weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard::is_stale)
         {
             parent.accepting.store(false, Ordering::Release);
             parent.permits.close();

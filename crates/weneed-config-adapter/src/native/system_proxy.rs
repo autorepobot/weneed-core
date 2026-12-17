@@ -13,7 +13,7 @@ use super::{
 use crate::json::JsonObject;
 use crate::{
     ConfigError, ConfigWarning, InboundHandlerPlan, InboundListenPlan, InboundProtocolPlan,
-    SocksAuthPlan, StreamNetwork, StreamPlan, StreamSecurityPlan,
+    SocksAuthPlan, StreamNetwork, StreamSecurityPlan,
 };
 
 /// Global QUIC UDP transport switches (`general.quic`).
@@ -550,19 +550,7 @@ impl PendingSystemProxy {
                     socks.total_user_count() > 0 || socks.auth() != SocksAuthPlan::NoAuth,
                 )
             }
-            InboundProtocolPlan::Vless(_)
-            | InboundProtocolPlan::Vmess(_)
-            | InboundProtocolPlan::AnyTls(_)
-            | InboundProtocolPlan::Hysteria2(_)
-            | InboundProtocolPlan::Tuic(_)
-            | InboundProtocolPlan::HysteriaRealm(_)
-            | InboundProtocolPlan::Trojan(_)
-            | InboundProtocolPlan::Shadowsocks(_)
-            | InboundProtocolPlan::Direct(_)
-            | InboundProtocolPlan::SniRouter(_)
-            | InboundProtocolPlan::VlessReverse(_)
-            | InboundProtocolPlan::Redirect(_)
-            | InboundProtocolPlan::Tproxy(_) => {
+            _ => {
                 return Err(invalid(
                     &path,
                     "systemProxy inbound protocol must be http, mixed, or socks",
@@ -577,7 +565,6 @@ impl PendingSystemProxy {
             });
         }
 
-        let _ = StreamPlan::is_plain_tcp_marker_unused;
         Ok(Some(NativeSystemProxyPlan {
             inbound_tag,
             endpoint,
@@ -587,11 +574,6 @@ impl PendingSystemProxy {
         }))
     }
 }
-
-trait StreamPlanMarker {
-    fn is_plain_tcp_marker_unused(&self) {}
-}
-impl StreamPlanMarker for StreamPlan {}
 
 fn normalize_system_proxy_ip(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {

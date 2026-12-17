@@ -22,7 +22,7 @@ use crate::grpc_transport::{GrpcStream, StreamLease};
 use crate::grpc_wire::{GrpcMode, ResponseCompletion, StatusPolicy};
 use crate::reality_async::RustlsAsyncStream;
 use crate::reality_client::{NativeRealityEstablished, RealityClientConnector};
-use crate::xhttp_request_cancellation::XhttpRequestCancellation;
+use weneed_platform_net::PlatformCancellationSet;
 
 trait TestIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> TestIo for T {}
@@ -106,7 +106,7 @@ async fn connect(
             address,
             None,
             Some(Instant::now() + BOUND),
-            XhttpRequestCancellation::single(CancellationToken::new()),
+            PlatformCancellationSet::single(CancellationToken::new()),
             |_| {},
         )
         .await

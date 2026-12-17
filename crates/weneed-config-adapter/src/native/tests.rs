@@ -4664,7 +4664,11 @@ fn anytls_inbound_outbound_validation_and_linkage() {
         TunHostPlatform::Linux,
     )
     .unwrap();
-    assert_eq!(linux_unix.inbounds()[0].anytls().unwrap().unix_listen(), Some(("/tmp/anytls-in.sock", Some(0o660))));
+    let inbound = &linux_unix.inbounds()[0];
+    assert!(inbound.anytls().is_some());
+    assert_eq!(inbound.unix_listeners().len(), 1);
+    let socket = inbound.unix_listeners().first().expect("Unix listener");
+    assert_eq!((socket.path(), socket.mode()), ("/tmp/anytls-in.sock", Some(0o660)));
     let OutboundProtocolPlan::AnyTls(unix_out) = linux_unix.outbounds()[0].protocol() else { panic!() };
     assert_eq!(unix_out.endpoint().unix_path(), Some("/tmp/anytls-out.sock"));
     assert!(unix_out.endpoint().network().is_none());
@@ -6001,10 +6005,11 @@ fn trojan_inbound_outbound_validation_security_carriers_mux_ss_and_warnings() {
         TunHostPlatform::Linux,
     )
     .unwrap();
-    assert_eq!(
-        linux_plan.inbounds()[0].trojan().unwrap().unix_listen(),
-        Some(("/tmp/trojan-in.sock", Some(0o660)))
-    );
+    let inbound = &linux_plan.inbounds()[0];
+    assert!(inbound.trojan().is_some());
+    assert_eq!(inbound.unix_listeners().len(), 1);
+    let socket = inbound.unix_listeners().first().expect("Unix listener");
+    assert_eq!((socket.path(), socket.mode()), ("/tmp/trojan-in.sock", Some(0o660)));
 
     let existing = [trojan_password_sha224_hex("pw1")];
     let live_ok = validate_trojan_live_user(

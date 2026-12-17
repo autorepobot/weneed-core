@@ -5,7 +5,7 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::sync::Notify;
 use weneed_reality_server_flight::CancellationToken;
 
@@ -22,7 +22,7 @@ struct ExitGuard {
     outcome: Exit,
     published: Arc<OnceLock<Exit>>,
     accept_stop: AcceptStopSignal,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     completion: Arc<Notify>,
 }
 
@@ -30,7 +30,7 @@ impl Drop for ExitGuard {
     fn drop(&mut self) {
         self.published.get_or_init(|| self.outcome);
         self.accept_stop.mark_stopped();
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         self.completion.notify_one();
     }
 }
@@ -55,7 +55,7 @@ pub(super) struct Worker {
     accept_stop: AcceptStopSignal,
     published: Arc<OnceLock<Exit>>,
     thread: Option<JoinHandle<io::Result<()>>>,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     completion: Arc<Notify>,
 }
 
@@ -71,13 +71,13 @@ impl Worker {
         };
         let accept_stop = AcceptStopSignal::new();
         let published = Arc::new(OnceLock::new());
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         let completion = Arc::new(Notify::new());
         let guard = ExitGuard {
             outcome: Exit::Panicked,
             published: Arc::clone(&published),
             accept_stop: accept_stop.clone(),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             completion: Arc::clone(&completion),
         };
         let thread = thread::Builder::new()
@@ -98,22 +98,20 @@ impl Worker {
             accept_stop,
             published,
             thread: Some(thread),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             completion,
         })
     }
 
-    pub(super) fn stop_accepting_handle(&self) -> impl Fn() + Send + Sync + 'static + use<> {
-        let signal = self.accept_stop.clone();
-        let published = Arc::clone(&self.published);
-        move || signal.trigger_and_wait(|| published.get().is_some())
+    pub(super) fn accept_stop_signal(&self) -> AcceptStopSignal {
+        self.accept_stop.clone()
     }
 
     pub(super) fn failed(&self) -> bool {
         matches!(self.published.get(), Some(Exit::Failed | Exit::Panicked))
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(super) async fn wait_finished(&mut self) {
         // The single TUN waiter can be dropped and polled again by select!.
         if self.published.get().is_none() {
@@ -189,7 +187,7 @@ mod tests {
         assert!(worker.failed());
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     #[test]
     fn tun_completion_observes_published_outcome_even_on_unwind() {
         for expected in [Exit::Cancelled, Exit::Failed, Exit::Panicked] {

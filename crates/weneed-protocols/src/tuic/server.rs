@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::sync::atomic::AtomicU16;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,17 +24,18 @@ use bytes::Bytes;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use rustls::pki_types::CertificateDer;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::sync::Semaphore;
+#[cfg(feature = "udp-relay")]
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use weneed_config_adapter::{
     GeneralQuicLimits, InboundAccessControl, InboundHandlerPlan, NativeQuicCongestion,
     NativeQuicGeneralPlan, NativeTuicInboundPlan,
 };
-use weneed_h3_transport::congestion::{BbrProfile, CongestionStrategy, ProfiledBbrConfig};
+use weneed_quic_transport::congestion::{BbrProfile, CongestionStrategy, ProfiledBbrConfig};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Host, InboundIdentity, InboundProtocol, Network};
 
@@ -42,31 +43,33 @@ use super::accounts::{TuicAuthenticatedUser, TuicInboundRuntime};
 use super::pre_auth::{StagedWork, wait_for_authentication};
 use super::protocol::{
     CLOSE_ERR_CODE_OK, CLOSE_ERR_CODE_PROTOCOL, CMD_AUTHENTICATE, CMD_CONNECT, CMD_DISSOCIATE,
-    CMD_PACKET, InboundDatagram, TUIC_VERSION, TuicAddress, decode_datagram, encode_heartbeat,
+    CMD_PACKET, TUIC_VERSION, TuicAddress, encode_heartbeat,
+};
+#[cfg(feature = "udp-relay")]
+use super::protocol::{
+    InboundDatagram, UdpFragments, decode_datagram, encode_packet_datagrams, encode_packet_uni,
     read_packet_uni_after_cmd,
 };
-#[cfg(feature = "tun-tcp")]
-use super::protocol::{UdpFragments, encode_packet_datagrams, encode_packet_uni};
 use super::uot::{classify_tuic_magic_domain, is_forbidden_sing_mux_domain};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::uot::{
     MAX_UOT_UDP_FRAME, QuicBiIo, UotMagicKind, decode_socks5_addr_async, encode_addr_parser_dest,
     read_uot_length_packet, read_uot_multi_packet,
 };
 use crate::connection_policy::AdmittedPolicySession;
 use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeUploadReady};
-use crate::ntp_sync::NtpClock;
-use crate::outbound_mux_pool::{MuxRegistryGuard, NullMuxObserver};
-use crate::quic_shared::{
+use weneed_platform_net::ntp_clock::NtpClock;
+use crate::hooks::NullMuxObserver;
+use weneed_quic_transport::{
     MultiSocketUdpAdapter, QuicMemoryBudget, QuicTransportSpec, QuicWindowDefaults,
     build_transport_windows, congestion_factory, prepare_endpoint_config,
 };
-use crate::raw_tls_config::{PreparedServerTls, prepared_server_with_admission};
-use crate::sni_router::SniRouterServices;
+use weneed_tls_certs::raw_tls_config::{PreparedServerTls, prepared_server_with_admission};
+use crate::inbound::InboundServices;
 use crate::socks_handshake::{PendingSocksConnect, SocksConnectHost, SocksReplyVersion};
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
-use crate::stats_runtime::NewConnectionMetadata;
-use crate::tls_client_auth::ClientCertificateAdmission;
+use crate::stats_hooks::NewConnectionMetadata;
+use weneed_tls_certs::tls_client_auth::ClientCertificateAdmission;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_LISTEN_ORIGIN_ENTRIES: usize = 4096;
@@ -156,7 +159,7 @@ impl rustls::server::ResolvesServerCert for ScopedAddrCertResolver {
         &self,
         client_hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        let _guard = crate::raw_tls_config::enter_tls_handshake_addrs(self.peer_ip, self.local_ip);
+        let _guard = weneed_tls_certs::raw_tls_config::enter_tls_handshake_addrs(self.peer_ip, self.local_ip);
         self.inner.resolve(client_hello)
     }
 }
@@ -369,12 +372,6 @@ impl PreparedTuicInbound {
     }
 }
 
-pub struct BoundTuicSocket {
-    pub socket: std::net::UdpSocket,
-    pub local_addr: SocketAddr,
-    pub access_control: Option<Arc<InboundAccessControl>>,
-}
-
 fn effective_stream_limit(local_max: u32, global_max: u32) -> u32 {
     if global_max > 0 {
         local_max.min(global_max).max(1)
@@ -389,8 +386,8 @@ fn effective_stream_limit(local_max: u32, global_max: u32) -> u32 {
 /// Returns an I/O error if no sockets are provided, endpoint/TLS setup fails, or socket wrapping fails.
 pub fn prepare_tuic_endpoint(
     prepared: &PreparedTuicInbound,
-    bound_sockets: Vec<BoundTuicSocket>,
-    services: &SniRouterServices,
+    bound_sockets: Vec<crate::inbound::BoundDatagram>,
+    services: &InboundServices,
     max_pending_handshakes: usize,
 ) -> io::Result<(
     quinn::Endpoint,
@@ -422,7 +419,7 @@ pub fn prepare_tuic_endpoint(
         let bound_addr = bs.socket.local_addr().unwrap_or(bs.local_addr);
         let acl = bs.access_control;
         let base = quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, bs.socket)?;
-        let filtered = crate::vless_quic::wrap_abstract_udp_socket(base, socket_quic_general);
+        let filtered = crate::quic_socket::wrap_abstract_udp_socket(base, socket_quic_general);
         let tracked: Arc<dyn quinn::AsyncUdpSocket> = PerListenUdpSocket::new(
             filtered,
             bound_addr,
@@ -494,7 +491,7 @@ fn build_server_transport_config(
         max_concurrent_uni_streams: Some(stream_limit),
         congestion_override: Some(factory),
     });
-    let cost = crate::vless_quic::configure_datagram_budget(
+    let cost = weneed_quic_transport::runtime::configure_datagram_budget(
         &mut transport, windows, prepared.plan.datagram_queues(),
     );
     (transport, cost)
@@ -513,7 +510,7 @@ fn select_tuic_per_conn_tls_config(
     local_ip: Option<IpAddr>,
     raw_hello: Option<&[u8]>,
 ) -> rustls::ServerConfig {
-    let base_tls = crate::raw_tls_config::refresh_server_config_ech_for_hello(
+    let base_tls = weneed_tls_certs::raw_tls_config::refresh_server_config_ech_for_hello(
         &prepared.tls.config,
         raw_hello,
     );
@@ -534,7 +531,7 @@ fn select_tuic_per_conn_tls_config(
 fn build_tuic_per_conn_config(
     prepared: &PreparedTuicInbound,
     base_transport: &Arc<quinn::TransportConfig>,
-    services: &SniRouterServices,
+    services: &InboundServices,
     peer_addr: SocketAddr,
     origin: &ListenPacketOrigin,
     raw_hello: Option<&[u8]>,
@@ -571,11 +568,11 @@ pub async fn run_tuic_endpoint(
     primary_acl: Option<Arc<InboundAccessControl>>,
     per_conn_cost: u64,
     local_addr: SocketAddr,
-    services: Arc<SniRouterServices>,
-    listener_budget: Arc<crate::connection_budget::ConnectionBudget>,
+    services: Arc<InboundServices>,
+    listener_budget: Arc<weneed_platform_net::connection_budget::ConnectionBudget>,
     max_active_sessions: usize,
     memory_budget: Arc<QuicMemoryBudget>,
-    parent: CancellationToken,
+    accept_stop: CancellationToken,
     stop: CancellationToken,
 ) {
     let active_connections = Arc::new(AtomicUsize::new(0));
@@ -584,13 +581,18 @@ pub async fn run_tuic_endpoint(
     let (base_transport, _) =
         build_server_transport_config(&prepared, services.max_streams_per_connection);
     let base_transport = Arc::new(base_transport);
+    let mut accepting = true;
 
     loop {
         tokio::select! {
             biased;
-            () = parent.cancelled() => break,
             () = stop.cancelled() => break,
-            incoming = endpoint.accept() => {
+            () = accept_stop.cancelled(), if accepting => {
+                accepting = false;
+                endpoint.set_server_config(None);
+            }
+            _ = tasks.join_next(), if !tasks.is_empty() => {}
+            incoming = endpoint.accept(), if accepting => {
                 let Some(incoming) = incoming else { break };
                 let peer_addr = SocketAddr::new(
                     incoming.remote_address().ip().to_canonical(),
@@ -625,6 +627,10 @@ pub async fn run_tuic_endpoint(
                     .initial_hellos
                     .as_ref()
                     .map_or(Ok(None), |cache| cache.try_take_or_waiter(peer_addr, &orig_dcid));
+                let Some(activity) = services.registry.admit_ingress(&accept_stop) else {
+                    incoming.refuse();
+                    continue;
+                };
                 match hello_state {
                     Ok(raw_hello) => {
                         let connecting_res = if let Some(per_conn_cfg) = build_tuic_per_conn_config(
@@ -655,6 +661,7 @@ pub async fn run_tuic_endpoint(
                             stop: stop.clone(),
                         };
                         tasks.spawn(async move {
+                            let _activity = activity;
                             let _conn_count = ActiveCountGuard(active_ref);
                             let _mem_guard = mem_guard;
                             serve_tuic_connection(connecting, launch).await;
@@ -669,6 +676,7 @@ pub async fn run_tuic_endpoint(
                         let budget_c = Arc::clone(&listener_budget);
                         let stop_c = stop.clone();
                         tasks.spawn(async move {
+                            let _activity = activity;
                             let _conn_count = ActiveCountGuard(active_ref);
                             let _mem_guard = mem_guard;
                             let raw_hello = match prepared_c.initial_hellos.as_ref() {
@@ -735,7 +743,7 @@ pub async fn run_tuic_endpoint(
     let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 /// Bounded `UniStream` command writer for server-initiated `Packet(quic)` replies.
 #[derive(Clone)]
 struct ServerUniWriter {
@@ -743,7 +751,7 @@ struct ServerUniWriter {
     sem: Arc<Semaphore>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl ServerUniWriter {
     fn new(conn: quinn::Connection, concurrency: usize) -> Self {
         Self {
@@ -772,26 +780,26 @@ impl ServerUniWriter {
 struct TuicSessionContext {
     inbound_tag: Box<str>,
     identity: Arc<InboundIdentity>,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     udp_nat: weneed_config_adapter::NativeTunUdpNatPlan,
     acl: Option<Arc<InboundAccessControl>>,
     client_admission: ClientCertificateAdmission,
     local_addr: SocketAddr,
     auth_user: TuicAuthenticatedUser,
     admitted_policy: Option<Arc<AdmittedPolicySession>>,
-    services: Arc<SniRouterServices>,
-    #[cfg(feature = "tun-tcp")]
+    services: Arc<InboundServices>,
+    #[cfg(feature = "udp-relay")]
     max_udp_payload_bytes: Option<u16>,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     udp_idle_base: Option<Duration>,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     #[allow(
         clippy::option_option,
         reason = "None=inherit policy, Some(None)=explicit unlimited (0s), Some(Some(d))=explicit timeout"
     )]
     explicit_udp_idle: Option<Option<Duration>>,
     active_ops: Arc<AtomicUsize>,
-    session_permit: Mutex<crate::connection_budget::InboundSessionPermit>,
+    session_permit: Mutex<weneed_platform_net::connection_budget::InboundSessionPermit>,
 }
 
 struct TuicConnectionLaunch {
@@ -799,8 +807,8 @@ struct TuicConnectionLaunch {
     local_addr: SocketAddr,
     acl: Option<Arc<InboundAccessControl>>,
     prepared: Arc<PreparedTuicInbound>,
-    services: Arc<SniRouterServices>,
-    listener_budget: Arc<crate::connection_budget::ConnectionBudget>,
+    services: Arc<InboundServices>,
+    listener_budget: Arc<weneed_platform_net::connection_budget::ConnectionBudget>,
     stop: CancellationToken,
 }
 
@@ -840,7 +848,7 @@ fn resolve_tuic_handshake_timeout_from_parts(
 
 fn resolve_tuic_handshake_timeout(
     prepared: &PreparedTuicInbound,
-    services: &SniRouterServices,
+    services: &InboundServices,
 ) -> Duration {
     resolve_tuic_handshake_timeout_from_parts(
         prepared.plan.handshake_timeout_secs(),
@@ -965,12 +973,12 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
     let policy_watch = admitted_policy.as_ref().map(|p| p.watch());
     let active_ops = Arc::new(AtomicUsize::new(0));
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let explicit_udp_idle = prepared
         .plan
         .explicit_udp_idle_timeout_secs()
         .map(|s| Some(Duration::from_secs(s)));
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp_idle_base = dispatcher
         .effective_stream_timeouts(
             Some(&prepared.tag),
@@ -984,7 +992,7 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
     let ctx = Arc::new(TuicSessionContext {
         inbound_tag: prepared.tag.clone(),
         identity: Arc::clone(&prepared.identity),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         udp_nat: prepared.plan.udp_nat(),
         acl,
         client_admission: client_admission.clone(),
@@ -992,11 +1000,11 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
         auth_user: authed.user.clone(),
         admitted_policy,
         services: Arc::clone(&services),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         max_udp_payload_bytes: prepared.plan.max_udp_payload_bytes(),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         udp_idle_base,
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         explicit_udp_idle,
         active_ops: Arc::clone(&active_ops),
         session_permit: Mutex::new(session_permit),
@@ -1007,11 +1015,12 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
         services.max_streams_per_connection,
     ) as usize;
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let udp_advertised = prepared.plan.udp_relay() && services.udp_dispatcher.is_some();
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let udp_advertised = false;
 
+    #[cfg(feature = "udp-relay")]
     let (udp_tx, udp_rx) = mpsc::channel::<UdpCommand>(256);
 
     let mut staged_bi = Vec::new();
@@ -1020,6 +1029,7 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
             StagedWork::Connect { send, recv, addr } => {
                 staged_bi.push((send, recv, addr));
             }
+            #[cfg(feature = "udp-relay")]
             StagedWork::PacketUni { header, payload } => {
                 if udp_advertised {
                     let _ = udp_tx.try_send(UdpCommand::Packet {
@@ -1029,11 +1039,13 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
                     });
                 }
             }
+            #[cfg(feature = "udp-relay")]
             StagedWork::Dissociate { assoc_id } => {
                 if udp_advertised {
                     let _ = udp_tx.try_send(UdpCommand::Dissociate(assoc_id));
                 }
             }
+            #[cfg(feature = "udp-relay")]
             StagedWork::Datagram(raw) => {
                 if udp_advertised
                     && let Ok(InboundDatagram::Packet(header, payload)) = decode_datagram(&raw)
@@ -1045,6 +1057,8 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
                     });
                 }
             }
+            #[cfg(not(feature = "udp-relay"))]
+            StagedWork::PacketUni { .. } | StagedWork::Dissociate { .. } | StagedWork::Datagram(_) => {}
         }
     }
 
@@ -1055,12 +1069,15 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
 
     let uni_conn = conn.clone();
     let uni_ctx = Arc::clone(&ctx);
+    #[cfg(feature = "udp-relay")]
     let uni_udp_tx = udp_tx.clone();
     let uni_cancel = session_cancel.clone();
     let uni_fut = run_server_uni_loop(
         uni_conn,
         uni_ctx,
+        #[cfg(feature = "udp-relay")]
         uni_udp_tx,
+        #[cfg(feature = "udp-relay")]
         udp_advertised,
         stream_limit,
         uni_cancel,
@@ -1068,21 +1085,24 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
 
     let dgram_conn = conn.clone();
     let dgram_ctx = Arc::clone(&ctx);
+    #[cfg(feature = "udp-relay")]
     let dgram_udp_tx = udp_tx;
     let dgram_cancel = session_cancel.clone();
     let dgram_fut = run_server_datagram_loop(
         dgram_conn,
         dgram_ctx,
+        #[cfg(feature = "udp-relay")]
         dgram_udp_tx,
+        #[cfg(feature = "udp-relay")]
         udp_advertised,
         dgram_cancel,
     );
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let (udp_worker_conn, udp_worker_ctx, udp_worker_cancel) =
         (conn.clone(), Arc::clone(&ctx), session_cancel.clone());
+    #[cfg(feature = "udp-relay")]
     let udp_worker_fut = async move {
-        #[cfg(feature = "tun-tcp")]
         if udp_advertised {
             run_server_udp_worker(
                 udp_worker_conn,
@@ -1097,6 +1117,8 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
         drop(udp_rx);
         std::future::pending::<()>().await;
     };
+    #[cfg(not(feature = "udp-relay"))]
+    let udp_worker_fut = std::future::pending::<()>();
 
     let hb_conn = conn.clone();
     let hb_ctx = Arc::clone(&ctx);
@@ -1379,7 +1401,7 @@ async fn handle_tuic_bi_connect(
                 let _ = recv.stop(0u32.into());
                 return;
             }
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             if let Some(udp_disp) = ctx.services.udp_dispatcher.as_ref() {
                 serve_tuic_uot_stream(send, recv, uot_kind, peer_addr, &ctx, Arc::clone(udp_disp), cancel)
                     .await;
@@ -1424,7 +1446,7 @@ async fn handle_tuic_bi_connect(
             },
         ),
     )
-    .with_endpoint_context(crate::proxy_protocol::InboundEndpointContext::direct_tcp(
+    .with_endpoint_context(weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(
         ctx.local_addr,
         peer_addr,
     ));
@@ -1460,13 +1482,13 @@ async fn handle_tuic_bi_connect(
         }
     }
 
-    let reg_guard = MuxRegistryGuard::register(&ctx.services.registry);
+    let reg_guard = ctx.services.registry.register();
     let mut sniff_source =
         crate::native_socks_transport::BufferedStreamSniffSource::new(&mut recv, Vec::new());
     let outcome = dispatcher
         .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
             pending: &pending,
-            session_id: Some(reg_guard.id),
+            session_id: Some(reg_guard.id()),
             deadline: setup_deadline,
             cancel: &cancel,
             scope: None,
@@ -1540,7 +1562,7 @@ async fn handle_tuic_bi_connect(
     );
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_lines,
     reason = "serves both sing-UoT v2 connected single-target and v1/v2 multi-target NAT-pooled UDP streams"
@@ -1551,7 +1573,7 @@ async fn serve_tuic_uot_stream(
     kind: UotMagicKind,
     peer_addr: SocketAddr,
     ctx: &TuicSessionContext,
-    udp_dispatcher: Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>,
+    udp_dispatcher: Arc<dyn crate::udp_hooks::UdpDispatcher>,
     cancel: CancellationToken,
 ) {
     let mut io = QuicBiIo { recv, send };
@@ -1820,12 +1842,14 @@ async fn serve_tuic_uot_stream(
     }
 }
 
+#[cfg(feature = "udp-relay")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UdpReplyMode {
     NativeDatagram,
     QuicUniStream,
 }
 
+#[cfg(feature = "udp-relay")]
 enum UdpCommand {
     Packet {
         header: super::protocol::PacketHeader,
@@ -1838,7 +1862,9 @@ enum UdpCommand {
 async fn run_server_uni_loop(
     conn: quinn::Connection,
     ctx: Arc<TuicSessionContext>,
+    #[cfg(feature = "udp-relay")]
     udp_tx: mpsc::Sender<UdpCommand>,
+    #[cfg(feature = "udp-relay")]
     udp_advertised: bool,
     max_uni_tasks: usize,
     cancel: CancellationToken,
@@ -1865,6 +1891,7 @@ async fn run_server_uni_loop(
                 }
                 let active_ref = Arc::clone(&active_uni);
                 let conn_c = conn.clone();
+                #[cfg(feature = "udp-relay")]
                 let udp_tx_c = udp_tx.clone();
                 let sub_cancel = cancel.clone();
                 tasks.spawn(async move {
@@ -1889,6 +1916,7 @@ async fn run_server_uni_loop(
                             conn_c.close(CLOSE_ERR_CODE_PROTOCOL.into(), b"duplicate authenticate");
                             sub_cancel.cancel();
                         }
+                        #[cfg(feature = "udp-relay")]
                         CMD_PACKET => {
                             if !udp_advertised {
                                 let _ = recv.stop(0u32.into());
@@ -1908,6 +1936,7 @@ async fn run_server_uni_loop(
                                 reply_mode: UdpReplyMode::QuicUniStream,
                             }).await;
                         }
+                        #[cfg(feature = "udp-relay")]
                         CMD_DISSOCIATE => {
                             let mut buf = [0u8; 2];
                             if tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, recv.read_exact(&mut buf)).await.is_ok_and(|r| r.is_ok())
@@ -1915,6 +1944,11 @@ async fn run_server_uni_loop(
                             {
                                 let _ = udp_tx_c.send(UdpCommand::Dissociate(u16::from_be_bytes(buf))).await;
                             }
+                        }
+                        #[cfg(not(feature = "udp-relay"))]
+                        CMD_PACKET | CMD_DISSOCIATE => {
+                            // Dropping an unconsumed unidirectional stream stops it.
+                            drop(recv);
                         }
                         _ => {
                             conn_c.close(CLOSE_ERR_CODE_PROTOCOL.into(), b"unexpected uni cmd");
@@ -1933,7 +1967,9 @@ async fn run_server_uni_loop(
 async fn run_server_datagram_loop(
     conn: quinn::Connection,
     ctx: Arc<TuicSessionContext>,
+    #[cfg(feature = "udp-relay")]
     udp_tx: mpsc::Sender<UdpCommand>,
+    #[cfg(feature = "udp-relay")]
     udp_advertised: bool,
     cancel: CancellationToken,
 ) {
@@ -1942,12 +1978,18 @@ async fn run_server_datagram_loop(
             biased;
             () = cancel.cancelled() => break,
             res = conn.read_datagram() => {
+                #[cfg(feature = "udp-relay")]
                 let Ok(raw) = res else { break };
+                #[cfg(not(feature = "udp-relay"))]
+                if res.is_err() {
+                    break;
+                }
                 if ctx.current_peer_admitted(&conn).is_none() {
                     conn.close(CLOSE_ERR_CODE_PROTOCOL.into(), b"acl blocked");
                     cancel.cancel();
                     break;
                 }
+                #[cfg(feature = "udp-relay")]
                 if let Ok(InboundDatagram::Packet(header, payload)) = decode_datagram(&raw)
                     && udp_advertised
                 {
@@ -1964,7 +2006,7 @@ async fn run_server_datagram_loop(
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct AssocSessionEntry {
     reply_mode: Arc<Mutex<UdpReplyMode>>,
     tx: mpsc::Sender<(weneed_routing_core::Destination, Vec<u8>)>,
@@ -1972,7 +2014,7 @@ struct AssocSessionEntry {
     cancel: CancellationToken,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_lines,
     reason = "multiplexes UDP fragment reassembly, NAT association lifecycle, GC ticks, and dissociate commands"
@@ -2159,16 +2201,16 @@ async fn run_server_udp_worker(
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 async fn open_tuic_uot_connect_target(
-    udp_dispatcher: &Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>,
+    udp_dispatcher: &Arc<dyn crate::udp_hooks::UdpDispatcher>,
     dest: weneed_routing_core::Destination,
     setup_deadline: Instant,
     cancel: &CancellationToken,
     peer_addr: SocketAddr,
     identity: &Arc<InboundIdentity>,
     inbound_user: weneed_routing_core::InboundPrincipal,
-) -> Result<crate::tun_udp_outbound::TunUdpOpen, crate::tun_udp_outbound::TunUdpError> {
+) -> Result<crate::udp_hooks::UdpOpen, crate::udp_hooks::UdpDispatchError> {
     let dest_port = dest.port();
     match udp_dispatcher
         .open_destination(
@@ -2190,10 +2232,10 @@ async fn open_tuic_uot_connect_target(
         .await
     {
         Ok(open) => Ok(open),
-        Err(crate::tun_udp_outbound::TunUdpError::Dispatch(
+        Err(crate::udp_hooks::UdpDispatchError::Dispatch(
             crate::TcpDispatchError::DnsIntercept,
         )) if udp_dispatcher.dns_hijack().is_some() => {
-            crate::udp_hooks::TunUdpConnection::open_dns_hijack(
+            crate::udp_hooks::UdpConnection::open_dns_hijack(
                 udp_dispatcher.dns_hijack(),
                 crate::udp_hooks::UdpDnsHijackRequest {
                     identity: Arc::clone(identity),
@@ -2210,7 +2252,7 @@ async fn open_tuic_uot_connect_target(
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct TuicUdpAssocRelayArgs {
     assoc_id: u16,
     rx: mpsc::Receiver<(weneed_routing_core::Destination, Vec<u8>)>,
@@ -2226,7 +2268,7 @@ struct TuicUdpAssocRelayArgs {
     _sub_policy: Option<AdmittedPolicySession>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_lines,
     reason = "Coordinates TUIC UDP association demux, Adaptive NAT dispatch, fragmentation, and teardown"
@@ -2521,25 +2563,25 @@ mod tests {
         assert_eq!(enforcer.active_counted_connections("tuic-in", "tuic-u1"), 0);
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     #[tokio::test]
     #[allow(
         clippy::too_many_lines,
         reason = "end-to-end TUIC UoT DnsIntercept hijack test exercises both positive DNS answer and negative no-hijack propagation"
     )]
     async fn tuic_uot_connect_dns_intercept_falls_back_to_dns_hijack() {
-        use crate::tun_udp_outbound::{TunUdpDispatcher, TunUdpError, TunUdpOpen};
+        use crate::udp_hooks::{UdpDispatcher, UdpDispatchError, UdpOpen};
         use std::sync::OnceLock;
         use weneed_config_adapter::parse_native_config_json;
         use weneed_platform_net::PlatformNetwork;
         use weneed_routing_core::{Destination, Host, InboundIdentity, InboundProtocol, Network};
 
         struct InterceptingUdpDispatcher {
-            hijack: Option<crate::tun_dns::SocketDnsHijack>,
+            hijack: Option<weneed_dns::tun_dns::SocketDnsHijack>,
         }
 
-        impl TunUdpDispatcher for InterceptingUdpDispatcher {
-            fn dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack> {
+        impl UdpDispatcher for InterceptingUdpDispatcher {
+            fn dns_hijack(&self) -> Option<weneed_dns::tun_dns::SocketDnsHijack> {
                 self.hijack.clone()
             }
 
@@ -2547,8 +2589,8 @@ mod tests {
                 &'a self,
                 _req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
                 _cancel: &'a CancellationToken,
-            ) -> crate::native_socks_transport::NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-                Box::pin(async { Err(TunUdpError::Dispatch(crate::TcpDispatchError::DnsIntercept)) })
+            ) -> crate::native_socks_transport::NativeFuture<'a, Result<UdpOpen, UdpDispatchError>> {
+                Box::pin(async { Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::DnsIntercept)) })
             }
         }
 
@@ -2581,13 +2623,13 @@ mod tests {
         .unwrap();
         let slot = Arc::new(OnceLock::new());
         let _ = slot.set(net_parts.resolver);
-        let hijack = crate::tun_dns::SocketDnsHijack::new(
+        let hijack = weneed_dns::tun_dns::SocketDnsHijack::new(
             slot,
             platform.network_authority().clone(),
             Duration::from_secs(2),
         );
 
-        let udp_disp: Arc<dyn TunUdpDispatcher> = Arc::new(InterceptingUdpDispatcher {
+        let udp_disp: Arc<dyn UdpDispatcher> = Arc::new(InterceptingUdpDispatcher {
             hijack: Some(hijack),
         });
         let identity = Arc::new(InboundIdentity::new("tuic-uot", InboundProtocol::Tuic));
@@ -2637,7 +2679,7 @@ mod tests {
         cancel.cancel();
 
         // Negative: without dns_hijack, DnsIntercept propagates as error instead of opening.
-        let no_hijack_disp: Arc<dyn TunUdpDispatcher> =
+        let no_hijack_disp: Arc<dyn UdpDispatcher> =
             Arc::new(InterceptingUdpDispatcher { hijack: None });
         let err = open_tuic_uot_connect_target(
             &no_hijack_disp,
@@ -2652,7 +2694,7 @@ mod tests {
         .err();
         assert!(matches!(
             err,
-            Some(TunUdpError::Dispatch(crate::TcpDispatchError::DnsIntercept))
+            Some(UdpDispatchError::Dispatch(crate::TcpDispatchError::DnsIntercept))
         ));
     }
 
@@ -2663,7 +2705,7 @@ mod tests {
     )]
     async fn g24_tuic_server_omitted_quic_advertises_init_windows_and_budgets_max_conn() {
         use super::{PreparedTuicInbound, build_server_transport_config};
-        use crate::quic_shared::{
+        use weneed_quic_transport::{
             QuicMemoryBudget, QuicTransportSpec, QuicWindowDefaults, build_transport_config,
         };
         use base64ct::{Base64, Encoding as _};

@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use weneed_config_adapter::{AddressPlan, H3OutboundSkeleton, XhttpPlan};
+#[cfg(feature = "transport-xhttp-h3")]
 use weneed_h3_transport::quinn;
 
 use crate::xhttp_packet_request::{PacketHttpEndpoint, PacketHttpScheme, PacketRequestBuildError};
@@ -134,7 +135,7 @@ pub fn native_h3_transport_config(
         t.send_window(resolved.send);
         t.enable_segmentation_offload(quic.gso);
         let cost =
-            crate::quic_shared::QuicMemoryBudget::connection_cost(resolved.max_conn, resolved.send);
+            weneed_quic_transport::QuicMemoryBudget::connection_cost(resolved.max_conn, resolved.send);
         return (t, cost);
     };
     let keep_alive_interval = match xhttp.native() {
@@ -146,7 +147,7 @@ pub fn native_h3_transport_config(
         Some(weneed_config_adapter::NativeXhttpPlan::Outbound { .. }) => None,
         _ => Some(H3_KEEP_ALIVE_INTERVAL),
     };
-    crate::quic_shared::build_transport_config(&crate::quic_shared::QuicTransportSpec {
+    weneed_quic_transport::build_transport_config(&weneed_quic_transport::QuicTransportSpec {
         congestion: &nq.congestion,
         windows: nq.windows,
         max_idle_timeout: Duration::from_secs(u64::from(nq.max_idle_timeout_secs.get())),
@@ -156,7 +157,7 @@ pub fn native_h3_transport_config(
         node_gso: nq.gso,
         general_quic: quic,
         limits,
-        window_defaults: crate::quic_shared::QuicWindowDefaults::client(),
+        window_defaults: weneed_quic_transport::QuicWindowDefaults::client(),
         default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
         max_concurrent_bidi_streams: Some(H3_MAX_CONCURRENT_BIDI_STREAMS),
         max_concurrent_uni_streams: Some(H3_MAX_CONCURRENT_UNI_STREAMS),

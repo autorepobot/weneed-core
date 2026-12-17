@@ -1969,7 +1969,7 @@ fn memory_packet_io_dualstack_ipv6_fakeip_sibling_and_self_loop_guard() {
 
         // Active-TUN dual-stack direct self-loop guard (`172.19.0.2` and `fd00:172:19::2` blocked;
         // non-Darwin own TUN IP `172.19.0.1`/`fd00:172:19::1` exempted for host proxy loopback).
-        let self_loop_bundle = crate::tcp_outbound::raw::prepare_tun(
+        let self_loop_bundle = crate::tcp_outbound::raw::prepare_packet_frontend(
             &plan,
             NoDns,
             FirstAddress,
@@ -2007,13 +2007,13 @@ fn memory_packet_io_dualstack_ipv6_fakeip_sibling_and_self_loop_guard() {
                 panic!("expected self-loop rejection for {blocked_dst}");
             };
             let inner = match err {
-                crate::tun_udp_outbound::TunUdpError::Selected { error, .. } => *error,
+                weneed_protocols::udp_hooks::UdpDispatchError::Selected { error, .. } => *error,
                 other => other,
             };
             assert!(
                 matches!(
                     inner,
-                    crate::tun_udp_outbound::TunUdpError::Platform(crate::PlatformNetworkError::Connect { kind })
+                    weneed_protocols::udp_hooks::UdpDispatchError::Platform(crate::PlatformNetworkError::Connect { kind })
                         if kind == std::io::ErrorKind::AddrNotAvailable.into()
                 ),
                 "expected AddrNotAvailable self-loop rejection, got {inner:?}"

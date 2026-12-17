@@ -21,7 +21,7 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_vmess_wire::{AuthIdDecipher, AuthIdDecodeOutcome, cmd_key};
 use zeroize::Zeroizing;
 
-use crate::ntp_sync::{NtpClock, system_now_unix_ms};
+use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
 
 const MAX_VMESS_LIVE_ACCOUNTS: usize = 1024;
 /// Standard `VMess` AEAD timestamp tolerance (`±120s`).

@@ -57,6 +57,7 @@ const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering
 
 mod executor;
 mod session_io;
+mod vision;
 mod wire_and_close;
 
 pub use executor::{XhttpH2LegacyDispatchError, XhttpH2LegacyApplicationDispatcher, XhttpH2LegacyExecutor};

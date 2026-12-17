@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use weneed_protocols::hooks::MuxRegistryGuard;
+use weneed_protocols::vless_raw_state::SessionRegistration;
 
 use weneed_config_adapter::{CoreConfigPlan, parse_native_config_json};
 use weneed_reality_server_flight::CancellationToken;
@@ -21,7 +21,7 @@ use crate::{
 
 use super::*;
 use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, TcpDispatchRequest};
-use crate::outbound_mux_pool::NullMuxObserver;
+use weneed_protocols::hooks::NullMuxObserver;
 use crate::socks_handshake::SocksReplyVersion;
 use crate::socks_raw_async_session::{
     AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawUploadReady,
@@ -112,13 +112,13 @@ async fn open(
     bundle: &RawDispatchBundle,
     pending: &PendingSocksConnect,
     cancel: &CancellationToken,
-) -> Result<(NativeDispatch<RawUploadReady>, MuxRegistryGuard), TcpDispatchError> {
-    let registration = MuxRegistryGuard::register(&bundle.registry);
+) -> Result<(NativeDispatch<RawUploadReady>, SessionRegistration), TcpDispatchError> {
+    let registration = bundle.registry.register();
     let dispatch = bundle
         .dispatcher
         .dispatch_tcp(TcpDispatchRequest {
             pending,
-            session_id: Some(registration.id),
+            session_id: Some(registration.id()),
             deadline: Instant::now() + BOUND,
             cancel,
             scope: None,

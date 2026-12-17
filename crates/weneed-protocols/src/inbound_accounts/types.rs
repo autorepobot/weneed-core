@@ -15,10 +15,10 @@ use weneed_config_adapter::{
 use weneed_config_adapter::WireguardPeerPlan;
 use zeroize::Zeroizing;
 
-use crate::event_bus::EventBus;
-use crate::log_runtime::{LogRuntime, push_json_str};
-use crate::ntp_sync::NtpClock;
-use crate::stats_runtime::StatsCollector;
+use weneed_platform_net::event_bus::EventBus;
+use weneed_platform_net::log_runtime::{LogRuntime, push_json_str};
+use weneed_platform_net::ntp_clock::NtpClock;
+use crate::stats_hooks::DynStatsCollector;
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::wireguard::WireguardEndpointRuntime;
 use crate::{
@@ -530,6 +530,7 @@ pub(super) enum RedactedDigest {
     },
 }
 
+#[derive(Eq, PartialEq)]
 pub(super) struct InboundSnapshot {
     pub(super) auth_required: Option<bool>,
     pub(super) accounts: BTreeMap<Box<str>, RedactedDigest>,
@@ -538,7 +539,7 @@ pub(super) struct InboundSnapshot {
 /// Runtime service handles passed when constructing an [`InboundAccountManager`].
 pub struct InboundAccountServices {
     pub policy_enforcer: Option<Arc<PolicyEnforcer>>,
-    pub stats: Arc<StatsCollector>,
+    pub stats: DynStatsCollector,
     pub event_bus: Arc<EventBus>,
     pub ntp_clock: Option<Arc<NtpClock>>,
     pub log_runtime: Option<Arc<LogRuntime>>,
@@ -570,7 +571,7 @@ pub struct InboundAccountManager {
     pub(super) endpoints: BTreeMap<Box<str>, Arc<WireguardEndpointRuntime>>,
     pub(super) connection_policy: NativeConnectionPolicyPlan,
     pub(super) policy_enforcer: Option<Arc<PolicyEnforcer>>,
-    pub(super) stats: Arc<StatsCollector>,
+    pub(super) stats: DynStatsCollector,
     pub(super) event_bus: Arc<EventBus>,
     pub(super) ntp_clock: Option<Arc<NtpClock>>,
     pub(super) log_runtime: Option<Arc<LogRuntime>>,

@@ -859,21 +859,7 @@ impl InboundHandlerPlan {
     pub const fn vless(&self) -> Option<&VlessInboundPlan> {
         match &self.protocol {
             InboundProtocolPlan::Vless(plan) => Some(plan),
-            InboundProtocolPlan::Vmess(_)
-            | InboundProtocolPlan::Shadowsocks(_)
-            | InboundProtocolPlan::AnyTls(_)
-            | InboundProtocolPlan::Hysteria2(_)
-            | InboundProtocolPlan::Tuic(_)
-            | InboundProtocolPlan::HysteriaRealm(_)
-            | InboundProtocolPlan::Trojan(_)
-            | InboundProtocolPlan::Socks(_)
-            | InboundProtocolPlan::Http(_)
-            | InboundProtocolPlan::Mixed(_)
-            | InboundProtocolPlan::Direct(_)
-            | InboundProtocolPlan::SniRouter(_)
-            | InboundProtocolPlan::VlessReverse(_)
-            | InboundProtocolPlan::Redirect(_)
-            | InboundProtocolPlan::Tproxy(_) => None,
+            _ => None,
         }
     }
 
@@ -882,21 +868,7 @@ impl InboundHandlerPlan {
     pub const fn vmess(&self) -> Option<&crate::native::NativeVmessInboundPlan> {
         match &self.protocol {
             InboundProtocolPlan::Vmess(plan) => Some(plan),
-            InboundProtocolPlan::Vless(_)
-            | InboundProtocolPlan::AnyTls(_)
-            | InboundProtocolPlan::Hysteria2(_)
-            | InboundProtocolPlan::Tuic(_)
-            | InboundProtocolPlan::HysteriaRealm(_)
-            | InboundProtocolPlan::Trojan(_)
-            | InboundProtocolPlan::Shadowsocks(_)
-            | InboundProtocolPlan::Socks(_)
-            | InboundProtocolPlan::Http(_)
-            | InboundProtocolPlan::Mixed(_)
-            | InboundProtocolPlan::Direct(_)
-            | InboundProtocolPlan::SniRouter(_)
-            | InboundProtocolPlan::VlessReverse(_)
-            | InboundProtocolPlan::Redirect(_)
-            | InboundProtocolPlan::Tproxy(_) => None,
+            _ => None,
         }
     }
 
@@ -905,21 +877,7 @@ impl InboundHandlerPlan {
     pub const fn anytls(&self) -> Option<&crate::native::NativeAnyTlsInboundPlan> {
         match &self.protocol {
             InboundProtocolPlan::AnyTls(plan) => Some(plan),
-            InboundProtocolPlan::Vless(_)
-            | InboundProtocolPlan::Vmess(_)
-            | InboundProtocolPlan::Hysteria2(_)
-            | InboundProtocolPlan::Tuic(_)
-            | InboundProtocolPlan::HysteriaRealm(_)
-            | InboundProtocolPlan::Trojan(_)
-            | InboundProtocolPlan::Shadowsocks(_)
-            | InboundProtocolPlan::Socks(_)
-            | InboundProtocolPlan::Http(_)
-            | InboundProtocolPlan::Mixed(_)
-            | InboundProtocolPlan::Direct(_)
-            | InboundProtocolPlan::SniRouter(_)
-            | InboundProtocolPlan::VlessReverse(_)
-            | InboundProtocolPlan::Redirect(_)
-            | InboundProtocolPlan::Tproxy(_) => None,
+            _ => None,
         }
     }
 
@@ -928,21 +886,7 @@ impl InboundHandlerPlan {
     pub const fn trojan(&self) -> Option<&crate::native::NativeTrojanInboundPlan> {
         match &self.protocol {
             InboundProtocolPlan::Trojan(plan) => Some(plan),
-            InboundProtocolPlan::Vless(_)
-            | InboundProtocolPlan::Vmess(_)
-            | InboundProtocolPlan::AnyTls(_)
-            | InboundProtocolPlan::Hysteria2(_)
-            | InboundProtocolPlan::Tuic(_)
-            | InboundProtocolPlan::HysteriaRealm(_)
-            | InboundProtocolPlan::Shadowsocks(_)
-            | InboundProtocolPlan::Socks(_)
-            | InboundProtocolPlan::Http(_)
-            | InboundProtocolPlan::Mixed(_)
-            | InboundProtocolPlan::Direct(_)
-            | InboundProtocolPlan::SniRouter(_)
-            | InboundProtocolPlan::VlessReverse(_)
-            | InboundProtocolPlan::Redirect(_)
-            | InboundProtocolPlan::Tproxy(_) => None,
+            _ => None,
         }
     }
 
@@ -1012,21 +956,7 @@ impl InboundHandlerPlan {
     pub const fn socks(&self) -> Option<&SocksInboundPlan> {
         match &self.protocol {
             InboundProtocolPlan::Socks(plan) => Some(plan),
-            InboundProtocolPlan::Vless(_)
-            | InboundProtocolPlan::Vmess(_)
-            | InboundProtocolPlan::AnyTls(_)
-            | InboundProtocolPlan::Hysteria2(_)
-            | InboundProtocolPlan::Tuic(_)
-            | InboundProtocolPlan::HysteriaRealm(_)
-            | InboundProtocolPlan::Trojan(_)
-            | InboundProtocolPlan::Shadowsocks(_)
-            | InboundProtocolPlan::Http(_)
-            | InboundProtocolPlan::Mixed(_)
-            | InboundProtocolPlan::Direct(_)
-            | InboundProtocolPlan::SniRouter(_)
-            | InboundProtocolPlan::VlessReverse(_)
-            | InboundProtocolPlan::Redirect(_)
-            | InboundProtocolPlan::Tproxy(_) => None,
+            _ => None,
         }
     }
 
@@ -1035,21 +965,7 @@ impl InboundHandlerPlan {
     pub const fn http(&self) -> Option<&HttpInboundPlan> {
         match &self.protocol {
             InboundProtocolPlan::Http(plan) => Some(plan),
-            InboundProtocolPlan::Vless(_)
-            | InboundProtocolPlan::Vmess(_)
-            | InboundProtocolPlan::AnyTls(_)
-            | InboundProtocolPlan::Hysteria2(_)
-            | InboundProtocolPlan::Tuic(_)
-            | InboundProtocolPlan::HysteriaRealm(_)
-            | InboundProtocolPlan::Trojan(_)
-            | InboundProtocolPlan::Shadowsocks(_)
-            | InboundProtocolPlan::Socks(_)
-            | InboundProtocolPlan::Mixed(_)
-            | InboundProtocolPlan::Direct(_)
-            | InboundProtocolPlan::SniRouter(_)
-            | InboundProtocolPlan::VlessReverse(_)
-            | InboundProtocolPlan::Redirect(_)
-            | InboundProtocolPlan::Tproxy(_) => None,
+            _ => None,
         }
     }
 
@@ -1058,21 +974,7 @@ impl InboundHandlerPlan {
     pub const fn mixed(&self) -> Option<&MixedInboundPlan> {
         match &self.protocol {
             InboundProtocolPlan::Mixed(plan) => Some(plan),
-            InboundProtocolPlan::Vless(_)
-            | InboundProtocolPlan::Vmess(_)
-            | InboundProtocolPlan::AnyTls(_)
-            | InboundProtocolPlan::Hysteria2(_)
-            | InboundProtocolPlan::Tuic(_)
-            | InboundProtocolPlan::HysteriaRealm(_)
-            | InboundProtocolPlan::Trojan(_)
-            | InboundProtocolPlan::Shadowsocks(_)
-            | InboundProtocolPlan::Socks(_)
-            | InboundProtocolPlan::Http(_)
-            | InboundProtocolPlan::Direct(_)
-            | InboundProtocolPlan::SniRouter(_)
-            | InboundProtocolPlan::VlessReverse(_)
-            | InboundProtocolPlan::Redirect(_)
-            | InboundProtocolPlan::Tproxy(_) => None,
+            _ => None,
         }
     }
 
@@ -1157,54 +1059,23 @@ pub struct OutboundHandlerPlan {
 impl OutboundHandlerPlan {
     #[must_use]
     pub fn blackhole(tag: impl Into<String>) -> Self {
-        Self {
-            tag: tag.into(),
-            name: None,
-            send_through: None,
-            target_strategy: DomainStrategyPlan::AsIs,
-            stream: None,
-            mux: None,
-            protocol: OutboundProtocolPlan::Blackhole,
-            egress_filter: None,
-            dial_options: OutboundDialOptions::default(),
-            policy: None,
-            connect_timeout_secs: None,
-        }
+        Self::native(tag.into(), OutboundProtocolPlan::Blackhole, None)
     }
 
-    pub(crate) fn native_vless(
+    /// Wrap a protocol whose stream and authentication were validated together.
+    pub(crate) fn native(
         tag: String,
-        settings: VlessOutboundPlan,
-        stream: StreamPlan,
+        protocol: OutboundProtocolPlan,
+        stream: Option<StreamPlan>,
     ) -> Self {
         Self {
             tag,
+            protocol,
+            stream,
             name: None,
             send_through: None,
             target_strategy: DomainStrategyPlan::AsIs,
-            stream: Some(stream),
             mux: None,
-            protocol: OutboundProtocolPlan::Vless(settings),
-            egress_filter: None,
-            dial_options: OutboundDialOptions::default(),
-            policy: None,
-            connect_timeout_secs: None,
-        }
-    }
-
-    pub(crate) fn native_vmess(
-        tag: String,
-        settings: NativeVmessOutboundPlan,
-        stream: StreamPlan,
-    ) -> Self {
-        Self {
-            tag,
-            name: None,
-            send_through: None,
-            target_strategy: DomainStrategyPlan::AsIs,
-            stream: Some(stream),
-            mux: None,
-            protocol: OutboundProtocolPlan::Vmess(settings),
             egress_filter: None,
             dial_options: OutboundDialOptions::default(),
             policy: None,
@@ -1219,198 +1090,16 @@ impl OutboundHandlerPlan {
         egress_filter: Option<Arc<weneed_routing_core::EgressFilter>>,
         proxy_protocol: u8,
     ) -> Self {
+        let protocol = OutboundProtocolPlan::Freedom(FreedomOutboundPlan {
+            domain_strategy: DomainStrategyPlan::AsIs,
+            domain_resolver,
+            sources,
+            user_level: 0,
+            proxy_protocol,
+        });
         Self {
-            tag,
-            name: None,
-            send_through: None,
-            target_strategy: DomainStrategyPlan::AsIs,
-            stream: None,
-            mux: None,
-            protocol: OutboundProtocolPlan::Freedom(FreedomOutboundPlan {
-                domain_strategy: DomainStrategyPlan::AsIs,
-                domain_resolver,
-                sources,
-                user_level: 0,
-                proxy_protocol,
-            }),
             egress_filter,
-            dial_options: OutboundDialOptions::default(),
-            policy: None,
-            connect_timeout_secs: None,
-        }
-    }
-
-    pub(crate) fn native_http(
-        tag: String,
-        plan: crate::native::HttpOutboundPlan,
-        stream: Option<StreamPlan>,
-    ) -> Self {
-        Self {
-            tag,
-            name: None,
-            send_through: None,
-            target_strategy: DomainStrategyPlan::AsIs,
-            stream,
-            mux: None,
-            protocol: OutboundProtocolPlan::Http(plan),
-            egress_filter: None,
-            dial_options: OutboundDialOptions::default(),
-            policy: None,
-            connect_timeout_secs: None,
-        }
-    }
-
-    pub(crate) fn native_socks(
-        tag: String,
-        plan: crate::native::SocksOutboundPlan,
-        stream: Option<StreamPlan>,
-    ) -> Self {
-        Self {
-            tag,
-            name: None,
-            send_through: None,
-            target_strategy: DomainStrategyPlan::AsIs,
-            stream,
-            mux: None,
-            protocol: OutboundProtocolPlan::Socks(plan),
-            egress_filter: None,
-            dial_options: OutboundDialOptions::default(),
-            policy: None,
-            connect_timeout_secs: None,
-        }
-    }
-
-    pub(crate) fn native_anytls(
-        tag: String,
-        plan: NativeAnyTlsOutboundPlan,
-        stream: Option<StreamPlan>,
-    ) -> Self {
-        Self {
-            tag,
-            name: None,
-            send_through: None,
-            target_strategy: DomainStrategyPlan::AsIs,
-            stream,
-            mux: None,
-            protocol: OutboundProtocolPlan::AnyTls(plan),
-            egress_filter: None,
-            dial_options: OutboundDialOptions::default(),
-            policy: None,
-            connect_timeout_secs: None,
-        }
-    }
-
-    pub(crate) fn native_hysteria2(
-        tag: String,
-        plan: crate::native::NativeHysteria2OutboundPlan,
-    ) -> Self {
-        Self {
-            tag,
-            name: None,
-            send_through: None,
-            target_strategy: DomainStrategyPlan::AsIs,
-            stream: None,
-            mux: None,
-            protocol: OutboundProtocolPlan::Hysteria2(plan),
-            egress_filter: None,
-            dial_options: OutboundDialOptions::default(),
-            policy: None,
-            connect_timeout_secs: None,
-        }
-    }
-
-    pub(crate) fn native_tuic(tag: String, plan: crate::native::NativeTuicOutboundPlan) -> Self {
-        Self {
-            tag,
-            name: None,
-            send_through: None,
-            target_strategy: DomainStrategyPlan::AsIs,
-            stream: None,
-            mux: None,
-            protocol: OutboundProtocolPlan::Tuic(plan),
-            egress_filter: None,
-            dial_options: OutboundDialOptions::default(),
-            policy: None,
-            connect_timeout_secs: None,
-        }
-    }
-
-    pub(crate) fn native_trojan(
-        tag: String,
-        plan: NativeTrojanOutboundPlan,
-        stream: Option<StreamPlan>,
-    ) -> Self {
-        Self {
-            tag,
-            name: None,
-            send_through: None,
-            target_strategy: DomainStrategyPlan::AsIs,
-            stream,
-            mux: None,
-            protocol: OutboundProtocolPlan::Trojan(plan),
-            egress_filter: None,
-            dial_options: OutboundDialOptions::default(),
-            policy: None,
-            connect_timeout_secs: None,
-        }
-    }
-
-    pub(crate) fn native_shadowsocks(
-        tag: String,
-        plan: crate::native::NativeShadowsocksOutboundPlan,
-        stream: Option<StreamPlan>,
-        mux: Option<SessionMuxPlan>,
-    ) -> Self {
-        Self {
-            tag,
-            name: None,
-            send_through: None,
-            target_strategy: DomainStrategyPlan::AsIs,
-            stream,
-            mux,
-            protocol: OutboundProtocolPlan::Shadowsocks(plan),
-            egress_filter: None,
-            dial_options: OutboundDialOptions::default(),
-            policy: None,
-            connect_timeout_secs: None,
-        }
-    }
-
-    pub(crate) fn native_group(
-        tag: String,
-        group: crate::native::NativeOutboundGroupPlan,
-    ) -> Self {
-        Self {
-            tag,
-            name: None,
-            send_through: None,
-            target_strategy: DomainStrategyPlan::AsIs,
-            stream: None,
-            mux: None,
-            protocol: OutboundProtocolPlan::Group(group),
-            egress_filter: None,
-            dial_options: OutboundDialOptions::default(),
-            policy: None,
-            connect_timeout_secs: None,
-        }
-    }
-
-    pub(crate) fn native_vless_reverse(
-        tag: String,
-        reverse: crate::native::NativeVlessReverseOutboundPlan,
-    ) -> Self {
-        Self {
-            tag,
-            name: None,
-            send_through: None,
-            target_strategy: DomainStrategyPlan::AsIs,
-            stream: None,
-            mux: None,
-            protocol: OutboundProtocolPlan::VlessReverse(reverse),
-            egress_filter: None,
-            dial_options: OutboundDialOptions::default(),
-            policy: None,
-            connect_timeout_secs: None,
+            ..Self::native(tag, protocol, None)
         }
     }
 

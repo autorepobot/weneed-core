@@ -52,6 +52,10 @@ impl ListenerAdmission {
         }
     }
 
+    pub(super) fn can_suspend(&self, original_count: usize) -> bool {
+        self.pending.is_none() && self.listeners.len() == original_count
+    }
+
     pub fn is_empty(&self) -> bool {
         self.listeners.is_empty()
     }
@@ -101,7 +105,16 @@ async fn accept(
         for offset in 0..count {
             let index = (*cursor + offset) % count;
             let slot = &listeners[index];
-            if let Poll::Ready(result) = slot.listener.poll_accept(cx) {
+            // Tokio registers a new socket against the current driver at
+            // poll_accept. Keep the listening FD on the generation runtime.
+            let accepted = {
+                let _scope = slot
+                    .accepted_driver
+                    .as_ref()
+                    .map(tokio::runtime::Handle::enter);
+                slot.listener.poll_accept(cx)
+            };
+            if let Poll::Ready(result) = accepted {
                 let (socket, peer_addr) = result?;
                 *cursor = (index + 1) % count;
                 if slot

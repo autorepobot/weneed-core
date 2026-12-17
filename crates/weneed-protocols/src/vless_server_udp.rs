@@ -13,9 +13,9 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_reality_server_runtime::AuthenticatedRelayTermination;
 use weneed_routing_core::{AddressSelector, Dialer, Resolver};
 
-use crate::network_causal::NetworkOwnerKind;
+use weneed_platform_net::network_causal::NetworkOwnerKind;
 use crate::plain_vless_tcp::{EstablishTarget, VlessTcpService, is_network_cancellation};
-use crate::platform_network::LeasedUdpSocket;
+use weneed_platform_net::platform_network::LeasedUdpSocket;
 use crate::raw_server_async_bridge::{RawAsyncEstablishError, RawServerEstablishHandle};
 use crate::raw_server_async_establish::AcceptedRequest;
 use crate::raw_server_async_observe::{RawServerAsyncObserver, TlsBoundaryObserver};
@@ -43,7 +43,7 @@ pub struct Session<'a> {
 fn reserve_udp_session_permit<R, D, S>(
     service: &VlessTcpService<R, D, S>,
     observer: &RawServerAsyncObserver,
-) -> Result<Option<crate::connection_budget::ConnectionPermit>, ()>
+) -> Result<Option<weneed_platform_net::connection_budget::ConnectionPermit>, ()>
 where
     R: Resolver,
     D: Dialer<Connection = TcpStream>,
@@ -52,7 +52,7 @@ where
     let Some(budgets) = service
         .network()
         .and_then(|net| net.resource_budgets().cloned())
-        .or_else(crate::connection_budget::current_resource_budgets)
+        .or_else(weneed_platform_net::connection_budget::current_resource_budgets)
     else {
         return Ok(None);
     };
@@ -64,7 +64,7 @@ where
 }
 
 fn register_udp_target(
-    target: crate::platform_network::PreparedUdpSocket,
+    target: weneed_platform_net::platform_network::PreparedUdpSocket,
     observer: &RawServerAsyncObserver,
 ) -> Option<LeasedUdpSocket> {
     match target.register() {

@@ -18,7 +18,7 @@
 //! bundle manager, and live connection/traffic statistics collector extracted from `weneed-runtime`.
 //!
 //! Strictly acyclic domain crate depending only on `weneed-platform-net`, `weneed-tls-certs`,
-//! `weneed-dns`, `weneed-xhttp`, `weneed-protocols`, and frozen lower-layer crates. Zero `unsafe`
+//! `weneed-dns`, `weneed-stream-transport`, `weneed-protocols`, and frozen lower-layer crates. Zero `unsafe`
 //! code; zero dependency on `weneed-runtime` or `weneed-tun-platform`.
 
 pub mod api_hooks;
@@ -38,7 +38,7 @@ pub(crate) use {
     },
     weneed_protocols::inbound_accounts,
     weneed_tls_certs::{live_reload, tls_client_auth},
-    weneed_xhttp::reality_async,
+    weneed_stream_transport::reality_async,
 };
 
 pub(crate) mod raw_tls_config {

@@ -1,0 +1,183 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Select an HTTP version once per XHTTP connection and keep the verified endpoint.
+
+use super::xhttp::{XhttpInbound, XhttpLive, XhttpTcpMode};
+use crate::TcpDispatchError;
+use crate::raw_server_async_session::select_establishment;
+use crate::socks_async_session::AsyncSocksSessionError;
+use crate::socks_handshake::SocksHandshakeIoError;
+use crate::socks_raw_async_session::AsyncRawSocksSessionTermination;
+use crate::socks_session::SocksSessionError;
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use weneed_platform_net::prefixed_io::PrefixedIo;
+use weneed_reality_server_flight::CancellationToken;
+
+fn handshake_read_err(kind: io::ErrorKind) -> AsyncSocksSessionError {
+    SocksSessionError::Handshake(SocksHandshakeIoError::Read { kind }).into()
+}
+
+async fn serve_h1(
+    mut io: Box<dyn crate::hooks::BoxedAsyncIo>,
+    router: Arc<crate::XhttpH1PacketApplicationRouter>,
+    live: &XhttpLive,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
+    cancellation: &CancellationToken,
+) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+    let verified_peer = endpoint.verified_client();
+    Box::pin(
+        weneed_xhttp::xhttp_h1_server::serve_h1_connection_from_endpoint(
+            &mut io,
+            router,
+            cancellation.clone(),
+            cancellation.clone(),
+            live.h1_policy,
+            verified_peer,
+            Some(endpoint),
+        ),
+    )
+    .await;
+    let failed = |kind| {
+        SocksSessionError::RelayIo {
+            direction: crate::SocksRelayDirection::Downlink,
+            operation: crate::SocksRelayOperation::HalfClose,
+            kind,
+        }
+        .into()
+    };
+    let closed =
+        tokio::time::timeout(live.drain.min(Duration::from_millis(250)), io.shutdown()).await;
+    if cancellation.is_cancelled() {
+        Ok(AsyncRawSocksSessionTermination::Cancelled)
+    } else {
+        match closed {
+            Ok(Ok(())) => Ok(AsyncRawSocksSessionTermination::DirectionsClosed),
+            Ok(Err(error)) => Err(failed(error.kind())),
+            Err(_) => Err(failed(io::ErrorKind::TimedOut)),
+        }
+    }
+}
+
+async fn serve_h2(
+    io: Box<dyn crate::hooks::BoxedAsyncIo>,
+    live: &XhttpLive,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
+    cancellation: &CancellationToken,
+) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+    let legacy = live.legacy.clone();
+    let res = live
+        .h2
+        .serve_with_connection_cancellation_and_endpoint(
+            io,
+            move |request| {
+                let legacy = legacy.clone();
+                async move { legacy.handle(request).await }
+            },
+            cancellation.clone(),
+            live.h2.policy().cancellation_poll_interval(),
+            Some(endpoint),
+        )
+        .await;
+    if cancellation.is_cancelled() {
+        Ok(AsyncRawSocksSessionTermination::Cancelled)
+    } else if res.is_ok() {
+        Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
+    } else {
+        Err(handshake_read_err(io::ErrorKind::ConnectionAborted))
+    }
+}
+
+pub(crate) async fn serve_xhttp_tcp(
+    mut carrier: Box<dyn crate::hooks::BoxedAsyncIo>,
+    xhttp: &XhttpInbound,
+    negotiated_alpn: Option<&[u8]>,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+    let live = xhttp
+        .live
+        .get()
+        .ok_or(SocksSessionError::Dispatch(TcpDispatchError::Internal))?;
+
+    match xhttp.tcp_mode {
+        XhttpTcpMode::PlainH1 => {
+            let Some(router) = live.h1.as_ref() else {
+                return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
+            };
+            Box::pin(serve_h1(
+                carrier,
+                Arc::clone(router),
+                live,
+                endpoint,
+                cancellation,
+            ))
+            .await
+        }
+        XhttpTcpMode::PlainH2 => serve_h2(carrier, live, endpoint, cancellation).await,
+        XhttpTcpMode::PlainBoth | XhttpTcpMode::Reality => {
+            let preface = async {
+                if xhttp.tcp_mode == XhttpTcpMode::Reality {
+                    crate::xhttp_server::read_reality_preface(
+                        &mut carrier,
+                        negotiated_alpn,
+                        xhttp.options.has_h1,
+                        xhttp.options.allows_h2,
+                    )
+                    .await
+                } else {
+                    crate::xhttp_server::read_http_preface(&mut carrier).await
+                }
+            };
+            let (is_h2, prefix) =
+                match select_establishment(preface, Some(deadline), cancellation).await {
+                    Ok(preface) => preface,
+                    Err(err) => {
+                        if cancellation.is_cancelled() {
+                            return Ok(AsyncRawSocksSessionTermination::Cancelled);
+                        }
+                        return Err(handshake_read_err(err.kind()));
+                    }
+                };
+            let io: Box<dyn crate::hooks::BoxedAsyncIo> = Box::new(PrefixedIo {
+                io: carrier,
+                prefix,
+            });
+            if is_h2 {
+                serve_h2(io, live, endpoint, cancellation).await
+            } else if let Some(router) = live.h1.as_ref() {
+                Box::pin(serve_h1(
+                    io,
+                    Arc::clone(router),
+                    live,
+                    endpoint,
+                    cancellation,
+                ))
+                .await
+            } else {
+                Err(handshake_read_err(io::ErrorKind::InvalidData))
+            }
+        }
+        XhttpTcpMode::Tls => match (negotiated_alpn, live.h1.as_ref()) {
+            (Some(b"h2"), _) if xhttp.options.allows_h2 => {
+                serve_h2(carrier, live, endpoint, cancellation).await
+            }
+            (Some(b"http/1.1") | None, Some(router)) => {
+                Box::pin(serve_h1(
+                    carrier,
+                    Arc::clone(router),
+                    live,
+                    endpoint,
+                    cancellation,
+                ))
+                .await
+            }
+            _ => Err(handshake_read_err(io::ErrorKind::InvalidData)),
+        },
+        XhttpTcpMode::H3Only => Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into()),
+    }
+}

@@ -15,14 +15,14 @@ use weneed_vision_core::RawBypassCapability;
 
 use crate::plain_vless_tcp::{VlessTcpDispatch, VlessTcpService};
 use crate::server_network::ServerTcpTarget;
-use crate::vision_direct::VisionDirectIo;
+use weneed_stream_transport::vision_direct::VisionDirectIo;
 #[cfg(test)]
-use crate::vision_transforms::vision_direction_transforms_with_capability;
-use crate::vision_transforms::{
+use weneed_stream_transport::vision_transforms::vision_direction_transforms_with_capability;
+use weneed_stream_transport::vision_transforms::{
     VisionDownlink, VisionUplink, vision_direction_transforms_with_options,
 };
-use crate::xhttp_h1_application_router::XhttpH1VlessApplication;
-use crate::xhttp_h2_legacy::{LegacySessionControl, XhttpH2LegacyApplication, XhttpH2LegacyDuplex};
+use weneed_xhttp::xhttp_h1_application_router::XhttpH1VlessApplication;
+use weneed_xhttp::xhttp_h2_legacy::{LegacySessionControl, XhttpH2LegacyApplication, XhttpH2LegacyDuplex};
 use crate::{EstablishedVlessInbound, PlainVlessTcpServiceError, VisionRelayError, VlessBodyMode};
 
 const RELAY_BUFFER_BYTES: usize = 16 * 1024;
@@ -299,7 +299,7 @@ where
         relay_guard.attach_target(target_shutdown);
 
         let body_mode = established.body_mode();
-        let vision_padding = crate::vless::vision_padding_params(established.vision_padding());
+        let vision_padding = weneed_stream_transport::vless::vision_padding_params(established.vision_padding());
         let (upload, downlink, application_control) = established
             .into_inner()
             .split_with(XhttpH2LegacyDuplex::into_parts);

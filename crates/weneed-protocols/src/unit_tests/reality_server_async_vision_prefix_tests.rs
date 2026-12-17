@@ -82,7 +82,7 @@ fn run_prefix(first_frame_bytes: usize) {
         let prefix_length = first_frame_bytes.min(frame.len());
         let mut first_plaintext = header;
         first_plaintext.extend_from_slice(&frame[..prefix_length]);
-        let (mut client, server) = crate::reality_async::direct_tests::established_tls_pair();
+        let (mut client, server) = weneed_stream_transport::reality_async::direct_tests::established_tls_pair();
         let mut ciphertext = Vec::new();
         client.writer().write_all(&first_plaintext).unwrap();
         capture(&mut client, &mut ciphertext);

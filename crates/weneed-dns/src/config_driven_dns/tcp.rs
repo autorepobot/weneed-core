@@ -16,7 +16,7 @@ use weneed_reality_server_flight::CancellationToken;
 use super::{
     DnsQuery, DnsTcpTransportStream, EndpointQueryIo, LookupFailure, MAX_DNS_MESSAGE_BYTES,
     ParsedDnsResponse, cancel_or_timeout, connect_dns_tcp_with_network_selection, loop_guard,
-    map_platform_failure, parse_dns_response_details_bounded, saturating_increment,
+    map_platform_failure, parse_dns_response_details_bounded,
     with_dns_path_admission,
 };
 use crate::tls_stream::DnsTlsStream as RustlsAsyncStream;
@@ -140,97 +140,20 @@ impl Connection {
         io: &EndpointQueryIo<'_>,
         scope: crate::ResolverScope,
     ) -> Result<(Self, u64), LookupFailure> {
-        if let Some(extra) = io.extra {
-            if let Some(unix_path) = extra.unix_path.as_deref() {
-                if let Some(ingress) = extra.local_ingress.as_ref()
-                    && ingress.screen_unix_upstream(unix_path) == loop_guard::EscapeProof::ProvenLocal
-                {
-                    return Err(LookupFailure::SelfLoop);
-                }
-                #[cfg(unix)]
-                {
-                    let connect_deadline =
-                        super::effective_connect_deadline(io.deadline, io.platform);
-                    let mut cancellation = io.cancellation.clone();
-                    let stream = cancel_or_timeout(
-                        tokio::net::UnixStream::connect(unix_path),
-                        connect_deadline,
-                        &mut cancellation,
-                    )
-                    .await?
-                    .map_err(|_| LookupFailure::Network)?;
-                    let (unix_gen, trusted_peer_authenticated) = if let Some((uid, gid, digest)) = extra.trusted_peer {
-                        let ingress = extra.local_ingress.as_ref().ok_or(LookupFailure::RemoteBlocked)?;
-                        let peer_gen = ingress
-                            .verify_unix_trusted_peer(unix_path, &stream, uid, gid, digest)
-                            .map_err(|_| LookupFailure::RemoteBlocked)?;
-                        (peer_gen, true)
-                    } else {
-                        let peer_gen = extra
-                            .local_ingress
-                            .as_ref()
-                            .map_or(0, |r| r.unix_peer_generation(unix_path));
-                        (peer_gen, false)
-                    };
-                    return Ok((
-                        Self {
-                            stream: Stream::Plain(DnsTcpTransportStream::Unix(stream)),
-                            local_tcp_addr: None,
-                            lease: None,
-                            socket: None,
-                            trusted_peer_authenticated,
-                            tls_guard: None,
-                        },
-                        unix_gen,
-                    ));
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = unix_path;
-                    return Err(LookupFailure::Network);
-                }
-            }
-            if let (Some((host, port)), Some(detour)) =
-                (extra.detour_domain.as_ref(), extra.detour_client.as_ref())
-            {
-                let detour_epoch = detour.selection_epoch();
-                let connect_deadline = super::effective_connect_deadline(io.deadline, io.platform);
-                let connected = detour.dial_host_tcp(
-                    host,
-                    *port,
-                    io.platform,
-                    connect_deadline,
-                    io.network_cancellation,
-                )
-                .await
-                .map_err(|_| LookupFailure::Network)?;
-                return Ok((
-                    Self {
-                        stream: Stream::Plain(DnsTcpTransportStream::Detour(connected)),
-                        local_tcp_addr: None,
-                        lease: None,
-                        socket: None,
-                        trusted_peer_authenticated: false,
-                        tls_guard: None,
-                    },
-                    detour_epoch,
-                ));
-            }
-        }
-        let bind_ip = io
-            .extra
-            .and_then(|e| e.bind_sources.for_address(endpoint.ip()));
-        let conn = Self::connect_with_bind(
-            io.platform,
-            endpoint,
-            bind_ip,
-            io.deadline,
-            io.network_cancellation,
-            io.cancellation.clone(),
-            Some(scope),
-        )
-        .await?;
-        Ok((conn, 0))
+        let (transport, socket, lease, generation, trusted_peer_authenticated) =
+            super::connect_dns_tcp_transport(PlatformNetworkPurpose::DnsTcp, endpoint, io, Some(scope))
+                .await?;
+        Ok((
+            Self {
+                local_tcp_addr: transport.local_tcp_addr(),
+                stream: Stream::Plain(transport),
+                lease,
+                socket,
+                trusted_peer_authenticated,
+                tls_guard: None,
+            },
+            generation,
+        ))
     }
 
     pub(super) async fn authenticate(
@@ -591,11 +514,7 @@ impl Client {
         scope: crate::ResolverScope,
         io: &EndpointQueryIo<'_>,
     ) -> Result<(Connection, u64), LookupFailure> {
-        let dial_tcp = || async {
-            let (conn, unix_gen) = Connection::connect_for_io(endpoint, io, scope).await?;
-            saturating_increment(&io.counters.configured_tcp_connects);
-            Ok::<_, LookupFailure>((conn, unix_gen))
-        };
+        let dial_tcp = || Connection::connect_for_io(endpoint, io, scope);
         let Some(tls) = &self.tls else {
             return dial_tcp().await;
         };

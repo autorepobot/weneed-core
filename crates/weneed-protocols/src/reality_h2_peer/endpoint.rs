@@ -13,7 +13,7 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::reality_async::EstablishedRealityAsyncStream;
+use weneed_stream_transport::reality_async::EstablishedRealityAsyncStream;
 use rustls::ServerConnection;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -26,7 +26,7 @@ use weneed_config_adapter::XhttpPlan;
 use weneed_reality_server_runtime::{DeadlineError, RuntimeError};
 use weneed_routing_core::{AddressSelector, Dialer, Resolver};
 
-use crate::xhttp_h2_legacy::{
+use weneed_xhttp::xhttp_h2_legacy::{
     XhttpH2LegacyApplication, XhttpH2LegacyApplicationDispatcher, XhttpH2LegacyDispatchError,
     XhttpH2LegacyExecutor,
 };

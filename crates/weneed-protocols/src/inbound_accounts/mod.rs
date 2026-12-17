@@ -16,3 +16,53 @@ pub use types::{
     TuicCredentialView, UserDeleteResult, UserMutationResult, VlessCredentialView,
     VmessCredentialView, WireguardPeerView,
 };
+
+#[cfg(feature = "experimental-vless-raw-async")]
+impl InboundAccountRuntimes {
+    /// Connect the account manager to the same authenticated state as the
+    /// listener. Protocol availability is resolved by the crate owning the slot.
+    pub fn attach(&mut self, tag: &str, slot: &crate::inbound::PreparedInboundSlot) {
+        use crate::inbound::PreparedInboundSlot as Slot;
+        match slot {
+            Slot::Vless(entry) => {
+                self.vless.insert(tag.into(), (*entry.runtime).clone());
+            }
+            #[cfg(feature = "transport-anytls")]
+            Slot::AnyTls(entry) => {
+                self.anytls.insert(tag.into(), entry.runtime.clone());
+            }
+            #[cfg(feature = "transport-hysteria2")]
+            Slot::Hysteria2(entry) => {
+                self.hysteria2.insert(tag.into(), entry.runtime.clone());
+            }
+            #[cfg(feature = "transport-hysteria2")]
+            Slot::HysteriaRealm(entry) => {
+                self.hysteria_realm
+                    .insert(tag.into(), entry.runtime.clone());
+            }
+            #[cfg(feature = "transport-tuic")]
+            Slot::Tuic(entry) => {
+                self.tuic.insert(tag.into(), entry.runtime.clone());
+            }
+            Slot::Trojan(entry) => {
+                self.trojan.insert(tag.into(), entry.runtime.clone());
+            }
+            Slot::Vmess(entry) => {
+                self.vmess.insert(tag.into(), entry.runtime.clone());
+            }
+            Slot::Shadowsocks(entry) => {
+                self.shadowsocks.insert(tag.into(), entry.runtime.clone());
+            }
+            Slot::Proxy { .. } | Slot::Direct(_) | Slot::VlessReverse | Slot::SniRouter => {}
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "macos"
+            ))]
+            Slot::Redirect(_) => {}
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Slot::Tproxy(_) => {}
+        }
+    }
+}

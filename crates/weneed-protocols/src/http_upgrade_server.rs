@@ -24,7 +24,7 @@ use crate::raw_server_async_session::{
     RawSessionContext, classify_accept_error, dispatch_respond_tail, is_raw_async_cancellation,
     record_relay_result, run_plain_encrypted_session, select_establishment,
 };
-use crate::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 use crate::reality_server_async_cpu::RealityCpuHandle;
 use crate::reality_server_async_handshake::{
     RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, RealityAsyncTargetEndpoint,
@@ -194,7 +194,7 @@ pub async fn run<R, D, S>(
         }
     };
     let (stream, xff_headers) = match select_establishment(
-        crate::http_upgrade::accept_with_xff(carrier, plan),
+        weneed_stream_transport::http_upgrade::accept_with_xff(carrier, plan),
         Some(deadline),
         &cancellation,
     )
@@ -214,7 +214,7 @@ pub async fn run<R, D, S>(
         let local_addr = conn_local_addr.unwrap_or_else(|| {
             std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)
         });
-        crate::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, addr)
+        weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, addr)
             .with_resolved_http_xff(
                 trusted_proxies.as_deref(),
                 xff_headers.iter().map(String::as_bytes),
@@ -331,7 +331,7 @@ async fn tls_carrier(
     let peer_ip = socket.peer_addr().ok().map(|a| a.ip());
     let (socket, boundary) = ObservedAsyncIo::client_tls(socket, observer);
     let stream = match Box::pin(select_establishment(
-        crate::raw_tls_config::accept_server_tls_for_config_async(
+        crate::tls_bridge::accept_server_tls_for_config_async(
             socket,
             &config,
             peer_ip,
@@ -343,8 +343,8 @@ async fn tls_carrier(
     ))
     .await?
     {
-        crate::raw_tls_config::AcceptServerTlsOutcome::Established(stream) => stream,
-        crate::raw_tls_config::AcceptServerTlsOutcome::AcmeChallengeServed => {
+        crate::tls_bridge::AcceptServerTlsOutcome::Established(stream) => stream,
+        crate::tls_bridge::AcceptServerTlsOutcome::AcmeChallengeServed => {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "ACME tls-alpn-01 challenge completed",
@@ -398,7 +398,7 @@ mod http_upgrade_edge_tests {
 
         // Positive: trusted proxy XFF rewrites resolved_peer to 203.0.113.7 (used by UDP & TCP).
         let xff = [b"203.0.113.7".as_slice()];
-        let ep = crate::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, proxy_peer)
+        let ep = weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, proxy_peer)
             .with_resolved_http_xff(Some(trusted.as_ref()), xff.into_iter(), Some((log_rt.as_ref(), "hu-b12")));
         assert_eq!(
             ep.verified_client().map(|a| a.ip()),
@@ -407,7 +407,7 @@ mod http_upgrade_edge_tests {
 
         // Negative: unverified UnixLocal + trusted_proxies + XFF fails closed (`verified_client == None`)
         // and exercises the `unix_error_log` logger+tag path without panicking.
-        let unix_ep = crate::proxy_protocol::InboundEndpointContext::unix_local(local_addr, false)
+        let unix_ep = weneed_stream_transport::proxy_protocol::InboundEndpointContext::unix_local(local_addr, false)
             .with_resolved_http_xff(
                 Some(trusted.as_ref()),
                 [b"203.0.113.7".as_slice()].into_iter(),

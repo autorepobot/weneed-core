@@ -301,7 +301,6 @@ pub struct NativeAnyTlsInboundPlan {
     udp_relay: bool,
     udp_nat: super::tun::NativeTunUdpNatPlan,
     fallbacks: Box<[AnyTlsFallbackPlan]>,
-    unix_listen: Option<(Box<str>, Option<u32>)>,
 }
 
 impl NativeAnyTlsInboundPlan {
@@ -333,18 +332,6 @@ impl NativeAnyTlsInboundPlan {
     #[must_use]
     pub fn fallbacks(&self) -> &[AnyTlsFallbackPlan] {
         &self.fallbacks
-    }
-
-    #[must_use]
-    pub fn unix_listen(&self) -> Option<(&str, Option<u32>)> {
-        self.unix_listen
-            .as_ref()
-            .map(|(path, mode)| (path.as_ref(), *mode))
-    }
-
-    pub(crate) fn with_unix_listen(mut self, unix_listen: Option<(Box<str>, Option<u32>)>) -> Self {
-        self.unix_listen = unix_listen;
-        self
     }
 }
 
@@ -918,7 +905,6 @@ pub(super) fn parse_inbound(
             udp_relay,
             udp_nat,
             fallbacks,
-            unix_listen: None,
         },
         stream,
         handshake_timeout,

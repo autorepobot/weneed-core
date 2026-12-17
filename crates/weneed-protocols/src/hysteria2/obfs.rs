@@ -430,7 +430,7 @@ struct QueuedDatagram {
 
 /// [`quinn::AsyncUdpSocket`] wrapper applying `Salamander` or `Gecko` packet obfuscation.
 ///
-/// Must sit below [`crate::quic_shared::MultiSocketUdpAdapter`] on server endpoints so synthetic
+/// Must sit below [`weneed_quic_transport::MultiSocketUdpAdapter`] on server endpoints so synthetic
 /// multi-socket ULA route tags never leak into UDP wire bytes.
 #[derive(Debug)]
 pub struct ObfsUdpSocket {

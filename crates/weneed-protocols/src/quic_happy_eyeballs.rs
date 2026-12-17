@@ -15,8 +15,6 @@
 //!   `QuicMemoryLimit` (or local socket/capacity limit), preserving the active first
 //!   dial and retrying the deferred candidate serially if the first dial fails.
 
-#![cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -370,7 +368,7 @@ pub const fn classify_vless_quic_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quic_shared::QuicMemoryBudget;
+    use weneed_quic_transport::QuicMemoryBudget;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},

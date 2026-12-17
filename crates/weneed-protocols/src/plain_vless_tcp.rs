@@ -25,8 +25,8 @@ use weneed_vless_wire::Address;
 use weneed_vless_session::AuthenticatedAccount;
 
 #[cfg(feature = "experimental-vless-raw-async")]
-use crate::vless_encryption_handshake::ServerEncryptionRuntime;
-use crate::platform_network::OutboundSocket;
+use weneed_stream_transport::vless_encryption_handshake::ServerEncryptionRuntime;
+use weneed_platform_net::platform_network::OutboundSocket;
 use crate::server_network::{ServerTargetLease, ServerTcpTarget};
 use crate::{
     AcceptedVlessInbound, VlessInboundRuntime, VlessRuntimeBuildError, VlessRuntimeError,
@@ -215,7 +215,7 @@ pub struct VlessTcpService<R, D, S> {
     log_runtime: Option<Arc<crate::LogRuntime>>,
     event_bus: Option<Arc<crate::EventBus>>,
     inbound_policy: Option<Box<str>>,
-    process_lookup: crate::process_info::ProcessLookupGate,
+    process_lookup: weneed_platform_net::process_info::ProcessLookupGate,
 }
 
 impl<R, D, S> VlessTcpService<R, D, S>
@@ -315,7 +315,7 @@ where
 
         let resolver = SharedResolver::new(resolver);
         let router = routing.map(|plan| plan.build_router(resolver.clone()));
-        let process_lookup = crate::process_info::ProcessLookupGate::from_routing(routing);
+        let process_lookup = weneed_platform_net::process_info::ProcessLookupGate::from_routing(routing);
         let log_runtime = network
             .as_ref()
             .and_then(|net| net.log_runtime().cloned());
@@ -366,7 +366,7 @@ where
         if authenticated.is_some()
             && let Some(asn) = decision.matched_asn()
         {
-            let target_label = crate::stats_runtime::format_destination(decision.dial_target());
+            let target_label = crate::stats_hooks::format_destination(decision.dial_target());
             eprintln!(
                 "route: outbound={} target={target_label} matched_asn={asn}",
                 outbound.tag
@@ -396,10 +396,10 @@ where
                 .map_or(weneed_config_adapter::NativeIpMask::Partial, |l| l.access_ip_mask());
             let masked_source = peer.map_or_else(
                 || "-".to_owned(),
-                |addr| crate::log_runtime::mask_socket_addr(addr, ip_mask),
+                |addr| weneed_platform_net::log_runtime::mask_socket_addr(addr, ip_mask),
             );
             let masked_target =
-                crate::log_runtime::mask_destination(decision.dial_target(), ip_mask);
+                weneed_platform_net::log_runtime::mask_destination(decision.dial_target(), ip_mask);
             let network = match decision.dial_target().network() {
                 weneed_routing_core::Network::Tcp => "tcp",
                 weneed_routing_core::Network::Udp => "udp",
@@ -472,7 +472,7 @@ where
             ingress.source,
             ingress.source_rewritten,
         );
-        crate::process_info::enrich_ingress(&mut ingress, resolved_owner.as_ref());
+        weneed_platform_net::process_info::enrich_ingress(&mut ingress, resolved_owner.as_ref());
         let decision = match router.pick_route_with_ingress(target, resolver, ingress) {
             Ok(Some(decision)) => decision,
             Ok(None) => {
@@ -680,13 +680,13 @@ where
         peer: Option<SocketAddr>,
         account: Option<&AuthenticatedAccount>,
     ) -> (
-        Option<crate::stats_runtime::ActiveConnectionGuard>,
+        Option<crate::stats_hooks::ActiveConnectionGuard>,
         Option<CancellationToken>,
     ) {
         let Some(stats) = network.stats() else {
             return (None, None);
         };
-        let user_ref = account.map(|a| crate::stats_runtime::StatsUserRef::Vless {
+        let user_ref = account.map(|a| crate::stats_hooks::StatsUserRef::Vless {
             uuid: a.account().user_id(),
             name: a
                 .account()
@@ -704,12 +704,12 @@ where
             dispatch_ip,
         );
         let kick_token = CancellationToken::new();
-        let mut meta = crate::stats_runtime::NewConnectionMetadata {
+        let mut meta = crate::stats_hooks::NewConnectionMetadata {
             inbound_tag: Some(self.identity.tag().into()),
             outbound_tag: Some(outbound_tag.into()),
             network: "tcp",
             source: peer,
-            target: crate::stats_runtime::format_destination(target).into(),
+            target: crate::stats_hooks::format_destination(target).into(),
             account_id: None,
             account_name: None,
             matched_asn: None,
@@ -991,8 +991,8 @@ pub enum EstablishTarget {
         feature = "transport-xhttp"
     ))]
     Datagrams {
-        socket: crate::platform_network::PreparedUdpSocket,
-        stream: Option<crate::connection_budget::StreamPermit>,
+        socket: weneed_platform_net::platform_network::PreparedUdpSocket,
+        stream: Option<weneed_platform_net::connection_budget::StreamPermit>,
         policy: Option<Box<crate::AdmittedPolicySession>>,
     },
 }
@@ -1094,42 +1094,7 @@ fn build_service_outbound(
             OutboundHandler::Freedom(map_freedom_strategy(plan.domain_strategy()))
         }
         OutboundProtocolPlan::Blackhole => OutboundHandler::Blackhole,
-        OutboundProtocolPlan::Vless(_) => {
-            return Err(unsupported_outbound(outbound_index, "vless"));
-        }
-        OutboundProtocolPlan::AnyTls(_) => {
-            return Err(unsupported_outbound(outbound_index, "anytls"));
-        }
-        OutboundProtocolPlan::Hysteria2(_) => {
-            return Err(unsupported_outbound(outbound_index, "hysteria2"));
-        }
-        OutboundProtocolPlan::Tuic(_) => {
-            return Err(unsupported_outbound(outbound_index, "tuic"));
-        }
-        OutboundProtocolPlan::Trojan(_) => {
-            return Err(unsupported_outbound(outbound_index, "trojan"));
-        }
-        OutboundProtocolPlan::Shadowsocks(_) => {
-            return Err(unsupported_outbound(outbound_index, "shadowsocks"));
-        }
-        OutboundProtocolPlan::Vmess(_) => {
-            return Err(unsupported_outbound(outbound_index, "vmess"));
-        }
-        OutboundProtocolPlan::Http(_) => {
-            return Err(unsupported_outbound(outbound_index, "http"));
-        }
-        OutboundProtocolPlan::Socks(_) => {
-            return Err(unsupported_outbound(outbound_index, "socks"));
-        }
-        OutboundProtocolPlan::Group(_) => {
-            return Err(unsupported_outbound(outbound_index, "group"));
-        }
-        OutboundProtocolPlan::VlessReverse(_) => {
-            return Err(unsupported_outbound(outbound_index, "vlessReverse"));
-        }
-        OutboundProtocolPlan::Wireguard(_) => {
-            return Err(unsupported_outbound(outbound_index, "wireguard"));
-        }
+        other => return Err(unsupported_outbound(outbound_index, other.descriptor().name)),
     };
     if outbound.egress_filter().is_some() && !platform_owned {
         return Err(unsupported_outbound(

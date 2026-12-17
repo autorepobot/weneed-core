@@ -18,7 +18,7 @@ use super::{NativeNtpPlan, NativeRuleRuntimePlan};
 use crate::{
     AddressPlan, ClientEchPlan, ClientEchSource, ConfigError, InboundHandlerPlan,
     InboundListenPlan, InboundProtocolPlan, OutboundHandlerPlan, OutboundProtocolPlan,
-    RealityPlan, RealityServerPlan, RealityTargetPlan, SocksOutboundVersion, StreamNetwork,
+    RealityPlan, RealityServerPlan, RealityTargetPlan, SocksOutboundVersion,
     StreamSecurityPlan, VlessUdpEncoding,
 };
 
@@ -174,41 +174,23 @@ fn host_str_is_domain(raw: &str) -> bool {
 }
 
 fn outbound_outer_l4(ob: &OutboundHandlerPlan) -> L4Need {
-    match ob.protocol() {
-        OutboundProtocolPlan::Hysteria2(_)
-        | OutboundProtocolPlan::Tuic(_)
-        | OutboundProtocolPlan::Wireguard(_) => L4Need::Udp,
-        OutboundProtocolPlan::Shadowsocks(ss) => {
-            if let Some(stream) = ob.stream() {
-                stream_network_l4(stream)
-            } else {
-                match (ss.tcp_relay(), ss.udp_relay()) {
-                    (true, true) => L4Need::Both,
-                    (false, true) => L4Need::Udp,
-                    _ => L4Need::Tcp,
-                }
-            }
+    // Native SOCKS and bare Shadowsocks can reach an upstream using two
+    // networks. Keep both dependencies even when the call is TCP-only.
+    let paths = match ob.protocol() {
+        OutboundProtocolPlan::Socks(p) => Some((p.tcp_relay(), p.udp_relay())),
+        OutboundProtocolPlan::Shadowsocks(p) if ob.stream().is_none() => {
+            Some((p.tcp_relay(), p.udp_relay()))
         }
-        OutboundProtocolPlan::Socks(s) => match (s.tcp_relay(), s.udp_relay()) {
-            (true, true) => L4Need::Both,
-            (false, true) => L4Need::Udp,
-            _ => L4Need::Tcp,
+        _ => None,
+    };
+    match paths {
+        Some((true, true)) => L4Need::Both,
+        Some((false, true)) => L4Need::Udp,
+        Some((_, false)) => L4Need::Tcp,
+        None => match ob.carrier_network() {
+            weneed_routing_core::Network::Tcp => L4Need::Tcp,
+            weneed_routing_core::Network::Udp => L4Need::Udp,
         },
-        _ => ob.stream().map_or(L4Need::Tcp, stream_network_l4),
-    }
-}
-
-fn stream_network_l4(stream: &crate::StreamPlan) -> L4Need {
-    match stream.network() {
-        StreamNetwork::Quic | StreamNetwork::Mkcp => L4Need::Udp,
-        StreamNetwork::Xhttp => match stream.xhttp().and_then(crate::XhttpPlan::native) {
-            Some(super::xhttp::NativeXhttpPlan::Outbound {
-                version: super::xhttp::XhttpHttpVersion::H3,
-                ..
-            }) => L4Need::Udp,
-            _ => L4Need::Tcp,
-        },
-        _ => L4Need::Tcp,
     }
 }
 
@@ -477,13 +459,8 @@ impl GraphContext<'_> {
                 }
                 return;
             }
-            OutboundProtocolPlan::Vmess(_)
-            | OutboundProtocolPlan::Trojan(_)
-            | OutboundProtocolPlan::AnyTls(_)
-            | OutboundProtocolPlan::Shadowsocks(_)
-            | OutboundProtocolPlan::Http(_)
-            | OutboundProtocolPlan::Hysteria2(_)
-            | OutboundProtocolPlan::Tuic(_) => {}
+            // Other leaf protocols use the server and security edges below.
+            _ => {}
         }
 
         let (own_is_domain, own_resolver, own_discovery) = match ob.protocol() {
@@ -542,16 +519,7 @@ impl GraphContext<'_> {
                             self.push_implicit_dns_edges(from);
                         }
                     }
-                    let dl_is_h3 = dl
-                        .transport
-                        .native()
-                        .is_some_and(|p| match p {
-                            super::xhttp::NativeXhttpPlan::Outbound { version, .. } => {
-                                version == super::xhttp::XhttpHttpVersion::H3
-                            }
-                            super::xhttp::NativeXhttpPlan::Negotiated { .. }
-                            | super::xhttp::NativeXhttpPlan::Inbound { .. } => false,
-                        });
+                    let dl_is_h3 = dl.transport.uses_http3_dial();
                     self.push_domain_or_detour_edges(
                         from,
                         matches!(address, AddressPlan::Domain(_)),
@@ -885,17 +853,7 @@ impl GraphContext<'_> {
 }
 
 fn inbound_has_unix_path(inb: &InboundHandlerPlan, target_unix: &str) -> bool {
-    if inb.unix_listeners().iter().any(|u| &*u.path == target_unix) {
-        return true;
-    }
-    match inb.protocol() {
-        InboundProtocolPlan::AnyTls(p) => p.unix_listen().is_some_and(|(u, _)| u == target_unix),
-        InboundProtocolPlan::Trojan(p) => p.unix_listen().is_some_and(|(u, _)| u == target_unix),
-        InboundProtocolPlan::Vmess(p) => p.unix_listen().is_some_and(|(u, _)| u == target_unix),
-        InboundProtocolPlan::Shadowsocks(p) => p.unix_listen().is_some_and(|(u, _)| u == target_unix),
-        InboundProtocolPlan::HysteriaRealm(p) => p.unix_listen().is_some_and(|(u, _)| u == target_unix),
-        _ => false,
-    }
+    inb.unix_listeners().iter().any(|socket| socket.path() == target_unix)
 }
 
 fn listen_ip_matches_target(listen_ip: IpAddr, target_ip: IpAddr) -> bool {

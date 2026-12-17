@@ -13,19 +13,19 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_tun_tcp::{TunUdpPort, TunUdpSender, UdpDatagram};
 
 use super::{
-    Payload, RECORD_LIMIT, SessionGuard, SharedState, SocketGuard, TunUdpConfig, TunUdpDispatcher,
-    TunUdpEnd, TunUdpError, TunUdpFullConePacket, TunUdpNatRuntimeConfig, TunUdpRecord, update,
+    Payload, RECORD_LIMIT, SessionGuard, SharedState, SocketGuard, TunUdpConfig, UdpDispatcher,
+    TunUdpEnd, UdpDispatchError, UdpFullConePacket, TunUdpNatRuntimeConfig, TunUdpRecord, update,
 };
 use weneed_protocols::udp_hooks::{
-    TunUdpFullConeOpen, TunUdpFullConeReader, TunUdpFullConeWriter, TunUdpOpen, TunUdpReader,
-    TunUdpWriter,
+    UdpFullConeOpen, UdpFullConeReader, UdpFullConeWriter, UdpOpen, UdpReader,
+    UdpWriter,
 };
 
 const ROUTE_BUCKET_CACHE_LIMIT: usize = 4096;
 
 type RouteBucketCache = HashMap<
     (SocketAddr, SocketAddr, Option<Box<str>>, Option<u8>),
-    Option<crate::tun_udp_outbound::UdpRouteBucket>,
+    Option<weneed_protocols::udp_hooks::UdpRouteBucket>,
 >;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -98,18 +98,18 @@ impl NatSessionKey {
 // Keep transport-specific I/O at the boundary. Both shapes share admission,
 // cancellation, packet accounting, DNS, activity tracking and generation fencing.
 enum Association {
-    Connected(TunUdpOpen),
-    Mapped(TunUdpFullConeOpen),
+    Connected(UdpOpen),
+    Mapped(UdpFullConeOpen),
 }
 
 enum Reader {
-    Connected(TunUdpReader),
-    Mapped(TunUdpFullConeReader),
+    Connected(UdpReader),
+    Mapped(UdpFullConeReader),
 }
 
 enum Writer {
-    Connected(TunUdpWriter),
-    Mapped(TunUdpFullConeWriter),
+    Connected(UdpWriter),
+    Mapped(UdpFullConeWriter),
 }
 
 struct NatDatagram {
@@ -197,7 +197,7 @@ struct NatSessionArgs {
     initial_dscp: Option<u8>,
     incoming: mpsc::Receiver<NatDatagram>,
     replies: mpsc::Sender<NatReply>,
-    dispatcher: Arc<dyn TunUdpDispatcher>,
+    dispatcher: Arc<dyn UdpDispatcher>,
     idle_timeout: Duration,
     establishment_timeout: Duration,
     max_payload: usize,
@@ -333,7 +333,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
     };
     let mut open = match (opened, dns.as_ref()) {
         (Ok(Ok(open)), _) => open,
-        (Ok(Err(TunUdpError::Dispatch(crate::TcpDispatchError::DnsIntercept))), Some(dns)) => {
+        (Ok(Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::DnsIntercept))), Some(dns)) => {
             loop {
                 let next = tokio::select! {
                     biased;
@@ -372,7 +372,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
             }
             return (nat_key, record);
         }
-        (Ok(Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteRejected))), _)
+        (Ok(Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::RouteRejected))), _)
             if policy.is_some() =>
         {
             let _ =
@@ -382,7 +382,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
             record.end = TunUdpEnd::Failed("RouteRejected".into());
             return (nat_key, record);
         }
-        (Ok(Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteDropped))), _)
+        (Ok(Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::RouteDropped))), _)
             if policy.is_some() =>
         {
             update(&state, |s| s.snapshot.blocked_datagrams += 1);
@@ -410,7 +410,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
         Association::Mapped(open) => (
             open.outbound_index,
             open.udp_timeout_secs_override,
-            open._stream.take(),
+            open.stream.take(),
             open.reader.is_blackhole(),
         ),
     };
@@ -459,7 +459,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
         Association::Connected(open) => open
             .connection
             .as_ref()
-            .and_then(weneed_protocols::udp_hooks::TunUdpConnection::mkcp_peer_close),
+            .and_then(weneed_protocols::udp_hooks::UdpConnection::mkcp_peer_close),
         Association::Mapped(_) => None,
     };
     let (mut reader, mut writer, lease) = match open {
@@ -492,7 +492,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
         let receive = async {
             loop {
                 let pkt = match &mut reader {
-                    Reader::Connected(reader) => TunUdpFullConePacket {
+                    Reader::Connected(reader) => UdpFullConePacket {
                         source: initial_target,
                         payload: reader.recv().await?,
                     },
@@ -539,7 +539,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                 unreachable_code,
                 reason = "explicit Result type anchor for infinite receive loop terminated by ? or select cancellation"
             )]
-            Ok::<(), TunUdpError>(())
+            Ok::<(), UdpDispatchError>(())
         };
         tokio::pin!(receive);
         let send_stats = Arc::clone(&last_active);
@@ -559,7 +559,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                 let input = if let Some(close) = &peer_close {
                     tokio::select! {
                         biased;
-                        () = close.cancelled() => return Err(TunUdpError::MkcpUploadClosed),
+                        () = close.cancelled() => return Err(UdpDispatchError::MkcpUploadClosed),
                         input = incoming.recv() => input,
                     }
                 } else {
@@ -606,7 +606,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                         }
                         update(&state, |s| s.snapshot.sent_datagrams += 1);
                     }
-                    Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteRejected)) => {
+                    Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::RouteRejected)) => {
                         let _ = outgoing.try_send_port_unreachable(
                             client_source,
                             dgram.destination,
@@ -614,7 +614,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                         );
                         update(&state, |s| s.snapshot.blocked_datagrams += 1);
                     }
-                    Err(TunUdpError::Dispatch(
+                    Err(UdpDispatchError::Dispatch(
                         crate::TcpDispatchError::RouteDropped
                         | crate::TcpDispatchError::EgressNat64Format
                         | crate::TcpDispatchError::DnsNoAddress
@@ -626,7 +626,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                     Err(err) => return Err(err),
                 }
             }
-            Ok::<(), TunUdpError>(())
+            Ok::<(), UdpDispatchError>(())
         };
         tokio::pin!(send_loop);
         let mut finish_upload = false;
@@ -647,7 +647,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                 result = &mut receive => {
                     record.end = match result {
                         #[cfg(feature = "transport-mkcp")]
-                        Err(TunUdpError::MkcpEof) => TunUdpEnd::StreamClosed,
+                        Err(UdpDispatchError::MkcpEof) => TunUdpEnd::StreamClosed,
                         result => TunUdpEnd::Failed(format!("{result:?}")),
                     };
                     break;
@@ -656,7 +656,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                     match result {
                         Ok(()) => finish_upload = true,
                         #[cfg(feature = "transport-mkcp")]
-                        Err(TunUdpError::MkcpUploadClosed) if policy.is_none() => {
+                        Err(UdpDispatchError::MkcpUploadClosed) if policy.is_none() => {
                             send_open = false;
                             continue;
                         }
@@ -714,7 +714,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
 
 pub struct TunUdpSupervisorArgs {
     pub port: TunUdpPort,
-    pub dispatcher: Arc<dyn TunUdpDispatcher>,
+    pub dispatcher: Arc<dyn UdpDispatcher>,
     pub authority: crate::NetworkAuthority,
     pub config: TunUdpConfig,
     pub mtu: usize,
@@ -869,7 +869,7 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
                                 bucket
                             }
                             (
-                                Ok(Err(TunUdpError::Dispatch(
+                                Ok(Err(UdpDispatchError::Dispatch(
                                     crate::TcpDispatchError::DnsIntercept,
                                 ))),
                                 Some(dns),
@@ -894,7 +894,7 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
                                 continue;
                             }
                             (
-                                Ok(Err(TunUdpError::Dispatch(
+                                Ok(Err(UdpDispatchError::Dispatch(
                                     crate::TcpDispatchError::RouteRejected,
                                 ))),
                                 _,

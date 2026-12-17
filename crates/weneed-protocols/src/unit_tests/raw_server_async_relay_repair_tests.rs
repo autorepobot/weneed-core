@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::raw_server_async_observe::RawServerAsyncObserver;
 use crate::raw_server_async_relay::relay_directions;
-use crate::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 
 #[derive(Default)]
 struct KeepaliveProbe {

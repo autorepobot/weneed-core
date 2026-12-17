@@ -3,7 +3,7 @@
 
 use super::*;
 use std::future::{Future, poll_fn};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::task::Poll;
 
 #[tokio::test]
@@ -72,7 +72,7 @@ async fn lifecycle_blocked_driver_records_only_the_driver_phase() {
     let tasks = Tasks::new(Arc::new(Counters::default()));
     tasks.spawn(std::future::pending());
     tasks.drain(Instant::now(), false).await;
-    let s = tasks.counters.snapshot();
+    let s = tasks.counters().snapshot();
     assert_eq!(s.driver_drain_timeouts, 1);
     assert_eq!(s.drain_timeouts, 1);
     assert_eq!(s.forced_drains, 1);

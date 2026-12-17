@@ -8,7 +8,7 @@
 //! - multi-IP Happy Eyeballs with dead primary + live secondary and `dial.tcpFastOpen: true`
 
 #![forbid(unsafe_code)]
-#![cfg(feature = "tun-tcp")]
+#![cfg(feature = "udp-relay")]
 
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};

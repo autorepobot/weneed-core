@@ -25,15 +25,15 @@ use weneed_routing_core::{
 };
 
 #[cfg(test)]
-use crate::config_driven_dns::{
+use weneed_dns::config_driven_dns::{
     ConfiguredDnsResolver, ConfiguredRealityTargetError, ConfiguredTcpDialer,
     spawn_configured_network,
 };
-use crate::config_driven_dns::{
+use weneed_dns::config_driven_dns::{
     ConfiguredNetworkOwner, ConfiguredNetworkOwnerFailure, ConfiguredNetworkReport,
     PreparedDnsPlan, prepare_dns_plan_with_remote,
 };
-use crate::reality_server::validate_resolved_target;
+use weneed_stream_transport::reality_server::validate_resolved_target;
 #[cfg(test)]
 use crate::{XhttpH2ConnectionError, XhttpH2ConnectionReport};
 use crate::{
@@ -624,33 +624,6 @@ fn validate_outbounds(
             return Err(unsupported_outbound(outbound_index, "mux"));
         }
         match outbound.protocol() {
-            OutboundProtocolPlan::Vless(_) => {
-                return Err(unsupported_outbound(outbound_index, "vless"));
-            }
-            OutboundProtocolPlan::AnyTls(_) => {
-                return Err(unsupported_outbound(outbound_index, "anytls"));
-            }
-            OutboundProtocolPlan::Hysteria2(_) => {
-                return Err(unsupported_outbound(outbound_index, "hysteria2"));
-            }
-            OutboundProtocolPlan::Tuic(_) => {
-                return Err(unsupported_outbound(outbound_index, "tuic"));
-            }
-            OutboundProtocolPlan::Trojan(_) => {
-                return Err(unsupported_outbound(outbound_index, "trojan"));
-            }
-            OutboundProtocolPlan::Shadowsocks(_) => {
-                return Err(unsupported_outbound(outbound_index, "shadowsocks"));
-            }
-            OutboundProtocolPlan::Vmess(_) => {
-                return Err(unsupported_outbound(outbound_index, "vmess"));
-            }
-            OutboundProtocolPlan::Http(_) => {
-                return Err(unsupported_outbound(outbound_index, "http"));
-            }
-            OutboundProtocolPlan::Socks(_) => {
-                return Err(unsupported_outbound(outbound_index, "socks"));
-            }
             OutboundProtocolPlan::Freedom(freedom) => {
                 if freedom.user_level() != 0 {
                     return Err(unsupported_outbound(outbound_index, "freedom.userLevel"));
@@ -663,15 +636,7 @@ fn validate_outbounds(
                 }
             }
             OutboundProtocolPlan::Blackhole => {}
-            OutboundProtocolPlan::Group(_) => {
-                return Err(unsupported_outbound(outbound_index, "group"));
-            }
-            OutboundProtocolPlan::VlessReverse(_) => {
-                return Err(unsupported_outbound(outbound_index, "vlessReverse"));
-            }
-            OutboundProtocolPlan::Wireguard(_) => {
-                return Err(unsupported_outbound(outbound_index, "wireguard"));
-            }
+            other => return Err(unsupported_outbound(outbound_index, other.descriptor().name)),
         }
     }
     Ok(())

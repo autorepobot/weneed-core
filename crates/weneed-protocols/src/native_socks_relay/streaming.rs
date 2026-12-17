@@ -205,6 +205,10 @@ where
     W: NativeSocksWrite,
     P: CaptureNativeWrite<W>,
 {
+    let cancelled = result.as_ref().is_ok_and(P::is_cancelled);
+    if cancelled || result.is_err() {
+        writer.skip_graceful_close();
+    }
     let close_started = Instant::now();
     let closed = writer.close_session().await;
     let at = Instant::now();
@@ -214,7 +218,7 @@ where
         closed
             .as_ref()
             .err()
-            .filter(|error| !is_typed_transport_cancellation(error))
+            .filter(|error| !cancelled && !is_typed_transport_cancellation(error))
             .map(io::Error::kind),
     );
     if let Some(submitted_at) = report.capture_write(writer, admitted_at) {
@@ -226,6 +230,7 @@ where
     observer.observe(AsyncSocksSessionEvent::CloseFinished, at);
     match (result, closed) {
         (Err(error), _) => Err(error),
+        (Ok(termination), _) if cancelled => Ok(termination),
         (Ok(termination), Ok(())) => Ok(termination),
         (Ok(_), Err(error)) if is_typed_transport_cancellation(&error) => {
             observe_cancellation_at(report, observer, admitted_at, at);
@@ -290,7 +295,9 @@ where
         let counters = report.counters_mut();
         // A final response/WS peer Close stops new frontend reads. It never cancels the
         // current upload future or discards bytes already owned by that future.
-        let keep_upload_reads = CancellationToken::new();
+        let carrier_stop = writer.carrier_upload_stop();
+        let drain_owned = response_terminal || carrier_stop.is_some();
+        let keep_upload_reads = carrier_stop.unwrap_or_default();
         let upload = async {
             let end = relay_upload_with_policy_and_monitor(
                 client_reader,
@@ -301,7 +308,7 @@ where
                 UploadRelayControl {
                     observer,
                     stop_reads: &keep_upload_reads,
-                    policy: if response_terminal && stop_download.is_none() {
+                    policy: if drain_owned && stop_download.is_none() {
                         UploadStopPolicy::DrainOwned
                     } else {
                         UploadStopPolicy::StopAdmissions

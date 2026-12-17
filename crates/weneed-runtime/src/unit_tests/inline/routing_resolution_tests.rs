@@ -1126,7 +1126,7 @@ fn reverse_mapping_plan_scoped_isolates_inbound_user_and_netns() {
     reason = "end-to-end httpAttrs, unknown target, audit EventBus, and reject drop semantics test"
 )]
 fn routing_inbound_semantics_http_attrs_unknown_target_audit_and_reject_drop() {
-    use weneed_protocols::proxy_protocol::InboundEndpointContext;
+    use weneed_stream_transport::proxy_protocol::InboundEndpointContext;
     use weneed_protocols::socks_handshake::{PendingSocksConnect, SocksConnectHost};
     use weneed_routing_core::{HttpRequestAttrs, InboundIdentity, InboundProtocol};
 
@@ -1491,7 +1491,7 @@ fn proxy_netns_dns_hijack_and_routing_capture_domain_keys_match_and_isolate() {
     use weneed_protocols::native_socks_transport::build_tcp_dns_hijack_context;
     use weneed_protocols::socks_handshake::{PendingSocksConnect, SocksConnectHost};
     use weneed_routing_core::{InboundProtocol, OwnedInboundUser};
-    use weneed_xhttp::proxy_protocol::{InboundEndpointContext, format_netns_capture_domain};
+    use weneed_stream_transport::proxy_protocol::{InboundEndpointContext, format_netns_capture_domain};
 
     let cfg = json!({
         "general": { "schema": { "major": 1, "minor": 0 } },

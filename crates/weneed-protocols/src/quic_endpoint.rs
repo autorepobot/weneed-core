@@ -23,3 +23,18 @@ pub struct QuicEndpointPrepareContext<'a> {
     pub general_quic: NativeQuicGeneralPlan,
     pub quic_limits: GeneralQuicLimits,
 }
+
+impl From<weneed_quic_transport::runtime::SessionError> for crate::vless_raw_state::VlessRawFailure {
+    fn from(error: weneed_quic_transport::runtime::SessionError) -> Self {
+        use crate::vless_raw_state::{VlessRawFailureKind as Kind, VlessRawPhase};
+        use weneed_quic_transport::runtime::SessionError;
+
+        let kind = match error {
+            SessionError::Cancelled => Kind::Cancelled,
+            SessionError::Deadline => Kind::Deadline,
+            SessionError::MemoryLimit => Kind::Platform(crate::PlatformNetworkError::QuicMemoryLimit),
+            SessionError::InvalidState => Kind::Internal,
+        };
+        Self::new(VlessRawPhase::Connect, kind)
+    }
+}

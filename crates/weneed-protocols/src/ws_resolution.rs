@@ -70,7 +70,7 @@ fn filter_and_order_answers(
 
 use crate::TcpDispatchError;
 use crate::server_resolution::ServerResolutionBackend;
-use crate::tcp_dispatcher::check_dispatch_lifetime;
+use crate::tcp_session::check_dispatch_lifetime;
 
 pub struct SharedWsResolver<R>(pub Arc<R>);
 
@@ -617,13 +617,13 @@ mod tests {
         )
         .unwrap();
         let dns = config.dns().unwrap();
-        let prepared = crate::config_driven_dns::prepare_dns_plan_with_remote_and_quic_limits(
+        let prepared = weneed_dns::config_driven_dns::prepare_dns_plan_with_remote_and_quic_limits(
             Some(dns),
             weneed_config_adapter::NativeQuicGeneralPlan::default(),
             weneed_config_adapter::GeneralQuicLimits::default(),
         )
         .unwrap();
-        let parts = crate::config_driven_dns::spawn_configured_network(&prepared).unwrap();
+        let parts = weneed_dns::config_driven_dns::spawn_configured_network(&prepared).unwrap();
         let resolver_slot = Arc::new(OnceLock::new());
         resolver_slot.set(parts.resolver).unwrap();
         drop(parts.dialer);

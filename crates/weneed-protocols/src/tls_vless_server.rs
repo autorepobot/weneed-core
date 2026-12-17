@@ -21,9 +21,9 @@ use weneed_routing_core::{AddressSelector, Dialer, Resolver};
 use crate::PlainVlessTcpServiceBuildError;
 use crate::plain_vless_server::PlainVlessServerRunReport;
 use crate::plain_vless_tcp::VlessTcpService;
-use crate::raw_tls_config::{RawTlsConfigError, prepared_server};
+use weneed_tls_certs::raw_tls_config::{RawTlsConfigError, prepared_server};
 use crate::server_network::ServerNetwork;
-use crate::tcp_inbound::TcpInboundListener;
+use crate::inbound_listener::TcpInboundListener;
 pub use crate::vless_server_policy::{TlsVlessServerPolicy, TlsVlessServerPolicyError};
 
 /// Prepare/bind failure, with static material errors kept separate from I/O.
@@ -338,7 +338,7 @@ where
             .1
             .as_ref()
             .and_then(|net| net.resource_budgets().cloned())
-            .or_else(crate::connection_budget::current_resource_budgets);
+            .or_else(weneed_platform_net::connection_budget::current_resource_budgets);
         let inbound_budget = resource_budgets
             .as_ref()
             .map(|budgets| budgets.new_inbound_listener_budget());
@@ -414,8 +414,8 @@ where
 pub struct PreparedTlsVlessServer<R, D, S> {
     bind_addr: SocketAddr,
     access_control: Option<Arc<weneed_config_adapter::InboundAccessControl>>,
-    resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    inbound_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    inbound_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
     service: Arc<VlessTcpService<R, D, S>>,
     tls: Arc<ServerConfig>,
     policy: TlsVlessServerPolicy,

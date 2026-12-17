@@ -21,7 +21,7 @@ use crate::raw_server_async_observe::{
     ObservedAsyncIo, RawServerAsyncObserver, TlsBoundaryObserver,
 };
 use crate::raw_server_async_session::{RawAsyncServerDeadline, RawAsyncServerEof};
-use crate::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 
 /// Per-direction application relay buffer (unchanged from sync).
 const RELAY_BUFFER_BYTES: usize = 16 * 1024;

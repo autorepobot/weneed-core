@@ -691,7 +691,7 @@ fn vision_reality_peer_with_cancel(
             use weneed_protocols::reality_server_async_app::relay_reality_vision;
             use weneed_protocols::reality_server_async_handshake::AuthenticatedRealityServerProof;
             use weneed_protocols::server_network::{ServerTargetLease, ServerTcpTarget};
-            use weneed_xhttp::reality_async::RustlsAsyncStream;
+            use weneed_stream_transport::reality_async::RustlsAsyncStream;
 
             let observer = RawServerAsyncObserver::new(1, 1);
             socket.set_nonblocking(true)?;

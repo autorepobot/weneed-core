@@ -11,7 +11,7 @@ use crate::cert_manager::PreparedCertificateManagerRuntimeExt as _;
 use crate::config_driven_dns::{
     configured_network_cancellation_bound, prepare_dns_plan_with_remote_and_quic_limits,
 };
-use crate::config_driven_dns::{ConfiguredNetworkParts, spawn_configured_network_with_platform};
+use crate::config_driven_dns::{ConfiguredNetworkParts, ConfiguredNetworkStartup};
 use crate::core_host_raw_native::PreparedNativeRawCore;
 use crate::dial_detour::PlatformNetworkDetourExt as _;
 use crate::{
@@ -21,7 +21,7 @@ use crate::{
 
 use super::plan_prepare::{NativeNoDnsResolver, validate_core_topology};
 use super::plan_prepare::{
-    CoreApiInboundRuntimes, CoreApiPlaneInputs, CoreApiPlaneParts, attach_api_ui_network,
+    CoreApiPlaneInputs, CoreApiPlaneParts, attach_api_ui_network,
     log_runtime_for_config, prepare_core_api_plane,
 };
 use super::shared::CoreShared;
@@ -63,7 +63,7 @@ fn prepare_inboundless_health_check(
 
 struct NativeRawNetworkInputs {
     backend: Option<crate::server_resolution::ServerResolutionBackend>,
-    network_starter: Option<Box<dyn CoreNetworkStarter>>,
+    network_starter: Option<Box<ConfiguredCoreNetworkStarter>>,
     dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
 }
 
@@ -99,29 +99,19 @@ fn prepare_native_raw_api_plane(
     platform: &PlatformNetwork,
     client: Option<&CoreVlessClientConfig>,
     dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
-    outbound_groups: &Arc<crate::OutboundGroupRegistry>,
+    outbound_groups: Option<&Arc<crate::OutboundGroupRegistry>>,
 ) -> Result<CoreApiPlaneParts, CorePrepareError> {
     let api_parts = prepare_core_api_plane(CoreApiPlaneInputs {
         config: native.config(),
         event_bus: native.event_bus(),
         stats: native.stats(),
         route_mode: Some(native.route_mode()),
-        outbound_groups: Some(Arc::clone(outbound_groups)),
+        outbound_groups: outbound_groups.cloned(),
         ntp_clock: Some(native.ntp_clock()),
         live_reload: crate::live_reload::current_registry(),
         policy_enforcer: Some(native.policy_enforcer()),
         log_runtime: Some(native.log_runtime()),
-        runtimes: CoreApiInboundRuntimes {
-            vless: native.vless_inbounds_snapshot(),
-            anytls: native.anytls_inbounds_snapshot(),
-            hysteria2: native.hysteria2_inbounds_snapshot(),
-            hysteria_realm: native.hysteria_realm_inbounds_snapshot(),
-            trojan: native.trojan_inbounds_snapshot(),
-            vmess: native.vmess_inbounds_snapshot(),
-            shadowsocks: native.shadowsocks_inbounds_snapshot(),
-            tuic: native.tuic_inbounds_snapshot(),
-            wireguard_endpoints: native.wireguard_endpoints_snapshot(),
-        },
+        runtimes: native.account_runtimes(),
     })?;
     attach_api_ui_network(
         &api_parts.bridge,
@@ -129,7 +119,7 @@ fn prepare_native_raw_api_plane(
         platform,
         client,
         dns_slot,
-        Some(outbound_groups),
+        outbound_groups,
     )?;
     Ok(api_parts)
 }
@@ -141,7 +131,7 @@ struct NativeRawPlanAssembly<'a> {
     client: Option<&'a CoreVlessClientConfig>,
     resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
     configured_limits: weneed_config_adapter::GeneralLimits,
-    network_starter: Option<Box<dyn CoreNetworkStarter>>,
+    network_starter: Option<Box<ConfiguredCoreNetworkStarter>>,
     rule_sets: Option<crate::rule_set_manager::PreparedRuleSets>,
     dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
     state_plan: Option<weneed_config_adapter::NativeStatePlan>,
@@ -151,12 +141,12 @@ struct NativeRawPlanAssembly<'a> {
 
 fn build_planned_bind_inventory(
     base: super::ReloadBindInventory,
-    network_starter: Option<&dyn CoreNetworkStarter>,
+    network_starter: Option<&ConfiguredCoreNetworkStarter>,
     config: &CoreConfigPlan,
 ) -> super::ReloadBindInventory {
     let mut inventory = base;
-    if let Some(dns_binds) = network_starter.and_then(CoreNetworkStarter::planned_dns_binds) {
-        inventory.extend_from_dns_planned(&dns_binds);
+    if let Some(starter) = network_starter {
+        inventory.extend_from_dns_planned(&starter.dns_ingress.planned_bind_endpoints());
     }
     inventory.extend_from_api_plan(config);
     inventory
@@ -179,10 +169,11 @@ fn assemble_native_raw_plan(a: NativeRawPlanAssembly<'_>) -> Result<PreparedCore
     } = a;
     let outbound_groups = native.outbound_groups();
     if let Some(rs) = rule_sets.as_ref() {
-        rs.set_outbound_groups(Arc::clone(&outbound_groups));
+        rs.bind_outbound_groups(outbound_groups.as_ref())
+            .map_err(CorePrepareError::RuleSets)?;
     }
     if let Some(starter) = network_starter.as_mut() {
-        starter.set_outbound_groups(&outbound_groups);
+        starter.bind_outbound_groups(outbound_groups.as_ref())?;
         #[cfg(target_os = "linux")]
         starter.set_linux_netns_map(native.linux_netns_map());
     }
@@ -190,7 +181,7 @@ fn assemble_native_raw_plan(a: NativeRawPlanAssembly<'_>) -> Result<PreparedCore
     let log_runtime = native.log_runtime();
     let ntp_clock = native.ntp_clock();
     let ntp_sync = ntp_sync.map(|ntp| {
-        ntp.with_clock_and_groups(Arc::clone(&ntp_clock), Some(Arc::clone(&outbound_groups)))
+        ntp.with_clock_and_groups(Arc::clone(&ntp_clock), outbound_groups.clone())
             .with_log_runtime(Some(Arc::clone(&log_runtime)))
     });
     let health_check = native.take_health_check();
@@ -202,8 +193,9 @@ fn assemble_native_raw_plan(a: NativeRawPlanAssembly<'_>) -> Result<PreparedCore
         &platform,
         client,
         dns_slot.clone(),
-        &outbound_groups,
+        outbound_groups.as_ref(),
     )?;
+    crate::rule_set_manager::attach_management(native.config(), rule_sets.as_ref(), &api_parts.bridge);
     let local_addrs = native.bind_addrs().to_vec().into_boxed_slice();
     let api_addrs = api_parts.server.listener_addrs().to_vec().into_boxed_slice();
     let bind_inventory = build_planned_bind_inventory(
@@ -217,7 +209,7 @@ fn assemble_native_raw_plan(a: NativeRawPlanAssembly<'_>) -> Result<PreparedCore
             .with_event_bus(api_parts.event_bus)
             .with_resource_budgets(resource_budgets, configured_limits),
     );
-    shared.install_outbound_groups(Some(Arc::clone(&outbound_groups)));
+    shared.install_outbound_groups(outbound_groups.clone());
     shared.install_ntp_clock(Some(Arc::clone(&ntp_clock)));
     shared.install_route_mode(Some(Arc::clone(&route_mode)));
     shared.install_api_bridge(Some(api_parts.bridge));
@@ -233,7 +225,7 @@ fn assemble_native_raw_plan(a: NativeRawPlanAssembly<'_>) -> Result<PreparedCore
     plan.dns_slot = dns_slot;
     plan.native_raw = Some(native);
     plan.state_plan = state_plan;
-    plan.outbound_groups = Some(outbound_groups);
+    plan.outbound_groups = outbound_groups;
     plan.health_check = health_check;
     plan.ntp_clock = Some(ntp_clock);
     plan.ntp_sync = ntp_sync;
@@ -354,7 +346,7 @@ pub(super) fn prepare_configured_raw_core_plan<S: AddressSelector + Send + Sync 
         .map_err(CorePrepareError::ConfiguredDns)?;
     if !dns.is_effective() {
         if let Some(cm) = cert_manager {
-            cm.bind_network(&config, &platform, client, None, None)
+            cm.bind_network(&config, &platform, client, None)
                 .map_err(|_| CorePrepareError::CertificateProvider {
                     reason: "certificate provider outbound detour binding failed",
                 })?;
@@ -375,7 +367,7 @@ pub(super) fn prepare_configured_raw_core_plan<S: AddressSelector + Send + Sync 
         .validate_coverage(&dns.required_platform_purposes())
         .map_err(CorePrepareError::ConfiguredDnsPlatformCoverage)?;
     if let Some(cm) = cert_manager {
-        cm.bind_network(&config, &platform, client, Some(Arc::clone(&slot)), None)
+        cm.bind_network(&config, &platform, client, Some(Arc::clone(&slot)))
             .map_err(|_| CorePrepareError::CertificateProvider {
                 reason: "certificate provider outbound detour binding failed",
             })?;
@@ -408,7 +400,7 @@ pub(super) struct InboundlessCorePlanInputs {
     pub(super) platform: PlatformNetwork,
     pub(super) policy: CoreHostPolicy,
     pub(super) vless_client: Option<CoreVlessClientConfig>,
-    pub(super) network_starter: Option<Box<dyn CoreNetworkStarter>>,
+    pub(super) network_starter: Option<Box<ConfiguredCoreNetworkStarter>>,
     pub(super) dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
 }
 
@@ -438,13 +430,13 @@ pub(super) fn prepare_inboundless_core_plan(
     let stats = Arc::new(crate::stats_runtime::StatsCollector::from_plan(config.stats()));
     let route_mode = Arc::new(crate::RouteModeController::from_config(&config));
     let log_runtime = log_runtime_for_config(&config);
-    let outbound_groups = (!config.outbounds().is_empty())
-        .then(|| Arc::new(crate::OutboundGroupRegistry::from_config(&config)));
-    if let (Some(rs), Some(og)) = (rule_sets.as_ref(), outbound_groups.as_ref()) {
-        rs.set_outbound_groups(Arc::clone(og));
+    let outbound_groups = crate::OutboundGroupRegistry::for_plan(&config);
+    if let Some(rs) = rule_sets.as_ref() {
+        rs.bind_outbound_groups(outbound_groups.as_ref())
+            .map_err(CorePrepareError::RuleSets)?;
     }
-    if let (Some(starter), Some(og)) = (&network_starter, &outbound_groups) {
-        starter.set_outbound_groups(og);
+    if let Some(starter) = &network_starter {
+        starter.bind_outbound_groups(outbound_groups.as_ref())?;
     }
     let ntp_clock = prepare_ntp_clock(&config);
     let ntp_sync = crate::ntp_sync::PreparedNtpSync::from_config(
@@ -469,8 +461,9 @@ pub(super) fn prepare_inboundless_core_plan(
         live_reload: crate::live_reload::current_registry(),
         policy_enforcer: None,
         log_runtime: Some(Arc::clone(&log_runtime)),
-        runtimes: CoreApiInboundRuntimes::default(),
+        runtimes: crate::inbound_accounts::InboundAccountRuntimes::default(),
     })?;
+    crate::rule_set_manager::attach_management(&config, rule_sets.as_ref(), &api_parts.bridge);
     if let Some(rs) = rule_sets.as_mut() {
         rs.attach_event_bus(Arc::clone(&api_parts.event_bus));
     }
@@ -597,23 +590,6 @@ impl Resolver for DeferredConfiguredResolver {
     }
 }
 
-pub(super) trait CoreNetworkStarter: Send {
-    fn set_outbound_groups(&self, _groups: &Arc<crate::OutboundGroupRegistry>) {}
-
-    fn planned_dns_binds(&self) -> Option<crate::dns_inbound::DnsPlannedBindEndpoints> {
-        None
-    }
-
-    #[cfg(target_os = "linux")]
-    fn set_linux_netns_map(&mut self, _map: crate::netns_runtime::LinuxNetnsMap) {}
-
-    fn start(
-        self: Box<Self>,
-        shared: &CoreShared,
-        owned: &mut CoreOwned,
-    ) -> Result<(), CoreStartFailure>;
-}
-
 pub(super) struct ConfiguredCoreNetworkStarter {
     pub(super) plan: PreparedDnsPlan,
     pub(super) resolver: Arc<OnceLock<ConfiguredDnsResolver>>,
@@ -665,17 +641,14 @@ impl ConfiguredCoreNetworkStarter {
             escape_platform,
         })
     }
-}
 
-impl CoreNetworkStarter for ConfiguredCoreNetworkStarter {
-    fn set_outbound_groups(&self, groups: &Arc<crate::OutboundGroupRegistry>) {
-        let any_groups: Arc<dyn std::any::Any + Send + Sync> =
-            Arc::clone(groups) as Arc<dyn std::any::Any + Send + Sync>;
-        self.plan.set_detour_outbound_groups(&any_groups);
-    }
-
-    fn planned_dns_binds(&self) -> Option<crate::dns_inbound::DnsPlannedBindEndpoints> {
-        Some(self.dns_ingress.planned_bind_endpoints())
+    fn bind_outbound_groups(
+        &self,
+        groups: Option<&Arc<crate::OutboundGroupRegistry>>,
+    ) -> Result<(), CorePrepareError> {
+        self.plan
+            .bind_detour_groups(crate::outbound_group::detour_selector(groups))
+            .map_err(CorePrepareError::ConfiguredDns)
     }
 
     #[cfg(target_os = "linux")]
@@ -683,21 +656,22 @@ impl CoreNetworkStarter for ConfiguredCoreNetworkStarter {
         self.dns_ingress.set_linux_netns_map(map, false);
     }
 
-    fn start(
-        self: Box<Self>,
+    pub(super) fn start(
+        self,
+        startup: ConfiguredNetworkStartup,
         shared: &CoreShared,
         owned: &mut CoreOwned,
     ) -> Result<(), CoreStartFailure> {
         if shared.cancellation.is_cancelled() {
             return Err(CoreStartFailure::Cancelled);
         }
-        let parts = spawn_configured_network_with_platform(&self.plan, self.escape_platform.clone())
+        let parts = startup.start()
             .map_err(|source| CoreStartFailure::ConfiguredNetwork { source })?;
         let ConfiguredNetworkParts {
             resolver,
             dialer,
             owner,
-            state_store,
+            ..
         } = parts;
         drop(dialer);
         if let Some(log) = shared.log_runtime() {
@@ -709,8 +683,6 @@ impl CoreNetworkStarter for ConfiguredCoreNetworkStarter {
             bridge.set_dns_observer(observer);
         }
         owned.configured_network = Some(owner);
-        owned.state_store.clone_from(&state_store);
-        shared.install_state_store(state_store);
         shared.install_fake_ip_registry(resolver.fake_ip_registry().cloned());
         shared.install_network_cancellation(&cancellation, owned.shutdown_timeout);
         if self.resolver.set(resolver.clone()).is_err() {
@@ -728,10 +700,10 @@ impl CoreNetworkStarter for ConfiguredCoreNetworkStarter {
                 .start(
                     &resolver,
                     owned.platform.network_authority(),
-                    shared.cancellation.clone(),
+                    shared.service_cancellation.clone(),
                 )
                 .map_err(|error| CoreStartFailure::DnsListener { kind: error.kind() })?;
-            shared.register_accept_stop_hook(dns_owner.stop_accepting_handle());
+            shared.listeners.register(dns_owner.accept_stop_signal());
             owned.dns_ingress = Some(dns_owner);
         }
         Ok(())

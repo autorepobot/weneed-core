@@ -70,7 +70,7 @@ async fn public_transport_failures_include_the_shared_carrier_identity() {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[tokio::test]
 async fn datagram_and_mux_carrier_errors_preserve_local_failure_and_protocol() {
     let plan = stream_config(true);

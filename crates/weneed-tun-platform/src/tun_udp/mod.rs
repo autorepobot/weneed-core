@@ -3,7 +3,7 @@
 
 //! Per-Core bounded UDP session owner. Packet and outbound owners never borrow
 //! each other's buffers. A monotonic generation fences every asynchronous reply.
-use crate::tun_udp_outbound::{TunUdpDispatcher, TunUdpError, TunUdpFullConePacket};
+use weneed_protocols::udp_hooks::{UdpDispatcher, UdpDispatchError, UdpFullConePacket};
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
@@ -12,7 +12,7 @@ use std::time::Duration;
 use weneed_config_adapter::NativeTunUdpNatPolicy;
 
 const RECORD_LIMIT: usize = 4096;
-pub const MAX_TUN_UDP_SESSIONS: usize = 1024;
+use weneed_protocols::udp_hooks::MAX_BOUNDED_UDP_SESSIONS;
 
 /// Runtime UDP NAT mapping and filtering policy pair wired from `tun.settings.udpNat`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -47,7 +47,7 @@ impl TunUdpConfig {
     /// Returns [`io::ErrorKind::InvalidInput`] if any limit is outside supported bounds.
     pub fn validate(&self) -> io::Result<()> {
         let max_ok = self.max_sessions == 0
-            || (self.max_sessions <= MAX_TUN_UDP_SESSIONS
+            || (self.max_sessions <= MAX_BOUNDED_UDP_SESSIONS
                 && self
                     .max_sessions
                     .saturating_mul(self.session_queue_capacity)
@@ -236,7 +236,7 @@ mod nat_tests {
             .expect("zero max_sessions and zero idle_timeout must be allowed");
 
         let over = TunUdpConfig {
-            max_sessions: MAX_TUN_UDP_SESSIONS + 1,
+            max_sessions: MAX_BOUNDED_UDP_SESSIONS + 1,
             ..Default::default()
         };
         assert!(over.validate().is_err());

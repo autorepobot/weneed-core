@@ -3,7 +3,7 @@
 
 //! Exercise actual leased TCP IO before checking the cancelled write-side poll.
 use super::*;
-use crate::network_causal::{NetworkCancellationCause, NetworkCausalEventKind};
+use weneed_platform_net::network_causal::{NetworkCancellationCause, NetworkCausalEventKind};
 use crate::{NetworkAuthority, NetworkPath, NetworkSourceSnapshot, PathId};
 use std::net::{IpAddr, Ipv4Addr};
 use tokio::net::TcpListener;

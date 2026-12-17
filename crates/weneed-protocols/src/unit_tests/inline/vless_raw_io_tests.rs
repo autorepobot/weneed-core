@@ -717,8 +717,8 @@ async fn dropped_shutdown_wait_cannot_refresh_original_five_second_deadline() {
 async fn owned_raw_io_accepts_authenticated_non_vision_reality_ktls_and_rejects_invalid_states() {
     use weneed_reality_wire::RealityCertificateVerification;
     use weneed_transport_core::PhysicalRealityClientConnection;
-    use weneed_xhttp::reality_async::RustlsAsyncStream;
-    use weneed_xhttp::reality_async::direct_tests::make_test_reality_ktls_state;
+    use weneed_stream_transport::reality_async::RustlsAsyncStream;
+    use weneed_stream_transport::reality_async::direct_tests::make_test_reality_ktls_state;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let authority = crate::NetworkAuthority::default();
@@ -796,8 +796,8 @@ async fn owned_raw_io_anti_dpi_reality_enforces_direct_control_contract() {
     use weneed_platform_net::anti_dpi::{AntiDpiTcpConfig, AntiDpiTcpStream, TcpSpoofBindContext};
     use weneed_reality_wire::RealityCertificateVerification;
     use weneed_transport_core::PhysicalRealityClientConnection;
-    use weneed_xhttp::reality_async::RustlsAsyncStream;
-    use weneed_xhttp::reality_async::direct_tests::make_test_reality_ktls_state;
+    use weneed_stream_transport::reality_async::RustlsAsyncStream;
+    use weneed_stream_transport::reality_async::direct_tests::make_test_reality_ktls_state;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let authority = crate::NetworkAuthority::default();

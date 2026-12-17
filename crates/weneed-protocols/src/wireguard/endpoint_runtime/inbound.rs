@@ -1,17 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use weneed_config_adapter::NativeAccountControl;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_config_adapter::NativeTunUdpNatPolicy;
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::{Destination, Host, Network};
 
 use super::super::stack::{
@@ -22,14 +22,14 @@ use super::types::{
     WireguardStartServices, spawn_linked_flow_cancel,
 };
 use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeUploadReady};
-use crate::outbound_mux_pool::{MuxRegistryGuard, NullMuxObserver};
+use crate::hooks::NullMuxObserver;
 use crate::socks_handshake::{PendingSocksConnect, SocksConnectHost, SocksReplyVersion};
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
-#[cfg(feature = "tun-tcp")]
-use crate::stats_runtime::{NewConnectionMetadata, StatsUserRef, format_destination};
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::{
-    TunIcmpEchoRequest, TunUdpDispatcher, TunUdpError, TunUdpFullConeOpen,
+#[cfg(feature = "udp-relay")]
+use crate::stats_hooks::{NewConnectionMetadata, StatsUserRef, format_destination};
+#[cfg(feature = "udp-relay")]
+use crate::udp_hooks::{
+    IcmpEchoRequest, UdpDispatcher, UdpDispatchError, UdpFullConeOpen,
 };
 use crate::{AdmittedPolicySession, TcpDispatchError};
 
@@ -81,13 +81,13 @@ impl WireguardEndpointRuntime {
     /// Evaluates the full 5-level UDP idle timeout chain for inbound WireGuard UDP relays:
     /// route `udpTimeoutSecs` > explicit `endpoints[].settings.udpTimeoutSecs` >
     /// `minNonZero(peer/endpoint/global policy, outbound policy)`.
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(crate) fn resolve_udp_idle_timeout(
         &self,
         user_policy: Option<&str>,
         route_override: Option<u64>,
         selected_outbound: Option<usize>,
-        udp_dispatcher: Option<&Arc<dyn TunUdpDispatcher>>,
+        udp_dispatcher: Option<&Arc<dyn UdpDispatcher>>,
     ) -> Option<Duration> {
         if let Some(secs) = route_override {
             return (secs > 0).then(|| Duration::from_secs(secs));
@@ -280,7 +280,8 @@ impl WireguardEndpointRuntime {
             Vec::new(),
             Some(Arc::clone(&self.identity)),
             weneed_routing_core::InboundPrincipal::authenticated(
-                weneed_routing_core::OwnedInboundUser::Wireguard {
+                weneed_routing_core::OwnedInboundUser::Account {
+                    protocol: weneed_routing_core::AccountProtocol::Wireguard,
                     account_id: account_id.clone(),
                     name: peer_name.clone(),
                 },
@@ -327,8 +328,8 @@ impl WireguardEndpointRuntime {
         let reg_guard = svc
             .tcp_dispatcher
             .raw_registry()
-            .map(|reg| MuxRegistryGuard::register(&reg));
-        let sess_id = reg_guard.as_ref().map(|g| g.id);
+            .map(|reg| reg.register());
+        let sess_id = reg_guard.as_ref().map(crate::vless_raw_state::SessionRegistration::id);
 
         let mut sniff_source =
             crate::native_socks_transport::BufferedStreamSniffSource::new(&mut rd, Vec::new());
@@ -405,7 +406,7 @@ impl WireguardEndpointRuntime {
         }
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     #[allow(clippy::too_many_lines, reason = "dispatches Full-Cone NAT, DNS hijack, and per-dest UDP associations")]
     pub(super) async fn handle_inbound_udp(
         self: &Arc<Self>,
@@ -455,7 +456,7 @@ impl WireguardEndpointRuntime {
         let mut fc_fallback_dests: HashSet<SocketAddr> = HashSet::new();
         let mut fc_checked_dests: HashSet<SocketAddr> = HashSet::new();
         let mut dest_tracker =
-            crate::connection_budget::UdpDestinationTracker::new(self.resource_budgets.clone());
+            weneed_platform_net::connection_budget::UdpDestinationTracker::new(self.resource_budgets.clone());
         let mut full_cone_tx: Option<tokio::sync::mpsc::Sender<(SocketAddr, Vec<u8>)>> = None;
         let (dead_tx, mut dead_rx) = tokio::sync::mpsc::channel::<(SocketAddr, bool)>(32);
         let (fc_fallback_tx, mut fc_fallback_rx) =
@@ -530,7 +531,7 @@ impl WireguardEndpointRuntime {
                     last_active = tokio::time::Instant::now();
                     let dst_addr = dgram.dst;
                     if !dest_tracker.allow_or_insert(
-                        crate::connection_budget::UdpDestKey::from_ip(
+                        weneed_platform_net::connection_budget::UdpDestKey::from_ip(
                             dst_addr.ip(),
                             dst_addr.port(),
                         ),
@@ -609,7 +610,8 @@ impl WireguardEndpointRuntime {
                             source_rewritten: false,
                             inbound: Some(Arc::clone(&self.identity)),
                             principal: weneed_routing_core::InboundPrincipal::authenticated(
-                                weneed_routing_core::OwnedInboundUser::Wireguard {
+                                weneed_routing_core::OwnedInboundUser::Account {
+                                    protocol: weneed_routing_core::AccountProtocol::Wireguard,
                                     account_id: account_id.clone(),
                                     name: peer_name.clone(),
                                 },
@@ -623,10 +625,10 @@ impl WireguardEndpointRuntime {
                             res = udp_dispatcher.plan_server_udp_route(plan_req, &flow_cancel) => res,
                         };
                         match pre {
-                            Err(TunUdpError::Dispatch(TcpDispatchError::DnsIntercept)) => {
+                            Err(UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept)) => {
                                 fc_fallback_dests.insert(dst_addr);
                             }
-                            Err(TunUdpError::Dispatch(
+                            Err(UdpDispatchError::Dispatch(
                                 TcpDispatchError::RouteRejected
                                 | TcpDispatchError::RouteDropped,
                             )) => {
@@ -668,7 +670,8 @@ impl WireguardEndpointRuntime {
                                     source: Some(flow_source),
                                     inbound: Some(Arc::clone(&self.identity)),
                                     principal: weneed_routing_core::InboundPrincipal::authenticated(
-                                        weneed_routing_core::OwnedInboundUser::Wireguard {
+                                        weneed_routing_core::OwnedInboundUser::Account {
+                                            protocol: weneed_routing_core::AccountProtocol::Wireguard,
                                             account_id: account_id.clone(),
                                             name: peer_name.clone(),
                                         },
@@ -718,7 +721,7 @@ impl WireguardEndpointRuntime {
                                 });
                                 continue;
                             }
-                            Err(TunUdpError::Dispatch(TcpDispatchError::DnsIntercept)) => {
+                            Err(UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept)) => {
                                 // Fall through to per-dest relay so this dst_addr goes to DnsIntercept
                                 // without preventing later non-DNS destinations from using Full-Cone.
                             }
@@ -771,7 +774,7 @@ impl WireguardEndpointRuntime {
         while sub_tasks.join_next().await.is_some() {}
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -779,11 +782,11 @@ impl WireguardEndpointRuntime {
     )]
     pub(super) async fn run_full_cone_relay(
         &self,
-        mut open: TunUdpFullConeOpen,
+        mut open: UdpFullConeOpen,
         first_dest: Destination,
         flow_source: SocketAddr,
         mut rx: tokio::sync::mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-        udp_dispatcher: &Arc<dyn TunUdpDispatcher>,
+        udp_dispatcher: &Arc<dyn UdpDispatcher>,
         svc: &WireguardStartServices,
         account_id: &str,
         peer_name: &str,
@@ -803,7 +806,8 @@ impl WireguardEndpointRuntime {
             .outbound_tags
             .get(open.outbound_index)
             .map(Box::as_ref);
-        let user_ref = StatsUserRef::Wireguard {
+        let user_ref = StatsUserRef::Account {
+            protocol: weneed_routing_core::AccountProtocol::Wireguard,
             account_id,
             name: (!peer_name.is_empty()).then_some(peer_name),
         };
@@ -861,7 +865,7 @@ impl WireguardEndpointRuntime {
                             up_bytes = up_bytes.saturating_add(pkt_len);
                             last_active = tokio::time::Instant::now();
                         }
-                        Err(TunUdpError::Unsupported) => {
+                        Err(UdpDispatchError::Unsupported) => {
                             // Single-target stream proxy cannot multiplex secondary destinations;
                             // hand off cleanly to dedicated per-destination relay.
                             let _ = fallback_tx.try_send((dst_addr, pkt));
@@ -903,10 +907,10 @@ impl WireguardEndpointRuntime {
         idle_expired
     }
 
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     #[allow(
         clippy::unused_self,
-        reason = "matches method signature of tun-tcp handle_inbound_udp"
+        reason = "matches method signature of udp-relay handle_inbound_udp"
     )]
     pub(super) fn handle_inbound_udp(
         self: &Arc<Self>,
@@ -917,7 +921,7 @@ impl WireguardEndpointRuntime {
         std::future::ready(())
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -928,7 +932,7 @@ impl WireguardEndpointRuntime {
         dst_addr: SocketAddr,
         flow_source: SocketAddr,
         rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
-        udp_dispatcher: &Arc<dyn TunUdpDispatcher>,
+        udp_dispatcher: &Arc<dyn UdpDispatcher>,
         svc: &WireguardStartServices,
         account_id: &str,
         peer_name: &str,
@@ -960,7 +964,8 @@ impl WireguardEndpointRuntime {
             source_rewritten: false,
             inbound: Some(Arc::clone(&self.identity)),
             principal: weneed_routing_core::InboundPrincipal::authenticated(
-                weneed_routing_core::OwnedInboundUser::Wireguard {
+                weneed_routing_core::OwnedInboundUser::Account {
+                    protocol: weneed_routing_core::AccountProtocol::Wireguard,
                     account_id: Box::from(account_id),
                     name: Box::from(peer_name),
                 },
@@ -974,9 +979,9 @@ impl WireguardEndpointRuntime {
             res = udp_dispatcher.plan_server_udp_route(plan_req, flow_cancel) => res,
         };
         let (route_udp_timeout_override, open_res) = match plan_res {
-            Err(TunUdpError::Dispatch(TcpDispatchError::DnsIntercept)) => (
+            Err(UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept)) => (
                 None,
-                Err(TunUdpError::Dispatch(TcpDispatchError::DnsIntercept)),
+                Err(UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept)),
             ),
             Err(err) => (None, Err(err)),
             Ok(Some(plan)) => {
@@ -987,7 +992,7 @@ impl WireguardEndpointRuntime {
                     plan.outbound_kind,
                     crate::udp_hooks::ServerUdpOutboundKind::Blackhole
                 ) {
-                    Ok(crate::udp_hooks::TunUdpOpen {
+                    Ok(crate::udp_hooks::UdpOpen {
                         outbound_index: plan.bucket.outbound_index,
                         connection: None,
                         stream: None,
@@ -1025,7 +1030,8 @@ impl WireguardEndpointRuntime {
                             inbound: Some(Arc::clone(&self.identity)),
                             origin: crate::udp_hooks::UdpDestinationOrigin::Inbound { unassigned_host: false },
                             principal: weneed_routing_core::InboundPrincipal::authenticated(
-                                weneed_routing_core::OwnedInboundUser::Wireguard {
+                                weneed_routing_core::OwnedInboundUser::Account {
+                                    protocol: weneed_routing_core::AccountProtocol::Wireguard,
                                     account_id: Box::from(account_id),
                                     name: Box::from(peer_name),
                                 },
@@ -1041,7 +1047,7 @@ impl WireguardEndpointRuntime {
         };
         let mut idle_expired = false;
         match open_res {
-            Err(TunUdpError::Dispatch(TcpDispatchError::DnsIntercept)) => {
+            Err(UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept)) => {
                 let hijack = svc
                     .dns_hijack
                     .clone()
@@ -1051,7 +1057,8 @@ impl WireguardEndpointRuntime {
                 {
                     let mut up_bytes = 0u64;
                     let mut down_bytes = 0u64;
-                    let user_ref = StatsUserRef::Wireguard {
+                    let user_ref = StatsUserRef::Account {
+                        protocol: weneed_routing_core::AccountProtocol::Wireguard,
                         account_id,
                         name: (!peer_name.is_empty()).then_some(peer_name),
                     };
@@ -1100,11 +1107,12 @@ impl WireguardEndpointRuntime {
                         )
                         .filter(|m| m.protocol == weneed_routing_core::SniffProtocol::Dns)
                         .map(|m| m.protocol);
-                        let ctx = crate::tun_dns::DnsHijackContext {
+                        let ctx = weneed_dns::tun_dns::DnsHijackContext {
                             source: Some(flow_source),
                             target_port: Some(dst_addr.port()),
                             source_rewritten: false,
-                            inbound_user: Some(weneed_routing_core::OwnedInboundUser::Wireguard {
+                            inbound_user: Some(weneed_routing_core::OwnedInboundUser::Account {
+                                protocol: weneed_routing_core::AccountProtocol::Wireguard,
                                 account_id: Box::from(account_id),
                                 name: Box::from(peer_name),
                             }),
@@ -1156,7 +1164,8 @@ impl WireguardEndpointRuntime {
                     .outbound_tags
                     .get(open.outbound_index)
                     .map(Box::as_ref);
-                let user_ref = StatsUserRef::Wireguard {
+                let user_ref = StatsUserRef::Account {
+                    protocol: weneed_routing_core::AccountProtocol::Wireguard,
                     account_id,
                     name: (!peer_name.is_empty()).then_some(peer_name),
                 };
@@ -1276,7 +1285,8 @@ impl WireguardEndpointRuntime {
             return;
         };
         let principal = weneed_routing_core::InboundPrincipal::authenticated(
-            weneed_routing_core::OwnedInboundUser::Wireguard {
+            weneed_routing_core::OwnedInboundUser::Account {
+                protocol: weneed_routing_core::AccountProtocol::Wireguard,
                 account_id,
                 name: peer_name,
             },
@@ -1337,11 +1347,11 @@ impl WireguardEndpointRuntime {
                         )
                         .await;
                 } else {
-                    #[cfg(feature = "tun-tcp")]
+                    #[cfg(feature = "udp-relay")]
                     if let Some(udp_dispatcher) = svc.udp_dispatcher.as_ref()
                         && let Ok(Some(reply_payload)) = udp_dispatcher
                             .forward_icmp_echo(
-                                TunIcmpEchoRequest {
+                                IcmpEchoRequest {
                                     source: Some(SocketAddr::new(echo.src_ip, 0)),
                                     inbound: Some(Arc::clone(&self.identity)),
                                     principal,

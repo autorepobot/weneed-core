@@ -33,8 +33,6 @@ pub use quinn;
 
 #[cfg(feature = "experimental-h3")]
 pub mod client;
-#[cfg(any(feature = "experimental-h3", feature = "quic-congestion"))]
-pub mod congestion;
 #[cfg(feature = "experimental-h3")]
 pub mod endpoint;
 #[cfg(feature = "experimental-h3")]

@@ -425,6 +425,83 @@ async fn abandoned_physical_write_does_not_poison_another_session() {
 }
 
 #[tokio::test]
+async fn unpooled_session_closes_at_the_last_release_in_both_fin_orders() {
+    for remote_first in [false, true] {
+        let (mut fx, _) = test_client();
+        Arc::get_mut(&mut fx.client.inner)
+            .expect("unique fixture")
+            .pool_enabled = false;
+        let mut stream = open(&fx.client).await;
+        let mut peer = fx.peers.recv().await.expect("unpooled peer");
+        drain_authentication_and_first_open(&mut peer).await;
+        let session = any_session(&fx.client);
+        if remote_first {
+            peer.write_all(&encode_frame(Command::Fin, 1, &[]).expect("FIN frame"))
+                .await
+                .expect("peer FIN");
+            let mut byte = [0; 1];
+            assert_eq!(stream.reader.read(&mut byte).await.expect("peer EOF"), 0);
+            assert!(!session.is_closed(), "caller has not returned its borrow");
+        }
+        stream.writer.close_session().await.expect("release writer");
+        if !remote_first {
+            read_until(&mut peer, Command::Fin, 1).await;
+        }
+        // The sweeper is an hour away. Closure must be committed before
+        // returning to the caller, regardless of the executor's scheduling.
+        let retired = session.is_closed();
+        if retired {
+            tokio::time::timeout(Duration::from_secs(30), session.join())
+                .await
+                .expect("join physical owner");
+        }
+        let snapshot = fx.client.observer().snapshot(0).expect("pool snapshot");
+        fx.client.shutdown().await;
+        assert!(
+            retired,
+            "unpooled session waited for sweep, remote_first={remote_first}: {snapshot:?}"
+        );
+        assert_eq!(snapshot.sessions, [] as [AnyTlsSessionSnapshot; 0]);
+        assert_eq!(
+            (snapshot.physical_started, snapshot.physical_io_joined),
+            (1, 1)
+        );
+        assert_eq!((snapshot.task_panics, snapshot.task_cancellations), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn returning_a_borrow_enforces_the_idle_pool_limit() {
+    let (mut fx, _) = test_client();
+    Arc::get_mut(&mut fx.client.inner)
+        .expect("unique fixture")
+        .max_idle = Some(1);
+    let mut first = open(&fx.client).await;
+    let mut first_peer = fx.peers.recv().await.expect("first peer");
+    drain_authentication_and_first_open(&mut first_peer).await;
+    let older = any_session(&fx.client);
+    let mut second = open(&fx.client).await;
+    let mut second_peer = fx.peers.recv().await.expect("second peer");
+    drain_authentication_and_first_open(&mut second_peer).await;
+    first.writer.close_session().await.expect("first return");
+    assert!(older.admits_new(None));
+    second.writer.close_session().await.expect("second return");
+    let evicted = older.is_closed();
+    let retained = fx
+        .client
+        .inner
+        .latest_session(None)
+        .expect("newer idle session");
+    let mut third = open(&fx.client).await;
+    assert_eq!(third.writer.session_id(), Some("anytls-2-2"));
+    assert!(fx.peers.try_recv().is_err(), "reuse the remaining session");
+    assert!(!retained.is_closed());
+    third.writer.close_session().await.expect("third return");
+    fx.client.shutdown().await;
+    assert!(evicted, "excess idle session survived both returns");
+}
+
+#[tokio::test]
 async fn pool_reuses_idle_session_and_expires_only_when_unreserved() {
     let mut expiring = fixture(None, Duration::from_millis(15), Duration::ZERO, 0);
     let mut first = open(&expiring.client).await;
@@ -459,7 +536,6 @@ async fn retired_owner_abort_does_not_cancel_reused_session() {
         client, mut peers, ..
     } = fixture;
     let mut first = open(&client).await;
-    #[cfg(feature = "tun-tcp")]
     let observer = client.observer();
     let mut peer = peers.recv().await.unwrap();
     drain_authentication_and_first_open(&mut peer).await;
@@ -474,7 +550,6 @@ async fn retired_owner_abort_does_not_cancel_reused_session() {
         "the original caller still owns the borrow"
     );
     first.writer.close_session().await.unwrap();
-    #[cfg(feature = "tun-tcp")]
     assert_eq!(observer.snapshot(8).unwrap().sessions[0].stream_id, None);
     let mut second = open(&client).await;
     assert_eq!(second.writer.session_id(), Some("anytls-1-2"));
@@ -490,7 +565,6 @@ async fn retired_owner_abort_does_not_cancel_reused_session() {
         .unwrap();
     assert_eq!(second.reader.read(&mut buffer).await.unwrap(), 2);
     assert_eq!(&buffer[..2], b"ok");
-    #[cfg(feature = "tun-tcp")]
     {
         let active = observer.snapshot(8).unwrap();
         assert_eq!(active.outbound_index, 8);
@@ -501,7 +575,6 @@ async fn retired_owner_abort_does_not_cancel_reused_session() {
     }
     drop((first, second));
     client.shutdown().await;
-    #[cfg(feature = "tun-tcp")]
     {
         let stopped = observer.snapshot(8).unwrap();
         assert_eq!(stopped.sessions, [] as [AnyTlsSessionSnapshot; 0]);
@@ -718,13 +791,13 @@ async fn review_anytls_quiet_peer_path_loss(last_read: bool) {
         .events
         .iter()
         .find(|e| {
-            e.kind == crate::network_causal::NetworkCausalEventKind::CancellationSignalled
+            e.kind == weneed_platform_net::network_causal::NetworkCausalEventKind::CancellationSignalled
                 && e.lease_id == Some(lease_id)
                 && e.first_effective == Some(true)
         })
         .unwrap();
     let observed = events.events.iter().any(|e| {
-        e.kind == crate::network_causal::NetworkCausalEventKind::OwnerCancellationObserved
+        e.kind == weneed_platform_net::network_causal::NetworkCausalEventKind::OwnerCancellationObserved
             && e.lease_id == Some(lease_id)
             && e.related_event == Some(signal.event_sequence)
     });
@@ -1030,7 +1103,6 @@ async fn removed_session_releases_its_lease_before_shutdown_even_with_retained_s
         session.with_scope(Some(scope), || ()),
         Err(crate::NetworkAdmissionError::Stopped)
     );
-    #[cfg(feature = "tun-tcp")]
     assert_eq!(session.snapshot().scope, Some(scope));
     drop(stream);
 }
@@ -1473,7 +1545,7 @@ async fn maintainer_worker_failure_still_retires_supervisor_and_registry() {
 
 #[tokio::test]
 async fn anytls_set_ntp_clock_evicts_expired_pooled_session_on_clock_shift() {
-    let host_secs = crate::ntp_sync::system_now_unix_ms().div_euclid(1000);
+    let host_secs = weneed_platform_net::ntp_clock::system_now_unix_ms().div_euclid(1000);
     let cert_not_after = host_secs + 600;
     let connects = Arc::new(AtomicUsize::new(0));
     let (send, mut peers) = mpsc::unbounded_channel();
@@ -1498,7 +1570,7 @@ async fn anytls_set_ntp_clock_evicts_expired_pooled_session_on_clock_shift() {
         1,
     );
 
-    let clock = Arc::new(crate::ntp_sync::NtpClock::new(true));
+    let clock = Arc::new(weneed_platform_net::ntp_clock::NtpClock::new(true));
     client.set_ntp_clock(Some(Arc::clone(&clock)));
 
     // Positive: before cert_not_after (offset 0), idle session is reused on second open.
@@ -1556,15 +1628,14 @@ fn anytls_endpoint_forwards_set_ntp_clock_to_pool_client() {
     .unwrap();
     let mut ep = crate::anytls_native::AnyTlsEndpoint::prepare(
         &cfg.outbounds()[0],
-        crate::PlatformNetwork::default(),
-        None,
-        Arc::new(RawCounters::default()),
-        None,
-        Arc::new(weneed_routing_core::FirstAddress),
+        crate::vless_raw_native::RawEndpointPrepareContext::standalone(
+            crate::PlatformNetwork::default(),
+            Arc::new(RawCounters::default()),
+        ),
     )
-    .unwrap();
-    let host_secs = crate::ntp_sync::system_now_unix_ms().div_euclid(1000);
-    let clock = Arc::new(crate::ntp_sync::NtpClock::new(true));
+    .expect("prepare standalone AnyTLS client");
+    let host_secs = weneed_platform_net::ntp_clock::system_now_unix_ms().div_euclid(1000);
+    let clock = Arc::new(weneed_platform_net::ntp_clock::NtpClock::new(true));
     clock.apply_sample(7_200_000, host_secs * 1000, 3);
     ep.set_ntp_clock(Some(Arc::clone(&clock)));
     assert!(

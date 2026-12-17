@@ -78,7 +78,7 @@ fn free_v4_port() -> u16 {
     weneed_protocols::test_ports::free_v4_tcp_port()
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn free_v4_udp_port() -> u16 {
     weneed_protocols::test_ports::free_v4_udp_port()
 }
@@ -350,7 +350,7 @@ impl Drop for EchoTcpServer {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_platform_net::test_support::UdpEchoServer;
 
 fn socks5_connect_target(
@@ -457,7 +457,7 @@ fn socks5_tcp_echo_retry(
     socks5_tcp_prefixed_echo_retry(socks_port, host, target_port, payload, payload.len())
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn udp_direct_roundtrip_once(udp_in_port: u16, payload: &[u8]) -> std::io::Result<Vec<u8>> {
     let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     sock.set_read_timeout(Some(Duration::from_millis(1200)))?;
@@ -467,7 +467,7 @@ fn udp_direct_roundtrip_once(udp_in_port: u16, payload: &[u8]) -> std::io::Resul
     Ok(buf[..n].to_vec())
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn udp_direct_echo_retry(udp_in_port: u16, payload: &[u8]) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -545,13 +545,13 @@ fn weneed_to_weneed_all_8_methods_tcp_and_udp() {
 
     let dir = TempDirGuard::new("8methods");
     let echo_tcp = EchoTcpServer::start();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let echo_udp = UdpEchoServer::start();
 
     let large_tcp: Vec<u8> = (0..72_000usize)
         .map(|i| u8::try_from((i.wrapping_mul(131) ^ 0x5A) & 0xFF).unwrap())
         .collect();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let large_udp: Vec<u8> = (0..2_400usize)
         .map(|i| u8::try_from((i.wrapping_mul(73) ^ 0xA5) & 0xFF).unwrap())
         .collect();
@@ -559,7 +559,7 @@ fn weneed_to_weneed_all_8_methods_tcp_and_udp() {
     for (method, pw) in methods {
         let ss_port = free_v4_tcp_udp_port();
         let socks_port = free_v4_port();
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         let udp_dir_port = free_v4_udp_port();
 
         let pw_field = if method == "none" {
@@ -583,7 +583,7 @@ fn weneed_to_weneed_all_8_methods_tcp_and_udp() {
         );
         let srv = start_core(&srv_cfg, &dir.0);
 
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         let direct_udp_in = format!(
             r#", {{
                 "tag": "dir-udp-in",
@@ -593,7 +593,7 @@ fn weneed_to_weneed_all_8_methods_tcp_and_udp() {
             }}"#,
             up = echo_udp.port
         );
-        #[cfg(not(feature = "tun-tcp"))]
+        #[cfg(not(feature = "udp-relay"))]
         let direct_udp_in = String::new();
 
         let cli_cfg = format!(
@@ -633,7 +633,7 @@ fn weneed_to_weneed_all_8_methods_tcp_and_udp() {
         );
 
         // UDP via direct [udp] -> shadowsocks (small + large datagram)
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         {
             let upayload = format!("ss-udp-ok-{method}");
             assert_eq!(
@@ -653,7 +653,7 @@ fn weneed_to_weneed_all_8_methods_tcp_and_udp() {
     }
 
     assert!(echo_tcp.hits.load(Ordering::Acquire) >= 16);
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     assert!(echo_udp.hits.load(Ordering::Acquire) >= 16);
     let _ = (load_core_config_json, shadowsocks_account_id, CoreReloadHost::new);
 }
@@ -667,7 +667,7 @@ fn four_modes_multiuser_and_sip023_relay_tcp_udp() {
     let dir = TempDirGuard::new("modes");
     let echo_tcp_a = PrefixEchoTcpServer::start(b"ALICE:");
     let echo_tcp_anon = PrefixEchoTcpServer::start(b"ANON:");
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let echo_udp = UdpEchoServer::start();
 
     let spw16 = Base64::encode_string(&[0x31u8; 16]);
@@ -678,7 +678,7 @@ fn four_modes_multiuser_and_sip023_relay_tcp_udp() {
     let p_m2 = free_v4_tcp_udp_port();
     let s_m2_alice = free_v4_port();
     let s_m2_anon = free_v4_port();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let u_m2_alice = free_v4_udp_port();
 
     let srv_m2 = start_core(
@@ -712,12 +712,12 @@ fn four_modes_multiuser_and_sip023_relay_tcp_udp() {
         ),
         &dir.0,
     );
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let m2_udp_in = format!(
         r#", {{"tag": "u-alice", "protocol": "direct", "listen": {{"address": "127.0.0.1", "port": {u_m2_alice}, "networks": ["udp"]}}, "settings": {{"overrideAddress": "127.0.0.1", "overridePort": {up}}}}}"#,
         up = echo_udp.port
     );
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let m2_udp_in = String::new();
     let cli_m2 = start_core(
         &format!(
@@ -746,7 +746,7 @@ fn four_modes_multiuser_and_sip023_relay_tcp_udp() {
     assert_eq!(&got_a, b"ALICE:hi");
     let got_anon = socks5_tcp_prefixed_echo_retry(s_m2_anon, "127.0.0.1", echo_tcp_anon.port, b"yo", 7);
     assert_eq!(&got_anon, b"ANON:yo");
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     assert_eq!(udp_direct_echo_retry(u_m2_alice, b"m2-udp"), b"m2-udp");
     let _ = cli_m2.shutdown();
     let _ = srv_m2.shutdown();
@@ -768,7 +768,7 @@ fn four_modes_multiuser_and_sip023_relay_tcp_udp() {
 
     let p_m3 = free_v4_tcp_udp_port();
     let s_m3 = free_v4_port();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let u_m3 = free_v4_udp_port();
     let srv_m3 = start_core(
         &format!(
@@ -793,12 +793,12 @@ fn four_modes_multiuser_and_sip023_relay_tcp_udp() {
         ),
         &dir.0,
     );
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let m3_udp_in = format!(
         r#", {{"tag": "u3", "protocol": "direct", "listen": {{"address": "127.0.0.1", "port": {u_m3}, "networks": ["udp"]}}, "settings": {{"overrideAddress": "127.0.0.1", "overridePort": {up}}}}}"#,
         up = echo_udp.port
     );
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let m3_udp_in = String::new();
     let cli_m3 = start_core(
         &format!(
@@ -820,7 +820,7 @@ fn four_modes_multiuser_and_sip023_relay_tcp_udp() {
     );
     let leg_tcp = socks5_tcp_prefixed_echo_retry(s_m3, "127.0.0.1", echo_tcp_a.port, b"leg2", 10);
     assert_eq!(&leg_tcp, b"ALICE:leg2");
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     assert_eq!(udp_direct_echo_retry(u_m3, b"leg-udp-cache"), b"leg-udp-cache");
     let _ = cli_m3.shutdown();
     let _ = srv_m3.shutdown();
@@ -886,7 +886,7 @@ fn four_modes_multiuser_and_sip023_relay_tcp_udp() {
     let p_exit = free_v4_tcp_udp_port();
     let p_relay = free_v4_tcp_udp_port();
     let s_relay = free_v4_port();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let u_relay = free_v4_udp_port();
 
     let srv_exit = start_core(
@@ -934,12 +934,12 @@ fn four_modes_multiuser_and_sip023_relay_tcp_udp() {
         ),
         &dir.0,
     );
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let relay_udp_in = format!(
         r#", {{"tag": "u-rel", "protocol": "direct", "listen": {{"address": "127.0.0.1", "port": {u_relay}, "networks": ["udp"]}}, "settings": {{"overrideAddress": "127.0.0.1", "overridePort": {up}}}}}"#,
         up = echo_udp.port
     );
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let relay_udp_in = String::new();
     let cli_relay = start_core(
         &format!(
@@ -965,7 +965,7 @@ fn four_modes_multiuser_and_sip023_relay_tcp_udp() {
 
     let r_tcp = socks5_tcp_prefixed_echo_retry(s_relay, "127.0.0.1", echo_tcp_anon.port, b"eih-relay-tcp", 18);
     assert_eq!(&r_tcp, b"ANON:eih-relay-tcp");
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     assert_eq!(
         udp_direct_echo_retry(u_relay, b"eih-relay-udp"),
         b"eih-relay-udp"
@@ -1192,16 +1192,6 @@ fn live_api_routing_predicates_and_redaction() {
     reason = "sequential E2E test covering bare vs non-bare Shadowsocks UoT, sing-mux, and anti-nesting guards"
 )]
 fn bare_vs_nonbare_uot_sing_mux_and_anti_nesting() {
-    let dir = TempDirGuard::new("uot-mux");
-    let pki = build_test_pki(&["ss.c220.test"]);
-    std::fs::write(dir.0.join("ca.crt"), &pki.ca_pem).unwrap();
-    let cert_j = json_str(&pki.srv_cert_pem);
-    let key_j = json_str(&pki.srv_key_pem);
-
-    let echo_tcp = EchoTcpServer::start();
-    #[cfg(feature = "tun-tcp")]
-    let echo_udp = UdpEchoServer::start();
-
     // Config validation gates:
     // - UDP-only shadowsocks rejects acceptProxyProtocol and multiplex
     // - method="none" non-bare explicit udpEncoding="native" rejected
@@ -1277,8 +1267,15 @@ fn bare_vs_nonbare_uot_sing_mux_and_anti_nesting() {
 
     // Non-bare WS+TLS inbound: NEVER opens raw UDP (trap socket bound to same UDP port proves zero conflict/leak!),
     // while omitted udpEncoding on non-bare outbound automatically uses sing-UoTv2.
-    #[cfg(all(feature = "transport-ws", feature = "tun-tcp"))]
+    #[cfg(all(feature = "transport-ws", feature = "udp-relay"))]
     {
+        let dir = TempDirGuard::new("uot-mux");
+        let pki = build_test_pki(&["ss.c220.test"]);
+        std::fs::write(dir.0.join("ca.crt"), &pki.ca_pem).expect("write test CA");
+        let cert_j = json_str(&pki.srv_cert_pem);
+        let key_j = json_str(&pki.srv_key_pem);
+        let echo_tcp = EchoTcpServer::start();
+        let echo_udp = UdpEchoServer::start();
         let p_ws_same = free_v4_tcp_udp_port();
         let trap_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, p_ws_same)).unwrap();
         let u_ws_in = free_v4_udp_port();
@@ -1423,7 +1420,7 @@ fn all_carriers_security_and_sni_router() {
     let cert_j = json_str(&pki.srv_cert_pem);
     let key_j = json_str(&pki.srv_key_pem);
     let echo_tcp = EchoTcpServer::start();
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let echo_udp = UdpEchoServer::start();
     let psk16 = Base64::encode_string(&[0x81u8; 16]);
 
@@ -1436,7 +1433,7 @@ fn all_carriers_security_and_sni_router() {
                     server_j: &str,
                     reserved_udp: Vec<UdpSocket>| {
         let s_port = free_v4_port();
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         let u_port = free_v4_udp_port();
         let srv_cfg = format!(
             r#"{{
@@ -1452,12 +1449,12 @@ fn all_carriers_security_and_sni_router() {
                 "route": {{"final": "d"}}
             }}"#
         );
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         let udp_in = format!(
             r#", {{"tag": "u-c", "protocol": "direct", "listen": {{"address": "127.0.0.1", "port": {u_port}, "networks": ["udp"]}}, "settings": {{"overrideAddress": "127.0.0.1", "overridePort": {up}}}}}"#,
             up = echo_udp.port
         );
-        #[cfg(not(feature = "tun-tcp"))]
+        #[cfg(not(feature = "udp-relay"))]
         let udp_in = String::new();
         let cli_cfg = format!(
             r#"{{
@@ -1485,7 +1482,7 @@ fn all_carriers_security_and_sni_router() {
             msg.as_bytes(),
             "TCP failed for {label}"
         );
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         {
             let umsg = format!("carrier-udp-{label}");
             assert_eq!(

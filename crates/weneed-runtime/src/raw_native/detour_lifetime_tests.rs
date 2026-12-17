@@ -8,7 +8,6 @@ use weneed_config_adapter::parse_native_config_json;
 
 use super::{PlatformNetwork, PreparedDetour, UUID, prepare_detours_map, stream_config};
 use crate::dial_detour::DetourHub;
-use crate::rule_set_fetcher::DetourTransportOwners;
 use crate::rule_set_manager::prepare_dns_detours_from_outbounds;
 
 fn live_hub(detour: &PreparedDetour) -> Arc<DetourHub> {
@@ -18,19 +17,7 @@ fn live_hub(detour: &PreparedDetour) -> Arc<DetourHub> {
     else {
         panic!("expected a proxy leaf");
     };
-    let DetourTransportOwners {
-        _detour_hub: Some(hub),
-        _detour_backend: Some(backend),
-        ..
-    } = owners.as_ref()
-    else {
-        panic!("a returned proxy must keep its backend and local hub alive");
-    };
-    assert!(Arc::ptr_eq(
-        &hub.upgrade().expect("hub bound to the local backend"),
-        backend,
-    ));
-    Arc::clone(hub)
+    Arc::clone(owners.leased_hub())
 }
 
 #[tokio::test]
@@ -51,7 +38,7 @@ async fn detour_backends_retire_after_the_last_consumer_and_failed_prepare() {
                 &network,
                 None,
                 Some(&slot),
-                &Arc::new(OnceLock::new()),
+                &mut weneed_routing_core::DetourGroups::default(),
             )
             .expect("prepare fresh detour generation");
             let root = map.get(&index).expect("requested root");
@@ -88,7 +75,7 @@ async fn detour_backends_retire_after_the_last_consumer_and_failed_prepare() {
                 &network,
                 None,
                 Some(&slot),
-                &Arc::new(OnceLock::new()),
+                &mut weneed_routing_core::DetourGroups::default(),
             )
             .is_err()
         );
@@ -120,7 +107,7 @@ async fn detour_groups_release_cached_leaves_in_both_resolution_modes() {
                 &network,
                 None,
                 Some(&slot),
-                &Arc::new(OnceLock::new()),
+                &mut weneed_routing_core::DetourGroups::default(),
             )
         } else {
             prepare_dns_detours_from_outbounds(plan.outbounds(), [1], &network, Some(&slot))

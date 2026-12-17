@@ -200,11 +200,11 @@ fn frame(token: usize, class: usize, slot: usize, sequence: usize, operation: u8
         ^ u64::try_from(slot).unwrap().rotate_left(37)
         ^ u64::from(operation)
         ^ 0x9e37_79b9_7f4a_7c15;
-    for chunk in bytes[32..].chunks_exact_mut(8) {
+    for chunk in bytes[32..].as_chunks_mut::<8>().0 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        chunk.copy_from_slice(&state.to_be_bytes());
+        *chunk = state.to_be_bytes();
     }
     bytes
 }

@@ -11,7 +11,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use super::{Attempt, CounterValues, Parent, PoolInner, publish_failure};
-use crate::grpc_activity::{H2ActivityIo, H2Keepalive, H2ReadRole, KeepaliveError, KeepaliveEvent};
+use weneed_stream_transport::grpc_activity::{H2ActivityIo, H2Keepalive, H2ReadRole, KeepaliveError, KeepaliveEvent};
 
 #[cfg(test)]
 async fn wait_after_candidate_for_test(weak: &Weak<PoolInner>) {
@@ -234,7 +234,7 @@ pub(super) fn spawn(
                 let tls_stale = parent
                     .tls_guard
                     .as_ref()
-                    .is_some_and(crate::raw_tls_config::ClientTlsSessionGuard::is_stale);
+                    .is_some_and(weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard::is_stale);
                 let path_rejected = matches!(
                     (&authority, &parent.network_lease),
                     (Some(authority), Some(lease)) if authority.admit_follow_default(lease).is_err()

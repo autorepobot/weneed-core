@@ -28,7 +28,9 @@ pub use accounts::{
 };
 
 #[cfg(feature = "transport-hysteria2")]
-pub use coordinator::{PreparedHysteriaRealmInbound, serve_hysteria_realm_tcp};
+pub use coordinator::PreparedHysteriaRealmInbound;
+#[cfg(feature = "transport-hysteria2")]
+pub(crate) use coordinator::serve_hysteria_realm_tcp;
 #[cfg(feature = "transport-hysteria2")]
 pub use http_client::{
     RealmHttpClient, RealmPunchPayload, RealmSseEvent,

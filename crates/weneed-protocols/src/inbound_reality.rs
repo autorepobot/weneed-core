@@ -15,12 +15,12 @@ use weneed_routing_core::DomainName;
 
 use crate::PlatformNetwork;
 use crate::raw_server_async_observe::RawServerAsyncObserver;
-use crate::reality_server::{PreparedRealityServerInputs, RealityServer};
 use crate::reality_server_async_cpu::{RealityCpuHandle, RealityCpuOwner};
 use crate::reality_server_async_handshake::RealityAsyncTargetEndpoint;
 use crate::reality_server_async_observe::RealityServerAsyncObserver;
 use crate::server_network::ServerNetwork;
 use crate::server_resolution::ServerResolutionBackend;
+use weneed_stream_transport::reality_server::{PreparedRealityServerInputs, RealityServer};
 
 enum InboundRealityTarget {
     Literal(SocketAddr),
@@ -200,14 +200,16 @@ impl InboundRealitySlot {
         );
         raw_observer.install_reality(reality_observer.clone());
         let cpu = cpu_owner.handle();
-        let _ = self.live.set(LiveInboundReality {
-            runtime,
-            network,
-            target_endpoint: self.target_endpoint.clone(),
-            cpu,
-            raw_observer,
-            reality_observer,
-        });
+        self.live
+            .set(LiveInboundReality {
+                runtime,
+                network,
+                target_endpoint: self.target_endpoint.clone(),
+                cpu,
+                raw_observer,
+                reality_observer,
+            })
+            .map_err(|_| io::Error::other("inbound REALITY slot already installed"))?;
         Ok(Some(cpu_owner))
     }
 }

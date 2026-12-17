@@ -31,12 +31,12 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, Host, InboundIdentity, InboundPrincipal};
 
 use crate::ResolverScope;
-use crate::connection_budget::{
+use weneed_platform_net::connection_budget::{
     CoreResourceBudgets, InboundUdpSessionPermit, UdpDestKey, UdpDestinationTracker,
 };
 use crate::udp_hooks::{
     ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest,
-    TunUdpDispatcher, TunUdpError, UdpRouteBucket,
+    UdpDispatcher, UdpDispatchError, UdpRouteBucket,
 };
 use crate::PlatformNetworkError;
 
@@ -156,6 +156,9 @@ pub struct AdaptiveUdpNatStatsSnapshot {
     pub mapped_replies: u64,
     pub unmapped_replies: u64,
     pub filtered_drops: u64,
+    pub proxy_close_errors: u64,
+    pub proxy_close_timeouts: u64,
+    pub proxy_task_failures: u64,
 }
 
 #[derive(Default)]
@@ -167,11 +170,14 @@ pub(super) struct PoolCounters {
     pub(super) mapped_replies: AtomicU64,
     pub(super) unmapped_replies: AtomicU64,
     pub(super) filtered_drops: AtomicU64,
+    proxy_close_errors: AtomicU64,
+    proxy_close_timeouts: AtomicU64,
+    proxy_task_failures: AtomicU64,
 }
 
 /// Configuration for creating one per-session [`AdaptiveUdpNatPool`].
 pub struct AdaptiveUdpNatConfig {
-    pub dispatcher: Arc<dyn TunUdpDispatcher>,
+    pub dispatcher: Arc<dyn UdpDispatcher>,
     pub resource_budgets: Option<Arc<CoreResourceBudgets>>,
     pub inbound: Option<Arc<InboundIdentity>>,
     pub source: Option<SocketAddr>,
@@ -185,7 +191,7 @@ pub struct AdaptiveUdpNatConfig {
     pub max_payload_bytes: usize,
     pub reply_channel_capacity: usize,
     pub session_permit: Option<InboundUdpSessionPermit>,
-    pub dns_hijack: Option<crate::tun_dns::SocketDnsHijack>,
+    pub dns_hijack: Option<weneed_dns::tun_dns::SocketDnsHijack>,
     pub capture_domain: Option<Box<str>>,
     pub rate_limiter: Option<Arc<crate::connection_policy::PolicyRateLimiter>>,
     pub udp_idle_base: Option<Duration>,
@@ -199,7 +205,7 @@ impl AdaptiveUdpNatConfig {
         reason = "Public config constructor preserves stable positional signature for session and NAT policy inputs"
     )]
     pub fn new(
-        dispatcher: Arc<dyn TunUdpDispatcher>,
+        dispatcher: Arc<dyn UdpDispatcher>,
         resource_budgets: Option<Arc<CoreResourceBudgets>>,
         inbound: Option<Arc<InboundIdentity>>,
         source: Option<SocketAddr>,
@@ -254,7 +260,7 @@ impl AdaptiveUdpNatConfig {
     }
 
     #[must_use]
-    pub fn with_dns_hijack(mut self, dns_hijack: Option<crate::tun_dns::SocketDnsHijack>) -> Self {
+    pub fn with_dns_hijack(mut self, dns_hijack: Option<weneed_dns::tun_dns::SocketDnsHijack>) -> Self {
         self.dns_hijack = dns_hijack;
         self
     }
@@ -309,20 +315,20 @@ impl AdaptiveUdpNatConfig {
 ///
 /// # Errors
 ///
-/// Returns [`TunUdpError::Platform`] with [`PlatformNetworkError::OutboundSocketLimit`] if global
+/// Returns [`UdpDispatchError::Platform`] with [`PlatformNetworkError::OutboundSocketLimit`] if global
 /// or per-inbound UDP session capacity is exhausted.
 pub fn reserve_inbound_udp_nat_session(
     budgets: Option<&Arc<CoreResourceBudgets>>,
     inbound_tag: &str,
     nat_plan: NativeTunUdpNatPlan,
-) -> Result<Option<InboundUdpSessionPermit>, TunUdpError> {
+) -> Result<Option<InboundUdpSessionPermit>, UdpDispatchError> {
     let Some(budgets) = budgets else {
         return Ok(None);
     };
     budgets
         .reserve_inbound_udp_session(inbound_tag, nat_plan.max_sessions)
         .map(Some)
-        .ok_or(TunUdpError::Platform(
+        .ok_or(UdpDispatchError::Platform(
             PlatformNetworkError::OutboundSocketLimit,
         ))
 }
@@ -366,7 +372,7 @@ struct SessionIdleState {
 
 /// Server-side per-session Adaptive Full-Cone / EIM / ADM / APDM UDP NAT engine.
 pub struct AdaptiveUdpNatPool {
-    dispatcher: Arc<dyn TunUdpDispatcher>,
+    dispatcher: Arc<dyn UdpDispatcher>,
     inbound: Option<Arc<InboundIdentity>>,
     source: Option<SocketAddr>,
     local_addr: Option<SocketAddr>,
@@ -386,10 +392,11 @@ pub struct AdaptiveUdpNatPool {
     direct_buckets: tokio::sync::Mutex<HashMap<UdpRouteBucket, Arc<DirectBucket>>>,
     proxy_buckets: tokio::sync::Mutex<HashMap<UdpRouteBucket, Arc<ProxyBucket>>>,
     fallback: FallbackRelay,
-    session_permit: Mutex<Option<InboundUdpSessionPermit>>,
-    dns_hijack: Option<crate::tun_dns::SocketDnsHijack>,
+    // Concurrent callers share the retirement barrier through the session permit.
+    session_permit: tokio::sync::Mutex<Option<InboundUdpSessionPermit>>,
+    dns_hijack: Option<weneed_dns::tun_dns::SocketDnsHijack>,
     capture_domain: Option<Box<str>>,
-    cached_dns: Mutex<Option<crate::tun_dns::TunDns>>,
+    cached_dns: Mutex<Option<weneed_dns::tun_dns::TunDns>>,
     dns_tasks: tokio::sync::Mutex<tokio::task::JoinSet<()>>,
     rate_limiter: Option<Arc<crate::connection_policy::PolicyRateLimiter>>,
     udp_idle_base: Option<Duration>,
@@ -463,7 +470,7 @@ impl AdaptiveUdpNatPool {
             direct_buckets: tokio::sync::Mutex::new(HashMap::new()),
             proxy_buckets: tokio::sync::Mutex::new(HashMap::new()),
             fallback,
-            session_permit: Mutex::new(config.session_permit),
+            session_permit: tokio::sync::Mutex::new(config.session_permit),
             dns_hijack,
             capture_domain: config.capture_domain,
             cached_dns: Mutex::new(None),
@@ -676,16 +683,14 @@ impl AdaptiveUdpNatPool {
         for b in evicted_direct {
             b.close().await;
         }
-        for b in evicted_proxy {
-            b.close().await;
-        }
+        proxy_bucket::close_associations(evicted_proxy, None).await;
     }
 
     /// Sends one client UDP datagram to `dest` via the routed Adaptive NAT bucket.
     ///
     /// # Errors
     ///
-    /// Returns [`TunUdpError`] if the pool is cancelled, the payload exceeds `max_payload_bytes`,
+    /// Returns [`UdpDispatchError`] if the pool is cancelled, the payload exceeds `max_payload_bytes`,
     /// route planning fails, or upstream socket/association dispatch fails.
     #[allow(
         clippy::too_many_lines,
@@ -695,12 +700,12 @@ impl AdaptiveUdpNatPool {
         &self,
         dest: Destination,
         payload: Vec<u8>,
-    ) -> Result<AdaptiveUdpSendOutcome, TunUdpError> {
+    ) -> Result<AdaptiveUdpSendOutcome, UdpDispatchError> {
         if self.cancel.is_cancelled() {
-            return Err(TunUdpError::Platform(PlatformNetworkError::Cancelled));
+            return Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled));
         }
         if payload.len() > self.max_payload_bytes {
-            return Err(TunUdpError::Wire);
+            return Err(UdpDispatchError::Wire);
         }
 
         // UDP rate limiting drops packets immediately without refreshing the NAT idle timeout.
@@ -750,7 +755,8 @@ impl AdaptiveUdpNatPool {
             }
         };
 
-        let deadline = Instant::now() + self.establishment_timeout;
+        let deadline = Instant::now().checked_add(self.establishment_timeout)
+            .ok_or(UdpDispatchError::Io(std::io::ErrorKind::InvalidInput))?;
         let maybe_plan = if let Some(entry) = cached_plan {
             entry
         } else {
@@ -774,6 +780,7 @@ impl AdaptiveUdpNatPool {
                     .await
                 {
                     Ok(resolved) => {
+                        self.ensure_open()?;
                         let mut cache = self
                             .route_cache
                             .lock()
@@ -786,11 +793,11 @@ impl AdaptiveUdpNatPool {
                         }
                         resolved
                     }
-                    Err(TunUdpError::Dispatch(crate::TcpDispatchError::DnsIntercept))
+                    Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::DnsIntercept))
                         if self.dns_hijack.is_some() =>
                     {
                         let Some(hijack) = self.dns_hijack.as_ref() else {
-                            return Err(TunUdpError::Dispatch(
+                            return Err(UdpDispatchError::Dispatch(
                                 crate::TcpDispatchError::DnsIntercept,
                             ));
                         };
@@ -810,7 +817,7 @@ impl AdaptiveUdpNatPool {
                                     ))
                                 });
                                 let created = hijack.for_inbound(identity).map_err(|_| {
-                                    TunUdpError::Dispatch(crate::TcpDispatchError::DnsIntercept)
+                                    UdpDispatchError::Dispatch(crate::TcpDispatchError::DnsIntercept)
                                 })?;
                                 *guard = Some(created.clone());
                                 created
@@ -826,6 +833,7 @@ impl AdaptiveUdpNatPool {
                         let rate_limiter = self.rate_limiter.clone();
                         let created_at = self.created_at;
                         let mut tasks = self.dns_tasks.lock().await;
+                        self.ensure_open()?;
                         while tasks.try_join_next().is_some() {}
                         if tasks.len() >= dns.max_requests() {
                             dns.capacity_drop();
@@ -837,7 +845,7 @@ impl AdaptiveUdpNatPool {
                                 )
                                 .filter(|m| m.protocol == weneed_routing_core::SniffProtocol::Dns)
                                 .map(|m| m.protocol);
-                                let ctx = crate::tun_dns::DnsHijackContext {
+                                let ctx = weneed_dns::tun_dns::DnsHijackContext {
                                     source,
                                     target_port: Some(dest.port()),
                                     source_rewritten,
@@ -874,7 +882,7 @@ impl AdaptiveUdpNatPool {
                             udp_timeout_secs_override: None,
                         });
                     }
-                    Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteDropped)) => {
+                    Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::RouteDropped)) => {
                         return Ok(AdaptiveUdpSendOutcome {
                             outbound_index: usize::MAX,
                             blocked: true,
@@ -882,7 +890,7 @@ impl AdaptiveUdpNatPool {
                             udp_timeout_secs_override: None,
                         });
                     }
-                    Err(TunUdpError::Dispatch(crate::TcpDispatchError::RouteRejected)) => {
+                    Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::RouteRejected)) => {
                         return Ok(AdaptiveUdpSendOutcome {
                             outbound_index: usize::MAX,
                             blocked: true,
@@ -929,6 +937,7 @@ impl AdaptiveUdpNatPool {
             } => {
                 let bucket = {
                     let mut map = self.direct_buckets.lock().await;
+                    self.ensure_open()?;
                     let b = Arc::clone(map.entry(plan.bucket).or_insert_with(|| {
                         Arc::new(DirectBucket::new(
                             plan.bucket,
@@ -983,6 +992,7 @@ impl AdaptiveUdpNatPool {
             } => {
                 let bucket = {
                     let mut map = self.proxy_buckets.lock().await;
+                    self.ensure_open()?;
                     let b = Arc::clone(map.entry(plan.bucket).or_insert_with(|| {
                         Arc::new(ProxyBucket::new(
                             plan.bucket,
@@ -1046,6 +1056,7 @@ impl AdaptiveUdpNatPool {
             } => {
                 let bucket = {
                     let mut map = self.proxy_buckets.lock().await;
+                    self.ensure_open()?;
                     let b = Arc::clone(map.entry(plan.bucket).or_insert_with(|| {
                         Arc::new(ProxyBucket::new(
                             plan.bucket,
@@ -1154,15 +1165,14 @@ impl AdaptiveUdpNatPool {
         for b in evicted_direct {
             b.close().await;
         }
-        for b in evicted_proxy {
-            b.close().await;
-        }
+        proxy_bucket::close_associations(evicted_proxy, None).await;
     }
 
     /// Deterministically cancels and joins all sockets, reader tasks, proxy associations, and
     /// releases the session permit immediately.
     pub async fn close(&self) {
         self.cancel.cancel();
+        let mut permit = self.session_permit.lock().await;
 
         let direct: Vec<Arc<DirectBucket>> = {
             let mut map = self.direct_buckets.lock().await;
@@ -1182,21 +1192,22 @@ impl AdaptiveUdpNatPool {
         for b in direct {
             b.close().await;
         }
-        for b in proxy {
-            b.close().await;
-        }
-        self.fallback.close().await;
+        proxy_bucket::close_associations(proxy, Some(&self.fallback)).await;
         {
             let mut tasks = self.dns_tasks.lock().await;
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
         }
 
-        let _ = self
-            .session_permit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        drop(permit.take());
+    }
+
+    fn ensure_open(&self) -> Result<(), UdpDispatchError> {
+        if self.cancel.is_cancelled() {
+            Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled))
+        } else {
+            Ok(())
+        }
     }
 
     #[must_use]
@@ -1227,6 +1238,9 @@ impl AdaptiveUdpNatPool {
             mapped_replies: self.counters.mapped_replies.load(Ordering::Relaxed),
             unmapped_replies: self.counters.unmapped_replies.load(Ordering::Relaxed),
             filtered_drops: self.counters.filtered_drops.load(Ordering::Relaxed),
+            proxy_close_errors: self.counters.proxy_close_errors.load(Ordering::Relaxed),
+            proxy_close_timeouts: self.counters.proxy_close_timeouts.load(Ordering::Relaxed),
+            proxy_task_failures: self.counters.proxy_task_failures.load(Ordering::Relaxed),
         }
     }
 }

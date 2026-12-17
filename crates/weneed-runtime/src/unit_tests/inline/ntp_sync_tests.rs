@@ -271,7 +271,7 @@ fn write_to_system_residual_offset_and_permission_denied_log() {
     while !clock_a.snapshot().synced && Instant::now() < deadline_wait {
         thread::sleep(Duration::from_millis(10));
     }
-    mgr_a.finish();
+    mgr_a.finish().expect("join NTP worker");
     assert!(clock_a.snapshot().synced);
     let written_val = written_ms.load(Ordering::Acquire);
     assert!(
@@ -330,7 +330,7 @@ fn write_to_system_residual_offset_and_permission_denied_log() {
     while !clock_b.snapshot().synced && Instant::now() < deadline_wait {
         thread::sleep(Duration::from_millis(10));
     }
-    mgr_b.finish();
+    mgr_b.finish().expect("join NTP worker");
     drop(log_rt);
 
     assert!(clock_b.snapshot().synced);
@@ -376,7 +376,7 @@ fn time_provider_and_reality_time_source_track_ntp_clock() {
     assert!((i128::from(disabled_reality_secs) - i128::from(host_secs)).abs() <= 5);
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -438,7 +438,7 @@ fn proxy_udp_detour_domain_skips_local_dns() {
             Box<
                 dyn Future<
                         Output = Result<
-                            crate::tun_udp_outbound::TunUdpOpen,
+                            weneed_protocols::udp_hooks::UdpOpen,
                             crate::PlatformNetworkError,
                         >,
                     > + Send
@@ -458,9 +458,9 @@ fn proxy_udp_detour_domain_skips_local_dns() {
                     &cancel,
                     None,
                 )?;
-                Ok(crate::tun_udp_outbound::TunUdpOpen {
+                Ok(weneed_protocols::udp_hooks::UdpOpen {
                     outbound_index,
-                    connection: Some(crate::tun_udp_outbound::RuntimeUdpConnection::Direct(
+                    connection: Some(crate::udp_outbound::RuntimeUdpConnection::Direct(
                         Arc::new(leased),
                     ).into()),
                     stream: None,

@@ -402,7 +402,7 @@ pub struct CoreResourceBudgets {
     pub udp_sessions: Arc<ConnectionBudget>,
     inbound_udp_nat_sessions: Mutex<HashMap<Box<str>, Arc<ConnectionBudget>>>,
     max_udp_destinations_per_session: AtomicU32,
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    #[cfg(feature = "quic")]
     pub quic_memory: Arc<crate::quic_memory_budget::QuicMemoryBudget>,
     quic_limits: Mutex<GeneralQuicLimits>,
     max_memory_bytes: AtomicU64,
@@ -424,7 +424,7 @@ impl CoreResourceBudgets {
             max_udp_destinations_per_session: AtomicU32::new(
                 limits.max_udp_destinations_per_session,
             ),
-            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            #[cfg(feature = "quic")]
             quic_memory: crate::quic_memory_budget::QuicMemoryBudget::new(limits.quic.max_memory_bytes),
             quic_limits: Mutex::new(limits.quic),
             max_memory_bytes: AtomicU64::new(limits.max_memory_bytes),
@@ -456,7 +456,7 @@ impl CoreResourceBudgets {
         self.udp_sessions.set_limit(limits.max_udp_sessions);
         self.max_udp_destinations_per_session
             .store(limits.max_udp_destinations_per_session, Ordering::Release);
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+        #[cfg(feature = "quic")]
         self.quic_memory
             .set_limit_bytes(limits.quic.max_memory_bytes);
         *lock_recover(&self.quic_limits) = limits.quic;

@@ -347,14 +347,8 @@ pub(super) fn compute_hash_key(
             Some(InboundUser::Tuic { uuid, .. }) => {
                 weneed_config_adapter::tuic_account_id(&uuid).into_string()
             }
-            Some(
-                InboundUser::AnyTls { account_id, .. }
-                | InboundUser::Hysteria2 { account_id, .. }
-                | InboundUser::Trojan { account_id, .. }
-                | InboundUser::Shadowsocks { account_id, .. }
-                | InboundUser::Wireguard { account_id, .. },
-            ) => account_id.to_owned(),
-            _ => match strategy.default_hash_key() {
+            Some(InboundUser::Account { account_id, .. }) => account_id.to_owned(),
+            None | Some(InboundUser::Username(_)) => match strategy.default_hash_key() {
                 Some(NativeLoadBalanceHashKey::SrcAndDst) => {
                     format!(
                         "{}|{}",

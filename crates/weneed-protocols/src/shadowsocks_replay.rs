@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use weneed_config_adapter::blake3_derive_key;
 
-use crate::ntp_sync::{NtpClock, system_now_unix_ms};
+use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
 use crate::shadowsocks_crypto::fill_random;
 
 /// Exact SS-2022 salt replay cache TTL (`61_000 ms`): covers ±30s timestamp window across

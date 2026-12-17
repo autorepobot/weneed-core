@@ -3,7 +3,7 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpStream, UdpSocket};
-use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -12,14 +12,10 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{AddressSelector, Dialer, Resolver};
 use weneed_vless_wire::Command;
 
-use super::{
-    HANDSHAKE_TIMEOUT, Stream,
-    client::ConnectionGuard,
-    drivers::{Counters, Tasks},
-    socket::Socket,
-    transport_config_with_quic_plan,
-};
-pub use super::socket::PacketProtection;
+use super::{HANDSHAKE_TIMEOUT, Stream, transport_config_with_quic_plan};
+use weneed_quic_transport::runtime::{ConnectionGuard, Counters, StreamGuard, Tasks};
+use crate::quic_socket::Socket;
+pub use crate::quic_socket::PacketProtection;
 use crate::plain_vless_server::PlainVlessServerPolicy;
 use crate::plain_vless_tcp::VlessTcpService;
 use crate::raw_server_async::{RawAsyncServeFatal, ReservedPermit, drain_all, serve_owned};
@@ -33,7 +29,7 @@ use crate::raw_server_async_session::{
 
 #[derive(Clone)]
 enum QuicServerTlsSource {
-    Prepared(crate::raw_tls_config::PreparedServerTls),
+    Prepared(weneed_tls_certs::raw_tls_config::PreparedServerTls),
     Raw(Arc<rustls::ServerConfig>),
 }
 
@@ -41,7 +37,7 @@ impl QuicServerTlsSource {
     fn current_config(&self) -> Arc<rustls::ServerConfig> {
         match self {
             Self::Prepared(prepared) => prepared.current_config(),
-            Self::Raw(raw) => crate::raw_tls_config::refresh_server_config_ech(raw),
+            Self::Raw(raw) => weneed_tls_certs::raw_tls_config::refresh_server_config_ech(raw),
         }
     }
 
@@ -49,20 +45,20 @@ impl QuicServerTlsSource {
         &self,
         connection: &quinn::Connection,
     ) -> Result<
-        crate::tls_client_auth::ClientCertificateAdmission,
-        crate::tls_client_auth::ClientCertRejected,
+        weneed_tls_certs::tls_client_auth::ClientCertificateAdmission,
+        weneed_tls_certs::tls_client_auth::ClientCertRejected,
     > {
         let peer = connection
             .peer_identity()
             .map(|peer| {
                 peer.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
-                    .map_err(|_| crate::tls_client_auth::ClientCertRejected)
+                    .map_err(|_| weneed_tls_certs::tls_client_auth::ClientCertRejected)
             })
             .transpose()?;
         let certs = peer.as_deref().map(Vec::as_slice);
         match self {
             Self::Prepared(prepared) => prepared.client_admission(certs),
-            Self::Raw(raw) => crate::raw_tls_config::client_admission_for_server_config(raw, certs),
+            Self::Raw(raw) => weneed_tls_certs::raw_tls_config::client_admission_for_server_config(raw, certs),
         }
     }
 }
@@ -78,13 +74,14 @@ pub struct Config {
     counters: Arc<Counters>,
     quic: weneed_config_adapter::NativeQuicGeneralPlan,
     disable_stateless_reset: bool,
-    resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    listener_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
     memory_cost: u64,
+    admission_stop: Option<CancellationToken>,
 }
 
 impl Config {
-    pub fn monitor(&self) -> impl FnOnce() -> super::QuicTransportSnapshot + use<> {
+    pub fn monitor(&self) -> impl FnOnce() -> crate::QuicTransportSnapshot + use<> {
         let counters = Arc::clone(&self.counters);
         move || counters.snapshot()
     }
@@ -122,7 +119,7 @@ impl Config {
         access_control: Option<Arc<weneed_config_adapter::InboundAccessControl>>,
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
     ) -> Result<Self, crate::RawTlsConfigError> {
-        let resource_budgets = crate::connection_budget::current_resource_budgets();
+        let resource_budgets = weneed_platform_net::connection_budget::current_resource_budgets();
         let quic_limits = resource_budgets
             .as_ref()
             .map_or_else(weneed_config_adapter::GeneralQuicLimits::default, |budgets| {
@@ -150,7 +147,7 @@ impl Config {
         reason = "public QUIC server constructor takes explicit TLS, plan, policy, QUIC, and budget arguments"
     )]
     pub fn new_with_prepared_tls_and_limits(
-        tls: crate::raw_tls_config::PreparedServerTls,
+        tls: weneed_tls_certs::raw_tls_config::PreparedServerTls,
         plan: &weneed_config_adapter::QuicPlan,
         limits: PlainVlessServerPolicy,
         migration: bool,
@@ -158,7 +155,7 @@ impl Config {
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
         quic_limits: weneed_config_adapter::GeneralQuicLimits,
         max_streams_per_connection: u32,
-        resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
+        resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
     ) -> Result<Self, crate::RawTlsConfigError> {
         Self::new_with_source_and_limits(
             QuicServerTlsSource::Prepared(tls),
@@ -191,7 +188,7 @@ impl Config {
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
         quic_limits: weneed_config_adapter::GeneralQuicLimits,
         max_streams_per_connection: u32,
-        resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
+        resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
     ) -> Result<Self, crate::RawTlsConfigError> {
         Self::new_with_source_and_limits(
             QuicServerTlsSource::Raw(tls),
@@ -219,7 +216,7 @@ impl Config {
         access_control: Option<Arc<weneed_config_adapter::InboundAccessControl>>,
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
     ) -> Result<Self, crate::RawTlsConfigError> {
-        let resource_budgets = crate::connection_budget::current_resource_budgets();
+        let resource_budgets = weneed_platform_net::connection_budget::current_resource_budgets();
         let quic_limits = resource_budgets
             .as_ref()
             .map_or_else(weneed_config_adapter::GeneralQuicLimits::default, |budgets| {
@@ -255,7 +252,7 @@ impl Config {
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
         quic_limits: weneed_config_adapter::GeneralQuicLimits,
         max_streams_per_connection: u32,
-        resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
+        resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
     ) -> Result<Self, crate::RawTlsConfigError> {
         Self::new_with_source_and_limits(
             QuicServerTlsSource::Raw(tls),
@@ -285,7 +282,7 @@ impl Config {
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
         quic_limits: weneed_config_adapter::GeneralQuicLimits,
         max_streams_per_connection: u32,
-        resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
+        resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
     ) -> Result<Self, crate::RawTlsConfigError> {
         if !protection.is_valid() {
             return Err(crate::RawTlsConfigError::TlsConfiguration);
@@ -339,15 +336,22 @@ impl Config {
             resource_budgets,
             listener_budget,
             memory_cost,
+            admission_stop: None,
         })
     }
 
     #[must_use]
     pub fn with_listener_budget(
         mut self,
-        budget: Arc<crate::connection_budget::ConnectionBudget>,
+        budget: Arc<weneed_platform_net::connection_budget::ConnectionBudget>,
     ) -> Self {
         self.listener_budget = Some(budget);
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_admission_stop(mut self, admission_stop: Option<CancellationToken>) -> Self {
+        self.admission_stop = admission_stop;
         self
     }
 
@@ -390,7 +394,7 @@ fn build_server_endpoint(
     ech_cache: Option<Arc<crate::quic_dns_inbound::QuicEchHelloCache>>,
 ) -> io::Result<quinn::Endpoint> {
     let (endpoint_config, reset_key) =
-        crate::quic_shared::prepare_endpoint_config(disable_stateless_reset)?;
+        weneed_quic_transport::prepare_endpoint_config(disable_stateless_reset)?;
     if !protection.is_enabled() && ech_cache.is_none() && quic.gso && quic.ecn && reset_key.is_none()
     {
         return quinn::Endpoint::new(
@@ -402,9 +406,9 @@ fn build_server_endpoint(
     }
     let mut sock: Arc<dyn quinn::AsyncUdpSocket> = if protection.is_enabled() {
         let socket = tokio::net::UdpSocket::from_std(listener)?;
-        super::socket::wrap_abstract_udp_socket(
+        crate::quic_socket::wrap_abstract_udp_socket(
             Socket::new_with_udp_noise(
-                crate::platform_network::OutboundSocket::new(socket, None),
+                weneed_platform_net::platform_network::OutboundSocket::new(socket, None),
                 protection,
                 None,
                 None,
@@ -413,7 +417,7 @@ fn build_server_endpoint(
             quic,
         )
     } else if !quic.gso || !quic.ecn {
-        super::socket::wrap_abstract_udp_socket(
+        crate::quic_socket::wrap_abstract_udp_socket(
             quinn::Runtime::wrap_udp_socket(&**drivers, listener)?,
             quic,
         )
@@ -424,7 +428,7 @@ fn build_server_endpoint(
         sock = crate::quic_dns_inbound::QuicEchPeekUdpSocket::wrap(sock, cache);
     }
     if let Some(key) = reset_key {
-        sock = crate::quic_shared::StatelessResetFilterSocket::new(sock, key);
+        sock = weneed_quic_transport::StatelessResetFilterSocket::new(sock, key);
     }
     quinn::Endpoint::new_with_abstract_socket(
         endpoint_config,
@@ -497,11 +501,10 @@ where
     let counters = config.counters;
     let local_addr = endpoint.local_addr().ok();
     if let Some(address) = local_addr {
-        counters
-            .last_local_port
-            .store(usize::from(address.port()), Relaxed);
+        counters.record_local_port(address.port());
     }
     let (tx, mut rx) = mpsc::channel(limits.max_pending_handshakes());
+    let local_stop = CancellationToken::new();
     let parents = Tasks::new(Arc::clone(&counters));
     let acceptor = Arc::new(Acceptor {
         local_addr,
@@ -511,7 +514,7 @@ where
         handshakes: Arc::new(Semaphore::new(limits.max_pending_handshakes())),
         counters: Arc::clone(&counters),
         limits,
-        cancel: cancellation.clone(),
+        cancel: local_stop.clone(),
         observer: observer.clone(),
         streams: tx,
         tls_source: config.tls_source,
@@ -525,10 +528,21 @@ where
         ech_cache,
     });
     let mut sessions = JoinSet::new();
+    let admission_stop = config.admission_stop;
+    let mut accepting = true;
     let fatal = loop {
         tokio::select! {
             biased;
             () = cancellation.cancelled() => break None,
+            () = async {
+                match &admission_stop {
+                    Some(stop) => stop.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            }, if accepting => {
+                accepting = false;
+                endpoint.set_server_config(None);
+            }
             joined = sessions.join_next(), if !sessions.is_empty() => {
                 if let Some(joined) = joined { observer.task_joined(joined); }
                 observer.session_task_count(sessions.len());
@@ -546,7 +560,7 @@ where
                     accepted.peer,
                     accepted.permits,
                     accepted.at,
-                    cancellation.clone(),
+                    local_stop.clone(),
                 );
                 sessions.spawn(async move {
                     let (_task, _stream_count) = (task, stream_count);
@@ -554,7 +568,7 @@ where
                 });
                 observer.session_task_count(sessions.len());
             }
-            incoming = endpoint.accept() => {
+            incoming = endpoint.accept(), if accepting => {
                 let Some(incoming) = incoming else {
                     observer.accept_failed();
                     break Some(io::Error::other("QUIC endpoint stopped accepting"));
@@ -566,7 +580,7 @@ where
     drop(rx);
     drain_server_endpoint(
         endpoint,
-        cancellation,
+        &local_stop,
         observer,
         drain,
         &mut sessions,
@@ -725,8 +739,8 @@ struct Acceptor {
     migration: bool,
     max_pending_handshakes: usize,
     access_control: Option<Arc<weneed_config_adapter::InboundAccessControl>>,
-    resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    listener_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
     memory_cost: u64,
     ech_cache: Option<Arc<crate::quic_dns_inbound::QuicEchHelloCache>>,
 }
@@ -752,7 +766,7 @@ impl Acceptor {
         let raw_peer = incoming.remote_address();
         let detour_meta = self
             .local_addr
-            .and_then(|local| crate::proxy_protocol::lookup_detour_udp_peer(local, raw_peer));
+            .and_then(|local| weneed_stream_transport::proxy_protocol::lookup_detour_udp_peer(local, raw_peer));
         let peer_ip = detour_meta.map_or_else(
             || Some(raw_peer.ip().to_canonical()),
             |meta| meta.source.map(|addr| addr.ip().to_canonical()),
@@ -765,12 +779,12 @@ impl Acceptor {
             None => None,
         };
         let base_tls = self.tls_source.current_config();
-        let active_tls = crate::raw_tls_config::refresh_server_config_ech_for_hello(
+        let active_tls = weneed_tls_certs::raw_tls_config::refresh_server_config_ech_for_hello(
             &base_tls,
             raw_hello.as_deref(),
         );
         let mut per_conn_tls = (*active_tls).clone();
-        per_conn_tls.cert_resolver = Arc::new(crate::raw_tls_config::ScopedAddrCertResolver {
+        per_conn_tls.cert_resolver = Arc::new(weneed_tls_certs::raw_tls_config::ScopedAddrCertResolver {
             inner: Arc::clone(&active_tls.cert_resolver),
             peer_ip,
             local_ip,
@@ -792,7 +806,7 @@ impl Acceptor {
                 per_conn_cfg.peer_address_policy(move |peer| {
                     let eff_ip = server_local.map_or_else(
                         || Some(peer.ip().to_canonical()),
-                        |local| crate::proxy_protocol::effective_udp_peer_ip(local, peer),
+                        |local| weneed_stream_transport::proxy_protocol::effective_udp_peer_ip(local, peer),
                     );
                     acl_policy
                         .as_ref()
@@ -888,7 +902,7 @@ impl Acceptor {
                 let raw_peer = connection.remote_address();
                 let eff_ip = self.local_addr.map_or_else(
                     || Some(raw_peer.ip().to_canonical()),
-                    |local| crate::proxy_protocol::effective_udp_peer_ip(local, raw_peer),
+                    |local| weneed_stream_transport::proxy_protocol::effective_udp_peer_ip(local, raw_peer),
                 );
                 let Some(permit) = budgets.admit_outer_inbound(listener_budget, eff_ip) else {
                     connection.close(quinn::VarInt::from_u32(1), b"connection limit");
@@ -902,7 +916,7 @@ impl Acceptor {
             connection.close(quinn::VarInt::from_u32(1), b"client certificate admission failed");
             return;
         };
-        self.counters.connected.fetch_add(1, Relaxed);
+        self.counters.connection_established();
         if let Some(handshake) = connection
             .handshake_data()
             .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
@@ -941,7 +955,7 @@ impl Acceptor {
             let peer = connection.remote_address();
             let eff_peer_ip = self.local_addr.map_or_else(
                 || Some(peer.ip().to_canonical()),
-                |local| crate::proxy_protocol::effective_udp_peer_ip(local, peer),
+                |local| weneed_stream_transport::proxy_protocol::effective_udp_peer_ip(local, peer),
             );
             if self
                 .access_control
@@ -965,22 +979,6 @@ impl Acceptor {
                 return;
             }
         }
-    }
-}
-
-struct StreamGuard(Arc<Counters>);
-
-impl StreamGuard {
-    fn new(counters: Arc<Counters>) -> Self {
-        counters.streams.fetch_add(1, Relaxed);
-        counters.opened.fetch_add(1, Relaxed);
-        Self(counters)
-    }
-}
-
-impl Drop for StreamGuard {
-    fn drop(&mut self) {
-        self.0.streams.fetch_sub(1, Relaxed);
     }
 }
 

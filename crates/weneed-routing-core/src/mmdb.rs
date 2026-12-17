@@ -252,6 +252,12 @@ impl MmdbDatabase {
         })
     }
 
+    /// The immutable mapping used by all selections of this database.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.snapshot.as_ref()
+    }
+
     /// Returns the length used to revalidate a shared snapshot's byte limit.
     #[must_use]
     pub fn byte_len(&self) -> u64 {

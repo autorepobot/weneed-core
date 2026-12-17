@@ -16,6 +16,229 @@ use super::http_wire::{ParsedHttpRequest, validate_loopback_host};
 use super::listener_io::{check_write_csrf_gate, evaluate_origin_and_cors};
 use super::*;
 
+#[path = "api_stream_lifetime_tests.rs"]
+mod streaming;
+
+#[test]
+fn failed_later_api_bind_releases_earlier_listener_and_generation() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+
+    let reserve = || TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("reserve API port");
+    let original = reserve();
+    let existing = original.local_addr().expect("live port");
+    let first = reserve();
+    let blocked = reserve();
+    let initial = first.local_addr().expect("first port");
+    let occupied = blocked.local_addr().expect("blocked port");
+    let setup = |listeners: &[std::net::SocketAddr], secret: &str| {
+        let endpoints = listeners.iter()
+            .map(|addr| serde_json::json!({"address":addr.ip(),"port":addr.port()}))
+            .collect::<Vec<_>>();
+        let config = serde_json::json!({"general":{
+            "schema": {"major": 1, "minor": 0},
+            "api": {"enabled":true,"readOnly":true,"secret":secret,
+                "protocols":["weneedHttp"],"listen":endpoints}
+        }});
+        load_core_config_json(&config.to_string()).expect("management config")
+    };
+    let bridge = Arc::clone(&test_state(true, None, &[]).bridge);
+    let old_generation = Arc::downgrade(&bridge);
+    let current = PreparedApiServer::prepare(&setup(&[existing], "old-test-value"), bridge)
+        .expect("prepare original listener");
+    drop(original);
+    let owner = current.start(CancellationToken::new()).expect("original listener");
+    let handoff = enter_api_handoff(Some(&owner.handoff_handle()));
+    let plan = setup(&[existing, initial, occupied], "new-test-value");
+    let bridge = Arc::clone(&test_state(true, None, &[]).bridge);
+    let generation = Arc::downgrade(&bridge);
+    let prepared = PreparedApiServer::prepare(&plan, bridge).expect("stage listeners");
+    drop(first);
+    assert!(matches!(
+        prepared.start(CancellationToken::new()),
+        Err(ApiStartError::BindFailed(_))
+    ));
+    drop(handoff);
+    assert!(
+        generation.upgrade().is_none(),
+        "an API worker retained the failed generation"
+    );
+    let rebound = TcpListener::bind(initial).expect("the earlier API socket must be released");
+    assert_eq!(rebound.local_addr().expect("rebound address"), initial);
+
+    let probe = |token: &str, status: u16| {
+        let timeout = Duration::from_secs(20);
+        let mut stream = TcpStream::connect_timeout(&existing, timeout).expect("reconnect");
+        stream.set_read_timeout(Some(timeout)).expect("read bound");
+        stream.set_write_timeout(Some(timeout)).expect("write bound");
+        write!(stream, "GET /api/v1/outbounds HTTP/1.1\r\nHost: {existing}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n")
+            .expect("send authorized request");
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).expect("listener reply");
+        assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{reply}");
+    };
+    probe("old-test-value", 200);
+    let stage = || {
+        let bridge = Arc::clone(&test_state(true, None, &[]).bridge);
+        let prepared = PreparedApiServer::prepare(&setup(&[existing], "new-test-value"), bridge)
+            .expect("prepare replacement");
+        prepared.start(CancellationToken::new()).expect("bind replacement")
+    };
+    let handoff = enter_api_handoff(Some(&owner.handoff_handle()));
+    let aborted = stage();
+    probe("old-test-value", 200);
+    assert!(aborted.shutdown());
+    handoff.discard();
+    probe("old-test-value", 200);
+    let replacement = stage();
+    drop(handoff.commit());
+    probe("new-test-value", 200);
+    probe("old-test-value", 401);
+    assert!(owner.shutdown());
+    assert!(old_generation.upgrade().is_none(), "failed handoff left an extra owner");
+    probe("new-test-value", 200);
+    let disabled = enter_api_handoff(Some(&replacement.handoff_handle()));
+    drop(disabled.commit());
+    assert!(replacement.shutdown());
+    let released = TcpListener::bind(existing).expect("removed listener must be released");
+    assert_eq!(released.local_addr().expect("released address"), existing);
+}
+
+#[test]
+fn retiring_api_authority_is_fenced_before_host_publication() {
+    use std::net::{Ipv4Addr, TcpListener};
+
+    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve local API socket");
+    let address = reservation.local_addr().expect("reservation address");
+    let config = |secret| {
+        load_core_config_json(&serde_json::json!({"general":{
+            "schema":{"major":1,"minor":0},
+            "api":{"enabled":true,"secret":secret,"protocols":["weneedHttp"],
+                "listen":[{"address":address.ip(),"port":address.port()}]}
+        }}).to_string()).expect("parse authority fixture")
+    };
+    let old_bridge = Arc::clone(&test_state(false, Some("fixture-before"), &[]).bridge);
+    let snapshot = old_bridge.generation_state().reserve_reload(None, false)
+        .expect("reserve generation");
+    drop(reservation);
+    let original = PreparedApiServer::prepare(&config("fixture-before"), Arc::clone(&old_bridge))
+        .expect("prepare old authority").start(CancellationToken::new()).expect("start old listener");
+    let old_authority = original.authority_snapshot().expect("old authority");
+    assert!(!old_authority.auth_revoke.is_cancelled());
+    let handoff = enter_api_handoff(Some(&original.handoff_handle()));
+    let new_bridge = Arc::clone(&test_state(false, Some("fixture-after"), &[]).bridge);
+    let replacement = PreparedApiServer::prepare(&config("fixture-after"), new_bridge)
+        .expect("prepare new authority").start(CancellationToken::new()).expect("stage replacement");
+    assert!(!old_authority.auth_revoke.is_cancelled(), "staging can still roll back");
+    let (retired, generation) = handoff.commit_with(|| {
+        let current = original.authority_snapshot().expect("old listener state");
+        assert!(Arc::ptr_eq(&old_authority, &current), "replacement must not be published yet");
+        assert!(current.auth_revoke.is_cancelled(), "old authority must already be fenced");
+        snapshot.commit()
+    });
+    let new_authority = replacement.authority_snapshot().expect("published authority");
+    assert_eq!(generation, 2);
+    assert_eq!(new_authority.auth_gen, old_authority.auth_gen + 1);
+    assert!(!new_authority.auth_revoke.is_cancelled());
+    drop(retired);
+    assert!(original.shutdown());
+    assert!(replacement.shutdown());
+}
+
+#[test]
+fn authenticated_reload_receives_its_reply_after_the_api_socket_is_rebound() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+
+    struct HeldReload {
+        entered: mpsc::SyncSender<()>,
+        release: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    impl ApiReloadCallback for HeldReload {
+        fn reload(self: Arc<Self>, request: ApiReloadInvoke) -> ApiReloadFuture {
+            assert!(request.allow_interruption);
+            let release = self.release.lock().expect("receipt lock").take().expect("one reload");
+            self.entered.send(()).expect("host is awaiting the reload");
+            Box::pin(async move {
+                tokio::time::timeout(Duration::from_secs(30), release)
+                    .await
+                    .expect("host did not complete cutover")
+                    .expect("host dropped the cutover receipt");
+                Ok(ApiReloadOutcome { config_gen: 2, ..ApiReloadOutcome::default() })
+            })
+        }
+    }
+
+    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve API port");
+    let address = reservation.local_addr().expect("loopback address");
+    let config = |secret| {
+        let json = serde_json::json!({"general":{
+            "schema":{"major":1,"minor":0},
+            "api":{"enabled":true,"secret":secret,"protocols":["weneedHttp"],
+                "listen":[{"address":address.ip(),"port":address.port()}]}
+        }});
+        load_core_config_json(&json.to_string()).expect("management config")
+    };
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = oneshot::channel();
+    let old_bridge = Arc::clone(&test_state(false, Some("old-test-endpoint"), &[]).bridge);
+    old_bridge.set_reload_callback(Arc::new(HeldReload {
+        entered: entered_tx,
+        release: std::sync::Mutex::new(Some(release_rx)),
+    }));
+    drop(reservation);
+    let owner = PreparedApiServer::prepare(&config("old-test-endpoint"), old_bridge)
+        .expect("prepare original")
+        .start(CancellationToken::new())
+        .expect("start original");
+
+    let request = move |head: &str, body: &str| {
+        let timeout = Duration::from_secs(30);
+        let mut stream = TcpStream::connect_timeout(&address, timeout).expect("connect");
+        stream.set_read_timeout(Some(timeout)).expect("bound reply read");
+        stream.set_write_timeout(Some(timeout)).expect("bound request write");
+        write!(stream, "{head}\r\nHost: {address}\r\nConnection: close\r\n\r\n{body}")
+            .expect("send test request");
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).expect("read complete reply");
+        reply
+    };
+    let (completed, reply) = mpsc::sync_channel(1);
+    let client = std::thread::spawn(move || {
+        let body = r#"{"allowInterruption":true}"#;
+        let response = request(&format!("POST /api/v1/reload HTTP/1.1\r\nAuthorization: Bearer old-test-endpoint\r\nContent-Type: application/json\r\nContent-Length: {}", body.len()), body);
+        completed.send(response).expect("report original reply");
+    });
+    entered_rx.recv_timeout(Duration::from_secs(15)).expect("callback entered");
+    let handoff = enter_api_handoff(Some(&owner.handoff_handle()));
+    let (retiring, released) = handoff.release_for_rebind(Duration::from_secs(10));
+    assert!(released, "old listen socket was not released before the reply");
+    let replacement = PreparedApiServer::prepare(
+        &config("new-test-endpoint"),
+        Arc::clone(&test_state(false, Some("new-test-endpoint"), &[]).bridge),
+    )
+    .expect("prepare next generation")
+    .start(CancellationToken::new())
+    .expect("same port reclaimed while old reply is held");
+    drop(handoff.commit());
+    let response = request("GET /api/v1/outbounds HTTP/1.1\r\nAuthorization: Bearer new-test-endpoint", "");
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(owner.shutdown(), "old generation releases its ownership without waiting for its own reply");
+    // The callback is still explicitly held. The old ordinary retirement bound
+    // was one second; a premature socket close would already complete the client.
+    let early = reply.recv_timeout(Duration::from_millis(1500));
+    assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)), "premature completion: {early:?}");
+    release_tx.send(()).expect("old authenticated handler was still awaiting its receipt");
+    let reply = reply.recv_timeout(Duration::from_secs(15)).expect("original reply delivered");
+    client.join().expect("client joined");
+    assert!(reply.starts_with("HTTP/1.1 200 ") && reply.contains("\"configGen\":2"), "{reply}");
+    drop(retiring);
+    assert!(replacement.shutdown());
+}
+
 #[derive(Default)]
 struct SelectionCounter(AtomicU64);
 
@@ -68,7 +291,8 @@ async fn queued_selection_case(expected: StatusCode) {
         }).await
     });
     tokio::time::timeout(bound, ready).await.expect("worker deadline").expect("worker started");
-    let group = handlers::handle_group_select(&state, "sel", "a", true, Vec::new());
+    let permit = selection::GroupSelection::admit(&state).expect("writable listener");
+    let group = handlers::select_group_http(permit, "sel".into(), "a".into(), true, Vec::new());
     let mode = handlers::handle_mode_select(&state, "Rule", true, Vec::new());
     tokio::pin!(group, mode);
     std::future::poll_fn(|cx| {
@@ -1200,4 +1424,22 @@ async fn idle_clash_logs_http_and_ws_streams_disconnect_on_live_auth_gen_revocat
             .expect("idle /logs stream failed to terminate after auth_gen revocation")
             .expect("stream task panicked");
     }
+}
+
+#[test]
+fn still_authorized_rejects_cancelled_auth_revoke_before_state_swap() {
+    let state = test_state(false, Some("old-secret"), &[]);
+    let meta = ConnSessionMeta {
+        conn_auth_gen: state.auth_gen,
+        initial_client_auth_gen: state.auth_fingerprint.server_client_auth_gen,
+        mtls_admission: ClientCertificateAdmission::default(),
+        has_client_cert: false,
+        is_tls: false,
+    };
+    assert!(meta.still_authorized(&state));
+    state.auth_revoke.cancel();
+    assert!(
+        !meta.still_authorized(&state),
+        "Gate-1 must reject once auth_revoke is cancelled even before swap_state advances auth_gen"
+    );
 }

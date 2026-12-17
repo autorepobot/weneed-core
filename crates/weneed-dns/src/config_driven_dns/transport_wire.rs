@@ -436,6 +436,27 @@ pub(crate) async fn connect_dns_tcp_with_network_selection(
     }
 }
 
+async fn open_prepared_detour(
+    detour: &dyn crate::hooks::DnsDetourClient,
+    domain: Option<&(Box<str>, u16)>,
+    endpoint: SocketAddr,
+    io: &EndpointQueryIo<'_>,
+) -> Result<DnsTcpTransportStream, LookupFailure> {
+    let literal;
+    let (host, port) = if let Some((host, port)) = domain {
+        (host.as_ref(), *port)
+    } else {
+        literal = endpoint.ip().to_canonical().to_string();
+        (literal.as_str(), endpoint.port())
+    };
+    let deadline = effective_connect_deadline(io.deadline, io.platform);
+    let dial = detour.dial_host_tcp(host, port, io.platform, deadline, io.network_cancellation);
+    let stream = cancel_or_timeout(dial, deadline, &mut io.cancellation.clone())
+        .await?
+        .map_err(|_| LookupFailure::Network)?;
+    Ok(DnsTcpTransportStream::Detour(stream))
+}
+
 pub(super) async fn connect_dns_tcp_transport(
     purpose: PlatformNetworkPurpose,
     endpoint: SocketAddr,
@@ -501,29 +522,26 @@ pub(super) async fn connect_dns_tcp_transport(
                 return Err(LookupFailure::Network);
             }
         }
-        if let (Some((host, port)), Some(detour)) =
-            (extra.detour_domain.as_ref(), extra.detour_client.as_ref())
-        {
-            let detour_epoch = detour.selection_epoch();
-            let connect_deadline = effective_connect_deadline(io.deadline, io.platform);
-            let connected = detour.dial_host_tcp(
-                host,
-                *port,
-                io.platform,
-                connect_deadline,
-                io.network_cancellation,
+        if let Some(detour) = extra.detour_client.as_deref() {
+            // Record the epoch before dialing. An in-flight change must never
+            // return an old connection to the new selector's idle pool.
+            let generation = detour.selection_epoch();
+            let stream = open_prepared_detour(
+                detour,
+                extra.detour_domain.as_ref(),
+                endpoint,
+                io,
             )
-            .await
-            .map_err(|_| LookupFailure::Network)?;
+            .await?;
             saturating_increment(&io.counters.configured_tcp_connects);
-            return Ok((
-                DnsTcpTransportStream::Detour(connected),
-                None,
-                None,
-                detour_epoch,
-                false,
-            ));
+            return Ok((stream, None, None, generation, false));
         }
+        if extra.detour_domain.is_some() {
+            return Err(LookupFailure::RemoteBlocked);
+        }
+    }
+    if io.platform.detour_index().is_some() && io.platform.tcp_detour_dialer().is_none() {
+        return Err(LookupFailure::RemoteBlocked);
     }
     let bind_ip = io
         .extra
@@ -870,7 +888,7 @@ pub(super) async fn with_dns_path_admission<T>(
     .await
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 async fn try_query_udp_detour(
     query: &DnsQuery,
     server: SocketAddr,
@@ -1124,7 +1142,7 @@ pub(super) async fn query_udp(
         return Err(LookupFailure::DeadlineExceeded);
     }
     let detour_domain = extra.and_then(|e| e.detour_domain.as_ref());
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     if let Some(outcome) = try_query_udp_detour(
         query,
         server,

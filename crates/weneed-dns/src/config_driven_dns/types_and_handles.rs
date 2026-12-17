@@ -13,6 +13,7 @@ pub enum ConfiguredNetworkSpawnError {
     Runtime,
     DohTlsProfile,
     RemoteDispatcherUnavailable,
+    DetourUnavailable,
     StateDirectory,
     StateLock,
     StateBusy,
@@ -35,6 +36,7 @@ impl fmt::Display for ConfiguredNetworkSpawnError {
             Self::RemoteDispatcherUnavailable => {
                 "remote configured-DNS dispatcher was not compiled before startup"
             }
+            Self::DetourUnavailable => "configured DNS TCP detour or its live group is unavailable",
             Self::StateDirectory => "Core state directory is unavailable",
             Self::StateLock => "Core state lock is unavailable",
             Self::StateBusy => "Core state profile is already in use",
@@ -60,6 +62,7 @@ impl Error for ConfiguredNetworkSpawnError {
             | Self::StateBusy
             | Self::StateCache
             | Self::ResolvedDbus
+            | Self::DetourUnavailable
             | Self::RemoteDispatcherUnavailable => None,
         }
     }
@@ -82,6 +85,7 @@ impl Error for ConfiguredNetworkOwnerFailure {}
 /// Bounded, non-sensitive aggregate for one configured-network owner.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ConfiguredNetworkReport {
+    pub(super) detour_cleanup_failed: bool,
     pub(super) quic_drain: Option<crate::hooks::DnsQuicDrain>,
     pub(super) commands_admitted: usize,
     pub(super) commands_rejected: usize,
@@ -128,6 +132,11 @@ macro_rules! report_getter {
 }
 
 impl ConfiguredNetworkReport {
+    #[must_use]
+    pub const fn detour_cleanup_failed(&self) -> bool {
+        self.detour_cleanup_failed
+    }
+
     #[must_use]
     pub const fn quic_drain(&self) -> Option<crate::hooks::DnsQuicDrain> {
         self.quic_drain
@@ -214,6 +223,7 @@ pub(super) struct SharedCounters {
 impl SharedCounters {
     pub(super) fn snapshot(&self) -> ConfiguredNetworkReport {
         ConfiguredNetworkReport {
+            detour_cleanup_failed: false,
             quic_drain: self.quic_drain.get().copied(),
             commands_admitted: self.commands_admitted.load(Ordering::Relaxed),
             commands_rejected: self.commands_rejected.load(Ordering::Relaxed),

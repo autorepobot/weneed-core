@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use crate::vless_inbound_transports::{PreparedVlessInbound, VlessInboundState};
-use crate::vmess_inbound::VmessInboundSecurity;
-use crate::vmess_inbound_transports::VmessInboundTransport;
+use weneed_protocols::inbound::InboundSecurity;
+use weneed_protocols::inbound::transport::InboundTransport;
 use crate::{PlainVlessServerRunReport, RealityServerRunReport, TlsVlessServerRunReport};
 
 /// Terminal per-transport server report carried by the Core run report.
@@ -72,15 +72,15 @@ pub(crate) struct VlessReportSource {
 impl VlessReportSource {
     pub(crate) fn new(index: usize, inbound: &PreparedVlessInbound) -> Self {
         use VlessServerCoreReport as Report;
-        use VmessInboundTransport as Transport;
+        use InboundTransport as Transport;
         let report: fn(&VlessInboundState) -> Report = match &inbound.transport {
             Transport::Tcp(_) => {
                 match inbound.security {
-                    VmessInboundSecurity::None => |s| Report::Plain(plain(s)),
-                    VmessInboundSecurity::Tls { .. } => {
+                    InboundSecurity::None => |s| Report::Plain(plain(s)),
+                    InboundSecurity::Tls { .. } => {
                         |s| Report::Tls(TlsVlessServerRunReport::from_async_observer(&s.raw))
                     }
-                    VmessInboundSecurity::Reality(_) => |s| {
+                    InboundSecurity::Reality(_) => |s| {
                         Report::Reality(
                     weneed_protocols::tls_bridge::reality_server_run_report_from_async_observer(&s.raw),
                 )
@@ -96,7 +96,7 @@ impl VlessReportSource {
             #[cfg(feature = "transport-grpc")]
             Transport::Grpc { .. } => |s| Report::Grpc(s.grpc.report(&s.raw)),
             #[cfg(feature = "transport-mkcp")]
-            Transport::Mkcp { .. } => |s| Report::Mkcp(plain(s)),
+            Transport::Mkcp(_) => |s| Report::Mkcp(plain(s)),
             #[cfg(feature = "transport-quic")]
             Transport::Quic(_) => |s| Report::Quic {
                 sessions: plain(s),
@@ -106,7 +106,7 @@ impl VlessReportSource {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             },
             #[cfg(feature = "transport-xhttp-h3")]
-            Transport::Xhttp(xhttp) if xhttp.h3_config.is_some() => |s| {
+            Transport::Xhttp(xhttp) if xhttp.supports_h3() => |s| {
                 let (transport, result) = s.h3.get().cloned().unwrap_or((None, Ok(())));
                 Report::XhttpH3 {
                     sessions: plain(s),

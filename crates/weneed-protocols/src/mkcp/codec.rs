@@ -12,7 +12,7 @@ use bytes::{Buf, BufMut, Bytes};
 use weneed_config_adapter::{MkcpMode, MkcpPlan};
 use zeroize::Zeroizing;
 
-use crate::udp_fake_header::UdpFakeHeaderCodec;
+use weneed_stream_transport::udp_fake_header::UdpFakeHeaderCodec;
 
 pub const MAX_UDP_DATAGRAM: usize = u16::MAX as usize;
 const MAX_WIRE: usize = 2048;

@@ -36,7 +36,7 @@ pub(super) fn mkcp(snapshot: weneed_runtime::MkcpClientSnapshot) -> Value {
     })
 }
 
-#[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+#[cfg(feature = "quic")]
 pub(super) fn quic(snapshot: weneed_runtime::QuicTransportSnapshot) -> Value {
     serde_json::json!({
         "connections":snapshot.connections,"connections_established":snapshot.connections_established,
@@ -45,6 +45,7 @@ pub(super) fn quic(snapshot: weneed_runtime::QuicTransportSnapshot) -> Value {
         "peak_retiring_per_pool":snapshot.peak_retiring_per_pool,
         "retirement_waits":snapshot.retirement_waits,
         "streams":snapshot.streams,"streams_opened":snapshot.streams_opened,
+        "sockets_opened":snapshot.sockets_opened,"sockets_closed":snapshot.sockets_closed,
         "last_local_port":snapshot.last_local_port,"tasks_started":snapshot.tasks_started,
         "workers_started":snapshot.workers_started,"workers_joined":snapshot.workers_joined,
         "worker_budget_exceeded":snapshot.worker_budget_exceeded,
@@ -95,6 +96,7 @@ fn upload_end(end: Option<VlessRawUploadEnd>, origin: Instant) -> Value {
         Some(VlessRawUploadEnd::XhttpPacketUploadsDrained { at }) => ("xhttp_packet_uploads_drained", at),
         Some(VlessRawUploadEnd::TcpWriteShutdown { at }) => ("tcp_write_shutdown", at),
         Some(VlessRawUploadEnd::TlsCloseNotifyFlushed { at }) => ("tls_close_notify_flushed", at),
+        Some(VlessRawUploadEnd::RequestTerminalFlushed { at }) => ("request_terminal_flushed", at),
         Some(VlessRawUploadEnd::WebSocketConnectionClosed { at }) => {
             ("websocket_connection_closed", at)
         }
@@ -243,16 +245,29 @@ fn retirement_groups(groups: &[(weneed_runtime::WsRetirementGroup, usize)]) -> V
     })).collect()
 }
 
+#[cfg(feature = "transport-ws")]
+fn ws_counts(ws: &weneed_runtime::WsRetirementTotals, role: &str) -> Value {
+    let failures = ws.first_failures.groups().iter()
+        .map(|((operation, kind), count)| (format!("{operation:?}/{kind:?}"), *count))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    json!({
+        "records_with_ws_snapshot":ws.observed, "protocol_closed":ws.protocol_closed,
+        "peer_close":ws.peer_close, "first_failures":failures,
+        "ungrouped_failures":ws.first_failures.ungrouped(),
+        "retirement_completed":ws.completed, "retirement_pending":ws.pending,
+        "retirement_not_started":ws.observed.saturating_sub(ws.completed).saturating_sub(ws.pending),
+        "groups":retirement_groups(ws.outcomes.groups()),
+        "ungrouped_retirements":ws.outcomes.ungrouped(),
+        "scope":role
+    })
+}
+
 pub(super) fn retirement_counts(totals: &weneed_runtime::CoreSessionTotals) -> Value {
     #[cfg(feature = "transport-ws")]
     {
-        let ws = &totals.ws;
-        json!({"records_with_ws_snapshot":ws.observed, "protocol_closed":ws.protocol_closed,
-            "retirement_completed":ws.completed, "retirement_pending":ws.pending,
-            "retirement_not_started":ws.observed.saturating_sub(ws.completed).saturating_sub(ws.pending),
-            "groups":retirement_groups(ws.outcomes.groups()),
-            "ungrouped_retirements":ws.outcomes.ungrouped(),
-            "scope":"all WS observations in this generation, independent of business failures"})
+        let mut output = ws_counts(&totals.ws, "outbound WS sessions in this generation");
+        output["inbound"] = ws_counts(&totals.inbound_ws, "inbound WS sessions in this generation");
+        output
     }
     #[cfg(not(feature = "transport-ws"))]
     {

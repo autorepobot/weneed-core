@@ -111,21 +111,6 @@ pub(super) struct CoreApiPlaneParts {
     pub(super) server: crate::api_runtime::PreparedApiServer,
 }
 
-#[derive(Default)]
-pub(super) struct CoreApiInboundRuntimes {
-    pub(super) vless: std::collections::BTreeMap<Box<str>, crate::VlessInboundRuntime>,
-    pub(super) anytls: std::collections::BTreeMap<Box<str>, crate::AnyTlsInboundRuntime>,
-    pub(super) hysteria2: std::collections::BTreeMap<Box<str>, crate::Hysteria2InboundRuntime>,
-    pub(super) hysteria_realm:
-        std::collections::BTreeMap<Box<str>, crate::HysteriaRealmInboundRuntime>,
-    pub(super) trojan: std::collections::BTreeMap<Box<str>, crate::TrojanInboundRuntime>,
-    pub(super) vmess: std::collections::BTreeMap<Box<str>, crate::VmessInboundRuntime>,
-    pub(super) shadowsocks: std::collections::BTreeMap<Box<str>, crate::ShadowsocksInboundRuntime>,
-    pub(super) tuic: std::collections::BTreeMap<Box<str>, crate::TuicInboundRuntime>,
-    pub(super) wireguard_endpoints:
-        std::collections::BTreeMap<Box<str>, Arc<crate::wireguard::WireguardEndpointRuntime>>,
-}
-
 pub(super) struct CoreApiPlaneInputs<'a> {
     pub(super) config: &'a CoreConfigPlan,
     pub(super) event_bus: Arc<crate::EventBus>,
@@ -136,7 +121,7 @@ pub(super) struct CoreApiPlaneInputs<'a> {
     pub(super) live_reload: Option<Arc<crate::live_reload::LiveReloadRegistry>>,
     pub(super) policy_enforcer: Option<Arc<crate::PolicyEnforcer>>,
     pub(super) log_runtime: Option<Arc<crate::LogRuntime>>,
-    pub(super) runtimes: CoreApiInboundRuntimes,
+    pub(super) runtimes: crate::inbound_accounts::InboundAccountRuntimes,
 }
 
 pub(super) fn prepare_core_api_plane(
@@ -151,17 +136,6 @@ pub(super) fn prepare_core_api_plane(
     if let Some(lr) = &inputs.live_reload {
         lr.set_event_bus(Arc::clone(&inputs.event_bus));
     }
-    let account_runtimes = crate::inbound_accounts::InboundAccountRuntimes {
-        vless: inputs.runtimes.vless,
-        anytls: inputs.runtimes.anytls,
-        hysteria2: inputs.runtimes.hysteria2,
-        hysteria_realm: inputs.runtimes.hysteria_realm,
-        trojan: inputs.runtimes.trojan,
-        vmess: inputs.runtimes.vmess,
-        shadowsocks: inputs.runtimes.shadowsocks,
-        tuic: inputs.runtimes.tuic,
-        wireguard_endpoints: inputs.runtimes.wireguard_endpoints,
-    };
     let inbound_accounts = Some(crate::inbound_accounts::InboundAccountManager::from_config(
         inputs.config,
         crate::inbound_accounts::InboundAccountServices {
@@ -171,7 +145,7 @@ pub(super) fn prepare_core_api_plane(
             ntp_clock: inputs.ntp_clock.clone(),
             log_runtime: inputs.log_runtime.clone(),
         },
-        &account_runtimes,
+        &inputs.runtimes,
     ));
     let handles = crate::api_runtime::ApiBackendHandles {
         stats: inputs.stats,
@@ -183,7 +157,7 @@ pub(super) fn prepare_core_api_plane(
             .map(|g| g as Arc<dyn weneed_api::api_hooks::ApiOutboundGroupController>),
         ntp_clock: inputs.ntp_clock,
         live_reload: inputs.live_reload,
-        rule_sets: crate::api_runtime::api_rule_set_entries(inputs.config),
+        rule_sets: Box::default(),
         inbound_accounts,
         outbounds: crate::api_runtime::ApiOutboundCatalog::from_config(inputs.config),
         clash_summary: crate::api_runtime::ApiClashConfigSummary::from_config(inputs.config),

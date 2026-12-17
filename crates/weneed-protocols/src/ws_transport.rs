@@ -24,7 +24,7 @@ mod lazy;
 mod observation;
 mod shared;
 
-pub use crate::reality_async::{
+pub use weneed_stream_transport::reality_async::{
     TlsClosureSnapshot, TlsFailureObservation, TlsFailureOperation, TlsFailureSource,
 };
 pub use deadline::WsDeadlineHandle;
@@ -435,6 +435,7 @@ pub struct WsStream<IO> {
     retirement_error: Option<StoredError>,
     close_deadline: Option<Instant>,
     close_timer: DeadlineTimer,
+    peer_turn: DeadlineTimer,
     deadlines: WsDeadlineHandle,
     scheduler: Waker,
     read_timer: DeadlineTimer,
@@ -540,6 +541,7 @@ impl<IO> WsStream<IO> {
             retirement_error: None,
             close_deadline: None,
             close_timer: DeadlineTimer::default(),
+            peer_turn: DeadlineTimer::default(),
             deadlines,
             scheduler,
             read_timer: DeadlineTimer::default(),
@@ -629,6 +631,7 @@ impl<IO> WsStream<IO> {
     }
 
     fn terminate_inner(&mut self, error: io::Error) -> StoredError {
+        self.deadlines.stop_upload();
         let terminal = if let Some(existing) = &self.fatal {
             existing.clone()
         } else {
@@ -1148,6 +1151,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsStream<IO> {
                 }
                 ReadEvent::Close(payload) => {
                     self.close_flags.received = true;
+                    self.deadlines.stop_upload();
                     self.closure
                         .peer_close
                         .get_or_insert_with(|| WsPeerCloseObservation {
@@ -1459,6 +1463,44 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsStream<IO> {
         }
     }
 
+    // Once both authenticated directions ended, process any readable Close
+    // before originating another one. Only the responder waits for new input.
+    fn poll_peer_turn(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        use deadline::ApplicationEnd;
+        let responder = match self.deadlines.application_end() {
+            ApplicationEnd::LocalThenPeer => false,
+            ApplicationEnd::PeerThenLocal => true,
+            ApplicationEnd::Open | ApplicationEnd::LocalOnly | ApplicationEnd::PeerOnly => {
+                return Poll::Ready(Ok(()));
+            }
+        };
+        if self.close_flags.requested {
+            return Poll::Ready(self.check_terminal_tail());
+        }
+        let deadline = *self.close_deadline.get_or_insert_with(|| {
+            self.deadlines.begin_close(self.options.close_timeout)
+        });
+        self.poll_background_read(cx);
+        if let Some(error) = self.fatal_error() {
+            return Poll::Ready(Err(error));
+        }
+        self.check_terminal_tail()?;
+        let turn = deadline.checked_sub(self.options.close_timeout / 2).unwrap_or(deadline);
+        if !responder || self.close_flags.requested || self.peer_turn.poll(Some(turn), cx) {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn check_terminal_tail(&mut self) -> io::Result<()> {
+        if self.application.is_empty() {
+            return Ok(());
+        }
+        let error = io::Error::new(io::ErrorKind::InvalidData, "data after application terminal");
+        Err(self.terminate_error(error))
+    }
+
     pub(super) fn poll_join_retirement(&mut self, cx: &mut Context<'_>) -> Poll<WsRetirementJoin> {
         if !self.write_flags.shutdown_done {
             // Cleanup of a failed/cancelled session must never establish a WS
@@ -1672,6 +1714,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
         if let Some(error) = this.fatal_error() {
             return Poll::Ready(Err(error));
         }
+        std::task::ready!(this.poll_peer_turn(cx))?;
+        if this.write_flags.shutdown_done {
+            return Poll::Ready(Ok(()));
+        }
         if let Err(error) = this.start_close(1000_u16.to_be_bytes().to_vec()) {
             return Poll::Ready(Err(this.terminate_error(error)));
         }
@@ -1691,6 +1737,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
         this.poll_background_read(cx);
         if let Some(error) = this.fatal_error() {
             return Poll::Ready(Err(error));
+        }
+        if !this.application.is_empty()
+            && matches!(
+                this.deadlines.application_end(),
+                deadline::ApplicationEnd::LocalThenPeer | deadline::ApplicationEnd::PeerThenLocal
+            )
+        {
+            this.check_terminal_tail()?;
         }
         if !this.close_flags.received || !this.close_flags.sent || this.write_flags.needs_flush {
             return Poll::Pending;

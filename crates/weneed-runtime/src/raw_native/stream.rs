@@ -108,29 +108,19 @@ impl RawNativeEndpoint {
             EndpointTransport::Stream(ep) => {
                 Box::pin(ep.begin_scoped(target, deadline, cancel, session, scope)).await
             }
-            #[cfg(feature = "transport-anytls")]
-            EndpointTransport::AnyTls(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, session, scope))
+            EndpointTransport::Relay(binding) => {
+                binding
+                    .stream
+                    .connect(
+                        super::RelayRequest {
+                            target,
+                            deadline,
+                            cancel,
+                            scope,
+                        },
+                        session,
+                    )
                     .await
-                    .map(RawUploadReady::AnyTls)
-            }
-            #[cfg(feature = "transport-hysteria2")]
-            EndpointTransport::Hysteria2(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, session, scope))
-                    .await
-                    .map(RawUploadReady::Hysteria2)
-            }
-            #[cfg(feature = "transport-tuic")]
-            EndpointTransport::Tuic(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, session, scope))
-                    .await
-                    .map(RawUploadReady::Tuic)
-            }
-            EndpointTransport::Http(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, session, scope)).await
-            }
-            EndpointTransport::Socks(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, session, scope)).await
             }
             EndpointTransport::VlessReverse(ep) => {
                 Box::pin(ep.begin_scoped(target, deadline, cancel, session, source, local)).await
@@ -157,11 +147,10 @@ impl RawNativeEndpoint {
         let StreamOpenError::Transport(failure) = error else {
             return TcpDispatchError::RouteRejected;
         };
-        if matches!(
-            &self.transport,
-            EndpointTransport::Http(_) | EndpointTransport::Socks(_)
-        ) {
-            return crate::proxy_outbound::map_proxy_failure_to_dispatch(failure);
+        if let EndpointTransport::Relay(binding) = &self.transport
+            && let Some(mapped) = binding.stream.dispatch_failure(failure)
+        {
+            return mapped;
         }
         let establishment = TcpDispatchError::EndpointEstablishment {
             protocol: self.protocol_label(),

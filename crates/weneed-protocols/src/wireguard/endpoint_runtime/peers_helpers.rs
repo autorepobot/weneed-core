@@ -1,36 +1,36 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Duration;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::time::Instant;
 
 use weneed_config_adapter::{
     InboundAccessControl, NativeAccountControl, WireguardAmneziaPlan, WireguardCpsToken,
     WireguardInclusiveRange, WireguardListenPlan, WireguardPeerPlan, WireguardSignaturePacketPlan,
 };
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::Destination;
 use weneed_routing_core::{Host, IpPrefix};
 
 use super::super::allowed_ips::WgCidr;
 use super::super::device::{PreHandshakeIpFilter, WgPeerSpec};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::super::device::WgDeviceHandle;
 use super::super::protocol::{AmneziaWireConfig, CpsToken, InclusiveRange, SignaturePacketSpec};
 use super::types::{LivePeerEntry, WireguardEndpointRuntime, format_host, format_ip_prefix};
-#[cfg(feature = "tun-tcp")]
-use crate::dial_detour::DetourDialer;
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::TunUdpError;
+#[cfg(feature = "udp-relay")]
+use crate::dial_detour_hooks::DetourDialer;
+#[cfg(feature = "udp-relay")]
+use crate::udp_hooks::UdpDispatchError;
 
 impl WireguardEndpointRuntime {
     #[must_use]
@@ -338,11 +338,12 @@ impl WireguardEndpointRuntime {
         kicked
     }
 
-    pub async fn stop_and_drain(&self, shutdown_timeout: Duration) {
-        let running = {
-            let mut guard = self.running.lock().await;
-            guard.take()
-        };
+    /// Retire all endpoint resources. A dropped drain can be resumed by the owner.
+    pub async fn stop_and_drain(&self, shutdown_timeout: Duration) -> bool {
+        // Serialize start, shutdown and the final removal of the active state.
+        let mut running = self.running.lock().await;
+        drop(self.prepared_sockets.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).take());
         *self
             .device_handle
             .lock()
@@ -359,15 +360,18 @@ impl WireguardEndpointRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        if let Some(mut state) = running {
-            state.stop.cancel();
-            let _ = tokio::time::timeout(shutdown_timeout, async {
-                while state.tasks.join_next().await.is_some() {}
-            })
-            .await;
-            state.tasks.abort_all();
-            let _ = tokio::time::timeout(shutdown_timeout, state.device.stop()).await;
-        }
+        let Some(state) = running.as_mut() else {
+            return true;
+        };
+        state.stop.cancel();
+        let shutdown = state.shutdown.get_or_insert_with(|| {
+            super::super::shutdown::Shutdown::new(shutdown_timeout)
+        });
+        shutdown.drain(&mut state.tasks).await;
+        state.device.drain(shutdown).await;
+        let clean = shutdown.clean();
+        *running = None;
+        clean
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -397,20 +401,20 @@ impl WireguardEndpointRuntime {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
-fn is_local_unreachable_tun_udp_error(err: &TunUdpError) -> bool {
+#[cfg(feature = "udp-relay")]
+fn is_local_unreachable_tun_udp_error(err: &UdpDispatchError) -> bool {
     match err {
-        TunUdpError::Io(kind) => crate::dial_failover::is_local_unreachable_io_error_kind(*kind),
-        TunUdpError::Platform(p) => crate::dial_failover::is_local_unreachable_platform_error(p),
-        TunUdpError::Dispatch(crate::TcpDispatchError::Platform(p)) => {
+        UdpDispatchError::Io(kind) => crate::dial_failover::is_local_unreachable_io_error_kind(*kind),
+        UdpDispatchError::Platform(p) => crate::dial_failover::is_local_unreachable_platform_error(p),
+        UdpDispatchError::Dispatch(crate::TcpDispatchError::Platform(p)) => {
             crate::dial_failover::is_local_unreachable_platform_error(p)
         }
-        TunUdpError::Selected { error, .. } => is_local_unreachable_tun_udp_error(error),
+        UdpDispatchError::Selected { error, .. } => is_local_unreachable_tun_udp_error(error),
         _ => false,
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(super) async fn run_detour_outer_pump(
     detour: DetourDialer,
     mut outbound_rx: tokio::sync::mpsc::Receiver<(usize, SocketAddr, Vec<u8>)>,

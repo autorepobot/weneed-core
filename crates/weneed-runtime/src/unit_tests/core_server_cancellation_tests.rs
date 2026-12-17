@@ -9,6 +9,24 @@ use weneed_routing_core::FirstAddress;
 #[path = "core_server_group_runtime_failure_tests.rs"]
 mod group;
 
+#[path = "sni_admission.rs"]
+mod sni_admission;
+
+#[cfg(feature = "transport-xhttp")]
+#[path = "xhttp_admission.rs"]
+mod xhttp_admission;
+
+#[cfg(feature = "udp-relay")]
+#[path = "listener_rollback.rs"]
+mod listener_rollback;
+
+#[path = "listener_requirements.rs"]
+mod listener_requirements;
+
+#[cfg(all(unix, feature = "udp-relay"))]
+#[path = "unix_inbound_lifetime.rs"]
+mod unix_inbound_lifetime;
+
 fn prepared_pair() -> (PreparedCorePlan, [SocketAddr; 2]) {
     let listeners = [0, 1].map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
     let addresses = listeners.each_ref().map(|l| l.local_addr().unwrap());

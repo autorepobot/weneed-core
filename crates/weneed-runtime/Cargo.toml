@@ -26,18 +26,34 @@ production = [
     "transport-hysteria2",
     "transport-tuic",
 ]
-# IPv4 packet frontend using the existing native outbound owner.
-tun-tcp = ["dep:weneed-windows-tun", "weneed-platform-net/tun-tcp", "weneed-dns/tun-tcp", "weneed-protocols/tun-tcp", "weneed-tun-platform/tun-tcp"]
+# Proxy datagrams and DNS detours without a TUN device.
+udp-relay = [
+    "weneed-platform-net/udp-relay",
+    "weneed-dns/udp-relay",
+    "weneed-protocols/udp-relay",
+]
+# The packet frontend also consumes the ordinary datagram dispatcher.
+tun-tcp = [
+    "udp-relay",
+    "dep:weneed-windows-tun",
+    "dep:weneed-tun-platform",
+    "weneed-platform-net/tun-tcp",
+    "weneed-dns/tun-tcp",
+    "weneed-protocols/tun-tcp",
+    "weneed-tun-platform/tun-tcp",
+]
 # Formal config-driven WS/WSS on the existing shared byte-stream executor.
-transport-ws = ["weneed-platform-net/transport-ws", "weneed-xhttp/transport-ws", "weneed-protocols/transport-ws", "weneed-tun-platform/transport-ws"]
+transport-ws = ["weneed-platform-net/transport-ws", "weneed-stream-transport/transport-ws", "weneed-protocols/transport-ws", "weneed-tun-platform?/transport-ws"]
 # VLESS over an HTTP/1.1 Upgrade to a raw byte stream.
-transport-httpupgrade = ["weneed-platform-net/transport-httpupgrade", "weneed-xhttp/transport-httpupgrade", "weneed-protocols/transport-httpupgrade", "weneed-tun-platform/transport-httpupgrade"]
+transport-httpupgrade = ["weneed-platform-net/transport-httpupgrade", "weneed-stream-transport/transport-httpupgrade", "weneed-protocols/transport-httpupgrade", "weneed-tun-platform?/transport-httpupgrade"]
 # Formal gRPC Tun/TunMulti on the same Core byte-stream executor and H2 driver.
-transport-grpc = ["dep:serde_json", "weneed-platform-net/transport-grpc", "weneed-xhttp/transport-grpc", "weneed-protocols/transport-grpc", "weneed-tun-platform/transport-grpc"]
+transport-grpc = ["dep:serde_json", "weneed-platform-net/transport-grpc", "weneed-stream-transport/transport-grpc", "weneed-protocols/transport-grpc", "weneed-tun-platform?/transport-grpc"]
 # Legacy VLESS over plaintext HTTP/1.1 and TLS HTTP/2.
-transport-legacy-http = ["weneed-platform-net/transport-legacy-http", "weneed-protocols/transport-legacy-http", "weneed-tun-platform/transport-legacy-http"]
+transport-legacy-http = ["weneed-platform-net/transport-legacy-http", "weneed-protocols/transport-legacy-http", "weneed-tun-platform?/transport-legacy-http"]
 # Config-driven XHTTP/SplitHTTP over HTTP/1.1 and HTTP/2.
-transport-xhttp = ["weneed-platform-net/transport-xhttp", "weneed-xhttp/transport-xhttp", "weneed-protocols/transport-xhttp", "weneed-tun-platform/transport-xhttp"]
+transport-xhttp = ["weneed-platform-net/transport-xhttp", "weneed-protocols/transport-xhttp", "weneed-tun-platform?/transport-xhttp"]
+# Protocol-independent QUIC sockets, budgets and lifecycle reports.
+quic = ["dep:quinn", "dep:weneed-quic-transport", "weneed-platform-net/quic", "weneed-protocols/quic", "weneed-tun-platform?/quic"]
 # Config-driven XHTTP/SplitHTTP over HTTP/3 with ordinary QUIC TLS.
 transport-xhttp-h3 = [
     "transport-xhttp",
@@ -45,27 +61,28 @@ transport-xhttp-h3 = [
     "weneed-config-adapter/transport-xhttp-h3",
     "weneed-platform-net/transport-xhttp-h3",
     "weneed-dns/transport-xhttp-h3",
-    "weneed-xhttp/transport-xhttp-h3",
     "weneed-protocols/transport-xhttp-h3",
-    "weneed-tun-platform/transport-xhttp-h3",
-    "dep:quinn",
+    "weneed-tun-platform?/transport-xhttp-h3",
+    "quic",
 ]
 # VLESS mKCP over UDP with bare and legacy packet framing.
-transport-mkcp = ["weneed-platform-net/transport-mkcp", "weneed-xhttp/transport-mkcp", "weneed-protocols/transport-mkcp", "weneed-tun-platform/transport-mkcp"]
+transport-mkcp = ["weneed-platform-net/transport-mkcp", "weneed-stream-transport/transport-mkcp", "weneed-protocols/transport-mkcp", "weneed-tun-platform?/transport-mkcp"]
 # VLESS over QUIC bidirectional streams with TLS 1.3.
-transport-quic = ["dep:quinn", "weneed-platform-net/transport-quic", "weneed-dns/transport-quic", "weneed-xhttp/transport-quic", "weneed-protocols/transport-quic", "weneed-tun-platform/transport-quic"]
+transport-quic = ["quic", "weneed-platform-net/transport-quic", "weneed-dns/transport-quic", "weneed-stream-transport/transport-quic", "weneed-protocols/transport-quic", "weneed-tun-platform?/transport-quic"]
 # AnyTLS client TCP outbound on the shared raw byte-stream executor.
-transport-anytls = ["dep:weneed-anytls-session", "weneed-platform-net/transport-anytls", "weneed-protocols/transport-anytls", "weneed-tun-platform/transport-anytls"]
+transport-anytls = ["dep:weneed-anytls-session", "weneed-platform-net/transport-anytls", "weneed-protocols/transport-anytls", "weneed-tun-platform?/transport-anytls"]
 # Hysteria 2 (direct & Realm) over shared QUIC/HTTP/3 transport.
-transport-hysteria2 = ["transport-xhttp-h3", "dep:serde_json", "weneed-platform-net/transport-hysteria2", "weneed-protocols/transport-hysteria2", "weneed-tun-platform/transport-hysteria2"]
+transport-hysteria2 = ["quic", "dep:weneed-h3-transport", "dep:serde_json", "weneed-platform-net/transport-hysteria2", "weneed-protocols/transport-hysteria2", "weneed-tun-platform?/transport-hysteria2"]
 # TUIC v5 over shared QUIC transport.
-transport-tuic = ["transport-xhttp-h3", "dep:serde_json", "weneed-platform-net/transport-tuic", "weneed-protocols/transport-tuic", "weneed-tun-platform/transport-tuic"]
+transport-tuic = ["quic", "dep:serde_json", "weneed-platform-net/transport-tuic", "weneed-protocols/transport-tuic", "weneed-tun-platform?/transport-tuic"]
+# Optional non-recursive file event hints. Independent verification always remains enabled.
+native-file-watch = ["dep:notify"]
 # Explicit H1/plain application-bridge experiment; does not enable H3.
-experimental-h1-async = ["weneed-platform-net/experimental-h1-async", "weneed-xhttp/experimental-h1-async", "weneed-protocols/experimental-h1-async"]
+experimental-h1-async = ["weneed-platform-net/experimental-h1-async", "weneed-protocols/experimental-h1-async"]
 # Metadata-only real Vision decode/read observation, explicitly enabled per Core.
 experimental-vision-observation = [
     "weneed-vision-core/experimental-observation",
-    "weneed-xhttp/experimental-vision-observation",
+    "weneed-stream-transport/experimental-vision-observation",
     "weneed-protocols/experimental-vision-observation",
 ]
 # Enables the XHTTP-over-H3 outbound/inbound transport sink. Disabled by default.
@@ -74,9 +91,8 @@ experimental-vision-observation = [
 experimental-h3 = [
     "weneed-config-adapter/experimental-h3",
     "weneed-platform-net/experimental-h3",
-    "weneed-xhttp/experimental-h3",
     "weneed-protocols/experimental-h3",
-    "weneed-tun-platform/experimental-h3",
+    "weneed-tun-platform?/experimental-h3",
     "dep:weneed-h3-transport",
 ]
 
@@ -84,9 +100,9 @@ experimental-h3 = [
 weneed-platform-net = { path = "../weneed-platform-net", features = ["experimental-vless-raw-async"] }
 weneed-tls-certs = { path = "../weneed-tls-certs", features = ["experimental-vless-raw-async"] }
 weneed-dns = { path = "../weneed-dns" }
-weneed-xhttp = { path = "../weneed-xhttp", features = ["experimental-vless-raw-async"] }
+weneed-stream-transport = { path = "../weneed-stream-transport", features = ["experimental-vless-raw-async"] }
 weneed-protocols = { path = "../weneed-protocols", features = ["experimental-vless-raw-async"] }
-weneed-tun-platform = { path = "../weneed-tun-platform", features = ["experimental-vless-raw-async"] }
+weneed-tun-platform = { path = "../weneed-tun-platform", optional = true }
 weneed-api = { path = "../weneed-api" }
 weneed-tun-tcp = { path = "../weneed-tun-tcp" }
 weneed-network-source = { path = "../weneed-network-source" }
@@ -96,6 +112,7 @@ bytes.workspace = true
 h2.workspace = true
 http.workspace = true
 mio = { version = "1.2.5", features = ["net", "os-poll"] }
+notify = { version = "=9.0.0", default-features = false, features = ["macos_kqueue"], optional = true }
 quinn = { path = "../../vendor/quinn/quinn", default-features = false, features = [
     "runtime-tokio",
     "rustls-aws-lc-rs",
@@ -113,6 +130,7 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 webpki-roots.workspace = true
 weneed-config-adapter = { path = "../weneed-config-adapter" }
 weneed-anytls-session = { path = "../weneed-anytls-session", optional = true }
+weneed-quic-transport = { path = "../weneed-quic-transport", optional = true }
 weneed-h3-transport = { path = "../weneed-h3-transport", optional = true, features = [
     "experimental-h3",
 ] }
@@ -130,6 +148,7 @@ zeroize.workspace = true
 weneed-network-source = { path = "../weneed-network-source", features = ["test-support"] }
 weneed-platform-net = { path = "../weneed-platform-net", features = ["test-support"] }
 weneed-tun-tcp = { path = "../weneed-tun-tcp", features = ["test-support"] }
+weneed-stream-transport = { path = "../weneed-stream-transport", features = ["test-support"] }
 weneed-xhttp = { path = "../weneed-xhttp", features = ["test-support"] }
 weneed-protocols = { path = "../weneed-protocols", features = ["test-support"] }
 weneed-tun-platform = { path = "../weneed-tun-platform", features = ["test-support"] }
@@ -159,15 +178,15 @@ required-features = ["transport-ws"]
 [[example]]
 name = "weneed-httpupgrade-udp-probe"
 path = "examples/httpupgrade_udp_probe.rs"
-required-features = ["transport-httpupgrade", "tun-tcp"]
+required-features = ["transport-httpupgrade", "udp-relay"]
 
 [[example]]
 name = "vless_http_udp"
-required-features = ["transport-legacy-http", "tun-tcp", "transport-grpc"]
+required-features = ["transport-legacy-http", "udp-relay", "transport-grpc"]
 
 [[example]]
 name = "mkcp_udp_probe"
-required-features = ["transport-mkcp", "tun-tcp"]
+required-features = ["transport-mkcp", "udp-relay"]
 
 [[bin]]
 name = "weneed-core"

@@ -11,6 +11,13 @@ use tokio::net::TcpStream;
 #[path = "outbound_capability_tests.rs"]
 mod outbound_capability_tests;
 
+#[path = "rule_set_management.rs"]
+mod rule_set_management;
+
+#[cfg(unix)]
+#[path = "unix_api_lifetime.rs"]
+mod unix_api_lifetime;
+
 fn test_pem(label: &str, der: &[u8]) -> String {
     use base64ct::{Base64, Encoding};
     use std::fmt::Write as _;

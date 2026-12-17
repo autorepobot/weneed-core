@@ -19,7 +19,7 @@ use weneed_config_adapter::{
 use weneed_reality_server_flight::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::ntp_sync::{NtpClock, system_now_unix_ms};
+use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
 use crate::shadowsocks_replay::{
     LegacyMultiUserUdpGuard, PingPongBloomFilter, Ss2022SaltReplayCache,
 };

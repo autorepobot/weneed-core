@@ -299,6 +299,15 @@ pub enum CoreRuntimeFailure {
 /// Stable cleanup failure retained without lower free-form diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoreCleanupFailure {
+    RuleSetsPanicked,
+    RuleSetNotifications,
+    RuleSetDetourDrain,
+    CertificatesPanicked,
+    ResourceReloadPanicked,
+    HealthCheckPanicked,
+    NtpSyncPanicked,
+    WorkerShutdownPanicked,
+    ApiShutdownPanicked,
     LocalTimeZonePanicked,
     /// The DNS listener owner returned a fatal I/O or task error.
     DnsListener { kind: io::ErrorKind },
@@ -341,6 +350,7 @@ pub enum CoreCleanupFailure {
     FreeBsdTunShutdownPanicked,
     /// The configured-network owner did not join normally.
     DnsQuicDrain,
+    DnsDetourDrain,
     ConfiguredNetworkOwner {
         failure: ConfiguredNetworkOwnerFailure,
     },

@@ -28,10 +28,10 @@ use crate::raw_server_async_relay::relay_directions;
 use crate::raw_server_async_session::{
     RawAsyncServerEof, is_raw_async_cancellation, prepare_target, select_establishment,
 };
-use crate::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 use crate::reality_server_async_handshake::RealityAuthenticatedAsyncHandoff;
-use crate::encryption_direct::EncryptionDirectControl;
-use crate::vless_encryption_handshake::ServerEncryptionRuntime;
+use weneed_stream_transport::encryption_direct::EncryptionDirectControl;
+use weneed_stream_transport::vless_encryption_handshake::ServerEncryptionRuntime;
 use crate::vless_encryption_server_async_vision::relay_encrypted_vision;
 use crate::vless_encryption_server_async::{
     EncryptedResponseError, EncryptedServerHalves, ServerEncryptionHandshakeError,
@@ -224,7 +224,7 @@ where
     let mut response = Vec::with_capacity(8);
     let established = accepted.send_response_to(&mut response)
         .map_err(|error| RealityApplicationError::ResponseEncode(error.into()))?;
-    let vision_padding = crate::vless::vision_padding_params(established.vision_padding());
+    let vision_padding = weneed_stream_transport::vless::vision_padding_params(established.vision_padding());
     let mut stream = established.into_inner().into_inner()
         .map_err(|_| RealityApplicationError::UnsupportedBody)?;
     select_establishment(stream.write_all(&response), None, &cancellation)
@@ -316,7 +316,7 @@ where
     .await
     .map_err(RealityApplicationError::Accept)?;
     let body_mode = parsed.request.body_mode();
-    let vision_padding = crate::vless::vision_padding_params(parsed.request.vision_padding());
+    let vision_padding = weneed_stream_transport::vless::vision_padding_params(parsed.request.vision_padding());
     let destination = parsed
         .request
         .request()

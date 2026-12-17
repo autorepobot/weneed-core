@@ -56,9 +56,10 @@ pub trait DnsDetourClient: Send + Sync {
         cancel: &'a CancellationToken,
     ) -> DnsDetourDialFuture<'a>;
 
-    /// Late-binds the live runtime outbound-group registry so dynamic policy groups
-    /// (`selector` / `urlTest` / `fallback` / `loadBalance`) track live selection changes.
-    fn set_outbound_groups(&self, _groups: &Arc<dyn Any + Send + Sync>) {}
+    /// Stop and join resources owned by the configured DNS detour.
+    fn shutdown(&self, _deadline: Instant) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(std::future::ready(true))
+    }
 
     /// Monotonic selection generation of an underlying dynamic outbound group (0 for static
     /// leaf detours). DNS TCP/DoT/DoH connection pools key idle connections on this epoch so
@@ -94,11 +95,8 @@ pub trait DnsDetourPreparer: Send + Sync {
         detour_indices: Vec<usize>,
         platform: &PlatformNetwork,
         dns_slot: Option<&Arc<OnceLock<crate::config_driven_dns::ConfiguredDnsResolver>>>,
-        group_registry: Option<&Arc<dyn Any + Send + Sync>>,
-    ) -> Result<HashMap<usize, Arc<dyn DnsDetourClient>>, String> {
-        let _ = (dns_slot, group_registry);
-        self.prepare_dns_detours(config.outbounds(), detour_indices, platform)
-    }
+        groups: &mut weneed_routing_core::DetourGroups,
+    ) -> Result<HashMap<usize, Arc<dyn DnsDetourClient>>, String>;
 }
 
 static DNS_DETOUR_PREPARER: OnceLock<Arc<dyn DnsDetourPreparer>> = OnceLock::new();
@@ -115,7 +113,7 @@ pub fn dns_detour_preparer() -> Option<&'static Arc<dyn DnsDetourPreparer>> {
 }
 
 /// Active UDP detour session for a single classic-UDP DNS query.
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub trait DnsUdpDetourSession: Send {
     fn send<'a>(
         &'a mut self,
@@ -128,7 +126,7 @@ pub trait DnsUdpDetourSession: Send {
 }
 
 /// Boxed future returned by [`DnsUdpDetourOpener::open_udp`].
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub type DnsUdpDetourOpenFuture<'a> = Pin<
     Box<
         dyn Future<
@@ -142,7 +140,7 @@ pub type DnsUdpDetourOpenFuture<'a> = Pin<
 >;
 
 /// Runtime hook opening a UDP detour session when `platform` carries a detour index.
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub trait DnsUdpDetourOpener: Send + Sync {
     fn open_udp<'a>(
         &'a self,
@@ -153,17 +151,17 @@ pub trait DnsUdpDetourOpener: Send + Sync {
     ) -> Option<DnsUdpDetourOpenFuture<'a>>;
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 static DNS_UDP_DETOUR_OPENER: OnceLock<Arc<dyn DnsUdpDetourOpener>> = OnceLock::new();
 
 /// Registers the process-wide UDP DNS detour opener (invoked by `weneed-runtime`).
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub fn register_dns_udp_detour_opener(opener: Arc<dyn DnsUdpDetourOpener>) {
     let _ = DNS_UDP_DETOUR_OPENER.set(opener);
 }
 
 /// Returns the registered UDP DNS detour opener, if installed.
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[must_use]
 pub fn dns_udp_detour_opener() -> Option<&'static Arc<dyn DnsUdpDetourOpener>> {
     DNS_UDP_DETOUR_OPENER.get()

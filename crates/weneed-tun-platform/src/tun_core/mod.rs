@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,7 +29,7 @@ use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, RawUploadReady}
 use crate::tun_dns::TunDns;
 pub use crate::tun_dns::{TunDnsAssociation, TunDnsConfig, TunDnsReport, TunDnsSnapshot};
 pub use crate::tun_udp::{TunUdpConfig, TunUdpEnd, TunUdpRecord, TunUdpReport, TunUdpSnapshot};
-use crate::tun_udp_outbound::TunUdpDispatcher;
+use weneed_protocols::udp_hooks::UdpDispatcher;
 use crate::vless_raw_state::{RawCounters, RawRegistry};
 use crate::{NetworkAuthority, NetworkMonitorStatus, TcpDispatchError, TcpDispatcherReport};
 
@@ -43,21 +43,48 @@ const RECORD_LIMIT: usize = 4096;
 pub struct CoreStop {
     pub authority: NetworkAuthority,
     pub cancellation: CancellationToken,
-    requested: Arc<AtomicBool>,
+    lifecycle: Arc<AtomicU8>,
 }
 
 impl CoreStop {
+    // A stop before publication permanently seals the packet gate. Once
+    // published, the actor retains the device through its normal drain.
+    const PACKETS_READY: u8 = 1;
+    const STOP_REQUESTED: u8 = 2;
+
     #[must_use]
     pub fn new(authority: NetworkAuthority) -> Self {
         Self {
             authority,
             cancellation: CancellationToken::new(),
-            requested: Arc::new(AtomicBool::new(false)),
+            lifecycle: Arc::new(AtomicU8::new(0)),
         }
     }
 
+    /// Publish all device queues together after ownership has been accepted.
+    ///
+    /// # Errors
+    /// Activation cannot race past an earlier stop or repeat a publication.
+    pub fn activate_packets(&self) -> io::Result<()> {
+        self.lifecycle
+            .compare_exchange(0, Self::PACKETS_READY, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|previous| {
+                if previous & Self::STOP_REQUESTED != 0 {
+                    io::Error::new(io::ErrorKind::Interrupted, "TUN stopped before packet activation")
+                } else {
+                    io::Error::new(io::ErrorKind::AlreadyExists, "TUN packets already active")
+                }
+            })
+    }
+
+    fn packets_ready(&self) -> bool {
+        self.lifecycle.load(Ordering::Acquire) & Self::PACKETS_READY != 0
+    }
+
     pub fn request(&self) {
-        if !self.requested.swap(true, Ordering::AcqRel) {
+        let previous = self.lifecycle.fetch_or(Self::STOP_REQUESTED, Ordering::AcqRel);
+        if previous & Self::STOP_REQUESTED == 0 {
             self.authority.stop();
             self.cancellation.cancel();
         }
@@ -77,15 +104,24 @@ impl<I: PacketIo> PacketIo for CorePacketIo<I> {
         self.inner.mtu()
     }
     fn try_recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if !self.stop.packets_ready() {
+            return Ok(None);
+        }
         self.inner.try_recv()
     }
     fn try_send(&mut self, packet: &[u8]) -> io::Result<()> {
+        if !self.stop.packets_ready() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         self.inner.try_send(packet)
     }
     fn supports_send_parts(&self) -> bool {
         self.inner.supports_send_parts()
     }
     fn try_send_parts(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+        if !self.stop.packets_ready() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         self.inner.try_send_parts(parts)
     }
     fn close(&mut self) {
@@ -222,8 +258,8 @@ pub struct TunCoreReport {
     pub grpc: Option<crate::grpc_client::GrpcClientSnapshot>,
     #[cfg(feature = "transport-mkcp")]
     pub mkcp: Option<crate::mkcp::MkcpClientSnapshot>,
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    pub quic: Option<crate::vless_quic::QuicTransportSnapshot>,
+    #[cfg(feature = "quic")]
+    pub quic: Option<weneed_protocols::QuicTransportSnapshot>,
     #[cfg(feature = "transport-anytls")]
     pub anytls_pool: Vec<AnyTlsPoolSnapshot>,
     pub drain_timed_out: bool,
@@ -246,8 +282,7 @@ pub struct TunNativeResources {
 
 
 struct FlowOwner {
-    id: usize,
-    registry: Arc<RawRegistry>,
+    registration: crate::vless_raw_state::SessionRegistration,
     state: Arc<Mutex<TunCoreState>>,
     abort: weneed_tun_tcp::FlowAbort,
     complete: bool,
@@ -257,8 +292,7 @@ impl Drop for FlowOwner {
         if !self.complete {
             self.abort.abort();
         }
-        self.registry.cancel(self.id);
-        self.registry.remove(self.id);
+        self.registration.cancellation().cancel();
         let mut state = self
             .state
             .lock()
@@ -302,13 +336,13 @@ fn joined(result: Result<TunFlowRecord, tokio::task::JoinError>, state: &Mutex<T
 pub struct TunDeviceDispatchOverride {
     pub dispatcher:
         Arc<dyn weneed_protocols::native_socks_transport::NativeTcpDispatcher<Session = RawUploadReady>>,
-    pub udp: Option<Arc<dyn TunUdpDispatcher>>,
+    pub udp: Option<Arc<dyn UdpDispatcher>>,
 }
 
 /// Narrow dispatch bundle consumed by [`run_owner`] and [`run_flow`] without depending on
 /// `weneed-runtime`'s concrete `RawDispatchBundle`.
 pub struct TunOwnerDispatchBundle {
-    pub udp: Option<Arc<dyn TunUdpDispatcher>>,
+    pub udp: Option<Arc<dyn UdpDispatcher>>,
     pub streams: StreamBudget,
     pub dispatcher: Arc<dyn weneed_protocols::native_socks_transport::NativeTcpDispatcher<Session = RawUploadReady>>,
     pub per_device: Box<[Option<TunDeviceDispatchOverride>]>,
@@ -329,7 +363,7 @@ impl TunOwnerDispatchBundle {
     }
 
     #[must_use]
-    pub fn udp_for(&self, device_index: usize) -> Option<&Arc<dyn TunUdpDispatcher>> {
+    pub fn udp_for(&self, device_index: usize) -> Option<&Arc<dyn UdpDispatcher>> {
         self.per_device
             .get(device_index)
             .and_then(Option::as_ref)
@@ -692,7 +726,7 @@ mod tun_send_parts_tests {
             1500
         }
         fn try_recv(&mut self) -> io::Result<Option<Vec<u8>>> {
-            Ok(None)
+            Err(io::ErrorKind::PermissionDenied.into())
         }
         fn try_send(&mut self, _packet: &[u8]) -> io::Result<()> {
             panic!("CorePacketIo must forward try_send_parts instead of calling try_send")
@@ -721,10 +755,36 @@ mod tun_send_parts_tests {
             stop: CoreStop::new(NetworkAuthority::default()),
         };
         assert!(core_io.supports_send_parts());
-        core_io.try_send_parts(&[b"ip-tcp-hdr", b"payload"]).unwrap();
-        let captured = seen.lock().unwrap();
+        assert!(core_io.try_recv().expect("packet input is gated").is_none());
+        assert_eq!(
+            core_io.try_send(&[0]).expect_err("packet output is gated").kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            core_io.try_send_parts(&[b"pending"]).expect_err("vectored output is gated").kind(),
+            io::ErrorKind::WouldBlock
+        );
+        core_io.stop.activate_packets().expect("activate packet I/O");
+        assert_eq!(
+            core_io.try_recv().expect_err("preserve the backend failure").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        core_io.try_send_parts(&[b"ip-tcp-hdr", b"payload"]).expect("publish after activation");
+        let captured = seen.lock().expect("captured packet parts");
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0], vec![b"ip-tcp-hdr".to_vec(), b"payload".to_vec()]);
+    }
+
+    #[test]
+    fn stop_before_activation_keeps_new_device_handles_closed() {
+        let stop = CoreStop::new(NetworkAuthority::default());
+        let sibling = stop.clone();
+        stop.request();
+        assert_eq!(
+            sibling.activate_packets().expect_err("stop wins").kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(!sibling.packets_ready());
     }
 }
 mod pac;

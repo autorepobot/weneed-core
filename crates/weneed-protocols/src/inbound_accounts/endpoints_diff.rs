@@ -16,7 +16,7 @@ use weneed_config_adapter::{
     InboundListenPlan, NativeAccountControl, ProxyAccountError, VlessFlow,
 };
 
-use crate::log_runtime::{format_rfc3339_utc, push_json_str};
+use weneed_platform_net::log_runtime::{format_rfc3339_utc, push_json_str};
 
 use super::types::{
     EndpointPeerDeleteResult, EndpointPeerMutationResult, EndpointSummaryView, InboundAccountError,
@@ -264,6 +264,34 @@ impl InboundAccountManager {
             let _ = id;
             Err(InboundAccountError::EndpointNotFound(tag.into()))
         }
+    }
+
+    /// A changed account table may be replaced without discarding live changes
+    /// only when the candidate contains the complete effective account state.
+    #[must_use]
+    pub fn same_effective_accounts(&self, candidate: &Self) -> bool {
+        if self.inbounds.len() != candidate.inbounds.len() {
+            return false;
+        }
+        for (tag, current) in &self.inbounds {
+            let Some(next) = candidate.inbounds.get(tag) else { return false };
+            if std::mem::discriminant(current) != std::mem::discriminant(next) {
+                return false;
+            }
+            if let (ManagedInbound::Proxy { protocol: left, .. }, ManagedInbound::Proxy { protocol: right, .. }) = (current, next)
+                && left != right
+            {
+                return false;
+            }
+        }
+        #[cfg(feature = "experimental-vless-raw-async")]
+        if self.endpoints.len() != candidate.endpoints.len() || self.endpoints.keys().any(|tag| {
+            self.inbounds.contains_key(format!("endpoint:{tag}").as_str()) ||
+                !candidate.endpoints.contains_key(tag)
+        }) {
+            return false;
+        }
+        self.snapshot_all_redacted() == candidate.snapshot_all_redacted()
     }
 
     #[allow(

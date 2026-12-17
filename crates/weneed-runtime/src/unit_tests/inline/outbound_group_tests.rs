@@ -1318,7 +1318,7 @@ fn network_change_event_wakes_active_health_checks_after_debounce_and_skips_idle
         );
 
         parent_cancel.cancel();
-        mgr.finish();
+        mgr.finish().expect("join health check worker");
         server.abort();
     });
 }
@@ -1781,6 +1781,43 @@ fn health_check_skips_interim_1xx_and_rejects_default_1xx() {
 }
 
 #[test]
+fn account_origin_never_falls_back_to_destination_hashing() {
+    use weneed_config_adapter::{
+        NativeLoadBalanceHashKey as HashKey, NativeLoadBalanceStrategy as Strategy,
+        NativePublicSuffixScope::All,
+    };
+    use weneed_routing_core::{AccountProtocol, InboundUser};
+
+    let dst = Destination::new(
+        Network::Tcp,
+        Host::Domain(DomainName::new("demo.example").expect("test host")),
+        443,
+    );
+    for protocol in [
+        AccountProtocol::Hysteria2,
+        AccountProtocol::Shadowsocks,
+        AccountProtocol::Wireguard,
+        AccountProtocol::Trojan,
+        AccountProtocol::AnyTls,
+    ] {
+        let ingress = IngressContext {
+            user: Some(InboundUser::Account {
+                protocol,
+                account_id: "opaque-id",
+                name: "",
+            }),
+            ..IngressContext::default()
+        };
+        assert_eq!(
+            selection_and_psl::compute_hash_key(
+                HashKey::InboundUser, Strategy::ConsistentHashing, All, &dst, &ingress
+            ),
+            "opaque-id"
+        );
+    }
+}
+
+#[test]
 fn load_balance_inbound_user_hashes_hysteria2_account_id() {
     use weneed_config_adapter::{
         NativeLoadBalanceHashKey as HashKey, NativeLoadBalanceStrategy as Strategy,
@@ -1800,7 +1837,8 @@ fn load_balance_inbound_user_hashes_hysteria2_account_id() {
     );
     let hy2_alice = IngressContext {
         source: Some("10.0.0.1:40000".parse().unwrap()),
-        user: Some(InboundUser::Hysteria2 {
+        user: Some(InboundUser::Account {
+            protocol: weneed_routing_core::AccountProtocol::Hysteria2,
             account_id: "hy2-alice-id",
             name: "alice",
         }),
@@ -1808,7 +1846,8 @@ fn load_balance_inbound_user_hashes_hysteria2_account_id() {
     };
     let hy2_bob = IngressContext {
         source: Some("10.0.0.1:40000".parse().unwrap()),
-        user: Some(InboundUser::Hysteria2 {
+        user: Some(InboundUser::Account {
+            protocol: weneed_routing_core::AccountProtocol::Hysteria2,
             account_id: "hy2-bob-id",
             name: "bob",
         }),

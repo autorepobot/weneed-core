@@ -9,13 +9,14 @@
 //! immune to caller cancellation, active-only `Heartbeat(0x04)`, `HoppingUdpSocket`
 //! (ports/IPs and local source-port rotation), and all 4 UDP modes (`native`, `quic`,
 //! `sing-UoTv2`, `sing-UoTv1`).
-#[cfg(feature = "tun-tcp")]
-use crate::dial_detour::PlatformNetworkDetourExt as _;
+#[cfg(feature = "udp-relay")]
+use crate::dial_detour_hooks::PlatformNetworkDetourExt as _;
 
+#[cfg(feature = "udp-relay")]
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::sync::atomic::AtomicU16;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,57 +25,62 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use rustls::ClientConfig;
 use rustls::pki_types::CertificateDer;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
+#[cfg(feature = "udp-relay")]
+use tokio::sync::mpsc;
 use weneed_config_adapter::{
     AddressPlan, DirectDialSources, GeneralQuicLimits, NativeQuicCongestion,
     NativeQuicGeneralPlan, NativeTuicOutboundPlan,
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::Destination;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_config_adapter::TuicUdpEncoding;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::Network;
 
 use super::protocol::{
-    CLOSE_ERR_CODE_OK, CMD_HEARTBEAT, CMD_PACKET, InboundDatagram, TUIC_VERSION, TuicAddress,
-    UdpFragments, decode_datagram, derive_ekm_token, encode_authenticate, encode_connect,
-    encode_heartbeat, read_packet_uni_after_cmd,
+    CLOSE_ERR_CODE_OK, TuicAddress, derive_ekm_token, encode_authenticate, encode_connect,
+    encode_heartbeat,
 };
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::protocol::{
-    DEFAULT_MAX_DATAGRAM_FRAME_SIZE, encode_dissociate, encode_packet_datagrams, encode_packet_uni,
+    CMD_PACKET, DEFAULT_MAX_DATAGRAM_FRAME_SIZE, InboundDatagram, TUIC_VERSION, UdpFragments,
+    decode_datagram, encode_dissociate, encode_packet_datagrams, encode_packet_uni,
+    read_packet_uni_after_cmd,
 };
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::uot::{
     QuicBiIo, UOT_V1_MAGIC_DOMAIN, UOT_V2_MAGIC_DOMAIN, encode_addr_parser_dest,
     encode_socks5_addr,
 };
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::anytls_uot::{TokioUotIo, UotLengthReader, UotMultiReader};
-use crate::ech_client::PreparedClientEch;
-use crate::live_reload::{GenerationClientSessionStore, LiveClientCertResolver};
+use weneed_tls_certs::ech_client::PreparedClientEch;
+use weneed_tls_certs::live_reload::{GenerationClientSessionStore, LiveClientCertResolver};
 use crate::native_socks_transport::{
     CaptureNativeWrite, NativeSocksRead, NativeSocksWrite,
     NativeStreamingWrite, StreamingRelayReport,
 };
-use crate::ntp_sync::{NtpClock, system_now_unix_ms};
-use crate::platform_network::PreparedUdpSocket;
-use crate::quic_shared::{
+use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
+use weneed_platform_net::platform_network::PreparedUdpSocket;
+use weneed_quic_transport::{
     HopDialFn, HoppingUdpSocket, QuicMemoryBudget, QuicTransportSpec,
     QuicWindowDefaults, build_transport_windows, congestion_factory, sample_hop_destination,
 };
-use crate::raw_tls_config::{cert_not_after_unix_secs, load_client_identity};
-use crate::rule_set_fetcher::{
+use weneed_tls_certs::raw_tls_config::{cert_not_after_unix_secs, load_client_identity};
+use crate::tls_bridge::{
     RemoteTlsClientOptions, build_remote_ech_outer_verifier, build_remote_tls_client_config,
 };
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::{TunUdpConnection, TunUdpError};
-use crate::vless_quic::pool::{STOP_BUDGET, SessionIo, SessionPool, SessionResources};
-use crate::vless_quic::{QuicTransportSnapshot, SessionTasks};
+#[cfg(feature = "udp-relay")]
+use crate::udp_hooks::{UdpConnection, UdpDispatchError};
+use weneed_quic_transport::runtime::{
+    STOP_BUDGET, SessionIo, SessionPool, SessionResources, SocketTracker, Tasks as SessionTasks,
+};
+use crate::QuicTransportSnapshot;
 use crate::vless_raw_io::VlessRawUploadEnd;
 use crate::vless_raw_native::VlessRawPrepareError;
 use crate::vless_raw_state::{
@@ -101,7 +107,7 @@ struct TuicEstablishedCandidate {
     initial_lease: crate::PathLease,
     hopping_guard: Option<Arc<HoppingUdpSocket>>,
     drivers: Arc<SessionTasks>,
-    memory_guard: crate::quic_shared::QuicMemoryGuard,
+    memory_guard: weneed_quic_transport::QuicMemoryGuard,
 }
 
 struct TuicRaceAttemptError {
@@ -127,7 +133,7 @@ impl TuicDirectDialContext<'_> {
     fn attempt_hs_deadline(&self) -> Instant {
         self.hs_timeout
             .map_or(self.deadline, |dur| {
-                crate::deadline::constrain_deadline(self.deadline, Instant::now(), dur)
+                weneed_stream_transport::deadline::constrain_deadline(self.deadline, Instant::now(), dur)
             })
     }
 }
@@ -141,63 +147,20 @@ struct TuicHandshakeCtx<'a> {
     cancel: &'a CancellationToken,
 }
 
-/// Global registry tracking active `TUIC` client outbound instances for orderly shutdown.
-#[derive(Clone, Default)]
-pub struct TuicRegistry {
-    clients: Vec<(usize, TuicOutboundEndpoint)>,
-}
-
-impl TuicRegistry {
-    pub fn bind_owner(&self, owner: &tokio::sync::watch::Receiver<Option<tokio::runtime::Handle>>) {
-        for (_, ep) in &self.clients {
-            ep.inner.pool.bind_owner(owner.clone());
-        }
-    }
-
-    pub fn register(&mut self, outbound_index: usize, endpoint: TuicOutboundEndpoint) {
-        self.clients.push((outbound_index, endpoint));
-    }
-
-    pub async fn shutdown(&self) {
-        self.shutdown_with_budget(STOP_BUDGET).await;
-    }
-
-    pub async fn shutdown_with_budget(&self, budget: Duration) {
-        let deadline = Instant::now() + budget.min(STOP_BUDGET);
-        // Signal every endpoint before waiting for any of them.
-        for (_, ep) in &self.clients {
-            ep.inner.pool.request_stop(deadline);
-        }
-        for (_, ep) in &self.clients {
-            ep.inner.pool.shutdown(deadline).await;
-        }
-    }
-
-    pub fn include_shutdown_stats(&self, snapshot: &mut Option<QuicTransportSnapshot>) {
-        for (_, ep) in &self.clients {
-            snapshot
-                .get_or_insert_default()
-                .include_pool(ep.inner.pool.snapshot());
-        }
-    }
-}
-
 pub struct ActiveOpGuard {
-    session: Arc<PooledSession>,
+    flow: weneed_quic_transport::runtime::StreamLease<PooledSession>,
 }
 
 impl ActiveOpGuard {
-    fn acquire(session: &Arc<PooledSession>) -> Arc<Self> {
-        session.active_ops.fetch_add(1, Ordering::AcqRel);
-        Arc::new(Self {
-            session: Arc::clone(session),
-        })
+    fn acquire(flow: weneed_quic_transport::runtime::StreamLease<PooledSession>) -> Arc<Self> {
+        flow.session().active_ops.fetch_add(1, Ordering::AcqRel);
+        Arc::new(Self { flow })
     }
 }
 
 impl Drop for ActiveOpGuard {
     fn drop(&mut self) {
-        self.session.active_ops.fetch_sub(1, Ordering::AcqRel);
+        self.flow.session().active_ops.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -273,17 +236,94 @@ impl CommandWriter {
     }
 }
 
+#[cfg(feature = "udp-relay")]
 type TuicUdpSessionMap = Arc<Mutex<HashMap<u16, mpsc::Sender<(TuicAddress, Vec<u8>)>>>>;
+
+#[cfg(feature = "udp-relay")]
+fn start_packet_receivers(
+    conn: &quinn::Connection,
+    owner: &Arc<SessionTasks>,
+) -> TuicUdpSessionMap {
+    let defrag = Arc::new(Mutex::new(UdpFragments::default()));
+    let sessions: TuicUdpSessionMap = Arc::new(Mutex::new(HashMap::new()));
+    let dg_conn = conn.clone();
+    let dg_defrag = Arc::clone(&defrag);
+    let dg_map = Arc::clone(&sessions);
+    owner.spawn(async move {
+        while let Ok(raw) = dg_conn.read_datagram().await {
+            if let Ok(InboundDatagram::Packet(header, payload)) = decode_datagram(&raw) {
+                deliver_packet(&dg_defrag, &dg_map, header, payload);
+            }
+        }
+    });
+
+    let uni_conn = conn.clone();
+    let uni_map = Arc::clone(&sessions);
+    let children = Arc::downgrade(owner);
+    owner.spawn(async move {
+        while let Ok(mut recv) = uni_conn.accept_uni().await {
+            let Some(tasks) = children.upgrade() else {
+                break;
+            };
+            let fragments = Arc::clone(&defrag);
+            let sessions = Arc::clone(&uni_map);
+            tasks.spawn(async move {
+                let packet = async {
+                    let mut hdr = [0u8; 2];
+                    recv.read_exact(&mut hdr).await.ok()?;
+                    if hdr != [TUIC_VERSION, CMD_PACKET] {
+                        return None;
+                    }
+                    read_packet_uni_after_cmd(&mut recv).await.ok()
+                };
+                if let Ok(Some((header, payload))) =
+                    tokio::time::timeout(Duration::from_secs(3), packet).await
+                {
+                    deliver_packet(&fragments, &sessions, header, payload);
+                }
+            });
+        }
+    });
+    sessions
+}
+
+#[cfg(feature = "udp-relay")]
+fn deliver_packet(
+    fragments: &Mutex<UdpFragments>,
+    sessions: &TuicUdpSessionMap,
+    header: super::protocol::PacketHeader,
+    payload: Bytes,
+) {
+    let packet = fragments
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(header, payload);
+    let Some((id, address, data)) = packet else {
+        return;
+    };
+    let sender = sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&id)
+        .cloned();
+    if let Some(sender) = sender {
+        // One slow or closed association must not block unrelated datagrams.
+        match sender.try_send((address, data.to_vec())) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+}
 
 pub struct PooledSession {
     conn: quinn::Connection,
     released: CancellationToken,
+    #[cfg(feature = "udp-relay")]
     cmd_writer: CommandWriter,
-    defrag: Arc<Mutex<UdpFragments>>,
+    #[cfg(feature = "udp-relay")]
     udp_sessions: TuicUdpSessionMap,
     active_ops: Arc<AtomicU32>,
     next_assoc_id: AtomicU32,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     next_packet_id: AtomicU16,
     tls_auth_gen: Option<(Arc<AtomicU64>, u64)>,
     cert_not_after_unix_secs: Arc<AtomicI64>,
@@ -313,7 +353,7 @@ impl PooledSession {
             && (!for_udp_native_or_quic || !self.assoc_exhausted())
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     fn alloc_assoc_id(&self) -> Option<u16> {
         let mut cur = self.next_assoc_id.load(Ordering::Acquire);
         loop {
@@ -525,11 +565,11 @@ mod tuic_ntp_clock_tests {
         std::fs::write(&cert_path, &c1).unwrap();
         std::fs::write(&key_path, &k1).unwrap();
 
-        let reg = crate::live_reload::LiveReloadRegistry::new(
+        let reg = weneed_tls_certs::live_reload::LiveReloadRegistry::new(
             &weneed_config_adapter::NativeTrustPlan::default(),
         )
         .unwrap();
-        let _reg_guard = crate::live_reload::enter_prepare_scope(&reg);
+        let _reg_guard = weneed_tls_certs::live_reload::enter_prepare_scope(&reg);
 
         let cfg = parse_native_config_json(
             &serde_json::json!({
@@ -672,7 +712,7 @@ impl TuicOutboundEndpoint {
             None
         };
 
-        let registry = crate::live_reload::current_registry();
+        let registry = weneed_tls_certs::live_reload::current_registry();
         let tls_auth_gen = registry.as_ref().map(|reg| reg.tls_auth_gen_handle());
         let ntp_clock = registry.as_ref().map(|reg| reg.ntp_clock());
         let chrome_parrot =
@@ -755,7 +795,7 @@ impl TuicOutboundEndpoint {
                 base_tls_config,
                 ech,
                 general_quic,
-                memory_budget: crate::connection_budget::current_resource_budgets().map_or_else(
+                memory_budget: weneed_platform_net::connection_budget::current_resource_budgets().map_or_else(
                     || QuicMemoryBudget::new(quic_limits.max_memory_bytes),
                     |budgets| Arc::clone(&budgets.quic_memory),
                 ),
@@ -768,6 +808,19 @@ impl TuicOutboundEndpoint {
                 ntp_clock: Mutex::new(ntp_clock),
                 pool: SessionPool::new(),
             }),
+        })
+    }
+
+    /// Bind this session pool to the single generation that prepares it.
+    ///
+    /// # Errors
+    /// Rejects a second owner or an endpoint already stopping.
+    pub fn register_pool(
+        &self,
+        owners: &mut weneed_quic_transport::runtime::SessionOwners,
+    ) -> Result<(), VlessRawPrepareError> {
+        owners.register(&self.inner.pool).map_err(|_| {
+            VlessRawPrepareError::Configuration("QUIC session pool already owned or stopped")
         })
     }
 
@@ -889,7 +942,7 @@ impl TuicOutboundEndpoint {
         driver_tasks: Arc<SessionTasks>,
         resources: Arc<SessionResources>,
     ) -> Result<(Arc<PooledSession>, SessionIo), VlessRawFailure> {
-        if self.inner.pool.stop.is_cancelled() || cancel.is_cancelled() {
+        if self.inner.pool.stop_signal().is_cancelled() || cancel.is_cancelled() {
             return Err(failure(Phase::Connect, Kind::Cancelled));
         }
 
@@ -925,7 +978,7 @@ impl TuicOutboundEndpoint {
             || self.inner.base_tls_config.client_hello_profile()
                 == Some(rustls::client::ClientHelloProfile::Chrome133);
         transport.chrome_parrot(chrome_parrot);
-        let cost = crate::vless_quic::configure_datagram_budget(
+        let cost = weneed_quic_transport::runtime::configure_datagram_budget(
             &mut transport, windows, self.inner.plan.datagram_queues(),
         );
         let transport = Arc::new(transport);
@@ -969,7 +1022,7 @@ impl TuicOutboundEndpoint {
         let (endpoint, conn, zero_rtt_accepted, initial_lease, winning_drivers) =
             self.establish_direct_quic(&direct_ctx, cancel).await?;
 
-        let cmd_writer = CommandWriter::new(conn.clone(), &resources.aux);
+        let cmd_writer = CommandWriter::new(conn.clone(), resources.auxiliary());
         let initial_client_not_after = self.current_client_cert_not_after();
         let cert_not_after = Arc::new(AtomicI64::new(initial_client_not_after.unwrap_or(i64::MAX)));
         let endpoint_not_after = Arc::clone(&self.inner.earliest_peer_not_after);
@@ -978,7 +1031,7 @@ impl TuicOutboundEndpoint {
         let uuid = self.inner.plan.uuid();
         let password_bytes = self.inner.plan.password().as_bytes().to_vec();
 
-        let aux_tasks = &resources.aux;
+        let aux_tasks = resources.auxiliary();
 
         if let Some(zrtt) = zero_rtt_accepted {
             let cw = cmd_writer.clone();
@@ -1014,69 +1067,13 @@ impl TuicOutboundEndpoint {
             cmd_writer.spawn_send(frame.to_vec());
         }
 
-        let defrag = Arc::new(Mutex::new(UdpFragments::default()));
-        let udp_sessions: TuicUdpSessionMap = Arc::new(Mutex::new(HashMap::new()));
         let active_ops = Arc::new(AtomicU32::new(0));
-
-        let dg_conn = conn.clone();
-        let dg_defrag = Arc::clone(&defrag);
-        let dg_map = Arc::clone(&udp_sessions);
-        aux_tasks.spawn(async move {
-            while let Ok(raw) = dg_conn.read_datagram().await {
-                if let Ok(InboundDatagram::Packet(header, payload)) = decode_datagram(&raw) {
-                    let assembled = dg_defrag
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(header, payload);
-                    if let Some((assoc_id, addr, data)) = assembled
-                        && let Some(tx) = dg_map
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .get(&assoc_id)
-                            .cloned()
-                    {
-                        let _ = tx.try_send((addr, data.to_vec()));
-                    }
-                }
-            }
-        });
-
-        let uni_conn = conn.clone();
-        let uni_defrag = Arc::clone(&defrag);
-        let uni_map = Arc::clone(&udp_sessions);
-        let children = Arc::downgrade(aux_tasks);
-        aux_tasks.spawn(async move {
-            while let Ok(mut recv) = uni_conn.accept_uni().await {
-                let Some(uni_subtasks) = children.upgrade() else {
-                    break;
-                };
-                let d_ref = Arc::clone(&uni_defrag);
-                let m_ref = Arc::clone(&uni_map);
-                uni_subtasks.spawn(async move {
-                    let mut hdr = [0u8; 2];
-                    if tokio::time::timeout(Duration::from_secs(3), recv.read_exact(&mut hdr))
-                        .await
-                        .is_ok_and(|r| r.is_ok())
-                        && hdr == [TUIC_VERSION, CMD_PACKET]
-                        && let Ok((pkt_hdr, payload)) = read_packet_uni_after_cmd(&mut recv).await
-                    {
-                        let assembled = d_ref
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(pkt_hdr, payload);
-                        if let Some((assoc_id, addr, data)) = assembled
-                            && let Some(tx) = m_ref
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .get(&assoc_id)
-                                .cloned()
-                        {
-                            let _ = tx.try_send((addr, data.to_vec()));
-                        }
-                    }
-                });
-            }
-        });
+        #[cfg(feature = "udp-relay")]
+        let udp_sessions = if self.supports_udp() {
+            start_packet_receivers(&conn, aux_tasks)
+        } else {
+            TuicUdpSessionMap::default()
+        };
 
         let hb_conn = conn.clone();
         let hb_ops = Arc::clone(&active_ops);
@@ -1087,7 +1084,6 @@ impl TuicOutboundEndpoint {
                 let mut ticker = tokio::time::interval(interval_dur);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;
-                let _ = CMD_HEARTBEAT;
                 loop {
                     ticker.tick().await;
                     if hb_conn.close_reason().is_some() {
@@ -1128,12 +1124,13 @@ impl TuicOutboundEndpoint {
         let session = Arc::new(PooledSession {
             conn,
             released,
+            #[cfg(feature = "udp-relay")]
             cmd_writer,
-            defrag,
+            #[cfg(feature = "udp-relay")]
             udp_sessions,
             active_ops,
             next_assoc_id: AtomicU32::new(0),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             next_packet_id: AtomicU16::new(1),
             tls_auth_gen: auth_gen_snapshot,
             cert_not_after_unix_secs: cert_not_after,
@@ -1150,10 +1147,10 @@ impl TuicOutboundEndpoint {
         &self,
         seed_remote: SocketAddr,
         #[cfg_attr(
-            not(feature = "tun-tcp"),
+            not(feature = "udp-relay"),
             allow(
                 unused_variables,
-                reason = "detour domain is only forwarded when tun-tcp detour dialing is enabled"
+                reason = "detour domain is only forwarded when UDP detour dialing is enabled"
             )
         )]
         detour_domain: Option<&weneed_routing_core::DomainName>,
@@ -1205,10 +1202,10 @@ impl TuicOutboundEndpoint {
         &self,
         initial_remote: SocketAddr,
         #[cfg_attr(
-            not(feature = "tun-tcp"),
+            not(feature = "udp-relay"),
             allow(
                 unused_variables,
-                reason = "detour domain is only forwarded when tun-tcp detour dialing is enabled"
+                reason = "detour domain is only forwarded when UDP detour dialing is enabled"
             )
         )]
         detour_domain: Option<&weneed_routing_core::DomainName>,
@@ -1217,9 +1214,9 @@ impl TuicOutboundEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         scope: Option<crate::ResolverScope>,
-        socket_tracker: &crate::vless_quic::SocketTracker,
+        socket_tracker: &SocketTracker,
     ) -> Result<(Arc<dyn quinn::AsyncUdpSocket>, crate::PathLease), VlessRawFailure> {
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         if let Some(detour) = self.inner.platform.detour_dialer() {
             let (detour_sock, lease) = if let Some(domain) = detour_domain {
                 let target = weneed_routing_core::Destination::new(
@@ -1249,7 +1246,7 @@ impl TuicOutboundEndpoint {
         let mut prepared_sock = self.prepare_udp_socket(initial_remote, deadline, cancel, scope)?;
         tokio::select! {
             biased;
-            () = self.inner.pool.stop.cancelled() => {
+            () = self.inner.pool.stop_signal().cancelled() => {
                 return Err(failure(Phase::Connect, Kind::Cancelled));
             }
             () = cancel.cancelled() => {
@@ -1259,7 +1256,7 @@ impl TuicOutboundEndpoint {
                 res.map_err(platform_error)?;
             }
         }
-        crate::vless_quic::wrap_tuic_udp_socket_tracked(
+        crate::quic_socket::wrap_session_udp_socket(
             prepared_sock,
             authority.clone(),
             sock_quic,
@@ -1275,7 +1272,7 @@ impl TuicOutboundEndpoint {
         detour_domain: Option<&weneed_routing_core::DomainName>,
         sock_quic: NativeQuicGeneralPlan,
         authority: &crate::NetworkAuthority,
-        socket_tracker: crate::vless_quic::SocketTracker,
+        socket_tracker: SocketTracker,
     ) -> (
         Arc<dyn quinn::AsyncUdpSocket>,
         Option<Arc<HoppingUdpSocket>>,
@@ -1322,16 +1319,16 @@ impl TuicOutboundEndpoint {
         &self,
         next_dest: SocketAddr,
         #[cfg_attr(
-            not(feature = "tun-tcp"),
+            not(feature = "udp-relay"),
             allow(
                 unused_variables,
-                reason = "detour domain is only forwarded when tun-tcp detour dialing is enabled"
+                reason = "detour domain is only forwarded when UDP detour dialing is enabled"
             )
         )]
         hop_domain: Option<&weneed_routing_core::DomainName>,
         sock_quic: NativeQuicGeneralPlan,
         auth_d: crate::NetworkAuthority,
-        hop_tracker: &crate::vless_quic::SocketTracker,
+        hop_tracker: &SocketTracker,
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
         let hop_deadline = Instant::now()
             + self
@@ -1339,8 +1336,8 @@ impl TuicOutboundEndpoint {
                 .platform
                 .connect_timeout()
                 .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT);
-        let cancel_token = self.inner.pool.stop.clone();
-        #[cfg(feature = "tun-tcp")]
+        let cancel_token = self.inner.pool.stop_signal().clone();
+        #[cfg(feature = "udp-relay")]
         if let Some(detour) = self.inner.platform.detour_dialer() {
             let (wrapped, _hop_lease) = if let Some(domain) = hop_domain {
                 let target = weneed_routing_core::Destination::new(
@@ -1371,7 +1368,7 @@ impl TuicOutboundEndpoint {
         prep.emit_initial_udp_noise()
             .await
             .map_err(|_| io::Error::other("hopping UDP noise emit failed"))?;
-        let (wrapped, _hop_lease) = crate::vless_quic::wrap_tuic_udp_socket_tracked(
+        let (wrapped, _hop_lease) = crate::quic_socket::wrap_session_udp_socket(
             prep,
             auth_d,
             sock_quic,
@@ -1401,7 +1398,7 @@ impl TuicOutboundEndpoint {
         };
         let conn = tokio::select! {
             biased;
-            () = self.inner.pool.stop.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
+            () = self.inner.pool.stop_signal().cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
             () = ctx.cancel.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
             () = ctx.path.cancelled() => return Err(failure(Phase::Connect, Kind::Cancelled)),
             res = tokio::time::timeout_at(ctx.hs_deadline.into(), connecting_1rtt) => match res {
@@ -1437,7 +1434,7 @@ impl TuicOutboundEndpoint {
         let ech_attempt = match &self.inner.ech {
             Some(ech) => Some(tokio::select! {
                 biased;
-                () = self.inner.pool.stop.cancelled() => {
+                () = self.inner.pool.stop_signal().cancelled() => {
                     return Err(failure(Phase::Connect, Kind::Cancelled));
                 }
                 () = cancel.cancelled() => {
@@ -1473,7 +1470,7 @@ impl TuicOutboundEndpoint {
                 Ok(pair)
             }
             Err(err) => {
-                if !self.inner.pool.stop.is_cancelled()
+                if !self.inner.pool.stop_signal().is_cancelled()
                     && !cancel.is_cancelled()
                     && Instant::now() < hs_deadline
                     && let (Some(ech_ref), Some(attempt1)) =
@@ -1528,7 +1525,7 @@ impl TuicOutboundEndpoint {
         endpoint: Option<quinn::Endpoint>,
         hopping_guard: Option<Arc<HoppingUdpSocket>>,
         drivers: &Arc<SessionTasks>,
-        memory_guard: crate::quic_shared::QuicMemoryGuard,
+        memory_guard: weneed_quic_transport::QuicMemoryGuard,
     ) {
         if let Some(hopper) = hopping_guard {
             hopper.mark_closed();
@@ -1625,7 +1622,7 @@ impl TuicOutboundEndpoint {
                 )
                 .await?;
             if let Some(hopper) = hopping_guard
-                && ctx.resources.hopper.set(hopper).is_err()
+                && ctx.resources.install_hopper(hopper).is_err()
             {
                 return Err(failure(Phase::Connect, Kind::Internal));
             }
@@ -1663,7 +1660,7 @@ impl TuicOutboundEndpoint {
             policy,
             ctx.deadline,
             cancel,
-            &self.inner.pool.stop,
+            self.inner.pool.stop_signal(),
             |cand_remote, attempt_cancel, is_staggered| async move {
                 let memory_guard = if is_staggered {
                     let Some(guard) = self.inner.memory_budget.try_reserve(ctx.cost) else {
@@ -1679,7 +1676,7 @@ impl TuicOutboundEndpoint {
                 } else {
                     let handoff = tokio::select! {
                         biased;
-                        () = self.inner.pool.stop.cancelled() => {
+                        () = self.inner.pool.stop_signal().cancelled() => {
                             Err(failure(Phase::Connect, Kind::Cancelled))
                         }
                         () = attempt_cancel.cancelled() => {
@@ -1687,7 +1684,7 @@ impl TuicOutboundEndpoint {
                         }
                         res = ctx
                             .resources
-                            .claim_window_handoff(&self.inner.memory_budget, ctx.cost) => res,
+                            .claim_window_handoff(&self.inner.memory_budget, ctx.cost) => res.map_err(VlessRawFailure::from),
                     };
                     if let Err(err) = handoff {
                         return Err(TuicRaceAttemptError {
@@ -1799,7 +1796,7 @@ impl TuicOutboundEndpoint {
                     Ok((conn, zero_rtt_accepted))
                         if !attempt_cancel.is_cancelled()
                             && !cancel.is_cancelled()
-                            && !self.inner.pool.stop.is_cancelled() =>
+                            && !self.inner.pool.stop_signal().is_cancelled() =>
                     {
                         Ok(TuicEstablishedCandidate {
                             endpoint,
@@ -1866,7 +1863,7 @@ impl TuicOutboundEndpoint {
                     .install_window(&self.inner.memory_budget, ctx.cost, winner.memory_guard)?;
                 if let Some(hopper) = winner.hopping_guard {
                     ctx.resources.unregister_race_hopper(&hopper);
-                    if ctx.resources.hopper.set(hopper).is_err() {
+                    if ctx.resources.install_hopper(hopper).is_err() {
                         return Err(failure(Phase::Connect, Kind::Internal));
                     }
                 }
@@ -1924,7 +1921,7 @@ impl TuicOutboundEndpoint {
                     .map_err(|_| failure(Phase::Connect, Kind::Internal))?;
                 let raw_addrs: Vec<SocketAddr> = tokio::select! {
                     biased;
-                    () = self.inner.pool.stop.cancelled() => {
+                    () = self.inner.pool.stop_signal().cancelled() => {
                         return Err(failure(Phase::Connect, Kind::Cancelled));
                     }
                     () = cancel.cancelled() => {
@@ -2037,7 +2034,7 @@ impl TuicOutboundEndpoint {
                 .await
                 .map_err(|e| VlessRawFailure::io(Phase::Connect, &io::Error::other(e.to_string())))?;
 
-            let op_guard = ActiveOpGuard::acquire(&session);
+            let op_guard = ActiveOpGuard::acquire(self.inner.pool.retain_stream(Arc::clone(&session)));
             let sid = send.id().index();
             Ok(TuicUploadReady {
                 reader: TuicClientReader {
@@ -2062,27 +2059,27 @@ impl TuicOutboundEndpoint {
         .map_err(|err| crate::vless_raw_state::record_protocol_failure(&err_facts, err, "tuic"))
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     /// Opens a TUIC UDP connection targeting `target`.
     ///
     /// # Errors
-    /// Returns [`TunUdpError`] if UDP relay is disabled or setting up the association fails.
+    /// Returns [`UdpDispatchError`] if UDP relay is disabled or setting up the association fails.
     pub async fn open_udp(
         &self,
         target: &Destination,
         deadline: Instant,
         cancel: &CancellationToken,
         scope: Option<crate::ResolverScope>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
+    ) -> Result<UdpConnection, UdpDispatchError> {
         self.open_udp_with_mode(target, false, deadline, cancel, scope)
             .await
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     /// Opens a TUIC UDP connection with optional multi-target Full-Cone mode.
     ///
     /// # Errors
-    /// Returns [`TunUdpError`] if UDP relay is unsupported or opening the TUIC/UoT association fails.
+    /// Returns [`UdpDispatchError`] if UDP relay is unsupported or opening the TUIC/UoT association fails.
     #[allow(
         clippy::too_many_lines,
         reason = "handles Native/Quic association setup and SingUotV1/V2 bidirectional framing setup"
@@ -2094,18 +2091,20 @@ impl TuicOutboundEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         scope: Option<crate::ResolverScope>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
+    ) -> Result<UdpConnection, UdpDispatchError> {
         if !self.inner.plan.udp_relay() {
-            return Err(TunUdpError::Unsupported);
+            return Err(UdpDispatchError::Unsupported);
         }
         let mode = self.inner.plan.udp_encoding();
         let target_dest = Destination::new(Network::Udp, target.host().clone(), target.port());
         match mode {
             TuicUdpEncoding::Native | TuicUdpEncoding::Quic => {
+                let target_addr =
+                    TuicAddress::from_destination(&target_dest).map_err(|_| UdpDispatchError::Wire)?;
                 let session = self
                     .get_or_connect(true, deadline, cancel, scope)
                     .await
-                    .map_err(TunUdpError::from_carrier_failure)?;
+                    .map_err(UdpDispatchError::from_carrier_failure)?;
                 let (session, assoc_id) = if let Some(id) = session.alloc_assoc_id() {
                     (session, id)
                 } else {
@@ -2113,12 +2112,12 @@ impl TuicOutboundEndpoint {
                     let fresh = self
                         .get_or_connect(true, deadline, cancel, scope)
                         .await
-                        .map_err(TunUdpError::from_carrier_failure)?;
-                    let aid = fresh.alloc_assoc_id().ok_or(TunUdpError::Wire)?;
+                        .map_err(UdpDispatchError::from_carrier_failure)?;
+                    let aid = fresh.alloc_assoc_id().ok_or(UdpDispatchError::Wire)?;
                     (fresh, aid)
                 };
                 if mode == TuicUdpEncoding::Native && session.conn.max_datagram_size().is_none() {
-                    return Err(TunUdpError::Unsupported);
+                    return Err(UdpDispatchError::Unsupported);
                 }
                 let (tx, rx) = mpsc::channel(128);
                 session
@@ -2126,11 +2125,8 @@ impl TuicOutboundEndpoint {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(assoc_id, tx);
-                let op_guard = ActiveOpGuard::acquire(&session);
+                let op_guard = ActiveOpGuard::acquire(self.inner.pool.retain_stream(Arc::clone(&session)));
                 let dissociated = Arc::new(AtomicBool::new(false));
-                let target_addr =
-                    TuicAddress::from_destination(&target_dest).map_err(|_| TunUdpError::Wire)?;
-                let _ = &session.defrag;
                 let reader = TuicUdpReader::Packet {
                     assoc_id,
                     rx,
@@ -2153,12 +2149,12 @@ impl TuicOutboundEndpoint {
                 let session = self
                     .get_or_connect(false, deadline, cancel, scope)
                     .await
-                    .map_err(TunUdpError::from_carrier_failure)?;
+                    .map_err(UdpDispatchError::from_carrier_failure)?;
                 let (mut send, recv) = session
                     .conn
                     .open_bi()
                     .await
-                    .map_err(|_| TunUdpError::Wire)?;
+                    .map_err(|_| UdpDispatchError::Wire)?;
                 let use_multi = mode == TuicUdpEncoding::SingUotV1 || allow_multi_target;
                 let magic_dom = if mode == TuicUdpEncoding::SingUotV2 {
                     UOT_V2_MAGIC_DOMAIN
@@ -2166,7 +2162,7 @@ impl TuicOutboundEndpoint {
                     UOT_V1_MAGIC_DOMAIN
                 };
                 let mut init = encode_connect(&TuicAddress::Domain(magic_dom.to_owned(), 0))
-                    .map_err(|_| TunUdpError::Wire)?;
+                    .map_err(|_| UdpDispatchError::Wire)?;
                 let mut fixed_addr = Vec::new();
                 if mode == TuicUdpEncoding::SingUotV2 {
                     if use_multi {
@@ -2178,20 +2174,20 @@ impl TuicOutboundEndpoint {
                             )),
                             0,
                         );
-                        encode_socks5_addr(&mut init, &dummy).map_err(|_| TunUdpError::Wire)?;
+                        encode_socks5_addr(&mut init, &dummy).map_err(|_| UdpDispatchError::Wire)?;
                         encode_addr_parser_dest(&mut fixed_addr, &target_dest)
-                            .map_err(|_| TunUdpError::Wire)?;
+                            .map_err(|_| UdpDispatchError::Wire)?;
                     } else {
                         init.push(0x01); // isConnect = 1
                         encode_socks5_addr(&mut init, &target_dest)
-                            .map_err(|_| TunUdpError::Wire)?;
+                            .map_err(|_| UdpDispatchError::Wire)?;
                     }
                 } else {
                     encode_addr_parser_dest(&mut fixed_addr, &target_dest)
-                        .map_err(|_| TunUdpError::Wire)?;
+                        .map_err(|_| UdpDispatchError::Wire)?;
                 }
-                send.write_all(&init).await.map_err(|_| TunUdpError::Wire)?;
-                let op_guard = ActiveOpGuard::acquire(&session);
+                send.write_all(&init).await.map_err(|_| UdpDispatchError::Wire)?;
+                let op_guard = ActiveOpGuard::acquire(self.inner.pool.retain_stream(Arc::clone(&session)));
                 let (rd_half, wr_half) = tokio::io::split(QuicBiIo { recv, send });
                 let (reader, writer) = if use_multi {
                     (
@@ -2223,32 +2219,32 @@ impl TuicOutboundEndpoint {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct TuicUdpReaderAdapter(TuicUdpReader);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpReader for TuicUdpReaderAdapter {
     fn recv(
         &mut self,
     ) -> crate::native_socks_transport::NativeFuture<
         '_,
-        Result<Vec<u8>, crate::tun_udp_outbound::TunUdpError>,
+        Result<Vec<u8>, crate::udp_hooks::UdpDispatchError>,
     > {
         Box::pin(async move { self.0.recv().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct TuicUdpWriterAdapter(TuicUdpWriter);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpWriter for TuicUdpWriterAdapter {
     fn send<'a>(
         &'a mut self,
         payload: &'a [u8],
     ) -> crate::native_socks_transport::NativeFuture<
         'a,
-        Result<(), crate::tun_udp_outbound::TunUdpError>,
+        Result<(), crate::udp_hooks::UdpDispatchError>,
     > {
         Box::pin(async move { self.0.send(payload).await.map_err(Into::into) })
     }
@@ -2256,7 +2252,7 @@ impl crate::udp_hooks::ProtocolUdpWriter for TuicUdpWriterAdapter {
         &mut self,
     ) -> crate::native_socks_transport::NativeFuture<
         '_,
-        Result<(), crate::tun_udp_outbound::TunUdpError>,
+        Result<(), crate::udp_hooks::UdpDispatchError>,
     > {
         Box::pin(async move { self.0.close().await.map_err(Into::into) })
     }
@@ -2264,31 +2260,31 @@ impl crate::udp_hooks::ProtocolUdpWriter for TuicUdpWriterAdapter {
         &mut self,
     ) -> crate::native_socks_transport::NativeFuture<
         '_,
-        Result<(), crate::tun_udp_outbound::TunUdpError>,
+        Result<(), crate::udp_hooks::UdpDispatchError>,
     > {
         Box::pin(async move { self.0.close().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct TuicMultiReaderAdapter(TuicUdpReader);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolMultiTargetUdpReader for TuicMultiReaderAdapter {
     fn recv_with_addr(
         &mut self,
     ) -> crate::native_socks_transport::NativeFuture<
         '_,
-        Result<(Destination, Vec<u8>), crate::tun_udp_outbound::TunUdpError>,
+        Result<(Destination, Vec<u8>), crate::udp_hooks::UdpDispatchError>,
     > {
         Box::pin(async move { self.0.recv_with_addr().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct TuicMultiWriterAdapter(TuicUdpWriter);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolMultiTargetUdpWriter for TuicMultiWriterAdapter {
     fn send_to<'a>(
         &'a mut self,
@@ -2296,7 +2292,7 @@ impl crate::udp_hooks::ProtocolMultiTargetUdpWriter for TuicMultiWriterAdapter {
         payload: &'a [u8],
     ) -> crate::native_socks_transport::NativeFuture<
         'a,
-        Result<(), crate::tun_udp_outbound::TunUdpError>,
+        Result<(), crate::udp_hooks::UdpDispatchError>,
     > {
         Box::pin(async move { self.0.send_to(target, payload).await.map_err(Into::into) })
     }
@@ -2304,31 +2300,31 @@ impl crate::udp_hooks::ProtocolMultiTargetUdpWriter for TuicMultiWriterAdapter {
         &mut self,
     ) -> crate::native_socks_transport::NativeFuture<
         '_,
-        Result<(), crate::tun_udp_outbound::TunUdpError>,
+        Result<(), crate::udp_hooks::UdpDispatchError>,
     > {
         Box::pin(async move { self.0.close().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct TuicUdpConnectionAdapter {
     reader: TuicUdpReader,
     writer: TuicUdpWriter,
     allow_multi_target: bool,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpConnection for TuicUdpConnectionAdapter {
     fn lease(&self) -> Option<crate::PathLease> {
         None
     }
     fn split_boxed(
         self: Box<Self>,
-    ) -> (crate::udp_hooks::TunUdpReader, crate::udp_hooks::TunUdpWriter) {
+    ) -> (crate::udp_hooks::UdpReader, crate::udp_hooks::UdpWriter) {
         let conn = *self;
         (
-            crate::udp_hooks::TunUdpReader::new(Box::new(TuicUdpReaderAdapter(conn.reader))),
-            crate::udp_hooks::TunUdpWriter::new(Box::new(TuicUdpWriterAdapter(conn.writer))),
+            crate::udp_hooks::UdpReader::new(Box::new(TuicUdpReaderAdapter(conn.reader))),
+            crate::udp_hooks::UdpWriter::new(Box::new(TuicUdpWriterAdapter(conn.writer))),
         )
     }
     fn try_into_multi_target(
@@ -2358,13 +2354,13 @@ impl crate::udp_hooks::ProtocolUdpConnection for TuicUdpConnectionAdapter {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn tuic_udp_connection(
     reader: TuicUdpReader,
     writer: TuicUdpWriter,
     allow_multi_target: bool,
-) -> crate::tun_udp_outbound::TunUdpConnection {
-    crate::tun_udp_outbound::TunUdpConnection::from_boxed(Box::new(TuicUdpConnectionAdapter {
+) -> crate::udp_hooks::UdpConnection {
+    crate::udp_hooks::UdpConnection::from_boxed(Box::new(TuicUdpConnectionAdapter {
         reader,
         writer,
         allow_multi_target,
@@ -2569,7 +2565,7 @@ impl StreamingRelayReport<TuicClientWriter> for AsyncRawSocksSessionReport {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub enum TuicUdpReader {
     Packet {
         assoc_id: u16,
@@ -2588,7 +2584,7 @@ pub enum TuicUdpReader {
     },
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl TuicUdpReader {
     #[must_use]
     pub const fn supports_multi_target(&self) -> bool {
@@ -2601,7 +2597,7 @@ impl TuicUdpReader {
     /// Returns an error if the underlying association closes or reading fails.
     pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
         match self {
-            Self::Packet { rx, session, .. } => crate::vless_quic::pool::receive_packet(&session.conn, rx)
+            Self::Packet { rx, session, .. } => weneed_quic_transport::runtime::receive_packet(&session.conn, rx)
                 .await
                 .map(|(_, data)| data),
             Self::UotV2Connect { reader, .. } => reader.recv().await,
@@ -2617,7 +2613,7 @@ impl TuicUdpReader {
     pub async fn recv_with_addr(&mut self) -> io::Result<(Destination, Vec<u8>)> {
         match self {
             Self::Packet { rx, session, .. } => loop {
-                let (addr, data) = crate::vless_quic::pool::receive_packet(&session.conn, rx).await?;
+                let (addr, data) = weneed_quic_transport::runtime::receive_packet(&session.conn, rx).await?;
                 if let Some(dest) = addr.to_destination(Network::Udp) {
                     return Ok((dest, data));
                 }
@@ -2631,7 +2627,7 @@ impl TuicUdpReader {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl Drop for TuicUdpReader {
     fn drop(&mut self) {
         if let Self::Packet {
@@ -2655,7 +2651,7 @@ impl Drop for TuicUdpReader {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub enum TuicUdpWriter {
     Packet {
         assoc_id: u16,
@@ -2677,7 +2673,7 @@ pub enum TuicUdpWriter {
     },
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl TuicUdpWriter {
     async fn send_packet_to(
         assoc_id: u16,

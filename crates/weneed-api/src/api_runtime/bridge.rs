@@ -3,15 +3,13 @@
 
 use std::cell::RefCell;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Instant;
 
 use weneed_config_adapter::{
     CoreConfigPlan, InboundHandlerPlan, InboundListenPlan, InboundProtocolPlan, NativeLogLevel,
     OutboundProtocolPlan,
 };
-use weneed_routing_core::LiveRuleSet;
 
 use crate::api_hooks::{ApiOutboundGroupController, ApiRouteModeController};
 use crate::event_bus::EventBus;
@@ -19,36 +17,10 @@ use crate::live_reload::LiveReloadRegistry;
 use crate::ntp_sync::NtpClock;
 use crate::stats_runtime::StatsCollector;
 
+use super::generation::{RuntimeGenerationState, RuntimeMutationError};
 use super::outbounds::ApiOutboundCatalog;
+use super::rule_sets::ApiRuleSetEntry;
 use super::ui_bundle::ApiUiNetworkContext;
-
-#[derive(Clone)]
-pub struct ApiRuleSetEntry {
-    pub tag: Box<str>,
-    pub source: &'static str,
-    pub auto_reload: bool,
-    pub live: Option<Arc<LiveRuleSet>>,
-    updated_tracker: Arc<Mutex<(u64, u64)>>,
-}
-
-impl ApiRuleSetEntry {
-    pub fn refresh_updated_unix_secs(&self, now_secs: u64) -> Option<u64> {
-        let live = self.live.as_ref()?;
-        let ver = live.version();
-        let mut guard = self
-            .updated_tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if ver == 0 {
-            *guard = (0, 0);
-            return None;
-        }
-        if ver != guard.0 || guard.1 == 0 {
-            *guard = (ver, now_secs);
-        }
-        Some(guard.1)
-    }
-}
 
 /// Static leaf outbound projection exposed on Clash-compatible `/proxies`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -191,6 +163,7 @@ impl ApiClashConfigSummary {
 pub struct ApiReloadInvoke {
     pub expected_config_gen: Option<u64>,
     pub discard_runtime_mutations: bool,
+    pub allow_interruption: bool,
     pub inline_config_json: Option<String>,
 }
 
@@ -211,205 +184,21 @@ pub enum ApiReloadFailure {
         config_gen: u64,
         has_runtime_mutations: bool,
     },
+    Blocked(String),
     InvalidConfig(String),
     Prepare(String),
     Start(String),
     Unavailable,
 }
 
-/// Host callback implementing atomic reload from `POST /api/v1/reload`.
+/// Receipt of a host-owned reload that may outlive the initiating connection.
+pub type ApiReloadFuture = std::pin::Pin<Box<dyn std::future::Future<
+    Output = Result<ApiReloadOutcome, ApiReloadFailure>,
+> + Send>>;
+
+/// The host initiates the reload outside the calling listener runtime.
 pub trait ApiReloadCallback: Send + Sync {
-    /// Executes an atomic hot-reload request against the host runtime.
-    ///
-    /// # Errors
-    /// Returns [`ApiReloadFailure`] when generation checks conflict, configuration validation
-    /// or listener preparation/startup fails, or reload handling is unavailable.
-    fn reload(&self, request: ApiReloadInvoke) -> Result<ApiReloadOutcome, ApiReloadFailure>;
-}
-
-/// Result of an optimistic-concurrency control transaction under [`RuntimeGenerationState`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RuntimeMutationError<E> {
-    Conflict {
-        config_gen: u64,
-        has_runtime_mutations: bool,
-    },
-    Inner(E),
-}
-
-struct GenerationLockState {
-    config_gen: u64,
-    has_runtime_mutations: bool,
-}
-
-/// Shared optimistic-concurrency generation & dirty-mutation guard synchronized
-/// across [`ApiControlBridge`] generations and [`crate::CoreReloadHost`].
-pub struct RuntimeGenerationState {
-    state: Mutex<GenerationLockState>,
-    config_gen_atomic: AtomicU64,
-    has_runtime_mutations_atomic: AtomicBool,
-}
-
-impl Default for RuntimeGenerationState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RuntimeGenerationState {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::new(GenerationLockState {
-                config_gen: 1,
-                has_runtime_mutations: false,
-            }),
-            config_gen_atomic: AtomicU64::new(1),
-            has_runtime_mutations_atomic: AtomicBool::new(false),
-        }
-    }
-
-    #[must_use]
-    pub fn config_gen(&self) -> u64 {
-        self.config_gen_atomic.load(Ordering::Acquire)
-    }
-
-    #[must_use]
-    pub fn has_runtime_mutations(&self) -> bool {
-        self.has_runtime_mutations_atomic.load(Ordering::Acquire)
-    }
-
-    #[must_use]
-    pub fn snapshot(&self) -> (u64, bool) {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (guard.config_gen, guard.has_runtime_mutations)
-    }
-
-    /// Runs `f` under the generation lock if `expected_gen` matches, then increments `config_gen`
-    /// and marks runtime mutations dirty.
-    ///
-    /// # Errors
-    /// Returns [`RuntimeMutationError::Conflict`] if `expected_gen` does not match the current
-    /// generation, or [`RuntimeMutationError::Inner`] if `f` returns an error.
-    pub fn try_mutate<T, E>(
-        &self,
-        expected_gen: Option<u64>,
-        f: impl FnOnce(u64) -> Result<T, E>,
-    ) -> Result<(u64, T), RuntimeMutationError<E>> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if expected_gen.is_some_and(|exp| exp != guard.config_gen) {
-            return Err(RuntimeMutationError::Conflict {
-                config_gen: guard.config_gen,
-                has_runtime_mutations: guard.has_runtime_mutations,
-            });
-        }
-        let val = f(guard.config_gen).map_err(RuntimeMutationError::Inner)?;
-        guard.config_gen = guard.config_gen.saturating_add(1);
-        guard.has_runtime_mutations = true;
-        self.config_gen_atomic
-            .store(guard.config_gen, Ordering::Release);
-        self.has_runtime_mutations_atomic
-            .store(true, Ordering::Release);
-        Ok((guard.config_gen, val))
-    }
-
-    /// Runs a read/check closure `f` under the generation lock if `expected_gen` matches.
-    ///
-    /// # Errors
-    /// Returns [`RuntimeMutationError::Conflict`] if `expected_gen` does not match the current
-    /// generation, or [`RuntimeMutationError::Inner`] if `f` returns an error.
-    pub fn try_checked<T, E>(
-        &self,
-        expected_gen: Option<u64>,
-        f: impl FnOnce(u64, bool) -> Result<T, E>,
-    ) -> Result<(u64, bool, T), RuntimeMutationError<E>> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if expected_gen.is_some_and(|exp| exp != guard.config_gen) {
-            return Err(RuntimeMutationError::Conflict {
-                config_gen: guard.config_gen,
-                has_runtime_mutations: guard.has_runtime_mutations,
-            });
-        }
-        let val = f(guard.config_gen, guard.has_runtime_mutations)
-            .map_err(RuntimeMutationError::Inner)?;
-        Ok((guard.config_gen, guard.has_runtime_mutations, val))
-    }
-
-    pub fn mark_manual_mutation(&self) -> u64 {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.config_gen = guard.config_gen.saturating_add(1);
-        guard.has_runtime_mutations = true;
-        self.config_gen_atomic
-            .store(guard.config_gen, Ordering::Release);
-        self.has_runtime_mutations_atomic
-            .store(true, Ordering::Release);
-        guard.config_gen
-    }
-
-    pub fn sync(&self, config_gen: u64, has_runtime_mutations: bool) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.config_gen = config_gen;
-        guard.has_runtime_mutations = has_runtime_mutations;
-        self.config_gen_atomic.store(config_gen, Ordering::Release);
-        self.has_runtime_mutations_atomic
-            .store(has_runtime_mutations, Ordering::Release);
-    }
-
-    /// Validates reload preconditions (`expectedConfigGen` and uncommitted runtime mutations).
-    ///
-    /// # Errors
-    /// Returns `(current_config_gen, has_runtime_mutations)` when rejected with `409 Conflict`.
-    pub fn check_reload_precondition(
-        &self,
-        expected_gen: Option<u64>,
-        discard_mutations: bool,
-        is_signal: bool,
-    ) -> Result<bool, (u64, bool)> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if expected_gen.is_some_and(|exp| exp != guard.config_gen) {
-            return Err((guard.config_gen, guard.has_runtime_mutations));
-        }
-        if guard.has_runtime_mutations
-            && expected_gen.is_none()
-            && !discard_mutations
-            && !is_signal
-        {
-            return Err((guard.config_gen, guard.has_runtime_mutations));
-        }
-        Ok(guard.has_runtime_mutations)
-    }
-
-    pub fn commit_reload(&self) -> u64 {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.config_gen = guard.config_gen.saturating_add(1);
-        guard.has_runtime_mutations = false;
-        self.config_gen_atomic
-            .store(guard.config_gen, Ordering::Release);
-        self.has_runtime_mutations_atomic
-            .store(false, Ordering::Release);
-        guard.config_gen
-    }
+    fn reload(self: Arc<Self>, request: ApiReloadInvoke) -> ApiReloadFuture;
 }
 
 #[derive(Clone)]
@@ -493,48 +282,6 @@ pub fn current_or_new_event_bus() -> Arc<EventBus> {
     })
 }
 
-#[must_use]
-pub fn api_rule_set_entries(config: &CoreConfigPlan) -> Box<[ApiRuleSetEntry]> {
-    let Some(rs) = config.rule_sets() else {
-        return Box::new([]);
-    };
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let mut entries = Vec::with_capacity(
-        rs.local_reloads.len()
-            + rs.remote_groups
-                .iter()
-                .map(|g| g.declarations.len())
-                .sum::<usize>(),
-    );
-    for local in &rs.local_reloads {
-        let ver = local.live.version();
-        let initial_ts = if ver > 0 { now_secs } else { 0 };
-        entries.push(ApiRuleSetEntry {
-            tag: local.tag.clone(),
-            source: "local",
-            auto_reload: true,
-            live: Some(Arc::clone(&local.live)),
-            updated_tracker: Arc::new(Mutex::new((ver, initial_ts))),
-        });
-    }
-    for group in &rs.remote_groups {
-        for decl in &group.declarations {
-            let ver = decl.live.version();
-            let initial_ts = if ver > 0 { now_secs } else { 0 };
-            entries.push(ApiRuleSetEntry {
-                tag: decl.tag.clone(),
-                source: "remote",
-                auto_reload: decl.update_interval.is_some(),
-                live: Some(Arc::clone(&decl.live)),
-                updated_tracker: Arc::new(Mutex::new((ver, initial_ts))),
-            });
-        }
-    }
-    entries.into_boxed_slice()
-}
-
 impl ApiControlBridge {
     pub fn new(event_bus: Arc<EventBus>, handles: ApiBackendHandles) -> Arc<Self> {
         Arc::new(Self {
@@ -611,6 +358,22 @@ impl ApiControlBridge {
         &self.gen_state
     }
 
+    // The parsed request may have waited across a handoff. Check the exact
+    // account owner and the calling listener again under write admission.
+    pub(super) fn mutate_accounts<T, E>(
+        &self,
+        expected: Option<u64>,
+        accounts: &Arc<crate::inbound_accounts::InboundAccountManager>,
+        revoked: &super::CancellationToken,
+        apply: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(u64, T), RuntimeMutationError<E>> {
+        self.gen_state.try_account_mutation(expected, || {
+            !revoked.is_cancelled() && self.handles
+                .read().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .inbound_accounts.as_ref().is_some_and(|current| Arc::ptr_eq(current, accounts))
+        }, |_| apply())
+    }
+
     #[must_use]
     pub fn outbound_groups(&self) -> Option<Arc<dyn ApiOutboundGroupController>> {
         self.handles().outbound_groups
@@ -671,7 +434,8 @@ impl ApiControlBridge {
             .clone()
     }
 
-    pub fn sync_generation(&self, config_gen: u64, has_runtime_mutations: bool) {
-        self.gen_state.sync(config_gen, has_runtime_mutations);
+    #[must_use]
+    pub fn sync_generation(&self, config_gen: u64, has_runtime_mutations: bool) -> bool {
+        self.gen_state.sync(config_gen, has_runtime_mutations)
     }
 }

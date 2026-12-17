@@ -13,7 +13,7 @@ use weneed_routing_core::{Destination, DomainName, EgressFilter, Host, Network, 
 
 use crate::config_driven_dns::ConfiguredDnsResolver;
 use crate::native_socks_transport::NativeFrontendReport as _;
-use crate::outbound_mux_pool::NullMuxObserver;
+use weneed_protocols::hooks::NullMuxObserver;
 use crate::raw_native::{OpenPurpose, RawNativeEndpoint, StreamOpenError, StreamRequest};
 use crate::socks_handshake::SocksReplyVersion;
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, RawUploadReady};
@@ -113,26 +113,20 @@ fn resolve_detour_leaf<'a>(
     match effective_detour {
         PreparedDetour::Group {
             meta,
-            registry,
-            fallback,
+            selection,
             group_index,
             leaves,
         } => {
             let group_path = DialPath::from_meta(meta, None);
-            let reg = registry.get().map_or(fallback.as_ref(), Arc::as_ref);
             let host = connect_host
                 .parse::<IpAddr>()
                 .map(|ip| Host::Ip(ip.to_canonical()))
                 .or_else(|_| DomainName::from_hostname(connect_host).map(Host::Domain))
                 .map_err(|_| FetchError::InvalidUrl("invalid detour hostname"))?;
             let dest = Destination::new(Network::Tcp, host, port);
-            let (leaf_idx, _) = reg
-                .resolve_outbound(
-                    *group_index,
-                    &dest,
-                    &weneed_routing_core::IngressContext::default(),
-                )
-                .map_err(|_| {
+            let leaf_idx = selection
+                .select_leaf(*group_index, &dest)
+                .ok_or_else(|| {
                     FetchError::dial_with_path(
                         group_path.clone(),
                         DialFailureCause::Message(
@@ -345,7 +339,7 @@ async fn dial_proxy_detour(
         {
             Ok(ready) => {
                 let stream =
-                    wrap_proxy_upload_ready(ready, req.deadline, Arc::clone(owners), req.cancel);
+                    wrap_proxy_upload_ready(ready, req.deadline, owners, req.cancel)?;
                 return Ok((stream, path_dns_digest));
             }
             Err(cause) => {
@@ -418,6 +412,7 @@ async fn dial_host_target(
     let is_explicit_detour = detour.is_some();
     let default_detour = PreparedDetour::Direct {
         meta: DetourMeta::new("direct", "direct", target_family),
+        upstream_selection: None,
         platform: Box::new(req.platform.clone()),
         sources: DirectDialSources::default(),
         send_through: None,
@@ -440,6 +435,7 @@ async fn dial_host_target(
             egress_filter,
             domain_resolver,
             identity_digest,
+            ..
         } => {
             let path = if is_explicit_detour {
                 DialPath::Detour {
@@ -474,6 +470,7 @@ async fn dial_host_target(
             startup_ws_target,
             _owners: owners,
             identity_digest,
+            ..
         } => {
             let path = DialPath::from_meta(meta, group_tag);
             dial_proxy_detour(
@@ -553,15 +550,15 @@ pub(crate) async fn open_detour_upload_ready(
 pub(crate) fn wrap_proxy_upload_ready(
     ready: RawUploadReady,
     deadline: Instant,
-    owners: Arc<DetourTransportOwners>,
+    owners: &DetourTransportOwners,
     parent_cancel: &CancellationToken,
-) -> ConnectedStream {
+) -> Result<ConnectedStream, FetchError> {
     let (client_end, bridge_end) = tokio::io::duplex(64 * 1024);
     let drop_cancel = CancellationToken::new();
     let p_cancel = parent_cancel.clone();
     let d_cancel = drop_cancel.clone();
-    tokio::spawn(async move {
-        let _keep_owners = owners;
+    let owner_cancel = owners.cancellation();
+    owners.spawn_relay(async move {
         let task_cancel = CancellationToken::new();
         let (mut rd, mut wr) = tokio::io::split(bridge_end);
         let mut report = AsyncRawSocksSessionReport::new_report();
@@ -585,16 +582,17 @@ pub(crate) fn wrap_proxy_upload_ready(
             _ = &mut serve => false,
             () = p_cancel.cancelled() => true,
             () = d_cancel.cancelled() => true,
+            () = owner_cancel.cancelled() => true,
         };
         if interrupted {
             task_cancel.cancel();
             let _ = serve.await;
         }
-    });
-    ConnectedStream::DetourDuplex {
+    }).map_err(|_| FetchError::Cancelled)?;
+    Ok(ConnectedStream::DetourDuplex {
         stream: client_end,
         _bridge_cancel: CancelOnDrop(drop_cancel),
-    }
+    })
 }
 
 async fn resolve_target_ips(

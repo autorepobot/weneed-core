@@ -3,7 +3,9 @@
 
 use std::error::Error;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
+#[cfg(feature = "udp-relay")]
+use std::net::SocketAddr;
 use std::str;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -97,11 +99,11 @@ pub use weneed_protocols::policy_types::DirectSocketTarget;
 pub(crate) use weneed_protocols::tcp_session::{
     address_attempt_deadline, canonical_socket, check_dispatch_lifetime,
 };
-pub use weneed_xhttp::socks_types::TcpDispatchError;
+pub use weneed_stream_transport::socks_types::TcpDispatchError;
 
 /// Atomic per-instance dispatcher snapshot.
-pub use weneed_xhttp::socks_types::TcpDispatcherReport;
-pub(crate) use weneed_xhttp::socks_types::DispatcherCounters;
+pub use weneed_stream_transport::socks_types::TcpDispatcherReport;
+pub(crate) use weneed_stream_transport::socks_types::DispatcherCounters;
 
 struct PreparedTcpOutbound {
     tag: Box<str>,
@@ -166,6 +168,7 @@ impl FakeIpHandle {
     }
 }
 
+#[cfg(feature = "udp-relay")]
 #[derive(Clone)]
 pub(crate) struct UdpAccessMeta {
     pub(crate) outbound_index: Option<usize>,
@@ -189,7 +192,15 @@ pub(crate) struct TcpDispatcher<R, S> {
     fake_ip: FakeIpHandle,
     process_lookup: crate::process_info::ProcessLookupGate,
     egress_reject_delays: std::sync::Mutex<Vec<(CancellationToken, Instant, Duration)>>,
+    #[cfg(feature = "udp-relay")]
     udp_access_meta: std::sync::Mutex<std::collections::VecDeque<(Instant, UdpAccessMeta)>>,
+}
+
+#[cfg(feature = "udp-relay")]
+impl<R, S> TcpDispatcher<R, S> {
+    pub(crate) fn outbound_groups(&self) -> Option<&crate::OutboundGroupRegistry> {
+        self.groups.as_deref()
+    }
 }
 
 impl<R, S> TcpDispatcher<R, S>
@@ -272,6 +283,7 @@ where
                 fake_ip: FakeIpHandle::None,
                 process_lookup,
                 egress_reject_delays: std::sync::Mutex::new(Vec::new()),
+                #[cfg(feature = "udp-relay")]
                 udp_access_meta: std::sync::Mutex::new(std::collections::VecDeque::new()),
             },
             native_indices,

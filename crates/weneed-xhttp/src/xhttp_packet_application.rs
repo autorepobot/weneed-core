@@ -43,7 +43,7 @@ impl PacketAdmissionRejection {
             sequence,
             payload_bytes: bytes,
             payload_capacity: capacity,
-            session_sha256: crate::hooks::sha256_bytes(session.as_bytes()),
+            session_sha256: weneed_stream_transport::hooks::sha256_bytes(session.as_bytes()),
             packet_error: match error {
                 XhttpSessionRegistryError::PacketUp(error) => Some(*error),
                 _ => None,

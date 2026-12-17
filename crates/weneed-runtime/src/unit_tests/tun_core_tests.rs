@@ -39,6 +39,9 @@ mod paths;
 #[path = "tun_core_flow_stop_tests.rs"]
 mod flow_stop;
 
+#[path = "cohosted_registry.rs"]
+mod cohosted_registry;
+
 struct NoDns;
 impl Resolver for NoDns {
     fn lookup(&self, _: &DomainName, _: ResolveQuery) -> Result<Vec<IpAddr>, ResolveError> {

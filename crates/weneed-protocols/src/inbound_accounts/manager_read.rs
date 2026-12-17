@@ -8,8 +8,8 @@ use weneed_config_adapter::{
     CoreConfigPlan, InboundProtocolPlan, NativeLogLevel, ProxyProtocolKind,
 };
 
-use crate::log_runtime::push_json_str;
-use crate::ntp_sync::system_now_unix_ms;
+use weneed_platform_net::log_runtime::push_json_str;
+use weneed_platform_net::ntp_clock::system_now_unix_ms;
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::wireguard::WireguardEndpointRuntime;
 use crate::{

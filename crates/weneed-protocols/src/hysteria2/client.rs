@@ -7,13 +7,16 @@
 //! reconnect, optional Salamander/Gecko UDP obfuscation, source-port/IP hopping, ECH/mTLS/pinning
 //! TLS 1.3 `["h3"]` configuration, Brutal/BBR TX negotiation, eager/deferred `fastOpen` TCP `0x401`
 //! dialing, and RFC 9221 fragmented UDP relay sessions.
-use crate::dial_detour::PlatformNetworkDetourExt as _;
+use crate::dial_detour_hooks::PlatformNetworkDetourExt as _;
 
+#[cfg(feature = "udp-relay")]
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+#[cfg(feature = "udp-relay")]
+use std::sync::atomic::{AtomicU16, AtomicU32};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -22,50 +25,56 @@ use http::Request;
 use quinn::AsyncUdpSocket as _;
 use rustls::ClientConfig;
 use rustls::pki_types::CertificateDer;
+#[cfg(feature = "udp-relay")]
 use tokio::sync::mpsc;
 use weneed_config_adapter::{
     AddressPlan, DirectDialSources, GeneralQuicLimits, NativeHysteria2OutboundPlan,
     NativeQuicCongestion, NativeQuicGeneralPlan, mbps_to_bps,
 };
-use weneed_h3_transport::congestion::{
+use weneed_quic_transport::congestion::{
     BbrProfile, CongestionStrategy, ProfiledBbrConfig, SwitchableCongestionFactory,
     SwitchableCongestionHandle,
 };
 use weneed_h3_transport::{h3, h3_quinn};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{AddressSelector, Destination};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::{Host, Network};
 
 use super::obfs::ObfsUdpSocket;
 use super::protocol::{
-    AUTH_RESPONSE_STATUS, CLOSE_ERR_CODE_OK, HEADER_AUTH, HEADER_CC_RX, HEADER_PADDING, HEADER_UDP,
-    UdpDatagramFrame, UdpDefragmenter, encode_tcp_request, format_destination, parse_cc_rx_header,
+    AUTH_RESPONSE_STATUS, CLOSE_ERR_CODE_OK, HEADER_AUTH, HEADER_CC_RX, HEADER_PADDING,
+    encode_tcp_request, format_destination, parse_cc_rx_header,
     random_padding_ascii, read_tcp_response,
 };
-#[cfg(feature = "tun-tcp")]
-use super::protocol::{DEFAULT_MAX_DATAGRAM_FRAME_SIZE, encode_fragmented_udp, parse_destination};
-use crate::ech_client::PreparedClientEch;
-use crate::live_reload::GenerationClientSessionStore;
+#[cfg(feature = "udp-relay")]
+use super::protocol::{
+    DEFAULT_MAX_DATAGRAM_FRAME_SIZE, HEADER_UDP, UdpDatagramFrame, UdpDefragmenter,
+    encode_fragmented_udp, parse_destination,
+};
+use weneed_tls_certs::ech_client::PreparedClientEch;
+use weneed_tls_certs::live_reload::GenerationClientSessionStore;
 use crate::native_socks_transport::{
     CaptureNativeWrite, NativeSocksRead, NativeSocksWrite,
     NativeStreamingWrite, StreamingRelayReport,
 };
-use crate::ntp_sync::{NtpClock, system_now_unix_ms};
-use crate::platform_network::PreparedUdpSocket;
-use crate::quic_shared::{
+use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
+use weneed_platform_net::platform_network::PreparedUdpSocket;
+use weneed_quic_transport::{
     HopDialFn, HoppingUdpSocket, QuicMemoryBudget, QuicTransportSpec,
     QuicWindowDefaults, build_transport_windows, sample_hop_destination,
 };
-use crate::raw_tls_config::{cert_not_after_unix_secs, load_client_identity};
-use crate::rule_set_fetcher::{
+use weneed_tls_certs::raw_tls_config::{cert_not_after_unix_secs, load_client_identity};
+use crate::tls_bridge::{
     RemoteTlsClientOptions, build_remote_ech_outer_verifier, build_remote_tls_client_config,
 };
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::{TunUdpConnection, TunUdpError};
-use crate::vless_quic::pool::{STOP_BUDGET, SessionIo, SessionPool, SessionResources};
-use crate::vless_quic::{QuicTransportSnapshot, SessionTasks};
+#[cfg(feature = "udp-relay")]
+use crate::udp_hooks::{UdpConnection, UdpDispatchError};
+use weneed_quic_transport::runtime::{
+    STOP_BUDGET, SessionIo, SessionPool, SessionResources, SocketTracker, Tasks as SessionTasks,
+};
+use crate::QuicTransportSnapshot;
 use crate::vless_raw_io::VlessRawUploadEnd;
 use crate::vless_raw_native::VlessRawPrepareError;
 use crate::vless_raw_state::{
@@ -76,7 +85,38 @@ use crate::{PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(feature = "udp-relay")]
 type UdpSessionTable = Arc<Mutex<HashMap<u32, mpsc::Sender<(String, Vec<u8>)>>>>;
+
+#[cfg(feature = "udp-relay")]
+fn start_packet_receiver(
+    conn: &quinn::Connection,
+    owner: &SessionTasks,
+) -> UdpSessionTable {
+    let sessions = UdpSessionTable::default();
+    let source = conn.clone();
+    let receivers = Arc::clone(&sessions);
+    owner.spawn(async move {
+        let mut defrag = UdpDefragmenter::default();
+        while let Ok(raw) = source.read_datagram().await {
+            let Ok(frame) = UdpDatagramFrame::decode(&raw) else { continue };
+            let id = frame.session_id;
+            let Some((addr, payload)) = defrag.feed(frame) else { continue };
+            let sender = receivers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&id)
+                .cloned();
+            // Do not let a stalled or closed association hold up the shared reader.
+            if let Some(sender) = sender {
+                match sender.try_send((addr, payload.to_vec())) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {}
+                }
+            }
+        }
+    });
+    sessions
+}
 
 struct DialedTransport {
     remote: SocketAddr,
@@ -91,7 +131,7 @@ struct Hy2EstablishedCandidate {
     initial_lease: crate::PathLease,
     hopping_guard: Option<Arc<HoppingUdpSocket>>,
     drivers: Arc<SessionTasks>,
-    memory_guard: crate::quic_shared::QuicMemoryGuard,
+    memory_guard: weneed_quic_transport::QuicMemoryGuard,
 }
 
 struct Hy2RaceAttemptError {
@@ -117,7 +157,7 @@ impl Hy2DirectDialContext<'_> {
     fn attempt_hs_deadline(&self) -> Instant {
         self.hs_timeout
             .map_or(self.deadline, |dur| {
-                crate::deadline::constrain_deadline(self.deadline, Instant::now(), dur)
+                weneed_stream_transport::deadline::constrain_deadline(self.deadline, Instant::now(), dur)
             })
     }
 }
@@ -131,63 +171,19 @@ struct Hy2HandshakeCtx<'a> {
     cancel: &'a CancellationToken,
 }
 
-/// Global registry tracking active `Hysteria 2` client instances for orderly shutdown.
-#[derive(Clone, Default)]
-pub struct Hysteria2Registry {
-    clients: Vec<(usize, Hysteria2OutboundEndpoint)>,
-}
-
-impl Hysteria2Registry {
-    pub fn bind_owner(&self, owner: &tokio::sync::watch::Receiver<Option<tokio::runtime::Handle>>) {
-        for (_, ep) in &self.clients {
-            ep.inner.pool.bind_owner(owner.clone());
-        }
-    }
-
-    pub fn register(&mut self, outbound_index: usize, endpoint: Hysteria2OutboundEndpoint) {
-        self.clients.push((outbound_index, endpoint));
-    }
-
-    pub fn install_dispatcher(
-        &self,
-        dispatcher: &Weak<dyn crate::native_socks_transport::NativeTcpDispatcher<Session = crate::socks_raw_async_session::RawUploadReady>>,
-    ) {
-        for (_, ep) in &self.clients {
-            let _ = ep.inner.dispatcher.set(dispatcher.clone());
-        }
-    }
-
-    pub async fn shutdown(&self) {
-        self.shutdown_with_budget(STOP_BUDGET).await;
-    }
-
-    pub async fn shutdown_with_budget(&self, budget: Duration) {
-        let deadline = Instant::now() + budget.min(STOP_BUDGET);
-        // Signal every endpoint before waiting for any of them.
-        for (_, ep) in &self.clients {
-            ep.inner.pool.request_stop(deadline);
-        }
-        for (_, ep) in &self.clients {
-            ep.inner.pool.shutdown(deadline).await;
-        }
-    }
-
-    pub fn include_shutdown_stats(&self, snapshot: &mut Option<QuicTransportSnapshot>) {
-        for (_, ep) in &self.clients {
-            snapshot
-                .get_or_insert_default()
-                .include_pool(ep.inner.pool.snapshot());
-        }
-    }
-}
+type ActiveFlow = weneed_quic_transport::runtime::StreamLease<PooledSession>;
 
 struct PooledSession {
     conn: quinn::Connection,
     released: CancellationToken,
     _h3_send_hold: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    #[cfg(feature = "udp-relay")]
     server_udp_enabled: bool,
+    #[cfg(feature = "udp-relay")]
     udp_sessions: UdpSessionTable,
+    #[cfg(feature = "udp-relay")]
     next_session_id: AtomicU32,
+    #[cfg(feature = "udp-relay")]
     next_packet_id: AtomicU16,
     tls_auth_gen: Option<(Arc<AtomicU64>, u64)>,
     cert_not_after_unix_secs: AtomicI64,
@@ -234,7 +230,7 @@ struct EndpointInner {
     quic_limits: GeneralQuicLimits,
     tls_auth_gen: Option<Arc<AtomicU64>>,
     local_resumption: Option<Arc<GenerationClientSessionStore>>,
-    client_cert_resolver: Option<Arc<crate::live_reload::LiveClientCertResolver>>,
+    client_cert_resolver: Option<Arc<weneed_tls_certs::live_reload::LiveClientCertResolver>>,
     static_client_cert_not_after: Option<i64>,
     earliest_peer_not_after: Arc<AtomicI64>,
     ntp_clock: Mutex<Option<Arc<NtpClock>>>,
@@ -293,7 +289,7 @@ impl Hysteria2OutboundEndpoint {
             None
         };
 
-        let registry = crate::live_reload::current_registry();
+        let registry = weneed_tls_certs::live_reload::current_registry();
         let tls_auth_gen = registry.as_ref().map(|reg| reg.tls_auth_gen_handle());
         let ntp_clock = registry.as_ref().map(|reg| reg.ntp_clock());
         let chrome_parrot =
@@ -370,7 +366,7 @@ impl Hysteria2OutboundEndpoint {
                 base_tls_config,
                 ech,
                 general_quic,
-                memory_budget: crate::connection_budget::current_resource_budgets().map_or_else(
+                memory_budget: weneed_platform_net::connection_budget::current_resource_budgets().map_or_else(
                     || QuicMemoryBudget::new(quic_limits.max_memory_bytes),
                     |budgets| Arc::clone(&budgets.quic_memory),
                 ),
@@ -390,6 +386,26 @@ impl Hysteria2OutboundEndpoint {
     #[must_use]
     pub fn supports_tcp(&self) -> bool {
         self.inner.plan.tcp_relay()
+    }
+
+    /// Bind this session pool to the single generation that prepares it.
+    ///
+    /// # Errors
+    /// Rejects a second owner or an endpoint already stopping.
+    pub fn register_pool(
+        &self,
+        owners: &mut weneed_quic_transport::runtime::SessionOwners,
+    ) -> Result<(), VlessRawPrepareError> {
+        owners.register(&self.inner.pool).map_err(|_| {
+            VlessRawPrepareError::Configuration("QUIC session pool already owned or stopped")
+        })
+    }
+
+    pub fn install_dispatcher(
+        &self,
+        dispatcher: &Weak<dyn crate::native_socks_transport::NativeTcpDispatcher<Session = crate::socks_raw_async_session::RawUploadReady>>,
+    ) {
+        self.inner.dispatcher.get_or_init(|| dispatcher.clone());
     }
 
     #[must_use]
@@ -506,7 +522,7 @@ impl Hysteria2OutboundEndpoint {
         driver_tasks: Arc<SessionTasks>,
         resources: Arc<SessionResources>,
     ) -> Result<(Arc<PooledSession>, SessionIo), VlessRawFailure> {
-        if self.inner.pool.stop.is_cancelled() || cancel.is_cancelled() {
+        if self.inner.pool.stop_signal().is_cancelled() || cancel.is_cancelled() {
             return Err(failure(Phase::Connect, Kind::Cancelled));
         }
 
@@ -536,7 +552,7 @@ impl Hysteria2OutboundEndpoint {
             || self.inner.base_tls_config.client_hello_profile()
                 == Some(rustls::client::ClientHelloProfile::Chrome133);
         transport.chrome_parrot(chrome_parrot);
-        let cost = crate::vless_quic::configure_datagram_budget(
+        let cost = weneed_quic_transport::runtime::configure_datagram_budget(
             &mut transport, windows, self.inner.plan.datagram_queues(),
         );
         let transport = Arc::new(transport);
@@ -604,7 +620,7 @@ impl Hysteria2OutboundEndpoint {
                 .await
                 .map_err(platform_error)?;
             let (wrapped_sock, initial_lease) =
-                crate::vless_quic::wrap_hysteria2_udp_socket_tracked(
+                crate::quic_socket::wrap_session_udp_socket(
                     prepared_sock,
                     authority,
                     sock_quic,
@@ -743,7 +759,7 @@ impl Hysteria2OutboundEndpoint {
             )
             .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
             let realm_hs_deadline = hs_timeout.map_or(deadline, |dur| {
-                crate::deadline::constrain_deadline(deadline, Instant::now(), dur)
+                weneed_stream_transport::deadline::constrain_deadline(deadline, Instant::now(), dur)
             });
             let conn = self
                 .handshake_candidate_quic(
@@ -774,7 +790,7 @@ impl Hysteria2OutboundEndpoint {
             self.establish_direct_quic(&direct_ctx, cancel).await?
         };
         let hs_deadline = hs_timeout.map_or(deadline, |dur| {
-            crate::deadline::constrain_deadline(deadline, Instant::now(), dur)
+            weneed_stream_transport::deadline::constrain_deadline(deadline, Instant::now(), dur)
         });
 
         let live_client_not_after = self.current_client_cert_not_after();
@@ -806,7 +822,7 @@ impl Hysteria2OutboundEndpoint {
                 .await
                 .map_err(|_| failure(Phase::Authentication, Kind::Tls))?;
 
-        let aux_tasks = &resources.aux;
+        let aux_tasks = resources.auxiliary();
         aux_tasks.spawn(async move {
             let _ = poll_fn(|cx| driver.poll_close(cx)).await;
         });
@@ -847,6 +863,7 @@ impl Hysteria2OutboundEndpoint {
             return Err(failure(Phase::Authentication, Kind::Authentication));
         }
 
+        #[cfg(feature = "udp-relay")]
         let server_udp_enabled = auth_resp
             .headers()
             .get(HEADER_UDP)
@@ -858,25 +875,12 @@ impl Hysteria2OutboundEndpoint {
             .and_then(|v| v.to_str().ok());
         negotiate_client_cc(&self.inner.plan, server_rx_hdr, &cc_handle);
 
-        let udp_sessions: UdpSessionTable = Arc::new(Mutex::new(HashMap::new()));
-        let udp_conn_c = conn.clone();
-        let udp_map_c = Arc::clone(&udp_sessions);
-        aux_tasks.spawn(async move {
-            let mut defrag = UdpDefragmenter::default();
-            while let Ok(raw) = udp_conn_c.read_datagram().await {
-                let Ok(frame) = UdpDatagramFrame::decode(&raw) else { continue };
-                let sid = frame.session_id;
-                let Some((addr, payload)) = defrag.feed(frame) else { continue };
-                let tx_opt = udp_map_c
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&sid)
-                    .cloned();
-                if let Some(tx) = tx_opt {
-                    let _ = tx.try_send((addr, payload.to_vec()));
-                }
-            }
-        });
+        #[cfg(feature = "udp-relay")]
+        let udp_sessions = if server_udp_enabled && self.supports_udp() {
+            start_packet_receiver(&conn, aux_tasks)
+        } else {
+            UdpSessionTable::default()
+        };
 
         let released = CancellationToken::new();
         if let Some(ref drivers) = winning_drivers {
@@ -895,9 +899,13 @@ impl Hysteria2OutboundEndpoint {
             conn,
             released,
             _h3_send_hold: send_request,
+            #[cfg(feature = "udp-relay")]
             server_udp_enabled,
+            #[cfg(feature = "udp-relay")]
             udp_sessions,
+            #[cfg(feature = "udp-relay")]
             next_session_id: AtomicU32::new(1),
+            #[cfg(feature = "udp-relay")]
             next_packet_id: AtomicU16::new(1),
             tls_auth_gen: auth_gen_snapshot,
             cert_not_after_unix_secs: cert_not_after,
@@ -927,12 +935,12 @@ impl Hysteria2OutboundEndpoint {
             None => seed_remote,
         };
         let (wrapped_sock, initial_lease) = if let Some(detour) = self.inner.platform.detour_dialer() {
-            #[cfg(not(feature = "tun-tcp"))]
+            #[cfg(not(feature = "udp-relay"))]
             {
                 let _ = detour;
                 return Err(failure(Phase::Connect, Kind::Internal));
             }
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             {
                 let (detour_sock, lease) = if let Some(domain) = detour_domain {
                     let target = weneed_routing_core::Destination::new(
@@ -963,7 +971,7 @@ impl Hysteria2OutboundEndpoint {
                 self.prepare_udp_socket(initial_remote, deadline, cancel, scope)?;
             tokio::select! {
                 biased;
-                () = self.inner.pool.stop.cancelled() => {
+                () = self.inner.pool.stop_signal().cancelled() => {
                     return Err(failure(Phase::Connect, Kind::Cancelled));
                 }
                 () = cancel.cancelled() => {
@@ -973,7 +981,7 @@ impl Hysteria2OutboundEndpoint {
                     res.map_err(platform_error)?;
                 }
             }
-            crate::vless_quic::wrap_hysteria2_udp_socket_tracked(
+            crate::quic_socket::wrap_session_udp_socket(
                 prepared_sock,
                 authority.clone(),
                 sock_quic,
@@ -1007,7 +1015,7 @@ impl Hysteria2OutboundEndpoint {
         detour_domain: Option<&weneed_routing_core::DomainName>,
         sock_quic: NativeQuicGeneralPlan,
         authority: &crate::NetworkAuthority,
-        socket_tracker: crate::vless_quic::SocketTracker,
+        socket_tracker: SocketTracker,
     ) -> (
         Arc<dyn quinn::AsyncUdpSocket>,
         Option<Arc<HoppingUdpSocket>>,
@@ -1054,16 +1062,16 @@ impl Hysteria2OutboundEndpoint {
         &self,
         next_dest: SocketAddr,
         #[cfg_attr(
-            not(feature = "tun-tcp"),
+            not(feature = "udp-relay"),
             allow(
                 unused_variables,
-                reason = "detour domain is only forwarded when tun-tcp detour dialing is enabled"
+                reason = "detour domain is only forwarded when UDP detour dialing is enabled"
             )
         )]
         hop_domain: Option<&weneed_routing_core::DomainName>,
         sock_quic: NativeQuicGeneralPlan,
         auth_d: crate::NetworkAuthority,
-        hop_tracker: &crate::vless_quic::SocketTracker,
+        hop_tracker: &SocketTracker,
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
         let hop_deadline = Instant::now()
             + self
@@ -1071,9 +1079,9 @@ impl Hysteria2OutboundEndpoint {
                 .platform
                 .connect_timeout()
                 .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT);
-        let cancel_token = self.inner.pool.stop.clone();
+        let cancel_token = self.inner.pool.stop_signal().clone();
         let (wrapped, _hop_lease) = if let Some(detour) = self.inner.platform.detour_dialer() {
-            #[cfg(not(feature = "tun-tcp"))]
+            #[cfg(not(feature = "udp-relay"))]
             {
                 let _ = detour;
                 return Err(io::Error::new(
@@ -1081,7 +1089,7 @@ impl Hysteria2OutboundEndpoint {
                     "UDP detour unavailable",
                 ));
             }
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             {
                 let (detour_sock, hop_lease) = if let Some(domain) = hop_domain {
                     let target = weneed_routing_core::Destination::new(
@@ -1113,7 +1121,7 @@ impl Hysteria2OutboundEndpoint {
             prep.emit_initial_udp_noise()
                 .await
                 .map_err(|_| io::Error::other("hopping UDP noise emit failed"))?;
-            crate::vless_quic::wrap_hysteria2_udp_socket_tracked(
+            crate::quic_socket::wrap_session_udp_socket(
                 prep,
                 auth_d,
                 sock_quic,
@@ -1135,7 +1143,7 @@ impl Hysteria2OutboundEndpoint {
             .map_err(|_| failure(Phase::Connect, Kind::Tls))?;
         tokio::select! {
             biased;
-            () = self.inner.pool.stop.cancelled() => Err(failure(Phase::Connect, Kind::Cancelled)),
+            () = self.inner.pool.stop_signal().cancelled() => Err(failure(Phase::Connect, Kind::Cancelled)),
             () = ctx.cancel.cancelled() => Err(failure(Phase::Connect, Kind::Cancelled)),
             () = ctx.path.cancelled() => Err(failure(Phase::Connect, Kind::Cancelled)),
             res = tokio::time::timeout_at(ctx.hs_deadline.into(), connecting) => match res {
@@ -1170,7 +1178,7 @@ impl Hysteria2OutboundEndpoint {
         let ech_attempt = match &self.inner.ech {
             Some(ech) => Some(tokio::select! {
                 biased;
-                () = self.inner.pool.stop.cancelled() => {
+                () = self.inner.pool.stop_signal().cancelled() => {
                     return Err(failure(Phase::Connect, Kind::Cancelled));
                 }
                 () = cancel.cancelled() => {
@@ -1205,7 +1213,7 @@ impl Hysteria2OutboundEndpoint {
                 Ok(conn)
             }
             Err(err) => {
-                if !self.inner.pool.stop.is_cancelled()
+                if !self.inner.pool.stop_signal().is_cancelled()
                     && !cancel.is_cancelled()
                     && Instant::now() < hs_deadline
                     && let (Some(ech_ref), Some(attempt1)) =
@@ -1257,7 +1265,7 @@ impl Hysteria2OutboundEndpoint {
         endpoint: Option<quinn::Endpoint>,
         hopping_guard: Option<Arc<HoppingUdpSocket>>,
         drivers: &Arc<SessionTasks>,
-        memory_guard: crate::quic_shared::QuicMemoryGuard,
+        memory_guard: weneed_quic_transport::QuicMemoryGuard,
     ) {
         if let Some(hopper) = hopping_guard {
             hopper.mark_closed();
@@ -1354,7 +1362,7 @@ impl Hysteria2OutboundEndpoint {
                 )
                 .await?;
             if let Some(hopper) = hopping_guard
-                && ctx.resources.hopper.set(hopper).is_err()
+                && ctx.resources.install_hopper(hopper).is_err()
             {
                 return Err(failure(Phase::Connect, Kind::Internal));
             }
@@ -1391,7 +1399,7 @@ impl Hysteria2OutboundEndpoint {
             policy,
             ctx.deadline,
             cancel,
-            &self.inner.pool.stop,
+            self.inner.pool.stop_signal(),
             |cand_remote, attempt_cancel, is_staggered| async move {
                 let memory_guard = if is_staggered {
                     let Some(guard) = self.inner.memory_budget.try_reserve(ctx.cost) else {
@@ -1407,7 +1415,7 @@ impl Hysteria2OutboundEndpoint {
                 } else {
                     let handoff = tokio::select! {
                         biased;
-                        () = self.inner.pool.stop.cancelled() => {
+                        () = self.inner.pool.stop_signal().cancelled() => {
                             Err(failure(Phase::Connect, Kind::Cancelled))
                         }
                         () = attempt_cancel.cancelled() => {
@@ -1415,7 +1423,7 @@ impl Hysteria2OutboundEndpoint {
                         }
                         res = ctx
                             .resources
-                            .claim_window_handoff(&self.inner.memory_budget, ctx.cost) => res,
+                            .claim_window_handoff(&self.inner.memory_budget, ctx.cost) => res.map_err(VlessRawFailure::from),
                     };
                     if let Err(err) = handoff {
                         return Err(Hy2RaceAttemptError {
@@ -1524,7 +1532,7 @@ impl Hysteria2OutboundEndpoint {
                     Ok(conn)
                         if !attempt_cancel.is_cancelled()
                             && !cancel.is_cancelled()
-                            && !self.inner.pool.stop.is_cancelled() =>
+                            && !self.inner.pool.stop_signal().is_cancelled() =>
                     {
                         Ok(Hy2EstablishedCandidate {
                             endpoint,
@@ -1590,7 +1598,7 @@ impl Hysteria2OutboundEndpoint {
                     .install_window(&self.inner.memory_budget, ctx.cost, winner.memory_guard)?;
                 if let Some(hopper) = winner.hopping_guard {
                     ctx.resources.unregister_race_hopper(&hopper);
-                    if ctx.resources.hopper.set(hopper).is_err() {
+                    if ctx.resources.install_hopper(hopper).is_err() {
                         return Err(failure(Phase::Connect, Kind::Internal));
                     }
                 }
@@ -1652,7 +1660,7 @@ impl Hysteria2OutboundEndpoint {
                     .map_err(|_| failure(Phase::Connect, Kind::Internal))?;
                 let raw_addrs: Vec<SocketAddr> = tokio::select! {
                     biased;
-                    () = self.inner.pool.stop.cancelled() => {
+                    () = self.inner.pool.stop_signal().cancelled() => {
                         return Err(failure(Phase::Connect, Kind::Cancelled));
                     }
                     () = cancel.cancelled() => {
@@ -1792,16 +1800,17 @@ impl Hysteria2OutboundEndpoint {
             };
 
             let sid = send.id().index();
+            let flow = Arc::new(self.inner.pool.retain_stream(session));
             Ok(Hysteria2UploadReady {
                 reader: Hysteria2ClientReader {
-                    _session: Arc::clone(&session),
+                    _flow: Arc::clone(&flow),
                     recv,
                     established,
                     facts: Arc::clone(&facts),
                     counters: Arc::clone(&self.inner.counters),
                 },
                 writer: Hysteria2ClientWriter {
-                    _session: Arc::clone(&session),
+                    _flow: flow,
                     send,
                     session_id: format!("hy2-{sid}"),
                     facts,
@@ -1819,24 +1828,24 @@ impl Hysteria2OutboundEndpoint {
     /// Opens a Hysteria 2 UDP session over the pooled QUIC connection.
     ///
     /// # Errors
-    /// Returns [`TunUdpError`] if UDP relay is disabled locally or by the peer, or session setup fails.
-    #[cfg(feature = "tun-tcp")]
+    /// Returns [`UdpDispatchError`] if UDP relay is disabled locally or by the peer, or session setup fails.
+    #[cfg(feature = "udp-relay")]
     pub async fn open_udp(
         &self,
         target: &Destination,
         deadline: Instant,
         cancel: &CancellationToken,
         scope: Option<crate::ResolverScope>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
+    ) -> Result<UdpConnection, UdpDispatchError> {
         if !self.inner.plan.udp_relay() {
-            return Err(TunUdpError::Unsupported);
+            return Err(UdpDispatchError::Unsupported);
         }
         let session = self
             .get_or_connect(deadline, cancel, scope)
             .await
-            .map_err(TunUdpError::from_carrier_failure)?;
+            .map_err(UdpDispatchError::from_carrier_failure)?;
         if !session.server_udp_enabled {
-            return Err(TunUdpError::Unsupported);
+            return Err(UdpDispatchError::Unsupported);
         }
         let session_id = session.next_session_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(128);
@@ -1856,9 +1865,10 @@ impl Hysteria2OutboundEndpoint {
             .max_udp_payload_bytes()
             .map_or(DEFAULT_MAX_DATAGRAM_FRAME_SIZE, usize::from);
         let effective_max_dgram = max_dgram.min(configured_cap);
-        Ok(TunUdpConnection::from_boxed(Box::new(Hy2UdpConnection {
+        let flow = Arc::new(self.inner.pool.retain_stream(session));
+        Ok(UdpConnection::from_boxed(Box::new(Hy2UdpConnection {
             reader: Hysteria2UdpReader {
-                session: Arc::clone(&session),
+                flow: Arc::clone(&flow),
                 session_id,
                 rx,
             },
@@ -1866,96 +1876,96 @@ impl Hysteria2OutboundEndpoint {
                 session_id,
                 target_addr: target_str,
                 effective_max_dgram,
-                session,
+                flow,
             },
         })))
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct Hy2UdpReaderAdapter(Hysteria2UdpReader);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpReader for Hy2UdpReaderAdapter {
     fn recv(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<Vec<u8>, TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<Vec<u8>, UdpDispatchError>> {
         Box::pin(async move { self.0.recv().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct Hy2UdpWriterAdapter(Hysteria2UdpWriter);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpWriter for Hy2UdpWriterAdapter {
     fn send<'a>(
         &'a mut self,
         payload: &'a [u8],
-    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), UdpDispatchError>> {
         Box::pin(async move { self.0.send(payload).await.map_err(Into::into) })
     }
     fn close(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(async move { self.0.close().await.map_err(Into::into) })
     }
     fn finish(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(async move { self.0.close().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct Hy2MultiReaderAdapter(Hysteria2UdpReader);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolMultiTargetUdpReader for Hy2MultiReaderAdapter {
     fn recv_with_addr(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(Destination, Vec<u8>), TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(Destination, Vec<u8>), UdpDispatchError>> {
         Box::pin(async move { self.0.recv_with_addr().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct Hy2MultiWriterAdapter(Hysteria2UdpWriter);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolMultiTargetUdpWriter for Hy2MultiWriterAdapter {
     fn send_to<'a>(
         &'a mut self,
         target: &'a Destination,
         payload: &'a [u8],
-    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), UdpDispatchError>> {
         Box::pin(async move { self.0.send_to(target, payload).await.map_err(Into::into) })
     }
     fn close(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(async move { self.0.close().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct Hy2UdpConnection {
     reader: Hysteria2UdpReader,
     writer: Hysteria2UdpWriter,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpConnection for Hy2UdpConnection {
     fn lease(&self) -> Option<crate::PathLease> {
         None
     }
     fn split_boxed(
         self: Box<Self>,
-    ) -> (crate::udp_hooks::TunUdpReader, crate::udp_hooks::TunUdpWriter) {
+    ) -> (crate::udp_hooks::UdpReader, crate::udp_hooks::UdpWriter) {
         let conn = *self;
         (
-            crate::udp_hooks::TunUdpReader::new(Box::new(Hy2UdpReaderAdapter(conn.reader))),
-            crate::udp_hooks::TunUdpWriter::new(Box::new(Hy2UdpWriterAdapter(conn.writer))),
+            crate::udp_hooks::UdpReader::new(Box::new(Hy2UdpReaderAdapter(conn.reader))),
+            crate::udp_hooks::UdpWriter::new(Box::new(Hy2UdpWriterAdapter(conn.writer))),
         )
     }
     fn try_into_multi_target(
@@ -2061,7 +2071,7 @@ impl Hysteria2UploadReady {
 }
 
 pub struct Hysteria2ClientReader {
-    _session: Arc<PooledSession>,
+    _flow: Arc<ActiveFlow>,
     recv: quinn::RecvStream,
     established: bool,
     facts: Arc<RawSessionFacts>,
@@ -2105,7 +2115,7 @@ impl NativeSocksRead for Hysteria2ClientReader {
 }
 
 pub struct Hysteria2ClientWriter {
-    _session: Arc<PooledSession>,
+    _flow: Arc<ActiveFlow>,
     send: quinn::SendStream,
     session_id: String,
     facts: Arc<RawSessionFacts>,
@@ -2218,21 +2228,21 @@ impl StreamingRelayReport<Hysteria2ClientWriter> for AsyncRawSocksSessionReport 
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub struct Hysteria2UdpReader {
-    session: Arc<PooledSession>,
+    flow: Arc<ActiveFlow>,
     session_id: u32,
     rx: mpsc::Receiver<(String, Vec<u8>)>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl Hysteria2UdpReader {
     /// Receives the next reassembled UDP payload for this session.
     ///
     /// # Errors
     /// Returns [`io::ErrorKind::UnexpectedEof`] when the session channel closes.
     pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
-        crate::vless_quic::pool::receive_packet(&self.session.conn, &mut self.rx)
+        weneed_quic_transport::runtime::receive_packet(&self.flow.session().conn, &mut self.rx)
             .await
             .map(|(_, payload)| payload)
     }
@@ -2245,7 +2255,7 @@ impl Hysteria2UdpReader {
     pub async fn recv_with_addr(&mut self) -> io::Result<(Destination, Vec<u8>)> {
         loop {
             let (addr_str, payload) =
-                crate::vless_quic::pool::receive_packet(&self.session.conn, &mut self.rx).await?;
+                weneed_quic_transport::runtime::receive_packet(&self.flow.session().conn, &mut self.rx).await?;
             let Ok(dest) = parse_destination(&addr_str, Network::Udp) else {
                 continue;
             };
@@ -2260,25 +2270,25 @@ impl Hysteria2UdpReader {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl Drop for Hysteria2UdpReader {
     fn drop(&mut self) {
-        self.session.udp_sessions
+        self.flow.session().udp_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.session_id);
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub struct Hysteria2UdpWriter {
     session_id: u32,
     target_addr: String,
     effective_max_dgram: usize,
-    session: Arc<PooledSession>,
+    flow: Arc<ActiveFlow>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl Hysteria2UdpWriter {
     /// Sends one UDP payload to this writer's default target address.
     ///
@@ -2290,7 +2300,7 @@ impl Hysteria2UdpWriter {
         reason = "Public async UDP writer API matches sibling protocol writers called with .await"
     )]
     pub async fn send(&mut self, payload: &[u8]) -> io::Result<()> {
-        let pid = self.session.next_packet_id.fetch_add(1, Ordering::Relaxed);
+        let pid = self.flow.session().next_packet_id.fetch_add(1, Ordering::Relaxed);
         let chunks = encode_fragmented_udp(
             self.session_id,
             pid,
@@ -2299,7 +2309,7 @@ impl Hysteria2UdpWriter {
             self.effective_max_dgram,
         )?;
         for chunk in chunks {
-            self.session
+            self.flow.session()
                 .conn
                 .send_datagram(chunk)
                 .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
@@ -2318,7 +2328,7 @@ impl Hysteria2UdpWriter {
     )]
     pub async fn send_to(&mut self, target: &Destination, payload: &[u8]) -> io::Result<()> {
         let target_addr = format_destination(target);
-        let pid = self.session.next_packet_id.fetch_add(1, Ordering::Relaxed);
+        let pid = self.flow.session().next_packet_id.fetch_add(1, Ordering::Relaxed);
         let chunks = encode_fragmented_udp(
             self.session_id,
             pid,
@@ -2327,7 +2337,7 @@ impl Hysteria2UdpWriter {
             self.effective_max_dgram,
         )?;
         for chunk in chunks {
-            self.session
+            self.flow.session()
                 .conn
                 .send_datagram(chunk)
                 .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
@@ -2345,7 +2355,7 @@ impl Hysteria2UdpWriter {
         reason = "Public async UDP writer API matches sibling protocol writers called with .await"
     )]
     pub async fn close(&mut self) -> io::Result<()> {
-        self.session
+        self.flow.session()
             .udp_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2598,11 +2608,11 @@ mod tests {
         std::fs::write(&cert_path, &c1).unwrap();
         std::fs::write(&key_path, &k1).unwrap();
 
-        let reg = crate::live_reload::LiveReloadRegistry::new(
+        let reg = weneed_tls_certs::live_reload::LiveReloadRegistry::new(
             &weneed_config_adapter::NativeTrustPlan::default(),
         )
         .unwrap();
-        let _reg_guard = crate::live_reload::enter_prepare_scope(&reg);
+        let _reg_guard = weneed_tls_certs::live_reload::enter_prepare_scope(&reg);
 
         let plan = parse_hy2_outbound(&json!({
             "tag": "hy2-test",

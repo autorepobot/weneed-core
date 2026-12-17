@@ -33,15 +33,15 @@ use zeroize::Zeroizing;
 
 use std::sync::Arc;
 
-use crate::encryption_direct::EncryptionDirectControl;
+use weneed_stream_transport::encryption_direct::EncryptionDirectControl;
 use crate::encryption_server_async_buffer::{
     EncryptionBufferKind, EncryptionBufferLease, EncryptionServerBufferState,
 };
 use crate::plain_vless_tcp::PlainVlessTcpServiceError;
 use crate::raw_server_async_establish::{RawAcceptError, is_incomplete_header};
 use crate::raw_server_async_session::select_establishment;
-use crate::vless_encryption_handshake::{EncryptionRuntimeError, ServerEncryptionRuntime};
-use crate::vless_encryption_stream::{EncryptedVlessStream, EncryptedVlessStreamBuildError};
+use weneed_stream_transport::vless_encryption_handshake::{EncryptionRuntimeError, ServerEncryptionRuntime};
+use weneed_stream_transport::vless_encryption_stream::{EncryptedVlessStream, EncryptedVlessStreamBuildError};
 use crate::vless_raw_body::{BodyFacadeDuplex, BodyFacadeRead, BodyFacadeWrite, FacadeQueue};
 use crate::{DecryptedVlessRequest, VlessInboundRuntime, VlessRuntimeError};
 

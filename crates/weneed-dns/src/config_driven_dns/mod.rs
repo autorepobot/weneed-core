@@ -150,6 +150,7 @@ mod cache;
 mod execution;
 mod owner_loop;
 mod owner_state;
+mod detours;
 mod plan_builder;
 mod plan_types;
 mod query_pipeline;
@@ -201,7 +202,7 @@ use resolver_api::{dns_log_qtype, emit_legacy_dns_log, failure_for_rcode, lock_r
 use transport_wire::parse_dns_response_with_edns;
 use transport_wire::{
     DirectQueryNet, EndpointQueryIo, EndpointQueryTransport, ResponseEdns,
-    connect_dns_tcp_transport, effective_connect_deadline, map_doh_failure,
+    connect_dns_tcp_transport, map_doh_failure,
     parse_dns_response_details_bounded, parse_doh_response_with_deadline, parse_response_options,
     query_server_endpoint, query_tcp, query_udp, with_dns_path_admission,
 };
@@ -222,6 +223,7 @@ use {
 pub use plan_types::{ConfigDrivenDnsCapabilityError, PreparedDnsPlan};
 pub use plan_builder::{prepare_dns_plan, prepare_dns_plan_with_remote, prepare_dns_plan_with_remote_and_quic, prepare_dns_plan_with_remote_and_quic_limits};
 pub use types_and_handles::{ConfiguredNetworkSpawnError, ConfiguredNetworkOwnerFailure, ConfiguredNetworkReport, LookupFailure, DiscoveryRecordLookup, FrontendCname, FrontendDnsSource, FrontendDnsAnswer, DnsIngress};
+pub use resolver_api::ConfiguredNetworkStartup;
 pub use resolver_api::{ConfiguredDnsResolver, FrontendDnsPolicy, ConfiguredTcpDialer, ConfiguredRealityTargetError, ConfiguredNetworkOwner, ConfiguredNetworkObserver, ConfiguredNetworkOwnerSnapshot, ConfiguredNetworkCancellation, ConfiguredNetworkParts, spawn_configured_network, spawn_configured_network_with_platform};
 pub use transport_wire::DnsTcpTransportStream;
 pub(crate) use transport_wire::{DnsTcpConnectArgs, connect_dns_tcp_with_network_selection};

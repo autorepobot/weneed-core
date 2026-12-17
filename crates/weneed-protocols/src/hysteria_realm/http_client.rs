@@ -29,12 +29,12 @@ use weneed_routing_core::{
     AddressSelector, Destination, DnsResolverId, DomainName, Host, Network, ResolveQuery,
 };
 
-use crate::connection_budget::ConnectionPermit;
+use weneed_platform_net::connection_budget::ConnectionPermit;
 use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeTcpDispatcher};
-use crate::outbound_mux_pool::{MuxRegistryGuard, NullMuxObserver};
-use crate::raw_native::connect_plain_tcp;
-use crate::reality_async::RustlsAsyncStream;
-use crate::rule_set_fetcher::{RemoteTlsClientOptions, build_remote_tls_client_config};
+use crate::hooks::NullMuxObserver;
+use crate::plain_tcp::connect_plain_tcp;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
+use crate::tls_bridge::{RemoteTlsClientOptions, build_remote_tls_client_config};
 use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_handshake::SocksReplyVersion;
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, RawUploadReady};
@@ -1028,9 +1028,9 @@ impl RealmHttpClient {
             Host::Domain(domain)
         };
         let dest = Destination::new(Network::Tcp, host, origin.port);
-        let reg_guard = MuxRegistryGuard::register(&registry);
+        let reg_guard = registry.register();
         let outcome = dispatcher
-            .dispatch_outbound_index(detour_idx, &dest, Some(reg_guard.id), deadline, cancel)
+            .dispatch_outbound_index(detour_idx, &dest, Some(reg_guard.id()), deadline, cancel)
             .await
             .map_err(|e| io::Error::other(format!("realm detour dial failed: {e:?}")))?;
         let ready = match outcome {

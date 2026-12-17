@@ -38,7 +38,7 @@ pub use config_driven_dns::mdns::set_process_mdns_test_endpoint;
 pub use hooks::{
     DnsAsyncStream, DnsDetourClient, DnsDetourPreparer, register_dns_detour_preparer,
 };
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub use hooks::{DnsUdpDetourOpener, DnsUdpDetourSession, register_dns_udp_detour_opener};
 #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
 pub use hooks::{

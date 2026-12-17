@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-    feature = "tun-tcp",
+    feature = "udp-relay",
     feature = "transport-grpc",
     feature = "transport-httpupgrade",
     feature = "transport-xhttp"

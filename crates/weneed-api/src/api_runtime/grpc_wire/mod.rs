@@ -16,11 +16,13 @@ use tokio::task::JoinSet;
 use weneed_config_adapter::NativeApiProtocol;
 use weneed_reality_server_flight::CancellationToken;
 
+use super::events::{EventFeed, StreamAccess, StreamEnd};
 use crate::event_bus::EventDelivery;
 use crate::stats_runtime::{StatsConnectionsDisabledError, UserCounterSnapshot};
 
 use super::handlers::{
-    DispatchOutcome, StreamKind, dispatch_request, execute_reload_op, handle_group_select,
+    DispatchOutcome, ReloadDispatchError, StreamKind, dispatch_request, execute_reload_op,
+    render_reload_outcome,
     handle_mode_select, render_weneed_connections, render_weneed_groups, render_weneed_mode,
     render_weneed_stats, render_weneed_status, total_bytes, verify_credentials,
 };
@@ -93,7 +95,12 @@ pub(super) async fn serve_h2_connection(
             handle_h2_stream(p, req, respond, m, s).await;
         });
     }
-    let drain_deadline = tokio::time::sleep(Duration::from_secs(2));
+    let timeout = if phys.has_reload_reply() {
+        super::API_RELOAD_REPLY_TIMEOUT
+    } else {
+        Duration::from_secs(2)
+    };
+    let drain_deadline = tokio::time::sleep(timeout);
     tokio::pin!(drain_deadline);
     let mut conn_closed = false;
     while !active_streams.is_empty() || !conn_closed {
@@ -143,18 +150,18 @@ fn extract_h2_headers_and_authority<B>(req: &http::Request<B>) -> (HeaderMap, Op
     (headers, authority)
 }
 
-fn send_h2_gate_rejection(
+fn send_h2_gate_rejection<B>(
     respond: &mut SendResponse<Bytes>,
-    is_grpc: bool,
+    request: &http::Request<B>,
     grpc_status: &'static str,
     http_status: StatusCode,
     grpc_msg: &str,
     http_msg: &str,
 ) {
-    if is_grpc {
+    if is_grpc_request(request) {
         send_grpc_error(respond, grpc_status, grpc_msg);
     } else {
-        send_h2_json_err(respond, http_status, http_msg, &[]);
+        send_h2_json_err(respond, http_status, http_msg, &[], request.method() == Method::HEAD);
     }
 }
 
@@ -201,7 +208,6 @@ async fn handle_h2_stream(
     let req_path = req.uri().path().to_owned();
     let is_grpc = is_grpc_request(&req);
     if !conn_meta.still_authorized(&st) {
-        st.auth_revoke.cancel();
         st.bridge
             .event_bus
             .publish_auth_failure("authEpochRevoked", &req_path);
@@ -212,7 +218,7 @@ async fn handle_h2_stream(
         };
         send_h2_gate_rejection(
             &mut respond,
-            is_grpc,
+            &req,
             grpc_code,
             http_code,
             "authentication session expired or revoked",
@@ -231,7 +237,7 @@ async fn handle_h2_stream(
             .publish_auth_failure("loopbackHostRejected", &req_path);
         send_h2_gate_rejection(
             &mut respond,
-            is_grpc,
+            &req,
             GRPC_PERMISSION_DENIED,
             status,
             "Host header forbidden on loopback listener",
@@ -248,7 +254,7 @@ async fn handle_h2_stream(
             .publish_auth_failure("originForbidden", &req_path);
         send_h2_gate_rejection(
             &mut respond,
-            is_grpc,
+            &req,
             GRPC_PERMISSION_DENIED,
             StatusCode::FORBIDDEN,
             "Origin not allowed",
@@ -338,7 +344,10 @@ async fn handle_h2_http_stream(
         DEFAULT_MAX_BODY_BYTES
     };
     let Ok(body) = read_h2_body(req.into_body(), body_limit, &stop).await else {
-        send_h2_json_err(respond, StatusCode::PAYLOAD_TOO_LARGE, "request body too large or timed out", &cors_headers);
+        send_h2_json_err(
+            respond, StatusCode::PAYLOAD_TOO_LARGE, "request body too large or timed out",
+            &cors_headers, method == Method::HEAD,
+        );
         return;
     };
 
@@ -363,7 +372,7 @@ async fn handle_h2_http_stream(
         st.bridge
             .event_bus
             .publish_auth_failure("csrfGateRejected", &req_path);
-        send_h2_json_err(respond, status, msg, &cors_headers);
+        send_h2_json_err(respond, status, msg, &cors_headers, parsed.method == Method::HEAD);
         return;
     }
 
@@ -371,11 +380,13 @@ async fn handle_h2_http_stream(
         st.bridge
             .event_bus
             .publish_auth_failure("credentialsRejected", &req_path);
-        send_h2_json_err(respond, status, msg, &cors_headers);
+        send_h2_json_err(respond, status, msg, &cors_headers, parsed.method == Method::HEAD);
         return;
     }
 
     let is_head = parsed.method == Method::HEAD;
+    let _reply = (parsed.method == Method::POST && parsed.path == "/api/v1/reload")
+        .then(|| phys.reload_reply());
     match dispatch_request(parsed, Arc::clone(&st), cors_headers).await {
         DispatchOutcome::Immediate(resp) => {
             send_h2_raw_response(
@@ -388,7 +399,7 @@ async fn handle_h2_http_stream(
             );
         }
         DispatchOutcome::Stream(kind, extra_headers) => {
-            run_h2_stream(phys, respond, kind, &extra_headers, st, &conn_meta, stop).await;
+            run_h2_stream(Arc::clone(&phys), respond, kind, &extra_headers, st, &conn_meta, stop).await;
         }
     }
 }
@@ -463,7 +474,8 @@ async fn read_h2_body(
             return Err("H2 payload exceeds limit");
         }
         out.extend_from_slice(&chunk);
-        let _ = recv.flow_control().release_capacity(chunk.len());
+        recv.flow_control().release_capacity(chunk.len())
+            .map_err(|_| "failed returning H2 body capacity")?;
     }
 }
 
@@ -472,6 +484,7 @@ fn send_h2_json_err(
     status: StatusCode,
     msg: &str,
     cors_headers: &[(String, String)],
+    is_head: bool,
 ) {
     let mut s = String::with_capacity(msg.len() + 24);
     s.push_str("{\"error\":");
@@ -483,7 +496,7 @@ fn send_h2_json_err(
         Some("application/json; charset=utf-8"),
         cors_headers,
         s.into_bytes(),
-        false,
+        is_head,
     );
 }
 
@@ -559,6 +572,7 @@ async fn run_h2_stream(
                 StatusCode::BAD_REQUEST,
                 "WebSocket upgrade requires HTTP/1.1 connection",
                 extra_headers,
+                false,
             );
         }
         StreamKind::EventsSse { resume } => {
@@ -573,65 +587,32 @@ async fn run_h2_stream(
     }
 }
 
+impl H2StreamCtx<'_> {
+    fn access(&self) -> StreamAccess<'_> {
+        StreamAccess::new(&self.state, Some(&self.phys), self.conn_meta, &self.stop)
+    }
+}
+
 async fn run_h2_events_sse(
     respond: &mut SendResponse<Bytes>,
     resume: Option<&(Option<String>, u64)>,
     extra_headers: &[(String, String)],
     ctx: H2StreamCtx<'_>,
 ) {
+    let mut feed = EventFeed::new(ctx.access(), resume);
     let Some(mut send) =
         start_h2_stream_response(respond, "text/event-stream; charset=utf-8", extra_headers)
     else {
         return;
     };
-    let resume_ref = resume.map(|(b, seq)| (b.as_deref(), *seq));
-    let mut sub = ctx.state.bridge.event_bus.subscribe(resume_ref);
-    let mut poll_auth = tokio::time::interval(Duration::from_millis(250));
-    poll_auth.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            biased;
-            () = ctx.stop.cancelled() => {
-                let _ = send.send_data(Bytes::new(), true);
-                break;
-            }
-            () = ctx.state.auth_revoke.cancelled() => {
-                let gap = ctx.state.bridge.event_bus.format_delivery_json(&EventDelivery::Gap {
-                    reason: "authChanged",
-                    dropped_count: 0,
-                    from_seq: ctx.state.bridge.event_bus.current_seq().saturating_add(1),
-                    next_seq: ctx.state.bridge.event_bus.current_seq().saturating_add(1),
-                });
-                let sse = format!("event: gap\ndata: {gap}\n\n");
-                let _ = send.send_data(Bytes::from(sse), true);
-                break;
-            }
-            _ = poll_auth.tick(), if ConnSessionMeta::has_live_auth_checks(&ctx.state) => {
-                #[cfg(unix)]
-                let _ = enforce_unix_acl_tick(&ctx.phys);
-                let cur = ctx.phys.current_state();
-                if !ctx.conn_meta.still_authorized(&cur) {
-                    let _ = send.send_data(Bytes::new(), true);
-                    break;
-                }
-            }
-            delivery = sub.next() => {
-                let json = ctx.state.bridge.event_bus.format_delivery_json(&delivery);
-                let chunk = match &delivery {
-                    EventDelivery::Event(ev) => format!(
-                        "id: {}:{}\nevent: {}\ndata: {}\n\n",
-                        ctx.state.bridge.event_bus.boot_id(),
-                        ev.seq,
-                        ev.kind,
-                        json
-                    ),
-                    EventDelivery::Gap { .. } => format!("event: gap\ndata: {json}\n\n"),
-                };
-                if send.send_data(Bytes::from(chunk), false).is_err() {
-                    break;
-                }
-            }
-        }
+    let encode = |event: &EventDelivery| Bytes::from(ctx.state.bridge.event_bus.format_sse_frame(event));
+    if let Some(end) = event_output::pump(&mut send, &mut feed, encode).await {
+        let last = if end == StreamEnd::Revoked {
+            encode(&feed.access.changed_gap())
+        } else {
+            Bytes::new()
+        };
+        event_output::finish(&mut send, last);
     }
 }
 
@@ -649,11 +630,12 @@ async fn run_h2_clash_traffic(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut prev_up = 0u64;
     let mut prev_down = 0u64;
+    let mut access = ctx.access();
     loop {
         tokio::select! {
             biased;
-            () = ctx.stop.cancelled() => break,
-            () = ctx.state.auth_revoke.cancelled() => break,
+            _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => return,
+            _ = access.closed() => break,
             _ = ticker.tick() => {
                 #[cfg(unix)]
                 let _ = enforce_unix_acl_tick(&ctx.phys);
@@ -669,13 +651,13 @@ async fn run_h2_clash_traffic(
                 let payload = format!(
                     "{{\"up\":{up_rate},\"down\":{down_rate},\"uploadTotal\":{up_tot},\"downloadTotal\":{down_tot}}}\n"
                 );
-                if send.send_data(Bytes::from(payload), false).is_err() {
-                    break;
+                if !event_output::write(&mut send, &mut access, Bytes::from(payload)).await {
+                    return;
                 }
             }
         }
     }
-    let _ = send.send_data(Bytes::new(), true);
+    event_output::finish(&mut send, Bytes::new());
 }
 
 async fn run_h2_clash_logs(
@@ -683,44 +665,24 @@ async fn run_h2_clash_logs(
     extra_headers: &[(String, String)],
     ctx: H2StreamCtx<'_>,
 ) {
+    let mut feed = EventFeed::new(ctx.access(), None);
     let Some(mut send) =
         start_h2_stream_response(respond, "application/json; charset=utf-8", extra_headers)
     else {
         return;
     };
-    let mut sub = ctx.state.bridge.event_bus.subscribe(None);
-    let mut poll_auth = tokio::time::interval(Duration::from_millis(250));
-    poll_auth.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            biased;
-            () = ctx.stop.cancelled() => break,
-            () = ctx.state.auth_revoke.cancelled() => break,
-            _ = poll_auth.tick(), if ConnSessionMeta::has_live_auth_checks(&ctx.state) => {
-                #[cfg(unix)]
-                let _ = enforce_unix_acl_tick(&ctx.phys);
-                let cur = ctx.phys.current_state();
-                if !ctx.conn_meta.still_authorized(&cur) {
-                    break;
-                }
-            }
-            delivery = sub.next() => {
-                let cur = ctx.phys.current_state();
-                if !ctx.conn_meta.still_authorized(&cur) {
-                    break;
-                }
-                let raw = ctx.state.bridge.event_bus.format_delivery_json(&delivery);
-                let mut line = String::from("{\"type\":\"info\",\"payload\":");
-                push_json_str(&mut line, &raw);
-                line.push_str("}\n");
-                if send.send_data(Bytes::from(line), false).is_err() {
-                    break;
-                }
-            }
-        }
+    let encode = |event: &EventDelivery| {
+        let raw = ctx.state.bridge.event_bus.format_delivery_json(event);
+        let mut line = String::from("{\"type\":\"info\",\"payload\":");
+        push_json_str(&mut line, &raw);
+        line.push_str("}\n");
+        Bytes::from(line)
+    };
+    if event_output::pump(&mut send, &mut feed, encode).await.is_some() {
+        event_output::finish(&mut send, Bytes::new());
     }
-    let _ = send.send_data(Bytes::new(), true);
 }
 
+mod event_output;
 mod rpc_handlers;
 use rpc_handlers::{dispatch_grpc_rpc, send_grpc_error};

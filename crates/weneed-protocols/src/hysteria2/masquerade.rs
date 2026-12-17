@@ -23,8 +23,8 @@ use weneed_config_adapter::{
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{DomainName, ResolveQuery};
 
-use crate::reality_async::RustlsAsyncStream;
-use crate::rule_set_fetcher::{RemoteTlsClientOptions, build_remote_tls_client_config};
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
+use crate::tls_bridge::{RemoteTlsClientOptions, build_remote_tls_client_config};
 use crate::server_resolution::ServerResolutionBackend;
 use crate::{PlatformNetwork, PlatformNetworkPurpose};
 
@@ -391,9 +391,9 @@ async fn dial_upstream_tcp(
                 deadline,
                 || {
                     if cancel.is_cancelled() {
-                        Err(crate::platform_network::PlatformNetworkError::Cancelled)
+                        Err(weneed_platform_net::platform_network::PlatformNetworkError::Cancelled)
                     } else if Instant::now() >= deadline {
-                        Err(crate::platform_network::PlatformNetworkError::DeadlineExceeded)
+                        Err(weneed_platform_net::platform_network::PlatformNetworkError::DeadlineExceeded)
                     } else {
                         Ok(())
                     }
@@ -471,7 +471,7 @@ async fn proxy_upstream_request(
             }
             #[cfg(unix)]
             Hysteria2MasqueradeProxyTarget::Unix { path } => {
-                let mut unix = crate::listener_socket::connect_unix_stream(path.as_ref()).await?;
+                let mut unix = weneed_platform_net::listener_socket::connect_unix_stream(path.as_ref()).await?;
                 let host_hdr = if rewrite_host {
                     "localhost".to_owned()
                 } else {

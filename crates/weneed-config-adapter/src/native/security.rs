@@ -1384,16 +1384,29 @@ fn prepare_alpn(
     if xhttp_version.is_some_and(|selection| selection.auto) {
         let offered =
             provided.unwrap_or_else(|| Value::Array(vec!["h2".into(), "http/1.1".into()]));
-        if !offered.is_array() {
-            return Err(invalid(
-                settings.field_path("alpn"),
-                "ALPN must be an array of protocol IDs",
-            ));
+        let path = settings.field_path("alpn");
+        let Some(protocols) = offered.as_array() else {
+            return Err(invalid(&path, "ALPN must be an array of protocol IDs"));
+        };
+        if protocols.iter().any(|token| token.as_str() == Some("h3")) {
+            return Err(invalid(&path, "XHTTP auto is TCP-only; set httpVersion to \"h3\" for HTTP/3"));
+        }
+        let mut seen = HashSet::new();
+        if !protocols.iter().all(|token| {
+            token.as_str().is_some_and(|id| matches!(id, "h2" | "http/1.1") && seen.insert(id))
+        }) {
+            return Err(invalid(&path, "XHTTP auto ALPN must contain only unique \"h2\" or \"http/1.1\" tokens"));
         }
         fields.insert("alpn".to_owned(), offered);
         return Ok(no_alpn);
     }
     let xhttp_version = xhttp_version.map(|selection| selection.versions);
+    if let (Role::Server, Some(versions)) = (role, xhttp_version) {
+        let path = settings.field_path("alpn");
+        let (offered, empty) = inbound_xhttp_alpn(versions, provided, &path)?;
+        fields.insert("alpn".to_owned(), offered);
+        return Ok(empty);
+    }
     let fixed_h1 = xhttp_version == Some(XhttpVersions::Single(XhttpHttpVersion::H1));
     if provided.as_ref().is_some_and(Value::is_null)
         || (no_alpn
@@ -1428,57 +1441,11 @@ fn prepare_alpn(
         }
         return Ok(no_alpn);
     };
-    if versions.includes(XhttpHttpVersion::H3) && versions.tcp_versions().is_some() {
-        let enabled = [
-            (XhttpHttpVersion::H2, "h2"),
-            (XhttpHttpVersion::H1, "http/1.1"),
-            (XhttpHttpVersion::H3, "h3"),
-        ]
-        .into_iter()
-        .filter_map(|(version, token)| versions.includes(version).then_some(Value::from(token)))
-        .collect::<Vec<_>>();
-        let offered = provided.unwrap_or_else(|| Value::Array(enabled.clone()));
-        let accepts = offered.as_array().is_some_and(|protocols| {
-            let unique = protocols
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<HashSet<_>>();
-            unique.len() == protocols.len()
-                && unique.contains("h3")
-                && (unique.contains("h2") || unique.contains("http/1.1"))
-                && protocols.iter().all(|protocol| enabled.contains(protocol))
-        });
-        if !accepts {
-            return Err(invalid(
-                settings.field_path("alpn"),
-                "mixed XHTTP needs h3 and at least one enabled TCP ALPN",
-            ));
-        }
-        fields.insert("alpn".to_owned(), offered);
-        return Ok(false);
-    }
     let XhttpVersions::Single(version) = versions else {
-        let default_alpn = Value::Array(vec!["h2".into(), "http/1.1".into()]);
-        let offered = provided.unwrap_or(default_alpn);
-        let valid = offered.as_array().is_some_and(|protocols| {
-            let unique = protocols
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<HashSet<_>>();
-            !protocols.is_empty()
-                && unique.len() == protocols.len()
-                && unique
-                    .iter()
-                    .all(|token| matches!(*token, "h2" | "http/1.1"))
-        });
-        if !valid {
-            return Err(invalid(
-                settings.field_path("alpn"),
-                "mixed H1/H2 ALPN must be a non-empty unique subset of [\"h2\", \"http/1.1\"]",
-            ));
-        }
-        fields.insert("alpn".to_owned(), offered);
-        return Ok(false);
+        return Err(invalid(
+            settings.field_path("alpn"),
+            "explicit outbound XHTTP requires one HTTP version",
+        ));
     };
     let protocol = match version {
         XhttpHttpVersion::H1 => "http/1.1",
@@ -1504,6 +1471,38 @@ fn prepare_alpn(
     }
     fields.insert("alpn".to_owned(), offered);
     Ok(no_alpn)
+}
+
+fn inbound_xhttp_alpn(
+    versions: XhttpVersions,
+    provided: Option<Value>,
+    path: &str,
+) -> Result<(Value, bool), ConfigError> {
+    let enabled = [
+        (XhttpHttpVersion::H2, "h2"),
+        (XhttpHttpVersion::H1, "http/1.1"),
+        (XhttpHttpVersion::H3, "h3"),
+    ]
+    .into_iter()
+    .filter_map(|(version, token)| versions.includes(version).then_some(Value::from(token)))
+    .collect::<Vec<_>>();
+    let Some(offered) = provided else {
+        return Ok((Value::Array(enabled), false));
+    };
+    let Some(protocols) = offered.as_array() else {
+        return Err(invalid(path, "ALPN must be an array of protocol IDs"));
+    };
+    if protocols.is_empty() && versions == XhttpVersions::Single(XhttpHttpVersion::H1) {
+        return Ok((offered, true));
+    }
+    // Exact cardinality and membership preserve priority without duplicates.
+    if protocols.len() != enabled.len() || !enabled.iter().all(|token| protocols.contains(token)) {
+        return Err(invalid(
+            path,
+            "XHTTP ALPN must contain each enabled protocol exactly once; change httpVersions to change which versions are enabled",
+        ));
+    }
+    Ok((offered, false))
 }
 
 pub(super) fn tls_options(

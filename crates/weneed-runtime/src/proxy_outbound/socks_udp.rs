@@ -2,35 +2,35 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use std::io;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::net::Ipv6Addr;
 use std::net::{IpAddr, Ipv4Addr};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::sync::Arc;
 use std::time::Instant;
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::DomainName;
 use weneed_routing_core::{Destination, Host};
 
 use crate::TcpDispatchError;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::platform_network::LeasedUdpSocket;
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::{TunUdpError, TunUdpReader, TunUdpWriter};
+#[cfg(feature = "udp-relay")]
+use weneed_protocols::udp_hooks::{UdpDispatchError, UdpReader, UdpWriter};
 use crate::vless_raw_io::OwnedRawIo;
 use crate::vless_raw_state::{
     VlessRawFailure, VlessRawFailureKind as Kind, VlessRawPhase as Phase,
 };
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::MAX_UDP_FRAME;
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(crate) enum SocksUdpConnectionKind {
     SingUotV2 {
         read: ReadHalf<OwnedRawIo>,
@@ -53,8 +53,8 @@ pub(crate) enum SocksUdpConnectionKind {
         header: Vec<u8>,
     },
     DetourNative {
-        reader: Box<crate::tun_udp_outbound::TunUdpReader>,
-        writer: Box<crate::tun_udp_outbound::TunUdpWriter>,
+        reader: Box<weneed_protocols::udp_hooks::UdpReader>,
+        writer: Box<weneed_protocols::udp_hooks::UdpWriter>,
         _stream_permit: Option<crate::connection_budget::StreamPermit>,
         ctrl_read: ReadHalf<OwnedRawIo>,
         _ctrl_write: WriteHalf<OwnedRawIo>,
@@ -62,7 +62,7 @@ pub(crate) enum SocksUdpConnectionKind {
     },
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl SocksUdpConnectionKind {
     pub(crate) const fn supports_multi_target(&self) -> bool {
         matches!(
@@ -151,20 +151,20 @@ impl SocksUdpConnectionKind {
         }
     }
 
-    pub(crate) fn split(self) -> (TunUdpReader, TunUdpWriter) {
+    pub(crate) fn split(self) -> (UdpReader, UdpWriter) {
         let (r, w) = self.split_raw();
         (
-            TunUdpReader::new(Box::new(crate::tun_udp_outbound::RuntimeUdpReader::SocksUdp(
+            UdpReader::new(Box::new(crate::udp_outbound::RuntimeUdpReader::SocksUdp(
                 Box::new(r),
             ))),
-            TunUdpWriter::new(Box::new(crate::tun_udp_outbound::RuntimeUdpWriter::SocksUdp(
+            UdpWriter::new(Box::new(crate::udp_outbound::RuntimeUdpWriter::SocksUdp(
                 Box::new(w),
             ))),
         )
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(crate) enum SocksUdpReader {
     SingUotV2 {
         io: ReadHalf<OwnedRawIo>,
@@ -188,19 +188,19 @@ pub(crate) enum SocksUdpReader {
         ctrl_read: ReadHalf<OwnedRawIo>,
     },
     DetourNative {
-        reader: Box<crate::tun_udp_outbound::TunUdpReader>,
+        reader: Box<weneed_protocols::udp_hooks::UdpReader>,
         ctrl_read: ReadHalf<OwnedRawIo>,
     },
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 async fn recv_sing_uot_v2_frame(
     io: &mut ReadHalf<OwnedRawIo>,
     prefix: &mut Vec<u8>,
     frame: &mut Vec<u8>,
     offset: &mut usize,
     length: &mut Option<usize>,
-) -> Result<Vec<u8>, TunUdpError> {
+) -> Result<Vec<u8>, UdpDispatchError> {
     let target_len = loop {
         if let Some(len) = *length {
             break len;
@@ -213,7 +213,7 @@ async fn recv_sing_uot_v2_frame(
         if let Some(&len_bytes) = prefix.first_chunk::<2>() {
             let len = usize::from(u16::from_be_bytes(len_bytes));
             prefix.clear();
-            frame.try_reserve_exact(len).map_err(|_| TunUdpError::Wire)?;
+            frame.try_reserve_exact(len).map_err(|_| UdpDispatchError::Wire)?;
             frame.resize(len, 0);
             *offset = 0;
             *length = Some(len);
@@ -221,7 +221,7 @@ async fn recv_sing_uot_v2_frame(
     };
     while *offset < target_len {
         let Some(dst) = frame.get_mut(*offset..) else {
-            return Err(TunUdpError::Wire);
+            return Err(UdpDispatchError::Wire);
         };
         let n = io.read(dst).await?;
         if n == 0 {
@@ -233,9 +233,9 @@ async fn recv_sing_uot_v2_frame(
     Ok(std::mem::take(frame))
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl SocksUdpReader {
-    pub(crate) async fn recv(&mut self) -> Result<Vec<u8>, TunUdpError> {
+    pub(crate) async fn recv(&mut self) -> Result<Vec<u8>, UdpDispatchError> {
         match self {
             Self::SingUotV2 {
                 io,
@@ -260,16 +260,16 @@ impl SocksUdpReader {
                         res = ctrl_read.read(&mut ctrl_buf) => match res {
                             Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
                             Ok(_) => {}
-                            Err(err) => return Err(TunUdpError::Io(err.kind())),
+                            Err(err) => return Err(UdpDispatchError::Io(err.kind())),
                         },
                         res = socket.recv(&mut buf) => {
                             let n = res?;
                             let Some(datagram) = buf.get(..n) else {
-                                return Err(TunUdpError::Wire);
+                                return Err(UdpDispatchError::Wire);
                             };
                             if let Some(payload_offset) = parse_socks5_udp_header(datagram)? {
                                 let Some(payload) = datagram.get(payload_offset..) else {
-                                    return Err(TunUdpError::Wire);
+                                    return Err(UdpDispatchError::Wire);
                                 };
                                 return Ok(payload.to_vec());
                             }
@@ -286,13 +286,13 @@ impl SocksUdpReader {
                         res = ctrl_read.read(&mut ctrl_buf) => match res {
                             Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
                             Ok(_) => {}
-                            Err(err) => return Err(TunUdpError::Io(err.kind())),
+                            Err(err) => return Err(UdpDispatchError::Io(err.kind())),
                         },
                         res = Box::pin(reader.recv()) => {
                             let pkt = res?;
                             if let Some(payload_offset) = parse_socks5_udp_header(&pkt)? {
                                 let Some(payload) = pkt.get(payload_offset..) else {
-                                    return Err(TunUdpError::Wire);
+                                    return Err(UdpDispatchError::Wire);
                                 };
                                 return Ok(payload.to_vec());
                             }
@@ -305,7 +305,7 @@ impl SocksUdpReader {
     }
 
     /// Receives one packet preserving the exact decoded SOCKS5/`UoT` reply address.
-    pub(crate) async fn recv_with_addr(&mut self) -> Result<(Destination, Vec<u8>), TunUdpError> {
+    pub(crate) async fn recv_with_addr(&mut self) -> Result<(Destination, Vec<u8>), UdpDispatchError> {
         match self {
             Self::SingUotV2Multi { reader } | Self::SingUotV1 { reader } => {
                 reader.recv().await.map_err(Into::into)
@@ -321,16 +321,16 @@ impl SocksUdpReader {
                         res = ctrl_read.read(&mut ctrl_buf) => match res {
                             Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
                             Ok(_) => {}
-                            Err(err) => return Err(TunUdpError::Io(err.kind())),
+                            Err(err) => return Err(UdpDispatchError::Io(err.kind())),
                         },
                         res = socket.recv(&mut buf) => {
                             let n = res?;
                             let Some(datagram) = buf.get(..n) else {
-                                return Err(TunUdpError::Wire);
+                                return Err(UdpDispatchError::Wire);
                             };
                             if let Some((dest, payload_offset)) = parse_socks5_udp_header_with_dest(datagram)? {
                                 let Some(payload) = datagram.get(payload_offset..) else {
-                                    return Err(TunUdpError::Wire);
+                                    return Err(UdpDispatchError::Wire);
                                 };
                                 return Ok((dest, payload.to_vec()));
                             }
@@ -346,13 +346,13 @@ impl SocksUdpReader {
                         res = ctrl_read.read(&mut ctrl_buf) => match res {
                             Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
                             Ok(_) => {}
-                            Err(err) => return Err(TunUdpError::Io(err.kind())),
+                            Err(err) => return Err(UdpDispatchError::Io(err.kind())),
                         },
                         res = Box::pin(reader.recv()) => {
                             let pkt = res?;
                             if let Some((dest, payload_offset)) = parse_socks5_udp_header_with_dest(&pkt)? {
                                 let Some(payload) = pkt.get(payload_offset..) else {
-                                    return Err(TunUdpError::Wire);
+                                    return Err(UdpDispatchError::Wire);
                                 };
                                 return Ok((dest, payload.to_vec()));
                             }
@@ -360,12 +360,12 @@ impl SocksUdpReader {
                     }
                 }
             }
-            Self::SingUotV2 { .. } => Err(TunUdpError::Unsupported),
+            Self::SingUotV2 { .. } => Err(UdpDispatchError::Unsupported),
         }
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(crate) enum SocksUdpWriter {
     SingUotV2 {
         io: WriteHalf<OwnedRawIo>,
@@ -384,18 +384,18 @@ pub(crate) enum SocksUdpWriter {
         header: Vec<u8>,
     },
     DetourNative {
-        writer: Box<crate::tun_udp_outbound::TunUdpWriter>,
+        writer: Box<weneed_protocols::udp_hooks::UdpWriter>,
         _stream_permit: Option<crate::connection_budget::StreamPermit>,
         _ctrl_write: WriteHalf<OwnedRawIo>,
         header: Vec<u8>,
     },
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl SocksUdpWriter {
-    pub(crate) async fn send(&mut self, payload: &[u8]) -> Result<(), TunUdpError> {
+    pub(crate) async fn send(&mut self, payload: &[u8]) -> Result<(), UdpDispatchError> {
         let Ok(len_u16) = u16::try_from(payload.len()) else {
-            return Err(TunUdpError::Wire);
+            return Err(UdpDispatchError::Wire);
         };
         match self {
             Self::SingUotV2 { io } => {
@@ -440,15 +440,15 @@ impl SocksUdpWriter {
         &mut self,
         target: &Destination,
         payload: &[u8],
-    ) -> Result<(), TunUdpError> {
+    ) -> Result<(), UdpDispatchError> {
         let Ok(len_u16) = u16::try_from(payload.len()) else {
-            return Err(TunUdpError::Wire);
+            return Err(UdpDispatchError::Wire);
         };
         match self {
             Self::SingUotV2Multi { io, .. } | Self::SingUotV1 { io, .. } => {
                 let mut frame = Vec::with_capacity(64 + 2 + payload.len());
                 encode_uot_v1_dest(&mut frame, target.host(), target.port())
-                    .map_err(|()| TunUdpError::Wire)?;
+                    .map_err(|()| UdpDispatchError::Wire)?;
                 frame.extend_from_slice(&len_u16.to_be_bytes());
                 frame.extend_from_slice(payload);
                 io.write_all(&frame).await?;
@@ -459,7 +459,7 @@ impl SocksUdpWriter {
                 let mut pkt = Vec::with_capacity(32 + payload.len());
                 pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
                 encode_socks5_dest(&mut pkt, target.host(), target.port())
-                    .map_err(|()| TunUdpError::Wire)?;
+                    .map_err(|()| UdpDispatchError::Wire)?;
                 pkt.extend_from_slice(payload);
                 let count = socket.send(&pkt).await?;
                 if count != pkt.len() {
@@ -471,15 +471,15 @@ impl SocksUdpWriter {
                 let mut pkt = Vec::with_capacity(32 + payload.len());
                 pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
                 encode_socks5_dest(&mut pkt, target.host(), target.port())
-                    .map_err(|()| TunUdpError::Wire)?;
+                    .map_err(|()| UdpDispatchError::Wire)?;
                 pkt.extend_from_slice(payload);
                 Box::pin(writer.send(&pkt)).await
             }
-            Self::SingUotV2 { .. } => Err(TunUdpError::Unsupported),
+            Self::SingUotV2 { .. } => Err(UdpDispatchError::Unsupported),
         }
     }
 
-    pub(crate) async fn finish(&mut self) -> Result<(), TunUdpError> {
+    pub(crate) async fn finish(&mut self) -> Result<(), UdpDispatchError> {
         match self {
             Self::SingUotV2 { io }
             | Self::SingUotV2Multi { io, .. }
@@ -493,20 +493,20 @@ impl SocksUdpWriter {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
-pub(super) fn parse_socks5_udp_header(pkt: &[u8]) -> Result<Option<usize>, TunUdpError> {
+#[cfg(feature = "udp-relay")]
+pub(super) fn parse_socks5_udp_header(pkt: &[u8]) -> Result<Option<usize>, UdpDispatchError> {
     Ok(parse_socks5_udp_header_with_dest(pkt)?.map(|(_, offset)| offset))
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(super) fn parse_socks5_udp_header_with_dest(
     pkt: &[u8],
-) -> Result<Option<(Destination, usize)>, TunUdpError> {
+) -> Result<Option<(Destination, usize)>, UdpDispatchError> {
     let Some((&[rsv0, rsv1, frag, atyp], rest)) = pkt.split_first_chunk::<4>() else {
-        return Err(TunUdpError::Wire);
+        return Err(UdpDispatchError::Wire);
     };
     if rsv0 != 0 || rsv1 != 0 {
-        return Err(TunUdpError::Wire);
+        return Err(UdpDispatchError::Wire);
     }
     if frag != 0 {
         // RFC 1928 FRAG != 0 is unsupported; drop datagram.
@@ -515,13 +515,13 @@ pub(super) fn parse_socks5_udp_header_with_dest(
     let (host, after_addr, payload_offset) = match atyp {
         0x01 => {
             let Some((&v4, tail)) = rest.split_first_chunk::<4>() else {
-                return Err(TunUdpError::Wire);
+                return Err(UdpDispatchError::Wire);
             };
             (Host::Ip(IpAddr::V4(Ipv4Addr::from(v4))), tail, 10)
         }
         0x04 => {
             let Some((&v6, tail)) = rest.split_first_chunk::<16>() else {
-                return Err(TunUdpError::Wire);
+                return Err(UdpDispatchError::Wire);
             };
             (
                 Host::Ip(IpAddr::V6(Ipv6Addr::from(v6)).to_canonical()),
@@ -531,20 +531,20 @@ pub(super) fn parse_socks5_udp_header_with_dest(
         }
         0x03 => {
             let Some((&len_byte, after_len)) = rest.split_first() else {
-                return Err(TunUdpError::Wire);
+                return Err(UdpDispatchError::Wire);
             };
             let len = usize::from(len_byte);
             let Some((dom_bytes, tail)) = after_len.split_at_checked(len) else {
-                return Err(TunUdpError::Wire);
+                return Err(UdpDispatchError::Wire);
             };
-            let text = std::str::from_utf8(dom_bytes).map_err(|_| TunUdpError::Wire)?;
-            let domain = DomainName::new(text.to_owned()).map_err(|_| TunUdpError::Wire)?;
+            let text = std::str::from_utf8(dom_bytes).map_err(|_| UdpDispatchError::Wire)?;
+            let domain = DomainName::new(text.to_owned()).map_err(|_| UdpDispatchError::Wire)?;
             (Host::Domain(domain), tail, 5 + len + 2)
         }
-        _ => return Err(TunUdpError::Wire),
+        _ => return Err(UdpDispatchError::Wire),
     };
     let Some((&port_bytes, _)) = after_addr.split_first_chunk::<2>() else {
-        return Err(TunUdpError::Wire);
+        return Err(UdpDispatchError::Wire);
     };
     let port = u16::from_be_bytes(port_bytes);
     Ok(Some((
@@ -553,14 +553,14 @@ pub(super) fn parse_socks5_udp_header_with_dest(
     )))
 }
 
-#[cfg(feature = "tun-tcp")]
-pub(super) fn map_raw_failure_to_tun_udp(failure: VlessRawFailure) -> TunUdpError {
+#[cfg(feature = "udp-relay")]
+pub(super) fn map_raw_failure_to_tun_udp(failure: VlessRawFailure) -> UdpDispatchError {
     match failure.kind {
-        Kind::Cancelled => TunUdpError::Dispatch(TcpDispatchError::Cancelled),
-        Kind::Deadline => TunUdpError::Dispatch(TcpDispatchError::DeadlineExceeded),
-        Kind::Platform(err) => TunUdpError::Platform(err),
-        Kind::Io(kind) => TunUdpError::Io(kind),
-        _ => TunUdpError::Wire,
+        Kind::Cancelled => UdpDispatchError::Dispatch(TcpDispatchError::Cancelled),
+        Kind::Deadline => UdpDispatchError::Dispatch(TcpDispatchError::DeadlineExceeded),
+        Kind::Platform(err) => UdpDispatchError::Platform(err),
+        Kind::Io(kind) => UdpDispatchError::Io(kind),
+        _ => UdpDispatchError::Wire,
     }
 }
 
@@ -609,7 +609,7 @@ pub(super) fn encode_socks5_dest(out: &mut Vec<u8>, host: &Host, port: u16) -> R
     Ok(())
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(super) fn encode_uot_v1_dest(out: &mut Vec<u8>, host: &Host, port: u16) -> Result<(), ()> {
     match host {
         Host::Ip(ip) => match ip.to_canonical() {

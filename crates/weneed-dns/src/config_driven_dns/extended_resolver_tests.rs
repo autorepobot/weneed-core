@@ -1790,7 +1790,7 @@ fn dhcp_resolver_quarantines_looping_primary_and_fails_over_to_healthy_secondary
     secondary.finish().unwrap();
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[test]
 #[allow(
     clippy::too_many_lines,

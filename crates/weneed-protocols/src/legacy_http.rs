@@ -18,9 +18,9 @@ use http::{
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use weneed_config_adapter::{LegacyHttpPlan, LegacyHttpVersions};
 use weneed_reality_server_flight::CancellationToken;
-use weneed_xhttp::http_authority::host_matches_authority;
+use weneed_stream_transport::http_authority::host_matches_authority;
 
-use crate::prefixed_io::PrefixedIo;
+use weneed_platform_net::prefixed_io::PrefixedIo;
 use crate::raw_server_async_session::select_establishment;
 use crate::vless_raw_io::RawIo;
 

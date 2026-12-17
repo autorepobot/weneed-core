@@ -9,21 +9,25 @@ use std::task::{Context, Poll, ready};
 
 use tokio::io::AsyncWrite;
 use weneed_vmess_wire::BodyEncoder;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_vmess_wire::VmessError;
 
 #[derive(Clone)]
 pub(crate) enum ResponseEnd {
     Stream,
+    #[cfg(feature = "transport-mkcp")]
+    MkcpTls(crate::mkcp::framed_tls::Retirement),
     #[cfg(feature = "transport-ws")]
     WebSocket(crate::ws_transport::WsPeerClose<Box<dyn crate::hooks::BoxedAsyncIo>>),
 }
 
 impl ResponseEnd {
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(super) const fn whole_close(&self) -> bool {
         match self {
             Self::Stream => false,
+            #[cfg(feature = "transport-mkcp")]
+            Self::MkcpTls(_) => false,
             #[cfg(feature = "transport-ws")]
             Self::WebSocket(_) => true,
         }
@@ -32,6 +36,8 @@ impl ResponseEnd {
     fn accepts_terminal(&self) -> bool {
         match self {
             Self::Stream => true,
+            #[cfg(feature = "transport-mkcp")]
+            Self::MkcpTls(_) => true,
             #[cfg(feature = "transport-ws")]
             Self::WebSocket(peer) => !peer.received(),
         }
@@ -47,6 +53,8 @@ pub(super) struct VmessServerWriteHalf<W> {
     pending_offset: usize,
     committed_input_len: Option<usize>,
     needs_inner_flush: bool,
+    #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
+    defer_carrier: bool,
 }
 
 impl<W: AsyncWrite + Unpin> VmessServerWriteHalf<W> {
@@ -64,6 +72,61 @@ impl<W: AsyncWrite + Unpin> VmessServerWriteHalf<W> {
             pending_offset: 0,
             committed_input_len: None,
             needs_inner_flush: false,
+            #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
+            defer_carrier: false,
+        }
+    }
+
+    /// Framed TCP responses can carry EOF while requests are still arriving.
+    /// Datagram and multiplex owners retain their separate close policies.
+    #[cfg(feature = "transport-ws")]
+    pub(super) fn enable_stream_half_close(&mut self) -> Option<crate::ws_transport::WsDeadlineHandle> {
+        if self.encoder.has_terminal_frame() && let ResponseEnd::WebSocket(peer) = &self.response_end {
+            self.defer_carrier = true;
+            return peer.deadlines();
+        }
+        None
+    }
+
+    #[cfg(feature = "transport-mkcp")]
+    pub(super) fn enable_mkcp_half_close(&mut self) {
+        // The first mKCP CLOSE stops the opposite sender, including bytes
+        // still queued in its pipe. A VMess terminal closes just one direction.
+        self.defer_carrier = self.encoder.has_terminal_frame();
+    }
+
+    #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
+    pub(super) async fn retire_stream(
+        &mut self,
+        session: &weneed_reality_server_flight::CancellationToken,
+        account: &weneed_reality_server_flight::CancellationToken,
+    ) -> Result<bool, crate::SocksSessionError> {
+        use tokio::io::AsyncWriteExt as _;
+
+        if !self.defer_carrier {
+            return Ok(true);
+        }
+        let close = async {
+            #[cfg(feature = "transport-mkcp")]
+            if let ResponseEnd::MkcpTls(retirement) = &self.response_end {
+                retirement.arm();
+                return tokio::time::timeout(std::time::Duration::from_secs(5), self.inner.shutdown())
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+            }
+            self.inner.shutdown().await
+        };
+        tokio::select! {
+            biased;
+            () = session.cancelled() => Ok(false),
+            () = account.cancelled() => Ok(false),
+            closed = close => closed.map(|()| true).map_err(|error| {
+                crate::SocksSessionError::RelayIo {
+                    direction: crate::SocksRelayDirection::Downlink,
+                    operation: crate::SocksRelayOperation::HalfClose,
+                    kind: error.kind(),
+                }
+            }),
         }
     }
 
@@ -90,12 +153,21 @@ impl<W: AsyncWrite + Unpin> VmessServerWriteHalf<W> {
         Poll::Ready(Ok(()))
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
+    pub(super) async fn flush_header(&mut self) -> Result<(), crate::SocksSessionError> {
+        self.flush_pending().await.map_err(|error| {
+            crate::SocksSessionError::Dispatch(crate::TcpDispatchError::SessionPreparation {
+                kind: error.kind(),
+            })
+        })
+    }
+
+    #[cfg(feature = "udp-relay")]
     pub(super) async fn flush_pending(&mut self) -> io::Result<()> {
         std::future::poll_fn(|cx| self.poll_flush_pending(cx)).await
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(super) async fn write_packet(&mut self, pkt: &[u8]) -> io::Result<()> {
         self.flush_pending().await?;
         match self.encoder.encode_packet(pkt) {
@@ -156,6 +228,13 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for VmessServerWriteHalf<W> {
         // The response header and any accepted payload must drain first.
         // A received Close prevents admission of a new terminal frame only.
         if !self.encoder.is_terminated() && self.response_end.accepts_terminal() {
+            #[cfg(feature = "transport-ws")]
+            if self.defer_carrier
+                && let ResponseEnd::WebSocket(peer) = &self.response_end
+                && let Some(order) = peer.deadlines()
+            {
+                order.sending_terminal();
+            }
             let eof = self
                 .encoder
                 .finish()
@@ -167,14 +246,18 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for VmessServerWriteHalf<W> {
         }
         ready!(self.poll_flush_pending(cx))?;
         ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
+        if self.defer_carrier && self.encoder.is_terminated() {
+            return Poll::Ready(Ok(()));
+        }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
-#[cfg(all(test, feature = "tun-tcp"))]
+#[cfg(all(test, feature = "udp-relay"))]
 mod tests {
     use super::*;
-    use crate::vmess_inbound::datagram::DatagramControl;
+    use crate::framed_udp::DatagramControl;
     use crate::{SocksSessionError, TcpDispatchError};
     use std::future::{Future as _, poll_fn};
     use std::time::{Duration, Instant};
@@ -210,10 +293,10 @@ mod tests {
                 VmessServerWriteHalf::new(io, encoder, header.clone(), ResponseEnd::Stream);
             let token = CancellationToken::new();
             let account = CancellationToken::new();
-            let guard = DatagramControl::new(&token, &account, &token, None);
+            let guard = DatagramControl::new(&token, Some(&account), &token, None);
             if partially_sent {
                 let mut send = Box::pin(
-                    guard.send_header(&mut writer, Instant::now() + Duration::from_secs(60)),
+                    guard.establish(writer.flush_header(), Instant::now() + Duration::from_secs(60)),
                 );
                 poll_fn(|cx| {
                     assert!(send.as_mut().poll(cx).is_pending());
@@ -221,7 +304,7 @@ mod tests {
                 })
                 .await;
                 account.cancel();
-                assert!(!send.await.expect("account revocation"));
+                assert!(send.await.expect("account revocation").is_none());
                 assert!(
                     !guard
                         .finish(&mut writer, None)
@@ -230,7 +313,7 @@ mod tests {
                 );
             } else {
                 assert!(matches!(
-                    guard.send_header(&mut writer, Instant::now()).await,
+                    guard.establish(writer.flush_header(), Instant::now()).await,
                     Err(SocksSessionError::Dispatch(
                         TcpDispatchError::DeadlineExceeded
                     ))

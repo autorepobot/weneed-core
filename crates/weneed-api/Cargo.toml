@@ -13,7 +13,7 @@ rust-version.workspace = true
 default = []
 test-support = [
     "weneed-platform-net/test-support",
-    "weneed-xhttp/test-support",
+    "weneed-stream-transport/test-support",
     "weneed-protocols/test-support",
 ]
 
@@ -21,7 +21,7 @@ test-support = [
 weneed-platform-net = { path = "../weneed-platform-net" }
 weneed-tls-certs = { path = "../weneed-tls-certs" }
 weneed-dns = { path = "../weneed-dns" }
-weneed-xhttp = { path = "../weneed-xhttp" }
+weneed-stream-transport = { path = "../weneed-stream-transport" }
 weneed-protocols = { path = "../weneed-protocols" }
 weneed-network-source = { path = "../weneed-network-source" }
 weneed-config-adapter = { path = "../weneed-config-adapter" }

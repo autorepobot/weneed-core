@@ -3,11 +3,10 @@
 
 //! Actual raw-session registry/facts implementation shared by production and its focused control.
 use super::{VlessRawFailure, VlessRawIoSnapshot};
-use weneed_reality_server_flight::CancellationToken;
 use std::collections::BTreeMap;
-#[cfg(feature = "experimental-vision-observation")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use weneed_reality_server_flight::CancellationToken;
 
 /// Bounded bookkeeping invoked while the consumer cancellation token is locked.
 /// Implementations must not read that token, block, or invoke user code. This
@@ -96,7 +95,10 @@ impl RawSessionFacts {
     /// Project immutable session facts without cloning owned diagnostic metadata.
     /// The projection must not block or reenter the session.
     pub fn inspect_io<T>(&self, project: impl FnOnce(&VlessRawIoSnapshot) -> T) -> T {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         project(&state)
     }
 
@@ -145,33 +147,108 @@ impl Default for RawSessionFacts {
     }
 }
 
+/// All frontends sharing a dispatcher allocate from the same generation-local
+/// registry. A registration keeps its key reserved through the last I/O step.
+#[derive(Default)]
+struct SessionEntries {
+    cursor: usize,
+    live: BTreeMap<usize, Arc<RawSessionFacts>>,
+}
+
+#[must_use = "dropping the registration removes the session"]
+pub struct SessionRegistration {
+    registry: Arc<RawRegistry>,
+    id: usize,
+    cancellation: CancellationToken,
+}
+
+impl SessionRegistration {
+    #[must_use]
+    pub const fn id(&self) -> usize {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn cancellation(&self) -> &CancellationToken {
+        &self.cancellation
+    }
+}
+
+impl Drop for SessionRegistration {
+    fn drop(&mut self) {
+        let removed = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live
+            .remove(&self.id);
+        // A connection or TLS guard can have its own cleanup lock.
+        drop(removed);
+    }
+}
+
+/// Counts admitted carrier work without allocating a visible raw session.
+#[must_use = "keep the drain lease until the admitted work has finished"]
+pub struct IngressDrainLease(Arc<RawRegistry>);
+
+impl Drop for IngressDrainLease {
+    fn drop(&mut self) {
+        self.0.ingress_draining.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Default)]
 pub struct RawRegistry {
-    entries: Mutex<BTreeMap<usize, Arc<RawSessionFacts>>>,
+    entries: Mutex<SessionEntries>,
+    ingress_draining: AtomicUsize,
     #[cfg(feature = "experimental-vision-observation")]
     vision_observation: std::sync::OnceLock<weneed_vision_core::VisionObservation>,
     #[cfg(feature = "experimental-vision-observation")]
     session_registered: std::sync::atomic::AtomicBool,
 }
 impl RawRegistry {
-    /// Registers a new session facts entry under `id`.
-    ///
-    /// # Panics
-    /// Panics if `id` is already present in this registry.
-    pub fn insert(&self, id: usize) {
-        self.insert_with_report_details(id, true);
+    /// Count the arrival before checking the stop fence. Once admission is fenced,
+    /// a racing arrival either holds a lease that the drain can see or is rejected.
+    #[must_use]
+    pub fn admit_ingress(self: &Arc<Self>, accept_stop: &CancellationToken) -> Option<IngressDrainLease> {
+        self.ingress_draining.fetch_add(1, Ordering::AcqRel);
+        let lease = IngressDrainLease(Arc::clone(self));
+        if accept_stop.is_cancelled() {
+            None
+        } else {
+            Some(lease)
+        }
     }
 
-    /// Register a session and specify whether its writer should copy owned
-    /// diagnostic fields into the terminal report.
-    ///
-    /// # Panics
-    /// Panics if this session ID is already registered.
-    pub fn insert_with_report_details(&self, id: usize, report_details: bool) {
+    #[must_use]
+    pub fn draining_ingress(&self) -> usize {
+        self.ingress_draining.load(Ordering::Acquire)
+    }
+
+    pub fn register(self: &Arc<Self>) -> SessionRegistration {
+        self.register_with_report_details(true)
+    }
+
+    /// Publish a nonzero key and its facts atomically. On wrap the next free
+    /// key is found within `live.len() + 1` probes. The map cannot exhaust
+    /// `usize` keys because each live entry takes multiple bytes.
+    pub fn register_with_report_details(
+        self: &Arc<Self>,
+        report_details: bool,
+    ) -> SessionRegistration {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let SessionEntries { cursor, live } = &mut *entries;
+        let vacant = loop {
+            *cursor = cursor.wrapping_add(1).max(1);
+            if let std::collections::btree_map::Entry::Vacant(slot) = live.entry(*cursor) {
+                break slot;
+            }
+        };
+        let id = *vacant.key();
         let facts = RawSessionFacts {
             report_details,
             ..RawSessionFacts::new()
@@ -183,8 +260,13 @@ impl RawRegistry {
                 observation.session(id, weneed_vision_core::VisionObservationDirection::Downlink)
             }))
         };
-        let old = entries.insert(id, Arc::new(facts));
-        assert!(old.is_none(), "raw Core identity reused");
+        let cancellation = facts.cancellation.clone();
+        vacant.insert(Arc::new(facts));
+        SessionRegistration {
+            registry: Arc::clone(self),
+            id,
+            cancellation,
+        }
     }
     #[cfg(feature = "experimental-vision-observation")]
     pub fn vision_observation_enabled(&self) -> bool {
@@ -220,6 +302,7 @@ impl RawRegistry {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live
             .get(&id)
             .cloned()
     }
@@ -228,15 +311,10 @@ impl RawRegistry {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live
             .iter()
             .filter_map(|(id, facts)| facts.grpc_deadlines.get().map(|_| *id))
             .collect()
-    }
-    pub fn remove(&self, id: usize) {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
     }
     pub fn cancel(&self, id: usize) -> bool {
         if let Some(facts) = self.get(id) {
@@ -251,6 +329,7 @@ impl RawRegistry {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live
             .len()
     }
 
@@ -259,6 +338,61 @@ impl RawRegistry {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live
             .is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_skips_zero_and_live_owners_and_cancellation_is_local() {
+        let registry = Arc::new(RawRegistry::default());
+        let first = registry.register();
+        assert_eq!(first.id(), 1);
+        registry.entries.lock().expect("registry").cursor = usize::MAX - 1;
+        let last = registry.register();
+        assert_eq!(last.id(), usize::MAX);
+        let next = registry.register();
+        assert_eq!(next.id(), 2);
+        assert_eq!(registry.len(), 3);
+        assert!(registry.cancel(next.id()));
+        assert!(next.cancellation().is_cancelled());
+        assert!(!first.cancellation().is_cancelled());
+        assert!(!last.cancellation().is_cancelled());
+        drop(next);
+        assert!(registry.get(2).is_none());
+        drop((last, first));
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn concurrent_producers_hold_disjoint_entries_and_release_only_their_own() {
+        let shared = Arc::new(RawRegistry::default());
+        let groups = std::thread::scope(|scope| {
+            let mut producers = Vec::new();
+            for _ in 0..4 {
+                producers
+                    .push(scope.spawn(|| (0..48).map(|_| shared.register()).collect::<Vec<_>>()));
+            }
+            producers
+                .into_iter()
+                .map(|worker| worker.join().expect("session producer"))
+                .collect::<Vec<_>>()
+        });
+        let unique: std::collections::BTreeSet<_> = groups
+            .iter()
+            .flatten()
+            .map(SessionRegistration::id)
+            .collect();
+        assert_eq!(unique.len(), 192);
+        assert_eq!(unique.len(), shared.len());
+        for (step, group) in groups.into_iter().enumerate() {
+            assert!(group.iter().all(|s| shared.get(s.id()).is_some()));
+            drop(group);
+            assert_eq!(shared.len(), 48 * (3 - step));
+        }
     }
 }

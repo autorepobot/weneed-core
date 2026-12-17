@@ -3,7 +3,7 @@
 
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::Mutex as SyncMutex;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc as sync_channel;
 
 use quinn::crypto::rustls::QuicServerConfig;
@@ -176,22 +176,19 @@ async fn exchange(client: &mut Stream, server: &mut Stream) {
     assert_eq!(&out, b"pong");
 }
 
-#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
 #[tokio::test]
 async fn peer_close_evicts_only_its_own_pooled_session_without_another_lookup() {
     exercise_pooled_replacement(2).await;
 }
 
-#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
 #[tokio::test]
 async fn turnover_pooled_session_can_replace_a_closed_peer_under_one_window() {
     exercise_pooled_replacement(1).await;
 }
 
-#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
 async fn exercise_pooled_replacement(windows: u64) {
-    use crate::quic_shared::QuicMemoryBudget;
-    use crate::vless_quic::pool::{SessionIo, SessionPool};
+    use weneed_quic_transport::QuicMemoryBudget;
+    use weneed_quic_transport::runtime::{SessionIo, SessionPool};
 
     let (client, endpoint, tasks) = pair();
     let pool = SessionPool::new();
@@ -205,7 +202,7 @@ async fn exercise_pooled_replacement(windows: u64) {
             .commit_candidate(authority.begin_candidate().unwrap())
             .unwrap();
         let budget = Arc::clone(&memory);
-        let acquire = pool.acquire(
+        let acquire = pool.acquire::<_, VlessRawFailure>(
             Instant::now() + DRAIN,
             &cancel,
             |_| None,
@@ -281,7 +278,7 @@ async fn exercise_pooled_replacement(windows: u64) {
 
 #[tokio::test]
 async fn ech_cancelled_during_admission_or_handshake_releases_the_gate() {
-    use crate::ech_client::{EchPairRole, PreparedClientEch, SharedMainEchIdentity};
+    use weneed_tls_certs::ech_client::{EchPairRole, PreparedClientEch, SharedMainEchIdentity};
     let silent = tokio::net::UdpSocket::bind((HOST, 0)).await.unwrap();
     let (mut client, endpoint, tasks) = pair();
     let platform = PlatformNetwork::default();
@@ -369,7 +366,7 @@ async fn window_budget_outlives_the_parent_until_driver_completion() {
         let lease = authority
             .commit_candidate(authority.begin_candidate().unwrap())
             .unwrap();
-        let drivers = Arc::new(Tasks::new(Arc::clone(&registry.tasks.counters)));
+        let drivers = Arc::new(Tasks::new(Arc::clone(registry.tasks.counters())));
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             None,
@@ -449,7 +446,7 @@ async fn window_budget_outlives_the_parent_until_driver_completion() {
                 std::future::pending(),
             )
             .await;
-        let server_terminal = server_tasks.counters.snapshot();
+        let server_terminal = server_tasks.counters().snapshot();
         assert!(server_terminal.clean(), "{server_terminal:?}");
         assert_eq!(server_terminal.sockets_opened, 1, "{server_terminal:?}");
         assert_eq!(server_terminal.sockets_closed, 1, "{server_terminal:?}");
@@ -745,7 +742,7 @@ async fn exercise_reconnect(slots: usize, windows: u64) {
                 std::future::pending(),
             )
             .await;
-        let server_terminal = tasks.counters.snapshot();
+        let server_terminal = tasks.counters().snapshot();
         assert!(server_terminal.clean(), "{server_terminal:?}");
         assert_eq!(server_terminal.sockets_opened, 1, "{server_terminal:?}");
         assert_eq!(server_terminal.sockets_closed, 1, "{server_terminal:?}");
@@ -755,10 +752,9 @@ async fn exercise_reconnect(slots: usize, windows: u64) {
     .unwrap();
 }
 
-#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
 #[tokio::test]
 async fn auxiliary_cleanup_covers_rejected_publication_and_active_stop() {
-    use crate::vless_quic::pool::{SessionIo, SessionPool};
+    use weneed_quic_transport::runtime::{SessionIo, SessionPool};
     let (client, endpoint, tasks) = pair();
     let remote = endpoint.local_addr().unwrap();
     for reject in [true, false] {
@@ -773,7 +769,7 @@ async fn auxiliary_cleanup_covers_rejected_publication_and_active_stop() {
         let marker = Arc::new(());
         let observed = Arc::downgrade(&marker);
         let (tx, rx) = oneshot::channel();
-        let connect = pool.acquire(
+        let connect = pool.acquire::<_, VlessRawFailure>(
             Instant::now() + DRAIN,
             &cancel,
             |_| None,
@@ -788,7 +784,7 @@ async fn auxiliary_cleanup_covers_rejected_publication_and_active_stop() {
                     .unwrap()
                     .await
                     .unwrap();
-                resources.aux.spawn(async move {
+                resources.auxiliary().spawn(async move {
                     std::future::pending::<()>().await;
                     drop(marker);
                 });
@@ -1154,7 +1150,7 @@ async fn lifecycle_idle_retirement_respects_quinn_close_then_redial_is_clean() {
                 std::future::pending(),
             )
             .await;
-        let server_terminal = tasks.counters.snapshot();
+        let server_terminal = tasks.counters().snapshot();
         assert!(server_terminal.clean(), "{server_terminal:?}");
         assert_eq!(server_terminal.sockets_opened, 1, "{server_terminal:?}");
         assert_eq!(server_terminal.sockets_closed, 1, "{server_terminal:?}");
@@ -1257,7 +1253,7 @@ async fn quic_new_scope_uses_new_protected_parent_and_revocation_releases_old_so
                 std::future::pending(),
             )
             .await;
-        let server_terminal = server_tasks.counters.snapshot();
+        let server_terminal = server_tasks.counters().snapshot();
         assert!(server_terminal.clean(), "{server_terminal:?}");
         assert_eq!(server_terminal.sockets_opened, 1, "{server_terminal:?}");
         assert_eq!(server_terminal.sockets_closed, 1, "{server_terminal:?}");
@@ -1380,6 +1376,7 @@ async fn quic_reports_late_protect_and_joins_it_before_stop_returns() {
         let next = Client {
             config: client.config.clone(),
             name: client.name.clone(),
+            #[cfg(feature = "transport-quic")]
             protection: client.protection.clone(),
             parents: Mutex::new(Vec::new()),
             dns_pool: DnsPoolState::default(),
@@ -1478,7 +1475,7 @@ async fn g09_quic_client_evicts_and_retires_stale_parent_on_tls_auth_gen_and_exp
         let tls_auth_gen = Arc::new(AtomicU64::new(1));
         let client_cert_gen = Arc::new(AtomicU64::new(1));
         let ntp = Arc::new(weneed_platform_net::NtpClock::new(true));
-        let client = client.with_tls_meta(Some(crate::raw_tls_config::ClientTlsSessionTemplate {
+        let client = client.with_tls_meta(Some(weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate {
             tls_auth_gen: Some(Arc::clone(&tls_auth_gen)),
             client_cert_gen: Some(Arc::clone(&client_cert_gen)),
             client_cert_resolver: None,
@@ -1574,7 +1571,7 @@ async fn happy_eyeballs_advances_immediately_on_local_unreachable() {
         let (client, endpoint, server_tasks) = pair();
         let cost = 1_048_576_u64;
         let client = client.with_memory_cost(cost);
-        let budget = crate::quic_shared::QuicMemoryBudget::new(cost * 2);
+        let budget = weneed_quic_transport::QuicMemoryBudget::new(cost * 2);
         let registry = ClientRegistry::new(4, 4).with_shared_memory_budget(Arc::clone(&budget));
         let platform = PlatformNetwork::default();
         let cancel = CancellationToken::new();
@@ -1632,7 +1629,7 @@ async fn happy_eyeballs_staggers_cancels_blackhole_reuses_winner_with_zero_memor
         let (client, endpoint, server_tasks) = pair();
         let cost = 1_048_576_u64;
         let client = client.with_memory_cost(cost);
-        let budget = crate::quic_shared::QuicMemoryBudget::new(cost * 2);
+        let budget = weneed_quic_transport::QuicMemoryBudget::new(cost * 2);
         let registry = ClientRegistry::new(4, 4).with_shared_memory_budget(Arc::clone(&budget));
         let platform = PlatformNetwork::default();
         let cancel = CancellationToken::new();
@@ -1777,6 +1774,7 @@ fn build_shared_cert_client_and_two_servers(cost: u64) -> SharedCertPairFixture 
     let client = Client {
         config: client_cfg,
         name: NAME.to_owned(),
+        #[cfg(feature = "transport-quic")]
         protection: PacketProtection::unwrapped(),
         parents: Mutex::new(Vec::new()),
         dns_pool: DnsPoolState::default(),
@@ -1868,7 +1866,7 @@ async fn happy_eyeballs_memory_limit_on_staggered_probe_degrades_to_serial_and_l
             spawn_delayed_udp_forwarder(addr0, Duration::from_millis(500), proxy_stop.clone())
                 .await;
 
-        let budget = crate::quic_shared::QuicMemoryBudget::new(cost);
+        let budget = weneed_quic_transport::QuicMemoryBudget::new(cost);
         let registry = ClientRegistry::new(4, 4).with_shared_memory_budget(Arc::clone(&budget));
         let platform = PlatformNetwork::default();
         let cancel = CancellationToken::new();
@@ -1953,7 +1951,7 @@ async fn happy_eyeballs_memory_limit_serial_fallback_retries_second_after_first_
         let cost = 1_048_576_u64;
         let client = client.with_memory_cost(cost);
         // Budget allows only 1 connection at a time.
-        let budget = crate::quic_shared::QuicMemoryBudget::new(cost);
+        let budget = weneed_quic_transport::QuicMemoryBudget::new(cost);
         let registry = ClientRegistry::new(4, 4).with_shared_memory_budget(Arc::clone(&budget));
         // Per-attempt handshake timeout of 1500ms lets candidate 1 probe at 300ms (hitting
         // QuicMemoryLimit and degrading to serial), then candidate 0 times out at 1500ms,
@@ -2059,6 +2057,7 @@ fn build_doq_client_and_server(cost: u64) -> (Client, quinn::Endpoint, Arc<Tasks
     let client = Client {
         config: client_cfg,
         name: NAME.to_owned(),
+        #[cfg(feature = "transport-quic")]
         protection: PacketProtection::unwrapped(),
         parents: Mutex::new(Vec::new()),
         dns_pool: DnsPoolState::default(),
@@ -2087,7 +2086,7 @@ async fn doq_staggered_probe_bypasses_primary_endpoint_lock_and_degrades_cleanly
         // 1. Tight 1x budget: primary blackhole holds the budget and per-endpoint lock for ep0,
         //    while staggered probe for ep1 immediately observes QuicMemoryLimit without blocking
         //    on ep0's lock or recording a terminal rejection.
-        let budget = crate::quic_shared::QuicMemoryBudget::new(cost);
+        let budget = weneed_quic_transport::QuicMemoryBudget::new(cost);
         let registry = ClientRegistry::new(4, 4).with_shared_memory_budget(Arc::clone(&budget));
         let platform = PlatformNetwork::default()
             .with_phase_timeouts(Some(Duration::from_millis(1500)), None);

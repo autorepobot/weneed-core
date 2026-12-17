@@ -3,6 +3,9 @@
 
 //! Chained upstream proxy and mock-dispatcher fallback buckets for [`super::AdaptiveUdpNatPool`].
 
+mod association;
+
+use association::{AddressedInput, FixedInput, ReplyPath};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -18,7 +21,7 @@ use weneed_routing_core::{Destination, Host, InboundIdentity, InboundPrincipal, 
 use super::{AdaptiveUdpReply, LogicalDestKey, LogicalHostKey, PoolCounters};
 use crate::ResolverScope;
 use crate::udp_hooks::{
-    ServerProxyUdpAssociation, TunUdpDispatcher, TunUdpError, UdpRouteBucket,
+    ServerProxyUdpAssociation, UdpDispatchError, UdpDispatcher, UdpRouteBucket,
 };
 
 const PROXY_ASSOC_CHANNEL_CAP: usize = 64;
@@ -124,9 +127,8 @@ impl ProxyReplyReverseTable {
                     .trim_end_matches('.')
                     .to_ascii_lowercase()
                     .into_boxed_str();
-                if let Some((orig, _)) = self
-                    .domain_reverse
-                    .get(&(lower.clone(), reply_dest.port()))
+                if let Some((orig, _)) =
+                    self.domain_reverse.get(&(lower.clone(), reply_dest.port()))
                 {
                     return Some((orig.clone(), true));
                 }
@@ -184,9 +186,7 @@ impl ProxyReplyReverseTable {
                         Destination::new(Network::Udp, Host::Ip(ep.ip()), ep.port()),
                         false,
                     )),
-                    NativeTunUdpNatPolicy::AddressDependent
-                        if self.sent_ips.contains(&ep.ip()) =>
-                    {
+                    NativeTunUdpNatPolicy::AddressDependent if self.sent_ips.contains(&ep.ip()) => {
                         Some((
                             Destination::new(Network::Udp, Host::Ip(ep.ip()), ep.port()),
                             false,
@@ -236,7 +236,12 @@ impl ProxyBucketInner {
         self.order.retain(|candidate| candidate != key);
     }
 
-    fn insert_assoc(&mut self, key: ProxyAssocKey, generation: u64, tx: mpsc::Sender<ProxyAssocDatagram>) {
+    fn insert_assoc(
+        &mut self,
+        key: ProxyAssocKey,
+        generation: u64,
+        tx: mpsc::Sender<ProxyAssocDatagram>,
+    ) {
         self.order.retain(|candidate| candidate != &key);
         self.assocs.insert(key.clone(), (generation, tx));
         self.order.push_back(key);
@@ -248,7 +253,7 @@ pub(super) struct ProxyBucket {
     supports_multi_target: bool,
     force_per_target: Arc<AtomicBool>,
     assoc_mode: UdpAssociationMode,
-    dispatcher: Arc<dyn TunUdpDispatcher>,
+    dispatcher: Arc<dyn UdpDispatcher>,
     source: Option<SocketAddr>,
     establishment_timeout: Duration,
     max_payload_bytes: usize,
@@ -278,7 +283,7 @@ impl ProxyBucket {
         bucket: UdpRouteBucket,
         supports_multi_target: bool,
         assoc_mode: UdpAssociationMode,
-        dispatcher: Arc<dyn TunUdpDispatcher>,
+        dispatcher: Arc<dyn UdpDispatcher>,
         source: Option<SocketAddr>,
         establishment_timeout: Duration,
         max_payload_bytes: usize,
@@ -350,9 +355,9 @@ impl ProxyBucket {
         disable_domain_unmapping: bool,
         scope: Option<ResolverScope>,
         payload: Vec<u8>,
-    ) -> Result<(), TunUdpError> {
+    ) -> Result<(), UdpDispatchError> {
         if payload.len() > self.max_payload_bytes {
-            return Err(TunUdpError::Wire);
+            return Err(UdpDispatchError::Wire);
         }
         let eff_key = LogicalDestKey::from_destination(&effective_dest);
         let effective_multi =
@@ -371,43 +376,62 @@ impl ProxyBucket {
         };
         self.touch_activity();
 
-        let existing_tx = {
-            let mut inner = self.inner.lock().await;
-            while let Some(res) = inner.tasks.try_join_next() {
-                if let Ok((done_key, done_gen)) = res
-                    && inner
-                        .assocs
-                        .get(&done_key)
-                        .is_some_and(|(generation, _)| *generation == done_gen)
-                {
-                    inner.remove_assoc(&done_key);
+        // Claim a vacant slot under the same lock as lookup. Two first
+        // datagrams for the same destination must share a single opener.
+        let mut packet = dgram;
+        for _ in 0..2 {
+            let sender = {
+                let mut inner = self.inner.lock().await;
+                if self.cancel.is_cancelled() {
+                    return Err(cancelled());
                 }
-            }
-            inner.assocs.get(&assoc_key).map(|(_, tx)| tx.clone())
-        };
-
-        if let Some(tx) = existing_tx {
-            match tx.send(dgram).await {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    return self.spawn_assoc(assoc_key, err.0, scope).await;
+                while let Some(result) = inner.tasks.try_join_next() {
+                    match result {
+                        Ok((key, generation)) => {
+                            if inner
+                                .assocs
+                                .get(&key)
+                                .is_some_and(|(active, _)| *active == generation)
+                            {
+                                inner.remove_assoc(&key);
+                            }
+                        }
+                        Err(_) => {
+                            self.counters
+                                .proxy_task_failures
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                let Some((_, sender)) = inner
+                    .assocs
+                    .get(&assoc_key)
+                    .filter(|(_, tx)| !tx.is_closed())
+                else {
+                    self.spawn_assoc(&mut inner, assoc_key, packet, scope);
+                    return Ok(());
+                };
+                sender.clone()
+            };
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Err(cancelled()),
+                result = sender.send(packet) => match result {
+                    Ok(()) => return Ok(()),
+                    Err(err) => packet = err.0,
                 }
             }
         }
-        self.spawn_assoc(assoc_key, dgram, scope).await
+        Err(UdpDispatchError::Io(std::io::ErrorKind::BrokenPipe))
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Spawns and drives multi-target and single-target proxy UDP association loops with shared eviction and telemetry state"
-    )]
-    async fn spawn_assoc(
+    fn spawn_assoc(
         &self,
+        inner: &mut ProxyBucketInner,
         assoc_key: ProxyAssocKey,
         first: ProxyAssocDatagram,
         scope: Option<ResolverScope>,
-    ) -> Result<(), TunUdpError> {
-        let mut inner = self.inner.lock().await;
+    ) {
         inner.purge_closed();
         if inner.assocs.len() >= MAX_PROXY_ASSOCS_PER_BUCKET
             && let Some(evict) = inner.order.pop_front()
@@ -416,231 +440,89 @@ impl ProxyBucket {
         }
         let task_gen = inner.next_gen.wrapping_add(1);
         inner.next_gen = task_gen;
-        let (ptx, mut prx) = mpsc::channel::<ProxyAssocDatagram>(PROXY_ASSOC_CHANNEL_CAP);
-        let _ = ptx.try_send(first);
+        let (ptx, packets) = mpsc::channel(PROXY_ASSOC_CHANNEL_CAP);
         inner.insert_assoc(assoc_key.clone(), task_gen, ptx);
-
         let dispatcher = Arc::clone(&self.dispatcher);
-        let outbound_index = self.bucket.outbound_index;
+        let path = ReplyPath {
+            outbound_index: self.bucket.outbound_index,
+            max_payload: self.max_payload_bytes,
+            replies: self.reply_tx.clone(),
+            counters: Arc::clone(&self.counters),
+            last_active: Arc::clone(&self.last_active_ns),
+            bucket_active: Some(Arc::clone(&self.bucket_last_active_ns)),
+            rate_limiter: self.rate_limiter.clone(),
+            created_at: self.created_at,
+        };
         let filtering = self.bucket.filtering;
         let source = self.source;
         let est_timeout = self.establishment_timeout;
-        let max_payload = self.max_payload_bytes;
-        let reply_tx = self.reply_tx.clone();
-        let counters = Arc::clone(&self.counters);
-        let last_active_ns = Arc::clone(&self.last_active_ns);
-        let bucket_last_active_ns = Arc::clone(&self.bucket_last_active_ns);
-        let rate_limiter = self.rate_limiter.clone();
-        let created_at = self.created_at;
         let cancel = self.cancel.clone();
         let allow_multi = !matches!(assoc_key, ProxyAssocKey::PerTarget(_));
-        let domain_only_assoc = matches!(assoc_key, ProxyAssocKey::PerDomainPort { .. });
+        let domain_only = matches!(assoc_key, ProxyAssocKey::PerDomainPort { .. });
         let force_per_target = Arc::clone(&self.force_per_target);
-        let guard = ProxyTaskGuard::new(Arc::clone(&counters));
+        let guard = ProxyTaskGuard::new(Arc::clone(&self.counters));
 
         inner.tasks.spawn(async move {
             let _task_guard = guard;
-            let Some(first) = prx.recv().await else {
+            let Some(deadline) = Instant::now().checked_add(est_timeout) else {
                 return (assoc_key, task_gen);
             };
-            let deadline = Instant::now() + est_timeout;
-            let Ok(assoc) = dispatcher
-                .open_server_proxy_udp_association(
-                    crate::udp_hooks::UdpOutboundOpenRequest {
-                        outbound_index,
-                        logical: first.effective_dest.clone(),
-                        allow_multi_target: allow_multi,
-                        deadline,
-                        scope,
-                        source,
-                    },
-                    &cancel,
-                )
-                .await
-            else {
-                return (assoc_key, task_gen);
+            let request = crate::udp_hooks::UdpOutboundOpenRequest {
+                outbound_index: path.outbound_index,
+                logical: first.effective_dest.clone(),
+                allow_multi_target: allow_multi,
+                deadline,
+                scope,
+                source,
             };
-            match assoc {
-                ServerProxyUdpAssociation::Blackhole => (assoc_key, task_gen),
-                ServerProxyUdpAssociation::MultiTarget {
-                    mut reader,
-                    mut writer,
+            let association = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return (assoc_key, task_gen),
+                result = dispatcher.open_server_proxy_udp_association(request, &cancel) => result,
+            };
+            match association {
+                Ok(ServerProxyUdpAssociation::MultiTarget {
+                    reader,
+                    writer,
                     stream,
-                } => {
+                }) => {
                     let _stream = stream;
-                    let mut table = ProxyReplyReverseTable::default();
-                    table.record_outbound(
-                        &first.original_dest,
-                        &first.effective_dest,
-                        first.disable_domain_unmapping,
-                    );
-                    if writer
-                        .send_to(&first.effective_dest, &first.payload)
-                        .await
-                        .is_err()
-                    {
-                        let _ = writer.close().await;
-                        return (assoc_key, task_gen);
-                    }
-                    loop {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => break,
-                            nxt = prx.recv() => match nxt {
-                                Some(dgram) => {
-                                    table.record_outbound(
-                                        &dgram.original_dest,
-                                        &dgram.effective_dest,
-                                        dgram.disable_domain_unmapping,
-                                    );
-                                    if writer.send_to(&dgram.effective_dest, &dgram.payload).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                None => break,
-                            },
-                            res = reader.recv_with_addr() => match res {
-                                Ok((reply_dest, pkt)) => {
-                                    if pkt.len() > max_payload {
-                                        counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    }
-                                    if let Some((restored, mapped)) = table.resolve_reply(
-                                        &reply_dest,
-                                        filtering,
-                                        domain_only_assoc,
-                                    ) {
-                                        if let Some(limiter) = rate_limiter.as_ref()
-                                            && limiter.try_consume_udp_download(pkt.len()).is_err()
-                                        {
-                                            counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
-                                            continue;
-                                        }
-                                        if mapped {
-                                            counters.mapped_replies.fetch_add(1, Ordering::Relaxed);
-                                        } else {
-                                            counters.unmapped_replies.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        let ns = super::duration_ns(created_at.elapsed());
-                                        bucket_last_active_ns.store(ns, Ordering::Release);
-                                        last_active_ns.store(ns, Ordering::Release);
-                                        if reply_tx
-                                            .send(AdaptiveUdpReply {
-                                                source: restored,
-                                                payload: pkt,
-                                                outbound_index,
-                                            })
-                                            .await
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                    } else {
-                                        counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                    let _ = writer.close().await;
-                    (assoc_key, task_gen)
+                    let input = AddressedInput {
+                        first,
+                        packets,
+                        filtering,
+                        domain_only,
+                    };
+                    path.addressed(&cancel, input, reader, writer).await;
                 }
-                ServerProxyUdpAssociation::SingleTarget {
-                    mut reader,
-                    mut writer,
+                Ok(ServerProxyUdpAssociation::SingleTarget {
+                    reader,
+                    writer,
                     stream,
-                } => {
+                }) => {
                     let _stream = stream;
                     if allow_multi {
                         force_per_target.store(true, Ordering::Release);
                     }
-                    let first_eff_key = LogicalDestKey::from_destination(&first.effective_dest);
-                    let fixed_reply = if first.disable_domain_unmapping
-                        && matches!(first.original_dest.host(), Host::Domain(_))
-                        && matches!(first.effective_dest.host(), Host::Ip(_))
-                    {
-                        first.effective_dest.clone()
-                    } else {
-                        first.original_dest
+                    let source = association::fixed_source(&first);
+                    let input = FixedInput::Routed {
+                        target: LogicalDestKey::from_destination(&first.effective_dest),
+                        packets,
                     };
-                    if writer.send(&first.payload).await.is_err() {
-                        let _ = writer.close().await;
-                        return (assoc_key, task_gen);
-                    }
-                    loop {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => break,
-                            nxt = prx.recv() => match nxt {
-                                Some(dgram) => {
-                                    if LogicalDestKey::from_destination(&dgram.effective_dest)
-                                        != first_eff_key
-                                    {
-                                        // Never misroute a different destination into a fixed single-target writer.
-                                        counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    }
-                                    if writer.send(&dgram.payload).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                None => break,
-                            },
-                            res = reader.recv() => match res {
-                                Ok(pkt) => {
-                                    if pkt.len() > max_payload {
-                                        counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    }
-                                    if let Some(limiter) = rate_limiter.as_ref()
-                                        && limiter.try_consume_udp_download(pkt.len()).is_err()
-                                    {
-                                        counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    }
-                                    counters.mapped_replies.fetch_add(1, Ordering::Relaxed);
-                                    let ns = super::duration_ns(created_at.elapsed());
-                                    bucket_last_active_ns.store(ns, Ordering::Release);
-                                    last_active_ns.store(ns, Ordering::Release);
-                                    if reply_tx
-                                        .send(AdaptiveUdpReply {
-                                            source: fixed_reply.clone(),
-                                            payload: pkt,
-                                            outbound_index,
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                    let _ = writer.close().await;
-                    (assoc_key, task_gen)
+                    path.fixed(&cancel, input, first.payload, source, reader, writer)
+                        .await;
                 }
+                Ok(ServerProxyUdpAssociation::Blackhole) | Err(_) => {}
             }
+            (assoc_key, task_gen)
         });
-        Ok(())
-    }
-
-    pub(super) async fn close(&self) {
-        self.cancel.cancel();
-        let mut inner = self.inner.lock().await;
-        inner.assocs.clear();
-        inner.order.clear();
-        inner.tasks.abort_all();
-        while inner.tasks.join_next().await.is_some() {}
     }
 }
 
-/// Fallback per-destination relay used only when a custom/mock [`TunUdpDispatcher`]
-/// does not implement [`TunUdpDispatcher::plan_server_udp_route`].
+/// Fallback per-destination relay used only when a custom/mock [`UdpDispatcher`]
+/// does not implement [`UdpDispatcher::plan_server_udp_route`].
 pub(super) struct FallbackRelay {
-    dispatcher: Arc<dyn TunUdpDispatcher>,
+    dispatcher: Arc<dyn UdpDispatcher>,
     inbound: Option<Arc<InboundIdentity>>,
     source: Option<SocketAddr>,
     scope: Option<ResolverScope>,
@@ -668,7 +550,12 @@ impl FallbackInner {
         self.order.retain(|key| self.entries.contains_key(key));
     }
 
-    fn insert_entry(&mut self, key: LogicalDestKey, outbound_index: usize, tx: mpsc::Sender<Vec<u8>>) {
+    fn insert_entry(
+        &mut self,
+        key: LogicalDestKey,
+        outbound_index: usize,
+        tx: mpsc::Sender<Vec<u8>>,
+    ) {
         self.order.retain(|candidate| candidate != &key);
         self.entries.insert(key.clone(), (outbound_index, tx));
         self.order.push_back(key);
@@ -687,7 +574,7 @@ impl FallbackRelay {
         reason = "Internal fallback relay constructor wires orthogonal dispatcher, user, and telemetry handles"
     )]
     pub(super) fn new(
-        dispatcher: Arc<dyn TunUdpDispatcher>,
+        dispatcher: Arc<dyn UdpDispatcher>,
         inbound: Option<Arc<InboundIdentity>>,
         source: Option<SocketAddr>,
         scope: Option<ResolverScope>,
@@ -723,22 +610,27 @@ impl FallbackRelay {
         }
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "fallback relay handles lookup, open, reply pump with rateLimit, and bounded eviction in one transaction"
-    )]
     pub(super) async fn send_to(
         &self,
         key: LogicalDestKey,
         dest: Destination,
         payload: Vec<u8>,
-    ) -> Result<(usize, bool), TunUdpError> {
+    ) -> Result<(usize, bool), UdpDispatchError> {
         if payload.len() > self.max_payload_bytes {
-            return Err(TunUdpError::Wire);
+            return Err(UdpDispatchError::Wire);
         }
         let existing = {
             let mut inner = self.inner.lock().await;
-            while inner.tasks.try_join_next().is_some() {}
+            if self.cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            while let Some(result) = inner.tasks.try_join_next() {
+                if result.is_err() {
+                    self.counters
+                        .proxy_task_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
             inner
                 .entries
                 .get(&key)
@@ -746,48 +638,63 @@ impl FallbackRelay {
                 .map(|(idx, tx)| (*idx, tx.clone()))
         };
         if let Some((idx, tx)) = existing {
-            let _ = tx.send(payload).await;
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Err(cancelled()),
+                result = tx.send(payload) => result
+                    .map_err(|_| UdpDispatchError::Io(std::io::ErrorKind::BrokenPipe))?,
+            }
             return Ok((idx, false));
         }
 
-        let deadline = Instant::now() + self.establishment_timeout;
-        let open = self
-            .dispatcher
-            .open_destination(
-                crate::udp_hooks::UdpDestinationOpenRequest {
-                    logical: dest.clone(),
-                    deadline,
-                    scope: self.scope,
-                    source: self.source,
-                    inbound: self.inbound.clone(),
-                    origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
-                        unassigned_host: false,
-                    },
-                    principal: self.principal.clone(),
-                    initial_payload: None,
-                    dscp: None,
+        let deadline = Instant::now()
+            .checked_add(self.establishment_timeout)
+            .ok_or(UdpDispatchError::Io(std::io::ErrorKind::InvalidInput))?;
+        let opening = self.dispatcher.open_destination(
+            crate::udp_hooks::UdpDestinationOpenRequest {
+                logical: dest.clone(),
+                deadline,
+                scope: self.scope,
+                source: self.source,
+                inbound: self.inbound.clone(),
+                origin: crate::udp_hooks::UdpDestinationOrigin::Inbound {
+                    unassigned_host: false,
                 },
-                &self.cancel,
-            )
-            .await?;
+                principal: self.principal.clone(),
+                initial_payload: None,
+                dscp: None,
+            },
+            &self.cancel,
+        );
+        let open = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(cancelled()),
+            result = opening => result?,
+        };
         let outbound_index = open.outbound_index;
         let Some(conn) = open.connection else {
             return Ok((outbound_index, true));
         };
-        let (mut r, mut w) = conn.split();
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
-        let _ = tx.try_send(payload);
-        let reply_tx = self.reply_tx.clone();
+        let (reader, mut writer) = conn.split();
+        let (tx, packets) = mpsc::channel::<Vec<u8>>(32);
         let cancel = self.cancel.clone();
-        let counters = Arc::clone(&self.counters);
-        let last_active_ns = Arc::clone(&self.last_active_ns);
-        let rate_limiter = self.rate_limiter.clone();
-        let created_at = self.created_at;
-        let max_payload = self.max_payload_bytes;
-        let stream_permit = open.stream;
-        let guard = ProxyTaskGuard::new(Arc::clone(&counters));
-
+        let path = ReplyPath {
+            outbound_index,
+            max_payload: self.max_payload_bytes,
+            replies: self.reply_tx.clone(),
+            counters: Arc::clone(&self.counters),
+            last_active: Arc::clone(&self.last_active_ns),
+            bucket_active: None,
+            rate_limiter: self.rate_limiter.clone(),
+            created_at: self.created_at,
+        };
         let mut inner = self.inner.lock().await;
+        if cancel.is_cancelled() {
+            drop(inner);
+            path.finish(writer.close()).await;
+            return Err(cancelled());
+        }
+        let guard = ProxyTaskGuard::new(Arc::clone(&self.counters));
         inner.purge_closed();
         if inner.entries.len() >= MAX_PROXY_ASSOCS_PER_BUCKET
             && let Some(evict) = inner.order.pop_front()
@@ -797,61 +704,86 @@ impl FallbackRelay {
         inner.insert_entry(key, outbound_index, tx);
         inner.tasks.spawn(async move {
             let _task_guard = guard;
-            let _stream = stream_permit;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => break,
-                    up = rx.recv() => {
-                        let Some(p) = up else { break };
-                        if w.send(&p).await.is_err() {
-                            break;
-                        }
-                    }
-                    dn = r.recv() => match dn {
-                        Ok(p) => {
-                            if p.len() > max_payload {
-                                counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            if let Some(limiter) = rate_limiter.as_ref()
-                                && limiter.try_consume_udp_download(p.len()).is_err()
-                            {
-                                counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            counters.mapped_replies.fetch_add(1, Ordering::Relaxed);
-                            let ns = super::duration_ns(created_at.elapsed());
-                            last_active_ns.store(ns, Ordering::Release);
-                            if reply_tx
-                                .send(AdaptiveUdpReply {
-                                    source: dest.clone(),
-                                    payload: p,
-                                    outbound_index,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-            let _ = w.close().await;
+            let _stream = open.stream;
+            path.fixed(
+                &cancel,
+                FixedInput::Fallback(packets),
+                payload,
+                dest,
+                reader,
+                writer,
+            )
+            .await;
         });
         Ok((outbound_index, false))
     }
+}
 
-    pub(super) async fn close(&self) {
-        self.cancel.cancel();
-        let mut inner = self.inner.lock().await;
-        inner.entries.clear();
-        inner.order.clear();
-        inner.tasks.abort_all();
-        while inner.tasks.join_next().await.is_some() {}
+/// Stop every route first. A stalled writer must not multiply the grace
+/// interval by the number of routes in this pool.
+pub(super) async fn close_associations(
+    buckets: Vec<Arc<ProxyBucket>>,
+    fallback: Option<&FallbackRelay>,
+) {
+    for bucket in &buckets {
+        bucket.cancel.cancel();
     }
+    if let Some(fallback) = fallback {
+        fallback.cancel.cancel();
+    }
+    let deadline = tokio::time::Instant::now() + association::CLOSE_LIMIT;
+    for bucket in buckets {
+        let tasks = {
+            let mut inner = bucket.inner.lock().await;
+            inner.assocs.clear();
+            inner.order.clear();
+            std::mem::take(&mut inner.tasks)
+        };
+        drain(tasks, &bucket.counters, deadline).await;
+    }
+    if let Some(fallback) = fallback {
+        let tasks = {
+            let mut inner = fallback.inner.lock().await;
+            inner.entries.clear();
+            inner.order.clear();
+            std::mem::take(&mut inner.tasks)
+        };
+        drain(tasks, &fallback.counters, deadline).await;
+    }
+}
+
+async fn drain<T: 'static>(
+    mut tasks: JoinSet<T>,
+    counters: &PoolCounters,
+    deadline: tokio::time::Instant,
+) {
+    while !tasks.is_empty() {
+        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(_))) => {
+                counters.proxy_task_failures.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                tasks.abort_all();
+                while let Some(result) = tasks.join_next().await {
+                    if let Err(error) = result {
+                        let counter = if error.is_cancelled() {
+                            &counters.proxy_close_timeouts
+                        } else {
+                            &counters.proxy_task_failures
+                        };
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn cancelled() -> UdpDispatchError {
+    UdpDispatchError::Platform(crate::PlatformNetworkError::Cancelled)
 }
 
 #[cfg(test)]
@@ -871,8 +803,18 @@ mod proxy_bucket_tests {
         inner.remove_assoc(&ProxyAssocKey::Shared);
         let (second_tx, _second_rx) = mpsc::channel(1);
         inner.insert_assoc(ProxyAssocKey::Shared, 2, second_tx);
-        assert_eq!(inner.assocs.get(&ProxyAssocKey::Shared).map(|(generation, _)| *generation), Some(2));
-        assert_eq!(inner.order.len(), 1, "replacement left stale association FIFO entries");
+        assert_eq!(
+            inner
+                .assocs
+                .get(&ProxyAssocKey::Shared)
+                .map(|(generation, _)| *generation),
+            Some(2)
+        );
+        assert_eq!(
+            inner.order.len(),
+            1,
+            "replacement left stale association FIFO entries"
+        );
         let (closed_tx, closed_rx) = mpsc::channel(1);
         inner.insert_assoc(ProxyAssocKey::Shared, 3, closed_tx);
         drop(closed_rx);
@@ -896,7 +838,11 @@ mod proxy_bucket_tests {
         inner.insert_entry(key.clone(), 0, first_tx);
         let (second_tx, _second_rx) = mpsc::channel(1);
         inner.insert_entry(key.clone(), 1, second_tx);
-        assert_eq!(inner.order.len(), 1, "replacement left stale fallback FIFO entries");
+        assert_eq!(
+            inner.order.len(),
+            1,
+            "replacement left stale fallback FIFO entries"
+        );
         let (closed_tx, closed_rx) = mpsc::channel(1);
         inner.insert_entry(key, 2, closed_tx);
         drop(closed_rx);

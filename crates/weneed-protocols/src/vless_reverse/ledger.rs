@@ -4,8 +4,7 @@
 use std::time::{Duration, Instant};
 
 use weneed_config_adapter::{
-    CoreConfigPlan, InboundProtocolPlan, NativeVlessReverseInboundPlan,
-    NativeVlessReverseOutboundPlan, OutboundProtocolPlan,
+    CoreConfigPlan, NativeVlessReverseInboundPlan, NativeVlessReverseOutboundPlan,
 };
 use weneed_routing_core::InboundProtocol;
 
@@ -44,7 +43,9 @@ pub const fn effective_drain_timeout(drain_timeout_secs: u64, trigger: DrainTrig
                 drain_timeout_secs
             }
         }
-        DrainTrigger::Shutdown { shutdown_drain_secs } => {
+        DrainTrigger::Shutdown {
+            shutdown_drain_secs,
+        } => {
             if drain_timeout_secs == 0 || shutdown_drain_secs < drain_timeout_secs {
                 shutdown_drain_secs
             } else {
@@ -159,12 +160,7 @@ impl WorkerPoolLedger {
             .map(|w| w.state)
     }
 
-    /// Picks the least-loaded `Active` worker (`cumulative_substreams < 256`) and
-    /// increments its active + cumulative substream counters.
-    ///
-    /// Returns `(worker_id, hit_256_limit)`. When `hit_256_limit` is `true`, the
-    /// worker transitions immediately to `WorkerState::DrainPending`.
-    pub fn select_active(&mut self) -> Option<(u64, bool)> {
+    fn next_active_index(&self) -> Option<usize> {
         let len = self.workers.len();
         if len == 0 {
             return None;
@@ -184,8 +180,41 @@ impl WorkerPoolLedger {
                 best_pos = Some(idx);
             }
         }
-        let idx = best_pos?;
-        self.rr_cursor = (idx + 1) % len;
+        best_pos
+    }
+
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub(super) fn preferred_worker(&self) -> Option<u64> {
+        self.workers.get(self.next_active_index()?).map(|w| w.id)
+    }
+
+    /// Commit after the worker writer has capacity for the opening and terminal frames.
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub(super) fn claim(&mut self, expected: u64) -> Option<(u16, bool)> {
+        let index = self.next_active_index()?;
+        let entry = self.workers.get(index)?;
+        if entry.id != expected {
+            return None;
+        }
+        // ID 1 is reserved for the control stream. A worker rotates after 256 opens.
+        let id = u16::try_from(entry.cumulative_substreams)
+            .ok()?
+            .checked_add(2)?;
+        let (_, rotate) = self.record_selection(index)?;
+        Some((id, rotate))
+    }
+
+    /// Picks the least-loaded `Active` worker (`cumulative_substreams < 256`) and
+    /// increments its active + cumulative substream counters.
+    ///
+    /// Returns `(worker_id, hit_256_limit)`. When `hit_256_limit` is `true`, the
+    /// worker transitions immediately to `WorkerState::DrainPending`.
+    pub fn select_active(&mut self) -> Option<(u64, bool)> {
+        self.record_selection(self.next_active_index()?)
+    }
+
+    fn record_selection(&mut self, idx: usize) -> Option<(u64, bool)> {
+        self.rr_cursor = (idx + 1) % self.workers.len();
         let entry = self.workers.get_mut(idx)?;
         entry.active_substreams += 1;
         entry.cumulative_substreams += 1;
@@ -221,7 +250,9 @@ impl WorkerPoolLedger {
                 let draining_count = self
                     .workers
                     .iter()
-                    .filter(|w| matches!(w.state, WorkerState::DrainPending | WorkerState::Draining))
+                    .filter(|w| {
+                        matches!(w.state, WorkerState::DrainPending | WorkerState::Draining)
+                    })
                     .count();
                 if draining_count <= self.max_draining_workers {
                     break;
@@ -249,6 +280,17 @@ impl WorkerPoolLedger {
         DrainTransition {
             transitioned,
             evicted_oldest,
+        }
+    }
+
+    /// Closing the whole pool must not evict a busy worker just because
+    /// the steady-state limit on retiring workers has been reached.
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub(super) fn retire_all(&mut self) {
+        let now = Instant::now();
+        for worker in &mut self.workers {
+            worker.state = WorkerState::Draining;
+            worker.drain_started_at.get_or_insert(now);
         }
     }
 
@@ -384,73 +426,25 @@ pub fn map_bridge_inbound_identity(
 ) -> weneed_routing_core::InboundIdentity {
     if let (Some(dtag), Some(idx)) = (rev.detour_tag(), rev.detour_inbound_index())
         && let Some(handler) = config.inbounds().get(idx)
+        && let Some(proto) = handler.descriptor().protocol
     {
-        let proto = match handler.protocol() {
-            InboundProtocolPlan::Socks(_) => InboundProtocol::Socks,
-            InboundProtocolPlan::Http(_) => InboundProtocol::Http,
-            InboundProtocolPlan::Mixed(_) => InboundProtocol::Mixed,
-            InboundProtocolPlan::Direct(_) => InboundProtocol::Direct,
-            InboundProtocolPlan::Redirect(_) => InboundProtocol::Redirect,
-            InboundProtocolPlan::Tproxy(_) => InboundProtocol::Tproxy,
-            InboundProtocolPlan::Vless(_) | InboundProtocolPlan::SniRouter(_) => {
-                InboundProtocol::Vless
-            }
-            InboundProtocolPlan::Vmess(_) => InboundProtocol::Vmess,
-            InboundProtocolPlan::AnyTls(_) => InboundProtocol::AnyTls,
-            InboundProtocolPlan::Hysteria2(_) => InboundProtocol::Hysteria2,
-            InboundProtocolPlan::HysteriaRealm(_) => InboundProtocol::HysteriaRealm,
-            InboundProtocolPlan::Tuic(_) => InboundProtocol::Tuic,
-            InboundProtocolPlan::Trojan(_) => InboundProtocol::Trojan,
-            InboundProtocolPlan::Shadowsocks(_) => InboundProtocol::Shadowsocks,
-            InboundProtocolPlan::VlessReverse(_) => InboundProtocol::VlessReverse,
-        };
         return weneed_routing_core::InboundIdentity::new(dtag, proto);
     }
     weneed_routing_core::InboundIdentity::new(bridge_tag, InboundProtocol::VlessReverse)
 }
 
-#[must_use]
-pub fn outbound_config_digest(config: &CoreConfigPlan, outbound_idx: usize) -> [u8; 32] {
-    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-    if let Some(out) = config.outbounds().get(outbound_idx) {
-        ctx.update(out.tag().as_bytes());
-        if let OutboundProtocolPlan::Vless(v) = out.protocol() {
-            match v.endpoint() {
-                weneed_config_adapter::OutboundServerEndpointPlan::Tcp {
-                    address, port, ..
-                } => {
-                    ctx.update(address.as_text().as_bytes());
-                    ctx.update(&port.to_le_bytes());
-                }
-                weneed_config_adapter::OutboundServerEndpointPlan::Unix { path, is_abstract } => {
-                    // A reverse pool must not follow a different Unix peer across reloads.
-                    ctx.update(b"unix\0");
-                    ctx.update(&[u8::from(*is_abstract)]);
-                    ctx.update(path.as_bytes());
-                }
-            }
-            ctx.update(&v.user().id());
-            ctx.update(&[match v.user().flow() {
-                weneed_config_adapter::VlessFlow::None => 0,
-                weneed_config_adapter::VlessFlow::Vision => 1,
-                weneed_config_adapter::VlessFlow::VisionUdp443 => 2,
-            }]);
-        }
-        let sdbg = format!("{:?}", out.stream());
-        ctx.update(sdbg.as_bytes());
-    }
-    let digest = ctx.finish();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(digest.as_ref());
-    out
+fn label(ctx: &mut aws_lc_rs::digest::Context, text: &str) {
+    ctx.update(&(text.len() as u64).to_be_bytes());
+    ctx.update(text.as_bytes());
 }
 
 #[must_use]
 pub fn portal_pool_digest(tag: &str, plan: &NativeVlessReverseOutboundPlan) -> [u8; 32] {
     let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-    ctx.update(b"portal:");
-    ctx.update(tag.as_bytes());
-    ctx.update(plan.inbound_tag().as_bytes());
+    ctx.update(b"portal-v2");
+    label(&mut ctx, tag);
+    label(&mut ctx, plan.inbound_tag());
+    ctx.update(plan.handoff_identity());
     ctx.update(&[u8::from(plan.tcp_relay()), u8::from(plan.udp_relay())]);
     ctx.update(&plan.max_workers().to_le_bytes());
     ctx.update(&plan.max_draining_workers().to_le_bytes());
@@ -465,24 +459,19 @@ pub fn portal_pool_digest(tag: &str, plan: &NativeVlessReverseOutboundPlan) -> [
 }
 
 #[must_use]
-pub fn bridge_pool_digest(
-    tag: &str,
-    config: &CoreConfigPlan,
-    plan: &NativeVlessReverseInboundPlan,
-) -> [u8; 32] {
-    let out_digest = outbound_config_digest(config, plan.outbound_index());
+pub fn bridge_pool_digest(tag: &str, plan: &NativeVlessReverseInboundPlan) -> [u8; 32] {
     let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-    ctx.update(b"bridge:");
-    ctx.update(tag.as_bytes());
-    ctx.update(plan.outbound_tag().as_bytes());
-    ctx.update(plan.detour_tag().unwrap_or("").as_bytes());
+    ctx.update(b"bridge-v2");
+    label(&mut ctx, tag);
+    label(&mut ctx, plan.outbound_tag());
+    label(&mut ctx, plan.detour_tag().unwrap_or(""));
+    ctx.update(plan.handoff_identity());
     ctx.update(&plan.min_workers().to_le_bytes());
     ctx.update(&plan.max_workers().to_le_bytes());
     ctx.update(&plan.max_draining_workers().to_le_bytes());
     ctx.update(&plan.drain_timeout_secs().to_le_bytes());
     ctx.update(&plan.scale_up_streams().to_le_bytes());
     ctx.update(&plan.reconnect_interval_secs().to_le_bytes());
-    ctx.update(&out_digest);
     let digest = ctx.finish();
     let mut out = [0u8; 32];
     out.copy_from_slice(digest.as_ref());
@@ -507,23 +496,48 @@ mod tests {
 
         // Reload trigger: drainTimeoutSecs == 0 is +∞, so reloadDrainSecs governs.
         assert_eq!(
-            effective_drain_timeout(0, DrainTrigger::Reload { reload_drain_secs: 15 }),
+            effective_drain_timeout(
+                0,
+                DrainTrigger::Reload {
+                    reload_drain_secs: 15
+                }
+            ),
             Duration::from_secs(15)
         );
         assert_eq!(
-            effective_drain_timeout(0, DrainTrigger::Reload { reload_drain_secs: 0 }),
+            effective_drain_timeout(
+                0,
+                DrainTrigger::Reload {
+                    reload_drain_secs: 0
+                }
+            ),
             Duration::ZERO
         );
         assert_eq!(
-            effective_drain_timeout(30, DrainTrigger::Reload { reload_drain_secs: 0 }),
+            effective_drain_timeout(
+                30,
+                DrainTrigger::Reload {
+                    reload_drain_secs: 0
+                }
+            ),
             Duration::ZERO
         );
         assert_eq!(
-            effective_drain_timeout(30, DrainTrigger::Reload { reload_drain_secs: 5 }),
+            effective_drain_timeout(
+                30,
+                DrainTrigger::Reload {
+                    reload_drain_secs: 5
+                }
+            ),
             Duration::from_secs(5)
         );
         assert_eq!(
-            effective_drain_timeout(10, DrainTrigger::Reload { reload_drain_secs: 25 }),
+            effective_drain_timeout(
+                10,
+                DrainTrigger::Reload {
+                    reload_drain_secs: 25
+                }
+            ),
             Duration::from_secs(10)
         );
 
@@ -604,4 +618,3 @@ mod tests {
         assert!(ledger.is_draining_idle(busy));
     }
 }
-

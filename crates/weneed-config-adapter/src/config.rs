@@ -60,8 +60,21 @@ pub struct GeneralLimits {
     pub max_connections_per_ip: u32,
     pub max_udp_sessions: u32,
     pub max_udp_destinations_per_session: u32,
+    /// Retired generations that may drain alongside the active instance (0 selects the default).
+    pub max_draining_generations: u8,
     pub max_memory_bytes: u64,
     pub quic: GeneralQuicLimits,
+}
+
+impl GeneralLimits {
+    /// Each host has its own limit. The active generation is never charged against this limit.
+    #[must_use]
+    pub fn draining_generation_limit(self) -> usize {
+        match self.max_draining_generations {
+            0 => 2,
+            limit => usize::from(limit),
+        }
+    }
 }
 
 impl CoreConfigPlan {

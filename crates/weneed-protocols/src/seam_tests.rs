@@ -79,14 +79,16 @@ fn stats_hooks_user_ref_and_key_snapshot_formatting() {
         "socks:carol"
     );
 
-    let unnamed = StatsUserRef::Trojan {
+    let unnamed = StatsUserRef::Account {
+        protocol: weneed_routing_core::AccountProtocol::Trojan,
         account_id: "trojan:abc",
         name: Some(""),
     };
     assert_eq!(unnamed.account_id().as_ref(), "trojan:abc");
     assert_eq!(unnamed.account_name(), None);
 
-    let named = StatsUserRef::Wireguard {
+    let named = StatsUserRef::Account {
+        protocol: weneed_routing_core::AccountProtocol::Wireguard,
         account_id: "wg:peer1",
         name: Some("laptop"),
     };
@@ -409,27 +411,20 @@ fn hooks_non_spinning_mux_io_remaps_only_interrupted() {
 }
 
 #[test]
-fn hooks_noop_xudp_migration_table_downcasts_and_shuts_down() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+fn hooks_noop_xudp_migration_handle_is_explicit() {
     let table: Arc<dyn XudpMigrationTableHandle> = Arc::new(NoopXudpMigrationTable);
     assert!(table.as_any().is::<NoopXudpMigrationTable>());
-    rt.block_on(async {
-        table.shutdown_boxed().await;
-    });
 }
 
 #[cfg(feature = "experimental-vless-raw-async")]
 #[test]
-fn hooks_mux_registry_guard_registers_and_unregisters_on_drop() {
+fn raw_session_registration_registers_and_unregisters_on_drop() {
     let registry = Arc::new(crate::vless_raw_state::RawRegistry::default());
     assert_eq!(registry.len(), 0);
     {
-        let guard = crate::hooks::MuxRegistryGuard::register(&registry);
-        assert_ne!(guard.id, 0);
-        assert!(registry.get(guard.id).is_some());
+        let guard = registry.register();
+        assert_ne!(guard.id(), 0);
+        assert!(registry.get(guard.id()).is_some());
         assert_eq!(registry.len(), 1);
     }
     assert_eq!(registry.len(), 0);
@@ -452,12 +447,12 @@ fn tls_bridge_remote_client_config_respects_sni_alpn_and_tls13() {
     );
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[test]
 fn udp_hooks_channel_connection_and_route_bucket_invariants() {
     use weneed_config_adapter::NativeTunUdpNatPolicy;
 
-    use crate::udp_hooks::{TunUdpConnection, TunUdpError, UdpRouteBucket};
+    use crate::udp_hooks::{UdpConnection, UdpDispatchError, UdpRouteBucket};
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -466,7 +461,7 @@ fn udp_hooks_channel_connection_and_route_bucket_invariants() {
     rt.block_on(async {
         let (in_tx, in_rx) = tokio::sync::mpsc::channel(4);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(4);
-        let conn = TunUdpConnection::from_channel(in_rx, out_tx);
+        let conn = UdpConnection::from_channel(in_rx, out_tx);
         assert!(conn.lease().is_none());
         let (mut reader, mut writer) = conn.split();
 
@@ -479,21 +474,21 @@ fn udp_hooks_channel_connection_and_route_bucket_invariants() {
         drop(in_tx);
         assert_eq!(
             reader.recv().await.unwrap_err(),
-            TunUdpError::Io(io::ErrorKind::UnexpectedEof)
+            UdpDispatchError::Io(io::ErrorKind::UnexpectedEof)
         );
         writer.close().await.unwrap();
         assert_eq!(
             writer.send(b"after-close").await.unwrap_err(),
-            TunUdpError::Io(io::ErrorKind::BrokenPipe)
+            UdpDispatchError::Io(io::ErrorKind::BrokenPipe)
         );
     });
 
-    let err = TunUdpError::Selected {
+    let err = UdpDispatchError::Selected {
         index: 3,
-        error: Box::new(TunUdpError::Unsupported),
+        error: Box::new(UdpDispatchError::Unsupported),
     };
     assert_eq!(err.outbound_index(), Some(3));
-    assert_eq!(TunUdpError::Wire.outbound_index(), None);
+    assert_eq!(UdpDispatchError::Wire.outbound_index(), None);
 
     let b1 = UdpRouteBucket {
         outbound_index: 0,
@@ -519,7 +514,7 @@ fn udp_hooks_channel_connection_and_route_bucket_invariants() {
 #[test]
 fn dial_detour_hooks_maps_dispatch_errors_consistently() {
     use crate::dial_detour_hooks::map_dispatch_error_to_platform;
-    use crate::platform_network::{PlatformIoErrorKind, PlatformPolicyError};
+    use weneed_platform_net::platform_network::{PlatformIoErrorKind, PlatformPolicyError};
     use crate::{PlatformNetworkError, TcpDispatchError};
 
     assert_eq!(

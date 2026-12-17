@@ -18,8 +18,8 @@ use weneed_config_adapter::{Int32Range, NativeXhttpHeaderLimits};
 
 use super::{PacketRedial, PostResponse, Reservation, poll_h2_send};
 use weneed_xhttp::xhttp_packet_encode::{PreparedRequest, prepare_native_packet, request_fits_header_budget};
-use crate::xhttp_packet_pipeline::{Direction, PacketFlight, PacketFlights, PostPacing, PostStart};
-use crate::xhttp_packet_request::{
+use weneed_xhttp::xhttp_packet_pipeline::{Direction, PacketFlight, PacketFlights, PostPacing, PostStart};
+use weneed_xhttp::xhttp_packet_request::{
     NativePacketLayout, PacketRequestTemplate, SystemPacketRequestRandom,
 };
 

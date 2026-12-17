@@ -18,7 +18,8 @@ use crate::{
 
 use super::certificates::Certificates;
 use super::dns::NativeDnsPlan;
-use super::rules::remote::{parse_remote_url, resolve_rule_path};
+use super::rules::remote::parse_remote_url;
+use super::rules::source_path::storage_name;
 use super::security::{hostname, server_entries, tls_options};
 use super::tun::TunHostPlatform;
 use super::{
@@ -263,6 +264,14 @@ struct PendingListener {
 impl PendingApi {
     pub(super) const fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub(super) fn can_refresh_rule_sets(&self) -> bool {
+        self.enabled && self.listeners.iter().any(|listener| {
+            !listener.read_only && listener.protocols.iter().any(|protocol| {
+                matches!(protocol, NativeApiProtocol::WeneedHttp | NativeApiProtocol::Grpc)
+            })
+        })
     }
 
     pub(super) fn unix_socket_keys(&self) -> Vec<Vec<u8>> {
@@ -801,7 +810,7 @@ fn parse_ui(
 ) -> Result<PendingUi, ConfigError> {
     let dir_path = obj.field_path("dir");
     let raw_dir = required_string(&mut obj, "dir")?;
-    let dir = resolve_rule_path(&raw_dir, &dir_path, directory)?;
+    let dir = storage_name(&raw_dir, &dir_path, directory)?;
 
     let url_path = obj.field_path("downloadUrl");
     let download_url_raw = optional_string(&mut obj, "downloadUrl")?;

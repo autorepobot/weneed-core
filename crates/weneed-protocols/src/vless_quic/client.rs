@@ -1,15 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(any(feature = "tun-tcp", feature = "transport-xhttp-h3"))]
+#[cfg(any(feature = "udp-relay", feature = "transport-xhttp-h3"))]
 use crate::dial_detour_hooks::PlatformNetworkDetourExt as _;
 use std::collections::HashMap;
 use std::io;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{
-    Arc, Mutex as SyncMutex, MutexGuard, OnceLock, PoisonError, Weak, atomic::Ordering::Relaxed,
-};
+use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::{HandshakeData, QuicClientConfig};
@@ -19,16 +17,19 @@ use weneed_config_adapter::QuicPlan;
 use weneed_config_adapter::RawTlsClientPlan;
 use weneed_reality_server_flight::CancellationToken;
 
-use super::drivers::{Counters, Tasks};
 use super::prepare::Workers;
-use super::retirement::Retirement;
-use super::window::{WindowHandoffs, WindowSource};
+use weneed_quic_transport::runtime::{
+    ConnectionGuard, Counters, Retirement, StreamGuard, Tasks, WindowHandoffs, WindowSource,
+};
 #[cfg(feature = "transport-xhttp-h3")]
 use super::prepare::Queue;
-use super::socket::{PacketProtection, Socket, UdpClientCarrier};
+#[cfg(feature = "transport-quic")]
+use crate::quic_socket::PacketProtection;
+use crate::quic_socket::{Socket, UdpClientCarrier};
 #[cfg(feature = "transport-xhttp-h3")]
-use super::socket::{PeerRegistration, SharedPeers};
-use super::{HANDSHAKE_TIMEOUT, QuicTransportSnapshot};
+use crate::quic_socket::{PeerRegistration, SharedPeers};
+use super::HANDSHAKE_TIMEOUT;
+use weneed_quic_transport::QuicTransportSnapshot;
 #[cfg(feature = "transport-quic")]
 use super::Stream;
 #[cfg(all(test, feature = "transport-quic"))]
@@ -39,8 +40,8 @@ mod tests;
 #[cfg(all(test, feature = "transport-xhttp-h3"))]
 #[path = "client/xhttp_close_tests.rs"]
 mod xhttp_close_tests;
-use crate::network_causal::NetworkOwnerKind;
-use crate::platform_network::PreparedUdpSocket;
+use weneed_platform_net::network_causal::NetworkOwnerKind;
+use weneed_platform_net::platform_network::PreparedUdpSocket;
 #[cfg(feature = "transport-quic")]
 use crate::vless_raw_native::VlessRawPrepareError;
 use crate::vless_raw_state::{
@@ -218,6 +219,7 @@ fn canonical_socket_addr(raw: SocketAddr) -> SocketAddr {
     }
 }
 
+#[cfg(feature = "transport-xhttp-h3")]
 pub(crate) fn prioritize_winning_candidate(
     ordered: &[DialCandidate],
     winner: DialCandidate,
@@ -249,7 +251,7 @@ struct ParentCapacity {
 struct CapacityRequest {
     waiting: Option<OwnedSemaphorePermit>,
     granted: Option<ParentCapacity>,
-    retry: Option<Box<crate::ech_client::PreparedAttempt>>,
+    retry: Option<Box<weneed_tls_certs::ech_client::PreparedAttempt>>,
     previous: Option<oneshot::Receiver<()>>,
     wait_window: Option<oneshot::Receiver<()>>,
     denied: Option<weneed_platform_net::quic_memory_budget::QuicMemoryDenial>,
@@ -277,11 +279,11 @@ pub struct ClientRegistry {
     #[cfg(feature = "transport-xhttp-h3")]
     shared_roots: Mutex<Vec<Weak<SharedUdpRoot>>>,
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    memory_budget: Arc<crate::quic_shared::QuicMemoryBudget>,
+    memory_budget: Arc<weneed_quic_transport::QuicMemoryBudget>,
 }
 
 #[cfg(feature = "transport-xhttp-h3")]
-struct HoppingCloseGuard(Arc<crate::quic_shared::HoppingUdpSocket>);
+struct HoppingCloseGuard(Arc<weneed_quic_transport::HoppingUdpSocket>);
 
 #[cfg(feature = "transport-xhttp-h3")]
 impl Drop for HoppingCloseGuard {
@@ -364,14 +366,14 @@ impl ClientRegistry {
             #[cfg(feature = "transport-xhttp-h3")]
             shared_roots: Mutex::new(Vec::new()),
             #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-            memory_budget: crate::quic_shared::QuicMemoryBudget::new(0),
+            memory_budget: weneed_quic_transport::QuicMemoryBudget::new(0),
         }
     }
 
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
     #[must_use]
     pub fn with_memory_budget(mut self, max_memory_bytes: u64) -> Self {
-        self.memory_budget = crate::quic_shared::QuicMemoryBudget::new(max_memory_bytes);
+        self.memory_budget = weneed_quic_transport::QuicMemoryBudget::new(max_memory_bytes);
         self
     }
 
@@ -379,7 +381,7 @@ impl ClientRegistry {
     #[must_use]
     pub fn with_shared_memory_budget(
         mut self,
-        memory_budget: Arc<crate::quic_shared::QuicMemoryBudget>,
+        memory_budget: Arc<weneed_quic_transport::QuicMemoryBudget>,
     ) -> Self {
         self.memory_budget = memory_budget;
         self
@@ -387,7 +389,11 @@ impl ClientRegistry {
 
     pub fn snapshot(&self) -> QuicTransportSnapshot {
         self.tasks.reap();
-        self.tasks.counters.snapshot()
+        self.tasks.counters().snapshot()
+    }
+
+    pub fn observe(&self, monitor: &mut weneed_quic_transport::runtime::Monitor) {
+        monitor.observe(&self.tasks);
     }
 
     /// Counts GET attempts before any asynchronous write or server observation.
@@ -395,7 +401,7 @@ impl ClientRegistry {
     #[doc(hidden)]
     #[must_use]
     pub fn h3_get_attempts(&self) -> usize {
-        self.tasks.counters.h3_get_attempts.load(Relaxed)
+        self.tasks.counters().h3_get_attempts()
     }
 
     pub fn bind_owner(&self, owner: watch::Receiver<Option<tokio::runtime::Handle>>) {
@@ -804,7 +810,7 @@ impl ClientRegistry {
         if let Some(workers) = owner.as_ref() {
             return Ok(Arc::clone(&workers.queue));
         }
-        let workers = Workers::start(self.prepare_capacity, Arc::clone(&self.tasks.counters))
+        let workers = Workers::start(self.prepare_capacity, Arc::clone(self.tasks.counters()))
             .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
         let queue = Arc::clone(&workers.queue);
         *owner = Some(workers);
@@ -819,9 +825,9 @@ impl ClientRegistry {
         purpose: PlatformNetworkPurpose,
         allow_shared_udp: bool,
     ) -> Result<PreparedTransportInputs<'a>, VlessRawFailure> {
-        #[cfg(not(any(feature = "tun-tcp", feature = "transport-xhttp-h3")))]
+        #[cfg(not(any(feature = "udp-relay", feature = "transport-xhttp-h3")))]
         let _ = (client, allow_shared_udp);
-        #[cfg(all(feature = "tun-tcp", not(feature = "transport-xhttp-h3")))]
+        #[cfg(all(feature = "udp-relay", not(feature = "transport-xhttp-h3")))]
         let _ = allow_shared_udp;
         #[cfg(feature = "transport-xhttp-h3")]
         if allow_shared_udp
@@ -849,7 +855,7 @@ impl ClientRegistry {
                 .map_err(platform_error)?;
             return Ok(PreparedTransportInputs::Shared { transport, sender });
         }
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         if let Some(detour) = dial.platform.detour_dialer() {
             let authority = dial.platform.network_authority().clone();
             let open_deadline = if client.protocol.is_dns()
@@ -889,7 +895,7 @@ impl ClientRegistry {
         }
         #[cfg(feature = "transport-xhttp-h3")]
         if let Some(hopping) = client.hopping.as_ref() {
-            let initial_dest = crate::quic_shared::sample_hop_destination(dial.remote, hopping)
+            let initial_dest = weneed_quic_transport::sample_hop_destination(dial.remote, hopping)
                 .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
             let mut prep = queue
                 .prepare_target(dial, initial_dest, purpose, true)
@@ -942,7 +948,7 @@ impl ClientRegistry {
         &self,
         live: OwnedSemaphorePermit,
     ) -> Result<ParentCapacity, VlessRawFailure> {
-        self.tasks.counters.retirement_waits.fetch_add(1, Relaxed);
+        self.tasks.counters().record_retirement_wait();
         let transport = Arc::clone(&self.capacity)
             .acquire_owned()
             .await
@@ -964,7 +970,7 @@ impl ClientRegistry {
         &self,
         cost: u64,
         request: &mut CapacityRequest,
-    ) -> Result<crate::quic_shared::QuicMemoryGuard, VlessRawFailure> {
+    ) -> Result<weneed_quic_transport::QuicMemoryGuard, VlessRawFailure> {
         let previous = request.previous.take();
         let mut denial = match self.memory_budget.reserve(cost) {
             Ok(guard) => return Ok(guard),
@@ -1013,7 +1019,7 @@ impl ClientRegistry {
         request.tried_handoff = true;
         request.wait_window = client.windows.claim(
             &self.memory_budget,
-            &self.tasks.counters,
+            self.tasks.counters(),
             client.memory_cost,
             &ParentRoute::from(dial),
         );
@@ -1040,7 +1046,7 @@ impl ClientRegistry {
             };
             if let Some(wait) = client.windows.claim(
                 &self.memory_budget,
-                &self.tasks.counters,
+                self.tasks.counters(),
                 client.memory_cost,
                 &route,
             ) {
@@ -1106,7 +1112,7 @@ impl ClientRegistry {
                     shared_sender = Some(sender);
                     transport
                 }
-                #[cfg(feature = "tun-tcp")]
+                #[cfg(feature = "udp-relay")]
                 PreparedTransportInputs::Detour {
                     abstract_sock,
                     lease,
@@ -1273,16 +1279,17 @@ impl ClientRegistry {
             UdpClientCarrier::new(dial.remote, authority, lease.clone(), dial.scope),
             udp_noise,
         );
-        let drivers = Arc::new(Tasks::new(Arc::clone(&self.tasks.counters)));
+        let drivers = Arc::new(Tasks::new(Arc::clone(self.tasks.counters())));
         let socket = Socket::new_with_udp_noise(
             socket,
+            #[cfg(feature = "transport-quic")]
             client.protection.clone(),
             Some(carrier),
             sock_noise,
             Some(drivers.socket_tracker().guard()),
         );
         let abstract_socket =
-            super::socket::wrap_abstract_udp_socket(socket.clone(), client.quic_general);
+            crate::quic_socket::wrap_abstract_udp_socket(socket.clone(), client.quic_general);
         let endpoint_config = if client.config.is_chrome_parrot() {
             quinn::EndpointConfig::chrome_parrot()
         } else {
@@ -1308,7 +1315,7 @@ impl ClientRegistry {
         ))
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     fn register_detour_socket(
         &self,
         client: &Client,
@@ -1318,16 +1325,16 @@ impl ClientRegistry {
         let port = abstract_socket.local_addr().map_or(0, |addr| addr.port());
         #[cfg(feature = "transport-quic")]
         let abstract_socket = if client.protection.is_enabled() {
-            super::socket::ProtectedAsyncUdpSocket::new(
+            crate::quic_socket::ProtectedAsyncUdpSocket::new(
                 abstract_socket,
                 client.protection.clone(),
             ) as Arc<dyn quinn::AsyncUdpSocket>
         } else {
             abstract_socket
         };
-        let drivers = Arc::new(Tasks::new(Arc::clone(&self.tasks.counters)));
+        let drivers = Arc::new(Tasks::new(Arc::clone(self.tasks.counters())));
         let wrapped = drivers.socket_tracker().track_udp_socket(
-            super::socket::wrap_abstract_udp_socket(abstract_socket, client.quic_general),
+            crate::quic_socket::wrap_abstract_udp_socket(abstract_socket, client.quic_general),
         );
         let endpoint_config = if client.config.is_chrome_parrot() {
             quinn::EndpointConfig::chrome_parrot()
@@ -1379,26 +1386,29 @@ impl ClientRegistry {
             .port();
         let authority = dial.platform.network_authority().clone();
         let carrier = UdpClientCarrier::new_hopping(authority.clone(), lease.clone(), dial.scope, false);
-        let drivers = Arc::new(Tasks::new(Arc::clone(&self.tasks.counters)));
+        let drivers = Arc::new(Tasks::new(Arc::clone(self.tasks.counters())));
         let tracker = drivers.socket_tracker();
         let initial_sock = Socket::new_with_udp_noise(
             udp,
+            #[cfg(feature = "transport-quic")]
             client.protection.clone(),
             Some(carrier),
             udp_noise,
             Some(tracker.guard()),
         );
         let initial_abstract =
-            super::socket::wrap_abstract_udp_socket(initial_sock.clone(), client.quic_general);
+            crate::quic_socket::wrap_abstract_udp_socket(initial_sock.clone(), client.quic_general);
 
         let queue_weak = Arc::downgrade(queue);
         let platform = dial.platform.clone();
         let source = dial.source;
+        #[cfg(feature = "transport-quic")]
         let protection = client.protection.clone();
         let quic_general = client.quic_general;
-        let dialer: crate::quic_shared::HopDialFn = Arc::new(move |next_dest| {
+        let dialer: weneed_quic_transport::HopDialFn = Arc::new(move |next_dest| {
             let queue_weak = Weak::clone(&queue_weak);
             let platform = platform.clone();
+            #[cfg(feature = "transport-quic")]
             let protection = protection.clone();
             let authority = authority.clone();
             let tracker = tracker.clone();
@@ -1430,16 +1440,17 @@ impl ClientRegistry {
                 let carrier = UdpClientCarrier::new_hopping(authority, lease, None, true);
                 let sock = Socket::new_with_udp_noise(
                     udp,
+                    #[cfg(feature = "transport-quic")]
                     protection,
                     Some(carrier),
                     udp_noise,
                     Some(tracker.guard()),
                 );
-                Ok(super::socket::wrap_abstract_udp_socket(sock, quic_general))
+                Ok(crate::quic_socket::wrap_abstract_udp_socket(sock, quic_general))
             })
         });
 
-        let hopping_sock = crate::quic_shared::HoppingUdpSocket::new(
+        let hopping_sock = weneed_quic_transport::HoppingUdpSocket::new(
             dial.remote,
             initial_dest,
             initial_abstract,
@@ -1525,8 +1536,8 @@ impl ClientRegistry {
             .ok()
             .map(|a| SocketAddr::new(a.ip().to_canonical(), a.port()));
         let (send, ready) = oneshot::channel();
-        let counters = Arc::clone(&self.tasks.counters);
-        counters.last_local_port.store(usize::from(port), Relaxed);
+        let counters = Arc::clone(self.tasks.counters());
+        counters.record_local_port(port);
         self.tasks.spawn(run_parent_supervisor(
             connecting,
             socket,
@@ -1549,7 +1560,7 @@ impl ClientRegistry {
                 stop: self.stop.clone(),
                 shutdown_deadline: Arc::clone(&self.shutdown_deadline),
                 cancel: dial.cancel.clone(),
-                deadline: crate::deadline::constrain_deadline(
+                deadline: weneed_stream_transport::deadline::constrain_deadline(
                     dial.deadline,
                     Instant::now(),
                     hs_timeout,
@@ -1638,7 +1649,7 @@ enum PreparedTransportInputs<'a> {
         transport: ParentTransport,
         sender: Arc<Socket>,
     },
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     Detour {
         abstract_sock: Arc<dyn quinn::AsyncUdpSocket>,
         lease: PathLease,
@@ -1662,10 +1673,10 @@ struct ParentLaunchArgs<'a> {
     transport: ParentTransport,
     capacity: ParentCapacity,
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    memory_guard: Option<crate::quic_shared::QuicMemoryGuard>,
+    memory_guard: Option<weneed_quic_transport::QuicMemoryGuard>,
     #[cfg(feature = "transport-xhttp-h3")]
     xmux: Option<(
-        Option<crate::connection_budget::ConnectionPermit>,
+        Option<weneed_platform_net::connection_budget::ConnectionPermit>,
         native_h3_xmux::ParentLimits,
     )>,
     #[cfg(feature = "transport-xhttp-h3")]
@@ -1677,10 +1688,10 @@ struct ParentSupervisorContext {
     capacity: ParentCapacity,
     window_source: Option<WindowSource<ParentRoute>>,
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    memory_guard: Option<crate::quic_shared::QuicMemoryGuard>,
+    memory_guard: Option<weneed_quic_transport::QuicMemoryGuard>,
     #[cfg(feature = "transport-xhttp-h3")]
     xmux: Option<(
-        Option<crate::connection_budget::ConnectionPermit>,
+        Option<weneed_platform_net::connection_budget::ConnectionPermit>,
         native_h3_xmux::ParentLimits,
     )>,
     #[cfg(feature = "transport-xhttp-h3")]
@@ -1699,7 +1710,7 @@ struct ParentSupervisorContext {
     scope: Option<ResolverScope>,
     protocol: Protocol,
     max_streams_per_connection: u32,
-    tls_meta: Option<crate::raw_tls_config::ClientTlsSessionTemplate>,
+    tls_meta: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate>,
     counters: Arc<Counters>,
 }
 
@@ -1768,7 +1779,7 @@ async fn supervise_established_parent(
             Some(_) => true,
         };
         if failed {
-            parent.counters.h3_driver_failures.fetch_add(1, Relaxed);
+            parent.counters.record_h3_driver_failure();
         }
     }
     #[cfg(not(feature = "transport-xhttp-h3"))]
@@ -1851,7 +1862,7 @@ fn build_established_parent(
     supervisor_done: watch::Receiver<bool>,
     #[cfg(feature = "transport-xhttp-h3")] pool_limits: Option<native_h3_xmux::ParentLimits>,
 ) -> EstablishedParent {
-    let connection_id = ctx.counters.connected.fetch_add(1, Relaxed) + 1;
+    let connection_id = ctx.counters.connection_established();
     #[cfg(not(feature = "transport-xhttp-h3"))]
     let _ = (connection_id, ctx.port);
     #[cfg(feature = "transport-xhttp-h3")]
@@ -1862,8 +1873,8 @@ fn build_established_parent(
         .and_then(|id| id.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok());
     let tls_guard = match (&ctx.tls_meta, peer_certs.as_deref().map(Vec::as_slice)) {
         (Some(meta), certs) => Some(meta.capture(certs)),
-        (None, Some(certs)) => crate::raw_tls_config::min_cert_chain_not_after_unix_secs(certs)
-            .map(|not_after| crate::raw_tls_config::ClientTlsSessionGuard {
+        (None, Some(certs)) => weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs(certs)
+            .map(|not_after| weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard {
                 tls_auth_gen: None,
                 client_cert_gen: None,
                 cert_not_after_unix_secs: Some(not_after),
@@ -2071,7 +2082,7 @@ enum QuicEchMode {
 
 #[derive(Clone)]
 pub struct QuicEchConfig {
-    prepared_ech: crate::ech_client::PreparedClientEch,
+    prepared_ech: weneed_tls_certs::ech_client::PreparedClientEch,
     base_tls: Arc<rustls::ClientConfig>,
     transport: Arc<quinn::TransportConfig>,
     mode: QuicEchMode,
@@ -2081,7 +2092,7 @@ impl QuicEchConfig {
     #[cfg(feature = "transport-xhttp-h3")]
     #[must_use]
     pub fn h3(
-        prepared_ech: crate::ech_client::PreparedClientEch,
+        prepared_ech: weneed_tls_certs::ech_client::PreparedClientEch,
         base_tls: Arc<rustls::ClientConfig>,
         transport: Arc<quinn::TransportConfig>,
     ) -> Self {
@@ -2150,6 +2161,7 @@ impl DnsPoolState {
 pub struct Client {
     config: quinn::ClientConfig,
     name: String,
+    #[cfg(feature = "transport-quic")]
     protection: PacketProtection,
     parents: Mutex<Vec<Weak<Parent>>>,
     dns_pool: DnsPoolState,
@@ -2163,7 +2175,7 @@ pub struct Client {
     max_streams_per_connection: u32,
     memory_cost: u64,
     ech: Option<QuicEchConfig>,
-    tls_meta: Option<crate::raw_tls_config::ClientTlsSessionTemplate>,
+    tls_meta: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate>,
 }
 
 /// A resolved QUIC peer socket address paired with its family-matched local bind source.
@@ -2181,6 +2193,42 @@ pub struct Dial<'a> {
     pub deadline: Instant,
     pub cancel: &'a CancellationToken,
     pub scope: Option<ResolverScope>,
+}
+
+impl Dial<'_> {
+    fn order_candidates(&self, candidates: &[DialCandidate]) -> Vec<DialCandidate> {
+        let primary = DialCandidate {
+            remote: self.remote,
+            source: self.source,
+        };
+        if self.detour_domain.is_some() || candidates.is_empty() {
+            return vec![primary];
+        }
+        let raw_addrs: Vec<SocketAddr> = candidates.iter().map(|cand| cand.remote).collect();
+        let ip_strategy = self
+            .platform
+            .outbound_dial()
+            .and_then(|cfg| cfg.ip_strategy);
+        let selected = crate::dial_failover::select_failover_socket_addrs_with_strategy(
+            &raw_addrs,
+            ip_strategy,
+        );
+        let mut ordered = Vec::with_capacity(selected.len());
+        for addr in selected {
+            let source = candidates
+                .iter()
+                .find(|cand| canonical_socket_addr(cand.remote) == addr)
+                .and_then(|cand| cand.source);
+            ordered.push(DialCandidate {
+                remote: addr,
+                source,
+            });
+        }
+        if ordered.is_empty() {
+            ordered.push(primary);
+        }
+        ordered
+    }
 }
 
 #[derive(PartialEq)]
@@ -2207,7 +2255,7 @@ pub struct Established {
     pub stream: Stream,
     pub lease: PathLease,
     pub alpn: Option<String>,
-    pub tls_guard: Option<crate::raw_tls_config::ClientTlsSessionGuard>,
+    pub tls_guard: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard>,
 }
 
 impl Client {
@@ -2259,8 +2307,8 @@ impl Client {
                 "invalid QUIC packet protection key",
             ));
         }
-        let tls_prepared = crate::raw_tls_config::prepared_client_meta(tls).map_err(tls_error)?;
-        let tls_meta = Some(crate::raw_tls_config::ClientTlsSessionTemplate {
+        let tls_prepared = weneed_tls_certs::raw_tls_config::prepared_client_meta(tls).map_err(tls_error)?;
+        let tls_meta = Some(weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate {
             tls_auth_gen: tls_prepared.tls_auth_gen,
             client_cert_gen: tls_prepared.client_cert_gen,
             client_cert_resolver: tls_prepared.client_cert_resolver,
@@ -2274,7 +2322,7 @@ impl Client {
         if chrome_parrot {
             Arc::make_mut(&mut tls_config).enable_early_data = false;
         }
-        let ech = crate::ech_client::PreparedClientEch::prepare_raw(tls, None, true, false)
+        let ech = weneed_tls_certs::ech_client::PreparedClientEch::prepare_raw(tls, None, true, false)
             .map_err(tls_error)?;
         let effective_quic = weneed_config_adapter::NativeQuicGeneralPlan {
             gso: quic.gso && plan.gso(),
@@ -2323,7 +2371,7 @@ impl Client {
     #[must_use]
     pub fn with_tls_meta(
         mut self,
-        tls_meta: Option<crate::raw_tls_config::ClientTlsSessionTemplate>,
+        tls_meta: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate>,
     ) -> Self {
         self.tls_meta = tls_meta;
         self
@@ -2386,6 +2434,7 @@ impl Client {
         Self {
             config,
             name,
+            #[cfg(feature = "transport-quic")]
             protection: PacketProtection::unwrapped(),
             parents: Mutex::new(Vec::new()),
             dns_pool: DnsPoolState::default(),
@@ -2412,53 +2461,17 @@ impl Client {
         self
     }
 
+    #[cfg(feature = "transport-xhttp-h3")]
     pub(crate) fn order_candidates(
         &self,
         dial: &Dial<'_>,
         candidates: &[DialCandidate],
     ) -> Vec<DialCandidate> {
-        let primary = DialCandidate {
-            remote: dial.remote,
-            source: dial.source,
-        };
-        if dial.detour_domain.is_some() {
-            return vec![primary];
-        }
-        #[cfg(feature = "transport-xhttp-h3")]
-        if self
+        let uses_hopping_addresses = self
             .hopping
             .as_ref()
-            .is_some_and(|hopping| !hopping.ips.is_empty())
-        {
-            return vec![primary];
-        }
-        if candidates.is_empty() {
-            return vec![primary];
-        }
-        let raw_addrs: Vec<SocketAddr> = candidates.iter().map(|cand| cand.remote).collect();
-        let ip_strategy = dial
-            .platform
-            .outbound_dial()
-            .and_then(|cfg| cfg.ip_strategy);
-        let selected = crate::dial_failover::select_failover_socket_addrs_with_strategy(
-            &raw_addrs,
-            ip_strategy,
-        );
-        let mut ordered = Vec::with_capacity(selected.len());
-        for addr in selected {
-            let source = candidates
-                .iter()
-                .find(|cand| canonical_socket_addr(cand.remote) == addr)
-                .and_then(|cand| cand.source);
-            ordered.push(DialCandidate {
-                remote: addr,
-                source,
-            });
-        }
-        if ordered.is_empty() {
-            ordered.push(primary);
-        }
-        ordered
+            .is_some_and(|hopping| !hopping.ips.is_empty());
+        dial.order_candidates(if uses_hopping_addresses { &[] } else { candidates })
     }
 
     /// Dials or reuses a QUIC parent and opens a bidirectional stream for VLESS over QUIC.
@@ -2560,7 +2573,10 @@ impl Client {
         packet: bool,
         open: impl AsyncFnOnce(StreamReservation) -> Result<T, VlessRawFailure>,
     ) -> Result<T, VlessRawFailure> {
+        #[cfg(feature = "transport-xhttp-h3")]
         let ordered = self.order_candidates(dial, candidates);
+        #[cfg(not(feature = "transport-xhttp-h3"))]
+        let ordered = dial.order_candidates(candidates);
         self.with_parent_mode_ordered(registry, dial, &ordered, packet, open)
             .await
     }
@@ -2823,7 +2839,7 @@ impl Client {
                         && let Some(released) = request.wait_window.take()
                     {
                         drop(guard);
-                        registry.tasks.counters.retirement_waits.fetch_add(1, Relaxed);
+                        registry.tasks.counters().record_retirement_wait();
                         registry.memory_budget.record_wait();
                         released
                             .await
@@ -2927,7 +2943,7 @@ impl Client {
                 && result.is_err()
             {
                 drop(parents);
-                registry.tasks.counters.retirement_waits.fetch_add(1, Relaxed);
+                registry.tasks.counters().record_retirement_wait();
                 registry.memory_budget.record_wait();
                 // during_establishment bounds this wait by the original dial
                 // deadline, cancellation, scope invalidation and shutdown.
@@ -3134,7 +3150,7 @@ pub struct PreparedDnsQuic {
     ech: Option<QuicEchConfig>,
     quic_general: weneed_config_adapter::NativeQuicGeneralPlan,
     memory_cost: u64,
-    tls_meta: Option<crate::raw_tls_config::ClientTlsSessionTemplate>,
+    tls_meta: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate>,
 }
 
 impl PreparedDnsQuic {
@@ -3170,8 +3186,8 @@ impl PreparedDnsQuic {
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
         limits: weneed_config_adapter::GeneralQuicLimits,
     ) -> Result<Self, RawTlsConfigError> {
-        let (tls_prepared, identity) = crate::raw_tls_config::prepared_dns_client_meta(tls)?;
-        let tls_meta = Some(crate::raw_tls_config::ClientTlsSessionTemplate {
+        let (tls_prepared, identity) = weneed_tls_certs::raw_tls_config::prepared_dns_client_meta(tls)?;
+        let tls_meta = Some(weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate {
             tls_auth_gen: tls_prepared.tls_auth_gen,
             client_cert_gen: tls_prepared.client_cert_gen,
             client_cert_resolver: tls_prepared.client_cert_resolver,
@@ -3185,18 +3201,14 @@ impl PreparedDnsQuic {
         if chrome_parrot {
             Arc::make_mut(&mut tls_config).resumption = rustls::client::Resumption::disabled();
         }
-        let ech = crate::ech_client::PreparedClientEch::prepare_raw(tls, None, true, true)?;
+        let ech = weneed_tls_certs::ech_client::PreparedClientEch::prepare_raw(tls, None, true, true)?;
         let resolved = weneed_config_adapter::EffectiveQuicWindows::dns(true, false, limits);
         let mut transport = quinn::TransportConfig::default();
         // One stream of each type lets the supervisor detect a peer protocol violation.
         transport
             .max_concurrent_bidi_streams(1u32.into())
-            .max_concurrent_uni_streams(1u32.into())
-            .stream_receive_window(super::clamp_quic_varint(resolved.init_stream))
-            .max_stream_receive_window(super::clamp_quic_varint(resolved.max_stream))
-            .receive_window(super::clamp_quic_varint(resolved.init_conn))
-            .max_receive_window(super::clamp_quic_varint(resolved.max_conn))
-            .send_window(resolved.send)
+            .max_concurrent_uni_streams(1u32.into());
+        weneed_quic_transport::apply_windows(&mut transport, resolved)
             .datagram_receive_buffer_size(None)
             .datagram_send_buffer_size(0)
             .enable_segmentation_offload(quic.gso);
@@ -3262,8 +3274,8 @@ impl PreparedDnsQuic {
         quic: weneed_config_adapter::NativeQuicGeneralPlan,
         limits: weneed_config_adapter::GeneralQuicLimits,
     ) -> Result<Self, RawTlsConfigError> {
-        let (tls_prepared, identity) = crate::raw_tls_config::prepared_dns_client_meta(tls)?;
-        let tls_meta = Some(crate::raw_tls_config::ClientTlsSessionTemplate {
+        let (tls_prepared, identity) = weneed_tls_certs::raw_tls_config::prepared_dns_client_meta(tls)?;
+        let tls_meta = Some(weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate {
             tls_auth_gen: tls_prepared.tls_auth_gen,
             client_cert_gen: tls_prepared.client_cert_gen,
             client_cert_resolver: tls_prepared.client_cert_resolver,
@@ -3278,15 +3290,10 @@ impl PreparedDnsQuic {
             tls_mut.resumption = rustls::client::Resumption::disabled();
             tls_mut.enable_early_data = false;
         }
-        let ech = crate::ech_client::PreparedClientEch::prepare_raw(tls, None, true, false)?;
+        let ech = weneed_tls_certs::ech_client::PreparedClientEch::prepare_raw(tls, None, true, false)?;
         let resolved = weneed_config_adapter::EffectiveQuicWindows::dns(false, false, limits);
         let mut transport = quinn::TransportConfig::default();
-        transport
-            .stream_receive_window(super::clamp_quic_varint(resolved.init_stream))
-            .max_stream_receive_window(super::clamp_quic_varint(resolved.max_stream))
-            .receive_window(super::clamp_quic_varint(resolved.init_conn))
-            .max_receive_window(super::clamp_quic_varint(resolved.max_conn))
-            .send_window(resolved.send)
+        weneed_quic_transport::apply_windows(&mut transport, resolved)
             .datagram_receive_buffer_size(None)
             .datagram_send_buffer_size(0)
             .enable_segmentation_offload(quic.gso);
@@ -3347,6 +3354,7 @@ impl PreparedDnsQuic {
         Client {
             config: self.config.clone(),
             name: self.name.clone(),
+            #[cfg(feature = "transport-quic")]
             protection: PacketProtection::unwrapped(),
             parents: Mutex::new(Vec::new()),
             dns_pool: DnsPoolState::default(),
@@ -3367,7 +3375,7 @@ impl PreparedDnsQuic {
 
 struct Parent {
     conn: quinn::Connection,
-    tls_guard: Option<crate::raw_tls_config::ClientTlsSessionGuard>,
+    tls_guard: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard>,
     remote: SocketAddr,
     detour_domain: Option<weneed_routing_core::DomainName>,
     source: Option<IpAddr>,
@@ -3455,7 +3463,7 @@ impl Parent {
     fn is_tls_stale(&self) -> bool {
         self.tls_guard
             .as_ref()
-            .is_some_and(crate::raw_tls_config::ClientTlsSessionGuard::is_stale)
+            .is_some_and(weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard::is_stale)
     }
 
     fn retire_if_tls_stale(&self) -> bool {
@@ -3533,7 +3541,7 @@ impl Parent {
             })
             .then(|| StreamReservation {
                 parent: Arc::clone(self),
-                opened: false,
+                opened: None,
                 #[cfg(feature = "transport-xhttp-h3")]
                 h3: self.native_xmux.as_ref().map(|limits| limits.stream_slots(self, admission)),
             })
@@ -3584,7 +3592,7 @@ impl Parent {
 
 pub struct StreamReservation {
     parent: Arc<Parent>,
-    opened: bool,
+    opened: Option<StreamGuard>,
     #[cfg(feature = "transport-xhttp-h3")]
     h3: Option<native_h3_xmux::StreamSlots>,
 }
@@ -3644,7 +3652,7 @@ impl StreamReservation {
     #[cfg(feature = "transport-xhttp-h3")]
     pub(crate) fn submit_h3_get(&mut self) {
         #[cfg(feature = "test-support")]
-        self.parent.counters.h3_get_attempts.fetch_add(1, Relaxed);
+        self.parent.counters.observe_h3_get();
         self.submit_h3_request();
     }
 
@@ -3662,9 +3670,7 @@ impl StreamReservation {
 
     #[must_use]
     pub fn opened(mut self) -> Self {
-        self.opened = true;
-        self.parent.counters.streams.fetch_add(1, Relaxed);
-        self.parent.counters.opened.fetch_add(1, Relaxed);
+        self.opened.get_or_insert_with(|| StreamGuard::new(Arc::clone(&self.parent.counters)));
         self
     }
 
@@ -3706,9 +3712,7 @@ impl StreamReservation {
 
 impl Drop for StreamReservation {
     fn drop(&mut self) {
-        if self.opened {
-            self.parent.counters.streams.fetch_sub(1, Relaxed);
-        }
+        drop(self.opened.take());
         self.parent.activity.send_modify(|activity| {
             #[cfg(feature = "transport-xhttp-h3")]
             if let (Some(h3), Some(limits)) = (&self.h3, &self.parent.native_xmux) {
@@ -3719,37 +3723,6 @@ impl Drop for StreamReservation {
                 activity.idle_until = Instant::now() + IDLE_GRACE;
             }
         });
-    }
-}
-
-pub(super) struct ConnectionGuard(Arc<Counters>);
-
-impl ConnectionGuard {
-    pub(super) fn new(counters: Arc<Counters>) -> Self {
-        counters.connections.fetch_add(1, Relaxed);
-        Self(counters)
-    }
-
-    pub(super) fn retire(self) -> RetiringConnection {
-        let count = self.0.retiring.fetch_add(1, Relaxed) + 1;
-        self.0.peak_retiring.fetch_max(count, Relaxed);
-        RetiringConnection { owner: self }
-    }
-}
-
-pub(super) struct RetiringConnection {
-    owner: ConnectionGuard,
-}
-
-impl Drop for RetiringConnection {
-    fn drop(&mut self) {
-        self.owner.0.retiring.fetch_sub(1, Relaxed);
-    }
-}
-
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
-        self.0.connections.fetch_sub(1, Relaxed);
     }
 }
 

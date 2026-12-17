@@ -28,7 +28,7 @@ fn reject_h2_preface(config: &Value, port: u16, pki: &TestCaAndLeaf) {
         [26, 6, 27],
         provider,
         verifier,
-        weneed_xhttp::reality_client::native_tests::deadlines(),
+        weneed_stream_transport::reality_client::native_tests::deadlines(),
         PlatformNetwork::default(),
         &[b"http/1.1"],
     )
@@ -128,21 +128,17 @@ fn h1_only_reality_accepts_h1_and_closes_h2_on_every_listener() {
         let port = free_v4_port();
         let (server, client) = endpoints(protocol, port, dest.port);
         let parsed = parse_native_config_json(&server.to_string()).unwrap();
-        if matches!(protocol, "vless" | "vmess") {
-            use weneed_protocols::vmess_inbound_transports::{
-                prepare_transport_and_security, validate_reality_transport_alpn,
+        {
+            use weneed_protocols::inbound::transport::{
+                PreparedTransport, TransportRequirements, validate_reality_transport_alpn,
             };
-            let (_, transport) = prepare_transport_and_security(
-                &parsed.inbounds()[0],
-                false,
-                test_policy(),
-                parsed.quic(),
-                parsed.quic_limits(),
-            )
-            .unwrap();
-            assert!(validate_reality_transport_alpn(&transport, None).is_ok());
-            assert!(validate_reality_transport_alpn(&transport, Some(b"http/1.1")).is_ok());
-            assert!(validate_reality_transport_alpn(&transport, Some(b"h2")).is_err());
+            let prepared = PreparedTransport::prepare(
+                &parsed.inbounds()[0], test_policy(), parsed.quic(), parsed.quic_limits(),
+                TransportRequirements::default(),
+            ).expect("prepare REALITY XHTTP carrier");
+            assert!(validate_reality_transport_alpn(&prepared.transport, None).is_ok());
+            assert!(validate_reality_transport_alpn(&prepared.transport, Some(b"http/1.1")).is_ok());
+            assert!(validate_reality_transport_alpn(&prepared.transport, Some(b"h2")).is_err());
         }
         eprintln!("testing {protocol}");
         let _server = start_native_core(&server.to_string(), &dir.0);

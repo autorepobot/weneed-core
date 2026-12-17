@@ -32,7 +32,7 @@ use weneed_routing_core::{
     parse_client_hello_sni, sniff_tcp_bytes, sniff_udp_datagram,
 };
 
-use crate::prefixed_io::PrefixedIo;
+use weneed_platform_net::prefixed_io::PrefixedIo;
 use crate::shadowsocks_crypto::AesEcbBlockCipher;
 
 const MAX_TCP_SNIFF_BYTES: usize = 8192;

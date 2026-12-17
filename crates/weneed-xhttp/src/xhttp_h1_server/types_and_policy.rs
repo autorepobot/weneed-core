@@ -250,7 +250,7 @@ pub struct H1ServerRequest {
     pub(super) head: H1RequestHead,
     pub(super) body: Vec<u8>,
     pub(super) peer: Option<SocketAddr>,
-    pub(super) endpoint: Option<crate::proxy_protocol::InboundEndpointContext>,
+    pub(super) endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
 }
 
 impl H1ServerRequest {
@@ -270,7 +270,7 @@ impl H1ServerRequest {
     }
 
     #[must_use]
-    pub const fn endpoint(&self) -> Option<&crate::proxy_protocol::InboundEndpointContext> {
+    pub const fn endpoint(&self) -> Option<&weneed_stream_transport::proxy_protocol::InboundEndpointContext> {
         self.endpoint.as_ref()
     }
 
@@ -569,7 +569,7 @@ pub trait H1ServerHandler: Send + Sync + 'static {
         &self,
         head: &H1RequestHead,
         peer: Option<SocketAddr>,
-        _endpoint: Option<&crate::proxy_protocol::InboundEndpointContext>,
+        _endpoint: Option<&weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) -> Option<H1DuplexResponse> {
         self.open_duplex_from(head, peer)
     }

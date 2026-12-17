@@ -12,6 +12,7 @@ use crate::dial_overrides::{
 use crate::neighbor::{HostNetworkSnapshot, SharedRouteEnv, canonicalize_ip, format_mac_address};
 use crate::sniff::{HttpRequestAttrs, SniffProtocol, SniffRulePlan};
 use crate::tz::{RouteTime, TimeWindowRule};
+use crate::inbound::{InboundIdentity, InboundProtocol, InboundUser, InboundUserRule};
 use crate::{
     Destination, DnsQueryOptions, DnsRecordSection, DnsResolverId, DnsResourceRecord, DomainName,
     DomainPattern, DomainTrie, Host, IpPrefix, LiveRuleSet, MmdbSelection, Network, PortRange,
@@ -503,232 +504,6 @@ impl PartialEq for DomainRegex {
 }
 
 impl Eq for DomainRegex {}
-
-/// Protocol of the frontend that admitted a business flow or DNS question.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InboundProtocol {
-    Http,
-    Socks,
-    Mixed,
-    Vless,
-    Vmess,
-    VlessReverse,
-    AnyTls,
-    Hysteria2,
-    Tuic,
-    HysteriaRealm,
-    Trojan,
-    Shadowsocks,
-    Direct,
-    Dns,
-    Redirect,
-    Tproxy,
-    Tun,
-    Wireguard,
-}
-
-/// Identity of the logical inbound that supplies the application metadata.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InboundIdentity {
-    tag: Box<str>,
-    protocol: InboundProtocol,
-}
-
-impl InboundIdentity {
-    #[must_use]
-    pub fn new(tag: impl Into<Box<str>>, protocol: InboundProtocol) -> Self {
-        Self { tag: tag.into(), protocol }
-    }
-
-    #[must_use]
-    pub fn tag(&self) -> &str {
-        &self.tag
-    }
-
-    #[must_use]
-    pub const fn protocol(&self) -> InboundProtocol {
-        self.protocol
-    }
-}
-
-/// Verified application account metadata. Display names can be shared by VLESS accounts.
-#[derive(Clone, Copy)]
-pub enum InboundUser<'a> {
-    Username(&'a str),
-    Vless { uuid: [u8; 16], name: &'a str },
-    Vmess { uuid: [u8; 16], name: &'a str },
-    Tuic { uuid: [u8; 16], name: &'a str },
-    AnyTls { account_id: &'a str, name: &'a str },
-    Hysteria2 { account_id: &'a str, name: &'a str },
-    Trojan { account_id: &'a str, name: &'a str },
-    Shadowsocks { account_id: &'a str, name: &'a str },
-    Wireguard { account_id: &'a str, name: &'a str },
-}
-
-/// Owned counterpart of [`InboundUser`] for cross-task ingress metadata (e.g. `DnsIngress`).
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum OwnedInboundUser {
-    Username(Box<str>),
-    Vless { uuid: [u8; 16], name: Box<str> },
-    Vmess { uuid: [u8; 16], name: Box<str> },
-    Tuic { uuid: [u8; 16], name: Box<str> },
-    AnyTls { account_id: Box<str>, name: Box<str> },
-    Hysteria2 { account_id: Box<str>, name: Box<str> },
-    Trojan { account_id: Box<str>, name: Box<str> },
-    Shadowsocks { account_id: Box<str>, name: Box<str> },
-    Wireguard { account_id: Box<str>, name: Box<str> },
-}
-
-/// Authenticated account and optional independent routing metadata for one ingress.
-/// A route identifier is never substituted for the stable account key.
-#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
-pub struct InboundPrincipal {
-    pub user: Option<OwnedInboundUser>,
-    pub route_id: Option<u16>,
-}
-
-impl InboundPrincipal {
-    #[must_use]
-    pub const fn authenticated(user: OwnedInboundUser) -> Self {
-        Self {
-            user: Some(user),
-            route_id: None,
-        }
-    }
-
-    #[must_use]
-    pub fn username(username: Option<Box<str>>) -> Self {
-        Self {
-            user: username.map(OwnedInboundUser::Username),
-            route_id: None,
-        }
-    }
-
-    #[must_use]
-    pub const fn with_route_id(mut self, route_id: Option<u16>) -> Self {
-        self.route_id = route_id;
-        self
-    }
-}
-
-impl OwnedInboundUser {
-    #[must_use]
-    pub fn as_borrowed(&self) -> InboundUser<'_> {
-        match self {
-            Self::Username(name) => InboundUser::Username(name.as_ref()),
-            Self::Vless { uuid, name } => InboundUser::Vless {
-                uuid: *uuid,
-                name: name.as_ref(),
-            },
-            Self::Vmess { uuid, name } => InboundUser::Vmess {
-                uuid: *uuid,
-                name: name.as_ref(),
-            },
-            Self::Tuic { uuid, name } => InboundUser::Tuic {
-                uuid: *uuid,
-                name: name.as_ref(),
-            },
-            Self::AnyTls { account_id, name } => InboundUser::AnyTls {
-                account_id: account_id.as_ref(),
-                name: name.as_ref(),
-            },
-            Self::Hysteria2 { account_id, name } => InboundUser::Hysteria2 {
-                account_id: account_id.as_ref(),
-                name: name.as_ref(),
-            },
-            Self::Trojan { account_id, name } => InboundUser::Trojan {
-                account_id: account_id.as_ref(),
-                name: name.as_ref(),
-            },
-            Self::Shadowsocks { account_id, name } => InboundUser::Shadowsocks {
-                account_id: account_id.as_ref(),
-                name: name.as_ref(),
-            },
-            Self::Wireguard { account_id, name } => InboundUser::Wireguard {
-                account_id: account_id.as_ref(),
-                name: name.as_ref(),
-            },
-        }
-    }
-
-    #[must_use]
-    pub fn from_borrowed(user: InboundUser<'_>) -> Self {
-        match user {
-            InboundUser::Username(name) => Self::Username(Box::from(name)),
-            InboundUser::Vless { uuid, name } => Self::Vless {
-                uuid,
-                name: Box::from(name),
-            },
-            InboundUser::Vmess { uuid, name } => Self::Vmess {
-                uuid,
-                name: Box::from(name),
-            },
-            InboundUser::Tuic { uuid, name } => Self::Tuic {
-                uuid,
-                name: Box::from(name),
-            },
-            InboundUser::AnyTls { account_id, name } => Self::AnyTls {
-                account_id: Box::from(account_id),
-                name: Box::from(name),
-            },
-            InboundUser::Hysteria2 { account_id, name } => Self::Hysteria2 {
-                account_id: Box::from(account_id),
-                name: Box::from(name),
-            },
-            InboundUser::Trojan { account_id, name } => Self::Trojan {
-                account_id: Box::from(account_id),
-                name: Box::from(name),
-            },
-            InboundUser::Shadowsocks { account_id, name } => Self::Shadowsocks {
-                account_id: Box::from(account_id),
-                name: Box::from(name),
-            },
-            InboundUser::Wireguard { account_id, name } => Self::Wireguard {
-                account_id: Box::from(account_id),
-                name: Box::from(name),
-            },
-        }
-    }
-}
-
-/// A configured account matcher and its optional canonical UUID interpretation.
-#[derive(Clone, Eq, PartialEq)]
-pub struct InboundUserRule {
-    value: Box<str>,
-    uuid: Option<[u8; 16]>,
-}
-
-impl InboundUserRule {
-    #[must_use]
-    pub fn new(value: impl Into<Box<str>>, uuid: Option<[u8; 16]>) -> Self {
-        Self { value: value.into(), uuid }
-    }
-
-    fn matches(&self, user: InboundUser<'_>) -> bool {
-        match user {
-            InboundUser::Username(username) => self.value.as_ref() == username,
-            InboundUser::Vless { uuid, name }
-            | InboundUser::Vmess { uuid, name }
-            | InboundUser::Tuic { uuid, name } => match self.uuid {
-                Some(expected) => uuid == expected,
-                None => !name.is_empty() && self.value.as_ref() == name,
-            },
-            InboundUser::AnyTls { name, .. }
-            | InboundUser::Hysteria2 { name, .. }
-            | InboundUser::Trojan { name, .. }
-            | InboundUser::Shadowsocks { name, .. }
-            | InboundUser::Wireguard { name, .. } => {
-                !name.is_empty() && self.value.as_ref() == name
-            }
-        }
-    }
-}
-
-impl std::fmt::Debug for InboundUserRule {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("InboundUserRule").finish_non_exhaustive()
-    }
-}
 
 /// Metadata provided at the admitted application ingress.
 #[derive(Clone, Copy, Default)]
@@ -1465,20 +1240,15 @@ impl Condition {
                     )
                 }
             }
-            Self::Inbound(tags) => optional(target.inbound, |inbound| tags.contains(&inbound.tag)),
+            Self::Inbound(tags) => optional(target.inbound, |inbound| {
+                tags.iter().any(|tag| tag.as_ref() == inbound.tag())
+            }),
             Self::InboundProtocol(protocols) => optional(target.inbound, |inbound| {
-                protocols.contains(&inbound.protocol)
+                protocols.contains(&inbound.protocol())
             }),
             Self::InboundUser(users) => match target.user {
-                Some(
-                    InboundUser::AnyTls { name, .. }
-                    | InboundUser::Hysteria2 { name, .. }
-                    | InboundUser::Trojan { name, .. }
-                    | InboundUser::Shadowsocks { name, .. }
-                    | InboundUser::Wireguard { name, .. },
-                ) if name.is_empty() => Truth::Unknown,
+                Some(InboundUser::Account { name: "", .. }) | None => Truth::Unknown,
                 Some(user) => Truth::from(users.iter().any(|rule| rule.matches(user))),
-                None => Truth::Unknown,
             },
             Self::InboundRouteId(ranges) => optional(target.route_id, |route_id| {
                 ranges.iter().any(|range| range.contains(&route_id))
@@ -2150,7 +1920,8 @@ mod anytls_tests {
 
         let unnamed = MatchTarget::flow(&dest).with_ingress(IngressContext {
             inbound: Some(&id),
-            user: Some(InboundUser::AnyTls {
+            user: Some(InboundUser::Account {
+                protocol: crate::AccountProtocol::AnyTls,
                 account_id: "anytls:000000000001",
                 name: "",
             }),
@@ -2165,7 +1936,8 @@ mod anytls_tests {
 
         let alice = MatchTarget::flow(&dest).with_ingress(IngressContext {
             inbound: Some(&id),
-            user: Some(InboundUser::AnyTls {
+            user: Some(InboundUser::Account {
+                protocol: crate::AccountProtocol::AnyTls,
                 account_id: "anytls:000000000002",
                 name: "alice",
             }),
@@ -2175,7 +1947,8 @@ mod anytls_tests {
 
         let bob = MatchTarget::flow(&dest).with_ingress(IngressContext {
             inbound: Some(&id),
-            user: Some(InboundUser::AnyTls {
+            user: Some(InboundUser::Account {
+                protocol: crate::AccountProtocol::AnyTls,
                 account_id: "anytls:000000000003",
                 name: "bob",
             }),
@@ -2192,7 +1965,8 @@ mod anytls_tests {
         )]));
         let uuid_user = MatchTarget::flow(&dest).with_ingress(IngressContext {
             inbound: Some(&id),
-            user: Some(InboundUser::AnyTls {
+            user: Some(InboundUser::Account {
+                protocol: crate::AccountProtocol::AnyTls,
                 account_id: "anytls:000000000004",
                 name: uuid_str,
             }),
@@ -2208,7 +1982,8 @@ mod anytls_tests {
 
         let unnamed = MatchTarget::flow(&dest).with_ingress(IngressContext {
             inbound: Some(&id),
-            user: Some(InboundUser::Hysteria2 {
+            user: Some(InboundUser::Account {
+                protocol: crate::AccountProtocol::Hysteria2,
                 account_id: "hysteria2:000000000001",
                 name: "",
             }),
@@ -2222,7 +1997,8 @@ mod anytls_tests {
 
         let alice = MatchTarget::flow(&dest).with_ingress(IngressContext {
             inbound: Some(&id),
-            user: Some(InboundUser::Hysteria2 {
+            user: Some(InboundUser::Account {
+                protocol: crate::AccountProtocol::Hysteria2,
                 account_id: "hysteria2:000000000002",
                 name: "alice",
             }),
@@ -2243,7 +2019,8 @@ mod anytls_tests {
 
         let unnamed = MatchTarget::flow(&dest).with_ingress(IngressContext {
             inbound: Some(&id),
-            user: Some(InboundUser::Trojan {
+            user: Some(InboundUser::Account {
+                protocol: crate::AccountProtocol::Trojan,
                 account_id: "trojan:000000000001",
                 name: "",
             }),
@@ -2258,7 +2035,8 @@ mod anytls_tests {
 
         let alice = MatchTarget::flow(&dest).with_ingress(IngressContext {
             inbound: Some(&id),
-            user: Some(InboundUser::Trojan {
+            user: Some(InboundUser::Account {
+                protocol: crate::AccountProtocol::Trojan,
                 account_id: "trojan:000000000002",
                 name: "alice",
             }),
@@ -2268,7 +2046,8 @@ mod anytls_tests {
 
         let bob = MatchTarget::flow(&dest).with_ingress(IngressContext {
             inbound: Some(&id),
-            user: Some(InboundUser::Trojan {
+            user: Some(InboundUser::Account {
+                protocol: crate::AccountProtocol::Trojan,
                 account_id: "trojan:000000000003",
                 name: "bob",
             }),
@@ -2424,7 +2203,8 @@ mod anytls_tests {
 
         let unnamed = MatchTarget::flow(&dest).with_ingress(IngressContext {
             inbound: Some(&id),
-            user: Some(InboundUser::Wireguard {
+            user: Some(InboundUser::Account {
+                protocol: crate::AccountProtocol::Wireguard,
                 account_id: "wireguard:000000000001",
                 name: "",
             }),
@@ -2443,7 +2223,8 @@ mod anytls_tests {
 
         let laptop = MatchTarget::flow(&dest).with_ingress(IngressContext {
             inbound: Some(&id),
-            user: Some(InboundUser::Wireguard {
+            user: Some(InboundUser::Account {
+                protocol: crate::AccountProtocol::Wireguard,
                 account_id: "wireguard:000000000002",
                 name: "laptop",
             }),
@@ -2453,7 +2234,8 @@ mod anytls_tests {
 
         let wrong_case = MatchTarget::flow(&dest).with_ingress(IngressContext {
             inbound: Some(&id),
-            user: Some(InboundUser::Wireguard {
+            user: Some(InboundUser::Account {
+                protocol: crate::AccountProtocol::Wireguard,
                 account_id: "wireguard:000000000003",
                 name: "Laptop",
             }),

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use weneed_reality_server_flight::CancellationToken;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 
-use crate::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 use crate::raw_server_async_observe::{
     ObservedAsyncIo, RawServerAsyncObserver, TlsBoundaryObserver,
 };

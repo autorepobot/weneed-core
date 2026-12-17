@@ -13,41 +13,55 @@ rust-version.workspace = true
 default = []
 test-support = [
     "weneed-platform-net/test-support",
+    "weneed-stream-transport/test-support",
+    "weneed-quic-transport?/test-support",
     "weneed-xhttp/test-support",
     "weneed-tun-tcp/test-support",
     "dep:rcgen",
     "dep:serde_json",
 ]
-tun-tcp = [
+udp-relay = [
     "experimental-vless-raw-async",
+    "weneed-platform-net/udp-relay",
+    "weneed-dns/udp-relay",
+]
+tun-tcp = [
+    "udp-relay",
     "weneed-platform-net/tun-tcp",
     "weneed-dns/tun-tcp",
 ]
 transport-ws = [
     "experimental-vless-raw-async",
     "weneed-platform-net/transport-ws",
-    "weneed-xhttp/transport-ws",
+    "weneed-stream-transport/transport-ws",
 ]
 transport-httpupgrade = [
     "experimental-vless-raw-async",
     "weneed-platform-net/transport-httpupgrade",
-    "weneed-xhttp/transport-httpupgrade",
+    "weneed-stream-transport/transport-httpupgrade",
 ]
 transport-grpc = [
     "experimental-vless-raw-async",
     "dep:serde_json",
     "weneed-platform-net/transport-grpc",
-    "weneed-xhttp/transport-grpc",
+    "weneed-stream-transport/transport-grpc",
 ]
 transport-legacy-http = [
     "experimental-vless-raw-async",
     "weneed-platform-net/transport-legacy-http",
-    "weneed-xhttp/transport-legacy-http",
+    "weneed-stream-transport/transport-legacy-http",
 ]
 transport-xhttp = [
     "experimental-vless-raw-async",
     "weneed-platform-net/transport-xhttp",
+    "dep:weneed-xhttp",
     "weneed-xhttp/transport-xhttp",
+]
+quic = [
+    "experimental-vless-raw-async",
+    "dep:quinn",
+    "dep:weneed-quic-transport",
+    "weneed-platform-net/quic",
 ]
 transport-xhttp-h3 = [
     "transport-xhttp",
@@ -56,19 +70,18 @@ transport-xhttp-h3 = [
     "weneed-platform-net/transport-xhttp-h3",
     "weneed-dns/transport-xhttp-h3",
     "weneed-xhttp/transport-xhttp-h3",
-    "dep:quinn",
+    "quic",
 ]
 transport-mkcp = [
     "experimental-vless-raw-async",
     "weneed-platform-net/transport-mkcp",
-    "weneed-xhttp/transport-mkcp",
+    "weneed-stream-transport/transport-mkcp",
 ]
 transport-quic = [
-    "experimental-vless-raw-async",
-    "dep:quinn",
+    "quic",
     "weneed-platform-net/transport-quic",
     "weneed-dns/transport-quic",
-    "weneed-xhttp/transport-quic",
+    "weneed-stream-transport/transport-quic",
 ]
 transport-anytls = [
     "experimental-vless-raw-async",
@@ -76,12 +89,13 @@ transport-anytls = [
     "weneed-platform-net/transport-anytls",
 ]
 transport-hysteria2 = [
-    "transport-xhttp-h3",
+    "quic",
+    "dep:weneed-h3-transport",
     "dep:serde_json",
     "weneed-platform-net/transport-hysteria2",
 ]
 transport-tuic = [
-    "transport-xhttp-h3",
+    "quic",
     "dep:serde_json",
     "weneed-platform-net/transport-tuic",
 ]
@@ -93,12 +107,12 @@ experimental-vless-raw-async = [
     "tokio/rt-multi-thread",
     "weneed-platform-net/experimental-vless-raw-async",
     "weneed-tls-certs/experimental-vless-raw-async",
-    "weneed-xhttp/experimental-vless-raw-async",
+    "weneed-stream-transport/experimental-vless-raw-async",
 ]
 experimental-vision-observation = [
     "experimental-vless-raw-async",
     "weneed-vision-core/experimental-observation",
-    "weneed-xhttp/experimental-vision-observation",
+    "weneed-stream-transport/experimental-vision-observation",
 ]
 experimental-h3 = [
     "weneed-config-adapter/experimental-h3",
@@ -111,7 +125,8 @@ experimental-h3 = [
 weneed-platform-net = { path = "../weneed-platform-net" }
 weneed-tls-certs = { path = "../weneed-tls-certs" }
 weneed-dns = { path = "../weneed-dns" }
-weneed-xhttp = { path = "../weneed-xhttp" }
+weneed-stream-transport = { path = "../weneed-stream-transport" }
+weneed-xhttp = { path = "../weneed-xhttp", optional = true }
 weneed-tun-tcp = { path = "../weneed-tun-tcp" }
 weneed-netstack-proto = { path = "../weneed-netstack-proto" }
 weneed-netstack-tokio = { path = "../weneed-netstack-tokio" }
@@ -121,6 +136,7 @@ weneed-routing-core = { path = "../weneed-routing-core" }
 weneed-socks-wire = { path = "../weneed-socks-wire" }
 weneed-transport-core = { path = "../weneed-transport-core" }
 weneed-anytls-session = { path = "../weneed-anytls-session", optional = true }
+weneed-quic-transport = { path = "../weneed-quic-transport", optional = true }
 weneed-h3-transport = { path = "../weneed-h3-transport", optional = true, features = [
     "experimental-h3",
 ] }
@@ -158,7 +174,9 @@ libc = "0.2"
 
 [dev-dependencies]
 weneed-platform-net = { path = "../weneed-platform-net", features = ["test-support"] }
+weneed-quic-transport = { path = "../weneed-quic-transport", features = ["test-support"] }
 weneed-tun-tcp = { path = "../weneed-tun-tcp", features = ["test-support"] }
+weneed-stream-transport = { path = "../weneed-stream-transport", features = ["test-support"] }
 weneed-xhttp = { path = "../weneed-xhttp", features = ["test-support"] }
 rcgen.workspace = true
 serde_json.workspace = true

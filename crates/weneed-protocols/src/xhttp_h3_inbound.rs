@@ -20,8 +20,8 @@ use crate::plain_vless_tcp::VlessTcpService;
 use crate::raw_server_async::{RawAsyncServeFatal, serve_owned_with_worker_stack};
 use crate::raw_server_async_observe::RawServerAsyncObserver;
 use crate::vless_stream_server::StreamOwner;
-use crate::xhttp_h2_legacy::XhttpH2LegacyExecutor;
-use crate::xhttp_h2_request_envelope::XhttpH2RequestEnvelope;
+use weneed_xhttp::xhttp_h2_legacy::XhttpH2LegacyExecutor;
+use weneed_xhttp::xhttp_h2_request_envelope::XhttpH2RequestEnvelope;
 use crate::xhttp_server::{application_queue, run_applications};
 use crate::CancellationToken;
 use std::sync::Arc;
@@ -39,9 +39,9 @@ pub struct Options {
     drain: Duration,
     quic: weneed_config_adapter::NativeQuicGeneralPlan,
     quic_limits: weneed_config_adapter::GeneralQuicLimits,
-    memory_budget: Option<Arc<crate::quic_shared::QuicMemoryBudget>>,
-    resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    memory_budget: Option<Arc<weneed_quic_transport::QuicMemoryBudget>>,
+    resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    listener_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
     trusted_proxies: Option<Arc<weneed_config_adapter::SourceList>>,
 }
 
@@ -52,7 +52,7 @@ impl Options {
         limits: PlainVlessServerPolicy,
         listener: crate::SocksListenerPolicy,
     ) -> Self {
-        let resource_budgets = crate::connection_budget::current_resource_budgets();
+        let resource_budgets = weneed_platform_net::connection_budget::current_resource_budgets();
         Self {
             plan: plan.clone(),
             limits,
@@ -81,8 +81,8 @@ impl Options {
     #[must_use]
     pub fn with_resource_budgets(
         mut self,
-        budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
-        listener_budget: Arc<crate::connection_budget::ConnectionBudget>,
+        budgets: Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>,
+        listener_budget: Arc<weneed_platform_net::connection_budget::ConnectionBudget>,
     ) -> Self {
         self.memory_budget = Some(Arc::clone(&budgets.quic_memory));
         self.resource_budgets = Some(budgets);
@@ -100,7 +100,7 @@ impl Options {
     }
 
     #[must_use]
-    pub fn per_ip_budget(&self) -> Option<Arc<crate::connection_budget::PerIpConnectionBudget>> {
+    pub fn per_ip_budget(&self) -> Option<Arc<weneed_platform_net::connection_budget::PerIpConnectionBudget>> {
         self.resource_budgets
             .as_ref()
             .map(|budgets| Arc::clone(&budgets.per_ip))
@@ -127,7 +127,7 @@ impl Options {
     #[must_use]
     pub fn with_memory_budget(
         mut self,
-        budget: Arc<crate::quic_shared::QuicMemoryBudget>,
+        budget: Arc<weneed_quic_transport::QuicMemoryBudget>,
     ) -> Self {
         self.memory_budget = Some(budget);
         self
@@ -158,8 +158,8 @@ impl Options {
     ) -> Result<weneed_h3_transport::quinn::ServerConfig, weneed_h3_transport::error::H3Error> {
         let mut quinn = weneed_h3_transport::tls::server_config_from_tls(tls)?;
         if let Some(nq) = self.plan.native_quic() {
-            let (transport, _) = crate::quic_shared::build_transport_config(
-                &crate::quic_shared::QuicTransportSpec {
+            let (transport, _) = weneed_quic_transport::build_transport_config(
+                &weneed_quic_transport::QuicTransportSpec {
                     congestion: &nq.congestion,
                     windows: nq.windows,
                     max_idle_timeout: Duration::from_secs(u64::from(nq.max_idle_timeout_secs.get())),
@@ -169,7 +169,7 @@ impl Options {
                     node_gso: nq.gso,
                     general_quic: self.quic,
                     limits: self.quic_limits,
-                    window_defaults: crate::quic_shared::QuicWindowDefaults::server(),
+                    window_defaults: weneed_quic_transport::QuicWindowDefaults::server(),
                     default_send_window: weneed_config_adapter::DEFAULT_QUIC_PROXY_SEND_WINDOW,
                     max_concurrent_bidi_streams: Some(self.max_requests_per_connection()),
                     max_concurrent_uni_streams: None,
@@ -224,7 +224,7 @@ impl Options {
 
 #[derive(Clone)]
 pub enum H3TlsSource {
-    Prepared(crate::raw_tls_config::PreparedServerTls),
+    Prepared(weneed_tls_certs::raw_tls_config::PreparedServerTls),
     Raw(Arc<rustls::ServerConfig>),
 }
 
@@ -232,7 +232,7 @@ impl H3TlsSource {
     fn current_config(&self) -> Arc<rustls::ServerConfig> {
         match self {
             Self::Prepared(prepared) => prepared.current_config(),
-            Self::Raw(raw) => crate::raw_tls_config::refresh_server_config_ech(raw),
+            Self::Raw(raw) => weneed_tls_certs::raw_tls_config::refresh_server_config_ech(raw),
         }
     }
 
@@ -240,20 +240,20 @@ impl H3TlsSource {
         &self,
         conn: &weneed_h3_transport::quinn::Connection,
     ) -> Result<
-        crate::tls_client_auth::ClientCertificateAdmission,
-        crate::tls_client_auth::ClientCertRejected,
+        weneed_tls_certs::tls_client_auth::ClientCertificateAdmission,
+        weneed_tls_certs::tls_client_auth::ClientCertRejected,
     > {
         let peer = conn
             .peer_identity()
             .map(|peer| {
                 peer.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
-                    .map_err(|_| crate::tls_client_auth::ClientCertRejected)
+                    .map_err(|_| weneed_tls_certs::tls_client_auth::ClientCertRejected)
             })
             .transpose()?;
         let certs = peer.as_deref().map(Vec::as_slice);
         match self {
             Self::Prepared(prepared) => prepared.client_admission(certs),
-            Self::Raw(raw) => crate::raw_tls_config::client_admission_for_server_config(raw, certs),
+            Self::Raw(raw) => weneed_tls_certs::raw_tls_config::client_admission_for_server_config(raw, certs),
         }
     }
 }
@@ -269,7 +269,7 @@ fn build_h3_client_admission(
 struct DynamicH3Tls {
     source: H3TlsSource,
     access_control: Option<Arc<weneed_config_adapter::InboundAccessControl>>,
-    per_ip: Option<Arc<crate::connection_budget::PerIpConnectionBudget>>,
+    per_ip: Option<Arc<weneed_platform_net::connection_budget::PerIpConnectionBudget>>,
 }
 
 fn build_per_connection_h3_server_config(
@@ -284,7 +284,7 @@ fn build_per_connection_h3_server_config(
         let dynamic = dynamic.clone();
         let ech_cache = ech_cache.clone();
         Box::pin(async move {
-            let detour_meta = crate::proxy_protocol::lookup_detour_udp_peer(server_local, peer_addr);
+            let detour_meta = weneed_stream_transport::proxy_protocol::lookup_detour_udp_peer(server_local, peer_addr);
             let eff_peer_ip = detour_meta.map_or_else(
                 || Some(peer_addr.ip().to_canonical()),
                 |meta| meta.source.map(|addr| addr.ip().to_canonical()),
@@ -297,12 +297,12 @@ fn build_per_connection_h3_server_config(
                 None => None,
             };
             let base_tls = dynamic.source.current_config();
-            let active_tls = crate::raw_tls_config::refresh_server_config_ech_for_hello(
+            let active_tls = weneed_tls_certs::raw_tls_config::refresh_server_config_ech_for_hello(
                 &base_tls,
                 raw_hello.as_deref(),
             );
             let mut per_conn_tls = (*active_tls).clone();
-            per_conn_tls.cert_resolver = Arc::new(crate::raw_tls_config::ScopedAddrCertResolver {
+            per_conn_tls.cert_resolver = Arc::new(weneed_tls_certs::raw_tls_config::ScopedAddrCertResolver {
                 inner: Arc::clone(&active_tls.cert_resolver),
                 peer_ip: eff_peer_ip,
                 local_ip: eff_local_ip,
@@ -313,7 +313,7 @@ fn build_per_connection_h3_server_config(
                 let acl = dynamic.access_control.clone();
                 let per_ip = dynamic.per_ip.clone();
                 cfg.peer_address_policy(move |peer| {
-                    let eff_ip = crate::proxy_protocol::effective_udp_peer_ip(server_local, peer);
+                    let eff_ip = weneed_stream_transport::proxy_protocol::effective_udp_peer_ip(server_local, peer);
                     acl.as_ref()
                         .is_none_or(|control| eff_ip.is_some_and(|ip| control.allows(ip)))
                         && per_ip
@@ -373,7 +373,7 @@ impl weneed_h3_transport::quinn::AsyncUdpSocket for AclFilteredUdpSocket {
                         };
                         let eff_ip = self.inner.local_addr().ok().map_or_else(
                             || Some(item.addr.ip().to_canonical()),
-                            |local| crate::proxy_protocol::effective_udp_peer_ip(local, item.addr),
+                            |local| weneed_stream_transport::proxy_protocol::effective_udp_peer_ip(local, item.addr),
                         );
                         if !eff_ip.is_some_and(|ip| self.acl.allows(ip)) {
                             continue;
@@ -481,8 +481,8 @@ fn build_core_requests(
 ) -> CoreRequests {
     let memory_cost = options.connection_memory_cost();
     let budget = options.memory_budget.clone().unwrap_or_else(|| {
-        crate::connection_budget::current_resource_budgets().map_or_else(
-            || crate::quic_shared::QuicMemoryBudget::new(options.quic_limits.max_memory_bytes),
+        weneed_platform_net::connection_budget::current_resource_budgets().map_or_else(
+            || weneed_quic_transport::QuicMemoryBudget::new(options.quic_limits.max_memory_bytes),
             |budgets| Arc::clone(&budgets.quic_memory),
         )
     });
@@ -502,7 +502,7 @@ fn build_core_requests(
         max_connections: options.limits.max_active_connections().saturating_mul(2),
         max_pending_admissions: options.max_pending_admissions(),
         max_requests_per_connection: options.max_requests_per_connection() as usize,
-        header_limit: u64::from(crate::xhttp_h2_connection::protocol_header_limit(
+        header_limit: u64::from(weneed_xhttp::xhttp_h2_connection::protocol_header_limit(
             &options.plan,
         )),
         establishment_timeout: options.establishment_timeout,
@@ -549,7 +549,7 @@ fn prepare_unified_tls(
     base_quinn.validate_migrated_peer_address(true);
     if let Some(per_ip) = dyn_tls.per_ip.clone() {
         base_quinn.peer_address_policy(move |peer| {
-            let eff_ip = crate::proxy_protocol::effective_udp_peer_ip(server_local, peer);
+            let eff_ip = weneed_stream_transport::proxy_protocol::effective_udp_peer_ip(server_local, peer);
             eff_ip.is_none_or(|ip| per_ip.has_room(ip))
         });
     }
@@ -615,9 +615,9 @@ fn start_unified_listeners(
     });
     let ech_cache = has_ech.then(|| Arc::new(crate::quic_dns_inbound::QuicEchHelloCache::new()));
     let (endpoint_config, reset_key) =
-        crate::quic_shared::prepare_endpoint_config(options.disable_stateless_reset())?;
+        weneed_quic_transport::prepare_endpoint_config(options.disable_stateless_reset())?;
     let abstract_socket: Arc<dyn weneed_h3_transport::quinn::AsyncUdpSocket> =
-        crate::quic_shared::MultiSocketUdpAdapter::wrap(wrapped_sockets, reset_key);
+        weneed_quic_transport::MultiSocketUdpAdapter::wrap(wrapped_sockets, reset_key);
     let abstract_socket = match &ech_cache {
         Some(cache) => crate::quic_dns_inbound::QuicEchPeekUdpSocket::wrap(
             abstract_socket,
@@ -688,7 +688,7 @@ impl Listener {
         mut self,
         source: H3TlsSource,
         access_control: Option<Arc<weneed_config_adapter::InboundAccessControl>>,
-        per_ip: Option<Arc<crate::connection_budget::PerIpConnectionBudget>>,
+        per_ip: Option<Arc<weneed_platform_net::connection_budget::PerIpConnectionBudget>>,
     ) -> Self {
         self.dynamic_tls = Some(DynamicH3Tls {
             source,
@@ -793,9 +793,17 @@ pub struct ActiveListener {
 }
 
 impl ActiveListener {
-    pub async fn serve(
+    #[cfg(test)]
+    pub(crate) fn close_endpoint_for_test(&self) {
+        self.endpoint
+            .endpoint()
+            .close(0u32.into(), b"simulated fault");
+    }
+
+    async fn serve(
         self,
         stop: &CancellationToken,
+        admission_stop: Option<&CancellationToken>,
     ) -> (XhttpH3PacketEndpointReport, Result<(), String>) {
         serve_endpoint(
             self.endpoint,
@@ -804,40 +812,61 @@ impl ActiveListener {
             self.address,
             stop,
             Some(self.protocol_drain),
+            admission_stop,
         )
         .await
     }
 }
 
 pub async fn serve_listeners(
+    listeners: Vec<ActiveListener>,
+    stop: &CancellationToken,
+) -> (Option<XhttpH3PacketEndpointReport>, Result<(), String>) {
+    serve_listeners_with_admission(listeners, stop, None).await
+}
+
+pub(crate) async fn serve_listeners_with_admission(
     mut listeners: Vec<ActiveListener>,
     stop: &CancellationToken,
+    admission_stop: Option<CancellationToken>,
 ) -> (Option<XhttpH3PacketEndpointReport>, Result<(), String>) {
     if listeners.len() == 1
         && let Some(listener) = listeners.pop()
     {
-        let (report, outcome) = listener.serve(stop).await;
-        stop.cancel();
+        let (report, outcome) = listener.serve(stop, admission_stop.as_ref()).await;
         return (Some(report), outcome);
     }
+    let local_stop = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
     for listener in listeners {
-        let stop = stop.clone();
-        tasks.spawn(async move { listener.serve(&stop).await });
+        let stop = local_stop.clone();
+        let admission_stop = admission_stop.clone();
+        tasks.spawn(async move { listener.serve(&stop, admission_stop.as_ref()).await });
     }
     let mut report: Option<XhttpH3PacketEndpointReport> = None;
     let mut error = None;
-    while let Some(joined) = tasks.join_next().await {
-        stop.cancel();
-        match joined {
-            Ok((next, result)) => {
-                report = Some(report.map_or(next, |previous| previous.merge(next)));
-                if let Err(failure) = result {
-                    error.get_or_insert(failure);
-                }
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled(), if !local_stop.is_cancelled() => {
+                local_stop.cancel();
             }
-            Err(failure) => {
-                error.get_or_insert_with(|| format!("HTTP/3 listener task failed: {failure}"));
+            joined = tasks.join_next() => {
+                let Some(joined) = joined else {
+                    break;
+                };
+                local_stop.cancel();
+                match joined {
+                    Ok((next, result)) => {
+                        report = Some(report.map_or(next, |previous| previous.merge(next)));
+                        if let Err(failure) = result {
+                            error.get_or_insert(failure);
+                        }
+                    }
+                    Err(failure) => {
+                        error.get_or_insert_with(|| format!("HTTP/3 listener task failed: {failure}"));
+                    }
+                }
             }
         }
     }
@@ -881,7 +910,7 @@ where
                 let transport_stop = CancellationToken::new();
                 let capacity = options.limits.max_active_connections();
                 let (registry_policy, _) =
-                    crate::xhttp_session_registry::xhttp_registry_and_transition_policy(
+                    weneed_xhttp::xhttp_session_registry::xhttp_registry_and_transition_policy(
                         &options.plan,
                         NonZeroUsize::new(capacity.saturating_mul(2))
                             .unwrap_or(NonZeroUsize::MIN),
@@ -897,7 +926,8 @@ where
                 )
                 .map_err(io::Error::other)?
                 .with_trusted_proxies(options.trusted_proxies.clone(), unix_error_log);
-                let (dispatch, queue) = application_queue(options.limits, stop.clone());
+                let local_stop = CancellationToken::new();
+                let (dispatch, queue) = application_queue(options.limits, local_stop.clone());
                 let legacy = XhttpH2LegacyExecutor::spawn(
                     &options.plan,
                     envelope.application_registry(),
@@ -909,15 +939,27 @@ where
                 let drain = options.drain;
                 let listeners = start_listeners(listeners, envelope, legacy, transport_stop, raw)?;
                 let owner = StreamOwner {
-                    cancel: stop.clone(),
+                    cancel: local_stop.clone(),
                     observer: raw.clone(),
                     bridge,
                     peer: None.into(),
                 };
-                let transport = serve_listeners(listeners, stop);
-                let (transport, applications) = tokio::join!(
+                let transport = async {
+                    let result = serve_listeners(listeners, &local_stop).await;
+                    local_stop.cancel();
+                    result
+                };
+                let forward_stop = async {
+                    tokio::select! {
+                        biased;
+                        () = stop.cancelled() => local_stop.cancel(),
+                        () = local_stop.cancelled() => {}
+                    }
+                };
+                let (transport, applications, ()) = tokio::join!(
                     transport,
                     run_applications(queue, service, owner, establishment_timeout, drain,),
+                    forward_stop,
                 );
                 let (snapshot, result) = transport;
                 *report_slot = snapshot;
@@ -1142,7 +1184,7 @@ mod tests {
                 let stop = CancellationToken::new();
                 let raw = RawServerAsyncObserver::new(32, 8);
                 let (registry_policy, _) =
-                    crate::xhttp_session_registry::xhttp_registry_and_transition_policy(
+                    weneed_xhttp::xhttp_session_registry::xhttp_registry_and_transition_policy(
                         &plan,
                         NonZeroUsize::new(16).unwrap(),
                     );
@@ -1233,7 +1275,7 @@ mod tests {
         let session = crate::SocksSessionPolicy::new(handshake, Duration::from_secs(2), poll).unwrap();
         let listener_policy =
             SocksListenerPolicy::new(8, 32, poll, Duration::from_secs(1), session).unwrap();
-        let budgets = crate::connection_budget::CoreResourceBudgets::from_limits(
+        let budgets = weneed_platform_net::connection_budget::CoreResourceBudgets::from_limits(
             parsed.limits(),
         );
         let listener_budget = budgets.new_inbound_listener_budget();

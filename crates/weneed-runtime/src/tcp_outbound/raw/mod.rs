@@ -9,12 +9,6 @@ use weneed_config_adapter::CoreConfigPlan;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{AddressSelector, Resolver};
 
-#[cfg(feature = "transport-anytls")]
-use crate::anytls_native::AnyTlsRegistry;
-#[cfg(feature = "transport-hysteria2")]
-use crate::hysteria2::Hysteria2Registry;
-#[cfg(feature = "transport-tuic")]
-use crate::tuic::TuicRegistry;
 use crate::native_socks_transport::NativeTcpDispatcher;
 use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_raw_async_session::RawUploadReady;
@@ -51,10 +45,9 @@ impl fmt::Display for CoreNativeRawSocksPrepareError {
 impl std::error::Error for CoreNativeRawSocksPrepareError {}
 
 pub(crate) struct RawDispatchBundle {
-    /// Published by the primary I/O owner. A co-hosted inbound only borrows it.
-    pub(crate) io_owner: tokio::sync::watch::Sender<Option<tokio::runtime::Handle>>,
-    #[cfg(feature = "tun-tcp")]
-    pub(crate) udp: Option<Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>>,
+    transports: Option<TransportOwner>,
+    #[cfg(feature = "udp-relay")]
+    pub(crate) udp: Option<Arc<dyn weneed_protocols::udp_hooks::UdpDispatcher>>,
     #[cfg(feature = "tun-tcp")]
     pub(crate) streams: crate::connection_budget::StreamBudget,
     pub(crate) dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
@@ -63,21 +56,7 @@ pub(crate) struct RawDispatchBundle {
     pub(crate) io_counters: Arc<RawCounters>,
     pub(crate) stats: Arc<crate::stats_runtime::StatsCollector>,
     pub(crate) physical_resolution: Vec<WsPhysicalResolution>,
-    #[cfg(feature = "transport-anytls")]
-    pub(crate) anytls: AnyTlsRegistry,
-    #[cfg(feature = "transport-hysteria2")]
-    pub(crate) hysteria2: Hysteria2Registry,
-    #[cfg(feature = "transport-tuic")]
-    pub(crate) tuic: TuicRegistry,
-    #[cfg(feature = "transport-grpc")]
-    pub(crate) grpc: Option<crate::grpc_client::GrpcClientRegistry>,
-    #[cfg(feature = "transport-mkcp")]
-    pub(crate) mkcp: Option<crate::mkcp::client::ClientDrivers>,
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    pub(crate) quic: Option<Arc<crate::vless_quic::client::ClientRegistry>>,
-    #[cfg(feature = "transport-xhttp")]
-    pub(crate) xhttp_tasks: Option<Arc<crate::xhttp_tcp_tasks::XhttpTcpTasks>>,
-    pub(crate) groups: Arc<crate::OutboundGroupRegistry>,
+    pub(crate) groups: Option<Arc<crate::OutboundGroupRegistry>>,
     pub(crate) health_check: Option<crate::outbound_group::PreparedHealthCheck>,
     pub(crate) ntp_clock: Arc<crate::ntp_sync::NtpClock>,
     pub(crate) route_mode: Arc<crate::RouteModeController>,
@@ -92,16 +71,11 @@ pub(crate) struct RawDispatchBundle {
     pub(crate) portal_registry: Arc<crate::vless_reverse::PortalRegistry>,
     #[cfg(feature = "tun-tcp")]
     pub(crate) active_tun_subnets: ActiveTunSubnets,
-    http_endpoints: Box<[crate::proxy_outbound::HttpOutboundEndpoint]>,
-    mux_pools: Box<[Arc<crate::outbound_mux_pool::OutboundMuxPool>]>,
     pub(crate) wireguard_endpoints:
         BTreeMap<Box<str>, Arc<crate::wireguard::WireguardEndpointRuntime>>,
-    pub(crate) wireguard_start_order: Box<[Arc<crate::wireguard::WireguardEndpointRuntime>]>,
     pub(crate) icmp_router: Arc<dyn crate::wireguard::WgIcmpRouter>,
-    pub(crate) detour: DetourBackendLease,
 }
 
-#[derive(Clone)]
 pub(crate) struct DetourBackendLease {
     backend: Arc<crate::dial_detour::DispatcherDetourBackend>,
     shutdown: CancellationToken,
@@ -118,23 +92,37 @@ impl DetourBackendLease {
     pub(crate) fn install_into(&self, hub: &crate::dial_detour::DetourHub) {
         hub.install(&(Arc::clone(&self.backend) as Arc<dyn crate::dial_detour::DetourBackend>));
     }
+}
 
-    pub(crate) fn cancel(&self) {
+impl Drop for DetourBackendLease {
+    fn drop(&mut self) {
         self.shutdown.cancel();
     }
 }
 
 pub(crate) use weneed_platform_net::tun_subnets::ActiveTunSubnets;
 
+mod transport_owner;
+pub(crate) use transport_owner::{TransportOwner, TransportShutdown};
+
 impl RawDispatchBundle {
+    pub(crate) fn transports(&self) -> Option<&TransportOwner> {
+        self.transports.as_ref()
+    }
+
+    pub(crate) fn take_transports(&mut self) -> Option<TransportOwner> {
+        self.transports.take()
+    }
+
     /// Creates a shared co-hosted view for standalone proxy inbounds sharing one TUN owner's
     /// dispatcher, resolvers, outbound groups, stats, and pools. Single-owner startup/cleanup
     /// slots remain owned exclusively by the primary TUN owner.
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(any(feature = "tun-tcp", all(test, feature = "udp-relay")))]
     pub(crate) fn clone_for_cohosted_inbounds(&self) -> Self {
         Self {
-            io_owner: self.io_owner.clone(),
+            transports: None,
             udp: self.udp.clone(),
+            #[cfg(feature = "tun-tcp")]
             streams: self.streams.clone(),
             dispatcher: Arc::clone(&self.dispatcher),
             counters: Arc::clone(&self.counters),
@@ -142,21 +130,7 @@ impl RawDispatchBundle {
             io_counters: Arc::clone(&self.io_counters),
             stats: Arc::clone(&self.stats),
             physical_resolution: Vec::new(),
-            #[cfg(feature = "transport-anytls")]
-            anytls: self.anytls.clone(),
-            #[cfg(feature = "transport-hysteria2")]
-            hysteria2: self.hysteria2.clone(),
-            #[cfg(feature = "transport-tuic")]
-            tuic: self.tuic.clone(),
-            #[cfg(feature = "transport-grpc")]
-            grpc: self.grpc.clone(),
-            #[cfg(feature = "transport-mkcp")]
-            mkcp: self.mkcp.clone(),
-            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-            quic: self.quic.clone(),
-            #[cfg(feature = "transport-xhttp")]
-            xhttp_tasks: self.xhttp_tasks.clone(),
-            groups: Arc::clone(&self.groups),
+            groups: self.groups.clone(),
             health_check: None,
             ntp_clock: Arc::clone(&self.ntp_clock),
             route_mode: Arc::clone(&self.route_mode),
@@ -169,31 +143,22 @@ impl RawDispatchBundle {
             selector: Arc::clone(&self.selector),
             outbound_tags: Arc::clone(&self.outbound_tags),
             portal_registry: Arc::clone(&self.portal_registry),
+            #[cfg(feature = "tun-tcp")]
             active_tun_subnets: self.active_tun_subnets.clone(),
-            http_endpoints: self.http_endpoints.clone(),
-            mux_pools: self.mux_pools.clone(),
             wireguard_endpoints: self.wireguard_endpoints.clone(),
-            wireguard_start_order: Vec::new().into_boxed_slice(),
             icmp_router: Arc::clone(&self.icmp_router),
-            detour: self.detour.clone(),
-        }
-    }
-
-    pub(crate) async fn shutdown_http_h2_pools(&self) {
-        self.detour.cancel();
-        for endpoint in &self.http_endpoints {
-            endpoint.shutdown_pool().await;
-        }
-        for pool in &self.mux_pools {
-            pool.shutdown().await;
         }
     }
 }
 
-pub(super) struct ResolutionContext {
-    pub(super) backend: Option<ServerResolutionBackend>,
-    #[cfg(feature = "tun-tcp")]
-    pub(super) packet_frontend: bool,
+#[cfg(feature = "tun-tcp")]
+pub(crate) use prepare::prepare_dispatch;
+
+pub(crate) struct DispatchContext {
+    pub(crate) backend: Option<ServerResolutionBackend>,
+    pub(crate) stats: Option<Arc<crate::StatsCollector>>,
+    #[cfg(feature = "udp-relay")]
+    pub(crate) packet_frontend: bool,
 }
 
 pub(crate) fn prepare<R, S>(
@@ -209,25 +174,25 @@ where
     R: Resolver + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
 {
-    prepare::prepare_inner(
+    prepare::prepare_dispatch(
         config,
         resolver,
         selector,
         platform,
         policy,
         client,
-        ResolutionContext {
+        DispatchContext {
             backend: resolution_backend,
-            #[cfg(feature = "tun-tcp")]
+            stats: None,
+            #[cfg(feature = "udp-relay")]
             packet_frontend: false,
         },
     )
 }
 
-/// TUN has a persistent configured DNS owner. WS domains follow that owner's
-/// scoped cache/TTL and admission rather than a one-shot listener initializer.
-#[cfg(feature = "tun-tcp")]
-pub(crate) fn prepare_tun<R, S>(
+/// Exercise packet dispatch without constructing a system TUN frontend.
+#[cfg(all(test, feature = "udp-relay"))]
+pub(crate) fn prepare_packet_frontend<R, S>(
     config: &CoreConfigPlan,
     resolver: R,
     selector: S,
@@ -240,22 +205,23 @@ where
     R: Resolver + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
 {
-    prepare::prepare_inner(
+    prepare::prepare_dispatch(
         config,
         resolver,
         selector,
         platform,
         policy,
         client,
-        ResolutionContext {
+        DispatchContext {
             backend: resolution_backend,
+            stats: None,
             packet_frontend: true,
         },
     )
 }
 
 
-#[cfg(all(test, feature = "tun-tcp"))]
+#[cfg(all(test, feature = "udp-relay"))]
 tokio::task_local! {
     pub(crate) static REJECT_DELAYS: tokio::sync::mpsc::UnboundedSender<std::time::Duration>;
 }

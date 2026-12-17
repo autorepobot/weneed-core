@@ -10,6 +10,19 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
+use weneed_reality_server_flight::CancellationToken;
+
+/// The first authenticated end decides which endpoint initiates Close.
+/// A simultaneous end on both sides makes both active, never both passive.
+#[derive(Default, Clone, Copy, Eq, PartialEq)]
+pub(super) enum ApplicationEnd {
+    #[default]
+    Open,
+    LocalOnly,
+    PeerOnly,
+    LocalThenPeer,
+    PeerThenLocal,
+}
 
 #[derive(Default)]
 struct State {
@@ -17,6 +30,9 @@ struct State {
     write: Option<Instant>,
     close: Option<Instant>,
     reader: Option<Waker>,
+    stopped: bool,
+    upload_stop: Option<CancellationToken>,
+    application: ApplicationEnd,
     writer: Option<Waker>,
     handshake: Option<Waker>,
     maintenance: Option<Waker>,
@@ -42,6 +58,49 @@ impl std::fmt::Debug for WsDeadlineHandle {
 }
 
 impl WsDeadlineHandle {
+    pub(crate) fn received_terminal(&self) {
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.application = match state.application {
+            ApplicationEnd::Open => ApplicationEnd::PeerOnly,
+            ApplicationEnd::LocalOnly => ApplicationEnd::LocalThenPeer,
+            previous => previous,
+        };
+    }
+
+    pub(crate) fn sending_terminal(&self) {
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.application = match state.application {
+            ApplicationEnd::Open => ApplicationEnd::LocalOnly,
+            ApplicationEnd::PeerOnly => ApplicationEnd::PeerThenLocal,
+            previous => previous,
+        };
+    }
+
+    pub(super) fn application_end(&self) -> ApplicationEnd {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).application
+    }
+
+    pub(super) fn upload_stop(&self) -> CancellationToken {
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stopped {
+            let stop = CancellationToken::new();
+            stop.cancel();
+            return stop;
+        }
+        state.upload_stop.get_or_insert_with(CancellationToken::new).clone()
+    }
+
+    pub(super) fn stop_upload(&self) {
+        let stop = {
+            let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.stopped = true;
+            state.upload_stop.take()
+        };
+        if let Some(stop) = stop {
+            stop.cancel();
+        }
+    }
+
     pub(super) fn begin_close(&self, timeout: Duration) -> Instant {
         let proposed = Instant::now() + timeout;
         let deadline = {

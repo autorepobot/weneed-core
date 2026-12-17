@@ -23,6 +23,8 @@ use crate::{
     XhttpMode,
 };
 
+pub(super) mod identity;
+
 const DEFAULT_MAX_WORKERS: u32 = 32;
 const DEFAULT_SCALE_UP_STREAMS: u32 = 16;
 const DEFAULT_RECONNECT_INTERVAL_SECS: u64 = 3;
@@ -30,6 +32,7 @@ const DEFAULT_RECONNECT_INTERVAL_SECS: u64 = 3;
 /// Validated `protocol: "vlessReverse"` Bridge inbound plan.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeVlessReverseInboundPlan {
+    peer: identity::Identity,
     outbound_tag: Box<str>,
     outbound_index: usize,
     detour_tag: Option<Box<str>>,
@@ -45,6 +48,12 @@ pub struct NativeVlessReverseInboundPlan {
 }
 
 impl NativeVlessReverseInboundPlan {
+    /// Private pool identity, scoped to the bound peer and its security inputs.
+    #[must_use]
+    pub const fn handoff_identity(&self) -> &[u8;32] {
+        &self.peer.0
+    }
+
     #[must_use]
     pub fn outbound_tag(&self) -> &str {
         &self.outbound_tag
@@ -99,6 +108,7 @@ impl NativeVlessReverseInboundPlan {
 /// Validated `protocol: "vlessReverse"` Portal outbound plan.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeVlessReverseOutboundPlan {
+    peer: identity::Identity,
     inbound_tag: Box<str>,
     inbound_index: usize,
     user_keys: Vec<[u8; 16]>,
@@ -112,6 +122,12 @@ pub struct NativeVlessReverseOutboundPlan {
 }
 
 impl NativeVlessReverseOutboundPlan {
+    /// Private pool identity, scoped to the bound peer and its security inputs.
+    #[must_use]
+    pub const fn handoff_identity(&self) -> &[u8;32] {
+        &self.peer.0
+    }
+
     #[must_use]
     pub fn inbound_tag(&self) -> &str {
         &self.inbound_tag
@@ -242,6 +258,7 @@ pub(super) fn parse_inbound(
 
     settings.finish()?;
     Ok(NativeVlessReverseInboundPlan {
+        peer: identity::Identity::default(),
         outbound_tag: outbound.into_boxed_str(),
         outbound_index: 0,
         detour_path: detour_tag.is_some().then_some(detour_path),
@@ -312,6 +329,7 @@ pub(super) fn parse_outbound(
 
     settings.finish()?;
     Ok(NativeVlessReverseOutboundPlan {
+        peer: identity::Identity::default(),
         inbound_tag: inbound.into_boxed_str(),
         inbound_index: 0,
         user_keys: Vec::new(),
@@ -1086,6 +1104,8 @@ fn minimum_physical_sockets_across_bridges(all: &[Vec<BridgeCandidateFootprint>]
 }
 
 pub(super) struct ReverseValidationContext<'a> {
+    pub(super) peer_inputs: &'a identity::Inputs,
+    pub(super) outbound_digests: &'a HashMap<String,Vec<u8>>,
     pub(super) routing: Option<&'a RoutingPlan>,
     pub(super) dns: &'a super::dns::NativeDnsPlan,
     pub(super) ntp: &'a NativeNtpPlan,
@@ -1106,6 +1126,8 @@ pub(super) fn finalize_and_validate(
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<(), ConfigError> {
     let ReverseValidationContext {
+        peer_inputs,
+        outbound_digests,
         routing,
         dns,
         ntp,
@@ -1156,17 +1178,8 @@ pub(super) fn finalize_and_validate(
             if target_idx == in_idx {
                 return Err(invalid(dpath, "vlessReverse detour cannot reference itself"));
             }
-            if inbounds.get(target_idx).is_some_and(|target| {
-                matches!(
-                    target.protocol(),
-                    InboundProtocolPlan::Hysteria2(_)
-                        | InboundProtocolPlan::Tuic(_)
-                        | InboundProtocolPlan::HysteriaRealm(_)
-                        | InboundProtocolPlan::VlessReverse(_)
-                        | InboundProtocolPlan::SniRouter(_)
-                        | InboundProtocolPlan::Redirect(_)
-                        | InboundProtocolPlan::Tproxy(_)
-                )
+            if inbounds.get(target_idx).is_none_or(|target| {
+                super::inbound_link::inbound_detour_target_l4(target).is_err()
             }) {
                 return Err(invalid(
                     dpath,
@@ -1182,6 +1195,10 @@ pub(super) fn finalize_and_validate(
             .get_mut(in_idx)
             .and_then(InboundHandlerPlan::vless_reverse_mut)
         {
+            let physical = outbound_digests.get(&*out_tag).ok_or_else(|| invalid(
+                &out_path, "reverse peer identity unavailable",
+            ))?;
+            rev_mut.peer = peer_inputs.bridge(physical);
             rev_mut.outbound_index = out_idx;
             rev_mut.detour_inbound_index = detour_idx;
         }
@@ -1424,20 +1441,23 @@ pub(super) fn finalize_and_validate(
                 "vlessReverse inbound must reference a vless inbound",
             ));
         };
+        let mut identity = peer_inputs.portal(&in_tag).ok_or_else(||invalid(
+            &in_path, "reverse listener identity unavailable",
+        ))?;
         let uses_exact = vless_in.uses_exact_uuid();
         let mut portal_keys = Vec::with_capacity(raw_users.len());
         let seen_inbound = portal_bound_per_inbound.entry(in_idx).or_default();
         let all_keys = resolved_keys_per_inbound.entry(in_idx).or_default();
 
         for (raw_id, item_path) in raw_users {
-            let matched = vless_in.users().iter().find(|user| {
+            let matched = vless_in.users().iter().enumerate().find(|(_, user)| {
                 if uses_exact {
                     user.id() == raw_id
                 } else {
                     uuid_14_bytes(user.id()) == uuid_14_bytes(raw_id)
                 }
             });
-            let Some(user) = matched else {
+            let Some((position, user)) = matched else {
                 return Err(invalid(
                     &item_path,
                     "vlessReverse user UUID is not declared in bound vless inbound",
@@ -1454,11 +1474,15 @@ pub(super) fn finalize_and_validate(
                     "vless inbound user UUID is already bound by a vlessReverse outbound",
                 ));
             }
+            identity.account(position).ok_or_else(|| invalid(
+                &item_path, "reverse account identity unavailable",
+            ))?;
             portal_keys.push(user.id());
             all_keys.push(user.id());
         }
 
         if let Some(rev_mut) = outbound.vless_reverse_mut() {
+            rev_mut.peer = identity.finish();
             rev_mut.inbound_index = in_idx;
             rev_mut.user_keys = portal_keys;
         }

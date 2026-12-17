@@ -65,7 +65,18 @@ pub trait AsyncSocksSessionObserver: AsDynSocksSessionObserver + Send + Sync {
     fn socks_peer_addr(&self) -> Option<std::net::SocketAddr> {
         None
     }
+    #[cfg(feature = "transport-ws")]
+    fn observe_inbound_ws(&self, _snapshot: &crate::ws_transport::WsClosureSnapshot) {}
     fn observe(&self, event: AsyncSocksSessionEvent, at: Instant);
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+impl AsyncSocksSessionObserver for crate::vless_raw_state::SessionRegistration {
+    fn core_session_id(&self) -> Option<usize> {
+        Some(self.id())
+    }
+
+    fn observe(&self, _event: AsyncSocksSessionEvent, _at: Instant) {}
 }
 
 impl AsyncSocksSessionObserver for () {

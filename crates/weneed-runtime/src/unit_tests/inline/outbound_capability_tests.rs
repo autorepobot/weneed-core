@@ -150,6 +150,12 @@ async fn verify_catalog(sender: &mut h2::client::SendRequest<Bytes>) {
             .as_deref(),
         Some("3")
     );
+    for fixed in [vec![13, 0, 0, 0, 0], vec![9, 0, 0, 0, 0, 0, 0, 0, 0]] {
+        let mut malformed = pb_string(1, "old");
+        malformed.extend_from_slice(&fixed);
+        let (_, code, _) = h2_grpc_call(sender, GET, Some(SECRET), &malformed).await;
+        assert_eq!(code.as_deref(), Some("3"));
+    }
     let (status, groups) = http_get(sender, "/api/v1/groups", true).await;
     assert_eq!(status, 200);
     assert_eq!(groups["groups"][0]["supportsUdp"], true);

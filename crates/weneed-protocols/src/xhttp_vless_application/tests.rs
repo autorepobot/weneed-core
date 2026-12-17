@@ -38,7 +38,7 @@ use weneed_vless_encryption::{X25519_KEY_LEN, x25519_public_key};
 use weneed_vless_wire::{Address, Destination};
 
 use super::*;
-use crate::reality_async::EstablishedRealityAsyncStream;
+use weneed_stream_transport::reality_async::EstablishedRealityAsyncStream;
 use crate::reality_h2_peer::{
     RealityXhttpH2Endpoint, RealityXhttpH2EndpointPolicy, RealityXhttpH2EndpointReport,
 };
@@ -2232,11 +2232,11 @@ async fn reality_h1_rejects_selected_h2_before_any_http_request() {
             server_address,
             None,
             Some(deadline),
-            crate::xhttp_request_cancellation::XhttpRequestCancellation::single(cancellation.clone()),
+            weneed_platform_net::PlatformCancellationSet::single(cancellation.clone()),
         )
         .await
         .unwrap();
-    let crate::reality_client::NativeRealityEstablished::RealityAuthenticated(stream) = established
+    let weneed_stream_transport::reality_client::NativeRealityEstablished::RealityAuthenticated(stream) = established
     else {
         panic!("expected authenticated REALITY");
     };

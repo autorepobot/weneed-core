@@ -205,6 +205,12 @@ impl<IO> Clone for WsPeerClose<IO> {
 }
 
 impl<IO> WsPeerClose<IO> {
+    pub(crate) fn deadlines(&self) -> Option<WsDeadlineHandle> {
+        self.0.upgrade().map(|owner| {
+            owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).deadlines.clone()
+        })
+    }
+
     pub(crate) fn received(&self) -> bool {
         self.0.upgrade().is_some_and(|owner| {
             owner
@@ -241,6 +247,18 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsMaintenance<WsStream<IO>> {
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> WsMaintenance<WsClientIo<IO>> {
+    pub(crate) fn deadlines(&self) -> WsDeadlineHandle {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).deadline_handle()
+    }
+
+    pub(crate) fn upload_stop(&self) -> weneed_reality_server_flight::CancellationToken {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .deadline_handle()
+            .upload_stop()
+    }
+
     pub fn close_budget(&self) -> Option<WsCloseBudget> {
         self.inner
             .lock()

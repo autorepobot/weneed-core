@@ -23,8 +23,8 @@ use weneed_config_adapter::{
     NativeXhttpDownloadPlan, NativeXmuxCapacity, NativeXmuxPlan, StreamSecurityPlan, XhttpMode,
 };
 
-use crate::connection_budget::{ConnectionBudget, ConnectionPermit};
-use crate::h2_peer_settings::FirstServerSettingsIo;
+use weneed_platform_net::connection_budget::{ConnectionBudget, ConnectionPermit};
+use weneed_dns::h2_peer_settings::FirstServerSettingsIo;
 use crate::vless_raw_io::RawIo;
 use crate::vless_raw_native::VlessRawPrepareError;
 use crate::vless_raw_state::{
@@ -33,7 +33,7 @@ use crate::vless_raw_state::{
 use weneed_xhttp::xhttp_client_request::{
     materialize_stream_template_with_version, resolve_fetch_headers, sample_native_xmux,
 };
-use crate::xhttp_packet_request::{
+use weneed_xhttp::xhttp_packet_request::{
     PacketHttpEndpoint, PacketHttpScheme, SystemPacketRequestRandom, XhttpStreamRequestKind,
     XhttpStreamRequestTemplate,
 };
@@ -664,9 +664,9 @@ impl ParentPool {
         io.enable_xhttp_h2_peer_eof();
         let path = io.network_lease().cloned();
         let tls_guard = io.effective_tls_session_guard();
-        let (io, activity) = crate::grpc_activity::H2ActivityIo::new(
+        let (io, activity) = weneed_stream_transport::grpc_activity::H2ActivityIo::new(
             io,
-            crate::grpc_activity::H2ReadRole::Client,
+            weneed_stream_transport::grpc_activity::H2ReadRole::Client,
         );
         let (io, settings) = FirstServerSettingsIo::new(io);
         let (sender, mut driver) = h2::client::Builder::new()
@@ -685,7 +685,7 @@ impl ParentPool {
                 let ping = driver
                     .ping_pong()
                     .ok_or_else(|| failure(Kind::Internal))?;
-                crate::grpc_activity::H2Keepalive::new(
+                weneed_stream_transport::grpc_activity::H2Keepalive::new(
                     ping,
                     activity,
                     Some(interval),
@@ -822,7 +822,7 @@ struct Active {
 struct Parent {
     sender: SyncMutex<Option<SendRequest<Bytes>>>,
     path: Option<PathLease>,
-    tls_guard: Option<crate::raw_tls_config::ClientTlsSessionGuard>,
+    tls_guard: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard>,
     server: SocketAddr,
     scope: Option<ResolverScope>,
     max_streams: usize,
@@ -852,7 +852,7 @@ impl Parent {
     fn is_tls_stale(&self) -> bool {
         self.tls_guard
             .as_ref()
-            .is_some_and(crate::raw_tls_config::ClientTlsSessionGuard::is_stale)
+            .is_some_and(weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard::is_stale)
     }
 
     fn can_submit(&self) -> bool {

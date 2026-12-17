@@ -26,7 +26,7 @@ use weneed_vless_wire::{Address, Destination};
 use super::{RawAsyncServeFatal, RawServerEngine, ReservedPermit, drain_all, serve_plain_async, spawn_session};
 use crate::plain_vless_server::PlainVlessServerPolicy;
 use crate::plain_vless_tcp::VlessTcpService;
-use crate::tcp_inbound::TcpInboundListener;
+use crate::inbound_listener::TcpInboundListener;
 use crate::raw_server_async_bridge::RawServerEstablishBridge;
 use crate::raw_server_async_observe::RawServerAsyncObserver;
 use crate::raw_server_async_session::{RawSessionContext, RawSessionPermits};

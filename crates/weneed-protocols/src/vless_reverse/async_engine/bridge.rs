@@ -9,12 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use weneed_config_adapter::NativeVlessReverseInboundPlan;
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::Destination;
 use weneed_routing_core::Host;
 
@@ -24,11 +23,10 @@ use crate::native_socks_transport::{
 use crate::socks_async_session::{AsyncSocksSessionEvent, AsyncSocksSessionObserver};
 use crate::socks_handshake::{PendingSocksConnect, SocksConnectHost, SocksReplyVersion};
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, RawUploadReady};
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::TunUdpDispatcher;
+#[cfg(feature = "udp-relay")]
+use crate::udp_hooks::UdpDispatcher;
 use crate::vless_raw_io::{RawReader, RawWriter};
 use crate::vless_raw_native::RawEndpoint;
-use crate::vless_raw_state::RawSessionFacts;
 
 use super::super::ledger::{
     DrainTrigger, WorkerPoolLedger, WorkerState, effective_drain_timeout,
@@ -37,9 +35,12 @@ use super::super::wire::{
     BRIDGE_CONTROL_INACTIVITY_TIMEOUT, ControlState, MAX_MUX_TCP_CHUNK, MUX_OPT_DATA,
     MUX_OPT_ERROR, MuxFrame, MuxNet, MuxSourcePair, MuxStatus, MuxTarget, decode_control_message,
 };
+use super::runtime::{CloseBudget, DrainSignal, ReverseIoRuntime, ReverseShutdown};
 use super::streams::{
-    ReverseIoRuntime, SUBSTREAM_CHANNEL_CAP, WRITER_CMD_CAP, WorkerReadHalf, WorkerWriteHalf,
+    SUBSTREAM_CHANNEL_CAP, WRITER_CMD_CAP, WorkerReadHalf, WorkerWriteHalf,
 };
+
+mod dial;
 
 type ReadSubMap = Arc<Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>>;
 
@@ -54,43 +55,29 @@ fn send_mux_end(writer_tx: &mpsc::Sender<MuxFrame>, session_id: u16, opt: u8) {
     });
 }
 
-pub(super) static NEXT_BRIDGE_REGISTRY_ID: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(1);
-
-pub(super) struct BridgeRegistryGuard {
-    pub(super) registry: Arc<crate::vless_raw_state::RawRegistry>,
-    pub(super) id: usize,
-}
-
-impl BridgeRegistryGuard {
-    pub(super) fn register(registry: &Arc<crate::vless_raw_state::RawRegistry>) -> Self {
-        const HIGH_BIT: usize = 1usize << (usize::BITS - 1);
-        let seq = NEXT_BRIDGE_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
-        let id = HIGH_BIT | (seq & !HIGH_BIT);
-        registry.insert(id);
-        Self {
-            registry: Arc::clone(registry),
-            id,
-        }
-    }
-}
-
-impl Drop for BridgeRegistryGuard {
-    fn drop(&mut self) {
-        self.registry.remove(self.id);
-    }
-}
-
 pub struct BridgeDispatchTargets {
     pub dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
     pub registry: Arc<crate::vless_raw_state::RawRegistry>,
-    #[cfg(feature = "tun-tcp")]
-    pub udp_dispatcher: Option<Arc<dyn TunUdpDispatcher>>,
+    #[cfg(feature = "udp-relay")]
+    pub udp_dispatcher: Option<Arc<dyn UdpDispatcher>>,
     pub inbound: Arc<weneed_routing_core::InboundIdentity>,
-    pub stats: Arc<crate::stats_runtime::StatsCollector>,
+    pub stats: crate::stats_hooks::DynStatsCollector,
     pub policy_enforcer: Arc<crate::PolicyEnforcer>,
     pub outbound_tags: Arc<[Box<str>]>,
     pub establishment_timeout: Duration,
+}
+
+/// Captured under one read lock so a worker never dials one generation
+/// with the policy or dispatchers of another.
+pub(super) struct BridgeGeneration {
+    endpoint: Arc<RawEndpoint>,
+    targets: Arc<BridgeDispatchTargets>,
+}
+
+impl BridgeGeneration {
+    pub(super) fn new(endpoint: Arc<RawEndpoint>, targets: BridgeDispatchTargets) -> Self {
+        Self { endpoint, targets: Arc::new(targets) }
+    }
 }
 
 pub(super) struct BridgeWorkerHandle {
@@ -102,15 +89,14 @@ pub(super) struct BridgePoolInner {
     pub(super) plan: NativeVlessReverseInboundPlan,
     pub(super) drain_timeout_secs: u64,
     pub(super) io_runtime: Arc<ReverseIoRuntime>,
-    pub(super) endpoint: RwLock<Arc<RawEndpoint>>,
-    pub(super) targets: RwLock<Arc<BridgeDispatchTargets>>,
+    generation: RwLock<BridgeGeneration>,
     pub(super) pool_authority: crate::NetworkAuthority,
     pub(super) ledger: Arc<Mutex<WorkerPoolLedger>>,
     pub(super) workers: Mutex<HashMap<u64, BridgeWorkerHandle>>,
     pub(super) dial_semaphore: Arc<Semaphore>,
     pub(super) dial_notify: Notify,
-    pub(super) drain_notify: Arc<Notify>,
-    pub(super) shutdown_flag: AtomicBool,
+    pub(super) drain_notify: Arc<DrainSignal>,
+    shutdown: CancellationToken,
     pub(super) backoff_ms: AtomicU64,
     pub(super) control_inactivity_timeout: Duration,
 }
@@ -287,12 +273,10 @@ impl AsyncRead for BridgeTcpReadHalf {
 
 impl BridgePool {
     pub(super) fn new(
-        _tag: &str,
         digest: [u8; 32],
         plan: NativeVlessReverseInboundPlan,
         io_runtime: Arc<ReverseIoRuntime>,
-        endpoint: Arc<RawEndpoint>,
-        targets: BridgeDispatchTargets,
+        generation: BridgeGeneration,
         pool_authority: crate::NetworkAuthority,
     ) -> Self {
         let min_workers = usize::try_from(plan.min_workers()).unwrap_or(1);
@@ -304,8 +288,7 @@ impl BridgePool {
             drain_timeout_secs: plan.drain_timeout_secs(),
             plan,
             io_runtime,
-            endpoint: RwLock::new(endpoint),
-            targets: RwLock::new(Arc::new(targets)),
+            generation: RwLock::new(generation),
             pool_authority,
             ledger: Arc::new(Mutex::new(WorkerPoolLedger::new(
                 min_workers,
@@ -314,141 +297,11 @@ impl BridgePool {
             workers: Mutex::new(HashMap::new()),
             dial_semaphore: Arc::new(Semaphore::new(dial_concurrency)),
             dial_notify: Notify::new(),
-            drain_notify: Arc::new(Notify::new()),
-            shutdown_flag: AtomicBool::new(false),
+            drain_notify: Arc::new(DrainSignal::default()),
+            shutdown: CancellationToken::new(),
             backoff_ms: AtomicU64::new(base_ms),
             control_inactivity_timeout: BRIDGE_CONTROL_INACTIVITY_TIMEOUT,
         }))
-    }
-
-    pub(super) fn start_supervisor(&self) {
-        let pool = self.clone();
-        self.0.io_runtime.spawn_tracked(async move {
-            loop {
-                let notified = pool.0.dial_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if pool.0.shutdown_flag.load(Ordering::Acquire) {
-                    break;
-                }
-                let deficit = pool
-                    .0
-                    .ledger
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .deficit();
-                if deficit == 0 {
-                    notified.await;
-                    continue;
-                }
-                let Ok(permit) = Arc::clone(&pool.0.dial_semaphore).acquire_owned().await else {
-                    break;
-                };
-                if pool.0.shutdown_flag.load(Ordering::Acquire) {
-                    drop(permit);
-                    break;
-                }
-                let dial_pool = pool.clone();
-                pool.0.io_runtime.spawn_tracked(async move {
-                    let _permit = permit;
-                    dial_pool.dial_one_worker().await;
-                });
-                // Short yield between queued spawns so ledger reflects Connecting state.
-                tokio::task::yield_now().await;
-            }
-        });
-    }
-
-    pub(super) async fn dial_one_worker(&self) {
-        if self.0.shutdown_flag.load(Ordering::Acquire) {
-            return;
-        }
-        let worker_id = {
-            let mut ledger = self
-                .0
-                .ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if ledger.deficit() == 0 {
-                return;
-            }
-            ledger.register_connecting()
-        };
-        let worker_cancel = CancellationToken::new();
-        self.0
-            .workers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                worker_id,
-                BridgeWorkerHandle {
-                    cancel: worker_cancel.clone(),
-                },
-            );
-
-        let endpoint = Arc::clone(
-            &self
-                .0
-                .endpoint
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        let facts = Arc::new(RawSessionFacts::new());
-        let timeout = self
-            .0
-            .targets
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .establishment_timeout
-            .max(Duration::from_secs(10));
-        let deadline = Instant::now() + timeout;
-        if let Ok(ready) = endpoint.begin_reverse(deadline, &worker_cancel, facts).await {
-            self.run_worker(worker_id, worker_cancel, ready.reader, ready.writer)
-                .await;
-        } else {
-            self.0
-                .workers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&worker_id);
-            self.0
-                .ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove_worker(worker_id);
-            let delay_ms = self.next_backoff_with_jitter();
-            if !self.0.shutdown_flag.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                self.0.dial_notify.notify_waiters();
-            }
-        }
-    }
-
-    pub(super) fn next_backoff_with_jitter(&self) -> u64 {
-        let base = self
-            .0
-            .plan
-            .reconnect_interval_secs()
-            .saturating_mul(1000)
-            .clamp(100, 30_000);
-        let max_ms = (base.saturating_mul(16)).clamp(1_000, 30_000);
-        let cur = self.0.backoff_ms.load(Ordering::Acquire).clamp(base, max_ms);
-        let next = cur.saturating_mul(2).min(max_ms);
-        self.0.backoff_ms.store(next, Ordering::Release);
-        let mut rng_byte = [0u8; 1];
-        let _ = SystemRandom::new().fill(&mut rng_byte);
-        let jitter = (cur / 4).saturating_mul(u64::from(rng_byte[0])) / 256;
-        cur.saturating_add(jitter)
-    }
-
-    pub(super) fn reset_backoff(&self) {
-        let base = self
-            .0
-            .plan
-            .reconnect_interval_secs()
-            .saturating_mul(1000)
-            .clamp(100, 30_000);
-        self.0.backoff_ms.store(base, Ordering::Release);
     }
 
     pub(super) async fn run_worker(
@@ -482,20 +335,6 @@ impl BridgePool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        self.0
-            .workers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&worker_id);
-        self.0
-            .ledger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove_worker(worker_id);
-        self.0.drain_notify.notify_waiters();
-        if !self.0.shutdown_flag.load(Ordering::Acquire) {
-            self.0.dial_notify.notify_waiters();
-        }
     }
 
     fn is_worker_draining_idle(&self, worker_id: u64) -> bool {
@@ -519,7 +358,7 @@ impl BridgePool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain_started_at(worker_id)
             .unwrap_or_else(Instant::now);
-        Some(started + runtime_budget)
+        started.checked_add(runtime_budget)
     }
 
     async fn run_bridge_read_loop(
@@ -537,7 +376,7 @@ impl BridgePool {
         let mut drain_deadline: Option<Instant> = None;
         let mut graceful_drain_complete = false;
         loop {
-            let drain_notified = self.0.drain_notify.notified();
+            let drain_notified = self.0.drain_notify.wake.notified();
             tokio::pin!(drain_notified);
             drain_notified.as_mut().enable();
             let is_draining = drain_flag.load(Ordering::Acquire);
@@ -604,15 +443,26 @@ impl BridgePool {
                 // NEVER route udp:reverse:0 to business routing!
                 continue;
             }
-            self.dispatch_bridge_business_frame(
+            let dispatch = self.dispatch_bridge_business_frame(
                 worker_id,
                 frame,
                 &read_subs,
                 &read_tx,
                 &read_cancel,
                 &drain_flag,
-            )
-            .await;
+            );
+            tokio::select! {
+                biased;
+                () = read_cancel.cancelled() => break,
+                () = wait_optional_deadline(drain_deadline), if drain_deadline.is_some() => {
+                    eprintln!(
+                        "WARN [vlessReverse] bridge worker {} exceeded drainTimeoutSecs ({}s); forcing close",
+                        worker_id, self.0.drain_timeout_secs
+                    );
+                    break;
+                }
+                () = dispatch => {}
+            }
         }
         if !graceful_drain_complete {
             read_cancel.cancel();
@@ -796,6 +646,14 @@ impl BridgePool {
                 .ledger
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.0.shutdown.is_cancelled() || !matches!(
+                ledger.state_of(worker_id), Some(WorkerState::Active | WorkerState::Connecting)
+            ) {
+                drop(ledger);
+                read_subs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&frame.session_id);
+                send_mux_end(read_tx, frame.session_id, MUX_OPT_ERROR);
+                return;
+            }
             ledger.mark_active(worker_id);
             ledger.record_incoming_substream(worker_id);
             if ledger.request_scale_up(
@@ -810,10 +668,13 @@ impl BridgePool {
         let sp_tx = read_tx.clone();
         let sp_subs = Arc::clone(read_subs);
         let sp_cancel = read_cancel.clone();
-        let sp_drain = Arc::clone(read_drain_flag);
+        let targets = {
+            let current = self.0.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(&current.targets)
+        };
         self.0.io_runtime.spawn_tracked(async move {
-            Box::pin(sp_pool.serve_bridge_substream(
-                sid, target, endpoints, sub_rx, sp_tx, sp_cancel,
+            Box::pin(Self::serve_bridge_substream(
+                targets, sid, target, endpoints, sub_rx, sp_tx, sp_cancel,
             ))
             .await;
             sp_subs
@@ -826,14 +687,14 @@ impl BridgePool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .substream_ended(worker_id);
-            if reap && sp_drain.load(Ordering::Acquire) {
+            if reap {
                 sp_pool.0.drain_notify.notify_waiters();
             }
         });
     }
 
     pub(super) async fn serve_bridge_substream(
-        &self,
+        targets: Arc<BridgeDispatchTargets>,
         session_id: u16,
         target: MuxTarget,
         endpoints: Option<MuxSourcePair>,
@@ -846,13 +707,6 @@ impl BridgePool {
             .map_or((None, None), MuxSourcePair::to_socket_addrs);
         let effective_local = local_addr_opt
             .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-        let targets = Arc::clone(
-            &self
-                .0
-                .targets
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
         let ended = Arc::new(AtomicBool::new(false));
         let Ok(host) = target.addr.to_host() else {
             send_mux_end(&writer_tx, session_id, MUX_OPT_ERROR);
@@ -873,7 +727,7 @@ impl BridgePool {
                 .await;
             }
             MuxNet::Udp => {
-                #[cfg(feature = "tun-tcp")]
+                #[cfg(feature = "udp-relay")]
                 {
                     if !Box::pin(serve_bridge_udp_substream(
                         session_id,
@@ -889,7 +743,7 @@ impl BridgePool {
                         return;
                     }
                 }
-                #[cfg(not(feature = "tun-tcp"))]
+                #[cfg(not(feature = "udp-relay"))]
                 {
                     let _ = (sub_rx, &ended);
                 }
@@ -900,74 +754,20 @@ impl BridgePool {
         }
     }
 
-    pub(super) fn update_generation(
-        &self,
-        endpoint: Arc<RawEndpoint>,
-        targets: BridgeDispatchTargets,
-    ) {
-        *self
-            .0
-            .endpoint
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = endpoint;
-        *self
-            .0
-            .targets
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(targets);
+    pub(super) fn update_generation(&self, generation: BridgeGeneration) -> BridgeGeneration {
+        let mut current = self.0.generation.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut *current, generation)
     }
 
-    pub(super) fn drain_and_shutdown(&self, trigger: DrainTrigger) {
-        self.0.shutdown_flag.store(true, Ordering::Release);
-        let worker_ids = self
-            .0
-            .ledger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .all_ids();
-        {
-            let mut ledger = self
-                .0
-                .ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for id in worker_ids {
-                ledger.begin_drain(id);
-            }
-        }
+    pub(super) fn begin_shutdown(&self) {
+        self.0.shutdown.cancel();
+        self.0.dial_semaphore.close();
+        self.0.ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retire_all();
         self.0.dial_notify.notify_waiters();
-        let budget = effective_drain_timeout(self.0.drain_timeout_secs, trigger);
-        if !budget.is_zero() {
-            let deadline = Instant::now() + budget;
-            let runtime_guard = self
-                .0
-                .io_runtime
-                .runtime
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(rt) = runtime_guard.as_ref() {
-                rt.block_on(async {
-                    loop {
-                        let n = self.0.drain_notify.notified();
-                        tokio::pin!(n);
-                        n.as_mut().enable();
-                        let has_active = self
-                            .0
-                            .ledger
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .has_any_draining_with_active();
-                        if !has_active {
-                            break;
-                        }
-                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                            break;
-                        };
-                        let _ = tokio::time::timeout(rem, n).await;
-                    }
-                });
-            }
-        }
+    }
+
+    pub(super) fn finish_shutdown(&self, budget: CloseBudget) -> ReverseShutdown {
+        self.0.drain_notify.wait(&self.0.ledger, self.0.drain_timeout_secs, budget);
         let remaining: Vec<CancellationToken> = self
             .0
             .workers
@@ -980,7 +780,7 @@ impl BridgePool {
             c.cancel();
         }
         self.0.pool_authority.stop();
-        self.0.io_runtime.wait_idle_sync(Duration::from_secs(2));
+        self.0.io_runtime.shutdown(budget)
     }
 }
 
@@ -1034,11 +834,11 @@ fn build_bridge_tcp_connect(
         weneed_routing_core::InboundPrincipal::default(),
     );
     if let Some(src) = source_addr {
-        let ctx = crate::proxy_protocol::InboundEndpointContext::direct_tcp(effective_local, src)
+        let ctx = weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(effective_local, src)
             .without_physical_socket_options();
         pending = pending.with_endpoint_context(ctx);
     } else if let Some(loc) = local_addr_opt {
-        let ctx = crate::proxy_protocol::InboundEndpointContext::unix_local(loc, false);
+        let ctx = weneed_stream_transport::proxy_protocol::InboundEndpointContext::unix_local(loc, false);
         pending = pending.with_endpoint_context(ctx);
     }
     pending
@@ -1113,7 +913,7 @@ async fn serve_bridge_tcp_substream(
         reserve_fut: None,
         ended: Arc::clone(ended),
     };
-    let reg_guard = BridgeRegistryGuard::register(&targets.registry);
+    let reg_guard = targets.registry.register();
     let mut sniff_source = crate::native_socks_transport::BufferedStreamSniffSource::new(
         &mut mux_reader,
         Vec::new(),
@@ -1122,7 +922,7 @@ async fn serve_bridge_tcp_substream(
         .dispatcher
         .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
             pending: &pending,
-            session_id: Some(reg_guard.id),
+            session_id: Some(reg_guard.id()),
             deadline,
             cancel: worker_cancel,
             scope: None,
@@ -1220,11 +1020,11 @@ async fn relay_bridge_tcp_session(
     );
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 async fn relay_bridge_udp_packets(
     session_id: u16,
     target: &MuxTarget,
-    conn: crate::tun_udp_outbound::TunUdpConnection,
+    conn: crate::udp_hooks::UdpConnection,
     mut sub_rx: mpsc::Receiver<Vec<u8>>,
     writer_tx: &mpsc::Sender<MuxFrame>,
     worker_cancel: &CancellationToken,
@@ -1272,7 +1072,7 @@ async fn relay_bridge_udp_packets(
     )
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 async fn serve_bridge_udp_substream(
     session_id: u16,
     target: &MuxTarget,
@@ -1310,10 +1110,10 @@ async fn serve_bridge_udp_substream(
         .await
     {
         Ok(open) => open,
-        Err(crate::udp_hooks::TunUdpError::Dispatch(crate::TcpDispatchError::DnsIntercept))
+        Err(crate::udp_hooks::UdpDispatchError::Dispatch(crate::TcpDispatchError::DnsIntercept))
             if dns_hijack.is_some() =>
         {
-            let Ok(open) = crate::udp_hooks::TunUdpConnection::open_dns_hijack(
+            let Ok(open) = crate::udp_hooks::UdpConnection::open_dns_hijack(
                 dns_hijack,
                 crate::udp_hooks::UdpDnsHijackRequest {
                     identity: Arc::clone(&targets.inbound),
@@ -1377,7 +1177,7 @@ mod tests {
         }
     }
 
-    fn test_bridge_pool(drain_timeout_secs: u64) -> BridgePool {
+    pub(super) fn test_bridge_pool(drain_timeout_secs: u64) -> BridgePool {
         let json = format!(
             r#"{{
               "inbound": [
@@ -1435,7 +1235,7 @@ mod tests {
         let targets = BridgeDispatchTargets {
             dispatcher: Arc::new(RejectDispatcher),
             registry: Arc::new(crate::vless_raw_state::RawRegistry::default()),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             udp_dispatcher: None,
             inbound: Arc::new(weneed_routing_core::InboundIdentity::new(
                 "rev-in",
@@ -1451,12 +1251,10 @@ mod tests {
         };
         let io_rt = ReverseIoRuntime::new("test-bridge-a29").unwrap();
         BridgePool::new(
-            "rev-in",
             [0u8; 32],
             rev,
             io_rt,
-            Arc::new(ep),
-            targets,
+            BridgeGeneration::new(Arc::new(ep), targets),
             authority,
         )
     }

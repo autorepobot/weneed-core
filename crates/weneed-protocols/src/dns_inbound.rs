@@ -5,16 +5,13 @@
 
 use std::io;
 use std::net::SocketAddr;
-#[cfg(unix)]
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use rustls::ServerConnection;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinSet;
 use weneed_config_adapter::{
@@ -24,23 +21,23 @@ use weneed_config_adapter::{
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{InboundIdentity, InboundProtocol, Network};
 
-use crate::config_driven_dns::ConfiguredDnsResolver;
-use crate::config_driven_dns::loop_guard::{
+use weneed_dns::config_driven_dns::ConfiguredDnsResolver;
+use weneed_dns::config_driven_dns::loop_guard::{
     LocalDnsIngressRegistry, build_dns_servfail_reply, extract_dns_wire_qname,
 };
 use crate::doh_inbound::{DohConnection, detect_h2};
-#[cfg(unix)]
-use crate::listener_socket::UnixAclAnchor;
-use crate::listener_socket::InboundStreamIo;
-use crate::prefixed_io::PrefixedIo;
-use crate::proxy_protocol::{InboundEndpointContext, read_proxy_protocol_header};
+use weneed_platform_net::listener_socket::InboundStreamIo;
+use weneed_platform_net::prefixed_io::PrefixedIo;
+use weneed_stream_transport::proxy_protocol::InboundEndpointContext;
 #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-use crate::quic_dns_inbound::{QuicDnsApplication, QuicDnsConfig, QuicDnsListener};
-use crate::raw_tls_config::PreparedServerTls;
-use crate::reality_async::RustlsAsyncStream;
-use crate::tun_dns::{MAX_MESSAGE, TunDns, TunDnsConfig};
+use crate::quic_dns_inbound::{QuicDnsApplication, QuicDnsConfig};
+use weneed_tls_certs::raw_tls_config::PreparedServerTls;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
+use weneed_dns::tun_dns::{MAX_MESSAGE, TunDns, TunDnsConfig};
 use crate::{NetworkAuthority, SocksListenerPolicy};
 
+mod bindings;
+mod stream;
 mod worker;
 use worker::{Worker, WorkerStop};
 
@@ -73,7 +70,7 @@ pub struct PreparedDnsIngress {
     query_timeout: Duration,
     shutdown_timeout: Duration,
     #[cfg(target_os = "linux")]
-    netns_map: Option<crate::netns_runtime::LinuxNetnsMap>,
+    netns_map: Option<weneed_platform_net::netns_runtime::LinuxNetnsMap>,
     #[cfg(target_os = "linux")]
     owns_netns_map: bool,
 }
@@ -108,7 +105,7 @@ impl PreparedDnsSlotCarrier {
             })
             .map(|cp| cp.inbound_handshake_timeout(plan.policy(), plan.handshake_timeout_secs()));
         let tls = |tls_plan| {
-            crate::raw_tls_config::prepared_server_with_admission(tls_plan)
+            weneed_tls_certs::raw_tls_config::prepared_server_with_admission(tls_plan)
                 .map_err(|error| CorePrepareError::DnsInboundTls { index, error })
         };
         let tcp = match plan.transport() {
@@ -223,8 +220,8 @@ struct PreparedInbound {
     has_udp_plain: bool,
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
     quic: Option<Arc<QuicDnsConfig>>,
-    resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    listener_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
 }
 
 struct PreparedSocket {
@@ -345,7 +342,7 @@ impl PreparedDnsIngress {
             .iter()
             .enumerate()
             .map(|(index, plan)| {
-                let resource_budgets = crate::connection_budget::current_resource_budgets();
+                let resource_budgets = weneed_platform_net::connection_budget::current_resource_budgets();
                 let listener_budget = resource_budgets
                     .as_ref()
                     .map(|budgets| budgets.new_inbound_listener_budget_for(Some(plan.tag())));
@@ -428,7 +425,7 @@ impl PreparedDnsIngress {
             query_timeout,
             shutdown_timeout: policy.shutdown_timeout(),
             #[cfg(target_os = "linux")]
-            netns_map: crate::netns_runtime::current_linux_netns_map(),
+            netns_map: weneed_platform_net::netns_runtime::current_linux_netns_map(),
             #[cfg(target_os = "linux")]
             owns_netns_map: false,
         })
@@ -438,7 +435,7 @@ impl PreparedDnsIngress {
     #[must_use]
     pub fn with_linux_netns_map(
         mut self,
-        netns_map: Option<crate::netns_runtime::LinuxNetnsMap>,
+        netns_map: Option<weneed_platform_net::netns_runtime::LinuxNetnsMap>,
         owns: bool,
     ) -> Self {
         self.netns_map = netns_map;
@@ -449,7 +446,7 @@ impl PreparedDnsIngress {
     #[cfg(target_os = "linux")]
     pub fn set_linux_netns_map(
         &mut self,
-        netns_map: crate::netns_runtime::LinuxNetnsMap,
+        netns_map: weneed_platform_net::netns_runtime::LinuxNetnsMap,
         owns: bool,
     ) {
         self.netns_map = Some(netns_map);
@@ -501,10 +498,6 @@ impl PreparedDnsIngress {
     /// # Errors
     ///
     /// Returns [`io::Error`] if runtime construction, socket binding, or thread spawning fails.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Public startup binds TCP, UDP, QUIC, and Unix DNS listeners atomically"
-    )]
     pub fn start(
         self,
         resolver: &ConfiguredDnsResolver,
@@ -521,267 +514,25 @@ impl PreparedDnsIngress {
             .flatten()
             .map(|map| DnsNetnsCleanupGuard(Some(map)));
         let io_guard = runtime.enter();
-        let mut listeners = Vec::new();
-        let mut local_addrs = Vec::new();
-        let mut tcp_addrs = Vec::new();
-        let mut udp_addrs = Vec::new();
-        #[cfg(unix)]
-        let mut unix_endpoints = Vec::new();
-        #[cfg(not(unix))]
-        let unix_endpoints = Vec::new();
+        let binder = bindings::Binder {
+            #[cfg(target_os = "linux")]
+            netns: self.netns_map,
+        };
+        let mut listeners = bindings::BoundListeners::default();
         for inbound in self.inbounds {
             let service = TunDns::for_socket_ingress(
                 resolver.clone(),
                 authority.clone(),
                 self.config.clone(),
-                inbound.identity,
+                Arc::clone(&inbound.identity),
                 self.query_timeout,
             )?;
-            for socket in inbound.sockets {
-                let netns_spec = socket.options.netns.as_deref();
-                let listener = match socket.carrier {
-                    ListenerPlan::Tcp(carrier) => {
-                        let listener = run_in_listener_netns(
-                            netns_spec,
-                            #[cfg(target_os = "linux")]
-                            self.netns_map.as_ref(),
-                            || {
-                                crate::listener_socket::bind_configured_tcp_listener(
-                                    socket.address,
-                                    &socket.options,
-                                    false,
-                                    128,
-                                    None,
-                                )
-                            },
-                        )?;
-                        listener.set_nonblocking(true)?;
-                        Listener::Tcp(
-                            TcpListener::from_std(listener)?,
-                            carrier,
-                            Box::new(socket.options.clone()),
-                        )
-                    }
-                    ListenerPlan::Udp => {
-                        let listener = run_in_listener_netns(
-                            netns_spec,
-                            #[cfg(target_os = "linux")]
-                            self.netns_map.as_ref(),
-                            || {
-                                crate::listener_socket::bind_configured_udp_listener(
-                                    socket.address,
-                                    &socket.options,
-                                    false,
-                                    None,
-                                )
-                            },
-                        )?;
-                        listener.set_nonblocking(true)?;
-                        Listener::Udp(Arc::new(UdpSocket::from_std(listener)?))
-                    }
-                    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-                    ListenerPlan::Quic(config) => {
-                        let udp = run_in_listener_netns(
-                            netns_spec,
-                            #[cfg(target_os = "linux")]
-                            self.netns_map.as_ref(),
-                            || {
-                                crate::listener_socket::bind_configured_udp_listener(
-                                    socket.address,
-                                    &socket.options,
-                                    false,
-                                    None,
-                                )
-                            },
-                        )?;
-                        Listener::Quic(Box::new(
-                            config.bind_socket(udp, socket.access_control.clone())?,
-                        ))
-                    }
-                };
-                match &listener {
-                    Listener::Tcp(listener, _, _) => {
-                        let bound = listener.local_addr()?;
-                        local_addrs.push(bound);
-                        tcp_addrs.push(bound);
-                    }
-                    Listener::Udp(socket) => {
-                        let bound = socket.local_addr()?;
-                        local_addrs.push(bound);
-                        udp_addrs.push(bound);
-                    }
-                    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-                    Listener::Quic(listener) => {
-                        let bound = listener.local_addr()?;
-                        local_addrs.push(bound);
-                        udp_addrs.push(bound);
-                    }
-                    #[cfg(unix)]
-                    Listener::Unix(_) => unreachable!("TCP/UDP socket loop never builds Unix listener"),
-                }
-                listeners.push(BoundListener {
-                    listener,
-                    service: service.clone(),
-                    access_control: socket.access_control,
-                    local_ingress: None,
-                    resource_budgets: inbound.resource_budgets.clone(),
-                    listener_budget: inbound.listener_budget.clone(),
-                });
-            }
-            for hs in &*inbound.host_selections {
-                let expanded = run_in_listener_netns(
-                    hs.options.netns.as_deref(),
-                    #[cfg(target_os = "linux")]
-                    self.netns_map.as_ref(),
-                    || crate::listener_socket::expand_host_selection_addrs(hs),
-                )?;
-                for (network, addr, acl, opts) in expanded {
-                    let netns_spec = opts.netns.as_deref();
-                    let listener = match network {
-                        Network::Tcp => {
-                            let std_l = run_in_listener_netns(
-                                netns_spec,
-                                #[cfg(target_os = "linux")]
-                                self.netns_map.as_ref(),
-                                || {
-                                    crate::listener_socket::bind_configured_tcp_listener(
-                                        addr, &opts, false, 128, None,
-                                    )
-                                },
-                            )?;
-                            std_l.set_nonblocking(true)?;
-                            Listener::Tcp(
-                                TcpListener::from_std(std_l)?,
-                                Arc::clone(&inbound.tcp_carrier),
-                                Box::new(opts),
-                            )
-                        }
-                        Network::Udp => {
-                            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-                            if let Some(quic_cfg) = inbound.quic.as_ref() {
-                                let udp = run_in_listener_netns(
-                                    netns_spec,
-                                    #[cfg(target_os = "linux")]
-                                    self.netns_map.as_ref(),
-                                    || {
-                                        crate::listener_socket::bind_configured_udp_listener(
-                                            addr, &opts, false, None,
-                                        )
-                                    },
-                                )?;
-                                Listener::Quic(Box::new(quic_cfg.bind_socket(udp, acl.clone())?))
-                            } else if inbound.has_udp_plain {
-                                let udp = run_in_listener_netns(
-                                    netns_spec,
-                                    #[cfg(target_os = "linux")]
-                                    self.netns_map.as_ref(),
-                                    || {
-                                        crate::listener_socket::bind_configured_udp_listener(
-                                            addr, &opts, false, None,
-                                        )
-                                    },
-                                )?;
-                                udp.set_nonblocking(true)?;
-                                Listener::Udp(Arc::new(UdpSocket::from_std(udp)?))
-                            } else {
-                                continue;
-                            }
-                            #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
-                            {
-                                let _ = &inbound.has_udp_plain;
-                                let udp = run_in_listener_netns(
-                                    netns_spec,
-                                    #[cfg(target_os = "linux")]
-                                    self.netns_map.as_ref(),
-                                    || {
-                                        crate::listener_socket::bind_configured_udp_listener(
-                                            addr, &opts, false, None,
-                                        )
-                                    },
-                                )?;
-                                udp.set_nonblocking(true)?;
-                                Listener::Udp(Arc::new(UdpSocket::from_std(udp)?))
-                            }
-                        }
-                    };
-                    match &listener {
-                        Listener::Tcp(l, _, _) => {
-                            let bound = l.local_addr()?;
-                            local_addrs.push(bound);
-                            tcp_addrs.push(bound);
-                        }
-                        Listener::Udp(u) => {
-                            let bound = u.local_addr()?;
-                            local_addrs.push(bound);
-                            udp_addrs.push(bound);
-                        }
-                        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-                        Listener::Quic(q) => {
-                            let bound = q.local_addr()?;
-                            local_addrs.push(bound);
-                            udp_addrs.push(bound);
-                        }
-                        #[cfg(unix)]
-                        Listener::Unix(_) => unreachable!("host selection never builds Unix listener"),
-                    }
-                    listeners.push(BoundListener {
-                        listener,
-                        service: service.clone(),
-                        access_control: acl,
-                        local_ingress: None,
-                        resource_budgets: inbound.resource_budgets.clone(),
-                        listener_budget: inbound.listener_budget.clone(),
-                    });
-                }
-            }
-            #[cfg(unix)]
-            for unix_sock in &*inbound.unix_sockets {
-                let (std_unix, anchor) = run_in_listener_netns(
-                    unix_sock.options().netns.as_deref(),
-                    #[cfg(target_os = "linux")]
-                    self.netns_map.as_ref(),
-                    || {
-                        crate::listener_socket::bind_unix_listener_with_acl(
-                            unix_sock.path(),
-                            unix_sock.mode(),
-                            unix_sock.is_abstract(),
-                            unix_sock.strict_owner_only(),
-                            unix_sock.options().rx_buffer_bytes(),
-                            unix_sock.options().tx_buffer_bytes(),
-                        )
-                    },
-                )?;
-                std_unix.set_nonblocking(true)?;
-                let unix_listener = tokio::net::UnixListener::from_std(std_unix)?;
-                unix_endpoints.push((Box::from(unix_sock.path()), unix_sock.is_abstract()));
-                listeners.push(BoundListener {
-                    listener: Listener::Unix(Box::new(UnixDnsListener {
-                        listener: unix_listener,
-                        path: Box::from(unix_sock.path()),
-                        anchor: anchor.map(Arc::new),
-                        carrier: Arc::clone(&inbound.tcp_carrier),
-                        options: unix_sock.options().clone(),
-                    })),
-                    service: service.clone(),
-                    access_control: None,
-                    local_ingress: None,
-                    resource_budgets: inbound.resource_budgets.clone(),
-                    listener_budget: inbound.listener_budget.clone(),
-                });
-            }
-            #[cfg(not(unix))]
-            let _ = &inbound.unix_sockets;
+            binder.bind(inbound, &service, &mut listeners)?;
         }
+        let addresses = listeners.take_addresses();
         drop(io_guard);
-        resolver.register_dynamic_local_ingress(&local_addrs);
+        resolver.register_dynamic_local_ingress(&addresses.local);
         let local_ingress = Arc::clone(resolver.local_ingress_registry());
-        let listeners: Vec<BoundListener> = listeners
-            .into_iter()
-            .map(|mut b| {
-                b.local_ingress = Some(Arc::clone(&local_ingress));
-                b
-            })
-            .collect();
         let (activate, ready) = oneshot::channel();
         let worker = Worker::spawn(stop, move |worker_stop, accept_stop| {
             runtime.block_on(async {
@@ -790,16 +541,16 @@ impl PreparedDnsIngress {
                     () = worker_stop.cancelled() => return Ok(()),
                     released = ready => released.map_err(|_| io::Error::other("DNS activation lost"))?,
                 }
-                run_listeners(listeners, &worker_stop, accept_stop, self.shutdown_timeout).await
+                listeners.run(local_ingress, &worker_stop, accept_stop, self.shutdown_timeout).await
             })
         })?;
         Ok(DnsIngressOwner {
             worker,
             activate: Some(activate),
-            local_addrs,
-            tcp_addrs,
-            udp_addrs,
-            unix_endpoints,
+            local_addrs: addresses.local,
+            tcp_addrs: addresses.tcp,
+            udp_addrs: addresses.udp,
+            unix_endpoints: addresses.unix,
             #[cfg(target_os = "linux")]
             owned_netns_map: owned_netns_guard
                 .as_mut()
@@ -809,11 +560,11 @@ impl PreparedDnsIngress {
 }
 
 #[cfg(target_os = "linux")]
-struct DnsNetnsCleanupGuard(Option<crate::netns_runtime::LinuxNetnsMap>);
+struct DnsNetnsCleanupGuard(Option<weneed_platform_net::netns_runtime::LinuxNetnsMap>);
 
 #[cfg(target_os = "linux")]
 impl DnsNetnsCleanupGuard {
-    fn take(&mut self) -> Option<crate::netns_runtime::LinuxNetnsMap> {
+    fn take(&mut self) -> Option<weneed_platform_net::netns_runtime::LinuxNetnsMap> {
         self.0.take()
     }
 }
@@ -824,65 +575,6 @@ impl Drop for DnsNetnsCleanupGuard {
         if let Some(map) = self.0.take() {
             map.cleanup_all();
         }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn resolve_listener_netns(
-    spec: Option<&str>,
-    netns_map: Option<&crate::netns_runtime::LinuxNetnsMap>,
-) -> io::Result<Option<Arc<crate::netns_runtime::LinuxNetnsHandle>>> {
-    let Some(spec) = spec else {
-        return Ok(None);
-    };
-    if let Some(map) = netns_map {
-        let handle = map.resolve(spec).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("DNS inbound netns '{spec}': {err}"),
-            )
-        })?;
-        return Ok(Some(handle));
-    }
-    if let Some(scoped) = crate::netns_runtime::current_linux_netns_map() {
-        let handle = scoped.resolve(spec).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("DNS inbound netns '{spec}': {err}"),
-            )
-        })?;
-        return Ok(Some(handle));
-    }
-    let path = weneed_config_adapter::resolve_linux_netns_path(spec);
-    let handle = crate::netns_runtime::LinuxNetnsHandle::existing(&path)?;
-    Ok(Some(Arc::new(handle)))
-}
-
-fn run_in_listener_netns<T, F>(
-    netns_spec: Option<&str>,
-    #[cfg(target_os = "linux")] netns_map: Option<&crate::netns_runtime::LinuxNetnsMap>,
-    bind: F,
-) -> io::Result<T>
-where
-    T: Send,
-    F: FnOnce() -> io::Result<T> + Send,
-{
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(handle) = resolve_listener_netns(netns_spec, netns_map)? {
-            return handle.run(bind);
-        }
-        bind()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        if netns_spec.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "DNS inbound listen.netns is only supported on Linux",
-            ));
-        }
-        bind()
     }
 }
 
@@ -898,8 +590,8 @@ fn prepare_quic_sockets(
     index: usize,
     quic: weneed_config_adapter::NativeQuicGeneralPlan,
     handshake_timeout_override: Option<Duration>,
-    resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    listener_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
 ) -> Result<(Arc<QuicDnsConfig>, Vec<PreparedSocket>), CorePrepareError> {
     let (tls, application) = match plan.transport() {
         NativeDnsInboundTransport::Doq(tls) => (tls, QuicDnsApplication::Doq),
@@ -956,8 +648,8 @@ fn prepare_quic_sockets(
     _index: usize,
     _quic: weneed_config_adapter::NativeQuicGeneralPlan,
     _handshake_timeout_override: Option<Duration>,
-    _resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    _listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    _resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    _listener_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
 ) -> Result<((), Vec<PreparedSocket>), CorePrepareError> {
     match plan.transport() {
         NativeDnsInboundTransport::Doh3(_) => Err(CorePrepareError::DnsHttp3FeatureUnavailable),
@@ -973,7 +665,7 @@ pub struct DnsIngressOwner {
     udp_addrs: Vec<SocketAddr>,
     unix_endpoints: Vec<(Box<str>, bool)>,
     #[cfg(target_os = "linux")]
-    owned_netns_map: Option<crate::netns_runtime::LinuxNetnsMap>,
+    owned_netns_map: Option<weneed_platform_net::netns_runtime::LinuxNetnsMap>,
 }
 
 impl DnsIngressOwner {
@@ -997,10 +689,10 @@ impl DnsIngressOwner {
         &self.unix_endpoints
     }
 
-    /// Returns a handle that closes all TCP and Unix DNS listening sockets while
-    /// allowing already-accepted stream DNS sessions to finish draining.
-    pub fn stop_accepting_handle(&self) -> impl Fn() + Send + Sync + 'static {
-        self.worker.stop_accepting_handle()
+    /// Observe this worker's independent address and accepted-session lifetimes.
+    #[must_use]
+    pub fn accept_stop_signal(&self) -> crate::policy_types::AcceptStopSignal {
+        self.worker.accept_stop_signal()
     }
 
     pub fn activate(&mut self) {
@@ -1014,7 +706,7 @@ impl DnsIngressOwner {
         self.worker.failed()
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub async fn wait_finished(&mut self) {
         self.worker.wait_finished().await;
     }
@@ -1042,177 +734,6 @@ impl Drop for DnsIngressOwner {
     fn drop(&mut self) {
         let _ = self.join();
     }
-}
-
-#[cfg(unix)]
-struct UnixDnsListener {
-    listener: tokio::net::UnixListener,
-    path: Box<str>,
-    anchor: Option<Arc<UnixAclAnchor>>,
-    carrier: Arc<TcpCarrier>,
-    options: InboundSocketOptions,
-}
-
-enum Listener {
-    Tcp(TcpListener, Arc<TcpCarrier>, Box<InboundSocketOptions>),
-    #[cfg(unix)]
-    Unix(Box<UnixDnsListener>),
-    Udp(Arc<UdpSocket>),
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    Quic(Box<QuicDnsListener>),
-}
-
-struct BoundListener {
-    listener: Listener,
-    service: TunDns,
-    access_control: Option<Arc<InboundAccessControl>>,
-    local_ingress: Option<Arc<LocalDnsIngressRegistry>>,
-    resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
-}
-
-struct StoppableReleaseGuard {
-    remaining: Arc<AtomicUsize>,
-    accept_stop: crate::policy_types::AcceptStopSignal,
-    released: bool,
-}
-
-impl StoppableReleaseGuard {
-    fn release(&mut self) {
-        if !self.released {
-            self.released = true;
-            if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                self.accept_stop.mark_stopped();
-            }
-        }
-    }
-}
-
-impl Drop for StoppableReleaseGuard {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-fn is_stoppable_listener(listener: &Listener) -> bool {
-    matches!(listener, Listener::Tcp(_, _, _)) || {
-        #[cfg(unix)]
-        {
-            matches!(listener, Listener::Unix(_))
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-}
-
-fn spawn_bound_listener(
-    tasks: &mut JoinSet<io::Result<()>>,
-    bound: BoundListener,
-    stop: CancellationToken,
-    accept_stop: &crate::policy_types::AcceptStopSignal,
-    remaining_stoppable: &Arc<AtomicUsize>,
-) {
-    let BoundListener {
-        listener,
-        service,
-        access_control,
-        local_ingress,
-        resource_budgets,
-        listener_budget,
-    } = bound;
-    let accept_cancel = accept_stop.cancel.clone();
-    let remaining_stoppable = Arc::clone(remaining_stoppable);
-    let accept_signal = accept_stop.clone();
-    tasks.spawn(async move {
-        match listener {
-            Listener::Tcp(socket, carrier, tcp_opts) => {
-                let release_guard = StoppableReleaseGuard {
-                    remaining: remaining_stoppable,
-                    accept_stop: accept_signal,
-                    released: false,
-                };
-                serve_tcp(
-                    socket,
-                    service,
-                    access_control,
-                    *tcp_opts,
-                    carrier,
-                    local_ingress,
-                    resource_budgets,
-                    listener_budget,
-                    &stop,
-                    &accept_cancel,
-                    release_guard,
-                )
-                .await
-            }
-            #[cfg(unix)]
-            Listener::Unix(unix_listener) => {
-                let release_guard = StoppableReleaseGuard {
-                    remaining: remaining_stoppable,
-                    accept_stop: accept_signal,
-                    released: false,
-                };
-                let UnixDnsListener {
-                    listener,
-                    path,
-                    anchor,
-                    carrier,
-                    options,
-                } = *unix_listener;
-                serve_unix(
-                    listener,
-                    path,
-                    anchor,
-                    options,
-                    service,
-                    carrier,
-                    local_ingress,
-                    resource_budgets,
-                    listener_budget,
-                    &stop,
-                    &accept_cancel,
-                    release_guard,
-                )
-                .await
-            }
-            Listener::Udp(socket) => {
-                serve_udp(socket, service, access_control, local_ingress, &stop).await
-            }
-            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-            Listener::Quic(listener) => listener.run(service, &stop).await,
-        }
-    });
-}
-
-async fn run_listeners(
-    listeners: Vec<BoundListener>,
-    stop: &WorkerStop,
-    accept_stop: &crate::policy_types::AcceptStopSignal,
-    drain_timeout: Duration,
-) -> io::Result<()> {
-    let stoppable_count = listeners
-        .iter()
-        .filter(|entry| is_stoppable_listener(&entry.listener))
-        .count();
-    if stoppable_count == 0 {
-        accept_stop.mark_stopped();
-    }
-    let remaining_stoppable = Arc::new(AtomicUsize::new(stoppable_count));
-    let mut tasks = JoinSet::new();
-    let closing = CancellationToken::new();
-    for bound in listeners {
-        spawn_bound_listener(
-            &mut tasks,
-            bound,
-            closing.clone(),
-            accept_stop,
-            &remaining_stoppable,
-        );
-    }
-    supervise_listeners(tasks, stop, closing, drain_timeout).await
 }
 
 async fn supervise_listeners(
@@ -1250,218 +771,6 @@ async fn supervise_listeners(
             "DNS listeners did not drain",
         )))
     }
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "TCP DNS accept loop requires listener, ACL, socket options, carrier, loop registry, and budget handles"
-)]
-async fn serve_tcp(
-    listener: TcpListener,
-    service: TunDns,
-    acl: Option<Arc<InboundAccessControl>>,
-    tcp_opts: InboundSocketOptions,
-    carrier: Arc<TcpCarrier>,
-    local_ingress: Option<Arc<LocalDnsIngressRegistry>>,
-    resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
-    stop: &CancellationToken,
-    accept_stop: &CancellationToken,
-    mut release_guard: StoppableReleaseGuard,
-) -> io::Result<()> {
-    let listener_local = listener.local_addr()?;
-    let mut listener = Some(listener);
-    let limit = service.max_tcp_connections();
-    let mut sessions = JoinSet::new();
-    loop {
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => break,
-            () = accept_stop.cancelled(), if listener.is_some() => {
-                drop(listener.take());
-                release_guard.release();
-            }
-            result = sessions.join_next(), if !sessions.is_empty() => {
-                if result.is_some_and(|result| result.is_err()) {
-                    return Err(io::Error::other("DNS TCP session panicked"));
-                }
-            }
-            accepted = async {
-                match listener.as_ref() {
-                    Some(l) => l.accept().await,
-                    None => std::future::pending().await,
-                }
-            }, if listener.is_some() && sessions.len() < limit => {
-                let (mut stream, source) = match accepted {
-                    Ok(connection) => connection,
-                    Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => continue,
-                    Err(error) => return Err(error),
-                };
-                if acl.as_ref().is_some_and(|acl| !acl.allows(source.ip())) { continue; }
-                crate::listener_socket::apply_accepted_tcp_options(&stream, &tcp_opts);
-                let outer_permit = match (&resource_budgets, &listener_budget) {
-                    (Some(budgets), Some(lb)) => {
-                        let Some(permit) = budgets.admit_outer_inbound(lb, Some(source.ip())) else {
-                            continue;
-                        };
-                        Some(permit)
-                    }
-                    _ => None,
-                };
-                let target_dst = stream.local_addr().unwrap_or(listener_local);
-                let accept_proxy = tcp_opts.accept_proxy_protocol;
-                let service = service.clone();
-                let stop = stop.clone();
-                let carrier = Arc::clone(&carrier);
-                let local_ingress = local_ingress.clone();
-                sessions.spawn(async move {
-                    let _outer_permit = outer_permit;
-                    let mut endpoint = InboundEndpointContext::direct_tcp(target_dst, source);
-                    if accept_proxy {
-                        let deadline = Instant::now() + carrier.handshake_timeout();
-                        let Ok(hdr) = read_proxy_protocol_header(&mut stream, deadline, &stop).await else {
-                            return;
-                        };
-                        endpoint = endpoint.with_proxy_header(hdr);
-                    }
-                    Box::pin(serve_stream_with_carrier(
-                        stream,
-                        endpoint,
-                        service,
-                        &carrier,
-                        local_ingress,
-                        &stop,
-                    ))
-                    .await;
-                });
-            }
-        }
-    }
-    sessions.shutdown().await;
-    Ok(())
-}
-
-#[cfg(unix)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Unix DNS accept loop requires listener, ACL anchor, socket options, carrier, loop registry, and budget handles"
-)]
-async fn serve_unix(
-    listener: tokio::net::UnixListener,
-    path: Box<str>,
-    mut anchor: Option<Arc<UnixAclAnchor>>,
-    unix_opts: InboundSocketOptions,
-    service: TunDns,
-    carrier: Arc<TcpCarrier>,
-    local_ingress: Option<Arc<LocalDnsIngressRegistry>>,
-    resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
-    listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
-    stop: &CancellationToken,
-    accept_stop: &CancellationToken,
-    mut release_guard: StoppableReleaseGuard,
-) -> io::Result<()> {
-    let mut listener = Some(listener);
-    let limit = service.max_tcp_connections();
-    let mut sessions = JoinSet::new();
-    let socket_local = SocketAddr::from(([127, 0, 0, 1], 0));
-    let mut result = Ok(());
-    loop {
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => break,
-            () = accept_stop.cancelled(), if listener.is_some() => {
-                drop(listener.take());
-                if let Some(a) = anchor.take() {
-                    a.cleanup_owned(Path::new(&*path));
-                }
-                release_guard.release();
-            }
-            joined = sessions.join_next(), if !sessions.is_empty() => {
-                if joined.is_some_and(|res| res.is_err()) {
-                    result = Err(io::Error::other("DNS Unix session panicked"));
-                    break;
-                }
-            }
-            accepted = async {
-                match listener.as_ref() {
-                    Some(l) => l.accept().await,
-                    None => std::future::pending().await,
-                }
-            }, if listener.is_some() && sessions.len() < limit => {
-                let (mut stream, _) = match accepted {
-                    Ok(conn) => conn,
-                    Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => continue,
-                    Err(error) => {
-                        result = Err(error);
-                        break;
-                    }
-                };
-                let verified_fs = anchor
-                    .as_ref()
-                    .is_some_and(|a| a.verify_runtime(Path::new(&*path)));
-                if anchor.is_some() && !verified_fs {
-                    result = Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "DNS Unix socket ACL runtime verification failed",
-                    ));
-                    break;
-                }
-                if unix_opts.accept_proxy_protocol
-                    && !unix_opts.allow_untrusted_proxy_protocol
-                    && !verified_fs
-                {
-                    continue;
-                }
-                let outer_permit = match (&resource_budgets, &listener_budget) {
-                    (Some(budgets), Some(lb)) => {
-                        let Some(permit) = budgets.admit_outer_inbound(lb, None) else {
-                            continue;
-                        };
-                        Some(permit)
-                    }
-                    _ => None,
-                };
-                let accept_proxy = unix_opts.accept_proxy_protocol;
-                let service = service.clone();
-                let stop = stop.clone();
-                let carrier = Arc::clone(&carrier);
-                let local_ingress = local_ingress.clone();
-                let unix_acl = verified_fs
-                    .then(|| anchor.as_ref().map(Arc::clone))
-                    .flatten();
-                let unix_acl_path =
-                    unix_acl.is_some().then(|| std::path::PathBuf::from(&*path));
-                sessions.spawn(async move {
-                    let _outer_permit = outer_permit;
-                    let mut endpoint = InboundEndpointContext::unix_local(socket_local, verified_fs);
-                    if let (Some(acl), Some(acl_path)) = (unix_acl, unix_acl_path) {
-                        endpoint = endpoint.with_unix_live_acl(acl, acl_path);
-                    }
-                    if accept_proxy {
-                        let deadline = Instant::now() + carrier.handshake_timeout();
-                        let Ok(hdr) = read_proxy_protocol_header(&mut stream, deadline, &stop).await else {
-                            return;
-                        };
-                        endpoint = endpoint.with_proxy_header(hdr);
-                    }
-                    Box::pin(serve_stream_with_carrier(
-                        stream,
-                        endpoint,
-                        service,
-                        &carrier,
-                        local_ingress,
-                        &stop,
-                    ))
-                    .await;
-                });
-            }
-        }
-    }
-    sessions.shutdown().await;
-    if let Some(a) = anchor.as_ref() {
-        a.cleanup_owned(Path::new(&*path));
-    }
-    result
 }
 
 async fn serve_stream_with_carrier<IO>(
@@ -1530,7 +839,7 @@ async fn serve_stream_with_carrier<IO>(
                 network: Network::Tcp,
                 request_timeout: establishment.timeout,
                 stop: stop.clone(),
-                certificate: crate::tls_client_auth::ClientCertificateAdmission::default(),
+                certificate: weneed_tls_certs::tls_client_auth::ClientCertificateAdmission::default(),
                 #[cfg(unix)]
                 unix_live_acl: endpoint.unix_live_acl.clone(),
             };
@@ -1684,7 +993,7 @@ where
         () = stop.cancelled() => None,
         result = tokio::time::timeout(
             timeout,
-            crate::raw_tls_config::accept_server_tls_async(
+            crate::tls_bridge::accept_server_tls_async(
                 stream,
                 &endpoint,
                 peer_ip,
@@ -1693,7 +1002,7 @@ where
             ),
         ) => {
             match result {
-                Ok(Ok(crate::raw_tls_config::AcceptServerTlsOutcome::Established(tls))) => Some(tls),
+                Ok(Ok(crate::tls_bridge::AcceptServerTlsOutcome::Established(tls))) => Some(tls),
                 _ => None,
             }
         }
@@ -1805,10 +1114,10 @@ async fn serve_udp(
 #[cfg(test)]
 mod dns_inbound_policy_tests {
     use super::*;
-    use crate::config_driven_dns::{
+    use weneed_dns::config_driven_dns::{
         prepare_dns_plan_with_remote_and_quic_limits, spawn_configured_network_with_platform,
     };
-    use crate::proxy_protocol::ParsedProxyHeader;
+    use weneed_stream_transport::proxy_protocol::ParsedProxyHeader;
     use crate::{SocksHandshakePolicy, SocksSessionPolicy};
     use base64ct::{Base64, Encoding as _};
     use rustls::pki_types::{IpAddr as RustlsIpAddr, ServerName};
@@ -1890,7 +1199,7 @@ mod dns_inbound_policy_tests {
         let NativeDnsInboundTransport::Dot(dot_plan) = cfg.dns_inbounds()[0].transport() else {
             panic!("expected DoT inbound transport");
         };
-        crate::raw_tls_config::prepared_server_with_admission(dot_plan).unwrap()
+        weneed_tls_certs::raw_tls_config::prepared_server_with_admission(dot_plan).unwrap()
     }
 
     async fn handshake_no_sni_for_ip(

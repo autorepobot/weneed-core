@@ -37,6 +37,7 @@ async fn listeners(allow: Option<&str>) -> (ListenerAdmission, Vec<SocketAddr>) 
         addresses.push(listener.local_addr().unwrap());
         listeners.push(BoundRawInbound {
             listener,
+            accepted_driver: None,
             spec: PreparedRawInbound {
                 index,
                 access_control: None,

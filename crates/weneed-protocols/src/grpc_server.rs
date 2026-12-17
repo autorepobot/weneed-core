@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::PlainVlessServerRunReport;
-use crate::grpc_activity::{KeepaliveError, KeepaliveEvent};
-use crate::grpc_wire::{GrpcMode, decode_timeout, validate_grpc_headers};
+use weneed_stream_transport::grpc_activity::{KeepaliveError, KeepaliveEvent};
+use weneed_stream_transport::grpc_wire::{GrpcMode, decode_timeout, validate_grpc_headers};
 use crate::plain_vless_server::PlainVlessServerPolicy;
 use crate::raw_server_async_observe::RawServerAsyncObserver;
 use crate::raw_server_async_session::{

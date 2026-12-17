@@ -62,7 +62,7 @@ fn platform(coverage: PlatformNetworkCoverage) -> PlatformNetwork {
 
 fn prepare(
     network: PlatformNetwork,
-    clock: Option<&Arc<crate::ntp_sync::NtpClock>>,
+    clock: Option<&Arc<weneed_platform_net::ntp_clock::NtpClock>>,
 ) -> Result<RawEndpoint, VlessRawPrepareError> {
     RawEndpoint::prepare(
         &outbound().outbounds()[0],
@@ -129,8 +129,8 @@ fn auth_id(endpoint: &RawEndpoint, command: Command, port: u16) -> [u8; 16] {
 fn check_clock(command: Command, port: u16) {
     let network =
         platform(PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::VmessRawTcp));
-    let clock = Arc::new(crate::ntp_sync::NtpClock::new(true));
-    let host_ms = crate::ntp_sync::system_now_unix_ms();
+    let clock = Arc::new(weneed_platform_net::ntp_clock::NtpClock::new(true));
+    let host_ms = weneed_platform_net::ntp_clock::system_now_unix_ms();
     clock.apply_sample(7_200_000, host_ms, 4);
     let endpoint =
         prepare(network.clone(), Some(&clock)).expect("VMess endpoint with runtime clock");

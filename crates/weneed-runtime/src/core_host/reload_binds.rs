@@ -51,7 +51,9 @@ pub(crate) struct ReloadBindInventory {
     pub(crate) udp_shared_port_ranges: Vec<(u16, u16)>,
     pub(crate) unix_stoppable: Vec<(Box<str>, bool)>,
     pub(crate) api_tcp: Vec<SocketAddr>,
+    api_tcp_keys: Vec<(SocketAddr, u32, Option<i32>)>,
     pub(crate) api_unix: Vec<(Box<str>, bool)>,
+    api_unix_modes: Vec<(Box<str>, u32)>,
     pub(crate) has_tun: bool,
 }
 
@@ -111,14 +113,21 @@ impl ReloadBindInventory {
         }
         for listener in &api.listeners {
             match &listener.endpoint {
-                NativeApiListenEndpoint::Tcp { address, .. } => {
+                NativeApiListenEndpoint::Tcp { address, routing_mark, routing_table, .. } => {
                     if !self.api_tcp.contains(address) {
                         self.api_tcp.push(*address);
                     }
+                    let key = (*address, *routing_mark, *routing_table);
+                    if !self.api_tcp_keys.contains(&key) {
+                        self.api_tcp_keys.push(key);
+                    }
                 }
                 NativeApiListenEndpoint::Unix {
-                    path, is_abstract, ..
+                    path, is_abstract, mode,
                 } => {
+                    if !*is_abstract {
+                        self.api_unix_modes.push((path.clone(), mode.unwrap_or(0o600)));
+                    }
                     let ep = (path.clone(), *is_abstract);
                     if !self.api_unix.contains(&ep) {
                         self.api_unix.push(ep);
@@ -174,9 +183,21 @@ impl ReloadBindInventory {
             udp_shared_port_ranges: self.udp_shared_port_ranges.clone(),
             unix_stoppable: Vec::new(),
             api_tcp: self.api_tcp.clone(),
+            api_tcp_keys: self.api_tcp_keys.clone(),
             api_unix: self.api_unix.clone(),
+            api_unix_modes: self.api_unix_modes.clone(),
             has_tun: self.has_tun,
         }
+    }
+
+    /// Whether the configured datagram binds would collide with live ones.
+    pub(crate) fn shared_datagrams_overlap(&self, next: &Self) -> bool {
+        tcp_sets_overlap(
+            &self.udp_shared_fd,
+            &self.udp_shared_port_ranges,
+            &next.udp_shared_fd,
+            &next.udp_shared_port_ranges,
+        )
     }
 
     /// Classifies bind conflicts between `self` (an active or draining older generation)
@@ -189,17 +210,19 @@ impl ReloadBindInventory {
         let api_non_exact_self_overlap = self.api_tcp.iter().any(|old_addr| {
             candidate.api_tcp.iter().any(|new_addr| {
                 socket_addrs_overlap(*old_addr, *new_addr)
-                    && old_addr.ip().to_canonical() != new_addr.ip().to_canonical()
+                    && (old_addr.ip().to_canonical() != new_addr.ip().to_canonical()
+                        || self.api_tcp_keys.iter().find(|key| key.0 == *old_addr)
+                            != candidate.api_tcp_keys.iter().find(|key| key.0 == *new_addr))
             })
         });
-        let api_handoff_incompatible = api_cross_from_old || api_non_exact_self_overlap;
+        let unix_needs_rebind = self.api_unix_modes.iter().any(|(old_path, old_mode)| {
+            candidate.api_unix_modes.iter().any(|(new_path, new_mode)| {
+                old_path == new_path && *new_mode & !*old_mode != 0
+            })
+        });
+        let api_handoff_incompatible = api_cross_from_old || api_non_exact_self_overlap || unix_needs_rebind;
 
-        let udp_overlap = tcp_sets_overlap(
-            &self.udp_shared_fd,
-            &self.udp_shared_port_ranges,
-            &candidate.udp_shared_fd,
-            &candidate.udp_shared_port_ranges,
-        );
+        let udp_overlap = self.shared_datagrams_overlap(candidate);
         let tun_overlap = self.has_tun && candidate.has_tun;
 
         let stoppable_overlap = tcp_sets_overlap(
@@ -350,6 +373,22 @@ mod tests {
         let res = active.assess_overlap(&candidate);
         assert_eq!(res.kind, ReloadOverlapKind::None);
         assert!(!res.api_handoff_incompatible);
+    }
+
+    #[test]
+    fn api_bind_options_changes_require_rebinding() {
+        let addr = v4(9090);
+        let mut current = ReloadBindInventory::default();
+        current.api_tcp.push(addr);
+        current.api_tcp_keys.push((addr, 3, Some(10)));
+        assert_eq!(current.assess_overlap(&current).kind, ReloadOverlapKind::None);
+        for key in [(addr, 4, Some(10)), (addr, 3, Some(20))] {
+            let mut next = current.clone();
+            next.api_tcp_keys[0] = key;
+            let change = current.assess_overlap(&next);
+            assert_eq!(change.kind, ReloadOverlapKind::RequiresFullCutover);
+            assert!(change.api_handoff_incompatible);
+        }
     }
 
     #[test]

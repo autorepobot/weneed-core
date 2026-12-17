@@ -13,13 +13,14 @@ use std::thread::JoinHandle;
 use weneed_reality_server_flight::CancellationToken;
 
 use crate::core_host_raw_native::PreparedNativeRawCore;
+use crate::host_workers::Worker;
 use crate::TcpDispatchError;
 use crate::{ConfiguredDnsResolver, CoreHostPolicy, PlatformNetwork};
 
 use super::instance_and_owned::spawn_core_supervisor;
 use super::plan_raw_and_dispatch::NativeRawCoreDispatcherReportSource;
 use super::plan_raw_and_dispatch::{
-    CoreNetworkStarter, EmptyCoreDispatcherReportSource,
+    ConfiguredCoreNetworkStarter, EmptyCoreDispatcherReportSource,
 };
 use super::shared::{CoreShared, StartupTimeoutWatchdog, lock_recover};
 #[cfg(test)]
@@ -28,6 +29,10 @@ use super::supervisor::{CoreSupervisorSpawner, SystemCoreSupervisorSpawner, fail
 use super::CoreVlessEndpointStartFailure;
 use super::{CoreControl, CoreInstance, CoreOwned, CoreStartError, CoreStartFailure, CoreStatus};
 
+#[cfg(all(test, feature = "tun-tcp", any(windows, unix)))]
+#[path = "../unit_tests/inline/system_tun_controls.rs"]
+mod system_tun_controls;
+
 /// Pure validated Core plan with one remaining start attempt.
 pub struct PreparedCorePlan {
     pub(super) quic_diagnostics: Vec<(weneed_config_adapter::NativeLogLevel, String)>,
@@ -35,7 +40,7 @@ pub struct PreparedCorePlan {
     pub(super) local_addrs: Box<[SocketAddr]>,
     pub(super) api_addrs: Box<[SocketAddr]>,
     pub(super) bind_inventory: super::ReloadBindInventory,
-    pub(super) network_starter: Option<Box<dyn CoreNetworkStarter>>,
+    pub(super) network_starter: Option<Box<ConfiguredCoreNetworkStarter>>,
     pub(super) rule_sets: Option<crate::rule_set_manager::PreparedRuleSets>,
     pub(super) cert_manager: Option<crate::cert_manager::PreparedCertificateManager>,
     pub(super) dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
@@ -94,6 +99,7 @@ pub struct PreparedCorePlan {
     pub(super) platform: PlatformNetwork,
     pub(super) policy: CoreHostPolicy,
     pub(super) shared: Arc<CoreShared>,
+    pub(crate) recovery: Option<crate::core_reload::RecoverySource>,
     pub(super) owner_armed: bool,
 }
 
@@ -144,13 +150,25 @@ impl PreparedCorePlan {
             platform,
             policy,
             shared,
+            recovery: None,
             owner_armed: true,
         }
     }
-    pub(crate) fn reverse_pool_digests(&self) -> &[[u8; 32]] {
-        self.native_raw
-            .as_ref()
-            .map_or(&[], PreparedNativeRawCore::reverse_pool_digests)
+    /// Supply a host-owned snapshot of the configuration that will actually start.
+    /// The factory must be side-effect free and must not reread the main config file.
+    /// It is used only to recover from a failed disruptive cutover.
+    #[must_use]
+    pub fn with_recovery_source(
+        mut self,
+        prepare: impl Fn() -> Option<Self> + Send + Sync + 'static,
+    ) -> Self {
+        self.recovery = Some(Arc::new(prepare));
+        self
+    }
+
+    pub(crate) fn limit_recovery_time(&mut self, limit: std::time::Duration) {
+        let budget = self.policy.startup_timeout().map_or(limit, |configured| configured.min(limit));
+        self.policy = self.policy.with_startup_timeout(Some(budget));
     }
 
     pub(super) fn add_dns_listener_addresses(&mut self, owned: &CoreOwned) {
@@ -224,13 +242,13 @@ impl PreparedCorePlan {
                 Some(monitor.map_err(|source| CoreStartFailure::NetworkNotifications { source })?);
         }
         if let Some(registry) = self.shared.live_reload() {
-            owned.resource_reload = Some(
+            owned.workers.adopt(Worker::Resources(
                 crate::live_reload::ResourceReloadManager::start(
                     registry,
                     self.shared.cancellation.clone(),
                 )
                 .map_err(|source| CoreStartFailure::ResourceReload { source })?,
-            );
+            ));
         }
         Ok(())
     }
@@ -238,6 +256,7 @@ impl PreparedCorePlan {
     pub(super) fn start_rule_sets(&mut self, owned: &mut CoreOwned) -> Result<(), CoreStartFailure> {
         let shared_state = owned.state_store.clone();
         if let Some(prepared) = self.rule_sets.take() {
+            self.shared.install_rule_updates(Some(prepared.updates.clone()));
             let (mgr, _warnings) = crate::rule_set_manager::RuleSetManager::start(
                 prepared,
                 shared_state,
@@ -249,7 +268,7 @@ impl PreparedCorePlan {
                 owned.state_store.clone_from(&opened);
                 self.shared.install_state_store(opened);
             }
-            owned.rule_sets = Some(mgr);
+            owned.workers.adopt(Worker::Rules(mgr));
         }
         Ok(())
     }
@@ -264,53 +283,49 @@ impl PreparedCorePlan {
             owned.log_runtime = Some(Arc::clone(&log));
             self.shared.install_log_runtime(Some(log));
         }
+        Ok(())
+    }
+
+    fn start_network_services(&mut self, owned: &mut CoreOwned) -> Result<(), CoreStartFailure> {
+        let network = self.network_starter.take().map(|starter| {
+            crate::config_driven_dns::ConfiguredNetworkStartup::prepare(
+                &starter.plan, starter.escape_platform.clone(),
+            )
+            .map(|startup| (starter, startup))
+            .map_err(|source| CoreStartFailure::ConfiguredNetwork { source })
+        }).transpose()?;
+        owned.state_store = super::restore_selections(
+            network.as_ref().map(|(_, startup)| startup),
+            self.state_plan.as_ref(),
+            self.outbound_groups.as_deref(),
+            self.route_mode.as_deref(),
+        ).map_err(|source| CoreStartFailure::StateStore { source })?;
+        self.shared.install_state_store(owned.state_store.clone());
+        if let Some((starter, startup)) = network {
+            starter.start(startup, &self.shared, owned)?;
+        }
         if let Some(cert_manager) = self.cert_manager.take() {
             let started = cert_manager
                 .start(owned.log_runtime.clone(), self.shared.cancellation.clone())
                 .map_err(|_| CoreStartFailure::CertificateProvider)?;
             self.acme_addrs = started.bound_challenge_addrs().to_vec().into_boxed_slice();
-            self.shared
-                .register_accept_stop_hook(started.stop_accepting_handle());
-            owned.cert_manager = Some(started);
+            self.shared.listeners.register(started.accept_stop_signal());
+            owned.workers.adopt(Worker::Certificates(started));
         }
         Ok(())
     }
 
-    pub(super) fn start_outbound_groups(&mut self, owned: &mut CoreOwned) -> Result<(), CoreStartFailure> {
-        if owned.state_store.is_none()
-            && let Some(state_plan) = self.state_plan.as_ref()
-        {
-            let store = crate::config_driven_dns::state_store::open_or_reuse(state_plan)
-                .map_err(|source| CoreStartFailure::StateStore { source })?;
-            owned.state_store = Some(Arc::clone(&store));
-            self.shared.install_state_store(Some(store));
-        }
-        if let (Some(groups), Some(store)) =
-            (self.outbound_groups.as_ref(), owned.state_store.as_ref())
-        {
-            groups.attach_state_store(Arc::clone(store));
-        }
-        if let (Some(route_mode), Some(store)) =
-            (self.route_mode.as_ref(), owned.state_store.as_ref())
-        {
-            route_mode.attach_state_store(Arc::clone(store));
-        }
-        if let Some(route_mode) = self.route_mode.take() {
-            self.shared.install_route_mode(Some(route_mode));
-        }
-        if let Some(groups) = self.outbound_groups.take() {
-            self.shared.install_outbound_groups(Some(groups));
-        }
+    fn start_health_checks(&mut self, owned: &mut CoreOwned) -> Result<(), CoreStartFailure> {
         if let Some(hc) = self.health_check.take()
             && hc.registry.needs_health_check()
         {
-            owned.health_check = Some(
+            owned.workers.adopt(Worker::Probes(
                 crate::outbound_group::HealthCheckManager::start(
                     hc,
                     self.shared.cancellation.clone(),
                 )
                 .map_err(|err| CoreStartFailure::HealthCheck { kind: err.kind() })?,
-            );
+            ));
         }
         Ok(())
     }
@@ -326,13 +341,13 @@ impl PreparedCorePlan {
             self.shared.install_ntp_clock(Some(clock));
         }
         if let Some(prepared) = self.ntp_sync.take() {
-            owned.ntp_sync = Some(
+            owned.workers.adopt(Worker::Clock(
                 crate::ntp_sync::NtpSyncManager::start(
                     prepared,
                     self.shared.cancellation.clone(),
                 )
                 .map_err(|err| CoreStartFailure::NtpSync { kind: err.kind() })?,
-            );
+            ));
         }
         Ok(())
     }
@@ -454,7 +469,7 @@ impl PreparedCorePlan {
         if let Some(log) = logger {
             log.commit_activated();
             crate::log_runtime::set_active_log_runtime(&log);
-            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            #[cfg(feature = "quic")]
             self.shared.resource_budgets.quic_memory.set_logger(&log);
             for (level, message) in &self.quic_diagnostics {
                 log.emit_runtime(*level, "quic.memory", message);
@@ -466,6 +481,7 @@ impl PreparedCorePlan {
             api_addrs: self.api_addrs.clone(),
             acme_addrs: self.acme_addrs.clone(),
             bind_inventory: self.bind_inventory.clone(),
+            recovery: self.recovery.clone(),
             owner_armed: true,
         })
     }
@@ -548,6 +564,15 @@ impl PreparedCorePlan {
             self.policy.listener().accept_poll_interval(),
         )
         .with_shutdown_drain(self.policy.shutdown_drain());
+        if let Some(native) = &mut self.native_raw {
+            match native.prepare_endpoint_io() {
+                Ok(startup) => owned.startup_io = startup,
+                Err(error) => {
+                    let failure = CoreStartFailure::NativeRawSocks { kind: error.kind() };
+                    return Err(fail_start(&self.shared, &mut owned, failure));
+                }
+            }
+        }
         if let Err(failure) = self.start_network_notifications(&mut owned) {
             return Err(fail_start(&self.shared, &mut owned, failure));
         }
@@ -560,7 +585,7 @@ impl PreparedCorePlan {
                 self.ntp_clock.clone(),
                 owned.log_runtime.clone(),
             ) {
-                Ok(worker) => owned.local_time = Some(worker),
+                Ok(worker) => owned.workers.adopt(Worker::TimeZone(worker)),
                 Err(err) => {
                     let failure = CoreStartFailure::LocalTimeZone { kind: err.kind() };
                     return Err(fail_start(&self.shared, &mut owned, failure));
@@ -574,15 +599,13 @@ impl PreparedCorePlan {
                 CoreStartFailure::Cancelled,
             ));
         }
-        if let Some(starter) = self.network_starter.take()
-            && let Err(failure) = starter.start(&self.shared, &mut owned)
-        {
+        if let Err(failure) = self.start_network_services(&mut owned) {
             return Err(fail_start(&self.shared, &mut owned, failure));
         }
         if let Err(failure) = self.start_rule_sets(&mut owned) {
             return Err(fail_start(&self.shared, &mut owned, failure));
         }
-        if let Err(failure) = self.start_outbound_groups(&mut owned) {
+        if let Err(failure) = self.start_health_checks(&mut owned) {
             return Err(fail_start(&self.shared, &mut owned, failure));
         }
         if let Err(failure) = self.start_ntp_sync(&mut owned) {
@@ -592,7 +615,11 @@ impl PreparedCorePlan {
             #[cfg(target_os = "linux")]
             let netns_handoff = native.netns_handoff_handle();
             let vless = native.vless_reports();
-            let service = match native.start(self.shared.service_cancellation.clone()) {
+            let service = match native.start_with_io(
+                self.shared.service_cancellation.clone(),
+                owned.startup_io.take(),
+                crate::vless_reverse::current_reverse_handoff(),
+            ) {
                 Ok(service) => {
                     #[cfg(target_os = "linux")]
                     self.shared.install_linux_netns_handoff(Some(netns_handoff));
@@ -617,8 +644,7 @@ impl PreparedCorePlan {
             owned.report_source =
                 Arc::new(NativeRawCoreDispatcherReportSource(service.report_source()));
             self.shared.install_native_raw_observer(service.observer(), vless);
-            self.shared
-                .register_accept_stop_hook(service.stop_accepting_handle());
+            self.shared.listeners.register(service.accept_stop_signal());
             self.local_addrs = service.local_addrs().to_vec().into_boxed_slice();
             owned.native_raw_socks = Some(service);
         }
@@ -631,6 +657,30 @@ impl PreparedCorePlan {
         }
         self.finalize_native_bind_inventory(&owned);
         self.publish_started_instance(owned, spawner, watchdog)
+    }
+
+    #[cfg(all(feature = "tun-tcp", any(windows, unix)))]
+    fn adopt_tun_services(
+        &self,
+        owned: &mut CoreOwned,
+        meta: crate::tun_runtime_bridge::RuntimeTunHostMeta,
+        log: Arc<crate::LogRuntime>,
+    ) {
+        owned.log_runtime = Some(Arc::clone(&log));
+        self.shared.install_log_runtime(Some(log));
+        self.shared.install_fake_ip_registry(meta.fake_ip);
+        self.shared.install_reverse_handoff(meta.reverse_handoff);
+        #[cfg(target_os = "linux")]
+        self.shared.install_linux_netns_handoff(meta.netns_handoff);
+        self.shared.install_api_bridge(Some(meta.api_bridge));
+        self.shared.install_api_handoff(meta.api_handoff.get().cloned());
+        self.shared.install_rule_updates(meta.updates);
+        owned.state_store = meta.route_mode.attached_store();
+        self.shared.install_state_store(owned.state_store.clone());
+        self.shared.install_outbound_groups(meta.groups);
+        self.shared.install_ntp_clock(Some(meta.live_reload.ntp_clock()));
+        self.shared.set_live_reload(meta.live_reload);
+        self.shared.install_route_mode(Some(meta.route_mode));
     }
 
     #[cfg(all(windows, feature = "tun-tcp"))]
@@ -699,13 +749,7 @@ impl PreparedCorePlan {
         self.api_addrs = started.bound_api_addrs;
         self.finalize_tun_bind_inventory();
         self.shared.set_api_addrs(&self.api_addrs);
-        self.shared
-            .install_api_bridge(Some(started.host_meta.api_bridge));
-        owned.state_store = started.host_meta.route_mode.attached_store();
-        self.shared.install_state_store(owned.state_store.clone());
-        self.shared
-            .install_route_mode(Some(started.host_meta.route_mode));
-        owned.log_runtime = Some(started.log_runtime);
+        self.adopt_tun_services(&mut owned, started.host_meta, started.log_runtime);
         owned.windows_tun = Some(Box::new(started.owner));
         if let Err(failure) = self.start_system_proxy(&mut owned) {
             return Err(fail_start(&self.shared, &mut owned, failure));
@@ -725,8 +769,7 @@ impl PreparedCorePlan {
                 O,
                 Box<[SocketAddr]>,
                 Box<[SocketAddr]>,
-                Arc<crate::api_runtime::ApiControlBridge>,
-                Arc<crate::RouteModeController>,
+                crate::tun_runtime_bridge::RuntimeTunHostMeta,
                 Arc<crate::LogRuntime>,
             ),
             CoreStartFailure,
@@ -772,7 +815,7 @@ impl PreparedCorePlan {
                 }
             }
         }
-        let (tun_owner, bound_listener_addrs, bound_api_addrs, api_bridge, route_mode, log_runtime) =
+        let (tun_owner, bound_listener_addrs, bound_api_addrs, meta, log_runtime) =
             match start_fn(&self.shared.cancellation) {
                 Ok(started) => started,
                 Err(failure) => return Err(fail_start(&self.shared, &mut owned, failure)),
@@ -781,11 +824,7 @@ impl PreparedCorePlan {
         self.api_addrs = bound_api_addrs;
         self.finalize_tun_bind_inventory();
         self.shared.set_api_addrs(&self.api_addrs);
-        self.shared.install_api_bridge(Some(api_bridge));
-        owned.state_store = route_mode.attached_store();
-        self.shared.install_state_store(owned.state_store.clone());
-        self.shared.install_route_mode(Some(route_mode));
-        owned.log_runtime = Some(log_runtime);
+        self.adopt_tun_services(&mut owned, meta, log_runtime);
         install_owner(&mut owned, tun_owner);
         if let Err(failure) = self.start_system_proxy(&mut owned) {
             return Err(fail_start(&self.shared, &mut owned, failure));
@@ -821,8 +860,7 @@ impl PreparedCorePlan {
                     s.owner,
                     s.bound_listener_addrs,
                     s.bound_api_addrs,
-                    s.host_meta.api_bridge,
-                    s.host_meta.route_mode,
+                    s.host_meta,
                     s.log_runtime,
                 ))
             },
@@ -858,8 +896,7 @@ impl PreparedCorePlan {
                     s.owner,
                     s.bound_listener_addrs,
                     s.bound_api_addrs,
-                    s.host_meta.api_bridge,
-                    s.host_meta.route_mode,
+                    s.host_meta,
                     s.log_runtime,
                 ))
             },
@@ -895,8 +932,7 @@ impl PreparedCorePlan {
                     s.owner,
                     s.bound_listener_addrs,
                     s.bound_api_addrs,
-                    s.host_meta.api_bridge,
-                    s.host_meta.route_mode,
+                    s.host_meta,
                     s.log_runtime,
                 ))
             },
@@ -932,8 +968,7 @@ impl PreparedCorePlan {
                     s.owner,
                     s.bound_listener_addrs,
                     s.bound_api_addrs,
-                    s.host_meta.api_bridge,
-                    s.host_meta.route_mode,
+                    s.host_meta,
                     s.log_runtime,
                 ))
             },

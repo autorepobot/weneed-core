@@ -1,18 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Narrow runtime seams connecting `weneed-protocols` to orchestrator services
-//! remaining in `weneed-runtime` (`outbound_mux_pool`, `proxy_outbound`,
-//! `happy_eyeballs`, `unix_outbound`, `transparent_inbound`).
+//! Runtime services supplied to protocol sessions, including physical dialing,
+//! multiplexing and point-to-point connections.
 
 use std::any::Any;
-use std::future::Future;
 use std::io;
 #[cfg(feature = "experimental-vless-raw-async")]
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-#[cfg(feature = "experimental-vless-raw-async")]
-use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "experimental-vless-raw-async")]
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -34,11 +30,11 @@ use weneed_routing_core::InboundIdentity;
 use weneed_vision_core::RawBypassCapability;
 
 #[cfg(feature = "experimental-vless-raw-async")]
-use crate::connection_budget::{ConnectionPermit, CoreResourceBudgets, StreamBudget};
+use weneed_platform_net::connection_budget::{ConnectionPermit, CoreResourceBudgets, StreamBudget};
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::stats_hooks::DynStatsCollector;
 #[cfg(feature = "experimental-vless-raw-async")]
-use crate::vision_transforms::{
+use weneed_stream_transport::vision_transforms::{
     VisionDownlink, VisionUplink, vision_direction_transforms_with_capability,
     vision_direction_transforms_with_options,
 };
@@ -60,8 +56,8 @@ use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, RawUploadReady}
 use crate::vless_raw_io::VlessRawUploadEnd;
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::vless_raw_state::{RawRegistry, VlessRawFailure};
-#[cfg(feature = "tun-tcp")]
-use crate::udp_hooks::TunUdpDispatcher;
+#[cfg(feature = "udp-relay")]
+use crate::udp_hooks::UdpDispatcher;
 
 #[cfg(feature = "experimental-vless-raw-async")]
 const MAX_MUX_TCP_CHUNK: usize = 32 * 1024;
@@ -75,7 +71,7 @@ pub trait BoxedAsyncIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> BoxedAsyncIo for T {}
 
 /// `Sync` variant of [`BoxedAsyncIo`] for outer carrier streams passed into `&self` H1/H2 servers.
-pub trait BoxedSyncAsyncIo: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static {}
+pub trait BoxedSyncAsyncIo: BoxedAsyncIo + Sync {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> BoxedSyncAsyncIo for T {}
 
 /// Object-safe async reader for `RawUploadReady::External` outbounds.
@@ -186,41 +182,9 @@ pub trait ExternalUploadReady: Send + 'static {
 }
 
 // =========================================================================
-// 2. Shared Mux Utility Wrappers (`MuxRegistryGuard`, `NullMuxObserver`,
+// 2. Shared Mux Utility Wrappers (`NullMuxObserver`,
 //    `NonSpinningMuxIo`, `VisionMuxCarrierIo`, `InboundMuxDispatchContext`)
 // =========================================================================
-
-#[cfg(feature = "experimental-vless-raw-async")]
-static NEXT_MUX_REGISTRY_ID: AtomicUsize = AtomicUsize::new(1);
-
-#[cfg(feature = "experimental-vless-raw-async")]
-pub struct MuxRegistryGuard {
-    registry: Arc<RawRegistry>,
-    pub id: usize,
-}
-
-#[cfg(feature = "experimental-vless-raw-async")]
-impl MuxRegistryGuard {
-    #[must_use]
-    pub fn register(registry: &Arc<RawRegistry>) -> Self {
-        const MUX_REGISTRY_BIT: usize = 1usize << (usize::BITS - 2);
-        const SEQ_MASK: usize = !(3usize << (usize::BITS - 2));
-        let seq = NEXT_MUX_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
-        let id = MUX_REGISTRY_BIT | (seq & SEQ_MASK);
-        registry.insert(id);
-        Self {
-            registry: Arc::clone(registry),
-            id,
-        }
-    }
-}
-
-#[cfg(feature = "experimental-vless-raw-async")]
-impl Drop for MuxRegistryGuard {
-    fn drop(&mut self) {
-        self.registry.remove(self.id);
-    }
-}
 
 #[cfg(feature = "experimental-vless-raw-async")]
 pub struct NullMuxObserver;
@@ -293,16 +257,16 @@ type VisionReadState = (
     VisionUplink,
     Vec<u8>,
     bool,
-    Option<crate::reality_direct::RealityDirectControl>,
-    Option<crate::encryption_direct::EncryptionDirectControl>,
+    Option<weneed_stream_transport::reality_direct::RealityDirectControl>,
+    Option<weneed_stream_transport::encryption_direct::EncryptionDirectControl>,
 );
 
 #[cfg(feature = "experimental-vless-raw-async")]
 type VisionWriteState = (
     DynVisionWriter,
     VisionDownlink,
-    Option<crate::reality_direct::RealityDirectControl>,
-    Option<crate::encryption_direct::EncryptionDirectControl>,
+    Option<weneed_stream_transport::reality_direct::RealityDirectControl>,
+    Option<weneed_stream_transport::encryption_direct::EncryptionDirectControl>,
 );
 
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -357,7 +321,7 @@ impl VisionMuxCarrierIo {
         prefix: Vec<u8>,
         sync_marker: [u8; 16],
         padding: weneed_vision_core::PaddingParameters,
-        reality_direct: Option<crate::reality_direct::RealityDirectControl>,
+        reality_direct: Option<weneed_stream_transport::reality_direct::RealityDirectControl>,
     ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -439,8 +403,8 @@ impl VisionMuxCarrierIo {
         prefix: Vec<u8>,
         user_id: [u8; 16],
         padding: weneed_vision_core::PaddingParameters,
-        reality_direct: Option<crate::reality_direct::RealityDirectControl>,
-        encryption_direct: Option<crate::encryption_direct::EncryptionDirectControl>,
+        reality_direct: Option<weneed_stream_transport::reality_direct::RealityDirectControl>,
+        encryption_direct: Option<weneed_stream_transport::encryption_direct::EncryptionDirectControl>,
     ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -809,23 +773,18 @@ pub trait OutboundMuxPoolHandle: Send + Sync + 'static {
     ) -> NativeFuture<'a, Result<RawUploadReady, VlessRawFailure>>;
 }
 
-/// Type-erased handle to `weneed-runtime::outbound_mux_pool::XudpMigrationTable`.
+/// Borrowed XUDP session access. Only the native host owns shutdown.
 pub trait XudpMigrationTableHandle: Send + Sync + 'static {
     fn as_any(&self) -> &(dyn Any + Send + Sync);
-    fn shutdown_boxed<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
 
-/// Fallback empty XUDP migration table when runtime mux hooks are not registered.
+/// Empty handle for hosts without a migration registry.
 #[derive(Default)]
 pub struct NoopXudpMigrationTable;
 
 impl XudpMigrationTableHandle for NoopXudpMigrationTable {
     fn as_any(&self) -> &(dyn Any + Send + Sync) {
         self
-    }
-
-    fn shutdown_boxed<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(async {})
     }
 }
 
@@ -852,8 +811,8 @@ pub struct InboundMuxDispatchContext {
     pub account_user_id: [u8; 16],
     pub dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
     pub registry: Arc<RawRegistry>,
-    #[cfg(feature = "tun-tcp")]
-    pub udp_dispatcher: Option<Arc<dyn TunUdpDispatcher>>,
+    #[cfg(feature = "udp-relay")]
+    pub udp_dispatcher: Option<Arc<dyn UdpDispatcher>>,
     pub stats: DynStatsCollector,
     pub outbound_tags: Arc<[Box<str>]>,
     pub streams: StreamBudget,
@@ -861,7 +820,7 @@ pub struct InboundMuxDispatchContext {
     pub max_streams_per_connection: u32,
     pub xudp_global: Arc<dyn XudpMigrationTableHandle>,
     pub resource_budgets: Option<Arc<CoreResourceBudgets>>,
-    pub endpoint_context: Option<crate::proxy_protocol::InboundEndpointContext>,
+    pub endpoint_context: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     pub brutal: Option<weneed_config_adapter::NativeBrutalPlan>,
     pub parent_policy: Option<Arc<crate::AdmittedPolicySession>>,
 }
@@ -1079,7 +1038,7 @@ pub fn runtime_dial_hooks() -> Option<&'static Arc<dyn RuntimeDialHooks>> {
 }
 
 // =========================================================================
-// 5. Transparent Inbound Dispatch Seam (`sni_router` -> `transparent_inbound`)
+// 5. Transparent Inbound Dispatch
 // =========================================================================
 
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -1101,7 +1060,7 @@ pub trait TransparentInboundTarget: Send + Sync + 'static {
         streams: &'a StreamBudget,
     ) -> NativeFuture<'a, AsyncRawSocksSessionReport>;
 
-    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun-tcp"))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "udp-relay"))]
     #[allow(
         clippy::too_many_arguments,
         reason = "Linux/Android TPROXY UDP seam passes listener socket, ACL, dispatchers, policy, stats, budgets, and cancellation tokens"
@@ -1110,14 +1069,15 @@ pub trait TransparentInboundTarget: Send + Sync + 'static {
         self: Arc<Self>,
         _std_socket: std::net::UdpSocket,
         _access_control: Option<Arc<weneed_config_adapter::InboundAccessControl>>,
-        _udp_dispatcher: Arc<dyn crate::udp_hooks::TunUdpDispatcher>,
+        _udp_dispatcher: Arc<dyn crate::udp_hooks::UdpDispatcher>,
         _policy_enforcer: Arc<crate::connection_policy::PolicyEnforcer>,
         _stats: crate::stats_hooks::DynStatsCollector,
         _outbound_tags: Arc<[Box<str>]>,
         _establishment_timeout: Duration,
         _shutdown_timeout: Duration,
-        _resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
-        _parent: CancellationToken,
+        _resource_budgets: Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>,
+        _registry: Arc<RawRegistry>,
+        _accept_stop: CancellationToken,
         _stop: CancellationToken,
     ) -> NativeFuture<'static, ()> {
         Box::pin(async {})

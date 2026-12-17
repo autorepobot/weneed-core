@@ -172,7 +172,7 @@ impl RetiredSessionTombstones {
 
     #[must_use]
     pub fn session_id_digest(session_id: &str) -> [u8; 32] {
-        crate::hooks::sha256_bytes(session_id.as_bytes())
+        weneed_stream_transport::hooks::sha256_bytes(session_id.as_bytes())
     }
 
     /// Inserts a retired `sessionId` digest with bounded FIFO eviction (pruning expired items first).

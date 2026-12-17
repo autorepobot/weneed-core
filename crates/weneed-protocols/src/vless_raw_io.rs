@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! One raw socket/TLS owner, borrowed directional IO, and bounded metadata.
+mod termination;
+use termination::Upload;
+
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
@@ -16,15 +19,15 @@ use weneed_vless_session::SessionError;
 use weneed_vless_wire::WireError;
 
 use crate::EncryptedVlessStream;
-use crate::connection_budget::ConnectionPermit;
-use crate::encryption_direct::EncryptionDirectControl;
+use weneed_platform_net::connection_budget::ConnectionPermit;
+use weneed_stream_transport::encryption_direct::EncryptionDirectControl;
 use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite, NativeStreamingWrite};
-use crate::network_causal::{NetworkOwnerKind, NetworkTransportOperation};
+use weneed_platform_net::network_causal::{NetworkOwnerKind, NetworkTransportOperation};
 use crate::raw_tls_async::RawTlsAsyncStream;
-use crate::reality_async::EstablishedRealityAsyncStream;
-use crate::reality_direct::RealityDirectControl;
-use crate::vision_stream::{VisionClientReadHalf, VisionClientWriteHalf};
-use crate::vless::VlessRuntimeError;
+use weneed_stream_transport::reality_async::EstablishedRealityAsyncStream;
+use weneed_stream_transport::reality_direct::RealityDirectControl;
+use weneed_stream_transport::vision_stream::{VisionClientReadHalf, VisionClientWriteHalf};
+use weneed_stream_transport::vless::VlessRuntimeError;
 use crate::vless_raw_body::{BODY_FILL_BYTES, BodyFacadeRead, BodyFacadeWrite};
 use crate::vless_raw_codec::Response;
 use crate::vless_raw_state::{
@@ -38,7 +41,7 @@ use weneed_vision_core::TlsClassification;
 pub(crate) struct XhttpSessionMetadata {
     pub(crate) mode: weneed_xhttp::xhttp_client_request::XhttpClientMode,
     id: Option<Arc<str>>,
-    packet_flights: Option<Arc<crate::xhttp_packet_pipeline::PacketFlights>>,
+    packet_flights: Option<Arc<weneed_xhttp::xhttp_packet_pipeline::PacketFlights>>,
 }
 
 #[cfg(feature = "transport-xhttp")]
@@ -46,7 +49,7 @@ impl XhttpSessionMetadata {
     pub(crate) fn new(
         mode: weneed_xhttp::xhttp_client_request::XhttpClientMode,
         id: &str,
-        packet_flights: Option<Arc<crate::xhttp_packet_pipeline::PacketFlights>>,
+        packet_flights: Option<Arc<weneed_xhttp::xhttp_packet_pipeline::PacketFlights>>,
     ) -> Self {
         Self { mode, id: (!id.is_empty()).then(|| Arc::from(id)), packet_flights }
     }
@@ -55,13 +58,13 @@ impl XhttpSessionMetadata {
 pub enum RawIo {
     Network(NetworkRawIo),
     Plain(TcpStream),
-    AntiDpiPlain(Box<crate::anti_dpi::AntiDpiTcpStream>),
-    AntiDpiTls(Box<RawTlsAsyncStream<crate::anti_dpi::AntiDpiTcpStream>>),
+    AntiDpiPlain(Box<weneed_platform_net::anti_dpi::AntiDpiTcpStream>),
+    AntiDpiTls(Box<RawTlsAsyncStream<weneed_platform_net::anti_dpi::AntiDpiTcpStream>>),
     AntiDpiReality(
         Box<
             EstablishedRealityAsyncStream<
                 weneed_transport_core::PhysicalRealityClientConnection,
-                crate::anti_dpi::AntiDpiTcpStream,
+                weneed_platform_net::anti_dpi::AntiDpiTcpStream,
             >,
         >,
     ),
@@ -90,7 +93,7 @@ pub enum RawIo {
     ),
     Reality(Box<EstablishedRealityAsyncStream>),
     Tls(Box<RawTlsAsyncStream>),
-    Prefixed(Box<crate::prefixed_io::PrefixedIo<RawIo>>),
+    Prefixed(Box<weneed_platform_net::prefixed_io::PrefixedIo<RawIo>>),
     Shadowsocks(Box<crate::trojan_shadowsocks::ShadowsocksAeadStream<RawIo>>),
     #[cfg(feature = "transport-mkcp")]
     Mkcp(crate::mkcp::Stream),
@@ -208,10 +211,10 @@ impl NetworkRawIo {
 impl RawIo {
     pub fn plain_or_anti_dpi(
         socket: TcpStream,
-        anti_dpi: Option<crate::anti_dpi::AntiDpiTcpConfig>,
+        anti_dpi: Option<weneed_platform_net::anti_dpi::AntiDpiTcpConfig>,
     ) -> Self {
         match anti_dpi {
-            Some(cfg) => Self::AntiDpiPlain(Box::new(crate::anti_dpi::AntiDpiTcpStream::new(
+            Some(cfg) => Self::AntiDpiPlain(Box::new(weneed_platform_net::anti_dpi::AntiDpiTcpStream::new(
                 socket, cfg,
             ))),
             None => Self::Plain(socket),
@@ -221,7 +224,7 @@ impl RawIo {
     #[must_use]
     pub fn from_platform_tcp(
         socket: weneed_platform_net::PlatformTcpStream,
-        anti_dpi: Option<crate::anti_dpi::AntiDpiTcpConfig>,
+        anti_dpi: Option<weneed_platform_net::anti_dpi::AntiDpiTcpConfig>,
     ) -> Self {
         match socket {
             weneed_platform_net::PlatformTcpStream::Connected(tcp) => {
@@ -255,6 +258,35 @@ impl RawIo {
         }
     }
 
+    /// Pass an application channel binding to the authenticated TLS carrier.
+    ///
+    /// # Errors
+    /// Rejects non-TLS carriers and unavailable handshake material.
+    pub fn export_tls_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: &[u8],
+    ) -> io::Result<()> {
+        match self {
+            Self::Tls(tls) => tls.inner_ref().export_keying_material(output, label, context),
+            Self::AntiDpiTls(tls) => tls.inner_ref().export_keying_material(output, label, context),
+            Self::TfoTls(tls) => tls.inner_ref().export_keying_material(output, label, context),
+            #[cfg(unix)]
+            Self::UnixTls(tls) => tls.inner_ref().export_keying_material(output, label, context),
+            #[cfg(feature = "transport-mkcp")]
+            Self::MkcpTls { stream, .. } => {
+                stream.inner_ref().export_keying_material(output, label, context)
+            }
+            Self::Prefixed(stream) => stream.io.export_tls_material(output, label, context),
+            Self::Network(network) => network.inner.export_tls_material(output, label, context),
+            _ => {
+                zeroize::Zeroize::zeroize(output);
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+    }
+
     pub fn tls_stream(&self) -> Option<&RawTlsAsyncStream> {
         match self {
             Self::Tls(stream) => Some(stream),
@@ -269,21 +301,21 @@ impl RawIo {
         match self {
             Self::Tls(stream) => stream
                 .peer_certificates()
-                .and_then(crate::raw_tls_config::min_cert_chain_not_after_unix_secs),
+                .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs),
             Self::AntiDpiTls(stream) => stream
                 .peer_certificates()
-                .and_then(crate::raw_tls_config::min_cert_chain_not_after_unix_secs),
+                .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs),
             Self::TfoTls(stream) => stream
                 .peer_certificates()
-                .and_then(crate::raw_tls_config::min_cert_chain_not_after_unix_secs),
+                .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs),
             #[cfg(unix)]
             Self::UnixTls(stream) => stream
                 .peer_certificates()
-                .and_then(crate::raw_tls_config::min_cert_chain_not_after_unix_secs),
+                .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs),
             #[cfg(feature = "transport-mkcp")]
             Self::MkcpTls { stream, .. } => stream
                 .peer_certificates()
-                .and_then(crate::raw_tls_config::min_cert_chain_not_after_unix_secs),
+                .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs),
             Self::Prefixed(stream) => stream.io.tls_server_cert_not_after_unix_secs(),
             Self::Shadowsocks(stream) => stream.get_ref().tls_server_cert_not_after_unix_secs(),
             Self::Network(network) => network.inner.tls_server_cert_not_after_unix_secs(),
@@ -294,7 +326,7 @@ impl RawIo {
     #[must_use]
     pub fn tls_session_guard(
         &self,
-    ) -> Option<&crate::raw_tls_config::ClientTlsSessionGuard> {
+    ) -> Option<&weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard> {
         match self {
             Self::Tls(stream) => stream.tls_session_guard(),
             Self::AntiDpiTls(stream) => stream.tls_session_guard(),
@@ -313,12 +345,12 @@ impl RawIo {
     #[must_use]
     pub fn effective_tls_session_guard(
         &self,
-    ) -> Option<crate::raw_tls_config::ClientTlsSessionGuard> {
+    ) -> Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard> {
         if let Some(guard) = self.tls_session_guard() {
             return Some(guard.clone());
         }
         self.tls_server_cert_not_after_unix_secs().map(|na| {
-            crate::raw_tls_config::ClientTlsSessionGuard {
+            weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard {
                 tls_auth_gen: None,
                 client_cert_gen: None,
                 cert_not_after_unix_secs: Some(na),
@@ -392,6 +424,16 @@ impl RawIo {
             #[cfg(feature = "transport-grpc")]
             Self::Grpc(stream) => stream.network_lease(),
             _ => None,
+        }
+    }
+
+    #[cfg(feature = "transport-mkcp")]
+    fn arm_mkcp_tls_retirement(&mut self) {
+        match self {
+            Self::MkcpTls { stream, .. } => stream.close_after_both_terminals(),
+            Self::Prefixed(prefix) => prefix.io.arm_mkcp_tls_retirement(),
+            Self::Network(network) => network.inner.arm_mkcp_tls_retirement(),
+            _ => {}
         }
     }
 
@@ -501,7 +543,7 @@ impl RawIo {
                 .inner_ref()
                 .inner_ref()
                 .inner_io()
-                .map(crate::anti_dpi::AntiDpiTcpStream::as_tcp_stream),
+                .map(weneed_platform_net::anti_dpi::AntiDpiTcpStream::as_tcp_stream),
             Self::Reality(stream) => Some(stream.inner_ref()),
             Self::AntiDpiReality(stream) => Some(stream.inner_ref().as_tcp_stream()),
             Self::TfoPlain(stream) => stream.as_tcp_stream(),
@@ -534,9 +576,9 @@ impl RawIo {
         }
     }
 
-    pub fn brutal_tcp_handle(&self) -> Option<crate::sing_mux::BrutalTcpHandle> {
+    pub fn brutal_tcp_handle(&self) -> Option<weneed_stream_transport::sing_mux::BrutalTcpHandle> {
         self.tcp_stream_ref()
-            .and_then(crate::sing_mux::BrutalTcpHandle::from_tokio_tcp)
+            .and_then(weneed_stream_transport::sing_mux::BrutalTcpHandle::from_tokio_tcp)
     }
 
     fn take_reality_direct_control(&mut self) -> io::Result<Option<RealityDirectControl>> {
@@ -852,7 +894,7 @@ pub struct OwnedRawIo {
     establishment: Option<EstablishmentAdmission>,
     #[cfg(feature = "transport-httpupgrade")]
     pub http_upgrade_prefix: bytes::Bytes,
-    brutal_tcp: Option<crate::sing_mux::BrutalTcpHandle>,
+    brutal_tcp: Option<weneed_stream_transport::sing_mux::BrutalTcpHandle>,
     _lease: LiveGuard,
 }
 
@@ -958,12 +1000,12 @@ impl OwnedRawIo {
 
     pub fn capture_brutal_tcp(
         &mut self,
-        handle: Option<crate::sing_mux::BrutalTcpHandle>,
+        handle: Option<weneed_stream_transport::sing_mux::BrutalTcpHandle>,
     ) {
         self.brutal_tcp = handle;
     }
 
-    pub fn take_brutal_tcp(&mut self) -> Option<crate::sing_mux::BrutalTcpHandle> {
+    pub fn take_brutal_tcp(&mut self) -> Option<weneed_stream_transport::sing_mux::BrutalTcpHandle> {
         self.brutal_tcp.take()
     }
 
@@ -1106,7 +1148,7 @@ impl AsyncRead for OwnedRawIo {
         };
         let read = || {
             #[cfg(feature = "transport-httpupgrade")]
-            if crate::prefixed_io::read_prefix(&mut this.http_upgrade_prefix, buf) {
+            if weneed_platform_net::prefixed_io::read_prefix(&mut this.http_upgrade_prefix, buf) {
                 return Poll::Ready(Ok(()));
             }
             Pin::new(inner).poll_read(cx, buf)
@@ -1409,8 +1451,7 @@ pub struct RawWriter {
     io: Option<WriteHalf<OwnedRawIo>>,
     facts: Arc<RawSessionFacts>,
     counters: Arc<RawCounters>,
-    shutdown_deadline: Option<Instant>,
-    finished_upload: Option<VlessRawUploadEnd>,
+    upload: Upload,
     security: VlessRawSecurity,
     body: RawBodyWriter,
     pending_trojan_header: Option<Vec<u8>>,
@@ -1432,7 +1473,7 @@ pub struct RawWriter {
 #[cfg(feature = "transport-xhttp")]
 struct PacketWriteGuard {
     facts: Arc<RawSessionFacts>,
-    flights: Arc<crate::xhttp_packet_pipeline::PacketFlights>,
+    flights: Arc<weneed_xhttp::xhttp_packet_pipeline::PacketFlights>,
     before: u64,
     plaintext: usize,
     complete: bool,
@@ -1506,7 +1547,9 @@ pub enum VlessRawUploadEnd {
     TlsCloseNotifyFlushed {
         at: Instant,
     },
-    /// WS Close ends the whole message connection; no independent upload EOF.
+    /// The framed request is complete. The reverse direction may still carry bytes.
+    RequestTerminalFlushed { at: Instant },
+    /// The WebSocket closing handshake has completed in both directions.
     WebSocketConnectionClosed {
         at: Instant,
     },
@@ -1649,10 +1692,19 @@ pub fn split_vmess_with_security(
     counters: Arc<RawCounters>,
     security: VlessRawSecurity,
 ) -> (RawReader, RawWriter) {
+    let reader = crate::vmess_raw_io::VmessRawReader::new(response);
+    #[cfg(feature = "transport-ws")]
+    let reader = {
+        let mut reader = reader;
+        if upload.has_terminal_frame() {
+            reader.frame_order = io.ws_retirement().map(|owner| owner.deadlines());
+        }
+        reader
+    };
     split_body(
         io,
         RawResponseOwner::Vmess,
-        RawBodyReader::Vmess(Box::new(crate::vmess_raw_io::VmessRawReader::new(response))),
+        RawBodyReader::Vmess(Box::new(reader)),
         RawBodyWriter::Vmess(Box::new(crate::vmess_raw_io::VmessRawWriter::new(upload))),
         None,
         facts,
@@ -1731,6 +1783,12 @@ pub fn split_body(
         facts.install_network_cancellation_probe(lease.cancellation_probe());
     }
     #[cfg(feature = "transport-mkcp")]
+    if matches!(&body_write, RawBodyWriter::Vmess(codec) if codec.has_terminal_frame())
+        && let Some(transport) = &mut io.inner
+    {
+        transport.arm_mkcp_tls_retirement();
+    }
+    #[cfg(feature = "transport-mkcp")]
     let mkcp_peer_close = io.inner.as_ref().and_then(RawIo::mkcp_peer_close);
     let (reader, writer) = tokio::io::split(io);
     facts.update(|s| s.carrier_write_observed = true);
@@ -1758,8 +1816,7 @@ pub fn split_body(
             }),
             facts,
             counters,
-            shutdown_deadline: None,
-            finished_upload: None,
+            upload: Upload::Open,
             security,
             body: body_write,
             pending_trojan_header: None,
@@ -2057,6 +2114,7 @@ impl NativeSocksRead for RawReader {
             if n == 0
                 && !self.grpc
                 && !self.whole_connection_close
+                && !matches!(&self.body, RawBodyReader::Vmess(codec) if codec.received_terminal())
                 && s.security == Some(VlessRawSecurity::Tls)
                 && s.negotiated_alpn_escaped.as_deref() != Some("h3")
                 && !self
@@ -2074,25 +2132,6 @@ impl RawWriter {
     #[must_use]
     pub fn facts(&self) -> &RawSessionFacts {
         &self.facts
-    }
-
-    fn finish_body(&mut self) -> io::Result<()> {
-        let RawBodyWriter::Vmess(codec) = &mut self.body else {
-            return Ok(());
-        };
-        // A peer Close ends both WebSocket directions. Do not generate a new
-        // empty frame on that carrier. Already encoded bytes must still drain
-        // or fail, and flush, shutdown and retirement retain their own checks.
-        #[cfg(feature = "transport-ws")]
-        if codec.front().is_empty()
-            && self
-                .ws_retirement
-                .as_ref()
-                .is_some_and(crate::ws_transport::WsMaintenance::peer_close_received)
-        {
-            return Ok(());
-        }
-        codec.finish()
     }
 
     /// Drains every committed facade byte to the socket. Zero-copy front
@@ -2370,7 +2409,7 @@ impl RawWriter {
     async fn write_packet_payload(
         &mut self,
         input: &[u8],
-        flights: Arc<crate::xhttp_packet_pipeline::PacketFlights>,
+        flights: Arc<weneed_xhttp::xhttp_packet_pipeline::PacketFlights>,
     ) -> io::Result<usize> {
         let mut progress = PacketWriteGuard {
             facts: Arc::clone(&self.facts),
@@ -2395,47 +2434,6 @@ impl RawWriter {
         progress.complete = true;
         result
     }
-
-    fn end_observation(&self, at: Instant) -> VlessRawUploadEnd {
-        #[cfg(feature = "transport-xhttp")]
-        if let Some(session) = &self.xhttp {
-            return match session.mode {
-                weneed_xhttp::xhttp_client_request::XhttpClientMode::PacketUp => VlessRawUploadEnd::XhttpPacketUploadsDrained { at },
-                _ => VlessRawUploadEnd::XhttpRequestBodyFinished { at },
-            };
-        }
-        #[cfg(feature = "transport-mkcp")]
-        if self.mkcp_peer_close.is_some() {
-            return VlessRawUploadEnd::MkcpUploadClosed { at };
-        }
-        if self.grpc {
-            return match self.facts.snapshot().grpc_request_end {
-                Some(crate::GrpcRequestEnd::LocalEndSubmitted { at }) => {
-                    VlessRawUploadEnd::GrpcRequestEndStream { at }
-                }
-                Some(crate::GrpcRequestEnd::PeerStoppedAfterCompleteResponse { at }) => {
-                    VlessRawUploadEnd::GrpcPeerStopped { at }
-                }
-                None => unreachable!("gRPC shutdown success requires a typed request terminal"),
-            };
-        }
-        if self.whole_connection_close {
-            return VlessRawUploadEnd::WebSocketConnectionClosed { at };
-        }
-        if self
-            .direct
-            .as_ref()
-            .is_some_and(RealityDirectControl::write_requested)
-        {
-            return VlessRawUploadEnd::TcpWriteShutdown { at };
-        }
-        match self.security {
-            VlessRawSecurity::Plain => VlessRawUploadEnd::TcpWriteShutdown { at },
-            VlessRawSecurity::Reality | VlessRawSecurity::Tls => {
-                VlessRawUploadEnd::TlsCloseNotifyFlushed { at }
-            }
-        }
-    }
 }
 impl NativeSocksWrite for RawWriter {
     #[cfg(feature = "transport-mkcp")]
@@ -2452,7 +2450,7 @@ impl NativeSocksWrite for RawWriter {
     }
     async fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         if self.pending_trojan_header.is_some() {
-            if self.shutdown_deadline.is_some() {
+            if !self.upload.open() {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             return self.write_trojan_pending(input).await;
@@ -2463,7 +2461,7 @@ impl NativeSocksWrite for RawWriter {
         if self.facts.cancellation.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        if self.shutdown_deadline.is_some() {
+        if !self.upload.open() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         if self.io.is_none() {
@@ -2507,155 +2505,35 @@ impl NativeSocksWrite for RawWriter {
         .then_some(Duration::from_millis(100))
     }
     #[cfg_attr(
-        not(feature = "transport-ws"),
+        not(any(feature = "transport-ws", feature = "transport-mkcp")),
         allow(
             clippy::unused_async_trait_impl,
-            reason = "awaits WebSocket retirement when transport-ws feature is enabled"
+            reason = "only session-wide carriers need asynchronous retirement"
         )
     )]
     async fn close_session(&mut self) -> io::Result<()> {
-        #[cfg(feature = "transport-ws")]
-        if let Some(retirement) = &mut self.ws_retirement {
-            // Keep the OwnedRawIo write half and its physical-I/O lease alive
-            // until the same WS owner has completed bounded retirement.
-            let snapshot = retirement.join_retirement().await.into_snapshot();
-            self.facts.update(|state| {
-                if self.security == VlessRawSecurity::Tls {
-                    // Only actual strict carrier observations establish TLS
-                    // peer closure; missing progress remains unobserved.
-                    if let Some(at) = snapshot.tls.and_then(|tls| tls.peer_close_notify_at) {
-                        state.tls_peer_close_notify_at = Some(at);
-                    }
-                }
-                // Failure/cancellation before protocol_closed is part of the
-                // record too. None fields never manufacture successful events.
-                state.ws_closure = Some(snapshot);
-            });
-        }
+        #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
+        let result = self.finish_carrier().await;
+        #[cfg(not(any(feature = "transport-ws", feature = "transport-mkcp")))]
+        let result = Ok(());
         drop(self.io.take());
-        Ok(())
+        result
     }
+    fn skip_graceful_close(&self) {
+        #[cfg(feature = "transport-ws")]
+        if self.ws_retirement.is_some() {
+            self.abort_session();
+        }
+        #[cfg(feature = "transport-mkcp")]
+        if self.mkcp_peer_close.is_some() {
+            self.abort_session();
+        }
+    }
+
     fn abort_session(&self) {
         self.facts.cancellation.cancel();
     }
 }
-impl NativeStreamingWrite for RawWriter {
-    type EndObservation = VlessRawUploadEnd;
-    fn whole_connection_close(&self) -> bool {
-        self.whole_connection_close
-    }
-    fn upload_drain_ends_session(&self) -> bool {
-        #[cfg(feature = "transport-xhttp")]
-        if let Some(session) = &self.xhttp {
-            return session.mode == weneed_xhttp::xhttp_client_request::XhttpClientMode::PacketUp;
-        }
-        false
-    }
-
-    fn response_end_stops_upload(&self) -> bool {
-        #[cfg(feature = "transport-mkcp")]
-        if self.mkcp_peer_close.is_some() {
-            return true;
-        }
-        self.whole_connection_close || self.grpc || self.upload_drain_ends_session()
-    }
-    #[cfg(feature = "transport-grpc")]
-    fn response_drain_budget(&self) -> Option<crate::grpc_response_drain::GrpcResponseDrainBudget> {
-        self.response_drain.clone()
-    }
-    #[cfg(feature = "transport-ws")]
-    fn whole_close_budget(&self) -> Option<crate::ws_transport::WsCloseBudget> {
-        self.ws_retirement
-            .as_ref()
-            .and_then(
-                crate::ws_transport::WsMaintenance::<
-                    crate::ws_transport::WsClientIo<RawIo>,
-                >::close_budget,
-            )
-    }
-    async fn finish_upload(&mut self) -> io::Result<VlessRawUploadEnd> {
-        if let Some(end) = self.finished_upload {
-            return Ok(end);
-        }
-        if let Some(at) = self.facts.snapshot().write_shutdown_at {
-            return Ok(self.end_observation(at));
-        }
-        if self.upload_drain_ends_session() && self.facts.cancellation.is_cancelled() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let deadline = *self
-            .shutdown_deadline
-            .get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
-        #[cfg(feature = "transport-ws")]
-        let deadline = if let Some(budget) = self.whole_close_budget() {
-            let deadline = deadline.min(budget.begin());
-            self.shutdown_deadline = Some(deadline);
-            deadline
-        } else {
-            deadline
-        };
-        if self.io.is_none() {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-        // Submit a still-pending Trojan header before the existing codec flush,
-        // socket flush and half-close, all inside the same five-second deadline.
-        let shutdown = async {
-            if self.pending_trojan_header.is_some() {
-                self.write_trojan_pending(&[]).await?;
-            }
-            self.finish_body()?;
-            self.flush_body().await?;
-            let io = self.io.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-            observed(io.flush(), &self.counters.writes).await?;
-            observed(io.shutdown(), &self.counters.shutdowns).await
-        };
-        let result =
-            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), shutdown).await;
-        match result {
-            Ok(Ok(())) => {
-                if self.grpc {
-                    let Some(end) = self.facts.snapshot().grpc_request_end else {
-                        let error =
-                            io::Error::other("gRPC shutdown did not publish its request terminal");
-                        self.facts.fail(VlessRawFailure::new(
-                            VlessRawPhase::Shutdown,
-                            VlessRawFailureKind::Internal,
-                        ));
-                        return Err(error);
-                    };
-                    let at = match end {
-                        crate::GrpcRequestEnd::LocalEndSubmitted { at } => {
-                            self.facts
-                                .update(|state| state.write_shutdown_at = Some(at));
-                            at
-                        }
-                        crate::GrpcRequestEnd::PeerStoppedAfterCompleteResponse { at } => at,
-                    };
-                    let observation = self.end_observation(at);
-                    self.finished_upload = Some(observation);
-                    return Ok(observation);
-                }
-                let at = Instant::now();
-                self.facts.update(|s| s.write_shutdown_at = Some(at));
-                let observation = self.end_observation(at);
-                self.finished_upload = Some(observation);
-                Ok(observation)
-            }
-            Ok(Err(error)) => {
-                io_failure(&self.facts, VlessRawPhase::Shutdown, &error);
-                Err(error)
-            }
-            Err(_) => {
-                self.facts.fail(VlessRawFailure::new(
-                    VlessRawPhase::Shutdown,
-                    VlessRawFailureKind::Deadline,
-                ));
-                Err(io::ErrorKind::TimedOut.into())
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "unit_tests/vless_raw_io_network_direction_tests.rs"]
 mod network_direction_tests;

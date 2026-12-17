@@ -16,7 +16,6 @@ enum NetworkState {
 }
 
 pub(super) struct SessionNetwork {
-    #[cfg(feature = "tun-tcp")]
     scope: Option<crate::ResolverScope>,
     state: Mutex<NetworkState>,
 }
@@ -24,14 +23,12 @@ pub(super) struct SessionNetwork {
 impl SessionNetwork {
     pub(super) fn new(network: Option<AnyTlsSessionNetwork>) -> Self {
         Self {
-            #[cfg(feature = "tun-tcp")]
             scope: network.as_ref().map(|active| active.lease.scope()),
             state: Mutex::new(network.map_or(NetworkState::Unscoped, NetworkState::Active)),
         }
     }
 
     // Snapshot callers hold session state. Never acquire the network lock here.
-    #[cfg(feature = "tun-tcp")]
     pub(super) const fn scope(&self) -> Option<crate::ResolverScope> {
         self.scope
     }

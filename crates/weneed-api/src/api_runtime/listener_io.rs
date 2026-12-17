@@ -5,7 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc as std_mpsc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, HOST,
@@ -30,7 +30,9 @@ use super::http_wire::{
     validate_loopback_host,
 };
 #[cfg(unix)]
-use super::{UnixAclAnchor, WsTicketStore};
+use super::WsTicketStore;
+#[cfg(unix)]
+use crate::listener_socket::UnixPathLease;
 use super::{
     API_REQUEST_TIMEOUT, ApiEndpointState, ApiPhysicalListener, ApiStartError, ConnSessionMeta,
     MAX_API_CONNS_PER_LISTENER,
@@ -55,6 +57,26 @@ impl Drop for ActiveApiSessionGuard {
     }
 }
 
+async fn await_activation(
+    ready: std_mpsc::SyncSender<Result<(), ApiStartError>>,
+    mut activation: tokio::sync::watch::Receiver<bool>,
+    stop: &CancellationToken,
+) {
+    if ready.send(Ok(())).is_err() {
+        stop.cancel();
+        return;
+    }
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => {}
+        active = activation.wait_for(|ready| *ready) => {
+            if active.is_err() {
+                stop.cancel();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines, reason = "unified TCP/Unix/Pipe Tokio accept loop")]
 pub(super) async fn run_listener_loop(
     phys: Arc<ApiPhysicalListener>,
@@ -63,24 +85,9 @@ pub(super) async fn run_listener_loop(
     accept_stop: CancellationToken,
     session_stop: CancellationToken,
     ready_tx: std_mpsc::SyncSender<Result<(), ApiStartError>>,
+    activation: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut sessions = JoinSet::new();
-    let mut ruleset_tick = tokio::time::interval(Duration::from_millis(500));
-    ruleset_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    let refresh_rulesets = |phys: &ApiPhysicalListener| {
-        let handles = phys.current_state().bridge.handles();
-        if handles.rule_sets.is_empty() {
-            return;
-        }
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        for rs in &handles.rule_sets {
-            let _ = rs.refresh_updated_unix_secs(now_secs);
-        }
-    };
-
     match &endpoint_plan.endpoint {
         NativeApiListenEndpoint::Tcp { .. } => {
             let Some((std_listener, _)) = std_tcp else {
@@ -91,14 +98,11 @@ pub(super) async fn run_listener_loop(
                 let _ = ready_tx.send(Err(ApiStartError::Runtime));
                 return;
             };
-            let _ = ready_tx.send(Ok(()));
+            await_activation(ready_tx, activation, &accept_stop).await;
             loop {
                 tokio::select! {
                     biased;
                     () = accept_stop.cancelled() => break,
-                    _ = ruleset_tick.tick() => {
-                        refresh_rulesets(&phys);
-                    }
                     _ = sessions.join_next(), if !sessions.is_empty() => {}
                     accepted = listener.accept(), if sessions.len() < MAX_API_CONNS_PER_LISTENER => {
                         match accepted {
@@ -122,30 +126,34 @@ pub(super) async fn run_listener_loop(
         #[cfg(unix)]
         NativeApiListenEndpoint::Unix { path, mode, is_abstract } => {
             let has_secret = phys.current_state().secret.is_some();
-            let Ok((listener, anchor)) =
-                bind_unix_listener(path, *mode, *is_abstract, endpoint_plan.read_only, has_secret)
-            else {
-                let _ = ready_tx.send(Err(ApiStartError::UnixPermissions));
-                return;
+            let (listener, path_lease) = match bind_unix_listener(
+                path, *mode, *is_abstract, endpoint_plan.read_only, has_secret,
+            ) {
+                Ok(bound) => bound,
+                Err(error) => {
+                    // A disconnected startup receiver already owns the rollback.
+                    if ready_tx.send(Err(error)).is_err() {
+                        accept_stop.cancel();
+                    }
+                    return;
+                }
             };
-            if let Some(a) = anchor {
+            if let Some(lease) = &path_lease {
                 let st = phys.current_state();
                 *st.unix_identity
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(a);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(lease.anchor().as_ref().clone());
             }
             let mut acl_tick = tokio::time::interval(Duration::from_millis(250));
             acl_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let _ = ready_tx.send(Ok(()));
+            await_activation(ready_tx, activation, &accept_stop).await;
             loop {
                 tokio::select! {
                     biased;
                     () = accept_stop.cancelled() => break,
                     _ = acl_tick.tick(), if !*is_abstract => {
                         enforce_unix_acl_tick(&phys);
-                    }
-                    _ = ruleset_tick.tick() => {
-                        refresh_rulesets(&phys);
                     }
                     _ = sessions.join_next(), if !sessions.is_empty() => {}
                     accepted = listener.accept(), if sessions.len() < MAX_API_CONNS_PER_LISTENER => {
@@ -177,9 +185,8 @@ pub(super) async fn run_listener_loop(
                     }
                 }
             }
-            if !*is_abstract {
-                cleanup_regular_unix_socket(path, &phys);
-            }
+            drop(listener);
+            drop(path_lease);
         }
         #[cfg(not(unix))]
         NativeApiListenEndpoint::Unix { .. } => {
@@ -209,15 +216,12 @@ pub(super) async fn run_listener_loop(
                     return;
                 }
             };
-            let _ = ready_tx.send(Ok(()));
+            await_activation(ready_tx, activation, &accept_stop).await;
             let mut server = initial;
             loop {
                 tokio::select! {
                     biased;
                     () = accept_stop.cancelled() => break,
-                    _ = ruleset_tick.tick() => {
-                        refresh_rulesets(&phys);
-                    }
                     _ = sessions.join_next(), if !sessions.is_empty() => {}
                     connected = server.connect(), if sessions.len() < MAX_API_CONNS_PER_LISTENER => {
                         if connected.is_err() {
@@ -260,6 +264,7 @@ pub(super) async fn run_listener_loop(
             return;
         }
     }
+    phys.accept_released();
     let drain = phys.current_state().shutdown_drain;
     if !sessions.is_empty() && !drain.is_zero() {
         let _ = tokio::time::timeout(drain, async {
@@ -269,7 +274,12 @@ pub(super) async fn run_listener_loop(
     }
     session_stop.cancel();
     if !sessions.is_empty() {
-        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        let timeout = if phys.has_reload_reply() {
+            super::API_RELOAD_REPLY_TIMEOUT
+        } else {
+            Duration::from_secs(1)
+        };
+        let _ = tokio::time::timeout(timeout, async {
             while sessions.join_next().await.is_some() {}
         })
         .await;
@@ -535,7 +545,7 @@ async fn serve_http_io(
         let st = phys.current_state();
         let is_head = req.method == Method::HEAD;
         if !meta.still_authorized(&st) {
-            st.auth_revoke.cancel();
+            // A stale connection does not own the current generation's revocation token.
             st.bridge
                 .event_bus
                 .publish_auth_failure("authEpochRevoked", &req.path);
@@ -640,6 +650,8 @@ async fn serve_http_io(
         }
 
         let keep_alive = req.keep_alive;
+        let _reply = (req.method == Method::POST && req.path == "/api/v1/reload")
+            .then(|| phys.reload_reply());
         match dispatch_request(req, Arc::clone(&st), cors_headers).await {
             DispatchOutcome::Immediate(resp) => {
                 // Re-check post-dispatch if a reload inside this very handler changed our listener auth gen:
@@ -763,9 +775,9 @@ pub(super) fn bind_unix_listener(
     is_abstract: bool,
     read_only: bool,
     has_secret: bool,
-) -> Result<(tokio::net::UnixListener, Option<UnixAclAnchor>), ()> {
+) -> Result<(tokio::net::UnixListener, Option<UnixPathLease>), ApiStartError> {
     let strict_owner_only = !read_only && !has_secret;
-    let (std_listener, anchor) = crate::listener_socket::bind_unix_listener_with_acl(
+    let (std_listener, path_lease) = crate::listener_socket::bind_unix_listener_with_acl(
         path_str,
         mode,
         is_abstract,
@@ -773,9 +785,13 @@ pub(super) fn bind_unix_listener(
         None,
         None,
     )
-    .map_err(|_| ())?;
-    let tokio_listener = tokio::net::UnixListener::from_std(std_listener).map_err(|_| ())?;
-    Ok((tokio_listener, anchor))
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::PermissionDenied => ApiStartError::UnixPermissions,
+        kind => ApiStartError::BindFailed(kind),
+    })?;
+    let tokio_listener =
+        tokio::net::UnixListener::from_std(std_listener).map_err(|_| ApiStartError::Runtime)?;
+    Ok((tokio_listener, path_lease))
 }
 
 #[cfg(unix)]
@@ -832,21 +848,4 @@ pub(super) fn enforce_unix_acl_tick(phys: &ApiPhysicalListener) -> bool {
         phys.swap_state(Arc::new(next));
     }
     ok
-}
-
-#[cfg(unix)]
-pub(super) fn cleanup_regular_unix_socket(path_str: &str, phys: &ApiPhysicalListener) {
-    use std::os::unix::fs::MetadataExt as _;
-    let st = phys.current_state();
-    let guard = st
-        .unix_identity
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(anchor) = guard.as_ref()
-        && let Ok(meta) = std::fs::symlink_metadata(path_str)
-        && meta.dev() == anchor.sock_dev
-        && meta.ino() == anchor.sock_ino
-    {
-        let _ = std::fs::remove_file(path_str);
-    }
 }

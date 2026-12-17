@@ -11,12 +11,9 @@ rust-version.workspace = true
 
 [features]
 default = []
-# Standalone QUIC transport congestion control (ProfiledBbr / Brutal / Cubic / NewReno), depending only on quinn.
-quic-congestion = ["dep:quinn"]
 # H3 transport substrate: quinn + hyperium h3 + vendored rustls.
 # Disabled by default; enabling compiles QUIC/HTTP3 endpoints and the Tokio island runtime.
 experimental-h3 = [
-    "quic-congestion",
     "dep:bytes",
     "dep:h3",
     "dep:h3-quinn",

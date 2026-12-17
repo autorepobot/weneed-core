@@ -227,7 +227,7 @@ pub struct RawServerAsyncState {
     encryption_buffers: Arc<EncryptionServerBufferState>,
     bridge: Mutex<Option<Arc<RawServerEstablishState>>>,
     reality: Mutex<Option<RealityServerAsyncObserver>>,
-    accept_stop: crate::core_host::AcceptStopSignal,
+    accept_stop: crate::policy_types::AcceptStopSignal,
 }
 
 /// Cloneable bounded observation handle for one raw async server generation.
@@ -387,8 +387,12 @@ impl RawServerAsyncObserver {
     }
     #[cfg(feature = "transport-ws")]
     pub fn record_ws_retirement(&self, retirement: crate::ws_transport::WsRetirementJoin) {
+        self.record_ws_closure(retirement.into_snapshot());
+    }
+
+    #[cfg(feature = "transport-ws")]
+    pub(crate) fn record_ws_closure(&self, snapshot: crate::ws_transport::WsClosureSnapshot) {
         use crate::ws_transport::WsRetirementOutcome;
-        let snapshot = retirement.into_snapshot();
         let mut state = self
             .0
             .ws_retirement
@@ -437,7 +441,7 @@ impl RawServerAsyncObserver {
     /// populated by this path.
     pub fn record_encryption_direct(
         &self,
-        direct: crate::encryption_direct::EncryptionDirectSnapshot,
+        direct: weneed_stream_transport::encryption_direct::EncryptionDirectSnapshot,
     ) {
         self.0
             .encryption_direct_read_committed
@@ -455,7 +459,7 @@ impl RawServerAsyncObserver {
 
     pub fn record_reality_direct(
         &self,
-        direct: crate::reality_direct::RealityDirectSnapshot,
+        direct: weneed_stream_transport::reality_direct::RealityDirectSnapshot,
     ) {
         let reality = self
             .0
@@ -532,12 +536,12 @@ impl RawServerAsyncObserver {
             encryption_buffers: EncryptionServerBufferState::new(),
             bridge: Mutex::new(None),
             reality: Mutex::new(None),
-            accept_stop: crate::core_host::AcceptStopSignal::new(),
+            accept_stop: crate::policy_types::AcceptStopSignal::new(),
         }))
     }
 
     #[must_use]
-    pub fn accept_stop(&self) -> &crate::core_host::AcceptStopSignal {
+    pub fn accept_stop(&self) -> &crate::policy_types::AcceptStopSignal {
         &self.0.accept_stop
     }
 

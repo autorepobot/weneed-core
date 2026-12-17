@@ -325,7 +325,6 @@ pub struct NativeShadowsocksInboundPlan {
     owns_tcp: bool,
     limits: Option<ShadowsocksReplayLimits>,
     multiplex: Option<NativeInboundMultiplexPlan>,
-    unix_listen: Option<(Box<str>, Option<u32>)>,
 }
 
 impl NativeShadowsocksInboundPlan {
@@ -365,13 +364,6 @@ impl NativeShadowsocksInboundPlan {
     }
 
     #[must_use]
-    pub fn unix_listen(&self) -> Option<(&str, Option<u32>)> {
-        self.unix_listen
-            .as_ref()
-            .map(|(path, mode)| (&**path, *mode))
-    }
-
-    #[must_use]
     pub const fn is_relay(&self) -> bool {
         matches!(self.mode, NativeShadowsocksInboundMode::Ss2022Relay { .. })
     }
@@ -385,25 +377,26 @@ impl NativeShadowsocksInboundPlan {
         )
     }
 
-    /// Bare carrier invariant: bare network TCP (no header) + `security: "none"`
-    /// opens native TCP + native UDP when `udpRelay` is enabled. Non-bare carriers (WS/TLS/
-    /// REALITY/gRPC/XHTTP/QUIC/mKCP/Unix) never open implicit raw UDP sockets.
-    #[must_use]
-    pub fn is_bare_network_carrier(&self, stream: &StreamPlan) -> bool {
-        self.unix_listen.is_none()
-            && stream.network() == StreamNetwork::Tcp
-            && stream.tcp_header().is_none()
-            && matches!(stream.security(), StreamSecurityPlan::None)
-    }
-
-    pub(crate) fn with_unix_listen(mut self, unix_listen: Option<(Box<str>, Option<u32>)>) -> Self {
-        self.unix_listen = unix_listen;
-        self
-    }
-
     pub(crate) const fn with_owns_tcp(mut self, owns_tcp: bool) -> Self {
         self.owns_tcp = owns_tcp;
         self
+    }
+}
+
+pub(super) fn bare_stream(stream: &StreamPlan) -> bool {
+    stream.network() == StreamNetwork::Tcp
+        && stream.tcp_header().is_none()
+        && matches!(stream.security(), StreamSecurityPlan::None)
+}
+
+impl crate::InboundHandlerPlan {
+    /// Unix stream listeners never create a native UDP socket. An explicit
+    /// IP datagram listener on the same inbound keeps its own carrier.
+    #[must_use]
+    pub fn accepts_shadowsocks_datagrams(&self) -> bool {
+        self.shadowsocks().is_some_and(NativeShadowsocksInboundPlan::udp_relay)
+            && self.stream().is_some_and(bare_stream)
+            && (self.has_udp_listener() || self.unix_listeners().is_empty())
     }
 }
 
@@ -1150,7 +1143,6 @@ pub(super) fn parse_inbound(
             owns_tcp: true,
             limits: replay_limits,
             multiplex,
-            unix_listen: None,
         },
         stream,
     ))

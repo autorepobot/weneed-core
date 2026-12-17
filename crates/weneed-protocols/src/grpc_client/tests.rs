@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 
 use super::*;
 use crate::grpc_transport::GrpcIoError;
-use crate::grpc_wire::{ResponseCompletion, decode_timeout};
+use weneed_stream_transport::grpc_wire::{ResponseCompletion, decode_timeout};
 use crate::vless_raw_state::RawSessionFacts;
 
 const BOUND: Duration = Duration::from_secs(5);
@@ -849,7 +849,7 @@ async fn grpc_pool_evicts_parent_on_tls_auth_gen_and_not_after_expiry() {
                     socket = TcpStream::connect(addr) => socket?,
                 };
                 let f = facts();
-                f.set_tls_session_guard(crate::raw_tls_config::ClientTlsSessionGuard {
+                f.set_tls_session_guard(weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard {
                     tls_auth_gen: Some((Arc::clone(&gen_ref), gen_ref.load(Ordering::Acquire))),
                     client_cert_gen: None,
                     cert_not_after_unix_secs: Some(not_after_2035),

@@ -8,13 +8,11 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use weneed_config_adapter::{
-    CoreConfigPlan, InboundAccessControl, InboundHandlerPlan, ProxyProtocolKind,
-};
+use weneed_config_adapter::{CoreConfigPlan, InboundHandlerPlan, ProxyProtocolKind};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{AddressSelector, Resolver};
 
-use crate::native_socks_frontend::PreparedRawInbound;
+use super::bindings::ListenerTargets;
 use crate::tcp_outbound::raw::{
     self as raw_outbound, CoreNativeRawSocksPrepareError, RawDispatchBundle,
 };
@@ -25,120 +23,10 @@ use super::inbound_setup::{NativeInboundCollect, prepare_native_inbound_entry};
 use super::listeners::{CoreNativeRawSocksStartError, NativeRawCoreService, empty_report};
 use super::owner::{RunOwnerArgs, run_owner};
 
-pub(super) struct RawInboundTarget {
-    pub(super) spec: PreparedRawInbound,
-    pub(super) bind_addr: SocketAddr,
-    pub(super) options: weneed_config_adapter::InboundSocketOptions,
-    #[cfg(target_os = "linux")]
-    pub(super) netns: Option<Arc<raw_outbound::LinuxNetnsHandle>>,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(super) is_transparent: bool,
-}
-
-#[cfg(feature = "tun-tcp")]
-pub(super) struct RawUdpTarget {
-    pub(super) index: usize,
-    pub(super) bind_addr: SocketAddr,
-    pub(super) access_control: Option<Arc<InboundAccessControl>>,
-    pub(super) options: weneed_config_adapter::InboundSocketOptions,
-    #[cfg(target_os = "linux")]
-    pub(super) netns: Option<Arc<raw_outbound::LinuxNetnsHandle>>,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(super) is_tproxy: bool,
-}
-
-#[cfg(not(feature = "tun-tcp"))]
-pub(super) struct RawUdpTargetPlaceholder {
-    pub(super) _index: usize,
-    pub(super) bind_addr: SocketAddr,
-    pub(super) _access_control: Option<Arc<InboundAccessControl>>,
-}
-
-pub(super) struct TrojanUdpTarget {
-    pub(super) index: usize,
-    pub(super) bind_addr: SocketAddr,
-    pub(super) access_control: Option<Arc<InboundAccessControl>>,
-    pub(super) options: weneed_config_adapter::InboundSocketOptions,
-    #[cfg(target_os = "linux")]
-    pub(super) netns: Option<Arc<raw_outbound::LinuxNetnsHandle>>,
-}
-
-#[cfg(feature = "tun-tcp")]
-pub(super) type UdpTargetsVec = Vec<RawUdpTarget>;
-#[cfg(not(feature = "tun-tcp"))]
-pub(super) type UdpTargetsVec = Vec<RawUdpTargetPlaceholder>;
-
-#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
-pub(super) struct RawQuicUdpSocketSpec {
-    pub(super) bind_addr: SocketAddr,
-    pub(super) access_control: Option<Arc<InboundAccessControl>>,
-    pub(super) options: weneed_config_adapter::InboundSocketOptions,
-    #[cfg(target_os = "linux")]
-    pub(super) netns: Option<Arc<raw_outbound::LinuxNetnsHandle>>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum HostSelectionTargetKind {
-    Standard {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        is_transparent: bool,
-        #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun-tcp"))]
-        is_tproxy: bool,
-    },
-    #[cfg(feature = "transport-hysteria2")]
-    Hy2,
-    #[cfg(feature = "transport-tuic")]
-    Tuic,
-    Trojan,
-    Shadowsocks,
-}
-
-pub(super) struct PendingHostSelectionGroup {
-    pub(super) slot_index: usize,
-    pub(super) kind: HostSelectionTargetKind,
-    pub(super) plan: weneed_config_adapter::InboundHostSelectionPlan,
-    #[cfg(target_os = "linux")]
-    pub(super) netns: Option<Arc<raw_outbound::LinuxNetnsHandle>>,
-}
-
-#[cfg(feature = "transport-hysteria2")]
-pub(super) struct RawHy2Target {
-    pub(super) slot_index: usize,
-    pub(super) sockets: Vec<RawQuicUdpSocketSpec>,
-}
-
-#[cfg(not(feature = "transport-hysteria2"))]
-pub(super) struct RawHy2TargetPlaceholder {
-    pub(super) _slot_index: usize,
-    pub(super) _sockets: Vec<SocketAddr>,
-}
-
-#[cfg(feature = "transport-hysteria2")]
-pub(super) type Hy2TargetsVec = Vec<RawHy2Target>;
-#[cfg(not(feature = "transport-hysteria2"))]
-pub(super) type Hy2TargetsVec = Vec<RawHy2TargetPlaceholder>;
-
-#[cfg(feature = "transport-tuic")]
-pub(super) struct RawTuicTarget {
-    pub(super) slot_index: usize,
-    pub(super) sockets: Vec<RawQuicUdpSocketSpec>,
-}
-
-#[cfg(not(feature = "transport-tuic"))]
-pub(super) struct RawTuicTargetPlaceholder {
-    pub(super) _slot_index: usize,
-    pub(super) _sockets: Vec<SocketAddr>,
-}
-
-#[cfg(feature = "transport-tuic")]
-pub(super) type TuicTargetsVec = Vec<RawTuicTarget>;
-#[cfg(not(feature = "transport-tuic"))]
-pub(super) type TuicTargetsVec = Vec<RawTuicTargetPlaceholder>;
-
 pub(super) enum PreSlot {
     Proxy {
         protocol: ProxyProtocolKind,
-        security: crate::sni_router::RawInboundSecurity,
+        security: weneed_protocols::inbound::InboundSecurity,
     },
     Direct,
     #[cfg(any(
@@ -176,27 +64,16 @@ pub(super) enum PreSlot {
 pub(crate) struct PreparedNativeRawCore {
     #[cfg(test)]
     pub(super) test_fault: Option<RawCoreTestFault>,
-    pub(super) config: Arc<CoreConfigPlan>,
+    pub(super) table: Arc<weneed_protocols::inbound::InboundTable>,
     pub(super) client_config: Option<CoreVlessClientConfig>,
     pub(super) bind_addrs: Box<[SocketAddr]>,
-    pub(super) inbounds: Vec<RawInboundTarget>,
-    pub(super) host_selection_groups: Vec<PendingHostSelectionGroup>,
-    #[cfg(feature = "tun-tcp")]
-    pub(super) udp_inbounds: Vec<RawUdpTarget>,
-    #[cfg(feature = "transport-hysteria2")]
-    pub(super) hy2_inbounds: Vec<RawHy2Target>,
-    #[cfg(feature = "transport-tuic")]
-    pub(super) tuic_inbounds: Vec<RawTuicTarget>,
-    pub(super) trojan_udp_inbounds: Vec<TrojanUdpTarget>,
-    pub(super) shadowsocks_udp_inbounds: Vec<TrojanUdpTarget>,
-    pub(super) slots: Arc<[crate::sni_router::PreparedInboundSlot]>,
-    pub(super) dns_slots: Arc<[Arc<crate::dns_inbound::PreparedDnsSniTarget>]>,
+    pub(super) targets: ListenerTargets,
     pub(super) policy: CoreHostPolicy,
     pub(super) bundle: RawDispatchBundle,
-    pub(super) cohosted_bundle: bool,
+    #[cfg(feature = "udp-relay")]
+    pub(super) migrations: crate::outbound_mux_pool::MigrationOwner,
     pub(super) dns_hijack: Option<crate::tun_dns::SocketDnsHijack>,
     pub(super) reverse_handoff: crate::vless_reverse::ReverseReloadHandoffHandle,
-    pub(super) reverse_pool_digests: Vec<[u8; 32]>,
     pub(super) live_reload: Option<Arc<crate::live_reload::LiveReloadRegistry>>,
     /// Owner lease for standalone raw cores; `Shared` lease of the Linux TUN runtime's
     /// map for co-hosted inbounds (which then never materialize or clean it).
@@ -207,63 +84,15 @@ pub(crate) struct PreparedNativeRawCore {
 }
 
 pub(super) struct CompiledRawInboundTargets {
-    pub(super) bind_addrs: Box<[SocketAddr]>,
-    pub(super) inbounds: Vec<RawInboundTarget>,
-    pub(super) pre_slots: Vec<PreSlot>,
-    pub(super) host_selection_groups: Vec<PendingHostSelectionGroup>,
-    #[cfg(feature = "tun-tcp")]
-    pub(super) udp_inbounds: Vec<RawUdpTarget>,
-    #[cfg(feature = "transport-hysteria2")]
-    pub(super) hy2_inbounds: Vec<RawHy2Target>,
-    #[cfg(feature = "transport-tuic")]
-    pub(super) tuic_inbounds: Vec<RawTuicTarget>,
-    pub(super) trojan_udp_inbounds: Vec<TrojanUdpTarget>,
-    pub(super) shadowsocks_udp_inbounds: Vec<TrojanUdpTarget>,
-}
-
-struct RawTargetsAccum {
-    inbounds: Vec<RawInboundTarget>,
+    sockets: ListenerTargets,
     pre_slots: Vec<PreSlot>,
-    udp_raw: UdpTargetsVec,
-    hy2_raw: Hy2TargetsVec,
-    tuic_raw: TuicTargetsVec,
-    trojan_udp_raw: Vec<TrojanUdpTarget>,
-    shadowsocks_udp_raw: Vec<TrojanUdpTarget>,
 }
 
-fn collect_compiled_bind_addrs(accum: &RawTargetsAccum) -> Box<[SocketAddr]> {
-    let mut bind_addrs_vec: Vec<SocketAddr> =
-        accum.inbounds.iter().map(|entry| entry.bind_addr).collect();
-    for target in &accum.udp_raw {
-        bind_addrs_vec.push(target.bind_addr);
-    }
-    #[cfg(feature = "transport-hysteria2")]
-    for target in &accum.hy2_raw {
-        for sock in &target.sockets {
-            bind_addrs_vec.push(sock.bind_addr);
-        }
-    }
-    #[cfg(feature = "transport-tuic")]
-    for target in &accum.tuic_raw {
-        for sock in &target.sockets {
-            bind_addrs_vec.push(sock.bind_addr);
-        }
-    }
-    for target in &accum.trojan_udp_raw {
-        bind_addrs_vec.push(target.bind_addr);
-    }
-    for target in &accum.shadowsocks_udp_raw {
-        bind_addrs_vec.push(target.bind_addr);
-    }
-    bind_addrs_vec.into_boxed_slice()
-}
-
-fn compile_native_raw_targets(
+fn compile_raw_inbound_targets(
     config: &CoreConfigPlan,
     policy: CoreHostPolicy,
-    host_selection_groups: &mut Vec<PendingHostSelectionGroup>,
     #[cfg(target_os = "linux")] netns_map: &mut raw_outbound::LinuxNetnsMap,
-) -> Result<RawTargetsAccum, CoreNativeRawSocksPrepareError> {
+) -> Result<CompiledRawInboundTargets, CoreNativeRawSocksPrepareError> {
     let empty_allowed =
         !config.dns_inbounds().is_empty() || config.api().enabled || !config.tuns().is_empty();
     if (config.inbounds().is_empty() && config.endpoints().is_empty() && !empty_allowed)
@@ -271,102 +100,45 @@ fn compile_native_raw_targets(
     {
         return Err(CoreNativeRawSocksPrepareError::Unsupported("inbound count"));
     }
-    let mut tcp_targets = Vec::new();
-    let mut udp_targets = Vec::new();
-    let mut hy2_targets = Vec::new();
-    let mut tuic_targets = Vec::new();
-    let mut trojan_udp_targets = Vec::new();
-    let mut shadowsocks_udp_targets = Vec::new();
+    let mut sockets = ListenerTargets::default();
     let mut pre_slots = Vec::with_capacity(config.inbounds().len());
-    for (index, inbound) in config.inbounds().iter().enumerate() {
-        let entry_slot = prepare_native_inbound_entry(
-            index,
-            inbound,
-            &mut NativeInboundCollect {
-                tcp_targets: &mut tcp_targets,
-                udp_targets: &mut udp_targets,
-                hy2_targets: &mut hy2_targets,
-                tuic_targets: &mut tuic_targets,
-                trojan_udp_targets: &mut trojan_udp_targets,
-                shadowsocks_udp_targets: &mut shadowsocks_udp_targets,
-                host_selection_groups,
-                #[cfg(target_os = "linux")]
-                netns_map,
-            },
-        )?;
-        pre_slots.push(entry_slot);
-    }
-    #[cfg(not(feature = "tun-tcp"))]
-    if !udp_targets.is_empty() {
-        return Err(CoreNativeRawSocksPrepareError::Unsupported(
-            "direct UDP inbound requires tun-tcp feature",
-        ));
-    }
-    Ok(RawTargetsAccum {
-        inbounds: tcp_targets,
-        pre_slots,
-        udp_raw: udp_targets,
-        hy2_raw: hy2_targets,
-        tuic_raw: tuic_targets,
-        trojan_udp_raw: trojan_udp_targets,
-        shadowsocks_udp_raw: shadowsocks_udp_targets,
-    })
-}
-
-pub(super) fn compile_raw_inbound_targets(
-    config: &Arc<CoreConfigPlan>,
-    policy: CoreHostPolicy,
-    #[cfg(target_os = "linux")] netns_map: &mut raw_outbound::LinuxNetnsMap,
-) -> Result<CompiledRawInboundTargets, CoreNativeRawSocksPrepareError> {
-    let mut host_selection_groups = Vec::new();
-    let accum = compile_native_raw_targets(
-        config,
-        policy,
-        &mut host_selection_groups,
+    let mut collect = NativeInboundCollect {
+        tcp_targets: &mut sockets.tcp,
+        udp_targets: &mut sockets.udp,
+        host_selection_groups: &mut sockets.deferred,
         #[cfg(target_os = "linux")]
         netns_map,
-    )?;
-    let bind_addrs = collect_compiled_bind_addrs(&accum);
-    let RawTargetsAccum {
-        inbounds,
-        pre_slots,
-        udp_raw,
-        hy2_raw,
-        tuic_raw,
-        trojan_udp_raw,
-        shadowsocks_udp_raw,
-    } = accum;
-    #[cfg(not(feature = "transport-hysteria2"))]
-    let _ = hy2_raw;
-    #[cfg(not(feature = "transport-tuic"))]
-    let _ = tuic_raw;
-    #[cfg(not(feature = "tun-tcp"))]
-    let _ = udp_raw;
-    Ok(CompiledRawInboundTargets {
-        bind_addrs,
-        inbounds,
-        pre_slots,
-        host_selection_groups,
-        #[cfg(feature = "tun-tcp")]
-        udp_inbounds: udp_raw,
-        #[cfg(feature = "transport-hysteria2")]
-        hy2_inbounds: hy2_raw,
-        #[cfg(feature = "transport-tuic")]
-        tuic_inbounds: tuic_raw,
-        trojan_udp_inbounds: trojan_udp_raw,
-        shadowsocks_udp_inbounds: shadowsocks_udp_raw,
-    })
+    };
+    for (index, inbound) in config.inbounds().iter().enumerate() {
+        let slot = prepare_native_inbound_entry(index, inbound, &mut collect)?;
+        if !cfg!(feature = "udp-relay") && inbound.has_udp_listener() {
+            let unsupported = match inbound.protocol() {
+                weneed_config_adapter::InboundProtocolPlan::Direct(_)
+                | weneed_config_adapter::InboundProtocolPlan::Tproxy(_) => {
+                    Some("direct UDP inbound requires udp-relay feature")
+                }
+                weneed_config_adapter::InboundProtocolPlan::Shadowsocks(_)
+                    if inbound.accepts_shadowsocks_datagrams() =>
+                {
+                    Some("Shadowsocks UDP inbound requires udp-relay feature")
+                }
+                _ => None,
+            };
+            if let Some(reason) = unsupported {
+                return Err(CoreNativeRawSocksPrepareError::Unsupported(reason));
+            }
+        }
+        pre_slots.push(slot);
+    }
+    sockets.order_udp(config);
+    Ok(CompiledRawInboundTargets { sockets, pre_slots })
 }
 
-struct RawWorkerExitGuard(
-    Arc<std::sync::atomic::AtomicBool>,
-    crate::core_host::AcceptStopSignal,
-);
+struct RawWorkerExitGuard(crate::core_host::AcceptStopSignal);
 
 impl Drop for RawWorkerExitGuard {
     fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
-        self.1.mark_stopped();
+        self.0.mark_stopped();
     }
 }
 
@@ -398,6 +170,7 @@ pub(crate) enum RawCoreTestFault {
     AfterRuntime,
     AfterAuth,
     AfterBind,
+    AfterListeners,
     SessionPanic(usize),
 }
 #[cfg(test)]
@@ -470,7 +243,6 @@ impl PreparedNativeRawCore {
             bundle,
             effective_client,
             policy,
-            true,
             #[cfg(target_os = "linux")]
             netns_map,
         )
@@ -527,7 +299,6 @@ impl PreparedNativeRawCore {
             bundle,
             effective_client,
             policy,
-            false,
             #[cfg(target_os = "linux")]
             netns_map,
         )
@@ -544,10 +315,11 @@ impl PreparedNativeRawCore {
         bundle: &RawDispatchBundle,
         policy: CoreHostPolicy,
         dns_hijack: Option<&crate::tun_dns::SocketDnsHijack>,
-    ) -> Result<crate::sni_router::PreparedInboundSlot, CoreNativeRawSocksPrepareError> {
+    ) -> Result<weneed_protocols::inbound::PreparedInboundSlot, CoreNativeRawSocksPrepareError>
+    {
         let slot = match pre {
             PreSlot::Proxy { protocol, security } => {
-                crate::sni_router::PreparedInboundSlot::Proxy { protocol, security }
+                weneed_protocols::inbound::PreparedInboundSlot::Proxy { protocol, security }
             }
             PreSlot::Direct => {
                 let plan = handler
@@ -556,7 +328,7 @@ impl PreparedNativeRawCore {
                         "validated direct inbound plan missing",
                     ))?
                     .clone();
-                crate::sni_router::PreparedInboundSlot::Direct(Arc::new(
+                weneed_protocols::inbound::PreparedInboundSlot::Direct(Arc::new(
                     crate::direct_inbound::PreparedDirectInbound::new(
                         handler.tag(),
                         plan,
@@ -581,7 +353,7 @@ impl PreparedNativeRawCore {
                         "validated redirect inbound plan missing",
                     ))?
                     .clone();
-                crate::sni_router::PreparedInboundSlot::Redirect(Arc::new(
+                weneed_protocols::inbound::PreparedInboundSlot::Redirect(Arc::new(
                     crate::transparent_inbound::PreparedRedirectInbound::new(
                         handler.tag(),
                         plan,
@@ -604,7 +376,7 @@ impl PreparedNativeRawCore {
                     ))?
                     .clone();
                 let opts = handler.socket_options();
-                crate::sni_router::PreparedInboundSlot::Tproxy(Arc::new(
+                weneed_protocols::inbound::PreparedInboundSlot::Tproxy(Arc::new(
                     crate::transparent_inbound::PreparedTproxyInbound::new(
                         handler.tag(),
                         plan,
@@ -618,8 +390,8 @@ impl PreparedNativeRawCore {
                     ),
                 ))
             }
-            PreSlot::SniRouter => crate::sni_router::PreparedInboundSlot::SniRouter,
-            PreSlot::Vless => crate::sni_router::PreparedInboundSlot::Vless(Arc::new(
+            PreSlot::SniRouter => weneed_protocols::inbound::PreparedInboundSlot::SniRouter,
+            PreSlot::Vless => weneed_protocols::inbound::PreparedInboundSlot::Vless(Arc::new(
                 crate::vless_inbound_transports::PreparedVlessInbound::prepare(
                     handler,
                     policy,
@@ -629,30 +401,34 @@ impl PreparedNativeRawCore {
                     &bundle.portal_registry,
                 )
                 .map_err(|error| match error {
-                    crate::vmess_inbound_transports::InboundTransportError::Tls(cause) =>
-                        CoreNativeRawSocksPrepareError::InboundTls(cause),
-                    crate::vmess_inbound_transports::InboundTransportError::Unsupported(reason) =>
-                        CoreNativeRawSocksPrepareError::Unsupported(reason),
+                    weneed_protocols::inbound::transport::InboundTransportError::Tls(cause) => {
+                        CoreNativeRawSocksPrepareError::InboundTls(cause)
+                    }
+                    weneed_protocols::inbound::transport::InboundTransportError::Unsupported(reason) => {
+                        CoreNativeRawSocksPrepareError::Unsupported(reason)
+                    }
                 })?,
             )),
             #[cfg(feature = "transport-anytls")]
-            PreSlot::AnyTls => crate::sni_router::PreparedInboundSlot::AnyTls(Arc::new(
+            PreSlot::AnyTls => weneed_protocols::inbound::PreparedInboundSlot::AnyTls(Arc::new(
                 crate::anytls_inbound::PreparedAnyTlsInbound::prepare(handler, &bundle.ntp_clock)
                     .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
             )),
             #[cfg(feature = "transport-hysteria2")]
-            PreSlot::Hysteria2 => crate::sni_router::PreparedInboundSlot::Hysteria2(Arc::new(
-                crate::hysteria2::PreparedHysteria2Inbound::prepare(
-                    handler,
-                    &bundle.ntp_clock,
-                    config.quic(),
-                    config.quic_limits(),
-                )
-                .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
-            )),
+            PreSlot::Hysteria2 => {
+                weneed_protocols::inbound::PreparedInboundSlot::Hysteria2(Arc::new(
+                    crate::hysteria2::PreparedHysteria2Inbound::prepare(
+                        handler,
+                        &bundle.ntp_clock,
+                        config.quic(),
+                        config.quic_limits(),
+                    )
+                    .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
+                ))
+            }
             #[cfg(feature = "transport-hysteria2")]
             PreSlot::HysteriaRealm => {
-                crate::sni_router::PreparedInboundSlot::HysteriaRealm(Arc::new(
+                weneed_protocols::inbound::PreparedInboundSlot::HysteriaRealm(Arc::new(
                     crate::hysteria_realm::PreparedHysteriaRealmInbound::prepare(
                         handler,
                         &bundle.ntp_clock,
@@ -661,7 +437,7 @@ impl PreparedNativeRawCore {
                 ))
             }
             #[cfg(feature = "transport-tuic")]
-            PreSlot::Tuic => crate::sni_router::PreparedInboundSlot::Tuic(Arc::new(
+            PreSlot::Tuic => weneed_protocols::inbound::PreparedInboundSlot::Tuic(Arc::new(
                 crate::tuic::PreparedTuicInbound::prepare(
                     handler,
                     &bundle.ntp_clock,
@@ -670,7 +446,7 @@ impl PreparedNativeRawCore {
                 )
                 .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
             )),
-            PreSlot::Trojan => crate::sni_router::PreparedInboundSlot::Trojan(Arc::new(
+            PreSlot::Trojan => weneed_protocols::inbound::PreparedInboundSlot::Trojan(Arc::new(
                 crate::trojan_inbound::PreparedTrojanInbound::prepare(
                     handler,
                     policy,
@@ -680,7 +456,7 @@ impl PreparedNativeRawCore {
                 )
                 .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
             )),
-            PreSlot::Vmess => crate::sni_router::PreparedInboundSlot::Vmess(Arc::new(
+            PreSlot::Vmess => weneed_protocols::inbound::PreparedInboundSlot::Vmess(Arc::new(
                 crate::vmess_inbound::PreparedVmessInbound::prepare_with_policy(
                     handler,
                     policy,
@@ -690,17 +466,19 @@ impl PreparedNativeRawCore {
                 )
                 .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
             )),
-            PreSlot::Shadowsocks => crate::sni_router::PreparedInboundSlot::Shadowsocks(Arc::new(
-                crate::shadowsocks_inbound::PreparedShadowsocksInbound::prepare(
-                    handler,
-                    policy,
-                    config.quic(),
-                    config.quic_limits(),
-                    &bundle.ntp_clock,
-                )
-                .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
-            )),
-            PreSlot::VlessReverse => crate::sni_router::PreparedInboundSlot::VlessReverse,
+            PreSlot::Shadowsocks => {
+                weneed_protocols::inbound::PreparedInboundSlot::Shadowsocks(Arc::new(
+                    crate::shadowsocks_inbound::PreparedShadowsocksInbound::prepare(
+                        handler,
+                        policy,
+                        config.quic(),
+                        config.quic_limits(),
+                        &bundle.ntp_clock,
+                    )
+                    .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
+                ))
+            }
+            PreSlot::VlessReverse => weneed_protocols::inbound::PreparedInboundSlot::VlessReverse,
         };
         Ok(slot)
     }
@@ -709,7 +487,8 @@ impl PreparedNativeRawCore {
         config: &CoreConfigPlan,
         bundle: &RawDispatchBundle,
         policy: CoreHostPolicy,
-    ) -> Result<Arc<[Arc<crate::dns_inbound::PreparedDnsSniTarget>]>, CoreNativeRawSocksPrepareError> {
+    ) -> Result<Vec<Arc<crate::dns_inbound::PreparedDnsSniTarget>>, CoreNativeRawSocksPrepareError>
+    {
         let dns_query_timeout = config
             .dns()
             .and_then(weneed_config_adapter::DnsPlan::native)
@@ -719,7 +498,7 @@ impl PreparedNativeRawCore {
             );
         let resolver_slot = bundle.resolution_backend.configured_slot();
         let authority = bundle.platform.network_authority().clone();
-        Ok(config
+        config
             .dns_inbounds()
             .iter()
             .enumerate()
@@ -744,8 +523,7 @@ impl PreparedNativeRawCore {
                     authority.clone(),
                 )))
             })
-            .collect::<Result<Vec<_>, CoreNativeRawSocksPrepareError>>()?
-            .into())
+            .collect()
     }
 
     pub(super) fn finish_with_bundle(
@@ -754,25 +532,11 @@ impl PreparedNativeRawCore {
         bundle: RawDispatchBundle,
         effective_client: Option<&CoreVlessClientConfig>,
         policy: CoreHostPolicy,
-        cohosted_bundle: bool,
         #[cfg(target_os = "linux")] netns_map: crate::netns_runtime::NetnsMapLease<
             raw_outbound::LinuxNetnsMap,
         >,
     ) -> Result<Self, CoreNativeRawSocksPrepareError> {
-        let CompiledRawInboundTargets {
-            bind_addrs,
-            inbounds,
-            pre_slots,
-            host_selection_groups,
-            #[cfg(feature = "tun-tcp")]
-            udp_inbounds,
-            #[cfg(feature = "transport-hysteria2")]
-            hy2_inbounds,
-            #[cfg(feature = "transport-tuic")]
-            tuic_inbounds,
-            trojan_udp_inbounds,
-            shadowsocks_udp_inbounds,
-        } = targets;
+        let CompiledRawInboundTargets { sockets, pre_slots } = targets;
         let dns_hijack = if config
             .routing()
             .is_some_and(weneed_config_adapter::RoutingPlan::hijacks_dns)
@@ -810,45 +574,31 @@ impl PreparedNativeRawCore {
                 dns_hijack.as_ref(),
             )?);
         }
-        let slots: Arc<[crate::sni_router::PreparedInboundSlot]> = prepared_slots.into();
         let dns_slots = Self::build_prepared_dns_slots(&config, &bundle, policy)?;
-        let reverse_pools = crate::vless_reverse::ActiveReversePools::default();
-        reverse_pools.insert_portals(bundle.portal_registry.all_pools());
-        let reverse_pool_digests =
-            crate::vless_reverse::ActiveReversePools::collect_config_digests(&config);
         #[cfg(feature = "transport-xhttp")]
-        let mixed_xhttp_tcp = needs_mixed_xhttp_tcp_budget(
-            &config,
-            cohosted_bundle,
-        );
+        let mixed_xhttp_tcp = needs_mixed_xhttp_tcp_budget(&config, bundle.transports().is_none());
+        let table = weneed_protocols::inbound::InboundTable::prepare(
+            config,
+            prepared_slots,
+            dns_slots,
+            &bundle.resource_budgets,
+        )
+        .map_err(CoreNativeRawSocksPrepareError::Unsupported)?;
         Ok(Self {
             #[cfg(test)]
             test_fault: None,
-            config,
+            table,
             client_config: effective_client.cloned(),
-            bind_addrs,
-            inbounds,
-            host_selection_groups,
-            #[cfg(feature = "tun-tcp")]
-            udp_inbounds,
-            #[cfg(feature = "transport-hysteria2")]
-            hy2_inbounds,
-            #[cfg(feature = "transport-tuic")]
-            tuic_inbounds,
-            trojan_udp_inbounds,
-            shadowsocks_udp_inbounds,
-            slots,
-            dns_slots,
+            bind_addrs: sockets.addresses(),
+            targets: sockets,
             policy,
             #[cfg(feature = "transport-xhttp")]
             mixed_xhttp_tcp,
             bundle,
-            cohosted_bundle,
+            #[cfg(feature = "udp-relay")]
+            migrations: crate::outbound_mux_pool::MigrationOwner::default(),
             dns_hijack,
-            reverse_handoff: crate::vless_reverse::ReverseReloadHandoffHandle {
-                pools: reverse_pools,
-            },
-            reverse_pool_digests,
+            reverse_handoff: crate::vless_reverse::ReverseReloadHandoffHandle::default(),
             live_reload: crate::live_reload::current_registry(),
             #[cfg(target_os = "linux")]
             netns_map,
@@ -861,167 +611,35 @@ impl PreparedNativeRawCore {
         self.reverse_handoff.clone()
     }
 
-    pub(crate) fn reverse_pool_digests(&self) -> &[[u8; 32]] {
-        &self.reverse_pool_digests
-    }
-
     pub(crate) fn vless_reports(&self) -> Vec<crate::vless_reports::VlessReportSource> {
-        self.slots.iter().enumerate().filter_map(|(index, slot)| {
-            if let crate::sni_router::PreparedInboundSlot::Vless(inbound) = slot {
-                Some(crate::vless_reports::VlessReportSource::new(index, inbound))
-            } else {
-                None
-            }
-        }).collect()
-    }
-
-    pub(crate) fn vless_inbounds_snapshot(
-        &self,
-    ) -> std::collections::BTreeMap<Box<str>, crate::VlessInboundRuntime> {
-        let mut out = std::collections::BTreeMap::new();
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if let crate::sni_router::PreparedInboundSlot::Vless(vless) = slot
-                && let Some(inbound) = self.config.inbounds().get(idx)
-            {
-                out.insert(inbound.tag().into(), (*vless.runtime).clone());
-            }
-        }
-        out
-    }
-
-    pub(crate) fn anytls_inbounds_snapshot(
-        &self,
-    ) -> std::collections::BTreeMap<Box<str>, crate::AnyTlsInboundRuntime> {
-        #[cfg(not(feature = "transport-anytls"))]
-        {
-            std::collections::BTreeMap::new()
-        }
-        #[cfg(feature = "transport-anytls")]
-        {
-            let mut out = std::collections::BTreeMap::new();
-            for (idx, slot) in self.slots.iter().enumerate() {
-                if let crate::sni_router::PreparedInboundSlot::AnyTls(anytls) = slot
-                    && let Some(inbound) = self.config.inbounds().get(idx)
-                {
-                    out.insert(inbound.tag().into(), anytls.runtime.clone());
+        self.table
+            .slots()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                if let weneed_protocols::inbound::PreparedInboundSlot::Vless(inbound) = slot {
+                    Some(crate::vless_reports::VlessReportSource::new(index, inbound))
+                } else {
+                    None
                 }
-            }
-            out
-        }
-    }
-    pub(crate) fn hysteria2_inbounds_snapshot(
-        &self,
-    ) -> std::collections::BTreeMap<Box<str>, crate::Hysteria2InboundRuntime> {
-        #[cfg(not(feature = "transport-hysteria2"))]
-        {
-            std::collections::BTreeMap::new()
-        }
-        #[cfg(feature = "transport-hysteria2")]
-        {
-            let mut out = std::collections::BTreeMap::new();
-            for (idx, slot) in self.slots.iter().enumerate() {
-                if let crate::sni_router::PreparedInboundSlot::Hysteria2(hy2) = slot
-                    && let Some(inbound) = self.config.inbounds().get(idx)
-                {
-                    out.insert(inbound.tag().into(), hy2.runtime.clone());
-                }
-            }
-            out
-        }
+            })
+            .collect()
     }
 
-    pub(crate) fn hysteria_realm_inbounds_snapshot(
-        &self,
-    ) -> std::collections::BTreeMap<Box<str>, crate::HysteriaRealmInboundRuntime> {
-        #[cfg(not(feature = "transport-hysteria2"))]
-        {
-            std::collections::BTreeMap::new()
+    /// Share the prepared account stores with either management host.
+    pub(crate) fn account_runtimes(&self) -> crate::inbound_accounts::InboundAccountRuntimes {
+        let mut runtimes = crate::inbound_accounts::InboundAccountRuntimes {
+            wireguard_endpoints: self.bundle.wireguard_endpoints.clone(),
+            ..Default::default()
+        };
+        for (inbound, slot) in self.config().inbounds().iter().zip(self.table.slots()) {
+            runtimes.attach(inbound.tag(), slot);
         }
-        #[cfg(feature = "transport-hysteria2")]
-        {
-            let mut out = std::collections::BTreeMap::new();
-            for (idx, slot) in self.slots.iter().enumerate() {
-                if let crate::sni_router::PreparedInboundSlot::HysteriaRealm(realm) = slot
-                    && let Some(inbound) = self.config.inbounds().get(idx)
-                {
-                    out.insert(inbound.tag().into(), realm.runtime.clone());
-                }
-            }
-            out
-        }
+        runtimes
     }
 
-    pub(crate) fn tuic_inbounds_snapshot(
-        &self,
-    ) -> std::collections::BTreeMap<Box<str>, crate::TuicInboundRuntime> {
-        #[cfg(not(feature = "transport-tuic"))]
-        {
-            std::collections::BTreeMap::new()
-        }
-        #[cfg(feature = "transport-tuic")]
-        {
-            let mut out = std::collections::BTreeMap::new();
-            for (idx, slot) in self.slots.iter().enumerate() {
-                if let crate::sni_router::PreparedInboundSlot::Tuic(tuic) = slot
-                    && let Some(inbound) = self.config.inbounds().get(idx)
-                {
-                    out.insert(inbound.tag().into(), tuic.runtime.clone());
-                }
-            }
-            out
-        }
-    }
-
-    pub(crate) fn trojan_inbounds_snapshot(
-        &self,
-    ) -> std::collections::BTreeMap<Box<str>, crate::TrojanInboundRuntime> {
-        let mut out = std::collections::BTreeMap::new();
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if let crate::sni_router::PreparedInboundSlot::Trojan(trojan) = slot
-                && let Some(inbound) = self.config.inbounds().get(idx)
-            {
-                out.insert(inbound.tag().into(), trojan.runtime.clone());
-            }
-        }
-        out
-    }
-
-    pub(crate) fn vmess_inbounds_snapshot(
-        &self,
-    ) -> std::collections::BTreeMap<Box<str>, crate::VmessInboundRuntime> {
-        let mut out = std::collections::BTreeMap::new();
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if let crate::sni_router::PreparedInboundSlot::Vmess(vmess) = slot
-                && let Some(inbound) = self.config.inbounds().get(idx)
-            {
-                out.insert(inbound.tag().into(), vmess.runtime.clone());
-            }
-        }
-        out
-    }
-
-    pub(crate) fn shadowsocks_inbounds_snapshot(
-        &self,
-    ) -> std::collections::BTreeMap<Box<str>, crate::ShadowsocksInboundRuntime> {
-        let mut out = std::collections::BTreeMap::new();
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if let crate::sni_router::PreparedInboundSlot::Shadowsocks(ss) = slot
-                && let Some(inbound) = self.config.inbounds().get(idx)
-            {
-                out.insert(inbound.tag().into(), ss.runtime.clone());
-            }
-        }
-        out
-    }
-
-    pub(crate) fn wireguard_endpoints_snapshot(
-        &self,
-    ) -> std::collections::BTreeMap<Box<str>, Arc<crate::wireguard::WireguardEndpointRuntime>> {
-        self.bundle.wireguard_endpoints.clone()
-    }
-
-    pub(crate) fn outbound_groups(&self) -> Arc<crate::OutboundGroupRegistry> {
-        Arc::clone(&self.bundle.groups)
+    pub(crate) fn outbound_groups(&self) -> Option<Arc<crate::OutboundGroupRegistry>> {
+        self.bundle.groups.clone()
     }
 
     pub(crate) fn ntp_clock(&self) -> Arc<crate::ntp_sync::NtpClock> {
@@ -1045,65 +663,9 @@ impl PreparedNativeRawCore {
         &self.bind_addrs
     }
     pub(crate) fn planned_reload_binds(&self) -> crate::core_host::ReloadBindInventory {
-        let mut inventory = crate::core_host::ReloadBindInventory::default();
-        for entry in &self.inbounds {
-            if !inventory.tcp_stoppable.contains(&entry.bind_addr) {
-                inventory.tcp_stoppable.push(entry.bind_addr);
-            }
-        }
-        #[cfg(feature = "tun-tcp")]
-        for entry in &self.udp_inbounds {
-            if !inventory.udp_shared_fd.contains(&entry.bind_addr) {
-                inventory.udp_shared_fd.push(entry.bind_addr);
-            }
-        }
-        #[cfg(feature = "transport-hysteria2")]
-        for target in &self.hy2_inbounds {
-            for sock in &target.sockets {
-                if !inventory.udp_shared_fd.contains(&sock.bind_addr) {
-                    inventory.udp_shared_fd.push(sock.bind_addr);
-                }
-            }
-        }
-        #[cfg(feature = "transport-tuic")]
-        for target in &self.tuic_inbounds {
-            for sock in &target.sockets {
-                if !inventory.udp_shared_fd.contains(&sock.bind_addr) {
-                    inventory.udp_shared_fd.push(sock.bind_addr);
-                }
-            }
-        }
-        for entry in &self.trojan_udp_inbounds {
-            if !inventory.udp_shared_fd.contains(&entry.bind_addr) {
-                inventory.udp_shared_fd.push(entry.bind_addr);
-            }
-        }
-        for entry in &self.shadowsocks_udp_inbounds {
-            if !inventory.udp_shared_fd.contains(&entry.bind_addr) {
-                inventory.udp_shared_fd.push(entry.bind_addr);
-            }
-        }
-        for group in &self.host_selection_groups {
-            let wants_tcp = group
-                .plan
-                .networks
-                .contains(&weneed_routing_core::Network::Tcp);
-            let wants_udp = group
-                .plan
-                .networks
-                .contains(&weneed_routing_core::Network::Udp);
-            for range in &*group.plan.ports {
-                let bounds = (range.from(), range.to());
-                if wants_tcp && !inventory.tcp_stoppable_port_ranges.contains(&bounds) {
-                    inventory.tcp_stoppable_port_ranges.push(bounds);
-                }
-                if wants_udp && !inventory.udp_shared_port_ranges.contains(&bounds) {
-                    inventory.udp_shared_port_ranges.push(bounds);
-                }
-            }
-        }
-        inventory.extend_from_inbound_unix_config(&self.config);
-        inventory.extend_from_wireguard_config(&self.config);
+        let mut inventory = self.targets.reload_inventory();
+        inventory.extend_from_inbound_unix_config(self.config());
+        inventory.extend_from_wireguard_config(self.config());
         inventory
     }
     pub(crate) fn policy_enforcer(&self) -> Arc<crate::PolicyEnforcer> {
@@ -1116,45 +678,46 @@ impl PreparedNativeRawCore {
         Arc::clone(&self.bundle.event_bus)
     }
     pub(crate) fn config(&self) -> &CoreConfigPlan {
-        &self.config
+        self.table.config()
     }
 
-    pub(crate) fn build_detour_services_for_target(
+    pub(super) fn inbound_services(
         &self,
-        target_inbound_index: usize,
-    ) -> Arc<crate::sni_router::SniRouterServices> {
-        let server_escape_platform = crate::outbound_group::build_internal_escape_platform(
-            &self.config,
-            &self.bundle.platform,
-        );
-        let inbound_budgets: Arc<[Arc<crate::connection_budget::ConnectionBudget>]> =
-            self.config.inbounds().iter()
-                .map(|inbound| self.bundle.resource_budgets.new_inbound_listener_budget_for(Some(inbound.tag())))
-                .collect::<Vec<_>>()
-                .into();
-        let xudp_global: Arc<dyn crate::outbound_mux_pool::XudpMigrationTableHandle> =
-            Arc::new(crate::outbound_mux_pool::XudpMigrationTable::default());
-        let root_services = Arc::new(crate::sni_router::SniRouterServices {
-            config: Arc::clone(&self.config),
-            platform: server_escape_platform,
+        platform: crate::PlatformNetwork,
+    ) -> Arc<weneed_protocols::inbound::InboundServices> {
+        Arc::new(weneed_protocols::inbound::InboundServices {
+            table: Arc::clone(&self.table),
+            platform,
             resolution_backend: self.bundle.resolution_backend.clone(),
             selector: Arc::clone(&self.bundle.selector),
             log_runtime: Arc::clone(&self.bundle.log_runtime),
-            slots: Arc::clone(&self.slots),
-            dns_slots: Arc::clone(&self.dns_slots),
             portal_registry: Arc::clone(&self.bundle.portal_registry),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             udp_dispatcher: self.bundle.udp.clone(),
             tcp_dispatcher: Arc::clone(&self.bundle.dispatcher),
             registry: Arc::clone(&self.bundle.registry),
             stats: Arc::clone(&self.bundle.stats) as crate::stats_runtime::DynStatsCollector,
             outbound_tags: Arc::clone(&self.bundle.outbound_tags),
             establishment_timeout: self.policy.listener().session().establishment_timeout(),
-            max_streams_per_connection: self.config.max_streams_per_connection(),
-            xudp_global,
+            max_streams_per_connection: self.config().max_streams_per_connection(),
+            #[cfg(feature = "udp-relay")]
+            xudp_global: self.migrations.handle(),
+            #[cfg(not(feature = "udp-relay"))]
+            xudp_global: Arc::new(weneed_protocols::hooks::NoopXudpMigrationTable),
             resource_budgets: Arc::clone(&self.bundle.resource_budgets),
-            inbound_budgets,
-        });
+        })
+    }
+
+    #[cfg(feature = "tun-tcp")]
+    pub(crate) fn build_detour_services_for_target(
+        &self,
+        target_inbound_index: usize,
+    ) -> Arc<weneed_protocols::inbound::InboundServices> {
+        let server_escape_platform = crate::outbound_group::build_internal_escape_platform(
+            self.config(),
+            &self.bundle.platform,
+        );
+        let root_services = self.inbound_services(server_escape_platform);
         crate::inbound_detour::services_for_detour_target(
             &root_services,
             target_inbound_index,
@@ -1207,22 +770,20 @@ impl PreparedNativeRawCore {
         Ok(())
     }
 
-    pub(crate) fn start(
+    pub(crate) fn start_with_io(
         mut self,
         parent: CancellationToken,
+        startup: Option<super::StartupIo>,
+        caller_reverse_handoff: Option<crate::vless_reverse::ActiveReversePools>,
     ) -> Result<NativeRawCoreService, CoreNativeRawSocksStartError> {
-        let observer = Arc::new(CoreNativeRawSocksObserver::new(
-            self.policy,
-            &self.bundle,
-            #[cfg(test)]
-            self.test_fault,
-        ));
+        let observer = startup
+            .as_ref()
+            .map_or_else(|| self.observer(), |io| Arc::clone(&io.observer));
         self.resolve_physical_outbounds(&parent, &observer)?;
         let live_reload = self
             .live_reload
             .take()
             .or_else(crate::live_reload::current_registry);
-        let caller_reverse_handoff = crate::vless_reverse::current_reverse_handoff();
         #[cfg(target_os = "linux")]
         self.netns_map
             .if_owner(raw_outbound::LinuxNetnsMap::capture_caller_handoff);
@@ -1230,23 +791,18 @@ impl PreparedNativeRawCore {
         let owned_stop = stop.clone();
         let session_stop = CancellationToken::new();
         let owned_session_stop = session_stop.clone();
-        let has_shutdown_drain = self
-            .policy
-            .shutdown_drain()
-            .is_some_and(|d| !d.is_zero());
+        let has_shutdown_drain = self.policy.shutdown_drain().is_some_and(|d| !d.is_zero());
         let accept_stop = crate::core_host::AcceptStopSignal::new();
         let owned_accept_stop = accept_stop.clone();
-        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let owned_finished = Arc::clone(&finished);
         let owned_observer = Arc::clone(&observer);
         let (ready, started) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("weneed-socks-raw-native".to_owned())
             .spawn(move || {
-                let _exit_guard =
-                    RawWorkerExitGuard(owned_finished, owned_accept_stop.clone());
+                let _exit_guard = RawWorkerExitGuard(owned_accept_stop.clone());
                 run_owner(RunOwnerArgs {
                     prepared: self,
+                    startup,
                     live_reload: live_reload.as_ref(),
                     caller_reverse_handoff: caller_reverse_handoff.as_ref(),
                     parent: &parent,
@@ -1254,7 +810,7 @@ impl PreparedNativeRawCore {
                     session_stop: &owned_session_stop,
                     accept_stop: &owned_accept_stop,
                     observer: &owned_observer,
-                    ready: &ready,
+                    ready: Some(ready),
                 })
             });
         let worker = match worker {
@@ -1281,7 +837,6 @@ impl PreparedNativeRawCore {
                 session_stop,
                 has_shutdown_drain,
                 accept_stop,
-                finished,
                 observer,
                 report_source,
                 local_addrs,
@@ -1308,15 +863,12 @@ impl PreparedNativeRawCore {
 }
 
 #[cfg(feature = "transport-xhttp")]
-fn needs_mixed_xhttp_tcp_budget(
-    config: &CoreConfigPlan,
-    cohosted_bundle: bool,
-) -> bool {
+fn needs_mixed_xhttp_tcp_budget(config: &CoreConfigPlan, cohosted_bundle: bool) -> bool {
     (cohosted_bundle
-            && config
-                .outbounds()
-                .iter()
-                .any(|ob| ob.stream().is_some_and(|s| s.xhttp().is_some())))
+        && config
+            .outbounds()
+            .iter()
+            .any(|ob| ob.stream().is_some_and(|s| s.xhttp().is_some())))
         || config.inbounds().iter().any(|ib| {
             (ib.vmess().is_some()
                 || ib.vless().is_some()

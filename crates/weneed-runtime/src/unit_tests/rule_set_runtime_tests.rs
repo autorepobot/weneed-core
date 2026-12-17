@@ -29,30 +29,38 @@ use crate::{
 
 #[path = "outbound_purpose_tests.rs"]
 mod outbound_purposes;
+#[path = "rule_set_selector_tests.rs"]
+mod selector_tests;
 
-struct TempDirGuard(PathBuf);
+pub(crate) struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
-    fn new(label: &str) -> Self {
+    pub(crate) fn new(label: &str) -> Self {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "weneed-rs-runtime-test-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        let base = std::env::temp_dir();
+        loop {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("weneed-rs-runtime-test-{label}-{}-{id}",std::process::id()));
+            let created = fs::create_dir(&dir);
+            if created.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::AlreadyExists) {
+                continue;
+            }
+            created.expect("create isolated rule set fixture");
+            return Self(dir);
+        }
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            assert!(std::thread::panicking(), "remove rule set fixture: {error}");
+            eprintln!("rule set fixture cleanup failed during unwinding: {error}");
+        }
     }
 }
 
@@ -464,7 +472,7 @@ fn rule_set_cold_start_cache_offline_restart_and_tamper_fallbacks() {
     let (mgr, _) = RuleSetManager::start(prepared, None, cancel.clone()).unwrap();
     let live = &plan.rule_sets().unwrap().remote_groups[0].declarations[0].live;
     assert_eq!(eval_live(live, Ipv4Addr::new(198, 51, 100, 7)), Truth::True);
-    let snap = mgr.finish();
+    let snap = mgr.finish().expect("join rule set worker");
     assert_eq!(snap.cold_fetches, 1);
     let store = crate::config_driven_dns::state_store::open(
         plan.rule_sets().unwrap().state.as_ref().unwrap(),
@@ -484,7 +492,7 @@ fn rule_set_cold_start_cache_offline_restart_and_tamper_fallbacks() {
     let (mgr2, _) = RuleSetManager::start(prepared2, None, cancel.clone()).unwrap();
     let live2 = &plan2.rule_sets().unwrap().remote_groups[0].declarations[0].live;
     assert_eq!(eval_live(live2, Ipv4Addr::new(198, 51, 100, 9)), Truth::True);
-    assert_eq!(mgr2.finish().cold_cache_hits, 1);
+    assert_eq!(mgr2.finish().expect("join rule set worker").cold_cache_hits, 1);
 
     // 3. Flip a byte in cache -> tamper detected -> initialPath fallback kicks in offline.
     let mut cache_bytes = fs::read(&cache_path).unwrap();
@@ -501,7 +509,7 @@ fn rule_set_cold_start_cache_offline_restart_and_tamper_fallbacks() {
     assert_eq!(eval_live(live3, Ipv4Addr::new(203, 0, 113, 42)), Truth::True);
     assert_eq!(eval_live(live3, Ipv4Addr::new(198, 51, 100, 9)), Truth::False);
     assert!(warnings3.iter().any(|w| w.contains("HMAC")));
-    assert_eq!(mgr3.finish().cold_initial_fallbacks, 1);
+    assert_eq!(mgr3.finish().expect("join rule set worker").cold_initial_fallbacks, 1);
 
     // 4. Without initialPath, tampered cache triggers online recovery & overwrites cache cleanly.
     let _ = fs::remove_file(&init_path);
@@ -515,7 +523,7 @@ fn rule_set_cold_start_cache_offline_restart_and_tamper_fallbacks() {
     let (mgr4, _) = RuleSetManager::start(prepared4, None, cancel).unwrap();
     let live4 = &plan4.rule_sets().unwrap().remote_groups[0].declarations[0].live;
     assert_eq!(eval_live(live4, Ipv4Addr::new(192, 0, 2, 11)), Truth::True);
-    assert_eq!(mgr4.finish().cold_fetches, 1);
+    assert_eq!(mgr4.finish().expect("join rule set worker").cold_fetches, 1);
 }
 
 #[test]
@@ -787,7 +795,7 @@ fn rule_set_safety_reject_retains_deny_and_persists_anchor_across_restart() {
                 "cachePath": cache_path.to_string_lossy(),
                 "updateIntervalSecs": 1
             }}],
-            "inbound": [socks_inbound("socks", 10884, Some(json!({
+            "inbound": [socks_inbound("socks", free_loopback_port(), Some(json!({
                 "accessControl": {
                     "allowIps": [
                         "127.0.0.1",
@@ -817,10 +825,10 @@ fn rule_set_safety_reject_retains_deny_and_persists_anchor_across_restart() {
 
     let plan = parse_plan(&build_doc());
     let prepared = PreparedRuleSets::from_config(&plan, &test_platform(), None, None)
-        .unwrap()
-        .unwrap();
+        .expect("prepare safety policy").expect("rule set worker");
+    let observer = prepared.observer("shared");
     let cancel = CancellationToken::new();
-    let (mgr, _) = RuleSetManager::start(prepared, None, cancel.clone()).unwrap();
+    let (mgr, _) = RuleSetManager::start(prepared, None, cancel.clone()).expect("start worker");
 
     let egress = plan.outbounds()[0].egress_filter().unwrap();
     let acl = plan.inbounds()[0].access_control().unwrap();
@@ -835,13 +843,26 @@ fn rule_set_safety_reject_retains_deny_and_persists_anchor_across_restart() {
 
     // Flip server to drop .2 and add .3, then wait for background refresh.
     phase.store(1, Ordering::SeqCst);
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline {
-        if eval_live(live_routing, Ipv4Addr::new(198, 51, 100, 3)) == Truth::True {
-            break;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        let status = observer.snapshot();
+        if status.check == crate::api_runtime::RuleSetCheck::Partial {
+            break status;
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        assert!(Instant::now() < deadline, "expected partial publication: {status:?}");
+        std::thread::park_timeout(Duration::from_millis(25));
+    };
+    assert!(status.retained_previous);
+    assert_eq!(status.version, 2);
+    let inbound = status.safety_consumers.iter().find(|c| c.scope == "inbound").expect("inbound status");
+    let outbound = status.safety_consumers.iter().find(|c| c.scope == "outbound").expect("outbound status");
+    assert_eq!((inbound.version, inbound.rejection), (2, None));
+    assert_eq!((outbound.version, outbound.rejection), (1, Some("policyRejected")));
+    let check = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("driver")
+        .block_on(async { tokio::time::timeout(Duration::from_secs(30), observer.refresh()).await })
+        .expect("bounded duplicate check").expect("same image");
+    assert_eq!((check.check, check.version), (status.check, status.version));
+    assert_eq!(check.safety_consumers, status.safety_consumers);
 
     // Routing LiveRuleSet & allow ACL advance cleanly to {.1, .3}.
     assert_eq!(eval_live(live_routing, Ipv4Addr::new(198, 51, 100, 3)), Truth::True);
@@ -859,7 +880,7 @@ fn rule_set_safety_reject_retains_deny_and_persists_anchor_across_restart() {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)), 443)
     ));
 
-    let snap = mgr.finish();
+    let snap = mgr.finish().expect("join rule set worker");
     assert!(snap.safety_rejects >= 1);
 
     // Check anchor continuity. Keep the deny anchor bound to the v1 hash in the profile directory and update the ACL anchor to v2.
@@ -890,64 +911,11 @@ fn rule_set_safety_reject_retains_deny_and_persists_anchor_across_restart() {
     drop(store);
 }
 
-#[test]
-fn rule_set_local_auto_reload_updates_and_preserves_on_invalid_or_oversized() {
-    let dir = TempDirGuard::new("local");
-    let local_path = dir.path().join("local-ips.txt");
-    fs::write(&local_path, "198.51.100.0/24\n").unwrap();
+#[path = "local_rule_reload_tests.rs"]
+mod local_reload;
 
-    let plan = parse_plan(&json!({
-        "general": {"schema": {"major": 1, "minor": 0}},
-        "ruleSets": [{"tag": "loc", "type": "local", "settings": {
-            "path": local_path.to_string_lossy(),
-            "format": "textIp",
-            "maxSizeBytes": 128,
-            "autoReload": true
-        }}],
-        "inbound": [socks_inbound("socks", 10885, None)],
-        "outbound": [{"tag": "direct", "protocol": "direct"}],
-        "route": {
-            "final": "direct",
-            "rules": [{"when": {"ruleSet": ["loc"]}, "action": {"type": "route", "outbound": "direct"}}]
-        }
-    }));
-
-    let prepared = PreparedRuleSets::from_config(&plan, &test_platform(), None, None)
-        .unwrap()
-        .unwrap();
-    let cancel = CancellationToken::new();
-    let (mgr, _) = RuleSetManager::start(prepared, None, cancel).unwrap();
-    let live = Arc::clone(&plan.rule_sets().unwrap().local_reloads[0].live);
-    assert_eq!(eval_live(&live, Ipv4Addr::new(198, 51, 100, 5)), Truth::True);
-
-    // Invalid syntax edit must keep 198.51.100.5 alive.
-    fs::write(&local_path, "definitely-not-an-ip-cidr-entry-invalid\n").unwrap();
-    std::thread::sleep(Duration::from_millis(800));
-    assert_eq!(eval_live(&live, Ipv4Addr::new(198, 51, 100, 5)), Truth::True);
-
-    // Oversized edit (> 128 bytes) must keep 198.51.100.5 alive.
-    let big = "192.0.2.0/24\n".repeat(30);
-    assert!(big.len() > 128);
-    fs::write(&local_path, big).unwrap();
-    std::thread::sleep(Duration::from_millis(800));
-    assert_eq!(eval_live(&live, Ipv4Addr::new(198, 51, 100, 5)), Truth::True);
-
-    // Valid edit updates atomically to 203.0.113.0/24.
-    fs::write(&local_path, "203.0.113.0/24\n").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if eval_live(&live, Ipv4Addr::new(203, 0, 113, 8)) == Truth::True {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(eval_live(&live, Ipv4Addr::new(203, 0, 113, 8)), Truth::True);
-    assert_eq!(eval_live(&live, Ipv4Addr::new(198, 51, 100, 5)), Truth::False);
-
-    let snap = mgr.finish();
-    assert!(snap.local_reloads >= 1);
-    assert!(snap.reload_failures >= 2);
-}
+#[path = "rule_set_refresh_tests.rs"]
+mod refresh;
 
 #[test]
 #[allow(
@@ -1500,7 +1468,7 @@ fn rule_set_vmess_detour_and_chained_dial_detour_fetch() {
     assert_eq!(eval_live(vm_live, Ipv4Addr::new(198, 51, 100, 9)), Truth::True);
     assert_eq!(eval_live(chain_live, Ipv4Addr::new(203, 0, 113, 9)), Truth::True);
 
-    let snap = mgr.finish();
+    let snap = mgr.finish().expect("join rule set worker");
     assert_eq!(snap.cold_fetches, 2);
     assert!(socks_srv.shutdown().unwrap().is_clean());
     assert!(vm_srv.shutdown().unwrap().is_clean());
@@ -1656,7 +1624,7 @@ fn rule_set_remote_empty_and_event_bus_safety_diff_and_tun_encroachment() {
     assert!(saw_hot_fail);
     assert_eq!(eval_live(live, Ipv4Addr::new(172, 19, 0, 2)), Truth::True);
 
-    let snap = mgr.finish();
+    let snap = mgr.finish().expect("join rule set worker");
     assert!(snap.safety_rejects >= 1);
     assert!(snap.reload_failures >= 1);
 }

@@ -21,8 +21,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use weneed_vision_core::{FrameEncoder, PaddingParameters, VisionCommand};
 
 use super::VisionMuxCarrierIo;
-use crate::reality_async::RustlsAsyncStream;
-use crate::reality_direct::RealityDirectControl;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_direct::RealityDirectControl;
 
 const TEST_USER_ID: [u8; 16] = *b"0123456789abcdef";
 
@@ -885,7 +885,7 @@ async fn owned_raw_io_gates_plain_tls_direct_by_version_prefixed_and_shadowsocks
     // Prefixed (TCP HTTP header obfuscation) wrapping plain TLS 1.3 must NOT acquire direct control.
     let (tls13_prefixed, srv3) = establish_loopback_raw_tls(&rustls::version::TLS13).await;
     let facts3 = Arc::new(crate::vless_raw_state::RawSessionFacts::new());
-    let prefixed = crate::vless_raw_io::RawIo::Prefixed(Box::new(crate::prefixed_io::PrefixedIo {
+    let prefixed = crate::vless_raw_io::RawIo::Prefixed(Box::new(weneed_platform_net::prefixed_io::PrefixedIo {
         io: crate::vless_raw_io::RawIo::Tls(Box::new(tls13_prefixed)),
         prefix: bytes::Bytes::new(),
     }));

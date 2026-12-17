@@ -37,19 +37,17 @@ use super::accounts::{
 use super::punch::{decode_hex_exact, encode_hex_lower, fill_random_bytes};
 use crate::connection_policy::AdmittedPolicySession;
 #[cfg(unix)]
-use crate::log_runtime::LogRuntime;
-use crate::ntp_sync::NtpClock;
-use crate::prefixed_io::PrefixedIo;
-use crate::raw_tls_config::{
-    AcceptServerTlsOutcome, PreparedServerTls, accept_server_tls_async,
-    prepared_server_with_admission,
-};
-use crate::sni_router::{HandshakeDropGuard, SniRouterServices};
+use weneed_platform_net::log_runtime::LogRuntime;
+use weneed_platform_net::ntp_clock::NtpClock;
+use weneed_platform_net::prefixed_io::PrefixedIo;
+use crate::tls_bridge::{AcceptServerTlsOutcome, accept_server_tls_async};
+use weneed_tls_certs::raw_tls_config::{PreparedServerTls, prepared_server_with_admission};
+use crate::inbound::{HandshakeDropGuard, InboundServices, InboundStream, PendingStream};
 use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionObserver};
 use crate::socks_handshake::SocksHandshakeIoError;
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination};
-use crate::socks_session::{SocksSessionError, SocksSessionPolicy};
-use crate::stats_runtime::{ActiveConnectionGuard, NewConnectionMetadata, StatsUserRef};
+use crate::socks_session::SocksSessionError;
+use crate::stats_hooks::{ActiveConnectionGuard, NewConnectionMetadata, StatsUserRef};
 
 const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
@@ -478,7 +476,7 @@ impl RealmCoordinatorState {
         &self,
         req: &RealmHttpRequest<'_>,
         peer: RealmPeerOrigin,
-        services: &SniRouterServices,
+        services: &InboundServices,
         conn_stop: &CancellationToken,
     ) -> HttpOutcome {
         let path_only = req.raw_path.split('?').next().unwrap_or(req.raw_path);
@@ -522,7 +520,7 @@ impl RealmCoordinatorState {
         &self,
         user: &HysteriaRealmAuthenticatedUser,
         client_ip: Option<IpAddr>,
-        services: &SniRouterServices,
+        services: &InboundServices,
     ) -> Result<Option<AdmittedPolicySession>, HttpOutcome> {
         let Ok(policy_guard) = services.tcp_dispatcher.admit_socks_policy(
             Some(&self.tag),
@@ -543,7 +541,7 @@ impl RealmCoordinatorState {
         user: &HysteriaRealmAuthenticatedUser,
         client_ip: Option<IpAddr>,
         peer_source: Option<SocketAddr>,
-        services: &SniRouterServices,
+        services: &InboundServices,
     ) -> (CancellationToken, Option<ActiveConnectionGuard>) {
         let user_ref = StatsUserRef::HysteriaRealm {
             account_id: &user.account_id,
@@ -579,7 +577,7 @@ impl RealmCoordinatorState {
         body: &[u8],
         client_ip: Option<IpAddr>,
         peer_source: Option<SocketAddr>,
-        services: &SniRouterServices,
+        services: &InboundServices,
     ) -> HttpOutcome {
         if validate_realm_id(realm_id, "realmId").is_err() {
             return json_error(StatusCode::BAD_REQUEST, "invalid_realm_id");
@@ -759,7 +757,7 @@ impl RealmCoordinatorState {
         token: &str,
         body: &[u8],
         client_ip: Option<IpAddr>,
-        services: &SniRouterServices,
+        services: &InboundServices,
         conn_stop: &CancellationToken,
     ) -> HttpOutcome {
         let user = match self.runtime.verify_bearer_token(token) {
@@ -1065,20 +1063,20 @@ pub(crate) fn validate_hysteria_realm_tls_alpn(
 }
 
 struct RealmTlsHandshakeContext<'a> {
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     realm_peer: RealmPeerOrigin,
     prepared: &'a PreparedHysteriaRealmInbound,
-    services: &'a SniRouterServices,
+    services: &'a Arc<InboundServices>,
     hs_deadline: Instant,
     cancellation: &'a CancellationToken,
 }
 
-fn realm_tls_local_ip(endpoint: &crate::proxy_protocol::InboundEndpointContext) -> IpAddr {
+fn realm_tls_local_ip(endpoint: &weneed_stream_transport::proxy_protocol::InboundEndpointContext) -> IpAddr {
     endpoint.socket_local().ip()
 }
 
 async fn serve_hysteria_realm_tls<O: AsyncSocksSessionObserver + ?Sized>(
-    socket: crate::listener_socket::InboundStreamIo,
+    socket: weneed_platform_net::listener_socket::InboundStreamIo,
     wire_buf: Vec<u8>,
     tls: &PreparedServerTls,
     ctx: RealmTlsHandshakeContext<'_>,
@@ -1149,7 +1147,7 @@ async fn serve_hysteria_realm_tls<O: AsyncSocksSessionObserver + ?Sized>(
         .into());
     };
     let (mtls_cancel, _mtls_guard) =
-        crate::tls_client_auth::bind_mtls_cancellation(ctx.cancellation, &mtls_admission);
+        weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(ctx.cancellation, &mtls_admission);
     drop(handshake_guard);
     serve_realm_http_stream(
         tls_stream,
@@ -1157,7 +1155,7 @@ async fn serve_hysteria_realm_tls<O: AsyncSocksSessionObserver + ?Sized>(
         is_h2,
         ctx.realm_peer,
         Arc::clone(&ctx.prepared.coordinator),
-        Arc::new(clone_services_for_realm(ctx.services)),
+        Arc::clone(ctx.services),
         mtls_cancel,
     )
     .await;
@@ -1168,47 +1166,42 @@ async fn serve_hysteria_realm_tls<O: AsyncSocksSessionObserver + ?Sized>(
 ///
 /// # Errors
 /// Returns an error if the TLS handshake, mTLS admission, or ALPN validation fails.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "public sniRouter inbound dispatch signature requires full session context parameters"
-)]
-pub async fn serve_hysteria_realm_tcp<O: AsyncSocksSessionObserver + ?Sized>(
-    socket: crate::listener_socket::InboundStreamIo,
-    wire_buf: Vec<u8>,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+pub(crate) async fn serve_hysteria_realm_tcp(
+    request: PendingStream<'_>,
     prepared: &PreparedHysteriaRealmInbound,
-    services: &SniRouterServices,
-    admitted_at: Instant,
-    _policy: SocksSessionPolicy,
-    cancellation: &CancellationToken,
-    observer: &O,
+    services: &Arc<InboundServices>,
     _report: &mut AsyncRawSocksSessionReport,
-    handshake_guard: HandshakeDropGuard<'_, O>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
-    let _ = observer;
+    let PendingStream {
+        stream: InboundStream { socket, endpoint, admitted_at, cancellation, .. },
+        prefix: wire_buf,
+        guard: handshake_guard,
+    } = request;
     if cancellation.is_cancelled() {
         drop(handshake_guard);
         return Ok(AsyncRawSocksSessionTermination::Cancelled);
     }
     let realm_peer = match endpoint.provenance {
-        crate::proxy_protocol::ClientProvenance::Direct(a)
-        | crate::proxy_protocol::ClientProvenance::ProxyAsserted { src: a, .. } => {
+        weneed_stream_transport::proxy_protocol::ClientProvenance::Direct(a)
+        | weneed_stream_transport::proxy_protocol::ClientProvenance::ProxyAsserted { src: a, .. } => {
             RealmPeerOrigin::Tcp(a)
         }
         #[cfg(unix)]
-        crate::proxy_protocol::ClientProvenance::UnixLocal { verified_fs: true } => {
+        weneed_stream_transport::proxy_protocol::ClientProvenance::UnixLocal { verified_fs: true } => {
             RealmPeerOrigin::Unix
         }
         #[cfg(unix)]
-        crate::proxy_protocol::ClientProvenance::UnixLocal { verified_fs: false } => {
+        weneed_stream_transport::proxy_protocol::ClientProvenance::UnixLocal { verified_fs: false } => {
             RealmPeerOrigin::Unverified
         }
         #[cfg(not(unix))]
-        crate::proxy_protocol::ClientProvenance::UnixLocal { .. } => RealmPeerOrigin::Unverified,
-        crate::proxy_protocol::ClientProvenance::UnverifiedProxy => RealmPeerOrigin::Unverified,
+        weneed_stream_transport::proxy_protocol::ClientProvenance::UnixLocal { .. } => RealmPeerOrigin::Unverified,
+        weneed_stream_transport::proxy_protocol::ClientProvenance::UnverifiedProxy => RealmPeerOrigin::Unverified,
     };
     let hs_timeout = resolve_hysteria_realm_handshake_timeout(prepared, services);
-    let hs_deadline = admitted_at + hs_timeout;
+    let hs_deadline = admitted_at
+        .checked_add(hs_timeout)
+        .ok_or(SocksSessionError::EstablishmentDeadlineOverflow)?;
 
     if let Some(tls) = prepared.tls.as_ref() {
         return serve_hysteria_realm_tls(
@@ -1248,7 +1241,7 @@ pub async fn serve_hysteria_realm_tcp<O: AsyncSocksSessionObserver + ?Sized>(
         is_h2c,
         realm_peer,
         Arc::clone(&prepared.coordinator),
-        Arc::new(clone_services_for_realm(services)),
+        Arc::clone(services),
         cancellation.clone(),
     )
     .await;
@@ -1267,7 +1260,7 @@ fn resolve_hysteria_realm_handshake_timeout_from_parts(
 
 fn resolve_hysteria_realm_handshake_timeout(
     prepared: &PreparedHysteriaRealmInbound,
-    services: &SniRouterServices,
+    services: &InboundServices,
 ) -> Duration {
     resolve_hysteria_realm_handshake_timeout_from_parts(
         prepared.plan.handshake_timeout_secs(),
@@ -1275,30 +1268,6 @@ fn resolve_hysteria_realm_handshake_timeout(
             .tcp_dispatcher
             .inbound_handshake_timeout(Some(&prepared.tag)),
     )
-}
-
-fn clone_services_for_realm(services: &SniRouterServices) -> SniRouterServices {
-    SniRouterServices {
-        config: Arc::clone(&services.config),
-        platform: services.platform.clone(),
-        resolution_backend: services.resolution_backend.clone(),
-        selector: Arc::clone(&services.selector),
-        log_runtime: Arc::clone(&services.log_runtime),
-        slots: Arc::clone(&services.slots),
-        dns_slots: Arc::clone(&services.dns_slots),
-        portal_registry: Arc::clone(&services.portal_registry),
-        #[cfg(feature = "tun-tcp")]
-        udp_dispatcher: services.udp_dispatcher.clone(),
-        tcp_dispatcher: Arc::clone(&services.tcp_dispatcher),
-        registry: Arc::clone(&services.registry),
-        stats: Arc::clone(&services.stats),
-        outbound_tags: Arc::clone(&services.outbound_tags),
-        establishment_timeout: services.establishment_timeout,
-        max_streams_per_connection: services.max_streams_per_connection,
-        xudp_global: Arc::clone(&services.xudp_global),
-        resource_budgets: Arc::clone(&services.resource_budgets),
-        inbound_budgets: Arc::clone(&services.inbound_budgets),
-    }
 }
 
 async fn sniff_h2c_preface<IO: AsyncRead + Unpin>(
@@ -1336,7 +1305,7 @@ async fn serve_realm_http_stream<IO>(
     is_h2: bool,
     peer: RealmPeerOrigin,
     coordinator: Arc<RealmCoordinatorState>,
-    services: Arc<SniRouterServices>,
+    services: Arc<InboundServices>,
     stop: CancellationToken,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1352,7 +1321,7 @@ async fn serve_h2_realm<IO>(
     io: IO,
     peer: RealmPeerOrigin,
     coordinator: Arc<RealmCoordinatorState>,
-    services: Arc<SniRouterServices>,
+    services: Arc<InboundServices>,
     stop: CancellationToken,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1444,7 +1413,7 @@ async fn handle_h2_stream(
     mut respond: h2::server::SendResponse<Bytes>,
     peer: RealmPeerOrigin,
     coordinator: Arc<RealmCoordinatorState>,
-    services: Arc<SniRouterServices>,
+    services: Arc<InboundServices>,
     stop: CancellationToken,
 ) {
     let method = req.method().clone();
@@ -1593,7 +1562,7 @@ async fn serve_h1_realm<IO>(
     mut prebuf: Vec<u8>,
     peer: RealmPeerOrigin,
     coordinator: Arc<RealmCoordinatorState>,
-    services: Arc<SniRouterServices>,
+    services: Arc<InboundServices>,
     stop: CancellationToken,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1922,7 +1891,7 @@ mod tests {
         .unwrap();
         let services_noop_peer = SocketAddr::from(([127, 0, 0, 1], 39999));
 
-        // Direct test on state machine methods (without full SniRouterServices needed for /heartbeat,/events,/connects).
+        // Exercise the state machine independently of listener services.
         // Verify runtime account limit and kick on CoordinatorState directly:
         let reg_outcome = prep.coordinator.handle_register_for_test("r1", "tok-1", &body_reg, services_noop_peer.ip());
         let HttpOutcome::Json { status, body } = reg_outcome else {
@@ -2371,7 +2340,7 @@ mod alpn_tests {
     #[test]
     fn hysteria_realm_tls_local_ip_uses_socket_local_not_proxy_route_local() {
         use super::realm_tls_local_ip;
-        use crate::proxy_protocol::{InboundEndpointContext, ParsedProxyHeader};
+        use weneed_stream_transport::proxy_protocol::{InboundEndpointContext, ParsedProxyHeader};
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
         let socket_local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443);

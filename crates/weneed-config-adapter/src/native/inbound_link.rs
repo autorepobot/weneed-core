@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::handler::InboundDetourPlan;
 use crate::{
     ConfigError, ConfigErrorKind, ConfigWarning, InboundAccessControl, InboundHandlerPlan,
-    InboundListenPlan, InboundProtocolPlan, NativeTunPlan, NativeXhttpPlan, ShadowsocksMethod,
+    InboundListenPlan, InboundProtocolPlan, NativeTunPlan, ShadowsocksMethod,
     SocksAuthPlan, StreamNetwork, StreamPlan, VmessInboundCipherPolicy,
 };
 
@@ -15,79 +15,28 @@ use super::dns_inbound::NativeDnsInboundPlan;
 use super::{dns_inbound, hysteria_realm, invalid, sni_router};
 
 pub(super) fn inbound_detour_source_l4(inb: &InboundHandlerPlan) -> (bool, bool) {
-    match inb.protocol() {
-        InboundProtocolPlan::Redirect(_) => (true, false),
-        InboundProtocolPlan::Tproxy(tp) => (tp.owns_tcp(), tp.owns_udp()),
-        InboundProtocolPlan::Direct(d) => (d.owns_tcp() || !inb.has_listener(), d.owns_udp()),
-        InboundProtocolPlan::Http(h) => (true, h.udp_relay()),
-        InboundProtocolPlan::Socks(s) => (true, s.udp_relay()),
-        InboundProtocolPlan::Mixed(m) => (true, m.udp_relay()),
-        InboundProtocolPlan::AnyTls(a) => (true, a.udp_relay()),
-        InboundProtocolPlan::Vless(v) => (true, v.udp_relay()),
-        InboundProtocolPlan::Vmess(v) => (true, v.udp_relay()),
-        InboundProtocolPlan::Trojan(t) => (true, t.udp_relay()),
-        InboundProtocolPlan::Shadowsocks(ss) => (ss.owns_tcp() || !inb.has_listener(), ss.udp_relay()),
-        InboundProtocolPlan::Hysteria2(h) => (true, h.udp_relay()),
-        InboundProtocolPlan::Tuic(t) => (true, t.udp_relay()),
-        InboundProtocolPlan::VlessReverse(_) => (true, true),
-        InboundProtocolPlan::SniRouter(_) | InboundProtocolPlan::HysteriaRealm(_) => (false, false),
-    }
+    let networks = inb.descriptor().capabilities;
+    (networks.tcp, networks.udp)
 }
 
-fn inbound_detour_target_l4(
+pub(super) fn inbound_detour_target_l4(
     inb: &InboundHandlerPlan,
 ) -> Result<(bool, bool), &'static str> {
+    let tcp = super::listen::listener_networks(inb.protocol(), inb.stream())
+        .contains(&weneed_routing_core::Network::Tcp);
     match inb.protocol() {
-        InboundProtocolPlan::Redirect(_)
-        | InboundProtocolPlan::Tproxy(_)
-        | InboundProtocolPlan::VlessReverse(_)
-        | InboundProtocolPlan::SniRouter(_)
-        | InboundProtocolPlan::Hysteria2(_)
-        | InboundProtocolPlan::HysteriaRealm(_)
-        | InboundProtocolPlan::Tuic(_) => Err(
-            "inbound detour cannot target redirect, tproxy, tun, vlessReverse, sniRouter, hysteria2, hysteriaRealm, tuic, or dns",
-        ),
         InboundProtocolPlan::Direct(_) => Ok((true, true)),
         InboundProtocolPlan::Http(_)
         | InboundProtocolPlan::Socks(_)
         | InboundProtocolPlan::Mixed(_)
-        | InboundProtocolPlan::AnyTls(_) => Ok((true, false)),
-        InboundProtocolPlan::Vless(_) | InboundProtocolPlan::Vmess(_) | InboundProtocolPlan::Trojan(_) => {
-            let is_udp_carrier = inb.stream().is_some_and(|s| {
-                matches!(s.network(), StreamNetwork::Quic | StreamNetwork::Mkcp)
-                    || matches!(
-                        s.xhttp().and_then(crate::XhttpPlan::native),
-                        Some(NativeXhttpPlan::Inbound { versions, .. })
-                            if versions.tcp_versions().is_none()
-                    )
-            });
-            Ok(if is_udp_carrier {
-                (false, true)
-            } else {
-                (true, false)
-            })
-        }
-        InboundProtocolPlan::Shadowsocks(ss) => {
-            let is_udp_carrier = inb.stream().is_some_and(|s| {
-                if ss.is_bare_network_carrier(s) {
-                    return false;
-                }
-                matches!(s.network(), StreamNetwork::Quic | StreamNetwork::Mkcp)
-                    || matches!(
-                        s.xhttp().and_then(crate::XhttpPlan::native),
-                        Some(NativeXhttpPlan::Inbound { versions, .. })
-                            if versions.tcp_versions().is_none()
-                    )
-            });
-            let is_bare = inb.stream().is_some_and(|s| ss.is_bare_network_carrier(s));
-            if is_udp_carrier || (is_bare && !ss.owns_tcp() && ss.udp_relay()) {
-                Ok((false, true))
-            } else if is_bare {
-                Ok((true, ss.udp_relay()))
-            } else {
-                Ok((true, false))
-            }
-        }
+        | InboundProtocolPlan::AnyTls(_)
+        | InboundProtocolPlan::Vless(_)
+        | InboundProtocolPlan::Vmess(_)
+        | InboundProtocolPlan::Trojan(_) => Ok((tcp, !tcp)),
+        InboundProtocolPlan::Shadowsocks(_) => Ok((tcp, !tcp || inb.accepts_shadowsocks_datagrams())),
+        _ => Err(
+            "inbound detour cannot target redirect, tproxy, tun, vlessReverse, sniRouter, hysteria2, hysteriaRealm, tuic, or dns",
+        ),
     }
 }
 
@@ -205,14 +154,8 @@ pub(super) fn resolve_inbounds_sni_and_detours(
                 InboundProtocolPlan::Shadowsocks(ss) if h.has_listener() && !ss.owns_tcp()
             );
             let is_proxy_tls = h.stream().is_some_and(|s| {
-                let tcp_xhttp_ok = match s.xhttp().and_then(crate::XhttpPlan::native) {
-                    Some(NativeXhttpPlan::Inbound { versions, .. }) => {
-                        versions.tcp_versions().is_some()
-                    }
-                    _ => true,
-                };
-                !matches!(s.network(), StreamNetwork::Mkcp | StreamNetwork::Quic)
-                    && tcp_xhttp_ok
+                super::listen::listener_networks(h.protocol(), Some(s))
+                    .contains(&weneed_routing_core::Network::Tcp)
                     && matches!(
                         s.security(),
                         crate::StreamSecurityPlan::Tls(_) | crate::StreamSecurityPlan::Reality(_)

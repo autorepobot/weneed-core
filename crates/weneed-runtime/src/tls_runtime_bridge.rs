@@ -54,6 +54,15 @@ impl RuntimeCertUrlTransport {
 }
 
 impl CertUrlTransport for RuntimeCertUrlTransport {
+    fn shutdown(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            match self.detours.values().find_map(|detour| detour.transport_owners()) {
+                Some(owners) => owners.shutdown(deadline).await,
+                None => true,
+            }
+        })
+    }
+
     fn dial_url<'a>(
         &'a self,
         url: &'a str,
@@ -115,10 +124,6 @@ impl CertUrlTransport for RuntimeCertUrlTransport {
     }
 }
 
-struct CertManagerGroupState {
-    group_registry_slot: Arc<OnceLock<Arc<crate::OutboundGroupRegistry>>>,
-}
-
 pub(crate) trait PreparedCertificateManagerRuntimeExt {
     fn bind_network(
         &mut self,
@@ -126,10 +131,7 @@ pub(crate) trait PreparedCertificateManagerRuntimeExt {
         platform: &PlatformNetwork,
         client: Option<&CoreVlessClientConfig>,
         dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
-        outbound_groups: Option<&Arc<crate::OutboundGroupRegistry>>,
     ) -> Result<(), String>;
-
-    fn set_outbound_groups(&self, outbound_groups: Option<&Arc<crate::OutboundGroupRegistry>>);
 }
 
 impl PreparedCertificateManagerRuntimeExt for PreparedCertificateManager {
@@ -139,16 +141,15 @@ impl PreparedCertificateManagerRuntimeExt for PreparedCertificateManager {
         platform: &PlatformNetwork,
         client: Option<&CoreVlessClientConfig>,
         dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
-        outbound_groups: Option<&Arc<crate::OutboundGroupRegistry>>,
     ) -> Result<(), String> {
-        let group_registry_slot = Arc::new(OnceLock::new());
+        let mut detour_groups = weneed_routing_core::DetourGroups::default();
         let detours = prepare_detours_map(
             config,
             self.detour_indices(),
             platform,
             client,
             dns_slot.as_ref(),
-            &group_registry_slot,
+            &mut detour_groups,
         )
         .map_err(|err| format!("failed preparing certificate provider detour: {err}"))?;
         let escape_platform =
@@ -158,23 +159,7 @@ impl PreparedCertificateManagerRuntimeExt for PreparedCertificateManager {
             dns_slot,
             detours,
         ));
-        let state = Arc::new(CertManagerGroupState {
-            group_registry_slot,
-        });
-        self.bind_transport(escape_platform, transport, Some(state));
-        self.set_outbound_groups(outbound_groups);
+        self.bind_transport(escape_platform, transport, detour_groups);
         Ok(())
-    }
-
-    fn set_outbound_groups(&self, outbound_groups: Option<&Arc<crate::OutboundGroupRegistry>>) {
-        let Some(groups) = outbound_groups else {
-            return;
-        };
-        if let Some(state) = self
-            .runtime_state()
-            .and_then(|any| any.downcast_ref::<CertManagerGroupState>())
-        {
-            let _ = state.group_registry_slot.set(Arc::clone(groups));
-        }
     }
 }

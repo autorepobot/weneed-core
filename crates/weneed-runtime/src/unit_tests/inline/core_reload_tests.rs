@@ -279,7 +279,7 @@ fn reload_preserves_state_store_across_disjoint_and_same_ports_while_blocking_ex
     assert_eq!(socks_round_trip(p1, echo_port, b"still-1"), b"still-1");
 
     // Check reload conflicts after runtime mutations.
-    assert_eq!(host.mark_runtime_mutation(), 2);
+    assert_eq!(host.mark_runtime_mutation().expect("mark manual change"), 2);
     let conflict1 = host.reload_with(CoreReloadOptions::default(), || {
         prepare(&make_config(p2, &state_dir, 0))
     });
@@ -823,7 +823,15 @@ fn socks_accounts_and_auth_mode_follow_api_changes_and_signal_reload() {
     let metrics_s = String::from_utf8(metrics_body).unwrap();
     assert!(metrics_s.contains("weneed_config_gen 5"), "{metrics_s}");
 
-    // Signal reload restores `alice` and publishes a redacted diff on EventBus without pw-secret-sync.
+    // A signal cannot silently restore accounts removed at runtime.
+    let denied = host.reload_with(
+        CoreReloadOptions { is_signal_reload: true, ..CoreReloadOptions::default() },
+        || prepare(&make_cfg(socks_port, true)),
+    );
+    assert!(matches!(denied, Err(CoreReloadError::Conflict { .. })));
+    assert_eq!(host.current_config_gen(), 5);
+    assert!(host.has_runtime_mutations());
+    // An explicit single-use discard keeps the redacted audit event.
     let mut sub = host
         .active_control()
         .unwrap()
@@ -834,7 +842,7 @@ fn socks_accounts_and_auth_mode_follow_api_changes_and_signal_reload() {
     host.reload_with(
         CoreReloadOptions {
             expected_config_gen: None,
-            discard_runtime_mutations: false,
+            discard_runtime_mutations: true,
             is_signal_reload: true,
         },
         || prepare(&make_cfg(socks_port, true)),
@@ -1095,7 +1103,7 @@ fn inbounds_user_crud_kick_auth_mode_redaction_and_signal_diff() {
         400
     );
 
-    // 6. POST /api/v1/reload rejects without discardRuntimeMutations; signal reload emits redacted diff.
+    // A plain reload must conflict. Explicit discard produces a redacted diff.
     assert_eq!(api_call(api_port, "POST", "/api/v1/reload", "{}").0, 409);
 
     let mut sub = host
@@ -1108,7 +1116,7 @@ fn inbounds_user_crud_kick_auth_mode_redaction_and_signal_diff() {
     host.reload_with(
         CoreReloadOptions {
             expected_config_gen: None,
-            discard_runtime_mutations: false,
+            discard_runtime_mutations: true,
             is_signal_reload: true,
         },
         || prepare(&make_cfg(true)),
@@ -1353,11 +1361,11 @@ fn vless_live_users_redaction_and_immediate_kick() {
     };
     assert!(!rejected, "disabled VLESS user unexpectedly completed session");
 
-    // 4. Signal reload diff warning never contains raw UUID.
+    // Explicit discard must never expose the original UUID in an audit event.
     host.reload_with(
         CoreReloadOptions {
             expected_config_gen: None,
-            discard_runtime_mutations: false,
+            discard_runtime_mutations: true,
             is_signal_reload: true,
         },
         || prepare(&make_cfg(false)),
@@ -1376,30 +1384,8 @@ fn vless_live_users_redaction_and_immediate_kick() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn failed_drain_spawn_keeps_the_instance_live_until_explicit_retirement() {
-    let dir = temp_dir("failed-drain-spawn");
-    let port = free_loopback_port();
-    let (prepared, _) = prepare_fake_ip_core(&dir, port).expect("prepare outgoing instance");
-    let instance = prepared.start().expect("start outgoing instance");
-    let control = instance.control();
-    let (owner, cause) = super::hand_off_retirement::<_, ()>(instance, |_receiver| {
-        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
-    })
-    .expect_err("injected thread creation failure");
-    assert!(!control.status().terminal_report_available());
-    let (echo_port, _echo) = spawn_echo();
-    let _live = open_live_socks_tunnel(port, echo_port, b"before-inline-shutdown");
-    let mut tracker = super::RetirementTracker::default();
-    tracker.retire_inline(owner, cause);
-    assert!(control.status().terminal_report_available());
-    assert_eq!((tracker.completed, tracker.failed), (1, 1));
-    assert_eq!(
-        tracker.last_failure,
-        Some(super::CoreRetirementFailure::DrainSpawnFailed(std::io::ErrorKind::WouldBlock))
-    );
-    fs::remove_dir_all(&dir).expect("remove inline retirement test directory");
-}
+#[path = "reload_admission.rs"]
+mod admission;
 
 #[test]
 fn shutdown_interrupts_retired_reload_drain_and_joins_cleanly() {
@@ -1615,12 +1601,23 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
         next_ports: std::sync::Mutex<std::collections::VecDeque<u16>>,
     }
     impl ApiReloadCallback for TestReloadCb {
-        fn reload(&self, invoke: ApiReloadInvoke) -> Result<ApiReloadOutcome, ApiReloadFailure> {
+        fn reload(self: Arc<Self>, invoke: ApiReloadInvoke) -> crate::api_runtime::ApiReloadFuture {
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || self.apply(invoke)).await
+                    .unwrap_or(Err(ApiReloadFailure::Unavailable))
+            })
+        }
+    }
+
+    impl TestReloadCb {
+        fn apply(&self, invoke: ApiReloadInvoke) -> Result<ApiReloadOutcome, ApiReloadFailure> {
             let mut guard = self.host.lock().unwrap();
             let Some(host) = guard.as_mut() else {
                 return Err(ApiReloadFailure::Unavailable);
             };
-            let port = self.next_ports.lock().unwrap().pop_front().unwrap();
+            // A rejected candidate does not consume the next fixture endpoint.
+            let port = self.next_ports.lock().expect("candidate ports")
+                .front().copied().ok_or(ApiReloadFailure::Unavailable)?;
             let cfg = invoke.inline_config_json.unwrap_or_else(|| {
                 format!(
                     r#"{{
@@ -1657,12 +1654,13 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
                 )
             });
             let dir = self.dir.clone();
-            let res = host.reload_with(
+            let res = host.reload_controlled(
                 CoreReloadOptions {
                     expected_config_gen: invoke.expected_config_gen,
                     discard_runtime_mutations: invoke.discard_runtime_mutations,
                     is_signal_reload: false,
                 },
+                invoke.allow_interruption,
                 || {
                     let plan = load_core_config_json_at(&cfg, &dir)
                         .map_err(|_| crate::CorePrepareError::NoInbounds)?;
@@ -1676,6 +1674,10 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
                         .map(|p| (p, lc))
                 },
             );
+            if res.is_ok() {
+                let used = self.next_ports.lock().expect("candidate ports").pop_front();
+                assert_eq!(used, Some(port));
+            }
             match res {
                 Ok(snap) => Ok(ApiReloadOutcome {
                     config_gen: snap.config_gen,
@@ -1757,7 +1759,7 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
     bridge.set_reload_callback(Arc::new(TestReloadCb {
         host: Arc::clone(&host),
         dir: dir.clone(),
-        next_ports: std::sync::Mutex::new(std::collections::VecDeque::from([socks2, socks3])),
+        next_ports: std::sync::Mutex::new(std::collections::VecDeque::from([socks2, socks3, socks1])),
     }));
 
     let post_api = |path: &str, body: &str, if_match: Option<&str>| {
@@ -1785,25 +1787,48 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
     let (st_stale, _, b_stale) = post_api("/api/v1/reload", r#"{"expectedConfigGen":1}"#, None);
     assert_eq!(st_stale, 409, "{}", String::from_utf8_lossy(&b_stale));
 
-    // Step 4: POST /api/v1/reload WITH matching expectedConfigGen: 2 -> 200 OK & clears hasRuntimeMutations!
-    let (st_match, _, b_match) = post_api("/api/v1/reload", r#"{"expectedConfigGen":2}"#, None);
+    // Even an exact generation match does not authorize loss of runtime changes.
+    let (unapproved, _, _) = post_api("/api/v1/reload", r#"{"expectedConfigGen":2}"#, None);
+    assert_eq!(unapproved, 409);
+    let (st_match, _, b_match) = post_api(
+        "/api/v1/reload", r#"{"expectedConfigGen":2,"discardRuntimeMutations":true}"#, None
+    );
     assert_eq!(st_match, 200, "{}", String::from_utf8_lossy(&b_match));
     let txt_match = String::from_utf8(b_match).unwrap();
     assert_eq!(parse_json_field_u64(&txt_match, "configGen"), Some(3), "{txt_match}");
     assert!(txt_match.contains("\"hasRuntimeMutations\":false"), "{txt_match}");
 
-    // Step 5: Another mutation -> configGen=4, hasRuntimeMutations=true, then reload via If-Match header -> 200 OK!
+    // If-Match also needs separate authorization to discard the next change.
     let (st2, _, _) = post_api(
         "/api/v1/inbounds/socks-r/users",
         r#"{"username":"carol","password":"pw-carol"}"#,
         Some("3"),
     );
     assert_eq!(st2, 201);
-    let (st_if_match, _, b_im) = post_api("/api/v1/reload", "{}", Some("\"4\""));
+    assert_eq!(post_api("/api/v1/reload", "{}", Some("\"4\"")).0, 409);
+    let (st_if_match, _, b_im) = post_api(
+        "/api/v1/reload", r#"{"discardRuntimeMutations":true}"#, Some("\"4\"")
+    );
     assert_eq!(st_if_match, 200, "{}", String::from_utf8_lossy(&b_im));
     let txt_im = String::from_utf8(b_im).unwrap();
     assert_eq!(parse_json_field_u64(&txt_im, "configGen"), Some(5), "{txt_im}");
     assert!(txt_im.contains("\"hasRuntimeMutations\":false"), "{txt_im}");
+
+    // Supplying the complete effective account table preserves a live edit.
+    let (created, _, _) = post_api(
+        "/api/v1/inbounds/socks-r/users",
+        r#"{"username":"dave","password":"pw-dave"}"#,
+        Some("5"),
+    );
+    assert_eq!(created, 201);
+    let mut equivalent: serde_json::Value =
+        serde_json::from_str(&make_cfg(socks1)).expect("candidate fixture");
+    equivalent["inbound"][0]["settings"]["users"].as_array_mut().expect("users")
+        .push(serde_json::json!({"username":"dave","password":"pw-dave"}));
+    let same = serde_json::json!({"config":equivalent, "expectedConfigGen":6});
+    let (status, _, body) = post_api("/api/v1/reload", &same.to_string(), None);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(parse_json_field_u64(&String::from_utf8_lossy(&body), "configGen"), Some(7));
 
     let host_owned = host.lock().unwrap().take().unwrap();
     let (_ctrl, wait_res) = host_owned.shutdown_and_take_control();
@@ -2076,6 +2101,9 @@ fn reload_addrs_overlap_detects_cross_family_dual_stack_ipv6_wildcard_vs_ipv4() 
     assert!(!tcp_overlap(&[v6_any], &[v4_other]));
 }
 
+#[path = "dns_stream_lifetime.rs"]
+mod dns_stream_lifetime;
+
 fn build_dns_a_query_host_test(txid: u16) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(32);
     pkt.extend_from_slice(&txid.to_be_bytes());
@@ -2347,6 +2375,70 @@ fn same_port_dns_udp_reload_with_drain_secs_cuts_over_cleanly_without_addr_in_us
     let (host, snapshot, _gen1) = fixture.cut_over(None);
     // Stop immediately after the first successful DNS and SOCKS probes on gen2.
     fixture.stop(host, &snapshot);
+}
+
+#[test]
+fn non_pausable_tcp_release_does_not_strand_its_predecessors_fixed_udp_socket() {
+    let fixture = UdpReloadFixture::new("udp-recovery-after-tcp-cutover");
+    let mut original: serde_json::Value =
+        serde_json::from_str(&fixture.config("127.0.0.1")).expect("original configuration");
+    // DNS has its own listener owner. Its TCP acceptor is stoppable but is
+    // not present in the raw admission gate's pausable address inventory.
+    let dns_tcp = free_loopback_port();
+    original["inbound"].as_array_mut().expect("inbounds").push(serde_json::json!({
+        "tag": "dns-tcp", "protocol": "dns",
+        "listen": {"address": "127.0.0.1", "port": dns_tcp, "networks": ["tcp"]}
+    }));
+    let old_text = original.to_string();
+    let old_dir = fixture.dir.clone();
+    // Mirror the real CLI: an immutable recovery recipe is explicit, not inferred
+    // from sockets or from the candidate's mutable configuration file.
+    let prepare_old = move || {
+        let plan = load_core_config_json_at(&old_text, &old_dir).ok()?;
+        let lifecycle = plan.lifecycle();
+        let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), PlatformNetworkCoverage::all());
+        let prepared = ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, test_policy())
+            .prepare().ok()?;
+        Some((prepared, lifecycle))
+    };
+    let (ready, lifecycle) = prepare_old().expect("prepare original");
+    let ready = ready.with_recovery_source(move || prepare_old().map(|(prepared, _)| prepared));
+    let mut host = CoreReloadHost::new(ready.start().expect("start original"), lifecycle);
+    let previous = host.active_control().expect("original generation");
+    let gate = previous.tcp_admission().expect("SOCKS pause gate");
+    assert!(!gate.addresses().contains(&SocketAddr::from((Ipv4Addr::LOCALHOST, dns_tcp))));
+    assert_eq!(query_dns_tcp_a_record(dns_tcp, 0x1100), Ipv4Addr::LOCALHOST);
+    assert_eq!(query_dns_udp_a_record(fixture.dns_port, 0x1101), Ipv4Addr::LOCALHOST);
+
+    let busy = crate::test_ports::reserve_v4_tcp().expect("hold a distinct API socket");
+    let mut candidate = original;
+    // Full cutover does not consume a retirement slot, even when the configured slots are zero.
+    candidate["general"]["limits"] = serde_json::json!({"maxDrainingGenerations": 0});
+    candidate["inbound"].as_array_mut().expect("inbounds").retain(|item| item["tag"] != "dns-udp");
+    candidate["general"]["api"] = serde_json::json!({
+        "enabled": true, "secret": "synthetic-reload-fixture", "protocols": ["weneedHttp"],
+        "listen": {"address": "127.0.0.1", "port": busy.local_addr().expect("reserved API address").port()}
+    });
+    let proposed = candidate.to_string();
+    let denied = host.reload_controlled(CoreReloadOptions::default(), false, || fixture.prepare(&proposed));
+    assert!(
+        matches!(denied, Err(CoreReloadError::Blocked(crate::CoreReloadBlock::InterruptionRequired))),
+        "{denied:?}"
+    );
+    assert!(!previous.status().shutdown_requested());
+    let original_tunnel = fixture.live_tunnel(b"original listener still serves");
+    wait_for_active_session(&host);
+
+    let failed = host.reload_controlled(CoreReloadOptions::default(), true, || fixture.prepare(&proposed));
+    assert!(matches!(failed, Err(CoreReloadError::Start(_))), "{failed:?}");
+    let current = host.snapshot();
+    assert_eq!(current.config_gen, 1, "{current:?}");
+    assert_eq!(current.last_recovery, Some(crate::CoreReloadRecovery::Rebuilt), "{current:?}");
+    assert_eq!(query_dns_udp_a_record(fixture.dns_port, 0x1102), Ipv4Addr::LOCALHOST);
+    assert_eq!(query_dns_tcp_a_record(dns_tcp, 0x1103), Ipv4Addr::LOCALHOST);
+    drop(original_tunnel);
+    drop(fixture.live_tunnel(b"rebuilt listener is serving"));
+    fixture.stop(host, &current);
 }
 
 #[test]

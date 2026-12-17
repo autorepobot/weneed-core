@@ -9,52 +9,28 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_reality_server_runtime::{DeadlineError, RuntimeError};
-use crate::connection_budget::StreamBudget;
+use weneed_platform_net::connection_budget::StreamBudget;
 use crate::native_socks_transport::{NativeFrontendReport, NativeTcpDispatcher};
-use crate::prefixed_io::PrefixedIo;
+use weneed_platform_net::prefixed_io::PrefixedIo;
 use crate::raw_server_async_session::select_establishment;
-use crate::raw_tls_config::{AcceptServerTlsOutcome, accept_server_tls_async_with_vision};
-use crate::reality_direct::RealityDirectControl;
+use crate::tls_bridge::{AcceptServerTlsOutcome, accept_server_tls_async_with_vision};
+use weneed_stream_transport::reality_direct::RealityDirectControl;
 use crate::reality_server_async_handshake::{RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix};
 use crate::reality_server_async_session::run_observed_fallback_relay;
-use crate::sni_router::{HandshakeDropGuard, SniRouterServices};
+use crate::inbound::{HandshakeDropGuard, InboundServices, InboundStream, PendingStream};
 use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver};
 use crate::socks_handshake::SocksHandshakeIoError;
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawUploadReady};
-use crate::socks_session::{SocksSessionError, SocksSessionPolicy};
+use crate::socks_session::SocksSessionError;
 use crate::TcpDispatchError;
 #[cfg(feature = "transport-grpc")]
 use super::transports::run_trojan_grpc_h2;
 #[cfg(feature = "transport-legacy-http")]
 use super::transports::run_trojan_legacy_http_h2;
-#[cfg(feature = "transport-xhttp")]
-use super::transports::{run_trojan_xhttp_h1, run_trojan_xhttp_h2};
 use super::wire_session::serve_trojan_established_io;
-use super::prepare::{TrojanInboundSecurity, TrojanInboundCarrier, PreparedTrojanInbound};
-
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-quic",
-    feature = "transport-mkcp"
-))]
-pub(super) struct RegisteredTrojanObserver(pub(super) crate::outbound_mux_pool::MuxRegistryGuard);
-
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-    feature = "transport-xhttp",
-    feature = "transport-quic",
-    feature = "transport-mkcp"
-))]
-impl AsyncSocksSessionObserver for RegisteredTrojanObserver {
-    fn core_session_id(&self) -> Option<usize> {
-        Some(self.0.id)
-    }
-
-    fn observe(&self, _event: AsyncSocksSessionEvent, _at: Instant) {}
-}
+use crate::inbound::transport::InboundTransport;
+use super::prepare::PreparedTrojanInbound;
+use crate::inbound::InboundSecurity;
 
 pub(super) fn handshake_read_err(kind: io::ErrorKind) -> AsyncSocksSessionError {
     SocksSessionError::Handshake(SocksHandshakeIoError::Read { kind }).into()
@@ -124,29 +100,23 @@ pub(super) fn observe_cancel<O: AsyncSocksSessionObserver + ?Sized>(
 /// Returns an `AsyncSocksSessionError` if establishment deadline overflows, TLS/REALITY handshake fails,
 /// or carrier/session dispatch fails.
 #[allow(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "public direct-listener entrypoint matches sniRouter dispatch signature and handles Plain/TLS/REALITY branches"
+    reason = "The three security branches retain one admission through carrier handoff"
 )]
-pub async fn serve_trojan_direct_listener<D, O>(
-    socket: crate::listener_socket::InboundStreamIo,
-    wire_buf: Vec<u8>,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+pub(crate) async fn serve_trojan_direct_listener(
+    request: PendingStream<'_>,
     prepared: &Arc<PreparedTrojanInbound>,
-    services: &Arc<SniRouterServices>,
-    dispatcher: &D,
-    admitted_at: Instant,
-    policy: SocksSessionPolicy,
-    cancellation: &CancellationToken,
-    observer: &O,
-    streams: &StreamBudget,
+    services: &Arc<InboundServices>,
     report: &mut AsyncRawSocksSessionReport,
-    handshake_guard: HandshakeDropGuard<'_, O>,
-) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
-where
-    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
-    O: AsyncSocksSessionObserver + ?Sized,
-{
+) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+    let PendingStream {
+        stream: InboundStream {
+            socket, endpoint, admitted_at, policy, cancellation, observer, streams,
+        },
+        prefix: wire_buf,
+        guard: handshake_guard,
+    } = request;
+    let dispatcher = services.tcp_dispatcher.as_ref();
     let verified_client = endpoint.verified_client();
     let verified_ip = endpoint.verified_client_ip();
     let route_local = endpoint.route_local();
@@ -163,7 +133,7 @@ where
     let _ = socket.set_nodelay(true);
 
     match &prepared.security {
-        TrojanInboundSecurity::None => {
+        InboundSecurity::None => {
             let io = PrefixedIo {
                 io: socket,
                 prefix: Bytes::from(wire_buf),
@@ -189,7 +159,7 @@ where
             ))
             .await
         }
-        TrojanInboundSecurity::Tls {
+        InboundSecurity::Tls {
             tls,
             reject_unknown_sni,
         } => {
@@ -234,7 +204,7 @@ where
                 return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
             };
             if *reject_unknown_sni
-                && !crate::api_runtime::sni_or_local_ip_matches_cert(
+                && !crate::tls_bridge::sni_or_local_ip_matches_cert(
                     tls,
                     tls_stream.requested_server_name(),
                     Some(socket_local.ip()),
@@ -244,7 +214,7 @@ where
                 return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
             }
             let (mtls_cancel, _mtls_guard) =
-                crate::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
+                weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             let outer_tls13 = tls_stream.negotiated_protocol_version()
                 == Some(rustls::ProtocolVersion::TLSv1_3);
             let reality_direct = if outer_tls13
@@ -292,8 +262,8 @@ where
             ))
             .await
         }
-        TrojanInboundSecurity::Reality(slot) => {
-            let Some(live) = slot.live.get() else {
+        InboundSecurity::Reality(slot) => {
+            let Some(live) = slot.get() else {
                 drop(handshake_guard);
                 return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
             };
@@ -410,11 +380,11 @@ pub(super) async fn serve_trojan_carrier_stream<IO, D, O>(
     reality_direct: Option<RealityDirectControl>,
     conn_sni: String,
     conn_alpn: String,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     local_addr: SocketAddr,
     deadline: Instant,
     prepared: &Arc<PreparedTrojanInbound>,
-    services: &Arc<SniRouterServices>,
+    services: &Arc<InboundServices>,
     dispatcher: &D,
     admitted_at: Instant,
     cancellation: &CancellationToken,
@@ -461,27 +431,27 @@ async fn serve_trojan_carrier_stream_dyn(
     reality_direct: Option<RealityDirectControl>,
     conn_sni: String,
     conn_alpn: String,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     local_addr: SocketAddr,
     deadline: Instant,
     prepared: &Arc<PreparedTrojanInbound>,
-    services: &Arc<SniRouterServices>,
+    services: &Arc<InboundServices>,
     dispatcher: &dyn NativeTcpDispatcher<Session = RawUploadReady>,
     admitted_at: Instant,
     cancellation: &CancellationToken,
     observer: &dyn AsyncSocksSessionObserver,
     streams: &StreamBudget,
     report: &mut AsyncRawSocksSessionReport,
-    handshake_guard: Option<crate::sni_router::DynHandshakeDropGuard<'_>>,
+    handshake_guard: Option<crate::inbound::DynHandshakeDropGuard<'_>>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
-    let is_tls = !matches!(prepared.security, TrojanInboundSecurity::None);
-    let is_reality = matches!(prepared.security, TrojanInboundSecurity::Reality(_));
+    let is_tls = !matches!(prepared.security, InboundSecurity::None);
+    let is_reality = matches!(prepared.security, InboundSecurity::Reality(_));
     let _ = (is_tls, is_reality);
 
-    match &prepared.carrier {
-        TrojanInboundCarrier::Tcp(Some(tcp_header)) => {
+    match &prepared.transport {
+        InboundTransport::Tcp(Some(tcp_header)) => {
             let io = match select_establishment(
-                crate::tcp_http_header::accept_server(io, tcp_header),
+                weneed_stream_transport::tcp_http_header::accept_server(io, tcp_header),
                 Some(deadline),
                 cancellation,
             )
@@ -518,7 +488,7 @@ async fn serve_trojan_carrier_stream_dyn(
             ))
             .await
         }
-        TrojanInboundCarrier::Tcp(None) => {
+        InboundTransport::Tcp(None) => {
             Box::pin(serve_trojan_established_io(
                 io,
                 outer_is_tls13_or_reality,
@@ -541,20 +511,21 @@ async fn serve_trojan_carrier_stream_dyn(
             .await
         }
         #[cfg(feature = "transport-ws")]
-        TrojanInboundCarrier::Ws(ws_opts) => {
+        InboundTransport::Ws(ws_opts) => {
             if is_tls && !conn_alpn.is_empty() && conn_alpn != "http/1.1" {
                 drop(handshake_guard);
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
             }
-            let ws_stream = match Box::pin(crate::ws_transport::server_upgrade(
-                io,
-                ws_opts.clone(),
+            let admission = crate::inbound_carrier::Admission::new(
+                &endpoint,
+                prepared.trusted_proxies.as_deref(),
+                (&services.log_runtime, &prepared.tag),
                 deadline,
-                cancellation.clone(),
-            ))
-            .await
-            {
-                Ok(s) => s,
+                cancellation,
+            );
+            let crate::inbound_carrier::Upgraded { shared, maintenance, endpoint } =
+                match Box::pin(admission.websocket(io, ws_opts)).await {
+                Ok(upgraded) => upgraded,
                 Err(_) if cancellation.is_cancelled() => {
                     drop(handshake_guard);
                     return Ok(observe_cancel(report, observer, admitted_at));
@@ -564,13 +535,7 @@ async fn serve_trojan_carrier_stream_dyn(
                     return Err(handshake_read_err(err.kind()));
                 }
             };
-            let endpoint = endpoint.with_resolved_http_xff(
-                prepared.trusted_proxies.as_deref(),
-                ws_stream.xff_headers().iter().map(String::as_bytes),
-                Some((services.log_runtime.as_ref(), prepared.tag.as_ref())),
-            );
-            let (shared, maintenance) = crate::ws_transport::shared_with_maintenance(ws_stream);
-            let mut serve_fut = Box::pin(serve_trojan_established_io(
+            let serve = Box::pin(serve_trojan_established_io(
                 shared,
                 false,
                 None,
@@ -589,28 +554,24 @@ async fn serve_trojan_carrier_stream_dyn(
                 report,
                 handshake_guard,
             ));
-            tokio::pin!(maintenance);
-            let res = tokio::select! {
-                biased;
-                res = &mut serve_fut => res,
-                () = &mut maintenance => Err(handshake_read_err(io::ErrorKind::BrokenPipe)),
-            };
-            let _ = maintenance.as_mut().get_mut().join_retirement().await;
-            res
+            let (result, _closure) =
+                crate::inbound_carrier::supervise(maintenance, serve, observer).await;
+            result.unwrap_or_else(|| Err(handshake_read_err(io::ErrorKind::BrokenPipe)))
         }
         #[cfg(feature = "transport-httpupgrade")]
-        TrojanInboundCarrier::HttpUpgrade(hu_plan) => {
+        InboundTransport::HttpUpgrade(hu_plan) => {
             if is_tls && !conn_alpn.is_empty() && conn_alpn != "http/1.1" {
                 drop(handshake_guard);
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
             }
-            let (upgraded, xff_headers) = match select_establishment(
-                crate::http_upgrade::accept_with_xff(io, hu_plan),
-                Some(deadline),
+            let admission = crate::inbound_carrier::Admission::new(
+                &endpoint,
+                prepared.trusted_proxies.as_deref(),
+                (&services.log_runtime, &prepared.tag),
+                deadline,
                 cancellation,
-            )
-            .await
-            {
+            );
+            let (upgraded, endpoint) = match admission.http_upgrade(io, hu_plan).await {
                 Ok(accepted) => accepted,
                 Err(err) => {
                     drop(handshake_guard);
@@ -620,11 +581,6 @@ async fn serve_trojan_carrier_stream_dyn(
                     return Err(handshake_read_err(err.kind()));
                 }
             };
-            let endpoint = endpoint.with_resolved_http_xff(
-                prepared.trusted_proxies.as_deref(),
-                xff_headers.iter().map(String::as_bytes),
-                Some((services.log_runtime.as_ref(), prepared.tag.as_ref())),
-            );
             Box::pin(serve_trojan_established_io(
                 upgraded,
                 false,
@@ -647,10 +603,10 @@ async fn serve_trojan_carrier_stream_dyn(
             .await
         }
         #[cfg(feature = "transport-legacy-http")]
-        TrojanInboundCarrier::LegacyHttp(http_plan) => {
+        InboundTransport::Http1(http_plan) | InboundTransport::H2(http_plan) => {
             use weneed_config_adapter::LegacyHttpVersions;
             let versions = http_plan.versions();
-            let is_ordinary_tls = matches!(prepared.security, TrojanInboundSecurity::Tls { .. });
+            let is_ordinary_tls = matches!(prepared.security, InboundSecurity::Tls { .. });
             if is_ordinary_tls {
                 let valid = match versions {
                     LegacyHttpVersions::H1Only => conn_alpn.is_empty() || conn_alpn == "http/1.1",
@@ -855,8 +811,8 @@ async fn serve_trojan_carrier_stream_dyn(
             .await
         }
         #[cfg(feature = "transport-grpc")]
-        TrojanInboundCarrier::Grpc(grpc_cfg) => {
-            if is_tls && conn_alpn != "h2" {
+        InboundTransport::Grpc { options: grpc_cfg, .. } => {
+            if is_tls && !is_reality && conn_alpn != "h2" {
                 drop(handshake_guard);
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
             }
@@ -869,9 +825,9 @@ async fn serve_trojan_carrier_stream_dyn(
                 drop(handshake_guard);
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
             }
-            let (act_io, activity) = crate::grpc_activity::H2ActivityIo::new(
+            let (act_io, activity) = weneed_stream_transport::grpc_activity::H2ActivityIo::new(
                 io,
-                crate::grpc_activity::H2ReadRole::Server,
+                weneed_stream_transport::grpc_activity::H2ReadRole::Server,
             );
             let max_streams = if services.max_streams_per_connection > 0 {
                 services.max_streams_per_connection
@@ -909,7 +865,7 @@ async fn serve_trojan_carrier_stream_dyn(
                 drop(handshake_guard);
                 return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
             };
-            let Ok(keepalive) = crate::grpc_activity::H2Keepalive::new(
+            let Ok(keepalive) = weneed_stream_transport::grpc_activity::H2Keepalive::new(
                 ping,
                 activity,
                 grpc_cfg.keepalive,
@@ -935,100 +891,20 @@ async fn serve_trojan_carrier_stream_dyn(
             .await
         }
         #[cfg(feature = "transport-xhttp")]
-        TrojanInboundCarrier::Xhttp(slot) => {
-            let Some(xhttp_rt) = slot.live.get().cloned() else {
-                drop(handshake_guard);
-                return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
-            };
+        InboundTransport::Xhttp(slot) => {
             drop(handshake_guard);
-            if !is_tls && !is_reality {
-                if xhttp_rt.has_h1 && xhttp_rt.allows_h2 {
-                    let mut io = io;
-                    let (is_h2, prefix) = match select_establishment(
-                        crate::xhttp_server::read_http_preface(&mut io),
-                        Some(deadline),
-                        cancellation,
-                    )
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(err) => {
-                            if cancellation.is_cancelled() {
-                                return Ok(observe_cancel(report, observer, admitted_at));
-                            }
-                            return Err(handshake_read_err(err.kind()));
-                        }
-                    };
-                    let prefixed = PrefixedIo { io, prefix };
-                    if is_h2 {
-                        Box::pin(run_trojan_xhttp_h2(prefixed, &xhttp_rt, endpoint, cancellation)).await;
-                    } else {
-                        Box::pin(run_trojan_xhttp_h1(prefixed, &xhttp_rt, endpoint, cancellation, prepared.shutdown_timeout)).await;
-                    }
-                } else if xhttp_rt.allows_h2 {
-                    Box::pin(run_trojan_xhttp_h2(io, &xhttp_rt, endpoint, cancellation)).await;
-                } else if xhttp_rt.has_h1 {
-                    Box::pin(run_trojan_xhttp_h1(io, &xhttp_rt, endpoint, cancellation, prepared.shutdown_timeout)).await;
-                } else {
-                    return Err(handshake_read_err(io::ErrorKind::InvalidData));
-                }
-            } else if is_reality {
-                let mut io = io;
-                let (is_h2, prefix) = match select_establishment(
-                    crate::xhttp_server::read_reality_preface(
-                        &mut io,
-                        Some(conn_alpn.as_bytes()),
-                        xhttp_rt.has_h1,
-                        xhttp_rt.allows_h2,
-                    ),
-                    Some(deadline),
-                    cancellation,
-                )
-                .await
-                {
-                    Ok(preface) => preface,
-                    Err(_) if cancellation.is_cancelled() => {
-                        return Ok(observe_cancel(report, observer, admitted_at));
-                    }
-                    Err(err) => return Err(handshake_read_err(err.kind())),
-                };
-                let io = PrefixedIo { io, prefix };
-                if is_h2 {
-                    Box::pin(run_trojan_xhttp_h2(io, &xhttp_rt, endpoint, cancellation)).await;
-                } else {
-                    Box::pin(run_trojan_xhttp_h1(
-                        io,
-                        &xhttp_rt,
-                        endpoint,
-                        cancellation,
-                        prepared.shutdown_timeout,
-                    ))
-                    .await;
-                }
-            } else {
-                match conn_alpn.as_str() {
-                    "h2" if xhttp_rt.allows_h2 => {
-                        Box::pin(run_trojan_xhttp_h2(io, &xhttp_rt, endpoint, cancellation)).await;
-                    }
-                    "http/1.1" | "" if xhttp_rt.has_h1 => {
-                        Box::pin(run_trojan_xhttp_h1(io, &xhttp_rt, endpoint, cancellation, prepared.shutdown_timeout)).await;
-                    }
-                    _ => return Err(handshake_read_err(io::ErrorKind::InvalidData)),
-                }
-            }
-            if cancellation.is_cancelled() {
-                Ok(AsyncRawSocksSessionTermination::Cancelled)
-            } else {
-                Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
-            }
+            let negotiated = (!conn_alpn.is_empty()).then_some(conn_alpn.as_bytes());
+            Box::pin(crate::inbound::transport::serve_xhttp_tcp(
+                io, slot, negotiated, endpoint, deadline, cancellation,
+            )).await
         }
         #[cfg(feature = "transport-quic")]
-        TrojanInboundCarrier::Quic(_) => {
+        InboundTransport::Quic(_) => {
             drop(handshake_guard);
             Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into())
         }
         #[cfg(feature = "transport-mkcp")]
-        TrojanInboundCarrier::Mkcp(_) => {
+        InboundTransport::Mkcp(_) => {
             drop(handshake_guard);
             Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into())
         }

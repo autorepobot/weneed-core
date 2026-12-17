@@ -76,11 +76,18 @@ impl Drop for StartupTimeoutWatchdog {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Retirement {
+    started: Instant,
+    grace: Option<Duration>,
+}
+
 pub(super) struct CoreSharedState {
     pub(super) network_monitor: Option<crate::NetworkMonitorObserver>,
     pub(super) lifecycle: CoreLifecycleState,
     pub(super) shutdown_requested: bool,
     pub(super) shutdown_started_at: Option<Instant>,
+    retirement: Option<Retirement>,
     pub(super) network_cancellation: Option<(ConfiguredNetworkCancellation, Duration)>,
     pub(super) native_raw_observer: Option<Arc<CoreNativeRawSocksObserver>>,
     pub(super) vless: Vec<crate::vless_reports::VlessReportSource>,
@@ -106,12 +113,13 @@ pub(super) struct CoreShared {
     pub(super) log_runtime: Mutex<Option<Arc<crate::LogRuntime>>>,
     pub(super) api_bridge: Mutex<Option<Arc<crate::api_runtime::ApiControlBridge>>>,
     pub(super) api_handoff: Mutex<Option<crate::api_runtime::ApiHandoffHandle>>,
+    rule_updates: Mutex<Option<crate::rule_set_manager::UpdateLease>>,
     pub(super) api_addrs: Mutex<Box<[SocketAddr]>>,
     pub(super) system_proxy_handoff: Mutex<Option<crate::system_proxy::SystemProxyHandoffHandle>>,
     pub(super) linux_netns_handoff: Mutex<Option<crate::netns_runtime::LinuxNetnsHandoffHandle>>,
     pub(super) reverse_handoff: Mutex<Option<crate::vless_reverse::ReverseReloadHandoffHandle>>,
     pub(super) startup_timed_out: Mutex<Option<Duration>>,
-    pub(super) accept_stop_hooks: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
+    pub(super) listeners: super::stream_listeners::StreamListeners,
     pub(super) state: Mutex<CoreSharedState>,
     pub(super) changed: Condvar,
 }
@@ -137,17 +145,19 @@ impl CoreShared {
             log_runtime: Mutex::new(None),
             api_bridge: Mutex::new(None),
             api_handoff: Mutex::new(None),
+            rule_updates: Mutex::new(None),
             api_addrs: Mutex::new(Box::new([])),
             system_proxy_handoff: Mutex::new(None),
             linux_netns_handoff: Mutex::new(None),
             reverse_handoff: Mutex::new(None),
             startup_timed_out: Mutex::new(None),
-            accept_stop_hooks: Mutex::new(Vec::new()),
+            listeners: super::stream_listeners::StreamListeners::default(),
             state: Mutex::new(CoreSharedState {
                 network_monitor: None,
                 lifecycle: CoreLifecycleState::Prepared,
                 shutdown_requested: false,
                 shutdown_started_at: None,
+                retirement: None,
                 network_cancellation: None,
                 native_raw_observer: None,
                 vless: Vec::new(),
@@ -193,6 +203,14 @@ impl CoreShared {
         lock_recover(&self.api_bridge).clone()
     }
 
+    pub(super) fn install_rule_updates(&self, updates: Option<crate::rule_set_manager::UpdateLease>) {
+        *lock_recover(&self.rule_updates) = updates;
+    }
+
+    pub(super) fn rule_updates(&self) -> Option<crate::rule_set_manager::UpdateLease> {
+        lock_recover(&self.rule_updates).clone()
+    }
+
     pub(super) fn install_api_handoff(&self, handoff: Option<crate::api_runtime::ApiHandoffHandle>) {
         *lock_recover(&self.api_handoff) = handoff;
     }
@@ -208,14 +226,9 @@ impl CoreShared {
         *lock_recover(&self.system_proxy_handoff) = handoff;
     }
 
-    pub(super) fn register_accept_stop_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
-        lock_recover(&self.accept_stop_hooks).push(Box::new(hook));
-    }
-
     pub(super) fn stop_accepting_listeners(&self) {
-        let hooks = std::mem::take(&mut *lock_recover(&self.accept_stop_hooks));
-        for hook in hooks {
-            hook();
+        if !self.listeners.stop(Duration::from_secs(2)) {
+            self.emit_runtime_warning("listener stop pending beyond the shutdown admission deadline");
         }
     }
 
@@ -367,25 +380,40 @@ impl CoreShared {
         self.service_cancellation.cancel();
     }
 
+    pub(super) fn retire_after_drain(&self, grace: Option<Duration>) {
+        self.skip_shutdown_drain();
+        let mut state = lock_recover(&self.state);
+        state.retirement = Some(Retirement { started: Instant::now(), grace });
+        self.changed.notify_all();
+    }
+
+    pub(super) fn retirement_due(&self) -> bool {
+        let Some(retiring) = lock_recover(&self.state).retirement else {
+            return false;
+        };
+        retiring.grace.is_some_and(|limit| retiring.started.elapsed() >= limit)
+            || !self.has_active_sessions()
+    }
+
     pub(super) fn wait_poll_or_shutdown(&self, interval: Duration) {
         let state = lock_recover(&self.state);
         if state.shutdown_requested || self.cancellation.is_cancelled() {
             return;
         }
-        let _ = self
-            .changed
-            .wait_timeout_while(state, interval, |s| !s.shutdown_requested);
+        let draining = state.retirement.is_some();
+        let interval = if draining { interval.min(Duration::from_millis(25)) } else { interval };
+        drop(self.changed.wait_timeout_while(state, interval, |s| {
+            !s.shutdown_requested && s.retirement.is_some() == draining
+        }));
     }
 
     pub(super) fn has_active_sessions(&self) -> bool {
-        if self.stats.active_connection_count() > 0 {
+        if self.listeners.busy() || self.stats.active_connection_count() > 0 {
             return true;
         }
         let state = lock_recover(&self.state);
-        state.native_raw_observer.as_ref().is_some_and(|obs| {
-            let snap = obs.snapshot();
-            snap.active > 0 || snap.registry_entries > 0 || snap.raw_io > 0
-        }) || state.vless.iter().any(|inbound| inbound.state.raw.snapshot().active > 0)
+        state.native_raw_observer.as_ref().is_some_and(|obs| obs.has_active_ingress())
+            || state.vless.iter().any(|inbound| inbound.state.raw.snapshot().active > 0)
     }
 
     pub(super) fn request_shutdown(&self) {

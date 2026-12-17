@@ -124,6 +124,8 @@ struct FixtureData {
     uploaded: Vec<u8>,
     upload_ends: usize,
     closes: usize,
+    skipped_graceful_close: bool,
+    close_error: Option<io::ErrorKind>,
 }
 
 #[derive(Default)]
@@ -154,7 +156,10 @@ impl NativeSocksWrite for TestWriter {
     fn close_session(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send + '_ {
         let mut data = self.0.data.lock().unwrap();
         data.closes += 1;
-        std::future::ready(Ok(()))
+        std::future::ready(data.close_error.map_or(Ok(()), |kind| Err(kind.into())))
+    }
+    fn skip_graceful_close(&self) {
+        self.0.data.lock().expect("close fixture").skipped_graceful_close = true;
     }
     fn abort_session(&self) {}
 }
@@ -447,6 +452,28 @@ async fn exercise_eof_order(upload_first: bool) {
         Ok(TestEnd::StreamingClosed)
     );
     assert_eq!(fixture.data.lock().unwrap().closes, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupted_relay_skips_graceful_close_and_retains_primary_outcome() {
+    let fixture = Arc::new(Fixture::default());
+    fixture.data.lock().expect("close fixture").close_error = Some(io::ErrorKind::TimedOut);
+    let mut writer = TestWriter(Arc::clone(&fixture));
+    let mut report = TestReport::default();
+    let outcome = close_ready(&mut writer, Ok(TestEnd::Cancelled), &(), &mut report, Instant::now()).await;
+    assert_eq!(outcome, Ok(TestEnd::Cancelled));
+    assert_eq!(report.close_error, None);
+    assert!(fixture.data.lock().expect("close fixture").skipped_graceful_close);
+    let error = SocksSessionError::RelayIo {
+        direction: crate::SocksRelayDirection::Downlink,
+        operation: crate::SocksRelayOperation::Read,
+        kind: io::ErrorKind::ConnectionReset,
+    };
+    let outcome = close_ready(&mut writer, Err(error), &(), &mut report, Instant::now()).await;
+    assert!(matches!(outcome, Err(SocksSessionError::RelayIo {
+        direction: crate::SocksRelayDirection::Downlink,
+        kind: io::ErrorKind::ConnectionReset, ..
+    })));
 }
 
 #[tokio::test(flavor = "current_thread")]

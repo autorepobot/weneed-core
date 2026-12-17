@@ -12,25 +12,25 @@ use weneed_reality_server_flight::CancellationToken;
 
 use super::connect_attempt::{check_lifetime, check_lifetime_counted, selected_lease_source};
 #[cfg(any(
-    feature = "tun-tcp",
+    feature = "udp-relay",
     feature = "transport-httpupgrade",
     feature = "transport-legacy-http",
     feature = "transport-mkcp",
-    feature = "transport-quic",
+    feature = "quic",
     feature = "transport-xhttp"
 ))]
 use super::connect_attempt::check_lifetime_with_lease;
 use super::socket_options::OutboundSocketOptionContext;
 #[cfg(any(
-    feature = "tun-tcp",
+    feature = "udp-relay",
     feature = "transport-httpupgrade",
     feature = "transport-legacy-http",
     feature = "transport-mkcp",
-    feature = "transport-quic",
+    feature = "quic",
     feature = "transport-xhttp"
 ))]
 use super::{ConnectedUdpPurpose, OutboundSocket, PreparedUdpSocket};
-#[cfg(any(feature = "tun-tcp", feature = "transport-mkcp"))]
+#[cfg(any(feature = "udp-relay", feature = "transport-mkcp"))]
 use super::LeasedUdpSocket;
 use super::{
     PlatformAddressFamily, PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose,
@@ -48,11 +48,11 @@ struct UdpBindOptions {
 }
 
 #[cfg(any(
-    feature = "tun-tcp",
+    feature = "udp-relay",
     feature = "transport-httpupgrade",
     feature = "transport-legacy-http",
     feature = "transport-mkcp",
-    feature = "transport-quic",
+    feature = "quic",
     feature = "transport-xhttp"
 ))]
 #[derive(Clone, Copy)]
@@ -323,7 +323,7 @@ impl PlatformNetwork {
     ///
     /// # Errors
     /// Returns [`PlatformNetworkError`] on budget, admission, policy, bind, or connect failure.
-    #[cfg(any(feature = "tun-tcp", feature = "transport-mkcp"))]
+    #[cfg(any(feature = "udp-relay", feature = "transport-mkcp"))]
     pub fn connect_udp_with_lease(
         &self,
         purpose: PlatformNetworkPurpose,
@@ -351,7 +351,7 @@ impl PlatformNetwork {
     ///
     /// # Errors
     /// Returns [`PlatformNetworkError`] on budget, admission, policy, bind, or connect failure.
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    #[cfg(feature = "quic")]
     pub fn prepare_quic_udp(
         &self,
         purpose: PlatformNetworkPurpose,
@@ -378,7 +378,7 @@ impl PlatformNetwork {
     ///
     /// # Errors
     /// Returns [`PlatformNetworkError`] on budget, admission, policy, or bind failure.
-    #[cfg(feature = "transport-xhttp-h3")]
+    #[cfg(feature = "quic")]
     pub fn prepare_shared_quic_udp(
         &self,
         purpose: PlatformNetworkPurpose,
@@ -409,7 +409,7 @@ impl PlatformNetwork {
         feature = "transport-httpupgrade",
         feature = "transport-legacy-http",
         feature = "transport-mkcp",
-        feature = "transport-quic",
+        feature = "quic",
         feature = "transport-xhttp"
     ))]
     pub fn prepare_udp_connect(
@@ -434,11 +434,11 @@ impl PlatformNetwork {
     }
 
     #[cfg(any(
-        feature = "tun-tcp",
+        feature = "udp-relay",
         feature = "transport-httpupgrade",
         feature = "transport-legacy-http",
         feature = "transport-mkcp",
-        feature = "transport-quic",
+        feature = "quic",
         feature = "transport-xhttp"
     ))]
     fn prepare_connected_udp(
@@ -458,13 +458,13 @@ impl PlatformNetwork {
         self.check_tun_self_loop(target.ip())?;
         let occupancy = self.reserve_outbound_socket()?;
         let (purpose, candidate) = match purpose {
-            #[cfg(any(feature = "tun-tcp", feature = "transport-mkcp", feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            #[cfg(any(feature = "udp-relay", feature = "transport-mkcp", feature = "quic"))]
             ConnectedUdpPurpose::Client(purpose) => (*purpose, self.authority.begin_candidate_scoped(scope)),
             #[cfg(any(
                 feature = "transport-httpupgrade",
                 feature = "transport-legacy-http",
                 feature = "transport-mkcp",
-                feature = "transport-quic",
+                feature = "quic",
                 feature = "transport-xhttp"
             ))]
             ConnectedUdpPurpose::ServerApplication => (
@@ -610,7 +610,7 @@ mod tests {
         assert!(bound_ok.is_ok(), "non-TUN target should bind cleanly: {bound_ok:?}");
 
         // Connected / shared QUIC UDP path (`prepare_connected_udp`) also rejects TUN self-loop targets.
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         {
             let conn_err = net
                 .connect_udp_with_lease(

@@ -5,6 +5,8 @@ use serde_json::{Map, Value};
 
 use crate::{ConfigError, ConfigErrorKind};
 
+pub(crate) mod canonical;
+
 #[derive(Clone)]
 pub(crate) struct JsonObject {
     path: String,

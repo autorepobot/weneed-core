@@ -349,7 +349,8 @@ fn record_dispatch_gated_by_needs_session_guard_prevents_static_online_ips_leak(
     assert!(collector.needs_session_guard());
 
     let ip: IpAddr = "203.0.113.99".parse().unwrap();
-    let user_ref = StatsUserRef::Wireguard {
+    let user_ref = StatsUserRef::Account {
+        protocol: weneed_routing_core::AccountProtocol::Wireguard,
         account_id: "peer-1",
         name: Some("peer-1"),
     };

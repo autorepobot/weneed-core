@@ -16,14 +16,14 @@ use weneed_platform_net::{
 };
 use weneed_routing_core::{Destination, Host, Network};
 
-use crate::dial_detour::{DetourBackend, DetourDialer, DetourHub};
+use crate::dial_detour_hooks::{DetourBackend, DetourDialer, DetourHub};
 use crate::native_socks_transport::NativeFuture;
 use crate::shadowsocks_udp::{
     ServerUdpDecodeOutcome, decode_server_udp_packet, encode_server_udp_reply,
 };
-use crate::tun_udp_outbound::{
-    ProtocolUdpReader, ProtocolUdpWriter, TunUdpConnection, TunUdpError, TunUdpOpen, TunUdpReader,
-    TunUdpWriter,
+use crate::udp_hooks::{
+    ProtocolUdpReader, ProtocolUdpWriter, UdpConnection, UdpDispatchError, UdpOpen, UdpReader,
+    UdpWriter,
 };
 
 fn test_ss_none_plan(port: u16) -> NativeShadowsocksOutboundPlan {
@@ -235,7 +235,7 @@ impl MockDetourUdpReader {
 }
 
 impl ProtocolUdpReader for MockDetourUdpReader {
-    fn recv(&mut self) -> NativeFuture<'_, Result<Vec<u8>, TunUdpError>> {
+    fn recv(&mut self) -> NativeFuture<'_, Result<Vec<u8>, UdpDispatchError>> {
         if let Some(calls) = &self.recv_calls {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -243,19 +243,19 @@ impl ProtocolUdpReader for MockDetourUdpReader {
             self.rx
                 .recv()
                 .await
-                .ok_or(TunUdpError::Io(io::ErrorKind::UnexpectedEof))
+                .ok_or(UdpDispatchError::Io(io::ErrorKind::UnexpectedEof))
         })
     }
 }
 
 struct MockDetourUdpWriter {
-    send_err: Option<TunUdpError>,
+    send_err: Option<UdpDispatchError>,
     echo_tx: Option<mpsc::Sender<Vec<u8>>>,
     sent_packets: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl ProtocolUdpWriter for MockDetourUdpWriter {
-    fn send<'a>(&'a mut self, payload: &'a [u8]) -> NativeFuture<'a, Result<(), TunUdpError>> {
+    fn send<'a>(&'a mut self, payload: &'a [u8]) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
         Box::pin(async move {
             if let Some(err) = self.send_err.clone() {
                 return Err(err);
@@ -267,17 +267,17 @@ impl ProtocolUdpWriter for MockDetourUdpWriter {
             if let Some(tx) = &self.echo_tx {
                 tx.send(payload.to_vec())
                     .await
-                    .map_err(|_| TunUdpError::Io(io::ErrorKind::BrokenPipe))?;
+                    .map_err(|_| UdpDispatchError::Io(io::ErrorKind::BrokenPipe))?;
             }
             Ok(())
         })
     }
 
-    fn finish(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>> {
+    fn finish(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(async { Ok(()) })
     }
 
-    fn close(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>> {
+    fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -312,7 +312,7 @@ impl DetourBackend for MockDetourBackend {
         target: Destination,
         _deadline: Instant,
         _cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<TunUdpOpen, PlatformNetworkError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<UdpOpen, PlatformNetworkError>> + Send + 'a>> {
         Box::pin(async move {
             self.opened_targets
                 .lock()
@@ -325,7 +325,7 @@ impl DetourBackend for MockDetourBackend {
             }
             if target.host() == &Host::Ip(self.live_ip) {
                 let (tx, rx) = mpsc::channel(4);
-                let conn = TunUdpConnection::from_parts(
+                let conn = UdpConnection::from_parts(
                     Box::new(MockDetourUdpReader::new(rx)),
                     Box::new(MockDetourUdpWriter {
                         send_err: None,
@@ -336,7 +336,7 @@ impl DetourBackend for MockDetourBackend {
                     #[cfg(feature = "transport-mkcp")]
                     None,
                 );
-                return Ok(TunUdpOpen {
+                return Ok(UdpOpen {
                     outbound_index,
                     connection: Some(conn),
                     stream: None,
@@ -368,9 +368,9 @@ async fn detour_native_udp_failover_advances_on_initial_send_unreachable_and_swa
     let detour = DetourDialer::new(0, Arc::clone(&hub));
 
     let (_unused_tx, initial_rx) = mpsc::channel(1);
-    let initial_reader = TunUdpReader::new(Box::new(MockDetourUdpReader::new(initial_rx)));
-    let initial_writer = TunUdpWriter::new(Box::new(MockDetourUdpWriter {
-        send_err: Some(TunUdpError::Io(io::ErrorKind::NetworkUnreachable)),
+    let initial_reader = UdpReader::new(Box::new(MockDetourUdpReader::new(initial_rx)));
+    let initial_writer = UdpWriter::new(Box::new(MockDetourUdpWriter {
+        send_err: Some(UdpDispatchError::Io(io::ErrorKind::NetworkUnreachable)),
         echo_tx: None,
         sent_packets: Arc::clone(&sent_packets),
     }));
@@ -426,9 +426,9 @@ async fn detour_native_udp_failover_advances_on_initial_send_unreachable_and_swa
     // Negative: non-local-unreachable error (ConnectionReset) must NOT fail over.
     let (_tx2, rx2) = mpsc::channel(1);
     let (_r2, mut w2) = build_detour_native_udp_pair_with_failover(
-        TunUdpReader::new(Box::new(MockDetourUdpReader::new(rx2))),
-        TunUdpWriter::new(Box::new(MockDetourUdpWriter {
-            send_err: Some(TunUdpError::Io(io::ErrorKind::ConnectionReset)),
+        UdpReader::new(Box::new(MockDetourUdpReader::new(rx2))),
+        UdpWriter::new(Box::new(MockDetourUdpWriter {
+            send_err: Some(UdpDispatchError::Io(io::ErrorKind::ConnectionReset)),
             echo_tx: None,
             sent_packets: Arc::clone(&sent_packets),
         })),
@@ -464,18 +464,18 @@ async fn detour_native_udp_candidate_zero_success_disarms_failover_without_cance
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Verify wrapped Selected/Dispatch(Platform) local-unreachable classification.
-    let wrapped_unreachable = TunUdpError::Selected {
+    let wrapped_unreachable = UdpDispatchError::Selected {
         index: 0,
-        error: Box::new(TunUdpError::Dispatch(crate::TcpDispatchError::Platform(
+        error: Box::new(UdpDispatchError::Dispatch(crate::TcpDispatchError::Platform(
             PlatformNetworkError::Connect {
                 kind: PlatformIoErrorKind::NetworkUnreachable,
             },
         ))),
     };
     assert!(is_local_unreachable_tun_udp_error(&wrapped_unreachable));
-    let wrapped_denied = TunUdpError::Selected {
+    let wrapped_denied = UdpDispatchError::Selected {
         index: 0,
-        error: Box::new(TunUdpError::Dispatch(crate::TcpDispatchError::Platform(
+        error: Box::new(UdpDispatchError::Dispatch(crate::TcpDispatchError::Platform(
             PlatformNetworkError::PolicyDenied {
                 reason: PlatformPolicyError::Denied,
             },
@@ -491,11 +491,11 @@ async fn detour_native_udp_candidate_zero_success_disarms_failover_without_cance
     let (echo_tx, initial_rx) = mpsc::channel(4);
     let recv_calls = Arc::new(AtomicUsize::new(0));
     let sent_packets = Arc::new(Mutex::new(Vec::new()));
-    let initial_reader = TunUdpReader::new(Box::new(MockDetourUdpReader {
+    let initial_reader = UdpReader::new(Box::new(MockDetourUdpReader {
         rx: initial_rx,
         recv_calls: Some(Arc::clone(&recv_calls)),
     }));
-    let initial_writer = TunUdpWriter::new(Box::new(MockDetourUdpWriter {
+    let initial_writer = UdpWriter::new(Box::new(MockDetourUdpWriter {
         send_err: None,
         echo_tx: Some(echo_tx),
         sent_packets,

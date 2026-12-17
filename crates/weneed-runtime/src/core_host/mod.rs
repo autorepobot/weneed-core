@@ -335,20 +335,23 @@ mod plan_prepare;
 mod plan_raw_and_dispatch;
 mod reports;
 mod shared;
+mod stream_listeners;
 mod control;
 mod prepared_plan;
+mod selection_state;
 mod instance_and_owned;
 mod supervisor;
 
 pub(crate) use reload_binds::{
     ReloadBindInventory, ReloadOverlapAssessment, ReloadOverlapKind,
 };
-pub(crate) use weneed_tls_certs::accept_stop::AcceptStopSignal;
+pub(crate) use weneed_platform_net::accept_stop::AcceptStopSignal;
 pub use builders::{ConfiguredCoreInstanceBuilder, CoreInstanceBuilder};
 pub use control::CoreControl;
 pub use instance_and_owned::CoreInstance;
 pub(crate) use instance_and_owned::CoreOwned;
 pub use prepared_plan::PreparedCorePlan;
+pub(crate) use selection_state::restore_selections;
 pub use reports::{
     CoreCleanupFailure, CoreRunReport, CoreRuntimeFailure, CoreStartError,
     CoreStartFailure, CoreStatus, CoreVlessEndpointStartFailure, CoreWaitError, DrainOutcome,

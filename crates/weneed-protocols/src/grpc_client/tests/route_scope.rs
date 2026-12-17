@@ -5,7 +5,7 @@
 //! Each probe preserves the current parent and checks remote HEADERS counts.
 use super::network_evolution::{network_pool, network_snapshot};
 use super::*;
-use crate::network_authority::PathId;
+use weneed_platform_net::network_authority::PathId;
 use crate::network_notification_test_source::Updates;
 use crate::{NetworkAdmissionError, PlatformNetwork};
 use std::collections::BTreeMap;

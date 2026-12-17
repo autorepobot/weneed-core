@@ -4,34 +4,34 @@
 //! Native `protocol: "direct"` raw TCP/UDP port-forwarding and injected stream inbound.
 
 use std::collections::BTreeMap;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::collections::HashMap;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::sync::Mutex;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::sync::mpsc;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::task::JoinSet;
 use weneed_config_adapter::{AddressPlan, DirectInboundPlan, DirectTarget};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_config_adapter::InboundAccessControl;
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::{Destination, DomainName, Host, Network};
 use weneed_routing_core::{InboundIdentity, InboundProtocol};
 
-use crate::connection_budget::StreamBudget;
+use weneed_platform_net::connection_budget::StreamBudget;
 use crate::http_proxy_inbound::InboundClientIo;
 use crate::native_socks_transport::{
     NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
@@ -40,28 +40,28 @@ use crate::socks_async_session::{
     AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver,
 };
 use crate::socks_handshake::{PendingSocksConnect, SocksReplyVersion};
-#[cfg(feature = "tun-tcp")]
-use crate::stats_runtime::StatsCollector;
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::{TunUdpDispatcher, TunUdpError};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
+use crate::stats_hooks::DynStatsCollector;
+#[cfg(feature = "udp-relay")]
+use crate::udp_hooks::{UdpDispatcher, UdpDispatchError};
+#[cfg(feature = "udp-relay")]
 use crate::PolicyEnforcer;
 use crate::{SocksConnectHost, SocksSessionError, SocksSessionPolicy, TcpDispatchError};
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 const MAX_DIRECT_UDP_SESSIONS: usize = 1024;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 const DIRECT_UDP_CHANNEL_CAPACITY: usize = 64;
 
 /// Prepared runtime state for one `protocol: "direct"` inbound handler.
 pub struct PreparedDirectInbound {
     identity: Arc<InboundIdentity>,
     plan: DirectInboundPlan,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     policy_profile: Option<Box<str>>,
     override_targets_rr: AtomicUsize,
     port_map_rr: BTreeMap<u16, AtomicUsize>,
-    dns_hijack: Option<crate::tun_dns::SocketDnsHijack>,
+    dns_hijack: Option<weneed_dns::tun_dns::SocketDnsHijack>,
 }
 
 impl PreparedDirectInbound {
@@ -76,12 +76,12 @@ impl PreparedDirectInbound {
             .keys()
             .map(|&port| (port, AtomicUsize::new(0)))
             .collect();
-        #[cfg(not(feature = "tun-tcp"))]
+        #[cfg(not(feature = "udp-relay"))]
         drop(policy_profile);
         Self {
             identity: Arc::new(InboundIdentity::new(tag, InboundProtocol::Direct)),
             plan,
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             policy_profile,
             override_targets_rr: AtomicUsize::new(0),
             port_map_rr,
@@ -92,7 +92,7 @@ impl PreparedDirectInbound {
     #[must_use]
     pub fn with_dns_hijack(
         mut self,
-        hijack: Option<crate::tun_dns::SocketDnsHijack>,
+        hijack: Option<weneed_dns::tun_dns::SocketDnsHijack>,
     ) -> Self {
         self.dns_hijack = hijack;
         self
@@ -163,7 +163,7 @@ impl PreparedDirectInbound {
         (host, port, unassigned_host)
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     fn effective_udp_idle_timeout(&self, policy_enforcer: &PolicyEnforcer) -> Option<Duration> {
         match self.plan.udp_timeout_secs() {
             Some(0) => None,
@@ -194,7 +194,7 @@ fn target_to_connect_host(target: &DirectTarget) -> (SocksConnectHost, u16, bool
     (address_plan_to_connect_host(&target.host), target.port, false)
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn connect_host_to_destination(
     host: SocksConnectHost,
     port: u16,
@@ -491,17 +491,17 @@ where
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 type DirectUdpSessionMap = Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>>;
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct DirectUdpSessionGuard {
     sessions: DirectUdpSessionMap,
     peer_addr: SocketAddr,
     tx: mpsc::Sender<Vec<u8>>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl Drop for DirectUdpSessionGuard {
     fn drop(&mut self) {
         let mut map = self
@@ -517,7 +517,7 @@ impl Drop for DirectUdpSessionGuard {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -527,14 +527,15 @@ pub async fn run_direct_udp_listener(
     socket: Arc<tokio::net::UdpSocket>,
     access_control: Option<Arc<InboundAccessControl>>,
     direct: Arc<PreparedDirectInbound>,
-    udp_dispatcher: Arc<dyn TunUdpDispatcher>,
+    udp_dispatcher: Arc<dyn UdpDispatcher>,
     policy_enforcer: Arc<PolicyEnforcer>,
-    stats: Arc<StatsCollector>,
+    stats: DynStatsCollector,
     outbound_tags: Arc<[Box<str>]>,
     establishment_timeout: Duration,
     shutdown_timeout: Duration,
-    resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
-    parent: CancellationToken,
+    resource_budgets: Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>,
+    registry: Arc<crate::vless_raw_state::RawRegistry>,
+    accept_stop: CancellationToken,
     stop: CancellationToken,
 ) {
     let local_port = match socket.local_addr() {
@@ -551,7 +552,6 @@ pub async fn run_direct_udp_listener(
         while let Some(_res) = join_set.try_join_next() {}
         let recv_res = tokio::select! {
             biased;
-            () = parent.cancelled() => break,
             () = stop.cancelled() => break,
             res = socket.recv_from(&mut buf) => res,
         };
@@ -595,6 +595,9 @@ pub async fn run_direct_udp_listener(
                         map.remove(&peer_addr);
                     }
                     drop(map);
+                    if accept_stop.is_cancelled() {
+                        continue;
+                    }
                     // Fall through with `returned` to recreate NAT session cleanly.
                     let (host, port, unassigned_host) = direct.select_own_listener_target(local_port);
                     let Ok(dest) = connect_host_to_destination(host, port) else {
@@ -615,12 +618,17 @@ pub async fn run_direct_udp_listener(
                         idle_timeout,
                         &resource_budgets,
                         &sessions,
+                        &registry,
+                        &accept_stop,
                         &stop,
                         &mut join_set,
                     );
                     continue;
                 }
             }
+        }
+        if accept_stop.is_cancelled() {
+            continue;
         }
         let (host, port, unassigned_host) = direct.select_own_listener_target(local_port);
         let Ok(dest) = connect_host_to_destination(host, port) else {
@@ -641,6 +649,8 @@ pub async fn run_direct_udp_listener(
             idle_timeout,
             &resource_budgets,
             &sessions,
+            &registry,
+            &accept_stop,
             &stop,
             &mut join_set,
         );
@@ -661,7 +671,7 @@ pub async fn run_direct_udp_listener(
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_arguments,
     reason = "Internal UDP session spawner forwards listener service handles into the spawned task"
@@ -673,17 +683,22 @@ fn spawn_udp_session(
     peer_addr: SocketAddr,
     socket: &Arc<tokio::net::UdpSocket>,
     direct: &Arc<PreparedDirectInbound>,
-    udp_dispatcher: &Arc<dyn TunUdpDispatcher>,
+    udp_dispatcher: &Arc<dyn UdpDispatcher>,
     policy_enforcer: &Arc<PolicyEnforcer>,
-    stats: &Arc<StatsCollector>,
+    stats: &DynStatsCollector,
     outbound_tags: &Arc<[Box<str>]>,
     establishment_timeout: Duration,
     idle_timeout: Option<Duration>,
-    resource_budgets: &Arc<crate::connection_budget::CoreResourceBudgets>,
+    resource_budgets: &Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>,
     sessions: &DirectUdpSessionMap,
+    registry: &Arc<crate::vless_raw_state::RawRegistry>,
+    accept_stop: &CancellationToken,
     stop: &CancellationToken,
     join_set: &mut JoinSet<()>,
 ) {
+    let Some(activity) = registry.admit_ingress(accept_stop) else {
+        return;
+    };
     let Some(udp_session_permit) = resource_budgets.reserve_udp_session() else {
         return;
     };
@@ -707,6 +722,7 @@ fn spawn_udp_session(
     let stop_ref = stop.clone();
 
     join_set.spawn(async move {
+        let _activity = activity;
         let _udp_session_permit = udp_session_permit;
         let _guard = DirectUdpSessionGuard {
             sessions: sessions_ref,
@@ -733,7 +749,7 @@ fn spawn_udp_session(
     });
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -747,9 +763,9 @@ async fn run_udp_session(
     peer_addr: SocketAddr,
     socket: Arc<tokio::net::UdpSocket>,
     direct: Arc<PreparedDirectInbound>,
-    udp_dispatcher: Arc<dyn TunUdpDispatcher>,
+    udp_dispatcher: Arc<dyn UdpDispatcher>,
     policy_enforcer: Arc<PolicyEnforcer>,
-    stats: Arc<StatsCollector>,
+    stats: DynStatsCollector,
     outbound_tags: Arc<[Box<str>]>,
     establishment_timeout: Duration,
     idle_timeout: Option<Duration>,
@@ -795,7 +811,7 @@ async fn run_udp_session(
     };
     let open = match open_res {
         Ok(open) => open,
-        Err(TunUdpError::Dispatch(TcpDispatchError::DnsIntercept)) => {
+        Err(UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept)) => {
             if let Some(hijack) = direct.dns_hijack.as_ref()
                 && let Ok(dns) = hijack.for_inbound(Arc::clone(&direct.identity))
             {
@@ -921,7 +937,7 @@ async fn run_udp_session(
     stats.record_bytes(Some(inbound_tag), outbound_tag, None, up_bytes, down_bytes);
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_arguments,
     reason = "Direct DNS-hijack datagram helper passes socket, policy, counters, and idle-tracking state"
@@ -930,7 +946,7 @@ async fn handle_direct_dns_udp_packet(
     pkt: Vec<u8>,
     peer_addr: SocketAddr,
     dest_port: u16,
-    dns: &crate::tun_dns::TunDns,
+    dns: &weneed_dns::tun_dns::TunDns,
     admitted: &crate::AdmittedPolicySession,
     socket: &tokio::net::UdpSocket,
     stop: &CancellationToken,
@@ -960,7 +976,7 @@ async fn handle_direct_dns_udp_packet(
     true
 }
 
-#[cfg(all(test, feature = "tun-tcp"))]
+#[cfg(all(test, feature = "udp-relay"))]
 mod direct_inbound_edge_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -972,12 +988,12 @@ mod direct_inbound_edge_tests {
         opened: Arc<AtomicBool>,
     }
 
-    impl TunUdpDispatcher for TighteningMockUdpDispatcher {
+    impl UdpDispatcher for TighteningMockUdpDispatcher {
         fn open_destination<'a>(
             &'a self,
             _req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
             _cancel: &'a CancellationToken,
-        ) -> crate::native_socks_transport::NativeFuture<'a, Result<crate::udp_hooks::TunUdpOpen, TunUdpError>> {
+        ) -> crate::native_socks_transport::NativeFuture<'a, Result<crate::udp_hooks::UdpOpen, UdpDispatchError>> {
             self.opened.store(true, Ordering::SeqCst);
             let route_override = self.route_override;
             Box::pin(async move {
@@ -987,9 +1003,9 @@ mod direct_inbound_edge_tests {
                     let _keep_dn_open = dn_tx;
                     while up_rx.recv().await.is_some() {}
                 });
-                Ok(crate::udp_hooks::TunUdpOpen {
+                Ok(crate::udp_hooks::UdpOpen {
                     outbound_index: 0,
-                    connection: Some(crate::udp_hooks::TunUdpConnection::from_channel(
+                    connection: Some(crate::udp_hooks::UdpConnection::from_channel(
                         dn_rx, up_tx,
                     )),
                     stream: None,
@@ -1042,7 +1058,7 @@ mod direct_inbound_edge_tests {
             weneed_config_adapter::NativeConnectionPolicyPlan::default(),
             Arc::new(weneed_platform_net::NtpClock::new(false)),
         ));
-        let stats: Arc<StatsCollector> = Arc::new(crate::stats_hooks::NoopStatsSink);
+        let stats: DynStatsCollector = Arc::new(crate::stats_hooks::NoopStatsSink);
         let outbound_tags: Arc<[Box<str>]> = Arc::from(vec![Box::from("direct-out")]);
         let dest = Destination::new(Network::Udp, Host::Ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))), 53);
 
@@ -1051,7 +1067,7 @@ mod direct_inbound_edge_tests {
             let direct = make_direct("");
             let tighten_called = Arc::new(AtomicUsize::new(0));
             let opened = Arc::new(AtomicBool::new(false));
-            let dispatcher: Arc<dyn TunUdpDispatcher> = Arc::new(TighteningMockUdpDispatcher {
+            let dispatcher: Arc<dyn UdpDispatcher> = Arc::new(TighteningMockUdpDispatcher {
                 route_override: None,
                 outbound_tighten: Some(Duration::from_millis(80)),
                 tighten_called: Arc::clone(&tighten_called),
@@ -1092,7 +1108,7 @@ mod direct_inbound_edge_tests {
             assert_eq!(direct.udp_timeout_secs(), Some(10));
             let tighten_called = Arc::new(AtomicUsize::new(0));
             let opened = Arc::new(AtomicBool::new(false));
-            let dispatcher: Arc<dyn TunUdpDispatcher> = Arc::new(TighteningMockUdpDispatcher {
+            let dispatcher: Arc<dyn UdpDispatcher> = Arc::new(TighteningMockUdpDispatcher {
                 route_override: None,
                 outbound_tighten: Some(Duration::from_millis(50)),
                 tighten_called: Arc::clone(&tighten_called),

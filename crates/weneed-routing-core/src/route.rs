@@ -6,8 +6,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use crate::dns::normalize_answers;
+use crate::inbound::InboundIdentity;
 use crate::native::{
-    InboundIdentity, IngressContext, MatchTarget, NativeRouteAction, NativeRouteRule, RejectMethod,
+    IngressContext, MatchTarget, NativeRouteAction, NativeRouteRule, RejectMethod,
     RouteOptions, RouteRuleExt,
 };
 use crate::neighbor::canonicalize_ip;

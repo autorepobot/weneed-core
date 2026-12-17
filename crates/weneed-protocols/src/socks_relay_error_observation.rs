@@ -44,7 +44,7 @@ fn source_labels(error: &(dyn Error + 'static)) -> String {
             node = h2.get_io().map(|inner| inner as &(dyn Error + 'static));
             continue;
         }
-        let label = if let Some(runtime) = current.downcast_ref::<crate::vless::VlessRuntimeError>()
+        let label = if let Some(runtime) = current.downcast_ref::<weneed_stream_transport::vless::VlessRuntimeError>()
         {
             runtime_label(runtime)
         } else if let Some(session) = current.downcast_ref::<weneed_vless_session::SessionError>() {
@@ -72,8 +72,8 @@ fn source_labels(error: &(dyn Error + 'static)) -> String {
     out
 }
 
-fn runtime_label(error: &crate::vless::VlessRuntimeError) -> &'static str {
-    use crate::vless::VlessRuntimeError as E;
+fn runtime_label(error: &weneed_stream_transport::vless::VlessRuntimeError) -> &'static str {
+    use weneed_stream_transport::vless::VlessRuntimeError as E;
     match error {
         E::Session(_) => "vless_runtime:session",
         E::UnsupportedCommand(_) => "vless_runtime:unsupported_command",
@@ -113,7 +113,7 @@ mod tests {
     fn preserves_typed_vless_wire_io_and_original_os_code() {
         let error = io::Error::new(
             io::ErrorKind::ConnectionAborted,
-            crate::vless::VlessRuntimeError::Session(weneed_vless_session::SessionError::Wire(
+            weneed_stream_transport::vless::VlessRuntimeError::Session(weneed_vless_session::SessionError::Wire(
                 weneed_vless_wire::WireError::Io(io::Error::from_raw_os_error(10054)),
             )),
         );
@@ -125,9 +125,9 @@ mod tests {
         let inner = error
             .get_ref()
             .unwrap()
-            .downcast_ref::<crate::vless::VlessRuntimeError>()
+            .downcast_ref::<weneed_stream_transport::vless::VlessRuntimeError>()
             .unwrap();
-        assert!(matches!(inner, crate::vless::VlessRuntimeError::Session(_)));
+        assert!(matches!(inner, weneed_stream_transport::vless::VlessRuntimeError::Session(_)));
     }
 
     struct NeverFormat;

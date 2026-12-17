@@ -16,7 +16,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -29,43 +29,32 @@ use weneed_anytls_session::{
     ServerSettings, TargetAddress, encode_frames,
 };
 use weneed_config_adapter::{
-    InboundHandlerPlan, NativeAnyTlsInboundPlan, RealityServerPlan, RealityTargetPlan,
-    StreamNetwork, StreamSecurityPlan,
+    InboundHandlerPlan, NativeAnyTlsInboundPlan, StreamNetwork, StreamSecurityPlan,
 };
 use weneed_reality_server_flight::CancellationToken;
-use weneed_reality_server_runtime::{
-    DeadlineError, RealityServerAlpnProfile, RealityServerRuntime, RuntimeError,
-};
-use weneed_routing_core::{
-    DomainName, InboundIdentity, InboundProtocol,
-};
+use weneed_reality_server_runtime::{DeadlineError, RuntimeError};
+use weneed_routing_core::{InboundIdentity, InboundProtocol};
 
 use crate::anytls_accounts::{AnyTlsAuthOutcome, AnyTlsAuthenticatedUser, AnyTlsInboundRuntime};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::anytls_uot::{TokioUotIo, UotLengthReader, UotMultiReader, decode_socks5_addr_async, encode_addr_parser_dest};
-use crate::connection_budget::{StreamBudget, StreamPermit};
+use weneed_platform_net::connection_budget::{StreamBudget, StreamPermit};
 use crate::connection_policy::AdmittedPolicySession;
 use crate::native_socks_transport::{
     NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
-use crate::ntp_sync::NtpClock;
-use crate::outbound_mux_pool::{MuxRegistryGuard, NullMuxObserver};
-use crate::prefixed_io::PrefixedIo;
-use crate::raw_server_async_observe::RawServerAsyncObserver;
+use weneed_platform_net::ntp_clock::NtpClock;
+use crate::hooks::NullMuxObserver;
+use weneed_platform_net::prefixed_io::PrefixedIo;
 use crate::raw_server_async_session::select_establishment;
-use crate::raw_tls_config::{
-    AcceptServerTlsOutcome, PreparedServerTls, accept_server_tls_async,
-    prepared_server_with_admission,
-};
-use crate::reality_server::{PreparedRealityServerInputs, RealityServer};
-use crate::reality_server_async_cpu::{RealityCpuHandle, RealityCpuOwner};
+use crate::tls_bridge::{AcceptServerTlsOutcome, accept_server_tls_async};
+use weneed_tls_certs::raw_tls_config::prepared_server_with_admission;
+use crate::inbound_reality::InboundRealitySlot;
 use crate::reality_server_async_handshake::{
     RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix,
 };
-use crate::reality_server_async_observe::RealityServerAsyncObserver;
 use crate::reality_server_async_session::run_observed_fallback_relay;
-use crate::server_network::ServerNetwork;
-use crate::sni_router::{HandshakeDropGuard, SniRouterServices};
+use crate::inbound::{HandshakeDropGuard, InboundSecurity, InboundServices, InboundStream, PendingStream};
 use crate::socks_async_session::{
     AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver,
 };
@@ -75,11 +64,11 @@ use crate::socks_handshake::{
 use crate::socks_raw_async_session::{
     AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawUploadReady,
 };
-use crate::socks_session::{SocksSessionError, SocksSessionPolicy};
-use crate::stats_runtime::NewConnectionMetadata;
+use crate::socks_session::SocksSessionError;
+use crate::stats_hooks::NewConnectionMetadata;
 use crate::{PlatformNetworkPurpose, TcpDispatchError};
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 const MAX_ANYTLS_UDP_FRAME: usize = u16::MAX as usize;
 
 const MAX_PADDING0_BYTES: usize = u16::MAX as usize;
@@ -131,158 +120,6 @@ mod rejected_stream_ids_tests {
     }
 }
 
-enum AnyTlsRealityTarget {
-    Literal(SocketAddr),
-    Placeholder,
-}
-
-struct LiveAnyTlsReality {
-    runtime: Arc<RealityServerRuntime>,
-    network: Arc<ServerNetwork>,
-    target_endpoint: crate::reality_server_async_handshake::RealityAsyncTargetEndpoint,
-    cpu: RealityCpuHandle,
-    raw_observer: RawServerAsyncObserver,
-    reality_observer: RealityServerAsyncObserver,
-}
-
-pub struct AnyTlsRealitySlot {
-    inputs: Mutex<Option<PreparedRealityServerInputs>>,
-    target: AnyTlsRealityTarget,
-    target_endpoint: crate::reality_server_async_handshake::RealityAsyncTargetEndpoint,
-    live: OnceLock<LiveAnyTlsReality>,
-}
-
-impl AnyTlsRealitySlot {
-    fn prepare(plan: &RealityServerPlan, has_alpn_fallback: bool) -> Result<Self, &'static str> {
-        let target = match plan.target() {
-            RealityTargetPlan::Unix { .. } => {
-                #[cfg(not(unix))]
-                {
-                    return Err("Unix REALITY target is unsupported on this platform");
-                }
-                #[cfg(unix)]
-                {
-                    AnyTlsRealityTarget::Placeholder
-                }
-            }
-            RealityTargetPlan::Tcp { .. }
-                if plan.detour_index().is_some() || plan.domain_resolver().is_some() =>
-            {
-                AnyTlsRealityTarget::Placeholder
-            }
-            RealityTargetPlan::Tcp { host, port } => {
-                if let Ok(ip) = host.parse::<IpAddr>() {
-                    AnyTlsRealityTarget::Literal(SocketAddr::new(ip.to_canonical(), *port))
-                } else {
-                    let _validated = DomainName::new(host)
-                        .map_err(|_| "AnyTLS REALITY target domain is invalid")?;
-                    AnyTlsRealityTarget::Placeholder
-                }
-            }
-        };
-        let target_endpoint =
-            crate::reality_server_async_handshake::RealityAsyncTargetEndpoint::from_plan(plan)
-                .unwrap_or_default();
-        let alpn = if has_alpn_fallback {
-            RealityServerAlpnProfile::H2AndHttp1
-        } else {
-            RealityServerAlpnProfile::None
-        };
-        let inputs = RealityServer::prepare_inputs(plan, alpn)
-            .map_err(|_| "AnyTLS REALITY security preparation failed")?;
-        Ok(Self {
-            inputs: Mutex::new(Some(inputs)),
-            target,
-            target_endpoint,
-            live: OnceLock::new(),
-        })
-    }
-
-    /// Starts the embedded REALITY server runtime for this `AnyTLS` inbound if not already live.
-    /// Starts the REALITY handshake CPU worker pool for this `AnyTLS` slot.
-    ///
-    /// # Errors
-    /// Returns an I/O error if REALITY inputs were already consumed, DNS/target resolution fails, or CPU worker startup fails.
-    pub fn start(
-        &self,
-        params: &crate::inbound_reality::InboundRealityStartParams<'_>,
-    ) -> io::Result<Option<RealityCpuOwner>> {
-        let crate::inbound_reality::InboundRealityStartParams {
-            max_active_connections,
-            max_pending_handshakes,
-            resolution_backend,
-            platform,
-            operation_timeout,
-            poll,
-            parent,
-            stop,
-        } = *params;
-        if self.live.get().is_some() {
-            return Ok(None);
-        }
-        let inputs = self
-            .inputs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .ok_or_else(|| io::Error::other("AnyTLS REALITY inputs already consumed"))?;
-        let network = Arc::new(ServerNetwork::new(
-            resolution_backend.clone(),
-            platform.clone(),
-            operation_timeout,
-            poll,
-        ));
-        drop(
-            network
-                .begin(parent)
-                .map_err(|err| io::Error::other(err.to_string()))?,
-        );
-        let runtime = match &self.target {
-            AnyTlsRealityTarget::Placeholder => inputs
-                .with_target_connector(network.reality_connector())
-                .into_async_runtime_with_placeholder(),
-            AnyTlsRealityTarget::Literal(addr) => inputs
-                .with_target_connector(network.reality_connector())
-                .with_resolved_target(*addr)
-                .map_err(|err| io::Error::other(err.to_string()))?
-                .into_runtime(),
-        };
-        let cpu_owner = RealityCpuOwner::start(max_pending_handshakes.max(1), stop.clone())
-            .map_err(|err| io::Error::other(err.to_string()))?;
-        let reality_observer = RealityServerAsyncObserver::default();
-        reality_observer.configure_fallback_limit(
-            runtime.fallback_limits().max_connections,
-            max_active_connections.max(1),
-        );
-        reality_observer.install_cpu(cpu_owner.state());
-        let raw_observer = RawServerAsyncObserver::new(
-            max_active_connections.max(1),
-            max_pending_handshakes.max(1),
-        );
-        raw_observer.install_reality(reality_observer.clone());
-        let cpu = cpu_owner.handle();
-        let _ = self.live.set(LiveAnyTlsReality {
-            runtime,
-            network,
-            target_endpoint: self.target_endpoint.clone(),
-            cpu,
-            raw_observer,
-            reality_observer,
-        });
-        Ok(Some(cpu_owner))
-    }
-}
-
-#[derive(Clone)]
-pub enum AnyTlsInboundSecurity {
-    None,
-    Tls {
-        tls: PreparedServerTls,
-        reject_unknown_sni: bool,
-    },
-    Reality(Arc<AnyTlsRealitySlot>),
-}
-
 /// Prepared immutable configuration and live account handle for one `AnyTLS` inbound.
 #[derive(Clone)]
 pub struct PreparedAnyTlsInbound {
@@ -291,7 +128,7 @@ pub struct PreparedAnyTlsInbound {
     pub runtime: AnyTlsInboundRuntime,
     pub identity: Arc<InboundIdentity>,
     pub server_padding: Arc<PaddingScheme>,
-    pub security: AnyTlsInboundSecurity,
+    pub security: InboundSecurity,
 }
 
 impl PreparedAnyTlsInbound {
@@ -315,7 +152,7 @@ impl PreparedAnyTlsInbound {
         .map_err(|_| "invalid AnyTLS inbound paddingScheme")?;
 
         let security = match handler.stream() {
-            None => AnyTlsInboundSecurity::None,
+            None => InboundSecurity::None,
             Some(stream) => {
                 if stream.network() != StreamNetwork::Tcp
                     || stream.address().is_some()
@@ -324,14 +161,14 @@ impl PreparedAnyTlsInbound {
                     return Err("AnyTLS inbound stream transport must be tcp");
                 }
                 match stream.security() {
-                    StreamSecurityPlan::None => AnyTlsInboundSecurity::None,
+                    StreamSecurityPlan::None => InboundSecurity::None,
                     StreamSecurityPlan::Tls(tls_plan) => {
                         let raw_tls = tls_plan
                             .raw_server()
                             .ok_or("AnyTLS TLS inbound requires server TLS material")?;
                         let prepared = prepared_server_with_admission(raw_tls)
                             .map_err(|_| "AnyTLS TLS server configuration failed")?;
-                        AnyTlsInboundSecurity::Tls {
+                        InboundSecurity::Tls {
                             tls: prepared,
                             reject_unknown_sni: raw_tls.reject_unknown_sni(),
                         }
@@ -341,7 +178,7 @@ impl PreparedAnyTlsInbound {
                     )) => {
                         let has_alpn_fallback =
                             plan.fallbacks().iter().any(|fb| !fb.alpn.is_empty());
-                        AnyTlsInboundSecurity::Reality(Arc::new(AnyTlsRealitySlot::prepare(
+                        InboundSecurity::Reality(Arc::new(InboundRealitySlot::prepare(
                             real_plan,
                             has_alpn_fallback,
                         )?))
@@ -365,20 +202,6 @@ impl PreparedAnyTlsInbound {
             server_padding: Arc::new(server_padding),
             security,
         })
-    }
-
-    /// Starts the embedded REALITY runtime when this inbound uses REALITY security.
-    ///
-    /// # Errors
-    /// Returns an I/O error if REALITY startup fails.
-    pub fn start_reality_if_needed(
-        &self,
-        params: &crate::inbound_reality::InboundRealityStartParams<'_>,
-    ) -> io::Result<Option<RealityCpuOwner>> {
-        match &self.security {
-            AnyTlsInboundSecurity::Reality(slot) => slot.start(params),
-            AnyTlsInboundSecurity::None | AnyTlsInboundSecurity::Tls { .. } => Ok(None),
-        }
     }
 }
 
@@ -411,29 +234,23 @@ fn observe_cancel<O: AsyncSocksSessionObserver + ?Sized>(
 /// # Errors
 /// Returns [`AsyncSocksSessionError`] if establishment deadline overflows, handshake/TLS fails, or authentication is rejected.
 #[allow(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Matches direct inbound dispatcher contract across none, TLS, and REALITY"
+    reason = "The three security branches retain one admission through carrier handoff"
 )]
-pub async fn serve_anytls_direct_listener<D, O>(
-    socket: crate::listener_socket::InboundStreamIo,
-    wire_buf: Vec<u8>,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+pub(crate) async fn serve_anytls_direct_listener(
+    request: PendingStream<'_>,
     prepared: &PreparedAnyTlsInbound,
-    services: &SniRouterServices,
-    dispatcher: &D,
-    admitted_at: Instant,
-    policy: SocksSessionPolicy,
-    cancellation: &CancellationToken,
-    observer: &O,
-    streams: &StreamBudget,
+    services: &InboundServices,
     report: &mut AsyncRawSocksSessionReport,
-    handshake_guard: HandshakeDropGuard<'_, O>,
-) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
-where
-    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
-    O: AsyncSocksSessionObserver + ?Sized,
-{
+) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+    let PendingStream {
+        stream: InboundStream {
+            socket, endpoint, admitted_at, policy, cancellation, observer, streams,
+        },
+        prefix: wire_buf,
+        guard: handshake_guard,
+    } = request;
+    let dispatcher = services.tcp_dispatcher.as_ref();
     let verified_client = endpoint.verified_client();
     let verified_ip = endpoint.verified_client_ip();
     let route_local = endpoint.route_local();
@@ -448,7 +265,7 @@ where
     };
 
     match &prepared.security {
-        AnyTlsInboundSecurity::None => {
+        InboundSecurity::None => {
             let io = PrefixedIo {
                 io: socket,
                 prefix: Bytes::from(wire_buf),
@@ -471,7 +288,7 @@ where
             )
             .await
         }
-        AnyTlsInboundSecurity::Tls {
+        InboundSecurity::Tls {
             tls,
             reject_unknown_sni,
         } => {
@@ -514,7 +331,7 @@ where
                 return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
             };
             if *reject_unknown_sni
-                && !crate::api_runtime::sni_or_local_ip_matches_cert(
+                && !crate::tls_bridge::sni_or_local_ip_matches_cert(
                     tls,
                     tls_stream.requested_server_name(),
                     Some(socket_local.ip()),
@@ -524,7 +341,7 @@ where
                 return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
             }
             let (mtls_cancel, _mtls_guard) =
-                crate::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
+                weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             let conn_sni = tls_stream
                 .requested_server_name()
                 .unwrap_or_default()
@@ -550,8 +367,8 @@ where
             )
             .await
         }
-        AnyTlsInboundSecurity::Reality(slot) => {
-            let Some(live) = slot.live.get() else {
+        InboundSecurity::Reality(slot) => {
+            let Some(live) = slot.get() else {
                 drop(handshake_guard);
                 return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
             };
@@ -637,10 +454,10 @@ async fn serve_anytls_plaintext_io<IO, D, O>(
     mut io: IO,
     conn_sni: String,
     conn_alpn: String,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     deadline: Instant,
     prepared: &PreparedAnyTlsInbound,
-    services: &SniRouterServices,
+    services: &InboundServices,
     dispatcher: &D,
     admitted_at: Instant,
     cancellation: &CancellationToken,
@@ -1134,9 +951,9 @@ async fn run_anytls_session<IO, D>(
     auth_user: AnyTlsAuthenticatedUser,
     verified_peer: Option<SocketAddr>,
     local_addr: SocketAddr,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     prepared: &PreparedAnyTlsInbound,
-    services: &SniRouterServices,
+    services: &InboundServices,
     dispatcher: &D,
     cancellation: &CancellationToken,
     streams: &StreamBudget,
@@ -1190,9 +1007,9 @@ where
     let ctx = Arc::new(AnyTlsSessionContext {
         inbound_tag: prepared.tag.clone(),
         identity: Arc::clone(&prepared.identity),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         udp_relay: prepared.plan.udp_relay(),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         udp_nat: prepared.plan.udp_nat(),
         verified_peer,
         local_addr,
@@ -1200,12 +1017,12 @@ where
         auth_user: auth_user.clone(),
         admitted_policy: shared_policy,
         services_registry: Arc::clone(&services.registry),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         udp_dispatcher: services.udp_dispatcher.clone(),
         stats: Arc::clone(&services.stats),
         outbound_tags: Arc::clone(&services.outbound_tags),
         establishment_timeout: services.establishment_timeout,
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         resource_budgets: Arc::clone(&services.resource_budgets),
         frame_tx: frame_tx.clone(),
     });
@@ -1428,23 +1245,23 @@ async fn read_next_frame<R: AsyncRead + Unpin>(
 struct AnyTlsSessionContext {
     inbound_tag: Box<str>,
     identity: Arc<InboundIdentity>,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     udp_relay: bool,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     udp_nat: weneed_config_adapter::NativeTunUdpNatPlan,
     verified_peer: Option<SocketAddr>,
     local_addr: SocketAddr,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     auth_user: AnyTlsAuthenticatedUser,
     admitted_policy: Option<Arc<AdmittedPolicySession>>,
     services_registry: Arc<crate::vless_raw_state::RawRegistry>,
-    #[cfg(feature = "tun-tcp")]
-    udp_dispatcher: Option<Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>>,
-    stats: Arc<crate::stats_runtime::StatsCollector>,
+    #[cfg(feature = "udp-relay")]
+    udp_dispatcher: Option<Arc<dyn crate::udp_hooks::UdpDispatcher>>,
+    stats: crate::stats_hooks::DynStatsCollector,
     outbound_tags: Arc<[Box<str>]>,
     establishment_timeout: Duration,
-    #[cfg(feature = "tun-tcp")]
-    resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
+    #[cfg(feature = "udp-relay")]
+    resource_budgets: Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>,
     frame_tx: mpsc::Sender<ServerWireMsg>,
 }
 
@@ -1597,13 +1414,13 @@ async fn handle_anytls_substream(
     // Pre-route `sing-uot` magic-domain interception (`udpRelay: false` rejects before TCP routing).
     if target.is_uot_v2() || target.is_uot_v1() {
         let _sub_policy = sub_policy;
-        #[cfg(not(feature = "tun-tcp"))]
+        #[cfg(not(feature = "udp-relay"))]
         {
             let _ = ctx.send_synack(sid, peer_version, Some("UDP relay disabled")).await;
             writer.send_fin_if_needed().await;
             return;
         }
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         {
             if !ctx.udp_relay {
                 let _ = ctx.send_synack(sid, peer_version, Some("UDP relay disabled")).await;
@@ -1658,7 +1475,8 @@ async fn handle_anytls_substream(
         Vec::new(),
         Some(Arc::clone(&ctx.identity)),
         weneed_routing_core::InboundPrincipal::authenticated(
-            weneed_routing_core::OwnedInboundUser::AnyTls {
+            weneed_routing_core::OwnedInboundUser::Account {
+                protocol: weneed_routing_core::AccountProtocol::AnyTls,
                 account_id: ctx.auth_user.account_id.clone(),
                 name: ctx.auth_user.name.clone(),
             },
@@ -1704,7 +1522,7 @@ async fn handle_anytls_substream(
         }
     }
 
-    let reg_guard = MuxRegistryGuard::register(&ctx.services_registry);
+    let reg_guard = ctx.services_registry.register();
     let mut sniff_source = AnyTlsSniffSource {
         reader: &mut cr,
         ctx: &ctx,
@@ -1717,7 +1535,7 @@ async fn handle_anytls_substream(
     let outcome = dispatcher
         .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
             pending: &pending,
-            session_id: Some(reg_guard.id),
+            session_id: Some(reg_guard.id()),
             deadline: setup_deadline,
             cancel: &cancel,
             scope: None,
@@ -1782,7 +1600,7 @@ async fn handle_anytls_substream(
             selected_outbound,
         )
         .map(|timeouts| {
-            timeouts.with_live_counters(dispatcher.live_conn_counters(Some(reg_guard.id)))
+            timeouts.with_live_counters(dispatcher.live_conn_counters(Some(reg_guard.id())))
         });
     let guarded = ready.with_policy_guard(sub_policy, timeouts);
     let mut report = AsyncRawSocksSessionReport::new_report();
@@ -1816,7 +1634,7 @@ async fn handle_anytls_substream(
     );
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -1829,7 +1647,7 @@ async fn serve_anytls_uot_stream(
     mut reader: AnyTlsServerReader,
     mut writer: AnyTlsServerWriter,
     ctx: &AnyTlsSessionContext,
-    udp_dispatcher: Arc<dyn crate::tun_udp_outbound::TunUdpDispatcher>,
+    udp_dispatcher: Arc<dyn crate::udp_hooks::UdpDispatcher>,
     setup_deadline: Instant,
     cancel: &CancellationToken,
 ) {
@@ -1888,7 +1706,8 @@ async fn serve_anytls_uot_stream(
                         unassigned_host: false,
                     },
                     principal: weneed_routing_core::InboundPrincipal::authenticated(
-                        weneed_routing_core::OwnedInboundUser::AnyTls {
+                        weneed_routing_core::OwnedInboundUser::Account {
+                            protocol: weneed_routing_core::AccountProtocol::AnyTls,
                             account_id: ctx.auth_user.account_id.clone(),
                             name: ctx.auth_user.name.clone(),
                         },
@@ -1901,16 +1720,17 @@ async fn serve_anytls_uot_stream(
             .await
         {
             Ok(open) => open,
-            Err(crate::udp_hooks::TunUdpError::Dispatch(TcpDispatchError::DnsIntercept))
+            Err(crate::udp_hooks::UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept))
                 if udp_dispatcher.dns_hijack().is_some() =>
             {
                 let user = weneed_routing_core::InboundPrincipal::authenticated(
-                    weneed_routing_core::OwnedInboundUser::AnyTls {
+                    weneed_routing_core::OwnedInboundUser::Account {
+                        protocol: weneed_routing_core::AccountProtocol::AnyTls,
                         account_id: ctx.auth_user.account_id.clone(),
                         name: ctx.auth_user.name.clone(),
                     },
                 );
-                let Ok(open) = crate::udp_hooks::TunUdpConnection::open_dns_hijack(
+                let Ok(open) = crate::udp_hooks::UdpConnection::open_dns_hijack(
                     udp_dispatcher.dns_hijack(),
                     crate::udp_hooks::UdpDnsHijackRequest {
                         identity: Arc::clone(&ctx.identity),
@@ -2053,7 +1873,8 @@ async fn serve_anytls_uot_stream(
             ctx.verified_peer,
             None,
             weneed_routing_core::InboundPrincipal::authenticated(
-                weneed_routing_core::OwnedInboundUser::AnyTls {
+                weneed_routing_core::OwnedInboundUser::Account {
+                    protocol: weneed_routing_core::AccountProtocol::AnyTls,
                     account_id: ctx.auth_user.account_id.clone(),
                     name: ctx.auth_user.name.clone(),
                 },

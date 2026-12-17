@@ -18,8 +18,8 @@ use weneed_config_adapter::{
 use weneed_reality_server_flight::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::config_driven_dns::state_store::sha256_bytes;
-use crate::ntp_sync::{NtpClock, system_now_unix_ms};
+use weneed_dns::config_driven_dns::state_store::sha256_bytes;
+use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
 
 const MAX_HYSTERIA2_LIVE_ACCOUNTS: usize = 1024;
 

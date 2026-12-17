@@ -14,7 +14,7 @@ default = []
 test-support = [
     "weneed-platform-net/test-support",
     "weneed-tun-tcp/test-support",
-    "weneed-xhttp/test-support",
+    "weneed-stream-transport/test-support",
     "weneed-protocols/test-support",
 ]
 tun-tcp = [
@@ -27,19 +27,16 @@ tun-tcp = [
 transport-ws = [
     "experimental-vless-raw-async",
     "weneed-platform-net/transport-ws",
-    "weneed-xhttp/transport-ws",
     "weneed-protocols/transport-ws",
 ]
 transport-httpupgrade = [
     "experimental-vless-raw-async",
     "weneed-platform-net/transport-httpupgrade",
-    "weneed-xhttp/transport-httpupgrade",
     "weneed-protocols/transport-httpupgrade",
 ]
 transport-grpc = [
     "experimental-vless-raw-async",
     "weneed-platform-net/transport-grpc",
-    "weneed-xhttp/transport-grpc",
     "weneed-protocols/transport-grpc",
 ]
 transport-legacy-http = [
@@ -50,29 +47,28 @@ transport-legacy-http = [
 transport-xhttp = [
     "experimental-vless-raw-async",
     "weneed-platform-net/transport-xhttp",
-    "weneed-xhttp/transport-xhttp",
     "weneed-protocols/transport-xhttp",
 ]
+quic = ["weneed-platform-net/quic", "weneed-protocols/quic"]
 transport-xhttp-h3 = [
+    "quic",
     "transport-xhttp",
     "experimental-h3",
     "weneed-config-adapter/transport-xhttp-h3",
     "weneed-platform-net/transport-xhttp-h3",
     "weneed-dns/transport-xhttp-h3",
-    "weneed-xhttp/transport-xhttp-h3",
     "weneed-protocols/transport-xhttp-h3",
 ]
 transport-mkcp = [
     "experimental-vless-raw-async",
     "weneed-platform-net/transport-mkcp",
-    "weneed-xhttp/transport-mkcp",
     "weneed-protocols/transport-mkcp",
 ]
 transport-quic = [
+    "quic",
     "experimental-vless-raw-async",
     "weneed-platform-net/transport-quic",
     "weneed-dns/transport-quic",
-    "weneed-xhttp/transport-quic",
     "weneed-protocols/transport-quic",
 ]
 transport-anytls = [
@@ -81,12 +77,14 @@ transport-anytls = [
     "weneed-protocols/transport-anytls",
 ]
 transport-hysteria2 = [
-    "transport-xhttp-h3",
+    "quic",
+    "experimental-vless-raw-async",
     "weneed-platform-net/transport-hysteria2",
     "weneed-protocols/transport-hysteria2",
 ]
 transport-tuic = [
-    "transport-xhttp-h3",
+    "quic",
+    "experimental-vless-raw-async",
     "weneed-platform-net/transport-tuic",
     "weneed-protocols/transport-tuic",
 ]
@@ -94,13 +92,11 @@ experimental-vless-raw-async = [
     "tokio/rt-multi-thread",
     "weneed-platform-net/experimental-vless-raw-async",
     "weneed-tls-certs/experimental-vless-raw-async",
-    "weneed-xhttp/experimental-vless-raw-async",
     "weneed-protocols/experimental-vless-raw-async",
 ]
 experimental-h3 = [
     "weneed-config-adapter/experimental-h3",
     "weneed-platform-net/experimental-h3",
-    "weneed-xhttp/experimental-h3",
     "weneed-protocols/experimental-h3",
 ]
 
@@ -108,7 +104,7 @@ experimental-h3 = [
 weneed-platform-net = { path = "../weneed-platform-net" }
 weneed-tls-certs = { path = "../weneed-tls-certs" }
 weneed-dns = { path = "../weneed-dns" }
-weneed-xhttp = { path = "../weneed-xhttp" }
+weneed-stream-transport = { path = "../weneed-stream-transport" }
 weneed-protocols = { path = "../weneed-protocols" }
 weneed-tun-tcp = { path = "../weneed-tun-tcp" }
 weneed-network-source = { path = "../weneed-network-source" }

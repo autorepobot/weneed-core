@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::timeout;
 
-use crate::xhttp_h1_codec::{
+use weneed_stream_transport::http1::{
     H1BodyFraming, H1ChunkDecoder, H1CodecError, H1CodecLimits, H1HeadDecode, H1Header,
     H1RequestHead, H1ResponseToEncode, H1StreamingResponseToEncode, decode_h1_request_head,
     encode_h1_response, encode_h1_streaming_response_head,

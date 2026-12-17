@@ -25,9 +25,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream as TokioTcpStream;
 use weneed_routing_core::{Destination, DnsResolverId, DomainName, Host, Network, ResolveQuery};
 
-use crate::platform_network::OutboundSocket;
+use weneed_platform_net::platform_network::OutboundSocket;
 use crate::raw_server_async_observe::{ObservedAsyncIo, RawServerAsyncObserver, TlsBoundaryObserver};
-use crate::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 use crate::reality_server_async_buffer::{BufferKind, BufferLease, OwnedClientWire, RealityHandshakeBufferState};
 use crate::reality_server_async_cpu::RealityCpuHandle;
 use crate::reality_server_async_observe::{
@@ -240,7 +240,7 @@ impl RealityAsyncHandshakeContext {
     }
 }
 
-pub use weneed_xhttp::hooks::AuthenticatedRealityServerProof;
+pub use weneed_stream_transport::hooks::AuthenticatedRealityServerProof;
 
 pub struct RealityAuthenticatedAsyncHandoff<C = TokioTcpStream> {
     stream: Box<RustlsAsyncStream<ServerConnection, ObservedAsyncIo<C>>>,
@@ -391,7 +391,7 @@ async fn forward_client_hello_to_target(
                 target.inner_ref().peer_socket_addr(),
                 verified_client,
             );
-            let encoded = crate::proxy_protocol::encode_proxy_protocol_header(
+            let encoded = weneed_stream_transport::proxy_protocol::encode_proxy_protocol_header(
                 runtime.proxy_protocol(),
                 verified_client,
                 dst,
@@ -801,10 +801,10 @@ async fn connect_reality_endpoint(
             .map(RealityTargetIo::Tcp),
         #[cfg(unix)]
         RealityAsyncTargetEndpoint::Unix { path } => {
-            let (stream, lease) = crate::unix_outbound::connect_outbound_unix_stream(
+            let (stream, lease) = crate::plain_tcp::connect_outbound_unix_stream(
                 network.platform(),
                 path,
-                crate::unix_outbound::UnixDialBuffers::default(),
+                crate::policy_types::UnixDialBuffers::default(),
                 deadline,
                 cancellation,
                 None,
@@ -1011,7 +1011,7 @@ async fn dial_single_detour_destination(
     attempt_deadline: Instant,
     cancellation: &CancellationToken,
 ) -> Result<RealityTargetIo, RealityIpDialFailure> {
-    match crate::raw_native::connect_detour_plain_tcp(
+    match crate::plain_tcp::connect_detour_plain_tcp(
         detour_platform,
         target,
         attempt_deadline,

@@ -1,40 +1,40 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::sync::mpsc;
 use tokio::sync::{Mutex, Notify};
-use weneed_config_adapter::{
-    NativeMultiplexProtocol, NativeOutboundMultiplexPlan, VlessUdpEncoding,
-};
+use weneed_config_adapter::{NativeMultiplexProtocol, NativeOutboundMultiplexPlan};
+#[cfg(feature = "udp-relay")]
+use weneed_config_adapter::VlessUdpEncoding;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::Destination as RouteDest;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_vless_wire::Destination;
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::TcpDispatchError;
 use crate::ResolverScope;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::sing_mux::{STREAM_FLAG_ADDR, STREAM_FLAG_UDP, SingMuxUdpStream};
 use crate::sing_mux::{SingMuxClientSession, StreamRequest, sing_mux_destination};
 use crate::socks_raw_async_session::RawUploadReady;
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::{TunUdpConnection, TunUdpError};
+#[cfg(feature = "udp-relay")]
+use weneed_protocols::udp_hooks::{UdpConnection, UdpDispatchError};
 use crate::vless_raw_native::RawEndpoint;
 use crate::vless_raw_state::{
     RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind, VlessRawPhase as Phase,
 };
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::MUX_CHANNEL_CAP;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::client::{MuxUdpReader, MuxUdpWriter};
 use super::client::{
     MuxCoolClientSession, MuxTcpStreamReader, MuxTcpStreamWriter, MuxUploadReady,
@@ -147,6 +147,7 @@ impl Drop for WaiterSlot<'_> {
 
 pub(crate) struct OutboundMuxPool {
     pub(super) plan: NativeOutboundMultiplexPlan,
+    #[cfg(feature = "udp-relay")]
     pub(super) udp_encoding: Option<VlessUdpEncoding>,
     pub(super) carrier_endpoint: Box<RawEndpoint>,
     pub(super) state: Mutex<MuxPoolState>,
@@ -158,12 +159,14 @@ pub(crate) struct OutboundMuxPool {
 impl OutboundMuxPool {
     pub(crate) fn new(
         plan: NativeOutboundMultiplexPlan,
+        #[cfg(feature = "udp-relay")]
         udp_encoding: Option<VlessUdpEncoding>,
         carrier_endpoint: RawEndpoint,
     ) -> Self {
         crate::protocols_runtime_bridge::ensure_protocols_runtime_hooks_installed();
         Self {
             plan,
+            #[cfg(feature = "udp-relay")]
             udp_encoding,
             carrier_endpoint: Box::new(carrier_endpoint),
             state: Mutex::new(MuxPoolState {
@@ -468,7 +471,7 @@ impl OutboundMuxPool {
             let _ = brutal_tcp;
             let sess = MuxCoolClientSession::start(
                 carrier,
-                #[cfg(feature = "tun-tcp")]
+                #[cfg(feature = "udp-relay")]
                 self.udp_encoding,
                 carrier_cancel.clone(),
             );
@@ -530,7 +533,7 @@ impl OutboundMuxPool {
         .await
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(crate) async fn open_udp_with_mode(
         &self,
         target: &RouteDest,
@@ -538,19 +541,19 @@ impl OutboundMuxPool {
         deadline: Instant,
         cancel: &CancellationToken,
         expected_scope: Option<ResolverScope>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
+    ) -> Result<UdpConnection, UdpDispatchError> {
         Box::pin(async move {
         if self.plan.only_tcp {
-            return Err(TunUdpError::Unsupported);
+            return Err(UdpDispatchError::Unsupported);
         }
         let carrier = self
             .acquire_carrier(deadline, cancel, expected_scope)
             .await
             .map_err(|e| match e.kind {
-                Kind::Cancelled => TunUdpError::Dispatch(TcpDispatchError::Cancelled),
-                Kind::Deadline => TunUdpError::Dispatch(TcpDispatchError::DeadlineExceeded),
-                Kind::Platform(p) => TunUdpError::Platform(p),
-                _ => TunUdpError::Dispatch(TcpDispatchError::EndpointEstablishment {
+                Kind::Cancelled => UdpDispatchError::Dispatch(TcpDispatchError::Cancelled),
+                Kind::Deadline => UdpDispatchError::Dispatch(TcpDispatchError::DeadlineExceeded),
+                Kind::Platform(p) => UdpDispatchError::Platform(p),
+                _ => UdpDispatchError::Dispatch(TcpDispatchError::EndpointEstablishment {
                     protocol: self.carrier_endpoint.protocol_label(),
                 }),
             })?;
@@ -569,9 +572,9 @@ impl OutboundMuxPool {
                 };
                 let stream = tokio::select! {
                     biased;
-                    () = cancel.cancelled() => return Err(TunUdpError::Dispatch(TcpDispatchError::Cancelled)),
-                    () = tokio::time::sleep_until(deadline.into()) => return Err(TunUdpError::Dispatch(TcpDispatchError::DeadlineExceeded)),
-                    res = sess.open_stream(&req) => res.map_err(|_| TunUdpError::Wire)?,
+                    () = cancel.cancelled() => return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled)),
+                    () = tokio::time::sleep_until(deadline.into()) => return Err(UdpDispatchError::Dispatch(TcpDispatchError::DeadlineExceeded)),
+                    res = sess.open_stream(&req) => res.map_err(|_| UdpDispatchError::Wire)?,
                 };
                 let (in_tx, in_rx) =
                     mpsc::channel::<io::Result<(Destination, Vec<u8>)>>(MUX_CHANNEL_CAP);
@@ -610,7 +613,7 @@ impl OutboundMuxPool {
                         }
                     }
                 });
-                Ok(crate::tun_udp_outbound::RuntimeUdpConnection::Mux {
+                Ok(crate::udp_outbound::RuntimeUdpConnection::Mux {
                     reader: MuxUdpReader::SingMux {
                         rx: in_rx,
                         multi_target: allow_multi_target,
@@ -629,8 +632,8 @@ impl OutboundMuxPool {
                 let (reader, writer) = sess
                     .open_udp_with_mode(target, allow_multi_target)
                     .await
-                    .map_err(|_| TunUdpError::Wire)?;
-                Ok(crate::tun_udp_outbound::RuntimeUdpConnection::Mux { reader, writer }.into())
+                    .map_err(|_| UdpDispatchError::Wire)?;
+                Ok(crate::udp_outbound::RuntimeUdpConnection::Mux { reader, writer }.into())
             }
         }
         })
@@ -653,6 +656,25 @@ impl OutboundMuxPool {
             }
         }
     }
+
+    pub(crate) async fn shutdown_bounded(&self, deadline: Instant) -> bool {
+        self.pool_cancel.cancel();
+        let carriers = {
+            let mut guard = self.state.lock().await;
+            guard.closed = true;
+            std::mem::take(&mut guard.carriers)
+        };
+        self.state_changed.notify_waiters();
+        let mut clean = true;
+        for c in carriers {
+            c.cancel.cancel();
+            match &c.backend {
+                CarrierBackend::SingMux(s) => clean &= s.shutdown_bounded(deadline).await,
+                CarrierBackend::MuxCool(s) => s.shutdown().await,
+            }
+        }
+        clean
+    }
 }
 
 #[cfg(test)]
@@ -666,7 +688,7 @@ mod mux_pool_policy_tests {
         let cancel = CancellationToken::new();
         let sess = MuxCoolClientSession::start(
             a,
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             None,
             cancel.clone(),
         );
@@ -683,7 +705,7 @@ mod mux_pool_policy_tests {
             let c = CancellationToken::new();
             let mc = MuxCoolClientSession::start(
                 s_a,
-                #[cfg(feature = "tun-tcp")]
+                #[cfg(feature = "udp-relay")]
                 None,
                 c.clone(),
             );

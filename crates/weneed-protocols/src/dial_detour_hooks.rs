@@ -15,11 +15,11 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, Host};
 
 use crate::PlatformNetworkError;
-use crate::platform_network::PlatformIoErrorKind;
+use weneed_platform_net::platform_network::PlatformIoErrorKind;
 #[cfg(feature = "experimental-vless-raw-async")]
-use crate::platform_network::PlatformPolicyError;
-#[cfg(feature = "tun-tcp")]
-use crate::udp_hooks::{TunUdpError, TunUdpOpen};
+use weneed_platform_net::platform_network::PlatformPolicyError;
+#[cfg(feature = "udp-relay")]
+use crate::udp_hooks::{UdpDispatchError, UdpOpen};
 
 #[cfg(feature = "experimental-vless-raw-async")]
 #[must_use]
@@ -37,12 +37,12 @@ pub fn map_dispatch_error_to_platform(err: &crate::TcpDispatchError) -> Platform
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[must_use]
-pub fn map_udp_error_to_platform(err: &TunUdpError) -> PlatformNetworkError {
+pub fn map_udp_error_to_platform(err: &UdpDispatchError) -> PlatformNetworkError {
     match err {
-        TunUdpError::Platform(p) => *p,
-        TunUdpError::Dispatch(d) => map_dispatch_error_to_platform(d),
+        UdpDispatchError::Platform(p) => *p,
+        UdpDispatchError::Dispatch(d) => map_dispatch_error_to_platform(d),
         _ => PlatformNetworkError::Connect {
             kind: PlatformIoErrorKind::Other,
         },
@@ -83,14 +83,14 @@ pub trait DetourBackend: Send + Sync {
         })
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     fn open_udp<'a>(
         &'a self,
         outbound_index: usize,
         target: Destination,
         deadline: Instant,
         cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<TunUdpOpen, PlatformNetworkError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<UdpOpen, PlatformNetworkError>> + Send + 'a>>;
 }
 
 /// Weak-reference hub shared across all `PlatformNetwork` clones of one Core instance.
@@ -262,13 +262,13 @@ impl DetourDialer {
     /// # Errors
     ///
     /// Returns [`PlatformNetworkError`] if the detour hub is uninstalled or opening fails.
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub async fn open_udp(
         &self,
         target: Destination,
         deadline: Instant,
         cancel: CancellationToken,
-    ) -> Result<TunUdpOpen, PlatformNetworkError> {
+    ) -> Result<UdpOpen, PlatformNetworkError> {
         self.open_udp_on_member(self.outbound_index, target, deadline, cancel)
             .await
     }
@@ -278,14 +278,14 @@ impl DetourDialer {
     /// # Errors
     ///
     /// Returns [`PlatformNetworkError`] if the detour hub is uninstalled or opening fails.
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub async fn open_udp_on_member(
         &self,
         member_outbound_index: usize,
         target: Destination,
         deadline: Instant,
         cancel: CancellationToken,
-    ) -> Result<TunUdpOpen, PlatformNetworkError> {
+    ) -> Result<UdpOpen, PlatformNetworkError> {
         let Some(backend) = self.hub.upgrade() else {
             return Err(PlatformNetworkError::Cancelled);
         };
@@ -300,7 +300,7 @@ impl DetourDialer {
     ///
     /// Returns [`PlatformNetworkError`] if lease admission, hub upgrade, or UDP open fails.
     #[cfg(all(
-        feature = "tun-tcp",
+        feature = "udp-relay",
         any(
             feature = "transport-quic",
             feature = "transport-xhttp-h3",
@@ -335,7 +335,7 @@ impl DetourDialer {
     ///
     /// Returns [`PlatformNetworkError`] if lease admission, hub upgrade, or UDP open fails.
     #[cfg(all(
-        feature = "tun-tcp",
+        feature = "udp-relay",
         any(
             feature = "transport-quic",
             feature = "transport-xhttp-h3",
@@ -381,7 +381,7 @@ impl DetourDialer {
 }
 
 #[cfg(all(
-    feature = "tun-tcp",
+    feature = "udp-relay",
     any(
         feature = "transport-quic",
         feature = "transport-xhttp-h3",
@@ -406,7 +406,7 @@ mod quinn_detour {
     use weneed_routing_core::{Destination, Host};
 
     use super::DetourBackend;
-    use crate::udp_hooks::TunUdpOpen;
+    use crate::udp_hooks::UdpOpen;
 
     const MAX_QUEUE_LEN: usize = 256;
 
@@ -490,7 +490,7 @@ mod quinn_detour {
             backend: Arc<dyn DetourBackend>,
             initial_host: Host,
             initial_dest: SocketAddr,
-            initial_open: TunUdpOpen,
+            initial_open: UdpOpen,
             parent_cancel: CancellationToken,
         ) -> Arc<dyn AsyncUdpSocket> {
             let (tx, mut rx_cmd) = mpsc::channel::<OutPacket>(MAX_QUEUE_LEN);
@@ -578,7 +578,7 @@ mod quinn_detour {
 
     fn spawn_peer_pump(
         peer: SocketAddr,
-        open: TunUdpOpen,
+        open: UdpOpen,
         peers: &mut HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>,
         rx_queue: Arc<Mutex<RecvQueue>>,
         dead_tx: mpsc::Sender<SocketAddr>,

@@ -383,7 +383,7 @@ pub enum RawUploadReady {
     External(Box<dyn crate::hooks::ExternalUploadReady>),
     GroupCancelled {
         inner: Box<RawUploadReady>,
-        group_cancel: crate::outbound_group::GroupCancellation,
+        group_cancel: crate::policy_types::GroupCancellation,
     },
     WithOutbound {
         inner: Box<RawUploadReady>,
@@ -419,7 +419,7 @@ impl RawUploadReady {
 
 type UnwrappedUploadReady = (
     RawUploadReady,
-    Vec<crate::outbound_group::GroupCancellation>,
+    Vec<crate::policy_types::GroupCancellation>,
     Option<crate::AdmittedPolicySession>,
     Option<crate::connection_policy::EffectiveStreamTimeouts>,
 );
@@ -1041,7 +1041,7 @@ impl NativeUploadReady for RawUploadReady {
 }
 
 async fn await_with_group_cancels<F>(
-    group_cancels: &[crate::outbound_group::GroupCancellation],
+    group_cancels: &[crate::policy_types::GroupCancellation],
     leaf: F,
 ) -> Result<AsyncRawSocksSessionTermination, SocksSessionError>
 where

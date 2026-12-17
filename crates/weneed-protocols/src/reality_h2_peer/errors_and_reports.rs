@@ -7,7 +7,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use crate::config_driven_dns::{ConfigDrivenDnsCapabilityError, ConfiguredNetworkReport};
+use weneed_dns::config_driven_dns::{ConfigDrivenDnsCapabilityError, ConfiguredNetworkReport};
 use crate::{
     PlainVlessTcpServiceBuildError, RealityServerBuildError, RealityServerRunReport,
     VlessRuntimeBuildError,

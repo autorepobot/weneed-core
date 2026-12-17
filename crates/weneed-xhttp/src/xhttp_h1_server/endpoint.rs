@@ -491,7 +491,7 @@ impl H1ServerEndpoint {
         let draining = CancellationToken::new();
         let forced = CancellationToken::new();
         let observer = Arc::new(H1ServerObserver::new(policy.max_connections));
-        let resource_budgets = crate::connection_budget::current_resource_budgets();
+        let resource_budgets = weneed_platform_net::connection_budget::current_resource_budgets();
         let inbound_budget = resource_budgets
             .as_ref()
             .map(|budgets| budgets.new_inbound_listener_budget());

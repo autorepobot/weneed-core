@@ -136,7 +136,7 @@ fn build_inbound_handler_from_collection(
     name: Option<Box<str>>,
     inbound_policy: Option<Box<str>>,
     handshake_timeout_secs: Option<u64>,
-    protocol: InboundProtocolPlan,
+    mut protocol: InboundProtocolPlan,
     stream: Option<StreamPlan>,
     mut coll: ListenCollection,
 ) -> InboundHandlerPlan {
@@ -144,22 +144,9 @@ fn build_inbound_handler_from_collection(
     let has_tcp = coll.has_tcp();
     let has_udp = coll.has_udp();
     let has_listener = coll.has_any();
-    let first_unix = coll
-        .unix_listeners
-        .first()
-        .map(|u| (u.path.clone(), u.mode));
-    let protocol = match protocol {
-        InboundProtocolPlan::AnyTls(p) => InboundProtocolPlan::AnyTls(p.with_unix_listen(first_unix)),
-        InboundProtocolPlan::HysteriaRealm(p) => {
-            InboundProtocolPlan::HysteriaRealm(p.with_unix_listen(first_unix))
-        }
-        InboundProtocolPlan::Trojan(p) => InboundProtocolPlan::Trojan(p.with_unix_listen(first_unix)),
-        InboundProtocolPlan::Vmess(p) => InboundProtocolPlan::Vmess(p.with_unix_listen(first_unix)),
-        InboundProtocolPlan::Shadowsocks(p) => {
-            InboundProtocolPlan::Shadowsocks(p.with_unix_listen(first_unix))
-        }
-        other => other,
-    };
+    if let InboundProtocolPlan::HysteriaRealm(realm) = &mut protocol {
+        realm.apply_unix_policy(coll.unix_listeners.first());
+    }
     let (primary, primary_is_udp_only) = if !coll.tcp.is_empty() {
         (Some(coll.tcp.remove(0)), false)
     } else if !coll.udp.is_empty() {
@@ -865,8 +852,8 @@ pub(super) fn parse_inbounds(
             ParsedInboundProtocol::Proxy(boxed)
                 if matches!(
                     boxed.as_ref(),
-                    (InboundProtocolPlan::Shadowsocks(ss_plan), Some(stream))
-                        if ss_plan.is_bare_network_carrier(stream)
+                    (InboundProtocolPlan::Shadowsocks(_), Some(stream))
+                        if shadowsocks::bare_stream(stream)
                 )
         );
         let is_tuic_inbound = matches!(
@@ -875,22 +862,7 @@ pub(super) fn parse_inbounds(
         );
         let allowed: &[Network] = match &protocol {
             ParsedInboundProtocol::Dns(transport) => transport.networks(),
-            ParsedInboundProtocol::Proxy(boxed) => match boxed.as_ref() {
-                (InboundProtocolPlan::Hysteria2(_) | InboundProtocolPlan::Tuic(_), _) => {
-                    &[Network::Udp]
-                }
-                (InboundProtocolPlan::HysteriaRealm(_), _) => &[Network::Tcp],
-                (InboundProtocolPlan::Shadowsocks(ss_plan), Some(stream))
-                    if ss_plan.is_bare_network_carrier(stream) =>
-                {
-                    if ss_plan.udp_relay() {
-                        &[Network::Tcp, Network::Udp]
-                    } else {
-                        &[Network::Tcp]
-                    }
-                }
-                (_, stream) => listener_networks(stream.as_ref()),
-            },
+            ParsedInboundProtocol::Proxy(boxed) => listener_networks(&boxed.0, boxed.1.as_ref()),
         };
         let is_dns_plain = matches!(
             protocol,

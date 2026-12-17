@@ -23,7 +23,7 @@ use weneed_config_adapter::{
 };
 
 use crate::plain_vless_server::PlainVlessServerPolicy;
-use crate::quic_shared::{QuicTransportSpec, QuicWindowDefaults, build_transport_config};
+use weneed_quic_transport::{QuicTransportSpec, QuicWindowDefaults, build_transport_config};
 use weneed_xhttp::xhttp_h3_config::native_h3_transport_config;
 use crate::xhttp_h3_server::inbound::Options as H3InboundOptions;
 use crate::{SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy};
@@ -90,7 +90,7 @@ fn server_tls_h3(pki: &TestPki) -> rustls::ServerConfig {
 }
 
 fn client_tls_h3(roots: RootCertStore, chrome_parrot: bool) -> rustls::ClientConfig {
-    let provider = crate::browser_tls::provider(
+    let provider = weneed_tls_certs::browser_tls::provider(
         Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         chrome_parrot.then_some(BrowserFingerprint::Chrome133),
     )
@@ -265,7 +265,7 @@ async fn xhttp_h3_server_quinn_config_advertises_init_and_completes_multi_mb_tra
     );
     assert_eq!(
         cli_cost,
-        crate::quic_shared::QuicMemoryBudget::connection_cost(20_971_520, 10_485_760)
+        weneed_quic_transport::QuicMemoryBudget::connection_cost(20_971_520, 10_485_760)
     );
     let mut cli_cfg = weneed_h3_transport::tls::client_config_from_tls(client_tls_h3(
         pki.roots.clone(),
@@ -365,7 +365,7 @@ async fn live_loopback_server_autotune_grows_init_to_max_without_stalling() {
     });
     assert_eq!(
         srv_cost,
-        crate::quic_shared::QuicMemoryBudget::connection_cost(MAX_CONN, 10_485_760)
+        weneed_quic_transport::QuicMemoryBudget::connection_cost(MAX_CONN, 10_485_760)
     );
 
     let quic_srv =
@@ -599,7 +599,7 @@ async fn live_loopback_chrome_parrot_client_locks_6m_15m_fixed_even_with_overrid
     reason = "verifies universal transport.type=quic client/server windows, Chrome Parrot 15 MiB budget cost, custom init<max, and global limits clamping"
 )]
 fn vless_quic_client_server_windows_chrome_cost_and_limits() {
-    use crate::quic_shared::QuicMemoryBudget;
+    use weneed_quic_transport::QuicMemoryBudget;
     use crate::vless_quic::{
         client::Client as VlessQuicClient,
         server::Config as VlessQuicServerConfig, transport_config_with_quic_plan,
@@ -977,7 +977,7 @@ async fn vless_quic_live_delayed_udp_server_autotune_init_to_max() {
     reason = "verifies PreparedDnsQuic DoQ and DoH3 fixed lightweight windows, Chrome Parrot lock, accurate memory_cost, and global limits clamping"
 )]
 async fn dns_quic_client_bounded_windows_and_memory_cost() {
-    use crate::quic_shared::QuicMemoryBudget;
+    use weneed_quic_transport::QuicMemoryBudget;
     use crate::vless_quic::client::PreparedDnsQuic;
     use weneed_config_adapter::{
         CHROME_PARROT_CONN_RECEIVE_WINDOW, CHROME_PARROT_STREAM_RECEIVE_WINDOW,

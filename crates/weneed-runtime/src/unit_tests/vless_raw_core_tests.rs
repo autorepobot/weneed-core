@@ -133,6 +133,7 @@ fn raw_core_startup_panics_recover_each_acquired_owner() {
         RawCoreTestFault::AfterRuntime,
         RawCoreTestFault::AfterAuth,
         RawCoreTestFault::AfterBind,
+        RawCoreTestFault::AfterListeners,
     ] {
         let reservation = crate::test_ports::reserve_v4_tcp().unwrap();
         let addr = reservation.local_addr().unwrap();

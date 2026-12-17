@@ -17,11 +17,13 @@
 //! Runtime-independent destination, routing, DNS, and outbound contracts.
 
 mod destination;
+mod detour;
 mod dial_overrides;
 mod dns;
 mod dns_record;
 mod domain_trie;
 mod egress;
+mod inbound;
 mod ip_scope;
 mod ip_set;
 mod live_rule_set;
@@ -34,6 +36,7 @@ mod sniff;
 mod tz;
 
 pub use destination::{Destination, DestinationError, DomainName, Host, Network};
+pub use detour::{DetourGroupError, DetourGroups, DetourSelection, DetourSelector};
 pub use dial_overrides::{
     HostNetworkType, InclusiveRangeU64, InclusiveRangeU8, NetworkSelectionPlan,
     NetworkSelectionStrategy, TcpFragmentMode, TcpFragmentPlan, TlsSpoofMethod, TlsSpoofPlan,
@@ -49,10 +52,12 @@ pub use live_rule_set::{
     LiveIpSet, LiveIpSetCommit, LiveIpSetReject, LiveRuleSet, SafetyIpPolicy, SafetyRejectDetail,
 };
 pub use mmdb::{MmdbDatabase, MmdbSelection};
+pub use inbound::{
+    AccountProtocol, AuthenticatedUser, InboundIdentity, InboundPrincipal, InboundProtocol, InboundUser,
+    InboundUserRule, OwnedInboundUser,
+};
 pub use native::{
-    Condition, DnsResponseMatch, DomainRegex, DscpRange, HttpAttrRule, InboundIdentity,
-    InboundPrincipal, InboundProtocol, InboundUser, InboundUserRule, IngressContext, InterfaceAddressRule,
-    OwnedInboundUser,
+    Condition, DnsResponseMatch, DomainRegex, DscpRange, HttpAttrRule, IngressContext, InterfaceAddressRule,
     IpInterval, MatchTarget, NativeRouteAction, NativeRouteRule, NetworkInterfaceAddressRule,
     RejectMethod, RouteModeMatcher, RouteModeState, RouteNetwork, RouteOptions, RouteRuleExt,
     Truth, UdpNatOverride, UdpNatPolicy, UidRange, current_local_os,

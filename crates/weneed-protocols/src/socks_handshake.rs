@@ -19,12 +19,12 @@ use weneed_socks_wire::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-pub use weneed_xhttp::hooks::SocksConnectHost;
+pub use weneed_stream_transport::hooks::SocksConnectHost;
 
 #[derive(Clone, Default, Eq, PartialEq)]
 struct PendingConnectMeta {
     principal: InboundPrincipal,
-    endpoint_context: Option<crate::proxy_protocol::InboundEndpointContext>,
+    endpoint_context: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     http_attrs: Option<weneed_routing_core::HttpRequestAttrs>,
 }
 
@@ -164,14 +164,14 @@ impl PendingSocksConnect {
     #[must_use]
     pub fn with_endpoint_context(
         mut self,
-        endpoint_context: crate::proxy_protocol::InboundEndpointContext,
+        endpoint_context: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     ) -> Self {
         self.meta_mut().endpoint_context = Some(endpoint_context);
         self
     }
 
     #[must_use]
-    pub fn endpoint_context(&self) -> Option<&crate::proxy_protocol::InboundEndpointContext> {
+    pub fn endpoint_context(&self) -> Option<&weneed_stream_transport::proxy_protocol::InboundEndpointContext> {
         self.meta.as_deref()?.endpoint_context.as_ref()
     }
 
@@ -293,9 +293,9 @@ impl PendingSocksConnect {
     }
 
     #[must_use]
-    pub fn stats_user(&self) -> Option<crate::stats_runtime::StatsUserRef<'_>> {
+    pub fn stats_user(&self) -> Option<crate::stats_hooks::StatsUserRef<'_>> {
         let user = self.routing_user()?;
-        Some(crate::stats_runtime::StatsUserRef::from_inbound(
+        Some(crate::stats_hooks::StatsUserRef::from_inbound(
             user,
             self.inbound().map(|id| id.protocol()),
         ))
@@ -326,7 +326,7 @@ impl fmt::Debug for PendingSocksConnect {
     }
 }
 
-pub use weneed_xhttp::socks_types::{
+pub use weneed_stream_transport::socks_types::{
     SocksHandshakeError, SocksHandshakeIoError,
     SocksHandshakeRejection, SocksHandshakeResponse, SocksHandshakeResponsePhase,
 };
@@ -451,7 +451,7 @@ pub struct SocksHandshake {
     buffer: Zeroizing<Vec<u8>>,
     auth_exempt: bool,
     authenticated_username: Option<Box<str>>,
-    clock: Option<Arc<crate::ntp_sync::NtpClock>>,
+    clock: Option<Arc<weneed_platform_net::ntp_clock::NtpClock>>,
 }
 
 impl SocksHandshake {
@@ -469,7 +469,7 @@ impl SocksHandshake {
     #[must_use]
     pub fn with_auth_exemption_and_clock(
         auth_exempt: bool,
-        clock: Option<Arc<crate::ntp_sync::NtpClock>>,
+        clock: Option<Arc<weneed_platform_net::ntp_clock::NtpClock>>,
     ) -> Self {
         Self {
             state: MachineState::Reading(ReadPhase::Methods),
@@ -483,7 +483,7 @@ impl SocksHandshake {
     fn auth_now_unix_ms(&self) -> i64 {
         self.clock
             .as_ref()
-            .map_or_else(crate::ntp_sync::system_now_unix_ms, |clock| clock.now_unix_ms())
+            .map_or_else(weneed_platform_net::ntp_clock::system_now_unix_ms, |clock| clock.now_unix_ms())
     }
 
     /// Return the number of currently retained handshake and suffix bytes.

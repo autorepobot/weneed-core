@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
-
+#[path = "reverse_handoff_tests.rs"]
+mod reverse_handoff_tests;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+#[cfg(feature = "udp-relay")]
+use std::net::UdpSocket;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -591,11 +594,11 @@ fn reverse_portal_bridge_e2e_tcp_udp_and_uuid_isolation() {
                 }}"#
             );
 
-            #[cfg(not(feature = "tun-tcp"))]
+            #[cfg(not(feature = "udp-relay"))]
             let portal_cfg = {
                 let mut config: serde_json::Value = serde_json::from_str(&portal_cfg).unwrap();
                 let unsupported = prepare_native_core_plan(&portal_cfg, &dir.0, None).unwrap_err();
-                assert!(matches!(unsupported, crate::CorePrepareError::NativeRawSocks(crate::CoreNativeRawSocksPrepareError::Unsupported("direct UDP inbound requires tun-tcp feature"))));
+                assert!(matches!(unsupported, crate::CorePrepareError::NativeRawSocks(crate::CoreNativeRawSocksPrepareError::Unsupported("direct UDP inbound requires udp-relay feature"))));
                 config["inbound"].as_array_mut().unwrap().retain(|entry| entry["tag"] != "portal-udp");
                 config.to_string()
             };
@@ -651,9 +654,9 @@ fn reverse_portal_bridge_e2e_tcp_udp_and_uuid_isolation() {
     .unwrap();
 
     // Keep the TCP, UUID and revocation checks active on minimal builds.
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let _ = portal_udp_port;
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     {
         let udp_client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         udp_client

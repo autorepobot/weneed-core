@@ -22,7 +22,7 @@ use weneed_routing_core::{AddressSelector, Dialer, Resolver};
 
 use crate::AcceptedVlessInbound;
 use crate::VlessBodyMode;
-use crate::encryption_direct::EncryptionDirectControl;
+use weneed_stream_transport::encryption_direct::EncryptionDirectControl;
 use crate::plain_vless_server::PlainVlessServerPolicy;
 use crate::plain_vless_tcp::{EstablishTarget, PlainVlessTcpServiceError, VlessTcpService};
 use crate::server_network::ServerTcpTarget;
@@ -34,9 +34,9 @@ use crate::raw_server_async_observe::{
     ObservedAsyncIo, RawServerAsyncObserver, TlsBoundaryObserver,
 };
 use crate::raw_server_async_relay::{relay_directions, relay_plain_async, relay_tls_async};
-use crate::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 use crate::tls_vless_server::TlsVlessServerPolicy;
-use crate::vless_encryption_handshake::ServerEncryptionRuntime;
+use weneed_stream_transport::vless_encryption_handshake::ServerEncryptionRuntime;
 use crate::vless_encryption_server_async::{
     DecryptedAccept, EncryptedResponseError, EncryptedServerHalves, ServerEncryptionHandshakeError,
     encryption_server_handshake, read_encrypted_request, send_encrypted_response,
@@ -153,7 +153,7 @@ pub async fn wait_optional_deadline(deadline: Option<Instant>) {
 pub struct RawSessionPermits {
     active: Option<OwnedSemaphorePermit>,
     handshake: Option<OwnedSemaphorePermit>,
-    outer_permit: Option<crate::connection_budget::InboundSessionPermit>,
+    outer_permit: Option<weneed_platform_net::connection_budget::InboundSessionPermit>,
     observer: RawServerAsyncObserver,
 }
 
@@ -175,7 +175,7 @@ impl RawSessionPermits {
     #[must_use]
     pub fn with_outer_permit(
         mut self,
-        permit: Option<crate::connection_budget::InboundSessionPermit>,
+        permit: Option<weneed_platform_net::connection_budget::InboundSessionPermit>,
     ) -> Self {
         self.outer_permit = permit;
         self
@@ -549,7 +549,7 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
         return;
     };
     let body_mode = parsed.request.body_mode();
-    let vision_padding = crate::vless::vision_padding_params(parsed.request.vision_padding());
+    let vision_padding = weneed_stream_transport::vless::vision_padding_params(parsed.request.vision_padding());
     let Some(destination) = parsed.request.request().destination().cloned() else {
         observer.handshake_failure("VLESS TCP request has no destination".to_owned());
         return;
@@ -857,7 +857,7 @@ async fn replay_recorded_client_hello(
         };
         let proc_res = {
             let _addr_guard =
-                crate::raw_tls_config::enter_tls_handshake_addrs(peer_ip, local_ip);
+                weneed_tls_certs::raw_tls_config::enter_tls_handshake_addrs(peer_ip, local_ip);
             connection.process_new_packets()
         };
         if let Err(err) = proc_res {
@@ -897,7 +897,7 @@ async fn establish_tls_stream(
     let (mut client_io, boundary) = ObservedAsyncIo::client_tls(socket, observer);
     let peer_ip = peer.map(|addr| addr.ip());
     let local_ip = client_io.inner_ref().local_addr().ok().map(|a| a.ip());
-    let tls_extras = crate::raw_tls_config::lookup_server_config_extras(tls);
+    let tls_extras = weneed_tls_certs::raw_tls_config::lookup_server_config_extras(tls);
     let needs_ech_hello = tls.ech_config.is_some()
         || tls_extras
             .as_ref()
@@ -925,7 +925,7 @@ async fn establish_tls_stream(
     } else {
         None
     };
-    let active_tls = crate::raw_tls_config::refresh_server_config_ech_for_hello(
+    let active_tls = weneed_tls_certs::raw_tls_config::refresh_server_config_ech_for_hello(
         tls,
         recorded_hello.as_deref(),
     );
@@ -1346,7 +1346,7 @@ mod raw_tls_session_edge_tests {
             panic!("expected TLS plan");
         };
         let prepared =
-            crate::raw_tls_config::prepared_server_with_admission(srv_tls_plan.raw_server().unwrap())
+            weneed_tls_certs::raw_tls_config::prepared_server_with_admission(srv_tls_plan.raw_server().unwrap())
                 .unwrap();
         let server_cfg = prepared.current_config();
 

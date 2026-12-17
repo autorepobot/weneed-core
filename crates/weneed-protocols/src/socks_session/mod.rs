@@ -6,7 +6,7 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::SocksHandshakePolicy;
-pub use weneed_xhttp::socks_types::{SocksRelayDirection, SocksRelayOperation, SocksSessionError};
+pub use weneed_stream_transport::socks_types::{SocksRelayDirection, SocksRelayOperation, SocksSessionError};
 
 /// Validated fixed handshake/establishment budgets and relay cancellation poll.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 #![cfg(all(
-    feature = "tun-tcp",
+    feature = "udp-relay",
     feature = "transport-ws",
     feature = "transport-httpupgrade",
     feature = "transport-legacy-http"
@@ -1123,6 +1123,10 @@ fn http_socks_mixed_and_ws_hu_http_reality_e2e() {
 #[cfg(feature = "transport-xhttp")]
 #[path = "support/reality_xhttp_h1.rs"]
 mod reality_xhttp_h1;
+
+#[cfg(feature = "transport-grpc")]
+#[path = "support/reality_grpc.rs"]
+mod reality_grpc;
 
 #[test]
 fn reality_proxy_protocol_v1_and_v2_e2e() {

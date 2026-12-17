@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Narrow UDP outbound dispatch seam decoupling protocol inbounds and outbounds in
-//! `weneed-protocols` from the concrete outbound UDP multiplexer in `weneed-runtime::tun_udp_outbound`.
+//! `weneed-protocols` from the concrete outbound UDP multiplexer in `weneed-runtime::udp_outbound`.
 
 use std::any::Any;
 use std::fmt;
@@ -15,13 +15,16 @@ use weneed_config_adapter::{NativeTunUdpNatPolicy, UdpAssociationMode};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, EgressFilter, Host, InboundPrincipal, NetworkSelectionPlan};
 
-use crate::connection_budget::{ConnectionPermit, StreamPermit};
+use weneed_platform_net::connection_budget::{ConnectionPermit, StreamPermit};
 use crate::native_socks_transport::NativeFuture;
 use crate::policy_types::DirectSocketTarget;
 use crate::{NetworkAuthority, PathLease, PlatformNetworkError, ResolverScope, TcpDispatchError};
 
+/// Shared capacity reserve for packet-oriented listeners.
+pub const MAX_BOUNDED_UDP_SESSIONS: usize = 1024;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TunUdpError {
+pub enum UdpDispatchError {
     Dispatch(TcpDispatchError),
     Platform(PlatformNetworkError),
     Unsupported,
@@ -39,7 +42,7 @@ pub enum TunUdpError {
     },
 }
 
-impl TunUdpError {
+impl UdpDispatchError {
     #[cfg(feature = "experimental-vless-raw-async")]
     #[must_use]
     pub fn from_carrier_failure(failure: crate::vless_raw_state::VlessRawFailure) -> Self {
@@ -61,15 +64,15 @@ impl TunUdpError {
     }
 }
 
-impl fmt::Display for TunUdpError {
+impl fmt::Display for UdpDispatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "UDP outbound: {self:?}")
     }
 }
 
-impl std::error::Error for TunUdpError {}
+impl std::error::Error for UdpDispatchError {}
 
-impl From<io::Error> for TunUdpError {
+impl From<io::Error> for UdpDispatchError {
     fn from(error: io::Error) -> Self {
         #[cfg(feature = "transport-mkcp")]
         if crate::mkcp::is_peer_write_closed(&error) {
@@ -80,7 +83,7 @@ impl From<io::Error> for TunUdpError {
 }
 
 #[cfg(feature = "experimental-vless-raw-async")]
-impl From<crate::trojan_udp::TrojanUdpError> for TunUdpError {
+impl From<crate::trojan_udp::TrojanUdpError> for UdpDispatchError {
     fn from(error: crate::trojan_udp::TrojanUdpError) -> Self {
         Self::Trojan(error)
     }
@@ -96,7 +99,7 @@ pub struct UdpRouteBucket {
     pub filtering: NativeTunUdpNatPolicy,
 }
 
-/// Request passed to [`TunUdpDispatcher::plan_server_udp_route`] by [`crate::adaptive_udp_nat_pool::AdaptiveUdpNatPool`].
+/// Request passed to [`UdpDispatcher::plan_server_udp_route`] by [`crate::adaptive_udp_nat_pool::AdaptiveUdpNatPool`].
 #[derive(Clone)]
 pub struct ServerUdpRouteRequest {
     pub logical: Destination,
@@ -130,7 +133,7 @@ pub enum ServerUdpOutboundKind {
     },
 }
 
-/// Complete server-side UDP route plan returned by [`TunUdpDispatcher::plan_server_udp_route`].
+/// Complete server-side UDP route plan returned by [`UdpDispatcher::plan_server_udp_route`].
 #[derive(Clone)]
 pub struct ServerUdpRoutePlan {
     pub bucket: UdpRouteBucket,
@@ -180,7 +183,7 @@ pub struct BoundServerDirectUdpSocket {
     pub permit: Option<ConnectionPermit>,
     pub authority: Option<NetworkAuthority>,
     pub egress_filter: Option<Arc<EgressFilter>>,
-    pub udp_noise: Option<crate::anti_dpi::UdpNoiseSender>,
+    pub udp_noise: Option<weneed_platform_net::anti_dpi::UdpNoiseSender>,
 }
 
 /// Boxed reader/writer pair for multi-target upstream UDP associations.
@@ -191,7 +194,7 @@ pub type MultiTargetUdpPair = (
 
 /// Object-safe multi-target upstream proxy UDP reader seam.
 pub trait ProtocolMultiTargetUdpReader: Send {
-    fn recv_with_addr(&mut self) -> NativeFuture<'_, Result<(Destination, Vec<u8>), TunUdpError>>;
+    fn recv_with_addr(&mut self) -> NativeFuture<'_, Result<(Destination, Vec<u8>), UdpDispatchError>>;
 }
 
 /// Object-safe multi-target upstream proxy UDP writer seam.
@@ -200,8 +203,8 @@ pub trait ProtocolMultiTargetUdpWriter: Send {
         &'a mut self,
         target: &'a Destination,
         payload: &'a [u8],
-    ) -> NativeFuture<'a, Result<(), TunUdpError>>;
-    fn close(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>>;
+    ) -> NativeFuture<'a, Result<(), UdpDispatchError>>;
+    fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>>;
 }
 
 /// Metadata for opening a virtual single-destination UDP `hijackDns` channel.
@@ -304,7 +307,7 @@ pub struct UdpFullConeOpenRequest<'a> {
     pub source: Option<SocketAddr>,
     pub inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
     pub principal: InboundPrincipal,
-    pub dns: Option<crate::tun_dns::TunDns>,
+    pub dns: Option<weneed_dns::tun_dns::TunDns>,
     pub initial_payload: Option<&'a [u8]>,
     pub dscp: Option<u8>,
 }
@@ -319,12 +322,12 @@ pub struct UdpOutboundOpenRequest {
     pub source: Option<SocketAddr>,
 }
 
-/// Upstream proxy UDP association returned by [`TunUdpDispatcher::open_server_proxy_udp_association`].
+/// Upstream proxy UDP association returned by [`UdpDispatcher::open_server_proxy_udp_association`].
 pub enum ServerProxyUdpAssociation {
     Blackhole,
     SingleTarget {
-        reader: TunUdpReader,
-        writer: TunUdpWriter,
+        reader: UdpReader,
+        writer: UdpWriter,
         stream: Option<StreamPermit>,
     },
     MultiTarget {
@@ -334,7 +337,7 @@ pub enum ServerProxyUdpAssociation {
     },
 }
 
-pub struct TunIcmpEchoRequest {
+pub struct IcmpEchoRequest {
     pub source: Option<SocketAddr>,
     pub inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
     pub principal: InboundPrincipal,
@@ -348,29 +351,29 @@ pub struct TunIcmpEchoRequest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TunUdpFullConePacket {
+pub struct UdpFullConePacket {
     pub source: SocketAddr,
     pub payload: Vec<u8>,
 }
 
 /// Object-safe single-target UDP datagram reader seam.
 pub trait ProtocolUdpReader: Send {
-    fn recv(&mut self) -> NativeFuture<'_, Result<Vec<u8>, TunUdpError>>;
+    fn recv(&mut self) -> NativeFuture<'_, Result<Vec<u8>, UdpDispatchError>>;
 }
 
 /// Object-safe single-target UDP datagram writer seam.
 pub trait ProtocolUdpWriter: Send {
-    fn send<'a>(&'a mut self, payload: &'a [u8]) -> NativeFuture<'a, Result<(), TunUdpError>>;
-    fn close(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>>;
-    fn finish(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>>;
+    fn send<'a>(&'a mut self, payload: &'a [u8]) -> NativeFuture<'a, Result<(), UdpDispatchError>>;
+    fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>>;
+    fn finish(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>>;
 }
 
-/// Type-erased UDP reader returned by [`TunUdpConnection::split`].
-pub struct TunUdpReader {
+/// Type-erased UDP reader returned by [`UdpConnection::split`].
+pub struct UdpReader {
     inner: Box<dyn ProtocolUdpReader>,
 }
 
-impl TunUdpReader {
+impl UdpReader {
     #[must_use]
     pub fn new(inner: Box<dyn ProtocolUdpReader>) -> Self {
         Self { inner }
@@ -380,18 +383,18 @@ impl TunUdpReader {
     ///
     /// # Errors
     ///
-    /// Returns [`TunUdpError`] if the underlying transport closes or fails to read.
-    pub async fn recv(&mut self) -> Result<Vec<u8>, TunUdpError> {
+    /// Returns [`UdpDispatchError`] if the underlying transport closes or fails to read.
+    pub async fn recv(&mut self) -> Result<Vec<u8>, UdpDispatchError> {
         self.inner.recv().await
     }
 }
 
-/// Type-erased UDP writer returned by [`TunUdpConnection::split`].
-pub struct TunUdpWriter {
+/// Type-erased UDP writer returned by [`UdpConnection::split`].
+pub struct UdpWriter {
     inner: Box<dyn ProtocolUdpWriter>,
 }
 
-impl TunUdpWriter {
+impl UdpWriter {
     #[must_use]
     pub fn new(inner: Box<dyn ProtocolUdpWriter>) -> Self {
         Self { inner }
@@ -401,8 +404,8 @@ impl TunUdpWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`TunUdpError`] if the underlying transport rejects or fails to transmit `payload`.
-    pub async fn send(&mut self, payload: &[u8]) -> Result<(), TunUdpError> {
+    /// Returns [`UdpDispatchError`] if the underlying transport rejects or fails to transmit `payload`.
+    pub async fn send(&mut self, payload: &[u8]) -> Result<(), UdpDispatchError> {
         self.inner.send(payload).await
     }
 
@@ -410,8 +413,8 @@ impl TunUdpWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`TunUdpError`] if closing the underlying transport fails.
-    pub async fn close(&mut self) -> Result<(), TunUdpError> {
+    /// Returns [`UdpDispatchError`] if closing the underlying transport fails.
+    pub async fn close(&mut self) -> Result<(), UdpDispatchError> {
         self.inner.close().await
     }
 
@@ -419,20 +422,20 @@ impl TunUdpWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`TunUdpError`] if finalizing the underlying transport fails.
-    pub async fn finish(&mut self) -> Result<(), TunUdpError> {
+    /// Returns [`UdpDispatchError`] if finalizing the underlying transport fails.
+    pub async fn finish(&mut self) -> Result<(), UdpDispatchError> {
         self.inner.finish().await
     }
 }
 
-/// Object-safe backend for [`TunUdpConnection`].
+/// Object-safe backend for [`UdpConnection`].
 pub trait ProtocolUdpConnection: Send + 'static {
     fn lease(&self) -> Option<PathLease>;
     #[cfg(feature = "transport-mkcp")]
     fn mkcp_peer_close(&self) -> Option<CancellationToken> {
         None
     }
-    fn split_boxed(self: Box<Self>) -> (TunUdpReader, TunUdpWriter);
+    fn split_boxed(self: Box<Self>) -> (UdpReader, UdpWriter);
     /// Attempts to unwrap this connection into a multi-target reader/writer pair.
     ///
     /// # Errors
@@ -446,8 +449,8 @@ pub trait ProtocolUdpConnection: Send + 'static {
 }
 
 struct SplitProtocolUdpConnection {
-    reader: TunUdpReader,
-    writer: TunUdpWriter,
+    reader: UdpReader,
+    writer: UdpWriter,
     lease: Option<PathLease>,
     #[cfg(feature = "transport-mkcp")]
     mkcp_peer_close: Option<CancellationToken>,
@@ -461,7 +464,7 @@ impl ProtocolUdpConnection for SplitProtocolUdpConnection {
     fn mkcp_peer_close(&self) -> Option<CancellationToken> {
         self.mkcp_peer_close.clone()
     }
-    fn split_boxed(self: Box<Self>) -> (TunUdpReader, TunUdpWriter) {
+    fn split_boxed(self: Box<Self>) -> (UdpReader, UdpWriter) {
         (self.reader, self.writer)
     }
     fn try_into_multi_target(
@@ -480,12 +483,12 @@ impl ProtocolUdpConnection for SplitProtocolUdpConnection {
 struct ChannelUdpReader(tokio::sync::mpsc::Receiver<Vec<u8>>);
 
 impl ProtocolUdpReader for ChannelUdpReader {
-    fn recv(&mut self) -> NativeFuture<'_, Result<Vec<u8>, TunUdpError>> {
+    fn recv(&mut self) -> NativeFuture<'_, Result<Vec<u8>, UdpDispatchError>> {
         Box::pin(async move {
             self.0
                 .recv()
                 .await
-                .ok_or(TunUdpError::Io(io::ErrorKind::UnexpectedEof))
+                .ok_or(UdpDispatchError::Io(io::ErrorKind::UnexpectedEof))
         })
     }
 }
@@ -493,35 +496,35 @@ impl ProtocolUdpReader for ChannelUdpReader {
 struct ChannelUdpWriter(Option<tokio::sync::mpsc::Sender<Vec<u8>>>);
 
 impl ProtocolUdpWriter for ChannelUdpWriter {
-    fn send<'a>(&'a mut self, payload: &'a [u8]) -> NativeFuture<'a, Result<(), TunUdpError>> {
+    fn send<'a>(&'a mut self, payload: &'a [u8]) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
         let data = payload.to_vec();
         Box::pin(async move {
             let Some(tx) = self.0.as_ref() else {
-                return Err(TunUdpError::Io(io::ErrorKind::BrokenPipe));
+                return Err(UdpDispatchError::Io(io::ErrorKind::BrokenPipe));
             };
             tx.send(data)
                 .await
-                .map_err(|_| TunUdpError::Io(io::ErrorKind::BrokenPipe))
+                .map_err(|_| UdpDispatchError::Io(io::ErrorKind::BrokenPipe))
         })
     }
 
-    fn close(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>> {
+    fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
         self.0 = None;
         Box::pin(async { Ok(()) })
     }
 
-    fn finish(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>> {
+    fn finish(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
         self.0 = None;
         Box::pin(async { Ok(()) })
     }
 }
 
 /// Type-erased established UDP outbound association.
-pub struct TunUdpConnection {
+pub struct UdpConnection {
     inner: Box<dyn ProtocolUdpConnection>,
 }
 
-impl TunUdpConnection {
+impl UdpConnection {
     #[must_use]
     pub fn from_boxed(inner: Box<dyn ProtocolUdpConnection>) -> Self {
         Self { inner }
@@ -536,8 +539,8 @@ impl TunUdpConnection {
     ) -> Self {
         Self {
             inner: Box::new(SplitProtocolUdpConnection {
-                reader: TunUdpReader::new(reader),
-                writer: TunUdpWriter::new(writer),
+                reader: UdpReader::new(reader),
+                writer: UdpWriter::new(writer),
                 lease,
                 #[cfg(feature = "transport-mkcp")]
                 mkcp_peer_close,
@@ -559,19 +562,19 @@ impl TunUdpConnection {
         )
     }
 
-    /// Creates a virtual [`TunUdpOpen`] serving single-destination UDP `hijackDns`
+    /// Creates a virtual [`UdpOpen`] serving single-destination UDP `hijackDns`
     /// (`TcpDispatchError::DnsIntercept`) datagrams through Core DNS with full
     /// [`crate::tun_dns::DnsHijackContext`] metadata.
     ///
     /// # Errors
     ///
-    /// Returns [`TunUdpError::Dispatch`] with `DnsIntercept` if Core DNS hijacking is inactive or
+    /// Returns [`UdpDispatchError::Dispatch`] with `DnsIntercept` if Core DNS hijacking is inactive or
     /// binding the inbound identity fails.
     pub fn open_dns_hijack(
-        hijack: Option<crate::tun_dns::SocketDnsHijack>,
+        hijack: Option<weneed_dns::tun_dns::SocketDnsHijack>,
         req: UdpDnsHijackRequest<'_>,
         cancel: CancellationToken,
-    ) -> Result<TunUdpOpen, TunUdpError> {
+    ) -> Result<UdpOpen, UdpDispatchError> {
         let UdpDnsHijackRequest {
             identity,
             source,
@@ -581,11 +584,11 @@ impl TunUdpConnection {
             capture_domain,
         } = req;
         let Some(hijack) = hijack else {
-            return Err(TunUdpError::Dispatch(TcpDispatchError::DnsIntercept));
+            return Err(UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept));
         };
         let dns = hijack
             .for_inbound(identity)
-            .map_err(|_| TunUdpError::Dispatch(TcpDispatchError::DnsIntercept))?;
+            .map_err(|_| UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept))?;
         let InboundPrincipal {
             user: inbound_user,
             route_id: inbound_route_id,
@@ -617,7 +620,7 @@ impl TunUdpConnection {
                 )
                 .filter(|m| m.protocol == weneed_routing_core::SniffProtocol::Dns)
                 .map(|m| m.protocol);
-                let ctx = crate::tun_dns::DnsHijackContext {
+                let ctx = weneed_dns::tun_dns::DnsHijackContext {
                     source,
                     target_port: Some(target_port),
                     source_rewritten,
@@ -634,7 +637,7 @@ impl TunUdpConnection {
             }
             tasks.abort_all();
         });
-        Ok(TunUdpOpen {
+        Ok(UdpOpen {
             outbound_index: usize::MAX,
             connection: Some(Self::from_channel(dn_rx, up_tx)),
             stream: None,
@@ -654,7 +657,7 @@ impl TunUdpConnection {
     }
 
     #[must_use]
-    pub fn split(self) -> (TunUdpReader, TunUdpWriter) {
+    pub fn split(self) -> (UdpReader, UdpWriter) {
         self.inner.split_boxed()
     }
 
@@ -680,10 +683,10 @@ impl TunUdpConnection {
     }
 }
 
-pub struct TunUdpOpen {
+pub struct UdpOpen {
     pub outbound_index: usize,
     /// Blackhole admits no socket and has no send owner.
-    pub connection: Option<TunUdpConnection>,
+    pub connection: Option<UdpConnection>,
     pub stream: Option<StreamPermit>,
     /// Optional route-level `udpTimeoutSecs` override (`Some(0)` disables idle expiration).
     pub udp_timeout_secs_override: Option<u64>,
@@ -694,7 +697,7 @@ pub trait ProtocolFullConeReader: Send {
     fn is_blackhole(&self) -> bool {
         false
     }
-    fn recv_from(&mut self) -> NativeFuture<'_, Result<TunUdpFullConePacket, TunUdpError>>;
+    fn recv_from(&mut self) -> NativeFuture<'_, Result<UdpFullConePacket, UdpDispatchError>>;
 }
 
 /// Object-safe full-cone UDP writer seam.
@@ -703,18 +706,18 @@ pub trait ProtocolFullConeWriter: Send + 'static {
         &'a mut self,
         payload: &'a [u8],
         dst: SocketAddr,
-    ) -> NativeFuture<'a, Result<(), TunUdpError>>;
+    ) -> NativeFuture<'a, Result<(), UdpDispatchError>>;
 
-    fn close(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>>;
+    fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>>;
 
     fn as_any(&self) -> &dyn Any;
 }
 
-pub struct TunUdpFullConeReader {
+pub struct UdpFullConeReader {
     inner: Box<dyn ProtocolFullConeReader>,
 }
 
-impl TunUdpFullConeReader {
+impl UdpFullConeReader {
     #[must_use]
     pub fn new(inner: Box<dyn ProtocolFullConeReader>) -> Self {
         Self { inner }
@@ -729,17 +732,17 @@ impl TunUdpFullConeReader {
     ///
     /// # Errors
     ///
-    /// Returns [`TunUdpError`] if the underlying transport closes or fails to read.
-    pub async fn recv_from(&mut self) -> Result<TunUdpFullConePacket, TunUdpError> {
+    /// Returns [`UdpDispatchError`] if the underlying transport closes or fails to read.
+    pub async fn recv_from(&mut self) -> Result<UdpFullConePacket, UdpDispatchError> {
         self.inner.recv_from().await
     }
 }
 
-pub struct TunUdpFullConeWriter {
+pub struct UdpFullConeWriter {
     inner: Box<dyn ProtocolFullConeWriter>,
 }
 
-impl TunUdpFullConeWriter {
+impl UdpFullConeWriter {
     #[must_use]
     pub fn new(inner: Box<dyn ProtocolFullConeWriter>) -> Self {
         Self { inner }
@@ -749,8 +752,8 @@ impl TunUdpFullConeWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`TunUdpError`] if sending fails or `dst` is unsupported.
-    pub async fn send_to(&mut self, payload: &[u8], dst: SocketAddr) -> Result<(), TunUdpError> {
+    /// Returns [`UdpDispatchError`] if sending fails or `dst` is unsupported.
+    pub async fn send_to(&mut self, payload: &[u8], dst: SocketAddr) -> Result<(), UdpDispatchError> {
         self.inner.send_to(payload, dst).await
     }
 
@@ -758,8 +761,8 @@ impl TunUdpFullConeWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`TunUdpError`] if closing the underlying transport fails.
-    pub async fn close(&mut self) -> Result<(), TunUdpError> {
+    /// Returns [`UdpDispatchError`] if closing the underlying transport fails.
+    pub async fn close(&mut self) -> Result<(), UdpDispatchError> {
         self.inner.close().await
     }
 
@@ -774,7 +777,7 @@ impl ProtocolFullConeReader for BlackholeFullConeReader {
     fn is_blackhole(&self) -> bool {
         true
     }
-    fn recv_from(&mut self) -> NativeFuture<'_, Result<TunUdpFullConePacket, TunUdpError>> {
+    fn recv_from(&mut self) -> NativeFuture<'_, Result<UdpFullConePacket, UdpDispatchError>> {
         Box::pin(std::future::pending())
     }
 }
@@ -785,10 +788,10 @@ impl ProtocolFullConeWriter for BlackholeFullConeWriter {
         &'a mut self,
         _payload: &'a [u8],
         _dst: SocketAddr,
-    ) -> NativeFuture<'a, Result<(), TunUdpError>> {
+    ) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
         Box::pin(async { Ok(()) })
     }
-    fn close(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>> {
+    fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(async { Ok(()) })
     }
     fn as_any(&self) -> &dyn Any {
@@ -798,13 +801,13 @@ impl ProtocolFullConeWriter for BlackholeFullConeWriter {
 
 struct SingleFullConeReader {
     target: SocketAddr,
-    reader: TunUdpReader,
+    reader: UdpReader,
 }
 impl ProtocolFullConeReader for SingleFullConeReader {
-    fn recv_from(&mut self) -> NativeFuture<'_, Result<TunUdpFullConePacket, TunUdpError>> {
+    fn recv_from(&mut self) -> NativeFuture<'_, Result<UdpFullConePacket, UdpDispatchError>> {
         Box::pin(async move {
             let payload = self.reader.recv().await?;
-            Ok(TunUdpFullConePacket {
+            Ok(UdpFullConePacket {
                 source: self.target,
                 payload,
             })
@@ -814,23 +817,23 @@ impl ProtocolFullConeReader for SingleFullConeReader {
 
 struct SingleFullConeWriter {
     target: SocketAddr,
-    writer: TunUdpWriter,
+    writer: UdpWriter,
 }
 impl ProtocolFullConeWriter for SingleFullConeWriter {
     fn send_to<'a>(
         &'a mut self,
         payload: &'a [u8],
         dst: SocketAddr,
-    ) -> NativeFuture<'a, Result<(), TunUdpError>> {
+    ) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
         Box::pin(async move {
             let dst = SocketAddr::new(dst.ip().to_canonical(), dst.port());
             if dst != self.target {
-                return Err(TunUdpError::Unsupported);
+                return Err(UdpDispatchError::Unsupported);
             }
             self.writer.send(payload).await
         })
     }
-    fn close(&mut self) -> NativeFuture<'_, Result<(), TunUdpError>> {
+    fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(self.writer.close())
     }
     fn as_any(&self) -> &dyn Any {
@@ -838,28 +841,25 @@ impl ProtocolFullConeWriter for SingleFullConeWriter {
     }
 }
 
-pub struct TunUdpFullConeOpen {
+pub struct UdpFullConeOpen {
     pub outbound_index: usize,
-    pub writer: TunUdpFullConeWriter,
-    pub reader: TunUdpFullConeReader,
+    pub writer: UdpFullConeWriter,
+    pub reader: UdpFullConeReader,
     pub lease: Option<PathLease>,
-    #[allow(
-        clippy::pub_underscore_fields,
-        reason = "Public RAII drop guard retains existing TunUdpFullConeOpen field layout"
-    )]
-    pub _stream: Option<StreamPermit>,
+    /// Keeps the admitted stream alive until the association is retired.
+    pub stream: Option<StreamPermit>,
     pub udp_timeout_secs_override: Option<u64>,
 }
 
-impl TunUdpFullConeOpen {
+impl UdpFullConeOpen {
     #[must_use]
     pub fn blackhole(outbound_index: usize) -> Self {
         Self {
             outbound_index,
-            writer: TunUdpFullConeWriter::new(Box::new(BlackholeFullConeWriter)),
-            reader: TunUdpFullConeReader::new(Box::new(BlackholeFullConeReader)),
+            writer: UdpFullConeWriter::new(Box::new(BlackholeFullConeWriter)),
+            reader: UdpFullConeReader::new(Box::new(BlackholeFullConeReader)),
             lease: None,
-            _stream: None,
+            stream: None,
             udp_timeout_secs_override: None,
         }
     }
@@ -868,23 +868,23 @@ impl TunUdpFullConeOpen {
     pub fn single_connected(
         outbound_index: usize,
         target: SocketAddr,
-        reader: TunUdpReader,
-        writer: TunUdpWriter,
+        reader: UdpReader,
+        writer: UdpWriter,
         lease: Option<PathLease>,
         stream: Option<StreamPermit>,
     ) -> Self {
         Self {
             outbound_index,
-            writer: TunUdpFullConeWriter::new(Box::new(SingleFullConeWriter { target, writer })),
-            reader: TunUdpFullConeReader::new(Box::new(SingleFullConeReader { target, reader })),
+            writer: UdpFullConeWriter::new(Box::new(SingleFullConeWriter { target, writer })),
+            reader: UdpFullConeReader::new(Box::new(SingleFullConeReader { target, reader })),
             lease,
-            _stream: stream,
+            stream,
             udp_timeout_secs_override: None,
         }
     }
 }
 
-pub trait TunUdpDispatcher: Send + Sync {
+pub trait UdpDispatcher: Send + Sync {
     /// Monotonic selector epoch incremented whenever an outbound group changes
     /// its active selection (UDP route-bucket cache invalidation).
     fn group_selection_epoch(&self) -> u64 {
@@ -893,7 +893,7 @@ pub trait TunUdpDispatcher: Send + Sync {
 
     /// Optional shared DNS hijack handle for server-side UDP NAT pools whose inbound
     /// routes match `action: "hijackDns"`.
-    fn dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack> {
+    fn dns_hijack(&self) -> Option<weneed_dns::tun_dns::SocketDnsHijack> {
         None
     }
 
@@ -901,7 +901,7 @@ pub trait TunUdpDispatcher: Send + Sync {
         &'a self,
         _req: UdpRouteBucketRequest<'a>,
         _cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<Option<UdpRouteBucket>, TunUdpError>> {
+    ) -> NativeFuture<'a, Result<Option<UdpRouteBucket>, UdpDispatchError>> {
         Box::pin(async { Ok(None) })
     }
 
@@ -909,24 +909,27 @@ pub trait TunUdpDispatcher: Send + Sync {
         &'a self,
         req: UdpDestinationOpenRequest<'a>,
         cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>>;
+    ) -> NativeFuture<'a, Result<UdpOpen, UdpDispatchError>>;
 
     fn open_outbound_index<'a>(
         &'a self,
         _req: UdpOutboundOpenRequest,
         _cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
-        Box::pin(async { Err(TunUdpError::Unsupported) })
+    ) -> NativeFuture<'a, Result<UdpOpen, UdpDispatchError>> {
+        Box::pin(async { Err(UdpDispatchError::Unsupported) })
     }
 
     fn open_full_cone_udp<'a>(
         &'a self,
-        _self_arc: Arc<dyn TunUdpDispatcher>,
+        _self_arc: Arc<dyn UdpDispatcher>,
         req: UdpFullConeOpenRequest<'a>,
         cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpFullConeOpen, TunUdpError>> {
+    ) -> NativeFuture<'a, Result<UdpFullConeOpen, UdpDispatchError>> {
         Box::pin(async move {
-            let logical_clone = req.logical.clone();
+            let target = match req.logical.host() {
+                Host::Ip(ip) => Some(SocketAddr::new(ip.to_canonical(), req.logical.port())),
+                Host::Domain(_) => None,
+            };
             let origin = req.raw_target.map_or(
                 UdpDestinationOrigin::Inbound {
                     unassigned_host: false,
@@ -949,24 +952,21 @@ pub trait TunUdpDispatcher: Send + Sync {
                     cancel,
                 )
                 .await?;
-            let outbound_index = open.outbound_index;
-            let Some(conn) = open.connection else {
-                return Ok(TunUdpFullConeOpen::blackhole(outbound_index));
+            let mut association = if let Some(conn) = open.connection {
+                let target_addr = target.ok_or(UdpDispatchError::Unsupported)?;
+                let lease = conn.lease();
+                let (reader, writer) = conn.split();
+                UdpFullConeOpen::single_connected(
+                    open.outbound_index, target_addr, reader, writer, lease, open.stream,
+                )
+            } else {
+                UdpFullConeOpen {
+                    stream: open.stream,
+                    ..UdpFullConeOpen::blackhole(open.outbound_index)
+                }
             };
-            let target_addr = match logical_clone.host() {
-                Host::Ip(ip) => SocketAddr::new(ip.to_canonical(), logical_clone.port()),
-                Host::Domain(_) => return Err(TunUdpError::Unsupported),
-            };
-            let lease = conn.lease();
-            let (reader, writer) = conn.split();
-            Ok(TunUdpFullConeOpen::single_connected(
-                outbound_index,
-                target_addr,
-                reader,
-                writer,
-                lease,
-                open.stream,
-            ))
+            association.udp_timeout_secs_override = open.udp_timeout_secs_override;
+            Ok(association)
         })
     }
 
@@ -974,13 +974,13 @@ pub trait TunUdpDispatcher: Send + Sync {
         &'a self,
         _req: UdpDirectTargetsRequest,
         _cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<Vec<DirectSocketTarget>, TunUdpError>> {
-        Box::pin(async { Err(TunUdpError::Unsupported) })
+    ) -> NativeFuture<'a, Result<Vec<DirectSocketTarget>, UdpDispatchError>> {
+        Box::pin(async { Err(UdpDispatchError::Unsupported) })
     }
 
     fn forward_icmp_echo<'a>(
         &'a self,
-        req: TunIcmpEchoRequest,
+        req: IcmpEchoRequest,
         cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, io::Result<Option<Vec<u8>>>> {
         let _ = (req, cancel);
@@ -1001,7 +1001,7 @@ pub trait TunUdpDispatcher: Send + Sync {
         &'a self,
         req: ServerUdpRouteRequest,
         cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<Option<ServerUdpRoutePlan>, TunUdpError>> {
+    ) -> NativeFuture<'a, Result<Option<ServerUdpRoutePlan>, UdpDispatchError>> {
         let _ = (req, cancel);
         Box::pin(async { Ok(None) })
     }
@@ -1012,9 +1012,9 @@ pub trait TunUdpDispatcher: Send + Sync {
         &'a self,
         req: ServerDirectUdpBindRequest,
         cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<BoundServerDirectUdpSocket, TunUdpError>> {
+    ) -> NativeFuture<'a, Result<BoundServerDirectUdpSocket, UdpDispatchError>> {
         let _ = (req, cancel);
-        Box::pin(async { Err(TunUdpError::Unsupported) })
+        Box::pin(async { Err(UdpDispatchError::Unsupported) })
     }
 
     /// Checks whether `ip` would self-loop back into an active TUN subnet for `outbound_index`.
@@ -1028,7 +1028,7 @@ pub trait TunUdpDispatcher: Send + Sync {
         &'a self,
         mut req: UdpOutboundOpenRequest,
         cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<ServerProxyUdpAssociation, TunUdpError>> {
+    ) -> NativeFuture<'a, Result<ServerProxyUdpAssociation, UdpDispatchError>> {
         // The default implementation supports only a connected association.
         req.allow_multi_target = false;
         Box::pin(async move {
@@ -1086,5 +1086,70 @@ pub trait TunUdpDispatcher: Send + Sync {
         _inbound_tag: Option<&str>,
     ) -> Option<Arc<crate::connection_policy::PolicyRateLimiter>> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FixedDestination {
+        connected: bool,
+        timeout: Option<u64>,
+    }
+
+    impl UdpDispatcher for FixedDestination {
+        fn open_destination<'a>(
+            &'a self,
+            _request: UdpDestinationOpenRequest<'a>,
+            _cancel: &'a CancellationToken,
+        ) -> NativeFuture<'a, Result<UdpOpen, UdpDispatchError>> {
+            Box::pin(async move {
+                let connection = self.connected.then(|| {
+                    let (tx, rx) = tokio::sync::mpsc::channel(1);
+                    UdpConnection::from_channel(rx, tx)
+                });
+                Ok(UdpOpen {
+                    outbound_index: 3,
+                    connection,
+                    stream: None,
+                    udp_timeout_secs_override: self.timeout,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn default_full_cone_preserves_route_timeout_including_unlimited() {
+        let target = SocketAddr::from(([127, 0, 0, 1], 53));
+        for connected in [false, true] {
+            for timeout in [None, Some(0), Some(47)] {
+                let dispatcher: Arc<dyn UdpDispatcher> =
+                    Arc::new(FixedDestination { connected, timeout });
+                let request = UdpFullConeOpenRequest {
+                    logical: Destination::new(
+                        weneed_routing_core::Network::Udp, Host::Ip(target.ip()), target.port(),
+                    ),
+                    raw_target: Some(target),
+                    mapping: NativeTunUdpNatPolicy::EndpointIndependent,
+                    filtering: NativeTunUdpNatPolicy::EndpointIndependent,
+                    deadline: Instant::now() + Duration::from_secs(30),
+                    scope: None,
+                    source: None,
+                    inbound: None,
+                    principal: InboundPrincipal::default(),
+                    dns: None,
+                    initial_payload: None,
+                    dscp: None,
+                };
+                let opened = dispatcher
+                    .open_full_cone_udp(Arc::clone(&dispatcher), request, &CancellationToken::new())
+                    .await
+                    .expect("adapt destination to a full-cone association");
+                assert_eq!(opened.outbound_index, 3);
+                assert_eq!(opened.reader.is_blackhole(), !connected);
+                assert_eq!(opened.udp_timeout_secs_override, timeout);
+            }
+        }
     }
 }

@@ -82,7 +82,7 @@ impl HttpPeer {
     }
 }
 
-fn start(config: &Value) -> CoreInstance {
+fn prepare(config: &Value) -> crate::PreparedCorePlan {
     let plan = parse_native_config_json(&config.to_string()).expect("valid loopback configuration");
     let platform = PlatformNetwork::new(
         Arc::new(AllowAllSocketPolicy),
@@ -91,8 +91,10 @@ fn start(config: &Value) -> CoreInstance {
     ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, core_policy())
         .prepare()
         .expect("prepare loopback core")
-        .start()
-        .expect("start loopback core")
+}
+
+fn start(config: &Value) -> CoreInstance {
+    prepare(config).start().expect("start loopback core")
 }
 
 fn application(socks: SocketAddr, advertised: u16) -> io::Result<()> {
@@ -155,8 +157,11 @@ fn clean_shutdown(core: CoreInstance) {
     }
 }
 
-fn exercise(mut server: Value, mut client: Value) {
-    let peer = HttpPeer::start();
+fn prepare_download(
+    mut server: Value,
+    client: &mut Value,
+    peer_port: u16,
+) -> (CoreInstance, TcpListener, SocketAddr) {
     let trap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve direct path");
     let advertised = trap.local_addr().expect("advertised HTTP peer");
     let general = json!({
@@ -167,7 +172,7 @@ fn exercise(mut server: Value, mut client: Value) {
     server["outbound"] = json!([{"tag":"local","protocol":"direct"}]);
     server["route"] = json!({
         "rules":[{"when":{"dstPort":[advertised.port()]},
-            "action":{"type":"route","outbound":"local","overridePort":peer.port}}],
+            "action":{"type":"route","outbound":"local","overridePort":peer_port}}],
         "final":"local"
     });
     let upstream = start(&server);
@@ -180,6 +185,13 @@ fn exercise(mut server: Value, mut client: Value) {
         "settings":{"format":"textIp", "url":format!("http://{advertised}/rules"),
             "detour":"pilot","updateIntervalSecs":0}
     }]);
+    (upstream, trap, socks)
+}
+
+fn exercise(server: Value, mut client: Value) {
+    let peer = HttpPeer::start();
+    let (upstream, trap, socks) = prepare_download(server, &mut client, peer.port);
+    let advertised = trap.local_addr().expect("advertised port");
     client["outbound"]
         .as_array_mut()
         .expect("outbounds")
@@ -202,6 +214,18 @@ fn exercise(mut server: Value, mut client: Value) {
     wait_for_measurement(&downstream);
     application(socks, advertised.port()).expect("SOCKS application exchange");
     peer.finish();
+    #[cfg(feature = "quic")]
+    if matches!(client["outbound"][0]["protocol"].as_str(), Some("tuic" | "hysteria2")) {
+        let live = downstream
+            .control()
+            .native_raw_socks_snapshot()
+            .and_then(|snapshot| snapshot.quic)
+            .expect("native pool telemetry is available while running");
+        assert!(live.connections_established >= 1, "{live:?}");
+        assert!(live.streams_opened >= 2, "probe and application: {live:?}");
+        assert!(live.sockets_opened >= 1, "{live:?}");
+        assert_eq!(live.task_failures, 0, "{live:?}");
+    }
     clean_shutdown(downstream);
     clean_shutdown(upstream);
     trap.set_nonblocking(true).expect("inspect direct path");
@@ -221,7 +245,11 @@ fn proxy_pair(protocol: &str, port: u16, account: &Value) -> (Value, Value) {
     (server, client)
 }
 
-#[cfg(any(feature = "transport-anytls", feature = "transport-tuic"))]
+#[cfg(any(
+    feature = "transport-anytls",
+    feature = "transport-tuic",
+    feature = "transport-hysteria2"
+))]
 fn secure(server: &mut Value, client: &mut Value, quic: bool) {
     let tls = rcgen::generate_simple_self_signed(vec!["loopback.test".to_owned()])
         .expect("ephemeral loopback certificate");
@@ -259,6 +287,19 @@ fn tuic_application_health_and_rule_download() {
         crate::test_ports::free_v4_udp_port(),
         &json!({"uuid":UUID, "password":"test-only"}),
     );
+    secure(&mut server, &mut client, true);
+    exercise(server, client);
+}
+
+#[cfg(feature = "transport-hysteria2")]
+#[test]
+fn hysteria2_application_health_and_rule_download() {
+    let (mut server, mut client) = proxy_pair(
+        "hysteria2",
+        crate::test_ports::free_v4_udp_port(),
+        &json!({"password":"test-only"}),
+    );
+    server["inbound"][0]["settings"]["users"][0]["name"] = json!("sample");
     secure(&mut server, &mut client, true);
     exercise(server, client);
 }
@@ -309,9 +350,8 @@ fn vmess_websocket_application_health_and_rule_download() {
     exercise(server, client);
 }
 
-#[cfg(feature = "tun-tcp")]
-#[test]
-fn wireguard_application_health_and_rule_download() {
+#[cfg(feature = "udp-relay")]
+fn wireguard_pair() -> (Value, Value) {
     use crate::wireguard::crypto::WgSecretKey;
     use base64ct::{Base64, Encoding};
     let pair = |seed: u8| {
@@ -335,5 +375,38 @@ fn wireguard_application_health_and_rule_download() {
         "peers":[{"publicKey":server_public,"endpoint":{"address":"127.0.0.1","port":port},
             "allowedIps":["0.0.0.0/0"]}]
     }}]});
+    (server, client)
+}
+
+#[cfg(feature = "udp-relay")]
+#[test]
+fn wireguard_application_health_and_rule_download() {
+    let (server, client) = wireguard_pair();
     exercise(server, client);
+}
+
+#[cfg(feature = "udp-relay")]
+#[test]
+fn failed_cold_download_retires_the_prepared_wireguard_executor() {
+    let (server, mut client) = wireguard_pair();
+    let peer = super::LoopbackHttpServer::spawn(None, |_| {
+        ScriptedHttpResponse::ok(b"invalid-cidr\n", None, None)
+    });
+    let (upstream, _trap, _socks) = prepare_download(server, &mut client, peer.addr.port());
+    client["route"] = json!({
+        "rules":[{"when":{"ruleSet":["downloaded"]}, "action":{"type":"reject"}}],
+        "final":"pilot"
+    });
+    let prepared = prepare(&client);
+    // Exercise rollback inside an embedded host without nesting runtime shutdown.
+    let runtime = tokio::runtime::Builder::new_current_thread().build().expect("host runtime");
+    let result = {
+        let _entered = runtime.enter();
+        prepared.start().expect_err("reject the downloaded payload")
+    };
+    assert!(matches!(result.failure(), crate::CoreStartFailure::RuleSets { .. }));
+    assert_eq!(peer.requests().len(), 1, "the peer must see the cold request");
+    assert_eq!(result.report().cleanup_failures(), &[]);
+    assert!(!result.report().shutdown_bound_exceeded());
+    clean_shutdown(upstream);
 }

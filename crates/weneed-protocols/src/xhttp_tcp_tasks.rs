@@ -23,6 +23,14 @@ pub struct XhttpTcpTaskSnapshot {
     pub h2_driver_failures: usize,
 }
 
+impl XhttpTcpTaskSnapshot {
+    /// Join status only. Peer stream failures are reported separately.
+    #[must_use]
+    pub const fn clean(self) -> bool {
+        self.started == self.joined && !self.failed
+    }
+}
+
 struct TcpTaskDrain {
     tasks: JoinSet<()>,
     deadline: Option<tokio::time::Instant>,

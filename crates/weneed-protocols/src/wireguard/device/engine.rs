@@ -59,7 +59,7 @@ pub(super) struct DeviceEngine {
     pub(super) accept_inbound: bool,
     pub(super) stack: WgVirtualStackHandle,
     pub(super) pre_handshake_filter: Option<PreHandshakeIpFilter>,
-    pub(super) ntp_clock: Option<Arc<crate::ntp_sync::NtpClock>>,
+    pub(super) ntp_clock: Option<Arc<weneed_platform_net::ntp_clock::NtpClock>>,
     pub(super) counters: Arc<SharedCounters>,
     pub(super) udp_noise: Option<WgUdpNoiseConfig>,
     pub(super) cookie_checker: CookieChecker,
@@ -87,7 +87,7 @@ impl DeviceEngine {
         accept_inbound: bool,
         stack: WgVirtualStackHandle,
         pre_handshake_filter: Option<PreHandshakeIpFilter>,
-        ntp_clock: Option<Arc<crate::ntp_sync::NtpClock>>,
+        ntp_clock: Option<Arc<weneed_platform_net::ntp_clock::NtpClock>>,
         counters: Arc<SharedCounters>,
         udp_noise: Option<WgUdpNoiseConfig>,
         endpoint_refresh_notify: Option<Arc<tokio::sync::Notify>>,
@@ -121,7 +121,7 @@ impl DeviceEngine {
         if let Some(clock) = &self.ntp_clock {
             clock.now_unix_ms()
         } else {
-            crate::ntp_sync::system_now_unix_ms()
+            weneed_platform_net::ntp_clock::system_now_unix_ms()
         }
     }
 

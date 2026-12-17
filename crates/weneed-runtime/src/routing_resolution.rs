@@ -43,7 +43,7 @@ pub(crate) struct NativeRoutePlan {
     pub(crate) matched_asn: Option<Box<str>>,
     pub(crate) group_cancel: Option<crate::GroupCancellation>,
     pub(crate) options: RouteOptions,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(crate) audit_tags: Box<[Box<str>]>,
 }
 
@@ -73,7 +73,7 @@ impl IngressRequest {
 pub(crate) enum InitialSniffInput<'a> {
     None,
     Tcp(&'a mut (dyn weneed_protocols::native_socks_transport::TcpSniffSource + 'a)),
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     Udp(&'a [&'a [u8]]),
 }
 
@@ -83,7 +83,15 @@ pub(crate) struct NativeRoutePlanner<R, S> {
     authority: NetworkAuthority,
     bridge: ResolutionBlockingBridge,
     allow_ipv6_direct: bool,
+    #[cfg(feature = "udp-relay")]
     dns_hijack: Option<crate::tun_dns::SocketDnsHijack>,
+}
+
+#[cfg(feature = "udp-relay")]
+impl<R, S> NativeRoutePlanner<R, S> {
+    pub(crate) fn outbound_groups(&self) -> Option<&crate::OutboundGroupRegistry> {
+        self.routes.outbound_groups()
+    }
 }
 
 impl<R, S> NativeRoutePlanner<R, S>
@@ -105,10 +113,12 @@ where
             authority,
             bridge: ResolutionBlockingBridge::default(),
             allow_ipv6_direct,
+            #[cfg(feature = "udp-relay")]
             dns_hijack: None,
         }
     }
 
+    #[cfg(feature = "udp-relay")]
     pub(crate) fn with_dns_hijack(
         mut self,
         dns_hijack: Option<crate::tun_dns::SocketDnsHijack>,
@@ -117,6 +127,7 @@ where
         self
     }
 
+    #[cfg(feature = "udp-relay")]
     pub(crate) fn dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack> {
         self.dns_hijack.clone()
     }
@@ -162,7 +173,7 @@ where
         ) = match sniff_input {
             InitialSniffInput::None => (None, &[]),
             InitialSniffInput::Tcp(src) => (Some(src), &[]),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             InitialSniffInput::Udp(datagrams) => (None, datagrams),
         };
         self.plan_internal(
@@ -180,6 +191,7 @@ where
         .await
     }
 
+    #[cfg(feature = "udp-relay")]
     /// Evaluates routing rules and outbound group selection without performing
     /// `direct` dial DNS resolution. Used for per-destination UDP NAT bucket
     /// classification so an existing EIM session never swallows packets matching
@@ -420,7 +432,7 @@ where
             matched_asn: routed.matched_asn,
             group_cancel: routed.group_cancel,
             options: routed.options,
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             audit_tags: selected.audit_tags,
         })
     }
@@ -432,14 +444,17 @@ where
         self.routes.take_egress_reject_delay(cancellation)
     }
 
+    #[cfg(feature = "udp-relay")]
     pub(crate) fn outbound_tag_at(&self, index: usize) -> &str {
         self.routes.outbound_tag_at(index)
     }
 
+    #[cfg(feature = "udp-relay")]
     pub(crate) fn has_log_runtime(&self) -> bool {
         self.routes.has_log_runtime()
     }
 
+    #[cfg(feature = "udp-relay")]
     pub(crate) fn take_udp_access_meta(
         &self,
         outbound_index: Option<usize>,
@@ -674,7 +689,7 @@ where
                         matched_asn: routed.matched_asn,
                         group_cancel: routed.group_cancel,
                         options: routed.options,
-                        #[cfg(feature = "tun-tcp")]
+                        #[cfg(feature = "udp-relay")]
                         audit_tags: Box::default(),
                     })
                 })();
@@ -735,7 +750,7 @@ where
                         matched_asn: routed.matched_asn,
                         group_cancel: routed.group_cancel,
                         options: routed.options,
-                        #[cfg(feature = "tun-tcp")]
+                        #[cfg(feature = "udp-relay")]
                         audit_tags: Box::default(),
                     })
                 })();
@@ -752,6 +767,7 @@ where
         Ok(plan)
     }
 
+    #[cfg(feature = "udp-relay")]
     pub(crate) fn fake_ip_registry(
         &self,
     ) -> Option<Arc<crate::config_driven_dns::fake_ip::FakeIpRegistry>> {
@@ -1441,7 +1457,7 @@ where
     Ok((prefixed_io, outcome))
 }
 
-#[cfg(any(test, feature = "tun-tcp"))]
+#[cfg(any(test, feature = "udp-relay"))]
 fn rfc1071_checksum_sum(acc: &mut u32, bytes: &[u8]) {
     let (chunks, remainder) = bytes.as_chunks::<2>();
     for &pair in chunks {
@@ -1452,7 +1468,7 @@ fn rfc1071_checksum_sum(acc: &mut u32, bytes: &[u8]) {
     }
 }
 
-#[cfg(any(test, feature = "tun-tcp"))]
+#[cfg(any(test, feature = "udp-relay"))]
 fn finish_rfc1071_checksum(mut acc: u32) -> [u8; 2] {
     while (acc >> 16) != 0 {
         acc = (acc & 0xffff) + (acc >> 16);
@@ -1463,7 +1479,7 @@ fn finish_rfc1071_checksum(mut acc: u32) -> [u8; 2] {
 
 /// Synthesizes an `ICMPv4` Echo Reply (`type 8 -> 0`) or `ICMPv6` Echo Reply (`type 128 -> 129`) from
 /// a raw TUN IP packet when `route.rules[].action` selects `{ "type": "reject", "method": "reply" }`.
-#[cfg(any(test, feature = "tun-tcp"))]
+#[cfg(any(test, feature = "udp-relay"))]
 #[must_use]
 pub(crate) fn build_icmp_echo_reply(packet: &[u8]) -> Option<Vec<u8>> {
     let first = *packet.first()?;
@@ -1542,7 +1558,7 @@ pub(crate) fn build_icmp_echo_reply(packet: &[u8]) -> Option<Vec<u8>> {
 
 /// Constructs an `ICMPv4`/`ICMPv6` Echo Request from parsed echo fields, transforms it via
 /// [`build_icmp_echo_reply`], and returns the synthesized Echo Reply payload bytes.
-#[cfg(any(test, feature = "tun-tcp"))]
+#[cfg(feature = "udp-relay")]
 #[must_use]
 pub(crate) fn synthesize_icmp_echo_reply_payload(
     src_ip: IpAddr,

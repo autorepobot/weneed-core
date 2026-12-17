@@ -5,7 +5,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
-use std::fmt::Write as _;
+use std::fmt;
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -30,87 +30,43 @@ pub fn derive_capture_domain(
     if explicit.is_none() && inbound.is_none() && user.is_none() {
         return Box::from("default");
     }
-    let mut key = String::with_capacity(64);
-    if let Some(domain) = explicit {
-        let _ = write!(key, "dom={}:{}", domain.len(), domain);
-    }
-    if let Some(id) = inbound {
-        if !key.is_empty() {
-            key.push('|');
+    let key = CaptureDomain { explicit, inbound, user };
+    key.to_string().into_boxed_str()
+}
+
+struct CaptureDomain<'a> {
+    explicit: Option<&'a str>,
+    inbound: Option<&'a InboundIdentity>,
+    user: Option<InboundUser<'a>>,
+}
+
+impl fmt::Display for CaptureDomain<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(domain) = self.explicit {
+            write!(f, "dom={}:{}", domain.len(), domain)?;
         }
-        let tag = id.tag();
-        let _ = write!(key, "in={:?}:{}:{}", id.protocol(), tag.len(), tag);
-    }
-    if let Some(u) = user {
-        if !key.is_empty() {
-            key.push('|');
+        if let Some(id) = self.inbound {
+            if self.explicit.is_some() {
+                f.write_str("|")?;
+            }
+            let tag = id.tag();
+            write!(f, "in={:?}:{}:{}", id.protocol(), tag.len(), tag)?;
         }
-        match u {
-            InboundUser::Username(name) => {
-                let _ = write!(key, "u=raw:{}:{}", name.len(), name);
-            }
-            InboundUser::Vless { uuid, .. } => {
-                let _ = write!(key, "u=vless:{uuid:02x?}");
-            }
-            InboundUser::Vmess { uuid, .. } => {
-                let _ = write!(key, "u=vmess:{uuid:02x?}");
-            }
-            InboundUser::Tuic { uuid, .. } => {
-                let _ = write!(key, "u=tuic:{uuid:02x?}");
-            }
-            InboundUser::AnyTls { account_id, name } => {
-                let _ = write!(
-                    key,
-                    "u=anytls:{}:{}:{}:{}",
-                    account_id.len(),
-                    account_id,
-                    name.len(),
-                    name
-                );
-            }
-            InboundUser::Hysteria2 { account_id, name } => {
-                let _ = write!(
-                    key,
-                    "u=hy2:{}:{}:{}:{}",
-                    account_id.len(),
-                    account_id,
-                    name.len(),
-                    name
-                );
-            }
-            InboundUser::Trojan { account_id, name } => {
-                let _ = write!(
-                    key,
-                    "u=trojan:{}:{}:{}:{}",
-                    account_id.len(),
-                    account_id,
-                    name.len(),
-                    name
-                );
-            }
-            InboundUser::Shadowsocks { account_id, name } => {
-                let _ = write!(
-                    key,
-                    "u=ss:{}:{}:{}:{}",
-                    account_id.len(),
-                    account_id,
-                    name.len(),
-                    name
-                );
-            }
-            InboundUser::Wireguard { account_id, name } => {
-                let _ = write!(
-                    key,
-                    "u=wg:{}:{}:{}:{}",
-                    account_id.len(),
-                    account_id,
-                    name.len(),
-                    name
-                );
-            }
+        let Some(user) = self.user else { return Ok(()) };
+        if self.explicit.is_some() || self.inbound.is_some() {
+            f.write_str("|")?;
+        }
+        match user {
+            InboundUser::Username(name) => write!(f, "u=raw:{}:{}", name.len(), name),
+            InboundUser::Vless { uuid, .. } => write!(f, "u=vless:{uuid:02x?}"),
+            InboundUser::Vmess { uuid, .. } => write!(f, "u=vmess:{uuid:02x?}"),
+            InboundUser::Tuic { uuid, .. } => write!(f, "u=tuic:{uuid:02x?}"),
+            InboundUser::Account { protocol, account_id, name } => write!(
+                f, "u={}:{}:{}:{}:{}",
+                protocol.namespace(), account_id.len(), account_id, name.len(), name
+            ),
         }
     }
-    key.into_boxed_str()
 }
 
 /// Isolation view identity matching the active client request and winning leaf resolver.
@@ -437,6 +393,26 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
+
+    #[test]
+    fn account_origin_is_part_of_the_dns_view_before_listener_attachment() {
+        use weneed_routing_core::AccountProtocol;
+        for (protocol, label) in [
+            (AccountProtocol::AnyTls, "anytls"),
+            (AccountProtocol::Hysteria2, "hy2"),
+            (AccountProtocol::Trojan, "trojan"),
+            (AccountProtocol::Shadowsocks, "ss"),
+            (AccountProtocol::Wireguard, "wg"),
+        ] {
+            let user = InboundUser::Account {
+                protocol,
+                account_id: "a:b",
+                name: "n|m",
+            };
+            let view = derive_capture_domain(Some(" ns "), None, Some(user));
+            assert_eq!(view.as_ref(), format!("dom=2:ns|u={label}:3:a:b:3:n|m"));
+        }
+    }
 
     fn ip(index: usize) -> IpAddr {
         IpAddr::V4(Ipv4Addr::from(

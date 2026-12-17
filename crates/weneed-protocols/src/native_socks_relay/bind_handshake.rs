@@ -20,7 +20,7 @@ use super::directions::{observe_cancellation_dyn, relay_error};
 use super::policy_session::{
     ASYNC_SOCKS_RELAY_BUFFER_BYTES, AsyncPolicyMonitor, send_bind_reply_io_dyn,
 };
-use crate::connection_budget::StreamBudget;
+use weneed_platform_net::connection_budget::StreamBudget;
 use crate::connection_policy::EffectiveStreamTimeouts;
 use crate::http_proxy_inbound::InboundClientIo;
 use crate::native_socks_transport::{NativeFrontendReport, NativeTcpDispatcher};
@@ -72,13 +72,13 @@ pub(super) trait DynSocksControlDispatcher: Sync {
     fn dyn_live_conn_counters(
         &self,
         session_id: Option<usize>,
-    ) -> Option<crate::stats_runtime::ActiveConnectionCounters>;
-    fn dyn_stats_collector(&self) -> Option<Arc<crate::stats_runtime::StatsCollector>>;
+    ) -> Option<crate::stats_hooks::ActiveConnectionCounters>;
+    fn dyn_stats_collector(&self) -> Option<crate::stats_hooks::DynStatsCollector>;
     fn dyn_outbound_tag(&self, outbound_index: usize) -> Option<&str>;
-    #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
-    fn dyn_udp_dispatcher(&self) -> Option<Arc<dyn crate::udp_hooks::TunUdpDispatcher>>;
-    fn dyn_resource_budgets(&self) -> Option<Arc<crate::connection_budget::CoreResourceBudgets>>;
-    fn dyn_dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack>;
+    #[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
+    fn dyn_udp_dispatcher(&self) -> Option<Arc<dyn crate::udp_hooks::UdpDispatcher>>;
+    fn dyn_resource_budgets(&self) -> Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>;
+    fn dyn_dns_hijack(&self) -> Option<weneed_dns::tun_dns::SocketDnsHijack>;
 }
 
 impl<D: NativeTcpDispatcher + ?Sized> DynSocksControlDispatcher for D {
@@ -111,11 +111,11 @@ impl<D: NativeTcpDispatcher + ?Sized> DynSocksControlDispatcher for D {
     fn dyn_live_conn_counters(
         &self,
         session_id: Option<usize>,
-    ) -> Option<crate::stats_runtime::ActiveConnectionCounters> {
+    ) -> Option<crate::stats_hooks::ActiveConnectionCounters> {
         self.live_conn_counters(session_id)
     }
 
-    fn dyn_stats_collector(&self) -> Option<Arc<crate::stats_runtime::StatsCollector>> {
+    fn dyn_stats_collector(&self) -> Option<crate::stats_hooks::DynStatsCollector> {
         self.stats_collector()
     }
 
@@ -123,16 +123,16 @@ impl<D: NativeTcpDispatcher + ?Sized> DynSocksControlDispatcher for D {
         self.outbound_tag(outbound_index)
     }
 
-    #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
-    fn dyn_udp_dispatcher(&self) -> Option<Arc<dyn crate::udp_hooks::TunUdpDispatcher>> {
+    #[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
+    fn dyn_udp_dispatcher(&self) -> Option<Arc<dyn crate::udp_hooks::UdpDispatcher>> {
         self.udp_dispatcher()
     }
 
-    fn dyn_resource_budgets(&self) -> Option<Arc<crate::connection_budget::CoreResourceBudgets>> {
+    fn dyn_resource_budgets(&self) -> Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>> {
         self.resource_budgets()
     }
 
-    fn dyn_dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack> {
+    fn dyn_dns_hijack(&self) -> Option<weneed_dns::tun_dns::SocketDnsHijack> {
         self.dns_hijack()
     }
 }
@@ -144,7 +144,7 @@ pub(super) fn bind_socks_listener(
     #[cfg(target_os = "linux")] netns: Option<&Arc<weneed_platform_net::netns_runtime::LinuxNetnsHandle>>,
 ) -> io::Result<tokio::net::TcpListener> {
     let bind_one = |port: u16| -> io::Result<tokio::net::TcpListener> {
-        let std_listener = crate::listener_socket::bind_configured_temp_tcp_listener(
+        let std_listener = weneed_platform_net::listener_socket::bind_configured_temp_tcp_listener(
             SocketAddr::new(bind_ip, port),
             socket_options,
             16,
@@ -521,7 +521,7 @@ pub(super) async fn serve_socks_bind_io(
                             drop(peer_stream);
                             continue;
                         }
-                        crate::listener_socket::apply_accepted_tcp_options(
+                        weneed_platform_net::listener_socket::apply_accepted_tcp_options(
                             &peer_stream,
                             &socket_opts,
                         );
@@ -723,7 +723,7 @@ pub(super) async fn serve_socks_bind_io(
     }
     if let Some(stats) = dispatcher.dyn_stats_collector() {
         let account_id = authed_username.map(|u| {
-            crate::stats_runtime::stats_user_for_inbound(inbound_protocol, u).account_id()
+            crate::stats_hooks::stats_user_for_inbound(inbound_protocol, u).account_id()
         });
         let counters = report.dyn_counters_mut();
         stats.record_bytes(
@@ -831,7 +831,7 @@ pub(super) async fn drive_handshake_with_clock_dyn(
     auth: Option<&SocksAsyncAuthHandle>,
     ctx: SocksReplyContext<'_>,
     report: &mut dyn DynReportObserver,
-    ntp_clock: Option<Arc<crate::ntp_sync::NtpClock>>,
+    ntp_clock: Option<Arc<weneed_platform_net::ntp_clock::NtpClock>>,
 ) -> Result<PendingSocksConnect, AsyncSocksSessionError> {
     let SocksReplyContext {
         deadline,

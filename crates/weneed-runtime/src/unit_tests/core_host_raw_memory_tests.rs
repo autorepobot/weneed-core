@@ -19,6 +19,7 @@ use weneed_socks_wire::SocksReplyCode;
 fn observer_for_capacity(active: usize, handshakes: usize) -> CoreNativeRawSocksObserver {
     CoreNativeRawSocksObserver {
         test_fault: None,
+        admission: OnceLock::new(),
         record_capacity: active + handshakes,
         state: Mutex::new(ObservationState::new(active, handshakes)),
         stop_at: OnceLock::new(),
@@ -124,7 +125,8 @@ fn record(id: usize) -> CoreNativeRawSocksSessionRecord {
 fn writer_capture_preserves_submission_without_copying_disabled_session_details() {
     for limit in [0, 1] {
         let observer = observer_for_capacity(limit, 0);
-        let id = observer.session_admitted();
+        let registration = observer.session_admitted();
+        let id = registration.id();
         let facts = observer.registry.get(id).unwrap();
         let admitted = Instant::now();
         let delay = Duration::from_millis(7);
@@ -153,7 +155,8 @@ fn writer_capture_preserves_submission_without_copying_disabled_session_details(
         );
         observer.record(value);
         observer.handshake_released();
-        observer.session_finished_id(id);
+        drop(registration);
+        observer.session_finished();
         assert_eq!(observer.snapshot().reports_completed, 1);
         assert_eq!(observer.drain_sessions().len(), limit);
     }
@@ -169,7 +172,8 @@ fn disabled_and_overflowing_queues_keep_identical_terminal_facts() {
     for limit in [0, 1, 4] {
         let observer = observer_for_capacity(limit, 0);
         for id in 1..=4 {
-            observer.registry.insert(id);
+            let registration = observer.registry.register();
+            assert_eq!(id, registration.id());
             let facts = observer.registry.get(id).unwrap();
             facts.update(|io| {
                 io.grpc_parent_generation = Some(1);
@@ -196,7 +200,7 @@ fn disabled_and_overflowing_queues_keep_identical_terminal_facts() {
                 }
             });
             observer.record(record(id));
-            observer.registry.remove(id);
+            drop(registration);
         }
         let snapshot = observer.snapshot();
         let memory = observer.memory_snapshot();

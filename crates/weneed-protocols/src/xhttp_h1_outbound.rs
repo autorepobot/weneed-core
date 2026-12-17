@@ -22,12 +22,12 @@ use weneed_xhttp::xhttp_client_request::{
     PreparedRequestSet, XhttpDownloadStream, materialize_stream_template_with_version,
     prepare_requests, resolve_fetch_headers,
 };
-use crate::xhttp_h1_codec::{
+use weneed_stream_transport::http1::{
     H1BodyFraming, H1ChunkDecoder, H1CodecLimits, H1EncodedRequest, H1HeadDecode, H1Header,
     H1RequestToEncode, decode_h1_response_head, encode_h1_request,
     encode_h1_streaming_request_head,
 };
-use crate::xhttp_packet_request::{
+use weneed_xhttp::xhttp_packet_request::{
     PacketHttpEndpoint, PacketHttpScheme, SystemPacketRequestRandom, XhttpStreamRequestTemplate,
 };
 use crate::{CancellationToken, PathLease};
@@ -232,7 +232,7 @@ impl DownloadPlan {
     pub fn prepare(
         leg: &weneed_config_adapter::NativeXhttpDownloadPlan,
     ) -> Result<Self, VlessRawPrepareError> {
-        use crate::xhttp_packet_request::XhttpStreamRequestKind;
+        use weneed_xhttp::xhttp_packet_request::XhttpStreamRequestKind;
 
         let xhttp = &leg.transport;
         let invalid = VlessRawPrepareError::Configuration;

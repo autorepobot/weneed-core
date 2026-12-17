@@ -6,30 +6,104 @@
 //! Socket requirements (such as UDP for QUIC), feature availability, association
 //! sharing, probe eligibility and live health are separate concerns.
 
-use crate::OutboundProtocolPlan;
+use weneed_routing_core::{InboundProtocol, Network};
 
-impl crate::InboundHandlerPlan {
-    /// Whether preparation needs a UDP dispatcher independently of packet frontends.
-    /// A listenerless VLESS or `VMess` target can receive a detoured session.
+use crate::{InboundHandlerPlan, InboundProtocolPlan, OutboundHandlerPlan, OutboundProtocolPlan};
+
+/// A pre-TLS dispatcher acquires its logical identity from the selected frontend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InboundDescriptor {
+    pub protocol: Option<InboundProtocol>,
+    pub capabilities: RelayCapabilities,
+}
+
+impl InboundHandlerPlan {
+    /// Logical ingress and forwarded networks, independent of the outer listener.
+    #[must_use]
+    pub fn descriptor(&self) -> InboundDescriptor {
+        use InboundProtocol as Id;
+        use InboundProtocolPlan as Plan;
+
+        let relay = RelayCapabilities::transport;
+        let (protocol, capabilities) = match self.protocol() {
+            Plan::Http(p) => (Id::Http, relay(true, p.udp_relay())),
+            Plan::Socks(p) => (Id::Socks, relay(true, p.udp_relay())),
+            Plan::Mixed(p) => (Id::Mixed, relay(true, p.udp_relay())),
+            Plan::Vless(p) => (Id::Vless, relay(true, p.udp_relay())),
+            Plan::Vmess(p) => (Id::Vmess, relay(true, p.udp_relay())),
+            Plan::AnyTls(p) => (Id::AnyTls, relay(true, p.udp_relay())),
+            Plan::Hysteria2(p) => (Id::Hysteria2, relay(true, p.udp_relay())),
+            Plan::HysteriaRealm(_) => (Id::HysteriaRealm, relay(false, false)),
+            Plan::Tuic(p) => (Id::Tuic, relay(true, p.udp_relay())),
+            Plan::Trojan(p) => (Id::Trojan, relay(true, p.udp_relay())),
+            Plan::Shadowsocks(p) => (
+                Id::Shadowsocks,
+                relay(p.owns_tcp() || !self.has_listener(), p.udp_relay()),
+            ),
+            Plan::Direct(p) => (
+                Id::Direct,
+                relay(p.owns_tcp() || !self.has_listener(), p.owns_udp()),
+            ),
+            Plan::Tproxy(p) => (Id::Tproxy, relay(p.owns_tcp(), p.owns_udp())),
+            Plan::Redirect(_) => (Id::Redirect, relay(true, false)),
+            Plan::VlessReverse(_) => (Id::VlessReverse, relay(true, true)),
+            Plan::SniRouter(_) => {
+                return InboundDescriptor {
+                    protocol: None,
+                    capabilities: RelayCapabilities::default(),
+                };
+            }
+        };
+        InboundDescriptor {
+            protocol: Some(protocol),
+            capabilities,
+        }
+    }
+
+    /// Listenerless VLESS and `VMess` targets may receive a detoured session.
     #[must_use]
     pub fn requires_udp_dispatcher(&self) -> bool {
-        use crate::InboundProtocolPlan as Protocol;
+        self.descriptor().capabilities.udp
+            || (!self.has_listener()
+                && matches!(
+                    self.protocol(),
+                    InboundProtocolPlan::Vless(_) | InboundProtocolPlan::Vmess(_)
+                ))
+    }
+}
 
+impl crate::XhttpPlan {
+    pub(crate) fn uses_http3_dial(&self) -> bool {
+        matches!(
+            self.native(),
+            Some(crate::NativeXhttpPlan::Outbound {
+                version: crate::XhttpHttpVersion::H3,
+                ..
+            })
+        )
+    }
+}
+
+impl OutboundHandlerPlan {
+    /// The main physical transport. A second native UDP path and an
+    /// independent download leg are evaluated separately.
+    pub(crate) fn carrier_network(&self) -> Network {
         match self.protocol() {
-            Protocol::Vless(p) => p.udp_relay() || !self.has_listener(),
-            Protocol::Vmess(p) => p.udp_relay() || !self.has_listener(),
-            Protocol::AnyTls(p) => p.udp_relay(),
-            Protocol::Hysteria2(p) => p.udp_relay(),
-            Protocol::Tuic(p) => p.udp_relay(),
-            Protocol::Trojan(p) => p.udp_relay(),
-            Protocol::Shadowsocks(p) => p.udp_relay(),
-            Protocol::Http(p) => p.udp_relay(),
-            Protocol::Socks(p) => p.udp_relay(),
-            Protocol::Mixed(p) => p.udp_relay(),
-            Protocol::Direct(p) => p.owns_udp(),
-            Protocol::Tproxy(p) => p.owns_udp(),
-            Protocol::VlessReverse(_) => true,
-            Protocol::HysteriaRealm(_) | Protocol::SniRouter(_) | Protocol::Redirect(_) => false,
+            OutboundProtocolPlan::Hysteria2(_)
+            | OutboundProtocolPlan::Tuic(_)
+            | OutboundProtocolPlan::Wireguard(_) => Network::Udp,
+            _ if self.stream().is_some_and(|stream| {
+                matches!(
+                    stream.network(),
+                    crate::StreamNetwork::Quic | crate::StreamNetwork::Mkcp
+                ) || stream
+                    .xhttp()
+                    .is_some_and(crate::XhttpPlan::uses_http3_dial)
+            }) =>
+            {
+                Network::Udp
+            }
+            _ => Network::Tcp,
         }
     }
 }

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use weneed_routing_core::{
     Condition, DnsResolverId, DomainName, LiveIpSet, LiveRuleSet, MmdbDatabase, SharedRouteEnv,
 };
 
+use crate::json::canonical::{push_bytes, push_str};
 use super::super::certificates::Certificates;
 use super::super::dns::DnsReferences;
 use super::super::security::{
@@ -24,6 +25,7 @@ use super::super::security::{
 use super::super::{
     integer, invalid, optional_bool, optional_string, required_string, take_object, wrong_type,
 };
+use super::source_path::storage_name;
 use super::{RulePayloadFormat, parse_payload_bytes};
 use crate::fingerprint::parse_native_browser_fingerprint;
 use crate::json::{JsonObject, field_path};
@@ -161,11 +163,15 @@ impl NativeRuleSetFormatPlan {
     }
 }
 
-/// Reload plan emitted for `local` rule sets configured with `autoReload: true`.
+/// A local source that can be refreshed automatically or on demand.
 #[derive(Clone, Debug)]
 pub struct NativeLocalReloadPlan {
     pub tag: Box<str>,
+    pub auto_reload: bool,
+    /// Configured path, including any symlinks used for atomic deployment.
     pub path: PathBuf,
+    /// Digest of the exact bytes backing the initially published rule set.
+    pub initial_sha256: [u8; 32],
     pub format: NativeRuleSetFormatPlan,
     pub live: Arc<LiveRuleSet>,
     pub safety_consumers: Box<[Arc<LiveIpSet>]>,
@@ -225,6 +231,9 @@ impl fmt::Debug for NativeRemoteGroupPlan {
 #[derive(Clone, Debug, Default)]
 pub struct NativeRuleRuntimePlan {
     pub state: Option<NativeStatePlan>,
+    /// Read-only declarations are visible to management without a refresh worker.
+    pub inline_tags: Box<[Box<str>]>,
+    pub fixed_local_tags: Box<[Box<str>]>,
     pub local_reloads: Box<[NativeLocalReloadPlan]>,
     pub remote_groups: Box<[NativeRemoteGroupPlan]>,
     pub shared_route_env: Arc<SharedRouteEnv>,
@@ -496,12 +505,12 @@ impl ParsedRemoteTemplate {
         let initial_path = self
             .initial_path_template
             .as_ref()
-            .map(|(raw, err_path)| resolve_rule_path(&expand(raw), err_path, directory))
+            .map(|(raw, err_path)| storage_name(&expand(raw), err_path, directory))
             .transpose()?;
         let cache_path = self
             .cache_path_template
             .as_ref()
-            .map(|(raw, err_path)| resolve_rule_path(&expand(raw), err_path, directory))
+            .map(|(raw, err_path)| storage_name(&expand(raw), err_path, directory))
             .transpose()?;
         let cache_path_error_field = self
             .cache_path_template
@@ -1111,58 +1120,6 @@ pub(in crate::native) fn parse_client_tls_with_options(
     })
 }
 
-pub(in crate::native) fn resolve_rule_path(
-    text: &str,
-    error_path: &str,
-    directory: Option<&Path>,
-) -> Result<PathBuf, ConfigError> {
-    if text.is_empty() || text.contains('\0') {
-        return Err(invalid(error_path, "expected a non-empty rule set path"));
-    }
-    let path = Path::new(text);
-    let joined = if path.is_absolute() {
-        path.to_owned()
-    } else {
-        directory
-            .ok_or_else(|| {
-                invalid(
-                    error_path,
-                    "relative rule set path requires a configuration directory",
-                )
-            })?
-            .join(path)
-    };
-    if !crate::tls::supported_material_os_path(&joined) {
-        return Err(invalid(error_path, "expected a local rule set file path"));
-    }
-    Ok(normalize_lexical_path(&joined))
-}
-
-fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let mut stack = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(stack.last(), Some(Component::Normal(_))) {
-                    stack.pop();
-                } else if !matches!(stack.last(), Some(Component::RootDir)) {
-                    stack.push(component);
-                }
-            }
-            other => stack.push(other),
-        }
-    }
-    let normalized: PathBuf = stack.into_iter().collect();
-    // Canonicalize parent directory if it exists to catch symlinked parent collisions cleanly.
-    if let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name())
-        && let Ok(canon_parent) = std::fs::canonicalize(parent)
-    {
-        return canon_parent.join(name);
-    }
-    normalized
-}
-
 fn push_len(out: &mut Vec<u8>, len: usize) {
     out.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes());
 }
@@ -1352,47 +1309,6 @@ fn push_opt_str(out: &mut Vec<u8>, value: Option<&str>) {
         Some(s) => {
             out.push(1);
             push_str(out, s);
-        }
-    }
-}
-
-fn push_str(out: &mut Vec<u8>, s: &str) {
-    push_bytes(out, s.as_bytes());
-}
-
-fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-    out.extend_from_slice(bytes);
-}
-
-pub(in crate::native) fn canonical_json_bytes(value: &Value, out: &mut Vec<u8>) {
-    match value {
-        Value::Null => out.push(0),
-        Value::Bool(b) => out.push(if *b { 2 } else { 1 }),
-        Value::Number(n) => {
-            out.push(3);
-            push_str(out, &n.to_string());
-        }
-        Value::String(s) => {
-            out.push(4);
-            push_str(out, s);
-        }
-        Value::Array(arr) => {
-            out.push(5);
-            out.extend_from_slice(&(arr.len() as u64).to_be_bytes());
-            for item in arr {
-                canonical_json_bytes(item, out);
-            }
-        }
-        Value::Object(map) => {
-            out.push(6);
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            out.extend_from_slice(&(entries.len() as u64).to_be_bytes());
-            for (k, v) in entries {
-                push_str(out, k);
-                canonical_json_bytes(v, out);
-            }
         }
     }
 }

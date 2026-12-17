@@ -7,8 +7,14 @@ use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "transport-xhttp")]
 use rustls::RootCertStore;
+#[cfg(feature = "transport-xhttp")]
 use rustls::client::WebPkiServerVerifier;
+#[cfg(feature = "transport-xhttp")]
+use crate::RealityClientDeadlinePolicy;
+#[cfg(feature = "transport-xhttp")]
+use super::CoreVlessClientConfig;
 use weneed_config_adapter::{CoreConfigPlan, parse_native_config_json};
 use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
 
@@ -16,14 +22,14 @@ use crate::{
     NetworkAdmissionError, NetworkAuthority, NetworkPath, NetworkSource, NetworkSourceSnapshot,
     PathId, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose,
     PlatformNetworkReport, PlatformPolicyError, PlatformSocketDescriptor, PlatformSocketPolicy,
-    PlatformSocketRef, RealityClientDeadlinePolicy, SocksHandshakePolicy, SocksListenerPolicy,
+    PlatformSocketRef, SocksHandshakePolicy, SocksListenerPolicy,
     SocksSessionPolicy,
 };
 
 use super::{
     ConfiguredCoreInstanceBuilder, CoreControl, CoreHostPolicy, CoreHostPolicyError,
     CoreInstanceBuilder, CoreLifecycleState, CorePrepareError,
-    CoreStartFailure, CoreSupervisorSpawner, CoreSupervisorTask, CoreVlessClientConfig,
+    CoreStartFailure, CoreSupervisorSpawner, CoreSupervisorTask,
     CoreWaitError, PreparedCorePlan,
 };
 
@@ -44,8 +50,10 @@ impl Resolver for NeverResolver {
     }
 }
 
+#[cfg(feature = "transport-xhttp")]
 struct PanickingResolver;
 
+#[cfg(feature = "transport-xhttp")]
 impl Resolver for PanickingResolver {
     fn lookup(
         &self,
@@ -219,11 +227,13 @@ fn configured_classic_at_config(
     config_with_outbound_and_route(&[listener], &["local"], outbound, route, Some(&extra))
 }
 
+#[cfg(feature = "transport-xhttp")]
 fn vless_config(listener: SocketAddr) -> CoreConfigPlan {
     let outbound = vless_outbound("127.0.0.1");
     config_with_outbound(&[listener], &["local"], &outbound, None)
 }
 
+#[cfg(feature = "transport-xhttp")]
 fn vless_outbound(address: &str) -> String {
     format!(
         r#"{{
@@ -251,6 +261,7 @@ fn vless_outbound(address: &str) -> String {
     )
 }
 
+#[cfg(feature = "transport-xhttp")]
 fn vless_client_config() -> CoreVlessClientConfig {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let roots = webpki_roots::TLS_SERVER_ROOTS
@@ -2050,6 +2061,70 @@ fn startup_timeout_secs_aborts_slow_startup() {
             timeout: Duration::from_secs(1),
         })
     );
+}
+
+#[cfg(feature = "udp-relay")]
+#[test]
+fn direct_udp_association_remains_live_after_admission_stops() {
+    use std::net::UdpSocket;
+
+    let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind local datagram target");
+    let echo_port = echo.local_addr().expect("datagram target address").port();
+    let inbound = SocketAddr::from((Ipv4Addr::LOCALHOST, crate::test_ports::free_v4_udp_port()));
+    let cfg = weneed_config_adapter::load_core_config_json(&serde_json::json!({
+        "general": {"schema": {"major": 1, "minor": 0},
+                    "lifecycle": {"startupTimeoutSecs": 15, "shutdownDrainSecs": 8}},
+        "inbound": [{"tag":"in","protocol":"direct",
+            "listen":{"address":inbound.ip(),"port":inbound.port(),"networks":["udp"]},
+            "settings":{"overrideAddress":"127.0.0.1","overridePort":echo_port,"udpTimeoutSecs":20}}],
+        "outbound": [{"tag":"out","protocol":"direct"}],
+        "route": {"final":"out"}
+    }).to_string()).expect("compile Direct UDP configuration");
+    let poll = Duration::from_millis(5);
+    let handshake = SocksHandshakePolicy::new(Duration::from_secs(5), poll).expect("handshake policy");
+    let session = SocksSessionPolicy::new(handshake, Duration::from_secs(6), poll).expect("session policy");
+    let listener = SocksListenerPolicy::new(16, 16, poll, Duration::from_secs(6), session)
+        .expect("listener policy");
+    let policy = CoreHostPolicy::new(8, listener, poll, poll, Duration::from_secs(15))
+        .expect("Core shutdown policy").with_config_limits(&cfg);
+    let platform = PlatformNetwork::new(
+        Arc::new(crate::AllowAllSocketPolicy), PlatformNetworkCoverage::all(),
+    );
+    let instance = crate::ConfiguredCoreInstanceBuilder::new(cfg, FirstAddress, platform, policy)
+        .prepare().expect("prepare Core").start().expect("start Direct UDP");
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind local client");
+    for socket in [&client, &echo] {
+        socket.set_read_timeout(Some(Duration::from_secs(15))).expect("bound datagram receive");
+    }
+    let roundtrip = |payload: &[u8], phase| {
+        client.send_to(payload, inbound).expect("send on Direct UDP association");
+        let mut buffer = [0; 128];
+        let (len, source) = echo.recv_from(&mut buffer).expect(phase);
+        assert_eq!(&buffer[..len], payload);
+        echo.send_to(&buffer[..len], source).expect("echo via the same association");
+        let (len, source) = client.recv_from(&mut buffer).expect("association delivers the reply");
+        assert_eq!(source, inbound);
+        assert_eq!(&buffer[..len], payload);
+    };
+    roundtrip(b"association established", "target receives before shutdown");
+
+    let control = instance.control();
+    assert!(
+        control.native_raw_socks_snapshot().is_some_and(|snapshot| snapshot.registry_entries == 0),
+        "datagram drain accounting must not expose synthetic raw sessions",
+    );
+    control.request_shutdown();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !control.listeners_released() {
+        assert!(Instant::now() < deadline, "admission never stopped: {:?}", control.status());
+        thread::park_timeout(Duration::from_millis(5));
+    }
+    roundtrip(
+        b"association still active after admission stopping",
+        "target receives during the real shutdown grace period",
+    );
+    let report = instance.shutdown().expect("join Core supervisor");
+    assert!(report.is_clean(), "{report:?}");
 }
 
 #[test]

@@ -1,56 +1,56 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::collections::{HashMap, VecDeque};
 use std::io;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::time::{Duration, Instant};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::io::{AsyncReadExt, DuplexStream};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::sync::mpsc;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::task::JoinSet;
 use weneed_config_adapter::InboundAccessControl;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_config_adapter::ShadowsocksMethod;
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::{Destination, Host, Network};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::anytls_uot::{TokioUotIo, UotAsyncWrite as _, UotLengthReader, UotMultiReader, decode_socks5_addr_async, encode_addr_parser_dest};
-#[cfg(feature = "tun-tcp")]
-use crate::connection_budget::StreamBudget;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
+use weneed_platform_net::connection_budget::StreamBudget;
+#[cfg(feature = "udp-relay")]
 use crate::connection_policy::AdmittedPolicySession;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::shadowsocks_accounts::ShadowsocksAuthenticatedAccount;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::shadowsocks_udp::{ServerUdpDecodeOutcome, decode_server_udp_packet, encode_server_udp_reply};
-use crate::sni_router::SniRouterServices;
-#[cfg(feature = "tun-tcp")]
+use crate::inbound::InboundServices;
+#[cfg(feature = "udp-relay")]
 use crate::socks_async_session::AsyncSocksSessionError;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::socks_raw_async_session::AsyncRawSocksSessionTermination;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::socks_session::SocksSessionError;
-#[cfg(feature = "tun-tcp")]
-use crate::stats_runtime::NewConnectionMetadata;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
+use crate::stats_hooks::NewConnectionMetadata;
+#[cfg(feature = "udp-relay")]
 use crate::TcpDispatchError;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::prepare::{MAX_UDP_PACKET_LEN, SS_NAT_CAP, address_plan_to_host};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::carriers::handshake_read_err;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::wire_tcp::spawn_ss_revocation_watcher;
 use super::prepare::PreparedShadowsocksInbound;
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -62,9 +62,9 @@ pub(super) async fn serve_shadowsocks_uot_stream(
     auth_user: &ShadowsocksAuthenticatedAccount,
     rate_limiter: Option<Arc<crate::connection_policy::PolicyRateLimiter>>,
     verified_peer: Option<SocketAddr>,
-    endpoint: &crate::proxy_protocol::InboundEndpointContext,
+    endpoint: &weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     prepared: &PreparedShadowsocksInbound,
-    services: &SniRouterServices,
+    services: &InboundServices,
     streams: &StreamBudget,
     cancel: &CancellationToken,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
@@ -125,7 +125,8 @@ pub(super) async fn serve_shadowsocks_uot_stream(
                             unassigned_host: false,
                         },
                         principal: weneed_routing_core::InboundPrincipal::authenticated(
-                            weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                            weneed_routing_core::OwnedInboundUser::Account {
+                                protocol: weneed_routing_core::AccountProtocol::Shadowsocks,
                                 account_id: auth_user.account_id.clone(),
                                 name: auth_user.name.clone(),
                             },
@@ -138,16 +139,17 @@ pub(super) async fn serve_shadowsocks_uot_stream(
                 .await
             {
                 Ok(o) => o,
-                Err(crate::udp_hooks::TunUdpError::Dispatch(TcpDispatchError::DnsIntercept))
+                Err(crate::udp_hooks::UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept))
                     if udp_dispatcher.dns_hijack().is_some() =>
                 {
                     let user = weneed_routing_core::InboundPrincipal::authenticated(
-                        weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                        weneed_routing_core::OwnedInboundUser::Account {
+                            protocol: weneed_routing_core::AccountProtocol::Shadowsocks,
                             account_id: auth_user.account_id.clone(),
                             name: auth_user.name.clone(),
                         },
                     );
-                    match crate::udp_hooks::TunUdpConnection::open_dns_hijack(
+                    match crate::udp_hooks::UdpConnection::open_dns_hijack(
                         udp_dispatcher.dns_hijack(),
                         crate::udp_hooks::UdpDnsHijackRequest {
                             identity: Arc::clone(&prepared.identity),
@@ -261,7 +263,8 @@ pub(super) async fn serve_shadowsocks_uot_stream(
             verified_peer,
             None,
             weneed_routing_core::InboundPrincipal::authenticated(
-                weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                weneed_routing_core::OwnedInboundUser::Account {
+                    protocol: weneed_routing_core::AccountProtocol::Shadowsocks,
                     account_id: auth_user.account_id.clone(),
                     name: auth_user.name.clone(),
                 },
@@ -344,7 +347,7 @@ pub(super) async fn serve_shadowsocks_uot_stream(
     Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[derive(Clone, Eq, PartialEq, Hash)]
 struct BareAdaptiveSessionKey {
     peer: SocketAddr,
@@ -352,7 +355,7 @@ struct BareAdaptiveSessionKey {
     client_session_id: [u8; 8],
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct BareAdaptiveSessionEntry {
     account_id: Box<str>,
     tx: mpsc::Sender<(Destination, Vec<u8>)>,
@@ -360,25 +363,25 @@ struct BareAdaptiveSessionEntry {
     cancel: CancellationToken,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[derive(Clone, Eq, PartialEq, Hash)]
 struct BareRelaySessionKey {
     peer: SocketAddr,
     destination_account_id: Box<str>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct BareRelaySessionEntry {
     account_id: Box<str>,
     tx: mpsc::Sender<Vec<u8>>,
     cancel: CancellationToken,
-    _permit: crate::connection_budget::ConnectionPermit,
+    _permit: weneed_platform_net::connection_budget::ConnectionPermit,
 }
 
 /// Runs bare native UDP listener for `protocol: "shadowsocks"`.
 ///
 /// # Errors
-/// Returns an `io::Error` if `tun-tcp` is disabled, the UDP dispatcher is unavailable, socket
+/// Returns an `io::Error` if `udp-relay` is disabled, the UDP dispatcher is unavailable, socket
 /// configuration fails, or receiving datagrams fails with a fatal socket error.
 #[allow(
     clippy::too_many_lines,
@@ -388,18 +391,18 @@ pub async fn run_shadowsocks_bare_udp_listener(
     std_sock: std::net::UdpSocket,
     access_control: Option<Arc<InboundAccessControl>>,
     prepared: Arc<PreparedShadowsocksInbound>,
-    services: Arc<SniRouterServices>,
-    parent: CancellationToken,
+    services: Arc<InboundServices>,
+    accept_stop: CancellationToken,
     stop: CancellationToken,
 ) -> io::Result<()> {
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     {
-        let _ = (std_sock, access_control, prepared, services, parent, stop);
+        drop((std_sock, access_control, prepared, services, accept_stop, stop));
         Err(io::Error::other(
-            "Shadowsocks bare UDP listener requires tun-tcp UDP dispatcher",
+            "Shadowsocks bare UDP listener requires the UDP relay dispatcher",
         ))
     }
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     {
         let Some(udp_dispatcher) = services.udp_dispatcher.as_ref() else {
             return Err(io::Error::other("Shadowsocks bare UDP dispatcher unavailable"));
@@ -415,15 +418,15 @@ pub async fn run_shadowsocks_bare_udp_listener(
             HashMap::new();
         let mut relay_order: VecDeque<BareRelaySessionKey> = VecDeque::new();
         let mut nat_tasks = JoinSet::new();
+        let workers_stop = CancellationToken::new();
         let mut sweep = tokio::time::interval(Duration::from_secs(30));
         let mut recv_buf = vec![0u8; MAX_UDP_PACKET_LEN + 2048];
         let dispatcher = services.tcp_dispatcher.as_ref();
 
-        loop {
+        let outcome = loop {
             tokio::select! {
                 biased;
-                () = parent.cancelled() => break,
-                () = stop.cancelled() => break,
+                () = stop.cancelled() => break Ok(()),
                 joined = nat_tasks.join_next(), if !nat_tasks.is_empty() => {
                     let _ = joined;
                     adaptive_sessions.retain(|_, e| !e.tx.is_closed() && !e.cancel.is_cancelled());
@@ -454,7 +457,7 @@ pub async fn run_shadowsocks_bare_udp_listener(
                     let (len, peer) = match pkt {
                         Ok(v) => v,
                         Err(err) if matches!(err.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused) => continue,
-                        Err(err) => return Err(err),
+                        Err(err) => break Err(err),
                     };
                     if access_control.as_ref().is_some_and(|acl| !acl.allows(peer.ip())) {
                         continue;
@@ -522,6 +525,9 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                 }
                             }
 
+                            let Some(activity) = services.registry.admit_ingress(&accept_stop) else {
+                                continue;
+                            };
                             let Ok(session_permit) =
                                 crate::adaptive_udp_nat_pool::reserve_inbound_udp_nat_session(
                                     Some(&services.resource_budgets),
@@ -550,12 +556,12 @@ pub async fn run_shadowsocks_bare_udp_listener(
                             });
                             let local_addr = socket.local_addr().ok();
                             let capture_domain = services
-                                .config
+                                .table.config()
                                 .inbounds()
                                 .iter()
                                 .find(|h| h.tag() == prepared.tag.as_ref())
                                 .and_then(|h| h.socket_options().netns.as_deref())
-                                .and_then(crate::proxy_protocol::format_netns_capture_domain);
+                                .and_then(weneed_stream_transport::proxy_protocol::format_netns_capture_domain);
                             let rate_limiter = admitted_policy
                                 .as_ref()
                                 .and_then(|p| p.rate_limiter().cloned());
@@ -578,7 +584,8 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                         Some(peer),
                                         None,
                                         weneed_routing_core::InboundPrincipal::authenticated(
-                                            weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                                            weneed_routing_core::OwnedInboundUser::Account {
+                                                protocol: weneed_routing_core::AccountProtocol::Shadowsocks,
                                                 account_id: auth_user.account_id.clone(),
                                                 name: auth_user.name.clone(),
                                             },
@@ -602,7 +609,7 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                     outbound_tag: None,
                                     network: "shadowsocks-udp",
                                     source: Some(peer),
-                                    target: crate::stats_runtime::format_destination(&target.destination).into_boxed_str(),
+                                    target: crate::stats_hooks::format_destination(&target.destination).into_boxed_str(),
                                     account_id: Some(account_id.clone()),
                                     account_name: (!auth_user.name.is_empty()).then(|| auth_user.name.clone()),
                                     matched_asn: None,
@@ -610,7 +617,7 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                 Some(stats_kick.clone()),
                             );
                             let watcher_handle = spawn_ss_revocation_watcher(
-                                stop.clone(),
+                                workers_stop.clone(),
                                 auth_user.cancel.clone(),
                                 stats_kick,
                                 policy_watch,
@@ -646,6 +653,7 @@ pub async fn run_shadowsocks_bare_udp_listener(
                             let c_task = sess_cancel;
 
                             nat_tasks.spawn(async move {
+                                let _activity = activity;
                                 let _active = active_conn;
                                 let _pol = admitted_policy;
                                 loop {
@@ -729,6 +737,9 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                     continue;
                                 }
                             }
+                            let Some(activity) = services.registry.admit_ingress(&accept_stop) else {
+                                continue;
+                            };
                             let Some(relay_permit) = services.resource_budgets.reserve_udp_session() else {
                                 continue;
                             };
@@ -768,7 +779,8 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                         inbound: Some(Arc::clone(&prepared.identity)),
                                         origin: crate::udp_hooks::UdpDestinationOrigin::Inbound { unassigned_host: false },
                                         principal: weneed_routing_core::InboundPrincipal::authenticated(
-                                            weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                                            weneed_routing_core::OwnedInboundUser::Account {
+                                                protocol: weneed_routing_core::AccountProtocol::Shadowsocks,
                                                 account_id: destination_account_id.clone(),
                                                 name: destination_name,
                                             },
@@ -792,7 +804,7 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                     outbound_tag: services.outbound_tags.get(outbound_idx).cloned(),
                                     network: "shadowsocks-relay-udp",
                                     source: Some(peer),
-                                    target: crate::stats_runtime::format_destination(&next_dest).into_boxed_str(),
+                                    target: crate::stats_hooks::format_destination(&next_dest).into_boxed_str(),
                                     account_id: Some(destination_account_id.clone()),
                                     account_name: (!auth_user.name.is_empty()).then(|| auth_user.name.clone()),
                                     matched_asn: None,
@@ -800,7 +812,7 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                 Some(stats_kick.clone()),
                             );
                             let watcher_handle = spawn_ss_revocation_watcher(
-                                stop.clone(),
+                                workers_stop.clone(),
                                 auth_user.cancel.clone(),
                                 stats_kick,
                                 policy_watch,
@@ -849,6 +861,7 @@ pub async fn run_shadowsocks_bare_udp_listener(
                             let _ = tx.try_send(forwarded_wire_packet);
 
                             nat_tasks.spawn(async move {
+                                let _activity = activity;
                                 let _perm = perm;
                                 let _active = active_conn;
                                 let _pol = admitted_policy;
@@ -908,8 +921,8 @@ pub async fn run_shadowsocks_bare_udp_listener(
                     }
                 }
             }
-        }
-        stop.cancel();
+        };
+        workers_stop.cancel();
         for (_, e) in adaptive_sessions {
             e.cancel.cancel();
         }
@@ -925,6 +938,6 @@ pub async fn run_shadowsocks_bare_udp_listener(
             nat_tasks.abort_all();
             while nat_tasks.join_next().await.is_some() {}
         }
-        Ok(())
+        outcome
     }
 }

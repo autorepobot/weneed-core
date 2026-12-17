@@ -34,7 +34,7 @@ pub struct VlessInboundState {
 impl VlessInboundState {
     pub(super) fn new(
         policy: crate::CoreHostPolicy,
-        transport: &crate::vmess_inbound_transports::VmessInboundTransport,
+        transport: &crate::inbound::transport::InboundTransport,
     ) -> Self {
         let _ = transport;
         let listener = policy.listener();
@@ -49,11 +49,14 @@ impl VlessInboundState {
             #[cfg(feature = "transport-grpc")]
             grpc: crate::grpc_server::GrpcServerObserver::default(),
             #[cfg(feature = "transport-grpc")]
-            rpc_capacity: match transport {
-                crate::vmess_inbound_transports::VmessInboundTransport::Grpc { limits, .. } => {
-                    Some(crate::grpc_server::RpcCapacity::new(*limits))
-                }
-                _ => None,
+            rpc_capacity: if let crate::inbound::transport::InboundTransport::Grpc {
+                limits,
+                ..
+            } = transport
+            {
+                Some(crate::grpc_server::RpcCapacity::new(*limits))
+            } else {
+                None
             },
             #[cfg(feature = "transport-quic")]
             quic: std::sync::Mutex::default(),
@@ -157,7 +160,7 @@ impl Drop for ListenerLease {
 /// Sample the negotiated TLS stream itself after the last split half drops.
 /// A successful application copy does not prove either close notification.
 pub(super) struct ServerTlsIo<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> {
-    pub stream: crate::reality_async::RustlsAsyncStream<rustls::ServerConnection, IO>,
+    pub stream: weneed_stream_transport::reality_async::RustlsAsyncStream<rustls::ServerConnection, IO>,
     pub observer: RawServerAsyncObserver,
 }
 

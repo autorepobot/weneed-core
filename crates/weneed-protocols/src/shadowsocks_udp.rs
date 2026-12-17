@@ -16,7 +16,7 @@ use weneed_routing_core::{Destination, Network};
 use zeroize::Zeroizing;
 
 use crate::anytls_uot::encode_socks5_addr;
-use crate::ntp_sync::{NtpClock, system_now_unix_ms};
+use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
 use crate::shadowsocks_crypto::{
     AEAD_TAG_LEN, AesEcbBlockCipher, MAX_SS2022_PADDING_LEN, ShadowsocksAeadCipher,
     derive_legacy_subkey, derive_ss2022_session_subkey, fill_random,

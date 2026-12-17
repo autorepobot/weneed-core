@@ -128,7 +128,7 @@ pub async fn sniff_buffered_reader<R>(
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut prefixed = crate::prefixed_io::PrefixedIo {
+    let mut prefixed = weneed_platform_net::prefixed_io::PrefixedIo {
         io: reader,
         prefix: bytes::Bytes::from(std::mem::take(prefix)),
     };
@@ -285,14 +285,14 @@ pub fn build_tcp_dns_hijack_context(
     pending: &PendingSocksConnect,
     source: Option<std::net::SocketAddr>,
     sniff_protocol: Option<weneed_routing_core::SniffProtocol>,
-) -> crate::tun_dns::DnsHijackContext {
+) -> weneed_dns::tun_dns::DnsHijackContext {
     let source_rewritten = pending
         .endpoint_context()
-        .is_some_and(crate::proxy_protocol::InboundEndpointContext::is_source_rewritten);
+        .is_some_and(weneed_stream_transport::proxy_protocol::InboundEndpointContext::is_source_rewritten);
     let capture_domain = pending
         .endpoint_context()
-        .and_then(crate::proxy_protocol::InboundEndpointContext::netns_capture_domain);
-    crate::tun_dns::DnsHijackContext {
+        .and_then(weneed_stream_transport::proxy_protocol::InboundEndpointContext::netns_capture_domain);
+    weneed_dns::tun_dns::DnsHijackContext {
         source,
         target_port: Some(pending.port()),
         source_rewritten,
@@ -316,7 +316,7 @@ pub fn build_tcp_dns_hijack_context(
     reason = "Explicitly passes split stream halves, prefix buffer, DNS hijack context, and cancellation"
 )]
 pub async fn serve_tcp_dns_hijack_split<R, W>(
-    hijack: Option<crate::tun_dns::SocketDnsHijack>,
+    hijack: Option<weneed_dns::tun_dns::SocketDnsHijack>,
     identity: std::sync::Arc<weneed_routing_core::InboundIdentity>,
     pending: &PendingSocksConnect,
     source: Option<std::net::SocketAddr>,
@@ -370,7 +370,7 @@ pub trait NativeTcpDispatcher: Send + Sync {
         request: TcpDispatchRequest<'a>,
     ) -> NativeFuture<'a, Result<NativeDispatch<Self::Session>, TcpDispatchError>>;
 
-    fn dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack> {
+    fn dns_hijack(&self) -> Option<weneed_dns::tun_dns::SocketDnsHijack> {
         None
     }
 
@@ -381,7 +381,7 @@ pub trait NativeTcpDispatcher: Send + Sync {
         false
     }
 
-    fn ntp_clock(&self) -> Option<std::sync::Arc<crate::ntp_sync::NtpClock>> {
+    fn ntp_clock(&self) -> Option<std::sync::Arc<weneed_platform_net::ntp_clock::NtpClock>> {
         None
     }
 
@@ -428,14 +428,14 @@ pub trait NativeTcpDispatcher: Send + Sync {
         None
     }
 
-    fn stats_collector(&self) -> Option<std::sync::Arc<crate::stats_runtime::StatsCollector>> {
+    fn stats_collector(&self) -> Option<crate::stats_hooks::DynStatsCollector> {
         None
     }
 
     fn live_conn_counters(
         &self,
         _session_id: Option<usize>,
-    ) -> Option<crate::stats_runtime::ActiveConnectionCounters> {
+    ) -> Option<crate::stats_hooks::ActiveConnectionCounters> {
         None
     }
 
@@ -474,14 +474,14 @@ pub trait NativeTcpDispatcher: Send + Sync {
         None
     }
 
-    #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
-    fn udp_dispatcher(&self) -> Option<std::sync::Arc<dyn crate::udp_hooks::TunUdpDispatcher>> {
+    #[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
+    fn udp_dispatcher(&self) -> Option<std::sync::Arc<dyn crate::udp_hooks::UdpDispatcher>> {
         None
     }
 
     fn resource_budgets(
         &self,
-    ) -> Option<std::sync::Arc<crate::connection_budget::CoreResourceBudgets>> {
+    ) -> Option<std::sync::Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>> {
         None
     }
 
@@ -532,7 +532,7 @@ impl<D: NativeTcpDispatcher + ?Sized> NativeTcpDispatcher for &D {
         (**self).dispatch_tcp(request)
     }
 
-    fn dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack> {
+    fn dns_hijack(&self) -> Option<weneed_dns::tun_dns::SocketDnsHijack> {
         (**self).dns_hijack()
     }
 
@@ -540,7 +540,7 @@ impl<D: NativeTcpDispatcher + ?Sized> NativeTcpDispatcher for &D {
         (**self).capture_http_attrs()
     }
 
-    fn ntp_clock(&self) -> Option<std::sync::Arc<crate::ntp_sync::NtpClock>> {
+    fn ntp_clock(&self) -> Option<std::sync::Arc<weneed_platform_net::ntp_clock::NtpClock>> {
         (**self).ntp_clock()
     }
 
@@ -580,14 +580,14 @@ impl<D: NativeTcpDispatcher + ?Sized> NativeTcpDispatcher for &D {
         (**self).effective_stream_timeouts(inbound_tag, user_policy, selected_outbound)
     }
 
-    fn stats_collector(&self) -> Option<std::sync::Arc<crate::stats_runtime::StatsCollector>> {
+    fn stats_collector(&self) -> Option<crate::stats_hooks::DynStatsCollector> {
         (**self).stats_collector()
     }
 
     fn live_conn_counters(
         &self,
         session_id: Option<usize>,
-    ) -> Option<crate::stats_runtime::ActiveConnectionCounters> {
+    ) -> Option<crate::stats_hooks::ActiveConnectionCounters> {
         (**self).live_conn_counters(session_id)
     }
 
@@ -626,14 +626,14 @@ impl<D: NativeTcpDispatcher + ?Sized> NativeTcpDispatcher for &D {
         (**self).raw_registry()
     }
 
-    #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
-    fn udp_dispatcher(&self) -> Option<std::sync::Arc<dyn crate::udp_hooks::TunUdpDispatcher>> {
+    #[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
+    fn udp_dispatcher(&self) -> Option<std::sync::Arc<dyn crate::udp_hooks::UdpDispatcher>> {
         (**self).udp_dispatcher()
     }
 
     fn resource_budgets(
         &self,
-    ) -> Option<std::sync::Arc<crate::connection_budget::CoreResourceBudgets>> {
+    ) -> Option<std::sync::Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>> {
         (**self).resource_budgets()
     }
 
@@ -696,6 +696,11 @@ pub trait NativeSocksWrite: Send {
         None
     }
     fn close_session(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_;
+
+    /// Suppress session-wide graceful close after cancellation or a relay failure.
+    /// Multiplexed and datagram writers keep their own shutdown semantics.
+    fn skip_graceful_close(&self) {}
+
     fn abort_session(&self);
 }
 
@@ -710,6 +715,11 @@ pub trait NativeStreamingWrite: NativeSocksWrite {
     type EndObservation: Send;
     fn whole_connection_close(&self) -> bool {
         false
+    }
+    /// A framed stream can carry one-direction EOF while its carrier remains
+    /// open. An actual carrier close must still stop new upload reads.
+    fn carrier_upload_stop(&self) -> Option<CancellationToken> {
+        None
     }
     /// Packet-up has no upload FIN. After its pending POSTs finish, a frontend
     /// EOF retires this logical session and releases its bound download GET.
@@ -892,7 +902,7 @@ mod tcp_sniff_hijack_tests {
     #[cfg(all(feature = "transport-anytls", feature = "transport-hysteria2"))]
     #[test]
     fn verified_user_drives_routing_stats_and_dns_without_protocol_reconstruction() {
-        use crate::stats_runtime::StatsUserRef;
+        use crate::stats_hooks::StatsUserRef;
 
         let host = SocksConnectHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
         // Leave the listener unset to exercise a pending request before listener attachment.
@@ -901,7 +911,8 @@ mod tcp_sniff_hijack_tests {
             53,
             Vec::new(),
             None,
-            InboundPrincipal::authenticated(OwnedInboundUser::Hysteria2 {
+            InboundPrincipal::authenticated(OwnedInboundUser::Account {
+                protocol: weneed_routing_core::AccountProtocol::Hysteria2,
                 account_id: "hy-id".into(),
                 name: "same-name".into(),
             }),
@@ -911,21 +922,24 @@ mod tcp_sniff_hijack_tests {
             53,
             Vec::new(),
             None,
-            InboundPrincipal::authenticated(OwnedInboundUser::AnyTls {
+            InboundPrincipal::authenticated(OwnedInboundUser::Account {
+                protocol: weneed_routing_core::AccountProtocol::AnyTls,
                 account_id: "any-id".into(),
                 name: "same-name".into(),
             }),
         );
         assert!(matches!(
             hy.stats_user(),
-            Some(StatsUserRef::Hysteria2 {
+            Some(StatsUserRef::Account {
+                protocol: weneed_routing_core::AccountProtocol::Hysteria2,
                 account_id: "hy-id",
                 name: Some("same-name")
             })
         ));
         assert!(matches!(
             any.stats_user(),
-            Some(StatsUserRef::AnyTls {
+            Some(StatsUserRef::Account {
+                protocol: weneed_routing_core::AccountProtocol::AnyTls,
                 account_id: "any-id",
                 name: Some("same-name")
             })
@@ -933,14 +947,16 @@ mod tcp_sniff_hijack_tests {
         for (pending, user) in [
             (
                 &hy,
-                OwnedInboundUser::Hysteria2 {
+                OwnedInboundUser::Account {
+                    protocol: weneed_routing_core::AccountProtocol::Hysteria2,
                     account_id: "hy-id".into(),
                     name: "same-name".into(),
                 },
             ),
             (
                 &any,
-                OwnedInboundUser::AnyTls {
+                OwnedInboundUser::Account {
+                    protocol: weneed_routing_core::AccountProtocol::AnyTls,
                     account_id: "any-id".into(),
                     name: "same-name".into(),
                 },
@@ -1002,8 +1018,8 @@ mod tcp_sniff_hijack_tests {
             netns: Some(Box::from("ns-corp")),
             ..InboundSocketOptions::default()
         };
-        let ep = crate::proxy_protocol::InboundEndpointContext::direct_tcp(dst, src)
-            .with_proxy_header(crate::proxy_protocol::ParsedProxyHeader::Address { src, dst })
+        let ep = weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(dst, src)
+            .with_proxy_header(weneed_stream_transport::proxy_protocol::ParsedProxyHeader::Address { src, dst })
             .with_physical_socket_options(opts);
         let uuid = [0x42u8; 16];
         let vless_id = Arc::new(InboundIdentity::new("in-vless", InboundProtocol::Vless));

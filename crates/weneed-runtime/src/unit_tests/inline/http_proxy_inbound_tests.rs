@@ -711,8 +711,8 @@ fn standalone_http_inbound_udp_relay_default_true_relays_sing_uot_and_false_reje
     .start()
     .unwrap();
 
-    // The socket datagram dispatcher is built with tun-tcp.
-    #[cfg(feature = "tun-tcp")]
+    // The socket datagram dispatcher is built with udp-relay.
+    #[cfg(feature = "udp-relay")]
     {
         // Start local UDP echo server.
         let udp_echo = weneed_platform_net::test_support::UdpEchoServer::start();

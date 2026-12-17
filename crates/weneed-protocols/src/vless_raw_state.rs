@@ -332,18 +332,18 @@ mod registry;
 pub use registry::RawNetworkCancellationProbe;
 
 #[cfg(feature = "tun-tcp")]
-impl RawNetworkCancellationProbe for crate::network_authority::NetworkCancellationProbe {
+impl RawNetworkCancellationProbe for weneed_platform_net::network_authority::NetworkCancellationProbe {
     fn observe_tun_flow_stop(
         &self,
         consumer_cancellation: &weneed_reality_server_flight::CancellationToken,
     ) -> bool {
         self.observe_if_signalled(
-            crate::network_causal::NetworkOwnerKind::TunFlowStop,
+            weneed_platform_net::network_causal::NetworkOwnerKind::TunFlowStop,
             consumer_cancellation,
         )
     }
 }
-pub use registry::{RawRegistry, RawSessionFacts};
+pub use registry::{IngressDrainLease, RawRegistry, RawSessionFacts, SessionRegistration};
 
 /// Tags `failure` with `protocol` when unset and updates `facts.first_failure`
 /// with the same protocol label if it was recorded without one.

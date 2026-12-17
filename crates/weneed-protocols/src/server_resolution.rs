@@ -187,7 +187,7 @@ impl ServerResolutionBackend {
     #[must_use]
     pub fn fake_ip_registry(
         &self,
-    ) -> Option<Arc<crate::config_driven_dns::fake_ip::FakeIpRegistry>> {
+    ) -> Option<Arc<weneed_dns::config_driven_dns::fake_ip::FakeIpRegistry>> {
         match self {
             Self::Configured(slot) => slot.get()?.fake_ip_registry().cloned(),
             Self::Legacy(_) => None,
@@ -280,7 +280,7 @@ impl ServerResolutionBackend {
     }
 
     /// Resolves `domain` with explicit DNS query options, optional named resolver, route/outbound
-    /// source-context [`crate::config_driven_dns::DnsIngress`], and scope.
+    /// source-context [`weneed_dns::config_driven_dns::DnsIngress`], and scope.
     ///
     /// Always runs with `is_external_client_query = false` so `dns.rules[].when.*` source
     /// predicates match while `type: "fakeIp"` and external DDR rules remain decoupled.
@@ -298,7 +298,7 @@ impl ServerResolutionBackend {
         query: ResolveQuery,
         selected: Option<DnsResolverId>,
         options: DnsQueryOptions,
-        ingress: Option<crate::config_driven_dns::DnsIngress>,
+        ingress: Option<weneed_dns::config_driven_dns::DnsIngress>,
         deadline: Instant,
         cancellation: &CancellationToken,
         scope: Option<crate::ResolverScope>,
@@ -376,7 +376,7 @@ impl ServerResolutionBackend {
         deadline: Instant,
         cancellation: &CancellationToken,
         scope: Option<crate::ResolverScope>,
-    ) -> Result<crate::config_driven_dns::DiscoveryRecordLookup, ResolveError> {
+    ) -> Result<weneed_dns::config_driven_dns::DiscoveryRecordLookup, ResolveError> {
         check_context(deadline, cancellation)?;
         match self {
             Self::Configured(slot) => slot
@@ -564,7 +564,7 @@ impl ServerEndpointResolver {
         cancel: &CancellationToken,
         expected_scope: Option<crate::ResolverScope>,
     ) -> Result<ResolvedServerTarget, crate::TcpDispatchError> {
-        crate::tcp_dispatcher::check_dispatch_lifetime(deadline, cancel)?;
+        crate::tcp_session::check_dispatch_lifetime(deadline, cancel)?;
         let need_scope = self.discovery.is_some()
             || (!matches!(self.base_address, AddressPlan::Ip(_)) && !self.pass_domain_to_detour);
         let scope = if need_scope {
@@ -597,7 +597,7 @@ impl ServerEndpointResolver {
                     )
                 })
                 .await;
-            crate::tcp_dispatcher::check_dispatch_lifetime(deadline, cancel)?;
+            crate::tcp_session::check_dispatch_lifetime(deadline, cancel)?;
             let lookup = lookup.map_err(|err| self.classify_scoped_resolve_err(scope, &err))?;
             let (disc_addr, disc_port) = select_discovery_candidate(disc, &lookup, self.selector.as_ref())?;
             let addr = if disc.override_mode.overrides_address() {
@@ -666,7 +666,7 @@ impl ServerEndpointResolver {
                         )
                     })
                     .await;
-                crate::tcp_dispatcher::check_dispatch_lifetime(deadline, cancel)?;
+                crate::tcp_session::check_dispatch_lifetime(deadline, cancel)?;
                 let ips =
                     ips.map_err(|err| self.classify_scoped_resolve_err(Some(scope_val), &err))?;
                 let mut unique = Vec::with_capacity(ips.len());
@@ -854,7 +854,7 @@ struct SrvCandidate {
 )]
 pub fn select_discovery_candidate(
     disc: &ServerDiscoveryPlan,
-    lookup: &crate::config_driven_dns::DiscoveryRecordLookup,
+    lookup: &weneed_dns::config_driven_dns::DiscoveryRecordLookup,
     selector: &dyn AddressSelector,
 ) -> Result<(AddressPlan, u16), crate::TcpDispatchError> {
     if lookup.rcode != 0 {
@@ -1450,7 +1450,7 @@ pub struct RequestResolver {
     pub backend: ServerResolutionBackend,
     pub authority: crate::NetworkAuthority,
     pub scope: crate::ResolverScope,
-    ingress: Option<crate::config_driven_dns::DnsIngress>,
+    ingress: Option<weneed_dns::config_driven_dns::DnsIngress>,
     used: std::sync::atomic::AtomicBool,
     dns_elapsed_us: std::sync::atomic::AtomicU64,
     dns_queries: std::sync::atomic::AtomicU32,
@@ -1483,7 +1483,7 @@ impl RequestResolver {
     }
 
     #[must_use]
-    pub fn with_ingress(mut self, ingress: Option<crate::config_driven_dns::DnsIngress>) -> Self {
+    pub fn with_ingress(mut self, ingress: Option<weneed_dns::config_driven_dns::DnsIngress>) -> Self {
         self.ingress = ingress;
         self
     }

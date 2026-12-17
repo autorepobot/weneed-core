@@ -89,7 +89,7 @@ async fn relay_tcp<R, D, S, T>(
 {
     let mode = request.accepted.body_mode();
     #[cfg(feature = "transport-xhttp")]
-    let vision_padding = crate::vless::vision_padding_params(request.accepted.vision_padding());
+    let vision_padding = weneed_stream_transport::vless::vision_padding_params(request.accepted.vision_padding());
     #[cfg(not(feature = "transport-xhttp"))]
     if mode != VlessBodyMode::Plain {
         owner

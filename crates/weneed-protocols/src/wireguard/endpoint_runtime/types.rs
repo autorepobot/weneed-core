@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::pin::Pin;
@@ -13,25 +13,25 @@ use std::time::{Duration, Instant};
 
 use weneed_config_adapter::{NativeWireguardEndpointPlan, WireguardPeerPlan};
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::{Destination, DomainName, Network};
 use weneed_routing_core::{Host, InboundIdentity, IpPrefix};
 
 use super::super::device::{WgDevice, WgDeviceHandle};
 use super::super::stack::WgVirtualStackHandle;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::super::stack::{WgUdpReader, WgUdpWriter};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::TcpDispatchError;
-#[cfg(feature = "tun-tcp")]
-use crate::connection_budget::ConnectionBudget;
-use crate::connection_budget::{ConnectionPermit, StreamBudget};
+#[cfg(feature = "udp-relay")]
+use weneed_platform_net::connection_budget::ConnectionBudget;
+use weneed_platform_net::connection_budget::{ConnectionPermit, StreamBudget};
 use crate::native_socks_transport::NativeTcpDispatcher;
 use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_raw_async_session::RawUploadReady;
-use crate::stats_runtime::StatsCollector;
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::{TunUdpDispatcher, TunUdpError};
+use crate::stats_hooks::DynStatsCollector;
+#[cfg(feature = "udp-relay")]
+use crate::udp_hooks::{UdpDispatcher, UdpDispatchError};
 use crate::vless_raw_state::RawCounters;
 use crate::{PlatformNetwork, PolicyEnforcer};
 
@@ -107,23 +107,23 @@ pub trait WgIcmpRouter: Send + Sync {
 #[derive(Clone)]
 pub struct WireguardStartServices {
     pub tcp_dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
-    #[cfg(feature = "tun-tcp")]
-    pub udp_dispatcher: Option<Arc<dyn TunUdpDispatcher>>,
-    pub dns_hijack: Option<crate::tun_dns::SocketDnsHijack>,
+    #[cfg(feature = "udp-relay")]
+    pub udp_dispatcher: Option<Arc<dyn UdpDispatcher>>,
+    pub dns_hijack: Option<weneed_dns::tun_dns::SocketDnsHijack>,
     pub icmp_router: Arc<dyn WgIcmpRouter>,
     pub outbound_tags: Arc<[Box<str>]>,
 }
 
-/// Outbound UDP reader half for `TunUdpConnection::Wireguard`.
-#[cfg(feature = "tun-tcp")]
+/// Outbound UDP reader half for a WireGuard association.
+#[cfg(feature = "udp-relay")]
 pub struct WgOutboundUdpReader {
     pub(super) reader: WgUdpReader,
     pub(super) target: SocketAddr,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl WgOutboundUdpReader {
-    pub async fn recv(&mut self) -> Result<Vec<u8>, TunUdpError> {
+    pub async fn recv(&mut self) -> Result<Vec<u8>, UdpDispatchError> {
         loop {
             let Some(pkt) = self.reader.recv_from().await else {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
@@ -135,20 +135,20 @@ impl WgOutboundUdpReader {
     }
 }
 
-/// Outbound UDP writer half for `TunUdpConnection::Wireguard`.
-#[cfg(feature = "tun-tcp")]
+/// Outbound UDP writer half for a WireGuard association.
+#[cfg(feature = "udp-relay")]
 pub struct WgOutboundUdpWriter {
     pub(super) writer: WgUdpWriter,
     pub(super) target: SocketAddr,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl WgOutboundUdpWriter {
-    pub async fn send(&mut self, payload: &[u8]) -> Result<(), TunUdpError> {
+    pub async fn send(&mut self, payload: &[u8]) -> Result<(), UdpDispatchError> {
         self.writer
             .send_to(payload.to_vec(), self.target)
             .await
-            .map_err(TunUdpError::from)
+            .map_err(UdpDispatchError::from)
     }
 
     #[allow(
@@ -156,7 +156,7 @@ impl WgOutboundUdpWriter {
         clippy::unused_async_trait_impl,
         reason = "public async UDP writer interface matches sibling protocol adapters"
     )]
-    pub async fn close(&mut self) -> Result<(), TunUdpError> {
+    pub async fn close(&mut self) -> Result<(), UdpDispatchError> {
         Ok(())
     }
 
@@ -165,19 +165,19 @@ impl WgOutboundUdpWriter {
         clippy::unused_async_trait_impl,
         reason = "public async UDP writer interface matches sibling protocol adapters"
     )]
-    pub async fn finish(&mut self) -> Result<(), TunUdpError> {
+    pub async fn finish(&mut self) -> Result<(), UdpDispatchError> {
         Ok(())
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[derive(Default)]
 pub(super) struct WgDomainNatTable {
     forward: HashMap<(Box<str>, u16), SocketAddr>,
     reverse: HashMap<SocketAddr, Option<Destination>>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl WgDomainNatTable {
     pub(super) fn record_domain(&mut self, domain: &DomainName, port: u16, resolved: SocketAddr) {
         let resolved = SocketAddr::new(resolved.ip().to_canonical(), resolved.port());
@@ -224,15 +224,15 @@ impl WgDomainNatTable {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(super) struct WgMultiUdpReader {
     pub(super) reader: WgUdpReader,
     pub(super) nat: Arc<Mutex<WgDomainNatTable>>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl WgMultiUdpReader {
-    pub(super) async fn recv_with_addr(&mut self) -> Result<(Destination, Vec<u8>), TunUdpError> {
+    pub(super) async fn recv_with_addr(&mut self) -> Result<(Destination, Vec<u8>), UdpDispatchError> {
         let Some(pkt) = self.reader.recv_from().await else {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         };
@@ -245,7 +245,7 @@ impl WgMultiUdpReader {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(super) struct WgMultiUdpWriter {
     pub(super) writer: WgUdpWriter,
     pub(super) runtime: Arc<WireguardEndpointRuntime>,
@@ -253,20 +253,20 @@ pub(super) struct WgMultiUdpWriter {
     pub(super) cancel: CancellationToken,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl WgMultiUdpWriter {
     pub(super) async fn send_to(
         &mut self,
         target: &Destination,
         payload: &[u8],
-    ) -> Result<(), TunUdpError> {
+    ) -> Result<(), UdpDispatchError> {
         let resolved = match target.host() {
             Host::Ip(ip) => {
                 let canonical = ip.to_canonical();
                 if (canonical.is_ipv4() && !self.runtime.plan.settings.has_ipv4)
                     || (canonical.is_ipv6() && !self.runtime.plan.settings.has_ipv6)
                 {
-                    return Err(TunUdpError::Dispatch(TcpDispatchError::DnsNoAddress));
+                    return Err(UdpDispatchError::Dispatch(TcpDispatchError::DnsNoAddress));
                 }
                 let addr = SocketAddr::new(canonical, target.port());
                 self.nat
@@ -289,7 +289,7 @@ impl WgMultiUdpWriter {
                         .runtime
                         .resolve_inner_target(target, deadline, &self.cancel)
                         .await
-                        .map_err(TunUdpError::Dispatch)?;
+                        .map_err(UdpDispatchError::Dispatch)?;
                     self.nat
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -301,7 +301,7 @@ impl WgMultiUdpWriter {
         self.writer
             .send_to(payload.to_vec(), resolved)
             .await
-            .map_err(TunUdpError::from)
+            .map_err(UdpDispatchError::from)
     }
 }
 
@@ -346,17 +346,18 @@ pub(super) struct RunningState {
     pub(super) device: WgDevice,
     pub(super) stop: CancellationToken,
     pub(super) tasks: tokio::task::JoinSet<()>,
+    pub(super) shutdown: Option<super::super::shutdown::Shutdown>,
     pub(super) _permits: Vec<ConnectionPermit>,
 }
 
 tokio::task_local! {
-    pub(super) static ACTIVE_DIAL_DETOUR_HUB: Option<Arc<crate::dial_detour::DetourHub>>;
+    pub(super) static ACTIVE_DIAL_DETOUR_HUB: Option<Arc<crate::dial_detour_hooks::DetourHub>>;
 }
 
-/// Scopes a Core [`crate::dial_detour::DetourHub`] for outbound `WireguardEndpointRuntime`
+/// Scopes a Core [`crate::dial_detour_hooks::DetourHub`] for outbound `WireguardEndpointRuntime`
 /// dial lookups inside `fut` so internal detours reuse the canonical running WireGuard instance.
 pub async fn with_wireguard_detour_hub<F>(
-    hub: Option<Arc<crate::dial_detour::DetourHub>>,
+    hub: Option<Arc<crate::dial_detour_hooks::DetourHub>>,
     fut: F,
 ) -> F::Output
 where
@@ -370,19 +371,21 @@ pub struct WireguardEndpointRuntime {
     pub(super) plan: Arc<NativeWireguardEndpointPlan>,
     pub(super) identity: Arc<InboundIdentity>,
     pub(super) platform: PlatformNetwork,
-    pub(super) canonical_hub: Option<Arc<crate::dial_detour::DetourHub>>,
+    pub(super) canonical_hub: Option<Arc<crate::dial_detour_hooks::DetourHub>>,
     #[cfg(target_os = "linux")]
-    pub(super) netns: Option<Arc<crate::tcp_outbound::raw::LinuxNetnsHandle>>,
+    pub(super) netns: Option<Arc<crate::policy_types::LinuxNetnsHandle>>,
     pub(super) resolution_backend: ServerResolutionBackend,
     pub(super) policy_enforcer: Arc<PolicyEnforcer>,
-    pub(super) stats: Arc<StatsCollector>,
-    pub(super) ntp_clock: Arc<crate::ntp_sync::NtpClock>,
+    pub(super) stats: DynStatsCollector,
+    pub(super) ntp_clock: Arc<weneed_platform_net::ntp_clock::NtpClock>,
     pub(super) streams: StreamBudget,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(super) udp_sessions: Option<Arc<ConnectionBudget>>,
-    pub(super) resource_budgets: Option<Arc<crate::connection_budget::CoreResourceBudgets>>,
+    pub(super) resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
     pub(super) _counters: Arc<RawCounters>,
     pub(super) peers: Mutex<LivePeersState>,
+    /// The generation executor for a first dial by DNS, rules or a probe.
+    pub(super) io_owner: std::sync::OnceLock<(tokio::runtime::Handle, CancellationToken)>,
     pub(super) prepared_sockets: Mutex<Option<PreparedSockets>>,
     pub(super) running: tokio::sync::Mutex<Option<RunningState>>,
     pub(super) device_handle: Mutex<Option<WgDeviceHandle>>,

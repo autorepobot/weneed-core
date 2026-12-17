@@ -20,7 +20,7 @@ use weneed_dns::config_driven_dns::{
 use weneed_dns::hooks::{
     DnsAsyncStream, DnsDetourClient, DnsDetourPreparer, register_dns_detour_preparer,
 };
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_dns::hooks::register_dns_udp_detour_opener;
 use weneed_platform_net::PlatformNetwork;
 use weneed_reality_server_flight::CancellationToken;
@@ -51,7 +51,6 @@ impl DnsAsyncStream for ConnectedStream {
 
 struct RuntimeDnsDetourClient {
     detour: Arc<PreparedDetour>,
-    group_registry_slot: Arc<OnceLock<Arc<crate::OutboundGroupRegistry>>>,
 }
 
 impl DnsDetourClient for RuntimeDnsDetourClient {
@@ -77,23 +76,31 @@ impl DnsDetourClient for RuntimeDnsDetourClient {
         })
     }
 
-    fn set_outbound_groups(&self, groups: &Arc<dyn Any + Send + Sync>) {
-        if let Ok(arc_reg) = Arc::clone(groups).downcast::<crate::OutboundGroupRegistry>() {
-            let _ = self.group_registry_slot.set(arc_reg);
-        }
+    fn shutdown(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            if let Some(owners) = self.detour.transport_owners() {
+                owners.shutdown(deadline).await
+            } else {
+                true
+            }
+        })
     }
 
     fn selection_epoch(&self) -> u64 {
-        match self.detour.as_ref() {
-            PreparedDetour::Group {
-                registry, fallback, ..
-            } => registry
-                .get()
-                .map_or(fallback.as_ref(), Arc::as_ref)
-                .selection_epoch(),
-            _ => 0,
-        }
+        self.detour.selection().map_or(0, |selection| selection.selection_epoch())
     }
+}
+
+fn dns_clients(
+    prepared: HashMap<usize, Arc<PreparedDetour>>,
+) -> HashMap<usize, Arc<dyn DnsDetourClient>> {
+    prepared
+        .into_iter()
+        .map(|(index, detour)| {
+            let client: Arc<dyn DnsDetourClient> = Arc::new(RuntimeDnsDetourClient { detour });
+            (index, client)
+        })
+        .collect()
 }
 
 struct RuntimeDnsDetourPreparer;
@@ -108,19 +115,7 @@ impl DnsDetourPreparer for RuntimeDnsDetourPreparer {
         let prepared =
             prepare_dns_detours_from_outbounds(outbounds, detour_indices, platform, None)
                 .map_err(|err| err.to_string())?;
-        let slot = Arc::new(OnceLock::new());
-        Ok(prepared
-            .into_iter()
-            .map(|(idx, detour)| {
-                (
-                    idx,
-                    Arc::new(RuntimeDnsDetourClient {
-                        detour,
-                        group_registry_slot: Arc::clone(&slot),
-                    }) as Arc<dyn DnsDetourClient>,
-                )
-            })
-            .collect())
+        Ok(dns_clients(prepared))
     }
 
     fn prepare_dns_detours_full(
@@ -129,49 +124,19 @@ impl DnsDetourPreparer for RuntimeDnsDetourPreparer {
         detour_indices: Vec<usize>,
         platform: &PlatformNetwork,
         dns_slot: Option<&Arc<OnceLock<ConfiguredDnsResolver>>>,
-        group_registry: Option<&Arc<dyn Any + Send + Sync>>,
+        groups: &mut weneed_routing_core::DetourGroups,
     ) -> Result<HashMap<usize, Arc<dyn DnsDetourClient>>, String> {
-        let group_registry_slot = Arc::new(OnceLock::new());
-        if let Some(groups) = group_registry
-            && let Ok(arc_reg) = Arc::clone(groups).downcast::<crate::OutboundGroupRegistry>()
-        {
-            let _ = group_registry_slot.set(arc_reg);
-        } else if let Some(existing) =
-            crate::OutboundGroupRegistry::lookup_registry_for_config_ptr(
-                config.outbounds().as_ptr() as usize,
-            )
-        {
-            let _ = group_registry_slot.set(existing);
-        }
-        let prepared = prepare_detours_map(
-            config,
-            detour_indices,
-            platform,
-            None,
-            dns_slot,
-            &group_registry_slot,
-        )
-        .map_err(|err| err.to_string())?;
-        Ok(prepared
-            .into_iter()
-            .map(|(idx, detour)| {
-                (
-                    idx,
-                    Arc::new(RuntimeDnsDetourClient {
-                        detour,
-                        group_registry_slot: Arc::clone(&group_registry_slot),
-                    }) as Arc<dyn DnsDetourClient>,
-                )
-            })
-            .collect())
+        let prepared = prepare_detours_map(config, detour_indices, platform, None, dns_slot, groups)
+            .map_err(|err| err.to_string())?;
+        Ok(dns_clients(prepared))
     }
 }
 
 // =========================================================================
-// 2b. DNS UDP Detour Bridge (`dial_detour` / `tun_udp_outbound`)
+// 2b. DNS UDP Detour Bridge (`dial_detour` / `udp_outbound`)
 // =========================================================================
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 mod udp_detour_bridge {
     use std::future::Future;
     use std::io;
@@ -184,11 +149,11 @@ mod udp_detour_bridge {
     use weneed_reality_server_flight::CancellationToken;
 
     use crate::dial_detour::PlatformNetworkDetourExt as _;
-    use crate::tun_udp_outbound::{TunUdpReader, TunUdpWriter};
+    use weneed_protocols::udp_hooks::{UdpReader, UdpWriter};
 
     struct RuntimeUdpDetourSession {
-        reader: TunUdpReader,
-        writer: TunUdpWriter,
+        reader: UdpReader,
+        writer: UdpWriter,
         _permit: Option<StreamPermit>,
     }
 
@@ -476,7 +441,7 @@ static REGISTERED: OnceLock<()> = OnceLock::new();
 pub(crate) fn ensure_dns_runtime_hooks_registered() {
     REGISTERED.get_or_init(|| {
         register_dns_detour_preparer(Arc::new(RuntimeDnsDetourPreparer));
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         register_dns_udp_detour_opener(Arc::new(udp_detour_bridge::RuntimeDnsUdpDetourOpener));
         #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
         register_dns_quic_backend(Arc::new(quic_bridge::RuntimeDnsQuicBackend));

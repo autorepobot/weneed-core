@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Host-owned QUIC carriers for `V2Ray` QUIC and XHTTP/HTTP3.
+//! QUIC byte streams and the shared HTTP/3 client registry.
 
 #[cfg(feature = "transport-quic")]
 use std::io;
@@ -15,56 +15,14 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub mod client;
-mod drivers;
-#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
-pub(crate) mod pool;
 mod prepare;
-mod retirement;
 #[cfg(feature = "transport-quic")]
 pub mod server;
-pub mod socket;
-mod window;
-
-pub use drivers::QuicTransportSnapshot;
-pub(crate) use drivers::ListenerDrivers;
-#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
-pub(crate) use drivers::{SocketTracker, Tasks as SessionTasks};
-
-/// Configure and reserve both datagram queues from the same size.
-#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
-pub(crate) fn configure_datagram_budget(
-    transport: &mut quinn::TransportConfig,
-    windows: weneed_config_adapter::EffectiveQuicWindows,
-    queues: weneed_config_adapter::QuicDatagrams,
-) -> u64 {
-    let bytes = queues.bytes_per_direction();
-    transport.datagram_receive_buffer_size((bytes != 0).then_some(bytes));
-    transport.datagram_send_buffer_size(bytes);
-    windows.reservation(transport.is_chrome_parrot(), queues)
-}
-
 #[cfg(feature = "transport-xhttp-h3")]
 pub use client::StreamReservation;
-#[cfg(feature = "transport-hysteria2")]
-pub(crate) use socket::wrap_hysteria2_udp_socket_tracked;
-#[cfg(feature = "transport-tuic")]
-pub(crate) use socket::wrap_tuic_udp_socket_tracked;
-#[cfg(any(
-    feature = "transport-quic",
-    feature = "transport-hysteria2",
-    feature = "transport-tuic"
-))]
-pub use socket::wrap_abstract_udp_socket;
-
 #[cfg(feature = "transport-quic")]
 const STREAMS_PER_CONNECTION: u32 = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
-
-#[must_use]
-pub(crate) fn clamp_quic_varint(value: u64) -> quinn::VarInt {
-    quinn::VarInt::try_from(value.min(quinn::VarInt::MAX.into_inner()))
-        .unwrap_or(quinn::VarInt::MAX)
-}
 
 #[cfg(feature = "transport-quic")]
 fn apply_vless_quic_windows(
@@ -74,12 +32,7 @@ fn apply_vless_quic_windows(
     limits: weneed_config_adapter::GeneralQuicLimits,
 ) -> weneed_config_adapter::EffectiveQuicWindows {
     let resolved = windows.proxy_windows(server, limits);
-    config
-        .stream_receive_window(clamp_quic_varint(resolved.init_stream))
-        .max_stream_receive_window(clamp_quic_varint(resolved.max_stream))
-        .receive_window(clamp_quic_varint(resolved.init_conn))
-        .max_receive_window(clamp_quic_varint(resolved.max_conn))
-        .send_window(resolved.send);
+    weneed_quic_transport::apply_windows(config, resolved);
     resolved
 }
 
@@ -115,7 +68,7 @@ pub fn transport_config_with_quic_plan(
         .keep_alive_interval(keep_alive)
         .max_idle_timeout(Some(idle))
         .initial_mtu(plan.initial_packet_size_bytes().max(1200))
-        .congestion_controller_factory(crate::quic_shared::congestion_factory(&plan.congestion()));
+        .congestion_controller_factory(weneed_quic_transport::congestion_factory(&plan.congestion()));
     if plan.disable_path_mtu_discovery() {
         config.mtu_discovery_config(None);
     }
@@ -130,7 +83,7 @@ pub fn transport_config_with_quic_plan(
         config.max_concurrent_bidi_streams(bidi.into());
     }
     let cost =
-        crate::quic_shared::QuicMemoryBudget::connection_cost(resolved.max_conn, resolved.send);
+        weneed_quic_transport::QuicMemoryBudget::connection_cost(resolved.max_conn, resolved.send);
     (config, cost)
 }
 
@@ -165,7 +118,7 @@ pub fn transport_config_with_server_limits(
         limits,
     );
     let cost =
-        crate::quic_shared::QuicMemoryBudget::connection_cost(resolved.max_conn, resolved.send);
+        weneed_quic_transport::QuicMemoryBudget::connection_cost(resolved.max_conn, resolved.send);
     (config, cost)
 }
 

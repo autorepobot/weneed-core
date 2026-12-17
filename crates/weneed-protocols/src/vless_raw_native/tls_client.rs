@@ -13,7 +13,7 @@ use weneed_config_adapter::TlsVersions::{Tls12, Tls12And13, Tls13};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::Destination;
 
-use crate::network_causal::NetworkOwnerKind;
+use weneed_platform_net::network_causal::NetworkOwnerKind;
 use crate::raw_tls_async::RawTlsAsyncStream;
 use crate::vless_raw_io::RawIo;
 use crate::vless_raw_state::{
@@ -22,15 +22,8 @@ use crate::vless_raw_state::{
 };
 use crate::{PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
 
-#[cfg(all(feature = "transport-mkcp", feature = "tun-tcp"))]
-use crate::dial_detour::PlatformNetworkDetourExt as _;
 #[cfg(feature = "transport-mkcp")]
-use super::helpers::{
-    MkcpDialParams, MkcpDialSources, PreparedMkcpAttempt, mkcp_ordered_candidates,
-    prepare_mkcp_direct_candidate,
-};
-#[cfg(all(feature = "transport-mkcp", feature = "tun-tcp"))]
-use super::helpers::prepare_mkcp_detour_destination;
+use super::mkcp_path::{MkcpDialSources, MkcpPath};
 use super::types::VlessRawPrepareError;
 
 /// Shared deadline, cancellation, and observation state for a client TLS handshake.
@@ -40,15 +33,6 @@ pub struct TlsHandshakeContext<'a> {
     pub cancel: &'a CancellationToken,
     pub facts: &'a Arc<RawSessionFacts>,
     pub counters: &'a RawCounters,
-}
-
-#[cfg(feature = "transport-mkcp")]
-struct MkcpTlsAttemptEnv<'a> {
-    config: &'a Arc<rustls::ClientConfig>,
-    platform: &'a PlatformNetwork,
-    options: &'a crate::mkcp::Options,
-    owner: &'a crate::mkcp::client::ClientDriverHandle,
-    owner_stop: &'a CancellationToken,
 }
 
 #[derive(Clone, Default)]
@@ -61,8 +45,8 @@ pub struct TlsSessionMeta {
 
 impl TlsSessionMeta {
     #[must_use]
-    pub fn into_guard(self) -> crate::raw_tls_config::ClientTlsSessionGuard {
-        crate::raw_tls_config::ClientTlsSessionGuard {
+    pub fn into_guard(self) -> weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard {
+        weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard {
             tls_auth_gen: self.tls_auth_gen,
             client_cert_gen: self.client_cert_gen,
             cert_not_after_unix_secs: self.cert_not_after_unix_secs,
@@ -82,10 +66,10 @@ pub struct PreparedTlsClient {
     pub(super) server_name: ServerName<'static>,
     pub(super) versions: weneed_config_adapter::TlsVersions,
     pub(super) require_tls13: bool,
-    pub(super) ech: Option<crate::ech_client::PreparedClientEch>,
+    pub(super) ech: Option<weneed_tls_certs::ech_client::PreparedClientEch>,
     pub(super) tls_auth_gen: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub(super) client_cert_gen: Option<Arc<std::sync::atomic::AtomicU64>>,
-    pub(super) client_cert_resolver: Option<Arc<crate::live_reload::LiveClientCertResolver>>,
+    pub(super) client_cert_resolver: Option<Arc<weneed_tls_certs::live_reload::LiveClientCertResolver>>,
     pub(super) static_client_leaf_der: Option<rustls::pki_types::CertificateDer<'static>>,
     pub(super) ntp_clock: Option<Arc<weneed_platform_net::NtpClock>>,
 }
@@ -106,14 +90,14 @@ impl PreparedTlsClient {
         roots: Option<&rustls::RootCertStore>,
     ) -> Result<Self, VlessRawPrepareError> {
         let meta = match roots {
-            Some(roots) => crate::raw_tls_config::prepared_client_with_roots_meta(plan, roots)
+            Some(roots) => weneed_tls_certs::raw_tls_config::prepared_client_with_roots_meta(plan, roots)
                 .map_err(VlessRawPrepareError::TlsConfiguration)?,
-            None => crate::raw_tls_config::prepared_client_meta(plan)
+            None => weneed_tls_certs::raw_tls_config::prepared_client_meta(plan)
                 .map_err(VlessRawPrepareError::TlsConfiguration)?,
         };
-        let ech = crate::ech_client::PreparedClientEch::prepare_raw(plan, roots, false, false)
+        let ech = weneed_tls_certs::ech_client::PreparedClientEch::prepare_raw(plan, roots, false, false)
             .map_err(VlessRawPrepareError::TlsConfiguration)?;
-        let server_name = crate::client_tls_verifier::effective_client_server_name(plan, None)
+        let server_name = weneed_tls_certs::client_tls_verifier::effective_client_server_name(plan, None)
             .map_err(VlessRawPrepareError::TlsConfiguration)?;
         Ok(Self {
             config: meta.config,
@@ -141,7 +125,7 @@ impl PreparedTlsClient {
     ) -> TlsSessionMeta {
         let server_not_after = stream
             .peer_certificates()
-            .and_then(crate::raw_tls_config::min_cert_chain_not_after_unix_secs);
+            .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs);
         let client_leaf = self
             .static_client_leaf_der
             .clone()
@@ -152,7 +136,7 @@ impl PreparedTlsClient {
             });
         let client_not_after = client_leaf
             .as_ref()
-            .and_then(|der| crate::raw_tls_config::cert_not_after_unix_secs(der.as_ref()));
+            .and_then(|der| weneed_tls_certs::raw_tls_config::cert_not_after_unix_secs(der.as_ref()));
         let cert_not_after_unix_secs = match (server_not_after, client_not_after) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -186,7 +170,7 @@ impl PreparedTlsClient {
             });
         let client_not_after = client_leaf
             .as_ref()
-            .and_then(|der| crate::raw_tls_config::cert_not_after_unix_secs(der.as_ref()));
+            .and_then(|der| weneed_tls_certs::raw_tls_config::cert_not_after_unix_secs(der.as_ref()));
         let cert_not_after_unix_secs = match (server_not_after, client_not_after) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -218,10 +202,15 @@ impl PreparedTlsClient {
         let Some(ech) = &self.ech else {
             return run(Arc::clone(&self.config)).await;
         };
-        let attempt1 = ech
-            .resolve_async(&self.config, deadline)
-            .await
-            .map_err(|err| VlessRawFailure::tls(Phase::Authentication, &err))?;
+        let attempt1 = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(VlessRawFailure::new(Phase::Authentication, Kind::Cancelled));
+            }
+            attempt = ech.resolve_async(&self.config, deadline) => {
+                attempt.map_err(|err| VlessRawFailure::tls(Phase::Authentication, &err))?
+            }
+        };
         match run(Arc::clone(&attempt1.config)).await {
             Ok(ready) => {
                 attempt1.mark_authenticated();
@@ -267,7 +256,7 @@ impl PreparedTlsClient {
         &self,
         platform: &PlatformNetwork,
         path: &str,
-        buffers: crate::unix_outbound::UnixDialBuffers,
+        buffers: crate::policy_types::UnixDialBuffers,
         expected_scope: Option<crate::ResolverScope>,
         ctx: TlsHandshakeContext<'_>,
     ) -> Result<(RawTlsAsyncStream<tokio::net::UnixStream>, crate::PathLease, TlsSessionMeta), VlessRawFailure> {
@@ -291,11 +280,11 @@ impl PreparedTlsClient {
         config: &Arc<rustls::ClientConfig>,
         platform: &PlatformNetwork,
         path: &str,
-        buffers: crate::unix_outbound::UnixDialBuffers,
+        buffers: crate::policy_types::UnixDialBuffers,
         expected_scope: Option<crate::ResolverScope>,
         ctx: TlsHandshakeContext<'_>,
     ) -> Result<(RawTlsAsyncStream<tokio::net::UnixStream>, crate::PathLease, TlsSessionMeta), VlessRawFailure> {
-        let (socket, lease) = crate::unix_outbound::connect_outbound_unix_stream(
+        let (socket, lease) = crate::plain_tcp::connect_outbound_unix_stream(
             platform,
             path,
             buffers,
@@ -326,7 +315,7 @@ impl PreparedTlsClient {
         (
             RawIo,
             crate::PathLease,
-            Option<crate::connection_budget::ConnectionPermit>,
+            Option<weneed_platform_net::connection_budget::ConnectionPermit>,
             usize,
         ),
         VlessRawFailure,
@@ -352,12 +341,12 @@ impl PreparedTlsClient {
         (
             RawIo,
             crate::PathLease,
-            Option<crate::connection_budget::ConnectionPermit>,
+            Option<weneed_platform_net::connection_budget::ConnectionPermit>,
             usize,
         ),
         VlessRawFailure,
     > {
-        let (socket, lease, reservation, locked_member) = crate::raw_native::connect_detour_plain_tcp(
+        let (socket, lease, reservation, locked_member) = crate::plain_tcp::connect_detour_plain_tcp(
             platform,
             target,
             ctx.deadline,
@@ -382,10 +371,10 @@ impl PreparedTlsClient {
     }
 
     #[cfg(feature = "transport-xhttp")]
-    pub(super) fn with_ech_role(mut self, role: crate::ech_client::EchPairRole) -> Self {
+    pub(super) fn with_ech_role(mut self, role: weneed_tls_certs::ech_client::EchPairRole) -> Self {
         self.ech = Some(match self.ech {
             Some(ech) => ech.with_role(role),
-            None => crate::ech_client::PreparedClientEch::gate_only(role),
+            None => weneed_tls_certs::ech_client::PreparedClientEch::gate_only(role),
         });
         self
     }
@@ -402,7 +391,7 @@ impl PreparedTlsClient {
         source: Option<IpAddr>,
         scope: Option<crate::ResolverScope>,
         ctx: TlsHandshakeContext<'_>,
-    ) -> Result<(RawIo, crate::PathLease, Option<crate::connection_budget::ConnectionPermit>, SocketAddr), VlessRawFailure> {
+    ) -> Result<(RawIo, crate::PathLease, Option<weneed_platform_net::connection_budget::ConnectionPermit>, SocketAddr), VlessRawFailure> {
         self.connect_and_authenticate_candidates_with_ctx(
             platform,
             purpose,
@@ -424,7 +413,7 @@ impl PreparedTlsClient {
         candidates: &[(SocketAddr, Option<IpAddr>)],
         scope: Option<crate::ResolverScope>,
         ctx: TlsHandshakeContext<'_>,
-    ) -> Result<(RawIo, crate::PathLease, Option<crate::connection_budget::ConnectionPermit>, SocketAddr), VlessRawFailure> {
+    ) -> Result<(RawIo, crate::PathLease, Option<weneed_platform_net::connection_budget::ConnectionPermit>, SocketAddr), VlessRawFailure> {
         self.with_ech_retry(ctx.deadline, ctx.cancel, |config| async move {
             self.connect_and_authenticate_once(
                 &config,
@@ -447,10 +436,10 @@ impl PreparedTlsClient {
         candidates: &[(SocketAddr, Option<IpAddr>)],
         scope: Option<crate::ResolverScope>,
         ctx: TlsHandshakeContext<'_>,
-    ) -> Result<(RawIo, crate::PathLease, Option<crate::connection_budget::ConnectionPermit>, SocketAddr), VlessRawFailure> {
+    ) -> Result<(RawIo, crate::PathLease, Option<weneed_platform_net::connection_budget::ConnectionPermit>, SocketAddr), VlessRawFailure> {
         let anti_dpi = platform.effective_tcp_anti_dpi(false, None, None);
         let (socket, lease, reservation) =
-            crate::raw_native::connect_plain_tcp_platform_candidates(
+            crate::plain_tcp::connect_plain_tcp_platform_candidates(
                 platform,
                 purpose,
                 candidates,
@@ -532,315 +521,11 @@ impl PreparedTlsClient {
         owner: &crate::mkcp::client::ClientDriverHandle,
         ctx: TlsHandshakeContext<'_>,
     ) -> Result<RawIo, VlessRawFailure> {
+        let path = MkcpPath { platform, options, owner, sources };
         self.with_ech_retry(ctx.deadline, ctx.cancel, |config| async move {
-            self.authenticate_mkcp_once(
-                &config,
-                platform,
-                target,
-                sources,
-                (options, owner),
-                ctx,
-            )
-            .await
+            path.tls(target, self, &config, ctx).await
         })
         .await
-    }
-
-    #[cfg(feature = "transport-mkcp")]
-    async fn authenticate_mkcp_prepared_attempt(
-        &self,
-        config: &Arc<rustls::ClientConfig>,
-        prepared: PreparedMkcpAttempt,
-        owner: &crate::mkcp::client::ClientDriverHandle,
-        owner_stop: &CancellationToken,
-        hs_ctx: TlsHandshakeContext<'_>,
-    ) -> Result<RawIo, VlessRawFailure> {
-        let (io, mut driver, lease) = prepared;
-        let peer_close = io.peer_close();
-        let mut driver_done = false;
-        let hs_result = {
-            let handshake = self.handshake_tls_io(config, io, hs_ctx, Some(&lease));
-            tokio::pin!(handshake);
-            loop {
-                tokio::select! {
-                    biased;
-                    () = owner_stop.cancelled() => {
-                        break Err(VlessRawFailure::new(Phase::Authentication, Kind::Cancelled));
-                    }
-                    res = &mut handshake => break res,
-                    _end = &mut driver, if !driver_done => {
-                        driver_done = true;
-                    }
-                }
-            }
-        };
-        let stream = hs_result?;
-        if !driver_done {
-            owner
-                .spawn(driver)
-                .map_err(|error| VlessRawFailure::io(Phase::Authentication, &error))?;
-        }
-        Ok(RawIo::with_network_lease(
-            RawIo::MkcpTls {
-                stream: Box::new(stream),
-                peer_close,
-            },
-            lease,
-        ))
-    }
-
-    #[cfg(all(feature = "transport-mkcp", feature = "tun-tcp"))]
-    async fn authenticate_mkcp_detour_domain(
-        &self,
-        env: &MkcpTlsAttemptEnv<'_>,
-        detour: &crate::dial_detour::DetourDialer,
-        dest: Destination,
-        scope: Option<crate::ResolverScope>,
-        ctx: TlsHandshakeContext<'_>,
-    ) -> Result<RawIo, VlessRawFailure> {
-        let now = Instant::now();
-        if ctx.cancel.is_cancelled() || env.owner_stop.is_cancelled() {
-            return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
-        }
-        if now >= ctx.deadline {
-            return Err(VlessRawFailure::new(Phase::Connect, Kind::Deadline));
-        }
-        let params = MkcpDialParams {
-            platform: env.platform,
-            options: env.options,
-            deadline: ctx.deadline,
-            cancel: ctx.cancel,
-        };
-        let prepared = prepare_mkcp_detour_destination(&params, detour, dest, scope).await?;
-        let hs_ctx = TlsHandshakeContext {
-            deadline: mkcp_tls_handshake_deadline(env.platform, now, ctx.deadline),
-            ..ctx
-        };
-        self.authenticate_mkcp_prepared_attempt(
-            env.config,
-            prepared,
-            env.owner,
-            env.owner_stop,
-            hs_ctx,
-        )
-        .await
-    }
-
-    #[cfg(all(feature = "transport-mkcp", feature = "tun-tcp"))]
-    async fn authenticate_mkcp_detour(
-        &self,
-        env: &MkcpTlsAttemptEnv<'_>,
-        detour: &crate::dial_detour::DetourDialer,
-        target: &crate::server_resolution::ResolvedServerTarget,
-        ctx: TlsHandshakeContext<'_>,
-    ) -> Result<RawIo, VlessRawFailure> {
-        match target {
-            crate::server_resolution::ResolvedServerTarget::DetourDomain {
-                domain,
-                port,
-                scope,
-            } => {
-                let dest = Destination::new(
-                    weneed_routing_core::Network::Udp,
-                    weneed_routing_core::Host::Domain(domain.clone()),
-                    *port,
-                );
-                self.authenticate_mkcp_detour_domain(env, detour, dest, *scope, ctx)
-                    .await
-            }
-            crate::server_resolution::ResolvedServerTarget::Socket {
-                candidates, scope, ..
-            } => {
-                let ordered = mkcp_ordered_candidates(env.platform, candidates);
-                if ordered.is_empty() {
-                    return Err(VlessRawFailure::new(
-                        Phase::Connect,
-                        Kind::Io(io::ErrorKind::HostUnreachable),
-                    ));
-                }
-                let total = ordered.len();
-                let mut last_err = None;
-                for (idx, server) in ordered.into_iter().enumerate() {
-                    if ctx.cancel.is_cancelled() || env.owner_stop.is_cancelled() {
-                        return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
-                    }
-                    let now = Instant::now();
-                    if now >= ctx.deadline {
-                        return Err(last_err.unwrap_or_else(|| {
-                            VlessRawFailure::new(Phase::Connect, Kind::Deadline)
-                        }));
-                    }
-                    if idx > 0 {
-                        ctx.facts.update(|s| s.transport_dropped_at = None);
-                    }
-                    let attempt_deadline =
-                        slice_mkcp_attempt_deadline(now, ctx.deadline, total.saturating_sub(idx));
-                    let params = MkcpDialParams {
-                        platform: env.platform,
-                        options: env.options,
-                        deadline: attempt_deadline,
-                        cancel: ctx.cancel,
-                    };
-                    let dest = Destination::new(
-                        weneed_routing_core::Network::Udp,
-                        weneed_routing_core::Host::Ip(server.ip().to_canonical()),
-                        server.port(),
-                    );
-                    let prepared =
-                        match prepare_mkcp_detour_destination(&params, detour, dest, *scope).await {
-                            Ok(prepared) => prepared,
-                            Err(err) => {
-                                if is_terminal_mkcp_tls_failure(&err) || idx + 1 >= total {
-                                    return Err(err);
-                                }
-                                last_err = Some(err);
-                                continue;
-                            }
-                        };
-                    let hs_ctx = TlsHandshakeContext {
-                        deadline: mkcp_tls_handshake_deadline(env.platform, now, attempt_deadline),
-                        ..ctx
-                    };
-                    match self
-                        .authenticate_mkcp_prepared_attempt(
-                            env.config,
-                            prepared,
-                            env.owner,
-                            env.owner_stop,
-                            hs_ctx,
-                        )
-                        .await
-                    {
-                        Ok(raw_io) => return Ok(raw_io),
-                        Err(err) => {
-                            if is_terminal_mkcp_tls_failure(&err) {
-                                return Err(err);
-                            }
-                            last_err = Some(err);
-                        }
-                    }
-                }
-                Err(last_err.unwrap_or_else(|| {
-                    VlessRawFailure::new(Phase::Connect, Kind::Io(io::ErrorKind::HostUnreachable))
-                }))
-            }
-        }
-    }
-
-    #[cfg(feature = "transport-mkcp")]
-    async fn authenticate_mkcp_direct(
-        &self,
-        env: &MkcpTlsAttemptEnv<'_>,
-        target: &crate::server_resolution::ResolvedServerTarget,
-        sources: MkcpDialSources,
-        ctx: TlsHandshakeContext<'_>,
-    ) -> Result<RawIo, VlessRawFailure> {
-        let crate::server_resolution::ResolvedServerTarget::Socket {
-            candidates, scope, ..
-        } = target
-        else {
-            return Err(VlessRawFailure::new(Phase::Connect, Kind::Internal));
-        };
-        let ordered = mkcp_ordered_candidates(env.platform, candidates);
-        if ordered.is_empty() {
-            return Err(VlessRawFailure::new(
-                Phase::Connect,
-                Kind::Io(io::ErrorKind::HostUnreachable),
-            ));
-        }
-        let total = ordered.len();
-        let mut last_err = None;
-        for (idx, server) in ordered.into_iter().enumerate() {
-            if ctx.cancel.is_cancelled() || env.owner_stop.is_cancelled() {
-                return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
-            }
-            let now = Instant::now();
-            if now >= ctx.deadline {
-                return Err(last_err.unwrap_or_else(|| {
-                    VlessRawFailure::new(Phase::Connect, Kind::Deadline)
-                }));
-            }
-            if idx > 0 {
-                ctx.facts.update(|s| s.transport_dropped_at = None);
-            }
-            let attempt_deadline =
-                slice_mkcp_attempt_deadline(now, ctx.deadline, total.saturating_sub(idx));
-            let params = MkcpDialParams {
-                platform: env.platform,
-                options: env.options,
-                deadline: attempt_deadline,
-                cancel: ctx.cancel,
-            };
-            let source = sources.for_addr(server);
-            let prepared = match prepare_mkcp_direct_candidate(&params, server, source, *scope) {
-                Ok(prepared) => prepared,
-                Err(err) => {
-                    if is_terminal_mkcp_tls_failure(&err) || idx + 1 >= total {
-                        return Err(err);
-                    }
-                    last_err = Some(err);
-                    continue;
-                }
-            };
-            let hs_ctx = TlsHandshakeContext {
-                deadline: mkcp_tls_handshake_deadline(env.platform, now, attempt_deadline),
-                ..ctx
-            };
-            match self
-                .authenticate_mkcp_prepared_attempt(
-                    env.config,
-                    prepared,
-                    env.owner,
-                    env.owner_stop,
-                    hs_ctx,
-                )
-                .await
-            {
-                Ok(raw_io) => return Ok(raw_io),
-                Err(err) => {
-                    if is_terminal_mkcp_tls_failure(&err) {
-                        return Err(err);
-                    }
-                    last_err = Some(err);
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            VlessRawFailure::new(Phase::Connect, Kind::Io(io::ErrorKind::HostUnreachable))
-        }))
-    }
-
-    #[cfg(feature = "transport-mkcp")]
-    pub(super) async fn authenticate_mkcp_once(
-        &self,
-        config: &Arc<rustls::ClientConfig>,
-        platform: &PlatformNetwork,
-        target: &crate::server_resolution::ResolvedServerTarget,
-        sources: MkcpDialSources,
-        mkcp: (&crate::mkcp::Options, &crate::mkcp::client::ClientDriverHandle),
-        ctx: TlsHandshakeContext<'_>,
-    ) -> Result<RawIo, VlessRawFailure> {
-        let (options, owner) = mkcp;
-        let owner_stop = owner
-            .check_admissible()
-            .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
-        let env = MkcpTlsAttemptEnv {
-            config,
-            platform,
-            options,
-            owner,
-            owner_stop: &owner_stop,
-        };
-
-        #[cfg(feature = "tun-tcp")]
-        if let Some(detour) = platform.detour_dialer() {
-            return self
-                .authenticate_mkcp_detour(&env, &detour, target, ctx)
-                .await;
-        }
-
-        self.authenticate_mkcp_direct(&env, target, sources, ctx)
-            .await
     }
 
     /// Performs a TLS client handshake on an already-connected TCP stream.
@@ -875,7 +560,7 @@ impl PreparedTlsClient {
         &self,
         config: &Arc<rustls::ClientConfig>,
         socket: tokio::net::TcpStream,
-        anti_dpi: Option<crate::anti_dpi::AntiDpiTcpConfig>,
+        anti_dpi: Option<weneed_platform_net::anti_dpi::AntiDpiTcpConfig>,
         ctx: TlsHandshakeContext<'_>,
         lease: &crate::PathLease,
     ) -> Result<RawIo, VlessRawFailure> {
@@ -893,14 +578,14 @@ impl PreparedTlsClient {
         &self,
         config: &Arc<rustls::ClientConfig>,
         socket: weneed_platform_net::PlatformTcpStream,
-        anti_dpi: Option<crate::anti_dpi::AntiDpiTcpConfig>,
+        anti_dpi: Option<weneed_platform_net::anti_dpi::AntiDpiTcpConfig>,
         ctx: TlsHandshakeContext<'_>,
         lease: &crate::PathLease,
     ) -> Result<RawIo, VlessRawFailure> {
         match socket {
             weneed_platform_net::PlatformTcpStream::Connected(tcp) => {
                 if let Some(anti_dpi_cfg) = anti_dpi {
-                    let wrapped = crate::anti_dpi::AntiDpiTcpStream::new(tcp, anti_dpi_cfg);
+                    let wrapped = weneed_platform_net::anti_dpi::AntiDpiTcpStream::new(tcp, anti_dpi_cfg);
                     let stream = self
                         .handshake_tls_io(config, wrapped, ctx, Some(lease))
                         .await?;
@@ -1033,56 +718,6 @@ pub(super) fn enforce_unencrypted_vision_tls13(
     Ok(())
 }
 
-#[cfg(feature = "transport-mkcp")]
-fn slice_mkcp_attempt_deadline(
-    now: Instant,
-    overall_deadline: Instant,
-    remaining_attempts: usize,
-) -> Instant {
-    if remaining_attempts <= 1 {
-        return overall_deadline;
-    }
-    let rem = overall_deadline.saturating_duration_since(now);
-    let divisor = u32::try_from(remaining_attempts).unwrap_or(u32::MAX).max(1);
-    let slice = (rem / divisor).max(std::time::Duration::from_millis(1));
-    now.checked_add(slice)
-        .map_or(overall_deadline, |t| t.min(overall_deadline))
-}
-
-#[cfg(feature = "transport-mkcp")]
-fn mkcp_tls_handshake_deadline(
-    platform: &PlatformNetwork,
-    now: Instant,
-    attempt_deadline: Instant,
-) -> Instant {
-    platform
-        .handshake_timeout()
-        .and_then(|t| now.checked_add(t))
-        .map_or(attempt_deadline, |capped| attempt_deadline.min(capped))
-}
-
-#[cfg(feature = "transport-mkcp")]
-const fn is_terminal_mkcp_tls_failure(err: &VlessRawFailure) -> bool {
-    use crate::PlatformPolicyError;
-    matches!(
-        err.kind,
-        Kind::Cancelled
-            | Kind::Platform(
-                PlatformNetworkError::Cancelled
-                    | PlatformNetworkError::NetworkAdmission(_)
-                    | PlatformNetworkError::OutboundSocketLimit
-                    | PlatformNetworkError::UnsupportedPurpose { .. }
-                    | PlatformNetworkError::PurposeKindMismatch
-                    | PlatformNetworkError::PolicyPanicked
-                    | PlatformNetworkError::PolicyDenied {
-                        reason: PlatformPolicyError::Denied
-                            | PlatformPolicyError::Unavailable
-                            | PlatformPolicyError::InterfaceUnavailable,
-                    }
-            )
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1151,6 +786,30 @@ mod tests {
             srv.read(&mut buf).unwrap_or(0)
         });
         (addr, handle)
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    #[tokio::test]
+    async fn cancelled_download_exits_while_the_main_ech_identity_is_pending() {
+        use weneed_tls_certs::ech_client::{EchPairRole, SharedMainEchIdentity};
+        use std::task::{Context, Poll, Waker};
+
+        let (_, client) = test_tls_configs(&rustls::version::TLS13);
+        let identity = SharedMainEchIdentity::new();
+        let client = client.with_ech_role(EchPairRole::DownloadGate(identity));
+        let cancel = CancellationToken::new();
+        let mut attempt = Box::pin(client.with_ech_retry(
+            Instant::now() + Duration::from_secs(60),
+            &cancel,
+            |_| std::future::ready(Ok(())),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(attempt.as_mut().poll(&mut cx).is_pending());
+        cancel.cancel();
+        let Poll::Ready(Err(failure)) = attempt.as_mut().poll(&mut cx) else {
+            panic!("a cancelled ECH download must stop without waiting for the main leg");
+        };
+        assert_eq!(failure.kind, Kind::Cancelled);
     }
 
     #[test]
@@ -1311,7 +970,10 @@ mod tests {
             )
             .unwrap();
             // Simulate a runtime TLS client config permitting Tls12And13 to prove the post-handshake Vision gate.
-            ep.tls = Some(tls12_and_13_client);
+            Arc::make_mut(&mut ep.dial).security =
+                crate::vless_raw_native::physical::Security::Stream(
+                    crate::vless_raw_native::StreamSecurity::Tls(Arc::new(tls12_and_13_client)),
+                );
 
             let facts = Arc::new(RawSessionFacts::new());
             let cancel = CancellationToken::new();
@@ -1397,7 +1059,10 @@ mod tests {
             )
             .expect("prepare Trojan Vision endpoint");
             // Simulate a runtime TLS client config permitting Tls12And13 to prove the post-handshake Vision gate.
-            ep.tls = Some(tls12_and_13_client);
+            Arc::make_mut(&mut ep.dial).security =
+                crate::vless_raw_native::physical::Security::Stream(
+                    crate::vless_raw_native::StreamSecurity::Tls(Arc::new(tls12_and_13_client)),
+                );
 
             let facts = Arc::new(RawSessionFacts::new());
             let cancel = CancellationToken::new();

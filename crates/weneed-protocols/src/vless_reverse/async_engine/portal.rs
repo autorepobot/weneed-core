@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -16,8 +16,8 @@ use weneed_routing_core::Destination;
 use weneed_vision_core::RawBypassCapability;
 
 use crate::socks_raw_async_session::RawUploadReady;
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::{TunUdpConnection, TunUdpError};
+#[cfg(feature = "udp-relay")]
+use crate::udp_hooks::{UdpConnection, UdpDispatchError};
 use crate::vless_encryption_server_async::{
     DecryptedAccept, EncryptedServerHalves, send_encrypted_response,
 };
@@ -32,48 +32,55 @@ use super::super::wire::{
     MuxFrame, MuxNet, MuxSourcePair, MuxStatus, MuxTarget, encode_control_message,
 };
 use super::handoff::ActiveReversePools;
-#[cfg(feature = "tun-tcp")]
+use super::substreams::{ControlFrames, Opened, Substreams};
+use super::runtime::{CloseBudget, DrainSignal, ReverseIoRuntime, ReverseShutdown};
+#[cfg(feature = "udp-relay")]
 use super::streams::{ReverseUdpReader, ReverseUdpWriter};
 use super::streams::{
-    BoxedReadHalf, BoxedWriteHalf, ReverseIoRuntime, ReverseStreamReader, ReverseStreamWriter,
-    ReverseUploadReady, SUBSTREAM_CHANNEL_CAP, SubstreamCloser, WRITER_CMD_CAP, WorkerReadHalf,
+    BoxedReadHalf, BoxedWriteHalf, ReverseStreamReader, ReverseStreamWriter,
+    ReverseUploadReady, WRITER_CMD_CAP, WorkerReadHalf,
     WorkerWriteHalf,
 };
 
-#[cfg(feature = "tun-tcp")]
+mod session;
+pub(crate) use session::PortalSession;
+use session::WorkerFuture;
+
+#[cfg(feature = "udp-relay")]
 struct ReverseUdpReaderAdapter(ReverseUdpReader);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpReader for ReverseUdpReaderAdapter {
     fn recv(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<Vec<u8>, TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<Vec<u8>, UdpDispatchError>> {
         Box::pin(async move { self.0.recv().await.map_err(Into::into) })
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct ReverseUdpWriterAdapter(ReverseUdpWriter);
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl crate::udp_hooks::ProtocolUdpWriter for ReverseUdpWriterAdapter {
     fn send<'a>(
         &'a mut self,
         payload: &'a [u8],
-    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), TunUdpError>> {
+    ) -> crate::native_socks_transport::NativeFuture<'a, Result<(), UdpDispatchError>> {
         Box::pin(async move { self.0.send(payload).await.map_err(Into::into) })
     }
 
     fn close(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), TunUdpError>> {
-        Box::pin(async move { self.0.close().await.map_err(Into::into) })
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), UdpDispatchError>> {
+        self.0.close();
+        Box::pin(std::future::ready(Ok(())))
     }
 
     fn finish(
         &mut self,
-    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), TunUdpError>> {
-        Box::pin(async move { self.0.close().await.map_err(Into::into) })
+    ) -> crate::native_socks_transport::NativeFuture<'_, Result<(), UdpDispatchError>> {
+        self.close()
     }
 }
 
@@ -82,9 +89,8 @@ pub(super) struct PortalWorkerHandle {
     pub(super) user_id: [u8; 16],
     pub(super) cancel: CancellationToken,
     pub(super) writer_tx: mpsc::Sender<MuxFrame>,
-    pub(super) substreams: Arc<Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>>,
-    pub(super) next_sid: AtomicU64,
-    pub(super) drain_sent: AtomicBool,
+    pub(super) substreams: Arc<Substreams>,
+    control: Mutex<Option<ControlFrames>>,
     pub(super) drain_enqueued: Arc<AtomicBool>,
     pub(super) drain_deadline_tx: watch::Sender<Option<Instant>>,
 }
@@ -100,7 +106,7 @@ pub(super) struct PortalPoolInner {
     pub(super) ledger: Arc<Mutex<WorkerPoolLedger>>,
     pub(super) workers: Mutex<HashMap<u64, Arc<PortalWorkerHandle>>>,
     pub(super) active_notify: Notify,
-    pub(super) drain_notify: Arc<Notify>,
+    pub(super) drain_notify: Arc<DrainSignal>,
     pub(super) shutdown_flag: AtomicBool,
 }
 
@@ -128,7 +134,7 @@ impl PortalPool {
             ))),
             workers: Mutex::new(HashMap::new()),
             active_notify: Notify::new(),
-            drain_notify: Arc::new(Notify::new()),
+            drain_notify: Arc::new(DrainSignal::default()),
             shutdown_flag: AtomicBool::new(false),
         }))
     }
@@ -152,57 +158,60 @@ impl PortalPool {
         }
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "portal worker registration binds policy watch, read/write tasks, and ledger cleanup in one owner"
-    )]
+    #[cfg(test)]
     pub(super) fn accept_worker(
+        &self,
+        user_id: [u8; 16],
+        read_half: WorkerReadHalf,
+        write_half: WorkerWriteHalf,
+        admitted_policy: Option<crate::connection_policy::AdmittedPolicySession>,
+        inbound_cancel: CancellationToken,
+    ) {
+        let work=self.prepare_worker(user_id,read_half,write_half,admitted_policy,inbound_cancel);
+        self.0.io_runtime.spawn_tracked(work);
+    }
+
+    fn prepare_worker(
         &self,
         user_id: [u8; 16],
         read_half: WorkerReadHalf,
         mut write_half: WorkerWriteHalf,
         admitted_policy: Option<crate::connection_policy::AdmittedPolicySession>,
         inbound_cancel: CancellationToken,
-    ) {
+    ) -> WorkerFuture {
         if self.0.shutdown_flag.load(Ordering::Acquire) {
             drop(admitted_policy);
-            self.0.io_runtime.spawn_tracked(async move {
-                write_half.shutdown().await;
-            });
-            return;
+            return Box::pin(async move { write_half.shutdown().await });
         }
         if admitted_policy
             .as_ref()
             .is_some_and(crate::connection_policy::AdmittedPolicySession::is_expired_or_cancelled)
         {
             drop(admitted_policy);
-            self.0.io_runtime.spawn_tracked(async move {
-                write_half.shutdown().await;
-            });
-            return;
+            return Box::pin(async move { write_half.shutdown().await });
         }
         let worker_cancel = CancellationToken::new();
         let (writer_tx, writer_rx) = mpsc::channel::<MuxFrame>(WRITER_CMD_CAP);
-        let substreams: Arc<Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
         let drain_enqueued = Arc::new(AtomicBool::new(false));
         let (drain_deadline_tx, mut drain_deadline_rx) = watch::channel(None);
-        // Enqueue initial control channel setup (`sid=1`, `State=ACTIVE`) before
-        // publishing the worker so no substream frame can overtake it.
-        let _ = writer_tx.try_send(MuxFrame {
-            session_id: CONTROL_SESSION_ID,
-            status: MuxStatus::New,
-            opt: MUX_OPT_DATA,
-            target: Some(MuxTarget::reverse_control()),
-            endpoints: None,
-            payload: encode_control_message(ControlState::Active).ok(),
-        });
-        let worker_id = {
+        let control = match ControlFrames::initialize(&writer_tx) {
+            Ok(control) => control,
+            Err(error) => {
+                weneed_platform_net::log_runtime::emit_global_runtime_warn(
+                    "vlessReverse", &format!("reverse control channel setup failed: {error}"),
+                );
+                return Box::pin(async move { write_half.shutdown().await });
+            }
+        };
+        let (worker_id, substreams) = {
             let mut ledger = self
                 .0
                 .ledger
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.0.shutdown_flag.load(Ordering::Acquire) {
+                return Box::pin(async move { write_half.shutdown().await });
+            }
             let Some(id) = ledger.try_register_active(self.0.max_workers) else {
                 drop(ledger);
                 drop(admitted_policy);
@@ -210,19 +219,16 @@ impl PortalPool {
                     "WARN [vlessReverse] portal `{}` rejected arriving worker: active workers reached maxWorkers ({})",
                     self.0.tag, self.0.max_workers
                 );
-                self.0.io_runtime.spawn_tracked(async move {
-                    write_half.shutdown().await;
-                });
-                return;
+                return Box::pin(async move { write_half.shutdown().await });
             };
+            let substreams = Arc::new(Substreams::new(id, Arc::clone(&self.0.ledger), Arc::clone(&self.0.drain_notify)));
             let handle = Arc::new(PortalWorkerHandle {
                 id,
                 user_id,
                 cancel: worker_cancel.clone(),
                 writer_tx: writer_tx.clone(),
                 substreams: Arc::clone(&substreams),
-                next_sid: AtomicU64::new(2),
-                drain_sent: AtomicBool::new(false),
+                control: Mutex::new(Some(control)),
                 drain_enqueued: Arc::clone(&drain_enqueued),
                 drain_deadline_tx,
             });
@@ -234,19 +240,18 @@ impl PortalPool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id, handle);
-            id
+            (id, substreams)
         };
         self.0.active_notify.notify_waiters();
 
         let pool = self.clone();
-        self.0.io_runtime.spawn_tracked(async move {
+        Box::pin(async move {
             let policy_guard = admitted_policy;
             let policy_watch = policy_guard
                 .as_ref()
                 .map(crate::connection_policy::AdmittedPolicySession::watch);
             let tunnel_io = async {
-                let read_task = pool.run_portal_worker_read(
-                    worker_id,
+                let read_task = Self::run_portal_worker_read(
                     read_half,
                     Arc::clone(&substreams),
                     writer_tx,
@@ -286,10 +291,7 @@ impl PortalPool {
                     tunnel_io.await;
                 }
             }
-            substreams
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
+            substreams.disconnect();
             pool.0
                 .workers
                 .lock()
@@ -301,14 +303,12 @@ impl PortalPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove_worker(worker_id);
             pool.0.drain_notify.notify_waiters();
-        });
+        })
     }
 
     async fn run_portal_worker_read(
-        &self,
-        worker_id: u64,
         mut read_half: WorkerReadHalf,
-        read_substreams: Arc<Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>>,
+        read_substreams: Arc<Substreams>,
         writer_tx: mpsc::Sender<MuxFrame>,
         (read_cancel, inbound_cancel): (CancellationToken, CancellationToken),
     ) {
@@ -339,39 +339,21 @@ impl PortalPool {
                 MuxStatus::Keep => {
                     if frame.session_id != CONTROL_SESSION_ID
                         && let Some(payload) = frame.payload
+                        && let Some(tx) = read_substreams.sender(frame.session_id)
                     {
-                        let tx = read_substreams
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .get(&frame.session_id)
-                            .cloned();
-                        if let Some(tx) = tx
-                            && tx.send(payload).await.is_err()
-                        {
-                            read_substreams
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .remove(&frame.session_id);
+                        let sent = tokio::select! {
+                            biased;
+                            () = read_cancel.cancelled() => break,
+                            () = inbound_cancel.cancelled() => break,
+                            result = tx.send(payload) => result,
+                        };
+                        if sent.is_err() {
+                            read_substreams.finish(frame.session_id, true);
                         }
                     }
                 }
                 MuxStatus::End => {
-                    let removed = read_substreams
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&frame.session_id)
-                        .is_some();
-                    if removed {
-                        let reap = self
-                            .0
-                            .ledger
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .substream_ended(worker_id);
-                        if reap {
-                            self.0.drain_notify.notify_waiters();
-                        }
-                    }
+                    read_substreams.finish(frame.session_id, false);
                     if frame.session_id == CONTROL_SESSION_ID {
                         break;
                     }
@@ -382,22 +364,6 @@ impl PortalPool {
         read_cancel.cancel();
     }
 
-    fn allocate_substream_id(worker: &PortalWorkerHandle) -> u16 {
-        // Allocate unique session id in 2..=65535 avoiding CONTROL_SESSION_ID (1).
-        loop {
-            let raw = worker.next_sid.fetch_add(1, Ordering::Relaxed);
-            let candidate = u16::try_from(raw.wrapping_sub(2) % 65_533 + 2).unwrap_or(2);
-            if !worker
-                .substreams
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_key(&candidate)
-            {
-                return candidate;
-            }
-        }
-    }
-
     pub(super) async fn open_substream(
         &self,
         target: &Destination,
@@ -405,7 +371,7 @@ impl PortalPool {
         local: Option<SocketAddr>,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<(Arc<PortalWorkerHandle>, u16, mpsc::Receiver<Vec<u8>>), TcpDispatchError> {
+    ) -> Result<Opened, TcpDispatchError> {
         let net = match target.network() {
             weneed_routing_core::Network::Tcp => MuxNet::Tcp,
             weneed_routing_core::Network::Udp => MuxNet::Udp,
@@ -427,15 +393,11 @@ impl PortalPool {
             let notified = self.0.active_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let picked = {
-                let mut ledger = self
-                    .0
-                    .ledger
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                ledger.select_active()
-            };
-            let Some((worker_id, hit_limit)) = picked else {
+            let preferred = self.0.ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner).preferred_worker();
+            let Some(worker_id) = preferred else {
+                if self.0.shutdown_flag.load(Ordering::Acquire) {
+                    return Err(TcpDispatchError::Cancelled);
+                }
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return Err(TcpDispatchError::Cancelled),
@@ -460,95 +422,77 @@ impl PortalPool {
                 continue;
             };
 
-            let sid = Self::allocate_substream_id(&worker);
-
-            let (tx, rx) = mpsc::channel(SUBSTREAM_CHANNEL_CAP);
-            worker
-                .substreams
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(sid, tx);
-
-            if worker
-                .writer_tx
-                .send(MuxFrame {
+            let slots = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(TcpDispatchError::Cancelled),
+                () = worker.cancel.cancelled() => None,
+                () = tokio::time::sleep_until(deadline.into()) => return Err(TcpDispatchError::DeadlineExceeded),
+                slots = worker.substreams.reserve(&worker.writer_tx) => slots,
+            };
+            let Some(slots) = slots else {
+                worker.cancel.cancel();
+                self.0.ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove_worker(worker_id);
+                self.0.active_notify.notify_waiters();
+                continue;
+            };
+            let (opened, hit_limit) = {
+                let mut ledger = self.0.ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.0.shutdown_flag.load(Ordering::Acquire) || cancel.is_cancelled() {
+                    return Err(TcpDispatchError::Cancelled);
+                }
+                if worker.cancel.is_cancelled() || worker.writer_tx.is_closed() {
+                    ledger.remove_worker(worker_id);
+                    worker.cancel.cancel();
+                    self.0.active_notify.notify_waiters();
+                    continue;
+                }
+                let Some((sid, hit_limit)) = ledger.claim(worker_id) else { continue };
+                let opened = worker.substreams.publish(slots, MuxFrame {
                     session_id: sid,
                     status: MuxStatus::New,
                     opt: 0,
                     target: Some(mux_target.clone()),
                     endpoints: endpoints.clone(),
                     payload: None,
-                })
-                .await
-                .is_err()
-            {
-                worker
-                    .substreams
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&sid);
-                let _ = self
-                    .0
-                    .ledger
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .substream_ended(worker_id);
-                continue;
-            }
+                });
+                (opened, hit_limit)
+            };
 
             if hit_limit {
                 self.transition_worker_to_drain(&worker);
             }
 
-            return Ok((worker, sid, rx));
+            return Ok(opened);
         }
     }
 
     pub(super) fn transition_worker_to_drain(&self, worker: &Arc<PortalWorkerHandle>) {
-        if !worker.drain_sent.swap(true, Ordering::AcqRel)
-            && let Ok(drain_ctrl) = encode_control_message(ControlState::Drain)
-        {
-            let _ = worker.writer_tx.try_send(MuxFrame {
-                session_id: CONTROL_SESSION_ID,
-                status: MuxStatus::Keep,
-                opt: MUX_OPT_DATA,
-                target: None,
-                endpoints: None,
-                payload: Some(drain_ctrl),
-            });
-            let _ = worker.writer_tx.try_send(MuxFrame {
-                session_id: CONTROL_SESSION_ID,
-                status: MuxStatus::End,
-                opt: 0,
-                target: None,
-                endpoints: None,
-                payload: None,
-            });
-        }
+        let Some(control) = worker.control.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
+            return;
+        };
         let (evicted, started_at) = {
             let mut ledger = self
                 .0
                 .ledger
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let evicted = ledger.begin_drain(worker.id).evicted_oldest;
+            let evicted = if self.0.shutdown_flag.load(Ordering::Acquire) {
+                Vec::new()
+            } else {
+                ledger.begin_drain(worker.id).evicted_oldest
+            };
             let started_at = ledger
                 .drain_started_at(worker.id)
                 .unwrap_or_else(Instant::now);
             (evicted, started_at)
         };
+        control.send();
         worker.drain_enqueued.store(true, Ordering::Release);
         let runtime_budget =
             effective_drain_timeout(self.0.drain_timeout_secs, DrainTrigger::Runtime);
-        if !runtime_budget.is_zero() {
-            let _ = worker.drain_deadline_tx.send_if_modified(|current| {
-                if current.is_some() {
-                    false
-                } else {
-                    *current = Some(started_at + runtime_budget);
-                    true
-                }
-            });
+        if !runtime_budget.is_zero() && let Some(deadline) = started_at.checked_add(runtime_budget) {
+            worker.drain_deadline_tx.send_replace(Some(deadline));
         }
         self.0.drain_notify.notify_waiters();
         for vid in evicted {
@@ -564,8 +508,10 @@ impl PortalPool {
         }
     }
 
-    pub(super) fn drain_and_shutdown(&self, trigger: DrainTrigger) {
+    pub(super) fn begin_shutdown(&self) {
         self.0.shutdown_flag.store(true, Ordering::Release);
+        self.0.active_notify.notify_waiters();
+        self.0.ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retire_all();
         let all_workers: Vec<Arc<PortalWorkerHandle>> = self
             .0
             .workers
@@ -577,38 +523,10 @@ impl PortalPool {
         for w in &all_workers {
             self.transition_worker_to_drain(w);
         }
-        let budget = effective_drain_timeout(self.0.drain_timeout_secs, trigger);
-        if !budget.is_zero() {
-            let deadline = Instant::now() + budget;
-            let runtime_guard = self
-                .0
-                .io_runtime
-                .runtime
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(rt) = runtime_guard.as_ref() {
-                rt.block_on(async {
-                    loop {
-                        let n = self.0.drain_notify.notified();
-                        tokio::pin!(n);
-                        n.as_mut().enable();
-                        let has_active = self
-                            .0
-                            .ledger
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .has_any_draining_with_active();
-                        if !has_active {
-                            break;
-                        }
-                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                            break;
-                        };
-                        let _ = tokio::time::timeout(rem, n).await;
-                    }
-                });
-            }
-        }
+    }
+
+    pub(super) fn finish_shutdown(&self, budget: CloseBudget) -> ReverseShutdown {
+        self.0.drain_notify.wait(&self.0.ledger, self.0.drain_timeout_secs, budget);
         let remaining: Vec<Arc<PortalWorkerHandle>> = self
             .0
             .workers
@@ -621,7 +539,7 @@ impl PortalPool {
             w.cancel.cancel();
         }
         self.0.active_notify.notify_waiters();
-        self.0.io_runtime.wait_idle_sync(Duration::from_secs(2));
+        self.0.io_runtime.shutdown(budget)
     }
 }
 
@@ -651,7 +569,7 @@ async fn wait_drain_deadline(rx: &mut watch::Receiver<Option<Instant>>) {
 async fn run_portal_worker_write(
     worker_id: u64,
     ledger: Arc<Mutex<WorkerPoolLedger>>,
-    drain_notify: Arc<Notify>,
+    drain_notify: Arc<DrainSignal>,
     drain_enqueued: Arc<AtomicBool>,
     write_half: WorkerWriteHalf,
     writer_rx: mpsc::Receiver<MuxFrame>,
@@ -679,7 +597,7 @@ async fn run_portal_worker_write(
 async fn run_portal_worker_write_with_interval(
     worker_id: u64,
     ledger: Arc<Mutex<WorkerPoolLedger>>,
-    drain_notify: Arc<Notify>,
+    drain_notify: Arc<DrainSignal>,
     drain_enqueued: Arc<AtomicBool>,
     mut write_half: WorkerWriteHalf,
     mut writer_rx: mpsc::Receiver<MuxFrame>,
@@ -692,7 +610,7 @@ async fn run_portal_worker_write_with_interval(
     heartbeat.tick().await;
     let mut control_closed = false;
     loop {
-        let drain_wait = drain_notify.notified();
+        let drain_wait = drain_notify.wake.notified();
         tokio::pin!(drain_wait);
         drain_wait.as_mut().enable();
         let draining_signaled = control_closed || drain_enqueued.load(Ordering::Acquire);
@@ -716,7 +634,9 @@ async fn run_portal_worker_write_with_interval(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_draining_idle(worker_id);
-            if idle {
+            // End is enqueued before the ledger's final release. Check the
+            // queue after observing idle to cover a concurrent last writer.
+            if idle && writer_rx.is_empty() {
                 break;
             }
         }
@@ -764,7 +684,7 @@ async fn run_portal_worker_write_with_interval(
 pub struct PortalOutboundEndpoint {
     pub(super) outbound_tag: Box<str>,
     pub(super) tcp_relay: bool,
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(super) udp_relay: bool,
     pub(super) pool_slot: Arc<OnceLock<PortalPool>>,
 }
@@ -778,7 +698,7 @@ impl PortalOutboundEndpoint {
         Self {
             outbound_tag: outbound_tag.into(),
             tcp_relay: plan.tcp_relay(),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             udp_relay: plan.udp_relay(),
             pool_slot: Arc::new(OnceLock::new()),
         }
@@ -812,7 +732,7 @@ impl PortalOutboundEndpoint {
         let pool = self.pool_slot.get().ok_or_else(|| {
             VlessRawFailure::new(Phase::Connect, Kind::Internal).with_protocol("vlessReverse")
         })?;
-        let (worker, sid, rx) = pool
+        let Opened { id: sid, receiver: rx, writer, closer } = pool
             .open_substream(target, source, local, deadline, cancel)
             .await
             .map_err(|err| {
@@ -828,15 +748,6 @@ impl PortalOutboundEndpoint {
                 .with_protocol("vlessReverse")
             })?;
         let sub_cancel = CancellationToken::new();
-        let closer = SubstreamCloser {
-            session_id: sid,
-            worker_id: worker.id,
-            writer_tx: worker.writer_tx.clone(),
-            ledger: Arc::clone(&pool.0.ledger),
-            substreams: Arc::clone(&worker.substreams),
-            drain_notify: Arc::clone(&pool.0.drain_notify),
-            ended: Arc::new(AtomicBool::new(false)),
-        };
         Ok(RawUploadReady::Reverse(ReverseUploadReady {
             reader: ReverseStreamReader {
                 rx,
@@ -846,7 +757,7 @@ impl PortalOutboundEndpoint {
             },
             writer: ReverseStreamWriter {
                 session_id: sid,
-                writer_tx: worker.writer_tx.clone(),
+                writer_tx: writer,
                 closer,
                 cancel: sub_cancel,
                 end_at: None,
@@ -857,8 +768,8 @@ impl PortalOutboundEndpoint {
     /// Opens an outbound UDP substream over an active reverse portal worker.
     ///
     /// # Errors
-    /// Returns a [`TunUdpError`] if UDP relay is disabled, no pool is bound, or opening a substream fails.
-    #[cfg(feature = "tun-tcp")]
+    /// Returns a [`UdpDispatchError`] if UDP relay is disabled, no pool is bound, or opening a substream fails.
+    #[cfg(feature = "udp-relay")]
     pub async fn open_udp(
         &self,
         target: &Destination,
@@ -866,26 +777,17 @@ impl PortalOutboundEndpoint {
         cancel: &CancellationToken,
         source: Option<SocketAddr>,
         local: Option<SocketAddr>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
+    ) -> Result<UdpConnection, UdpDispatchError> {
         if !self.udp_relay {
-            return Err(TunUdpError::Unsupported);
+            return Err(UdpDispatchError::Unsupported);
         }
-        let pool = self.pool_slot.get().ok_or(TunUdpError::Unsupported)?;
-        let (worker, sid, rx) = pool
+        let pool = self.pool_slot.get().ok_or(UdpDispatchError::Unsupported)?;
+        let Opened { id: sid, receiver: rx, writer, closer } = pool
             .open_substream(target, source, local, deadline, cancel)
             .await
-            .map_err(TunUdpError::Dispatch)?;
+            .map_err(UdpDispatchError::Dispatch)?;
         let sub_cancel = CancellationToken::new();
-        let closer = SubstreamCloser {
-            session_id: sid,
-            worker_id: worker.id,
-            writer_tx: worker.writer_tx.clone(),
-            ledger: Arc::clone(&pool.0.ledger),
-            substreams: Arc::clone(&worker.substreams),
-            drain_notify: Arc::clone(&pool.0.drain_notify),
-            ended: Arc::new(AtomicBool::new(false)),
-        };
-        Ok(TunUdpConnection::from_parts(
+        Ok(UdpConnection::from_parts(
             Box::new(ReverseUdpReaderAdapter(ReverseUdpReader {
                 rx,
                 cancel: sub_cancel.clone(),
@@ -893,7 +795,7 @@ impl PortalOutboundEndpoint {
             Box::new(ReverseUdpWriterAdapter(ReverseUdpWriter {
                 session_id: sid,
                 target: MuxTarget::from_destination(target),
-                writer_tx: worker.writer_tx.clone(),
+                writer_tx: writer,
                 closer,
                 cancel: sub_cancel,
             })),
@@ -913,6 +815,7 @@ impl PortalOutboundEndpoint {
 #[derive(Clone, Default)]
 pub struct PortalRegistry {
     pub(super) pools: Arc<Vec<PortalPool>>,
+    pub(super) replaced: CancellationToken,
 }
 
 impl PortalRegistry {
@@ -926,14 +829,21 @@ impl PortalRegistry {
     ) -> io::Result<(Self, Vec<PortalPool>)> {
         let mut pools = Vec::new();
         let mut created = Vec::new();
+        let mut executor = handoff.and_then(ActiveReversePools::portal_executor);
         for outbound in config.outbounds() {
             if let OutboundProtocolPlan::VlessReverse(rev) = outbound.protocol() {
                 let digest = portal_pool_digest(outbound.tag(), rev);
-                let reused = handoff.and_then(|h| h.take_portal(&digest));
+                let reused = handoff.and_then(|h| h.portal(&digest));
                 let pool = if let Some(p) = reused {
                     p
                 } else {
-                    let io_rt = ReverseIoRuntime::new("weneed-reverse-portal")?;
+                    let io_rt = if let Some(root) = &executor {
+                        root.sibling()?
+                    } else {
+                        let first = ReverseIoRuntime::new("weneed-reverse-portal")?;
+                        executor = Some(Arc::clone(&first));
+                        first
+                    };
                     let p = PortalPool::new(outbound.tag(), rev, io_rt);
                     created.push(p.clone());
                     p
@@ -941,7 +851,29 @@ impl PortalRegistry {
                 pools.push(pool);
             }
         }
-        Ok((Self { pools: Arc::new(pools) }, created))
+        Ok((Self { pools: Arc::new(pools), replaced: CancellationToken::new() }, created))
+    }
+
+    pub(crate) fn accept_driver(&self, inbound: &weneed_config_adapter::InboundHandlerPlan) -> Option<tokio::runtime::Handle> {
+        use weneed_config_adapter::SniRouterTarget;
+        let first = self.pools.first()?;
+        let is_portal = |tag: &str| self.pools.iter().any(|pool| pool.0.inbound_tag.as_ref() == tag);
+        let routed = || inbound.sni_router().is_some_and(|router| {
+            router.rules().iter().map(weneed_config_adapter::SniRouterRule::target)
+                .chain(router.default_target())
+                .any(|target| matches!(target, SniRouterTarget::Inbound {tag, ..} if is_portal(tag)))
+        });
+        if is_portal(inbound.tag()) || routed() {
+            first.0.io_runtime.handle()
+        } else {
+            None
+        }
+    }
+
+    #[cfg(any(feature = "transport-grpc", feature = "transport-legacy-http"))]
+    pub(crate) fn parent_owner(&self, inbound_tag: &str) -> Option<(CancellationToken,Arc<ReverseIoRuntime>)> {
+        let portal=self.pools.iter().find(|pool| pool.0.inbound_tag.as_ref()==inbound_tag)?;
+        Some((self.replaced.clone(),Arc::clone(&portal.0.io_runtime)))
     }
 
     #[must_use]
@@ -972,14 +904,14 @@ impl PortalRegistry {
     ///
     /// # Errors
     /// Returns an [`io::Error`] if the user is not authorized for a portal pool, response encoding fails, or the transport kind is unexpected.
-    pub fn serve_plain_or_vision<IO>(
+    pub(crate) fn serve_plain_or_vision<IO>(
         &self,
         inbound_tag: &str,
         accepted: AcceptedVlessInbound<IO>,
         uplink_prefix: Vec<u8>,
         admitted_policy: Option<crate::connection_policy::AdmittedPolicySession>,
         inbound_cancel: CancellationToken,
-    ) -> io::Result<()>
+    ) -> io::Result<PortalSession>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -992,12 +924,12 @@ impl PortalRegistry {
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unknown reverse portal user"))?;
 
         let body_mode = accepted.body_mode();
-        let vision_padding = crate::vless::vision_padding_params(accepted.vision_padding());
+        let vision_padding = weneed_stream_transport::vless::vision_padding_params(accepted.vision_padding());
         let mut resp_bytes = Vec::with_capacity(4);
         let established = accepted
             .send_response_to(&mut resp_bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let crate::vless::VlessTransport::Plain(mut stream) = established.into_inner() else {
+        let weneed_stream_transport::vless::VlessTransport::Plain(mut stream) = established.into_inner() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected encrypted transport on plain reverse accept",
@@ -1008,7 +940,7 @@ impl PortalRegistry {
         let pool_rt = Arc::clone(&pool.0.io_runtime);
         let pool_clone = pool.clone();
         let cancel_clone = inbound_cancel;
-        pool_rt.spawn_tracked(async move {
+        Ok(PortalSession::new(pool_rt,async move {
             let policy_watch = admitted_policy
                 .as_ref()
                 .map(crate::connection_policy::AdmittedPolicySession::watch);
@@ -1043,7 +975,7 @@ impl PortalRegistry {
                 ),
                 VlessBodyMode::Vision { user_id } => {
                     let (uplink, downlink) =
-                        crate::vision_transforms::vision_direction_transforms_with_options(
+                        weneed_stream_transport::vision_transforms::vision_direction_transforms_with_options(
                             user_id,
                             RawBypassCapability::Unavailable,
                             vision_padding,
@@ -1064,23 +996,22 @@ impl PortalRegistry {
                     )
                 }
             };
-            pool_clone.accept_worker(user_id, read_half, write_half, admitted_policy, cancel_clone);
-        });
-        Ok(())
+            pool_clone.prepare_worker(user_id, read_half, write_half, admitted_policy, cancel_clone).await;
+        }))
     }
 
     /// Accepts an encrypted VLESS `Command::Reverse` inbound connection into its matching portal pool.
     ///
     /// # Errors
     /// Returns [`io::ErrorKind::PermissionDenied`] if the authenticated user does not match any portal pool.
-    pub fn serve_encrypted<IO>(
+    pub(crate) fn serve_encrypted<IO>(
         &self,
         inbound_tag: &str,
         decrypted: DecryptedAccept,
         halves: EncryptedServerHalves<IO>,
         admitted_policy: Option<crate::connection_policy::AdmittedPolicySession>,
         inbound_cancel: CancellationToken,
-    ) -> io::Result<()>
+    ) -> io::Result<PortalSession>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1094,13 +1025,13 @@ impl PortalRegistry {
 
         let (request, uplink_prefix, header_lease) = decrypted.into_parts();
         let body_mode = request.body_mode();
-        let vision_padding = crate::vless::vision_padding_params(request.vision_padding());
+        let vision_padding = weneed_stream_transport::vless::vision_padding_params(request.vision_padding());
         let mut reader = halves.reader;
         let mut writer = halves.writer;
         let pool_rt = Arc::clone(&pool.0.io_runtime);
         let pool_clone = pool.clone();
         let cancel_clone = inbound_cancel;
-        pool_rt.spawn_tracked(async move {
+        Ok(PortalSession::new(pool_rt,async move {
             let policy_watch = admitted_policy
                 .as_ref()
                 .map(crate::connection_policy::AdmittedPolicySession::watch);
@@ -1133,7 +1064,7 @@ impl PortalRegistry {
                 ),
                 VlessBodyMode::Vision { user_id } => {
                     let (uplink, downlink) =
-                        crate::vision_transforms::vision_direction_transforms_with_options(
+                        weneed_stream_transport::vision_transforms::vision_direction_transforms_with_options(
                             user_id,
                             RawBypassCapability::Unavailable,
                             vision_padding,
@@ -1154,22 +1085,20 @@ impl PortalRegistry {
                     )
                 }
             };
-            pool_clone.accept_worker(user_id, read_half, write_half, admitted_policy, cancel_clone);
-        });
-        Ok(())
+            pool_clone.prepare_worker(user_id, read_half, write_half, admitted_policy, cancel_clone).await;
+        }))
     }
 }
 
-// -----------------------------------------------------------------------
-// Bridge Pool & Substream Dispatcher (client side of Reverse tunnel)
-// -----------------------------------------------------------------------
+#[cfg(test)]
+mod lease_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vless_reverse::wire::decode_control_message;
 
-    fn test_portal_pool(drain_timeout_secs: u64) -> PortalPool {
+    pub(super) fn test_portal_pool(drain_timeout_secs: u64) -> PortalPool {
         let io_rt = ReverseIoRuntime::new("test-portal-a29").unwrap();
         PortalPool(Arc::new(PortalPoolInner {
             tag: "portal-test".into(),
@@ -1182,7 +1111,7 @@ mod tests {
             ledger: Arc::new(Mutex::new(WorkerPoolLedger::new(8, 8))),
             workers: Mutex::new(HashMap::new()),
             active_notify: Notify::new(),
-            drain_notify: Arc::new(Notify::new()),
+            drain_notify: Arc::new(DrainSignal::default()),
             shutdown_flag: AtomicBool::new(false),
         }))
     }
@@ -1212,7 +1141,7 @@ mod tests {
             let _ = g.select_active(); // 1 active substream so worker stays open while draining
             id
         };
-        let drain_notify = Arc::new(Notify::new());
+        let drain_notify = Arc::new(DrainSignal::default());
         let drain_enqueued = Arc::new(AtomicBool::new(false));
         let (writer_tx, writer_rx) = mpsc::channel::<MuxFrame>(WRITER_CMD_CAP);
         let write_cancel = CancellationToken::new();
@@ -1452,6 +1381,40 @@ mod tests {
                 .unwrap()
         );
         assert!(pool.0.workers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_substream_reselects_after_a_worker_is_cancelled() {
+        let pool = test_portal_pool(2);
+        let attach = || {
+            let (portal, peer) = tokio::io::duplex(4096);
+            let (rd, wr) = tokio::io::split(portal);
+            let worker = pool.prepare_worker(
+                [0x42u8; 16],
+                WorkerReadHalf::Plain { prefix: Vec::new(), prefix_off: 0, io: Box::pin(rd) },
+                WorkerWriteHalf::Plain { io: Box::pin(wr) },
+                None,
+                CancellationToken::new(),
+            );
+            (worker, peer)
+        };
+        let first = attach();
+        let second = attach();
+        let preferred = pool.0.ledger.lock().expect("worker ledger").preferred_worker()
+            .expect("preferred worker");
+        let unavailable = pool.0.workers.lock().expect("workers").get(&preferred)
+            .cloned().expect("chosen worker");
+        unavailable.cancel.cancel();
+        let target = Destination::new(
+            weneed_routing_core::Network::Tcp,
+            weneed_routing_core::Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            80,
+        );
+        let opened = pool.open_substream(
+            &target, None, None, Instant::now() + Duration::from_secs(3), &CancellationToken::new(),
+        ).await.expect("a healthy worker remains available");
+        assert!(!opened.writer.same_channel(&unavailable.writer_tx));
+        drop((opened, first, second));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

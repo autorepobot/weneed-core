@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{Destination, Host, InboundProtocol, InboundUser};
+use weneed_routing_core::{AccountProtocol, Destination, Host, InboundProtocol, InboundUser};
 
 /// Maximum memory budget (2 MiB) retained across all active `connectionNotes`.
 pub const MAX_CONNECTION_NOTES_BYTES: usize = 2 * 1024 * 1024;
@@ -23,7 +23,7 @@ pub const MAX_CONNECTION_NOTES_BYTES: usize = 2 * 1024 * 1024;
 /// Formats a VLESS UUID using its SHA-256 12-hex-char redacted identity.
 #[must_use]
 pub fn format_vless_account_id(uuid: &[u8; 16]) -> String {
-    let digest = weneed_xhttp::hooks::sha256_bytes(uuid);
+    let digest = weneed_stream_transport::hooks::sha256_bytes(uuid);
     format!(
         "vless:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
@@ -48,12 +48,12 @@ pub enum StatsUserRef<'a> {
     Vless { uuid: [u8; 16], name: Option<&'a str> },
     Vmess { uuid: [u8; 16], name: Option<&'a str> },
     Tuic { uuid: [u8; 16], name: Option<&'a str> },
-    AnyTls { account_id: &'a str, name: Option<&'a str> },
-    Hysteria2 { account_id: &'a str, name: Option<&'a str> },
+    Account {
+        protocol: AccountProtocol,
+        account_id: &'a str,
+        name: Option<&'a str>,
+    },
     HysteriaRealm { account_id: &'a str, name: Option<&'a str> },
-    Trojan { account_id: &'a str, name: Option<&'a str> },
-    Shadowsocks { account_id: &'a str, name: Option<&'a str> },
-    Wireguard { account_id: &'a str, name: Option<&'a str> },
 }
 
 impl<'a> StatsUserRef<'a> {
@@ -62,23 +62,8 @@ impl<'a> StatsUserRef<'a> {
     pub fn from_inbound(user: InboundUser<'a>, protocol: Option<InboundProtocol>) -> Self {
         match user {
             InboundUser::Username(name) => stats_user_for_inbound(protocol, name),
-            InboundUser::AnyTls { account_id, name } => Self::AnyTls {
-                account_id,
-                name: (!name.is_empty()).then_some(name),
-            },
-            InboundUser::Hysteria2 { account_id, name } => Self::Hysteria2 {
-                account_id,
-                name: (!name.is_empty()).then_some(name),
-            },
-            InboundUser::Trojan { account_id, name } => Self::Trojan {
-                account_id,
-                name: (!name.is_empty()).then_some(name),
-            },
-            InboundUser::Shadowsocks { account_id, name } => Self::Shadowsocks {
-                account_id,
-                name: (!name.is_empty()).then_some(name),
-            },
-            InboundUser::Wireguard { account_id, name } => Self::Wireguard {
+            InboundUser::Account { protocol, account_id, name } => Self::Account {
+                protocol,
                 account_id,
                 name: (!name.is_empty()).then_some(name),
             },
@@ -106,12 +91,9 @@ impl<'a> StatsUserRef<'a> {
             Self::Vless { uuid, .. } => format_vless_account_id(&uuid).into_boxed_str(),
             Self::Vmess { uuid, .. } => weneed_config_adapter::vmess_account_id(&uuid),
             Self::Tuic { uuid, .. } => weneed_config_adapter::tuic_account_id(&uuid),
-            Self::AnyTls { account_id, .. }
-            | Self::Hysteria2 { account_id, .. }
-            | Self::HysteriaRealm { account_id, .. }
-            | Self::Trojan { account_id, .. }
-            | Self::Shadowsocks { account_id, .. }
-            | Self::Wireguard { account_id, .. } => account_id.into(),
+            Self::Account { account_id, .. } | Self::HysteriaRealm { account_id, .. } => {
+                account_id.into()
+            }
         }
     }
 
@@ -124,12 +106,8 @@ impl<'a> StatsUserRef<'a> {
             Self::Vless { name, .. }
             | Self::Vmess { name, .. }
             | Self::Tuic { name, .. }
-            | Self::AnyTls { name, .. }
-            | Self::Hysteria2 { name, .. }
-            | Self::HysteriaRealm { name, .. }
-            | Self::Trojan { name, .. }
-            | Self::Shadowsocks { name, .. }
-            | Self::Wireguard { name, .. } => name.filter(|s| !s.is_empty()).map(Into::into),
+            | Self::Account { name, .. }
+            | Self::HysteriaRealm { name, .. } => name.filter(|s| !s.is_empty()).map(Into::into),
         }
     }
 }

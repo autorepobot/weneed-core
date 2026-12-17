@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
-
 #![cfg_attr(
     not(any(test, feature = "test-support")),
     forbid(
@@ -18,6 +17,7 @@
 //! system proxy, process/network inspection, anti-DPI, connection budget,
 //! event bus, log runtime, and shared atomic clock primitives.
 
+pub mod accept_stop;
 pub mod anti_dpi;
 pub mod connection_budget;
 pub mod event_bus;
@@ -35,7 +35,7 @@ pub mod ntp_clock;
 pub mod platform_network;
 pub mod prefixed_io;
 pub mod process_info;
-#[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+#[cfg(feature = "quic")]
 pub mod quic_memory_budget;
 pub mod system_proxy;
 #[cfg(any(test, feature = "test-support"))]
@@ -45,7 +45,10 @@ pub mod tun_subnets;
 pub use weneed_transport_core::diag_observe as h2_diag_observe;
 
 pub use event_bus::{EventBus, EventDelivery, EventRecord, EventSubscription};
-pub use hooks::{PlatformCancellation, PlatformCancellationSet, PlatformDetourHub, PlatformTcpDetourDialer};
+pub use hooks::{
+    PlatformCancellation, PlatformCancellationObservation, PlatformCancellationSet,
+    PlatformDetourHub, PlatformTcpDetourDialer,
+};
 pub use log_runtime::{AccessLogRecord, DnsQueryLogRecord, LogRuntime};
 pub use netns_runtime::bootstrap_linux_userns_for_config_json;
 pub use network_authority::{
@@ -61,10 +64,9 @@ pub use network_causal::{
 #[cfg(windows)]
 pub use network_monitor::WindowsNetworkSource;
 pub use network_monitor::{
-    Completeness as NetworkCompleteness, FactScope as NetworkFactScope,
-    NetworkChangeNotifier, NetworkChangeSource, NetworkFactReducer, NetworkMonitor,
-    NetworkMonitorObserver, NetworkMonitorStatus, Observation as NetworkObservation,
-    ScopeSnapshot as NetworkScopeSnapshot,
+    Completeness as NetworkCompleteness, FactScope as NetworkFactScope, NetworkChangeNotifier,
+    NetworkChangeSource, NetworkFactReducer, NetworkMonitor, NetworkMonitorObserver,
+    NetworkMonitorStatus, Observation as NetworkObservation, ScopeSnapshot as NetworkScopeSnapshot,
 };
 pub use ntp_clock::{NTP_UNIX_OFFSET_SECS, NtpClock, NtpSnapshot, system_now_unix_ms};
 pub use platform_network::{

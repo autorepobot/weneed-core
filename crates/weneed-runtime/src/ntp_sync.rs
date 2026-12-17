@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use tokio::net::UdpSocket;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_config_adapter::outbound_supports_udp;
 use weneed_config_adapter::{
     CoreConfigPlan, DirectDialSources, NativeLogLevel, NativeNtpPlan, OutboundProtocolPlan,
@@ -19,7 +19,7 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{DnsResolverId, DomainName, Host, IngressContext, Network, ResolveQuery, Resolver};
 
 use crate::LogRuntime;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::dial_detour::PlatformNetworkDetourExt as _;
 use crate::outbound_group::OutboundGroupRegistry;
 use crate::{PlatformNetwork, PlatformNetworkPurpose};
@@ -32,7 +32,7 @@ const NTP_PACKET_BYTES: usize = 48;
 const INITIAL_WAIT_CAP: Duration = Duration::from_millis(250);
 
 pub use weneed_tls_certs::NtpTimeProvider;
-pub use weneed_xhttp::hooks::NtpRealityTimeSource;
+pub use weneed_stream_transport::hooks::NtpRealityTimeSource;
 
 /// Build an `SNTPv4` client request packet (`LI=0, VN=4, Mode=3`) with a 64-bit random transmit cookie.
 #[must_use]
@@ -135,7 +135,7 @@ struct NtpDirectTarget {
 #[derive(Clone)]
 enum NtpDetourLeaf {
     Direct(Box<NtpDirectTarget>),
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     Proxy { outbound_index: usize },
     Unsupported,
 }
@@ -194,7 +194,7 @@ impl PreparedNtpSync {
                         egress_filter: outbound.egress_filter().cloned(),
                     }))
                 } else {
-                    #[cfg(feature = "tun-tcp")]
+                    #[cfg(feature = "udp-relay")]
                     if outbound_supports_udp(idx, config.outbounds()) {
                         return NtpDetourLeaf::Proxy {
                             outbound_index: idx,
@@ -341,10 +341,20 @@ impl NtpSyncManager {
         self.stop.cancel();
     }
 
-    pub(crate) fn finish(mut self) {
+    pub(crate) fn finish(mut self) -> thread::Result<()> {
+        self.join()
+    }
+
+    fn join(&mut self) -> thread::Result<()> {
         self.cancel();
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        self.join.take().map_or(Ok(()), JoinHandle::join)
+    }
+}
+
+impl Drop for NtpSyncManager {
+    fn drop(&mut self) {
+        if self.join().is_err() {
+            eprintln!("NTP worker panicked during rollback");
         }
     }
 }
@@ -425,7 +435,7 @@ async fn run_ntp_loop(
 
 enum ResolvedDetourTarget {
     Direct(Box<NtpDirectTarget>),
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     Proxy { outbound_index: usize },
 }
 
@@ -465,7 +475,7 @@ fn resolve_detour_target(prepared: &PreparedNtpSync) -> io::Result<ResolvedDetou
                 egress_filter: direct.egress_filter.clone(),
             })))
         }
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         Some(NtpDetourLeaf::Proxy { outbound_index }) => Ok(ResolvedDetourTarget::Proxy {
             outbound_index: *outbound_index,
         }),
@@ -534,7 +544,7 @@ async fn sync_once(
         ResolvedDetourTarget::Direct(direct) => {
             sync_once_direct(prepared, &direct, deadline, cancel).await
         }
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         ResolvedDetourTarget::Proxy { outbound_index } => {
             let dialer = prepared
                 .platform
@@ -589,7 +599,7 @@ async fn sync_once(
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 async fn exchange_sntp_detour_udp(
     prepared: &PreparedNtpSync,
     dialer: &crate::dial_detour::DetourDialer,

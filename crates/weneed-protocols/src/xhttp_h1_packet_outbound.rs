@@ -31,13 +31,13 @@ use weneed_xhttp::xhttp_client_request::{
     sample_native_xmux,
 };
 use weneed_xhttp::xhttp_packet_encode::encode_h1_packet;
-use crate::xhttp_h1_codec::{H1CodecError, H1CodecLimits, H1EncodedRequest};
+use weneed_stream_transport::http1::{H1CodecError, H1CodecLimits, H1EncodedRequest};
 use crate::xhttp_h1_outbound::{
     H1ConnectionIo, h1_request_codec, open_leg, prepare_endpoint, validate_alpn,
 };
-use crate::xhttp_packet_materialize::PacketRequestParts;
-use crate::xhttp_packet_pipeline::{Direction, PacketFlight, PacketFlights, PostPacing};
-use crate::xhttp_packet_request::{
+use weneed_xhttp::xhttp_packet_materialize::PacketRequestParts;
+use weneed_xhttp::xhttp_packet_pipeline::{Direction, PacketFlight, PacketFlights, PostPacing};
+use weneed_xhttp::xhttp_packet_request::{
     NativePacketLayout, PacketRequestTemplate, SystemPacketRequestRandom,
     XhttpStreamRequestTemplate,
 };

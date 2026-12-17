@@ -19,7 +19,7 @@ use crate::raw_server_async_session::{
     RawSessionContext, classify_accept_error, dispatch_respond_tail, is_raw_async_cancellation,
     record_relay_result, run_plain_encrypted_session, select_establishment,
 };
-use crate::reality_async::RustlsAsyncStream;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 use crate::reality_server_async_cpu::RealityCpuHandle;
 use crate::reality_server_async_handshake::{
     RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, RealityAsyncTargetEndpoint,
@@ -115,7 +115,7 @@ pub async fn run_ws_session<R, D, S>(
             let peer_ip = peer.map(|a| a.ip());
             let (socket, _boundary) = ObservedAsyncIo::client_tls(socket, &observer);
             let outcome = match select_establishment(
-                crate::raw_tls_config::accept_server_tls_for_config_async(
+                crate::tls_bridge::accept_server_tls_for_config_async(
                     socket,
                     &config,
                     peer_ip,
@@ -140,8 +140,8 @@ pub async fn run_ws_session<R, D, S>(
                 }
             };
             let tls = match outcome {
-                crate::raw_tls_config::AcceptServerTlsOutcome::Established(tls) => tls,
-                crate::raw_tls_config::AcceptServerTlsOutcome::AcmeChallengeServed => return,
+                crate::tls_bridge::AcceptServerTlsOutcome::Established(tls) => tls,
+                crate::tls_bridge::AcceptServerTlsOutcome::AcmeChallengeServed => return,
             };
             if tls
                 .negotiated_server_alpn()
@@ -247,7 +247,7 @@ pub async fn run_ws_session<R, D, S>(
         let local_addr = conn_local_addr.unwrap_or_else(|| {
             std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)
         });
-        crate::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, addr)
+        weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(local_addr, addr)
             .with_resolved_http_xff(
                 trusted_proxies.as_deref(),
                 stream.xff_headers().iter().map(String::as_bytes),

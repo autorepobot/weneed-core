@@ -3,7 +3,7 @@
 
 use super::{
     Arc, Destination, DnsDomainKind, DnsIpRulePlan, DnsQueryStrategy, DomainName, Duration, Error,
-    FirstAddress, FreedomStrategy, HashMap, Host, IpAddr, LookupFailure, Network, OutboundHandler,
+    FirstAddress, FreedomStrategy, Host, IpAddr, LookupFailure, Network, OutboundHandler,
     OutboundHandlerPlan, OutboundPreparation, OutboundProtocolPlan, PreparedDnsFlags,
     PreparedDohEndpoint, ResolveError, ResolveQuery, Resolver, RootCertStore, Router, RoutingPlan,
     SocketAddr, fmt, map_freedom_strategy, native, prepare_outbound,
@@ -21,6 +21,8 @@ pub enum ConfigDrivenDnsCapabilityError {
     DisableFallbackIfMatch,
     ParallelQuery,
     MissingResolutionSource,
+    DetourUnavailable,
+    DetourGroup(weneed_routing_core::DetourGroupError),
     MultipleServers { actual: usize },
     NameserverDomain,
     NameserverScheme,
@@ -83,6 +85,8 @@ impl fmt::Display for ConfigDrivenDnsCapabilityError {
     )]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
+            Self::DetourUnavailable => "configured DNS TCP detour could not be prepared",
+            Self::DetourGroup(err) => return write!(formatter, "configured DNS detour: {err}"),
             Self::NativeTls { resolver_index, cause } => {
                 return write!(
                     formatter,
@@ -610,7 +614,7 @@ impl PreparedRemoteDispatcher {
     pub(super) fn from_plans_bounded(
         outbounds: &[OutboundHandlerPlan],
         routing: Option<&RoutingPlan>,
-        block_vless_for_tun_dns: bool,
+        block_proxy_outbounds: bool,
     ) -> Result<Self, ConfigDrivenDnsCapabilityError> {
         if outbounds.is_empty() {
             return Err(ConfigDrivenDnsCapabilityError::NameserverRemoteTcpDispatcher);
@@ -632,34 +636,10 @@ impl PreparedRemoteDispatcher {
                             OutboundHandler::Blackhole
                         }
                     }
-                    OutboundProtocolPlan::Vless(_)
-                    | OutboundProtocolPlan::VlessReverse(_)
-                    | OutboundProtocolPlan::Vmess(_)
-                    | OutboundProtocolPlan::AnyTls(_)
-                    | OutboundProtocolPlan::Hysteria2(_)
-                    | OutboundProtocolPlan::Tuic(_)
-                    | OutboundProtocolPlan::Trojan(_)
-                    | OutboundProtocolPlan::Shadowsocks(_)
-                    | OutboundProtocolPlan::Http(_)
-                    | OutboundProtocolPlan::Socks(_)
-                    | OutboundProtocolPlan::Wireguard(_)
-                        if block_vless_for_tun_dns =>
-                    {
-                        OutboundHandler::Blackhole
-                    }
-                    OutboundProtocolPlan::Vless(_)
-                    | OutboundProtocolPlan::VlessReverse(_)
-                    | OutboundProtocolPlan::Vmess(_)
-                    | OutboundProtocolPlan::AnyTls(_)
-                    | OutboundProtocolPlan::Hysteria2(_)
-                    | OutboundProtocolPlan::Tuic(_)
-                    | OutboundProtocolPlan::Trojan(_)
-                    | OutboundProtocolPlan::Shadowsocks(_)
-                    | OutboundProtocolPlan::Http(_)
-                    | OutboundProtocolPlan::Socks(_)
-                    | OutboundProtocolPlan::Wireguard(_) => {
-                        return Err(ConfigDrivenDnsCapabilityError::NameserverRemoteTcpDispatcher);
-                    }
+                    // The bounded DNS dispatcher owns only direct and block handlers.
+                    // A proxy cannot be silently treated as a direct connection.
+                    _ if block_proxy_outbounds => OutboundHandler::Blackhole,
+                    _ => return Err(ConfigDrivenDnsCapabilityError::NameserverRemoteTcpDispatcher),
                 };
                 Ok(PreparedRemoteOutbound {
                     tag: outbound.tag().to_owned().into_boxed_str(),
@@ -958,7 +938,7 @@ pub struct PreparedDnsPlan {
     pub(super) hosts: Arc<[PreparedHost]>,
     pub(super) bootstraps: Arc<[Option<PreparedBootstrapPlan>]>,
     pub(super) remote_dispatcher: Option<Arc<PreparedRemoteDispatcher>>,
-    pub(super) detour_clients: Arc<HashMap<usize, Arc<dyn crate::hooks::DnsDetourClient>>>,
+    pub(super) detours: super::detours::PreparedDetours,
     pub(super) doh_roots: Option<Arc<RootCertStore>>,
     pub(super) flags: PreparedDnsFlags,
     #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]

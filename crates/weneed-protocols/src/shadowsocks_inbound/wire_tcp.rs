@@ -9,25 +9,43 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinHandle;
 use weneed_config_adapter::ShadowsocksMethod;
 use weneed_reality_server_flight::CancellationToken;
-use crate::connection_budget::StreamBudget;
+use weneed_platform_net::connection_budget::StreamBudget;
 use crate::connection_policy::AdmittedPolicySession;
 use crate::native_socks_transport::{
     NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
-use crate::outbound_mux_pool::{InboundMuxDispatchContext, serve_inbound_sing_mux_io};
+use crate::hooks::{InboundMuxDispatchContext, serve_inbound_sing_mux_io};
 use crate::shadowsocks_accounts::ShadowsocksAuthenticatedAccount;
 use crate::shadowsocks_stream::{ServerHandshakeError, ServerHandshakeOutcome, ServerStreamReader, ServerStreamWriter, deterministic_legacy_drain, is_forbidden_mux_cool_domain, is_sing_mux_domain, is_sing_uot_domain, read_server_handshake, spawn_server_duplex_bridge};
-use crate::sni_router::{HandshakeDropGuard, SniRouterServices};
+use crate::inbound::{HandshakeDropGuard, InboundServices};
 use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver};
 use crate::socks_handshake::{PendingSocksConnect, SocksConnectHost, SocksReplyVersion};
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawUploadReady};
 use crate::socks_session::SocksSessionError;
-use crate::stats_runtime::NewConnectionMetadata;
+use crate::stats_hooks::NewConnectionMetadata;
 use crate::TcpDispatchError;
 use super::prepare::{BareTcpRstIo, address_plan_to_socks_host, host_to_socks_host, legacy_drain_secret, ss_mux_user_id, PreparedShadowsocksInbound};
 use super::carriers::{handshake_read_err, observe_cancel};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::udp::serve_shadowsocks_uot_stream;
+
+#[cfg(feature = "transport-mkcp")]
+impl crate::inbound::transport::MkcpHandler for PreparedShadowsocksInbound {}
+
+#[cfg(any(feature = "transport-xhttp", feature = "transport-quic", feature = "transport-mkcp"))]
+impl<IO: crate::hooks::BoxedAsyncIo> crate::inbound::transport::StreamHandler<IO> for PreparedShadowsocksInbound {
+    fn serve<'a>(&'a self, app: crate::inbound::transport::StreamRequest<'a, IO>)
+        -> crate::inbound::transport::SessionFuture<'a>
+    {
+        Box::pin(serve_shadowsocks_wire_io(
+            app.io, false, None,
+            app.endpoint, app.local_addr, app.deadline, self,
+            app.services, app.services.tcp_dispatcher.as_ref(),
+            app.admitted_at, app.cancellation, app.observer,
+            &app.services.resource_budgets.streams, app.report, Some(app.guard),
+        ))
+    }
+}
 
 /// Core protocol-layer handler after outer `TLS` / `REALITY` / `WS` / `HTTPUpgrade` / `gRPC` / `XHTTP` / `QUIC` / `mKCP` carrier completes.
 #[allow(
@@ -38,11 +56,11 @@ pub(super) async fn serve_shadowsocks_wire_io<IO, D, O>(
     io: IO,
     is_bare_tcp: bool,
     rst_arm_slot: Option<&mut Option<()>>,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     local_addr: SocketAddr,
     deadline: Instant,
     prepared: &PreparedShadowsocksInbound,
-    services: &SniRouterServices,
+    services: &InboundServices,
     dispatcher: &D,
     admitted_at: Instant,
     cancellation: &CancellationToken,
@@ -93,18 +111,18 @@ async fn serve_shadowsocks_wire_dyn(
     is_bare_tcp: bool,
     bare_tcp_rst: Option<Arc<std::sync::atomic::AtomicBool>>,
     mut rst_arm_slot: Option<&mut Option<()>>,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     local_addr: SocketAddr,
     deadline: Instant,
     prepared: &PreparedShadowsocksInbound,
-    services: &SniRouterServices,
+    services: &InboundServices,
     dispatcher: &dyn NativeTcpDispatcher<Session = RawUploadReady>,
     admitted_at: Instant,
     cancellation: &CancellationToken,
     observer: &dyn AsyncSocksSessionObserver,
     streams: &StreamBudget,
     report: &mut AsyncRawSocksSessionReport,
-    handshake_guard: Option<crate::sni_router::DynHandshakeDropGuard<'_>>,
+    handshake_guard: Option<crate::inbound::DynHandshakeDropGuard<'_>>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     let verified_peer = endpoint.verified_client();
     let method = prepared.runtime.method();
@@ -256,7 +274,8 @@ async fn serve_shadowsocks_wire_dyn(
                 request_salt,
                 Some(Arc::clone(&prepared.identity)),
                 weneed_routing_core::InboundPrincipal::authenticated(
-                    weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                    weneed_routing_core::OwnedInboundUser::Account {
+                        protocol: weneed_routing_core::AccountProtocol::Shadowsocks,
                         account_id: auth_user.account_id.clone(),
                         name: destination_name,
                     },
@@ -346,12 +365,12 @@ async fn serve_shadowsocks_wire_dyn(
                 Err(handshake_read_err(io::ErrorKind::PermissionDenied))
             } else if let Some(is_v2) = is_sing_uot_domain(&target.destination) {
                 if prepared.plan.udp_relay() {
-                    #[cfg(not(feature = "tun-tcp"))]
+                    #[cfg(not(feature = "udp-relay"))]
                     {
                         let _ = is_v2;
                         Err(handshake_read_err(io::ErrorKind::Unsupported))
                     }
-                    #[cfg(feature = "tun-tcp")]
+                    #[cfg(feature = "udp-relay")]
                     {
                         let _active_conn = services.stats.open_connection_with_cancel(
                             NewConnectionMetadata {
@@ -477,7 +496,8 @@ async fn serve_shadowsocks_wire_dyn(
                     Vec::new(),
                     Some(Arc::clone(&prepared.identity)),
                     weneed_routing_core::InboundPrincipal::authenticated(
-                        weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                        weneed_routing_core::OwnedInboundUser::Account {
+                            protocol: weneed_routing_core::AccountProtocol::Shadowsocks,
                             account_id: auth_user.account_id.clone(),
                             name: auth_user.name.clone(),
                         },
@@ -550,9 +570,9 @@ pub(super) fn spawn_ss_revocation_watcher(
 
 pub(super) fn build_shadowsocks_mux_ctx(
     prepared: &PreparedShadowsocksInbound,
-    services: &SniRouterServices,
+    services: &InboundServices,
     auth_user: &ShadowsocksAuthenticatedAccount,
-    endpoint: crate::proxy_protocol::InboundEndpointContext,
+    endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     local_addr: SocketAddr,
     streams: &StreamBudget,
 ) -> InboundMuxDispatchContext {
@@ -569,7 +589,8 @@ pub(super) fn build_shadowsocks_mux_ctx(
         is_trojan: false,
         account_id: Some(auth_user.account_id.clone()),
         principal: weneed_routing_core::InboundPrincipal::authenticated(
-            weneed_routing_core::OwnedInboundUser::Shadowsocks {
+            weneed_routing_core::OwnedInboundUser::Account {
+                protocol: weneed_routing_core::AccountProtocol::Shadowsocks,
                 account_id: auth_user.account_id.clone(),
                 name: auth_user.name.clone(),
             },
@@ -578,7 +599,7 @@ pub(super) fn build_shadowsocks_mux_ctx(
         account_user_id: ss_mux_user_id(&auth_user.account_id),
         dispatcher: Arc::clone(&services.tcp_dispatcher),
         registry: Arc::clone(&services.registry),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         udp_dispatcher: services.udp_dispatcher.clone(),
         stats: Arc::clone(&services.stats),
         outbound_tags: Arc::clone(&services.outbound_tags),
@@ -608,7 +629,7 @@ pub(super) async fn serve_ss_raw_forward(
     local_addr: SocketAddr,
     deadline: Instant,
     prepared: &PreparedShadowsocksInbound,
-    services: &SniRouterServices,
+    services: &InboundServices,
     dispatcher: &dyn NativeTcpDispatcher<Session = RawUploadReady>,
     admitted_at: Instant,
     session_cancel: &CancellationToken,
@@ -745,7 +766,7 @@ pub(super) async fn serve_ss_raw_forward(
                     .or_else(|| {
                         active_conn
                             .as_ref()
-                            .map(crate::stats_runtime::ActiveConnectionGuard::live_counters)
+                            .map(crate::stats_hooks::ActiveConnectionGuard::live_counters)
                     }),
             )
         });

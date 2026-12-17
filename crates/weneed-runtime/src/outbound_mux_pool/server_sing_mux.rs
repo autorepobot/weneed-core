@@ -1,31 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "tun-tcp")]
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite};
-#[cfg(feature = "tun-tcp")]
-use tokio::sync::{Mutex, mpsc};
-#[cfg(feature = "tun-tcp")]
-use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use weneed_config_adapter::{NativeAccountControl, NativeMultiplexProtocol};
-#[cfg(feature = "tun-tcp")]
-use weneed_protocols::hooks::XudpMigrationTableHandle;
 use weneed_protocols::hooks::{
-    InboundMuxDispatchContext, MuxRegistryGuard, NonSpinningMuxIo, NullMuxObserver,
+    InboundMuxDispatchContext, NonSpinningMuxIo, NullMuxObserver,
 };
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::Destination as RouteDest;
 use weneed_vless_wire::{Address, Destination};
 
 use crate::AdmittedPolicySession;
 use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeUploadReady};
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::sing_mux::{STREAM_FLAG_ADDR, SingMuxUdpStream};
 use crate::sing_mux::{
     InboundMuxStream, STREAM_FLAG_UDP, SingMuxProtocol, SingMuxServerSession,
@@ -34,12 +26,12 @@ use crate::sing_mux::{
 use crate::socks_async_session::AsyncSocksSessionError;
 use crate::socks_handshake::{PendingSocksConnect, SocksConnectHost, SocksReplyVersion};
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::{TunUdpDispatcher, TunUdpError};
+#[cfg(feature = "udp-relay")]
+use weneed_protocols::udp_hooks::{UdpDispatcher, UdpDispatchError};
 use crate::vless_reverse::{MuxAddr, MuxTarget};
 
-#[cfg(feature = "tun-tcp")]
-use super::{MuxWireMsg, route_dest_to_vless, vless_dest_to_route_udp};
+#[cfg(feature = "udp-relay")]
+use super::{route_dest_to_vless, vless_dest_to_route_udp};
 use super::vless_addr_to_connect_host;
 
 pub(super) const fn map_sing_mux_proto(protocol: NativeMultiplexProtocol) -> Option<SingMuxProtocol> {
@@ -54,54 +46,6 @@ pub(super) const fn map_sing_mux_proto(protocol: NativeMultiplexProtocol) -> Opt
 // ============================================================================
 // Inbound Multiplex Server Dispatch (`sing-mux` and forward `Command::Mux`)
 // ============================================================================
-
-#[cfg(feature = "tun-tcp")]
-pub(super) fn xudp_table(handle: &Arc<dyn XudpMigrationTableHandle>) -> &XudpMigrationTable {
-    static FALLBACK: std::sync::OnceLock<XudpMigrationTable> = std::sync::OnceLock::new();
-    handle
-        .as_any()
-        .downcast_ref::<XudpMigrationTable>()
-        .unwrap_or_else(|| FALLBACK.get_or_init(XudpMigrationTable::default))
-}
-
-#[cfg(feature = "tun-tcp")]
-type XudpSessionKey = (Box<str>, [u8; 16], [u8; 8]);
-#[cfg(feature = "tun-tcp")]
-type XudpSessionMap = HashMap<XudpSessionKey, Arc<XudpSharedUdpSession>>;
-
-#[derive(Default)]
-pub(crate) struct XudpMigrationTable {
-    #[cfg(feature = "tun-tcp")]
-    pub(super) sessions: Mutex<XudpSessionMap>,
-    pub(super) shutdown: CancellationToken,
-}
-
-impl XudpMigrationTable {
-    pub(crate) async fn shutdown(&self) {
-        self.shutdown.cancel();
-        #[cfg(feature = "tun-tcp")]
-        let active: Vec<Arc<XudpSharedUdpSession>> = {
-            let mut guard = self.sessions.lock().await;
-            guard.drain().map(|(_, s)| s).collect()
-        };
-        #[cfg(feature = "tun-tcp")]
-        for session in active {
-            session.cancel.cancel();
-            if let Some(task) = session.task.lock().await.take() {
-                let _ = task.await;
-            }
-        }
-    }
-}
-
-#[cfg(feature = "tun-tcp")]
-pub(super) struct XudpSharedUdpSession {
-    pub(super) send_tx: mpsc::Sender<(RouteDest, Vec<u8>)>,
-    pub(super) downlink: Arc<Mutex<(u64, u16, mpsc::Sender<MuxWireMsg>)>>,
-    pub(super) cancel: CancellationToken,
-    pub(super) policy_watch: Option<weneed_protocols::connection_policy::AdmittedPolicyWatch>,
-    pub(super) task: Mutex<Option<JoinHandle<()>>>,
-}
 
 pub(super) fn is_forbidden_nested_mux_domain(domain: &str) -> bool {
     let trimmed = domain.trim_end_matches('.');
@@ -139,14 +83,14 @@ pub(super) trait InboundMuxDispatchContextExt {
     fn tcp_pending_connect(&self, host: SocksConnectHost, port: u16) -> PendingSocksConnect;
     fn take_brutal_tcp(&self) -> Option<crate::sing_mux::BrutalTcpHandle>;
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     async fn open_udp_destination(
         &self,
-        udp_dispatcher: &Arc<dyn TunUdpDispatcher>,
+        udp_dispatcher: &Arc<dyn UdpDispatcher>,
         route_dst: RouteDest,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<crate::tun_udp_outbound::TunUdpOpen, TunUdpError>;
+    ) -> Result<weneed_protocols::udp_hooks::UdpOpen, UdpDispatchError>;
     fn admit_substream_opt(
         &self,
         substream_cancel: CancellationToken,
@@ -190,14 +134,14 @@ impl InboundMuxDispatchContextExt for InboundMuxDispatchContext {
             .and_then(crate::proxy_protocol::InboundEndpointContext::take_brutal_tcp)
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     async fn open_udp_destination(
         &self,
-        udp_dispatcher: &Arc<dyn TunUdpDispatcher>,
+        udp_dispatcher: &Arc<dyn UdpDispatcher>,
         route_dst: RouteDest,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<crate::tun_udp_outbound::TunUdpOpen, TunUdpError> {
+    ) -> Result<weneed_protocols::udp_hooks::UdpOpen, UdpDispatchError> {
         udp_dispatcher
             .open_destination(
                 weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
@@ -378,7 +322,7 @@ pub(super) async fn handle_brutal_exchange_substream(
 }
 
 struct SingMuxSniffSource<'a, S> {
-    stream: &'a mut weneed_xhttp::sing_mux::SingMuxServerStream<S>,
+    stream: &'a mut weneed_stream_transport::sing_mux::SingMuxServerStream<S>,
     replied: &'a mut bool,
     prefix: Vec<u8>,
     last_sniff_protocol: Option<weneed_routing_core::SniffProtocol>,
@@ -553,7 +497,7 @@ async fn handle_sing_mux_tcp_substream(
         }
     }
 
-    let reg_guard = MuxRegistryGuard::register(&ctx.registry);
+    let reg_guard = ctx.registry.register();
     let mut sniff_source = SingMuxSniffSource {
         stream: &mut sub.stream,
         replied: &mut replied,
@@ -564,7 +508,7 @@ async fn handle_sing_mux_tcp_substream(
         .dispatcher
         .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
             pending: &pending,
-            session_id: Some(reg_guard.id),
+            session_id: Some(reg_guard.id()),
             deadline,
             cancel: &cancellation,
             scope: None,
@@ -620,11 +564,11 @@ async fn handle_sing_mux_tcp_substream(
     .await;
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 async fn handle_sing_mux_udp_packet_addr(
     mut sub: InboundMuxStream,
     ctx: &InboundMuxDispatchContext,
-    udp_dispatcher: &Arc<dyn TunUdpDispatcher>,
+    udp_dispatcher: &Arc<dyn UdpDispatcher>,
     fixed_vless: Destination,
     udp_session_permit: Option<crate::connection_budget::InboundUdpSessionPermit>,
     admitted_policy: Option<AdmittedPolicySession>,
@@ -726,7 +670,7 @@ async fn handle_sing_mux_udp_packet_addr(
     pool.close().await;
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_lines,
     reason = "connected sing-mux UDP substream handles policy watch, DNS hijack, rateLimit, and idle timeout in one loop"
@@ -734,7 +678,7 @@ async fn handle_sing_mux_udp_packet_addr(
 async fn handle_sing_mux_udp_connected(
     mut sub: InboundMuxStream,
     ctx: &InboundMuxDispatchContext,
-    udp_dispatcher: &Arc<dyn TunUdpDispatcher>,
+    udp_dispatcher: &Arc<dyn UdpDispatcher>,
     fixed_vless: Destination,
     udp_session_permit: Option<crate::connection_budget::InboundUdpSessionPermit>,
     admitted_policy: Option<AdmittedPolicySession>,
@@ -775,7 +719,7 @@ async fn handle_sing_mux_udp_connected(
     };
     let open = match open {
         Ok(open) => open,
-        Err(crate::tun_udp_outbound::TunUdpError::Dispatch(
+        Err(weneed_protocols::udp_hooks::UdpDispatchError::Dispatch(
             crate::TcpDispatchError::DnsIntercept,
         )) if udp_dispatcher.dns_hijack().is_some() => {
             let source_rewritten = ctx
@@ -786,7 +730,7 @@ async fn handle_sing_mux_udp_connected(
                 .endpoint_context
                 .as_ref()
                 .and_then(crate::proxy_protocol::InboundEndpointContext::netns_capture_domain);
-            let Ok(open) = weneed_protocols::udp_hooks::TunUdpConnection::open_dns_hijack(
+            let Ok(open) = weneed_protocols::udp_hooks::UdpConnection::open_dns_hijack(
                 udp_dispatcher.dns_hijack(),
                 weneed_protocols::udp_hooks::UdpDnsHijackRequest {
                     identity: Arc::clone(&ctx.identity),
@@ -879,7 +823,7 @@ async fn handle_sing_mux_udp_connected(
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 async fn handle_sing_mux_udp_substream(
     sub: InboundMuxStream,
     ctx: InboundMuxDispatchContext,
@@ -972,12 +916,12 @@ pub(super) async fn handle_sing_mux_substream(
         return;
     }
 
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     {
         let _ = sub.stream.send_error_and_close("UDP relay disabled").await;
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     {
         Box::pin(handle_sing_mux_udp_substream(
             sub,

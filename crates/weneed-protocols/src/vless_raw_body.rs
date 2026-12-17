@@ -22,7 +22,7 @@ use weneed_vless_encryption::{
     CLIENT_ONE_RTT_SERVER_PREFIX_LEN, ClientHandshakeStart, EstablishedCrypto, HandshakeFlight,
 };
 
-use crate::vless_encryption_handshake::{ClientEncryptionRuntime, EncryptionRuntimeError};
+use weneed_stream_transport::vless_encryption_handshake::{ClientEncryptionRuntime, EncryptionRuntimeError};
 use crate::vless_raw_io::{OwnedRawIo, observed};
 use crate::vless_raw_state::{
     RawCounters, RawSessionFacts, VlessRawEncryptionHandshake, VlessRawFailure,

@@ -17,6 +17,7 @@ use crate::json::JsonObject;
 pub struct ApiReloadRequest {
     pub expected_config_gen: Option<u64>,
     pub discard_runtime_mutations: bool,
+    pub allow_interruption: bool,
     pub inline_config_json: Option<String>,
 }
 
@@ -195,6 +196,11 @@ pub fn parse_api_reload_request(body: &[u8]) -> Result<ApiReloadRequest, String>
         Some(Value::Bool(b)) => b,
         Some(_) => return Err("discardRuntimeMutations must be a boolean".to_owned()),
     };
+    let allow_interruption = match obj.take_exact("allowInterruption") {
+        None => false,
+        Some(Value::Bool(b)) => b,
+        Some(_) => return Err("allowInterruption must be a boolean".to_owned()),
+    };
     let inline_config_json = match obj.take_exact("config") {
         None | Some(Value::Null) => None,
         Some(val @ Value::Object(_)) => {
@@ -208,6 +214,7 @@ pub fn parse_api_reload_request(body: &[u8]) -> Result<ApiReloadRequest, String>
     Ok(ApiReloadRequest {
         expected_config_gen,
         discard_runtime_mutations,
+        allow_interruption,
         inline_config_json,
     })
 }

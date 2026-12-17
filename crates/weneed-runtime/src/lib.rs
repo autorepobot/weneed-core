@@ -72,8 +72,8 @@ mod tun_core_tests;
 pub(crate) use weneed_dns::tun_dns;
 #[cfg(feature = "tun-tcp")]
 pub(crate) use weneed_tun_platform::tun_udp;
-#[cfg(feature = "tun-tcp")]
-mod tun_udp_outbound;
+#[cfg(feature = "udp-relay")]
+mod udp_outbound;
 #[cfg(all(test, feature = "tun-tcp"))]
 #[path = "unit_tests/tun_udp_tests.rs"]
 mod tun_udp_tests;
@@ -111,8 +111,12 @@ pub(crate) mod config_driven_dns {
         prepare_dns_plan_with_remote, prepare_dns_plan_with_remote_and_quic,
     };
 }
+mod file_change;
 mod rule_set_fetcher;
 mod rule_set_manager;
+#[cfg(test)]
+#[path = "unit_tests/mmdb_fixture.rs"]
+mod mmdb_fixture;
 #[cfg(test)]
 #[path = "unit_tests/rule_set_runtime_tests.rs"]
 mod rule_set_runtime_tests;
@@ -129,9 +133,10 @@ pub mod api_runtime {
     mod tests;
 }
 pub use weneed_protocols::inbound_accounts;
-pub use weneed_xhttp::proxy_protocol;
+pub use weneed_stream_transport::proxy_protocol;
 pub use weneed_platform_net::system_proxy;
 mod core_host;
+mod host_workers;
 pub use config_driven_dns::dhcp::set_process_dhcp_test_override;
 pub use config_driven_dns::mdns::set_process_mdns_test_endpoint;
 pub use platform_network::LocalDnsTestOverrides;
@@ -139,7 +144,7 @@ pub use system_proxy::set_process_default_registry_key;
 pub use weneed_platform_net::event_bus;
 pub(crate) use weneed_protocols::grpc_policy;
 pub use weneed_platform_net::log_runtime;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(crate) use weneed_platform_net::anti_dpi;
 pub(crate) mod happy_eyeballs;
 pub(crate) use weneed_platform_net::listener_socket;
@@ -158,10 +163,10 @@ pub use process_info::{
 pub use weneed_routing_core::HostNetworkType;
 pub mod route_mode;
 pub(crate) mod dial_detour;
-#[cfg_attr(all(test, feature = "tun-tcp"), path = "unit_tests")]
+#[cfg_attr(all(test, feature = "udp-relay"), path = "unit_tests")]
 pub(crate) mod wireguard {
     pub use weneed_protocols::wireguard::*;
-    #[cfg(all(test, feature = "tun-tcp"))]
+    #[cfg(all(test, feature = "udp-relay"))]
     #[path = "wireguard_integration_tests.rs"]
     mod integration_tests;
 }
@@ -188,8 +193,8 @@ pub(crate) use weneed_protocols::mkcp;
 pub use mkcp::{MkcpClientSnapshot, MkcpDriverFailure};
 #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
 pub(crate) use weneed_protocols::vless_quic;
-#[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-pub use vless_quic::QuicTransportSnapshot;
+#[cfg(feature = "quic")]
+pub use weneed_quic_transport::QuicTransportSnapshot;
 #[cfg(feature = "transport-grpc")]
 pub use grpc_client::GrpcClientSnapshot;
 #[cfg(feature = "transport-grpc")]
@@ -197,8 +202,8 @@ pub use grpc_transport::GrpcDeadlineHandle;
 #[cfg(feature = "transport-grpc")]
 pub(crate) use weneed_protocols::grpc_server;
 #[cfg(all(test, feature = "transport-grpc"))]
-pub(crate) use weneed_xhttp::grpc_wire;
-pub(crate) use weneed_xhttp::sing_mux;
+pub(crate) use weneed_stream_transport::grpc_wire;
+pub(crate) use weneed_stream_transport::sing_mux;
 #[cfg(feature = "transport-grpc")]
 pub use grpc_server::GrpcServerRunReport;
 mod core_host_raw_native;
@@ -216,13 +221,12 @@ pub(crate) use weneed_protocols::inbound_detour;
     target_os = "freebsd",
     target_os = "macos"
 ))]
-pub(crate) use weneed_tun_platform::transparent_inbound;
+pub(crate) use weneed_protocols::transparent_inbound;
 mod outbound_mux_pool;
 mod protocol_availability;
 mod proxy_outbound;
 mod raw_native;
 mod routing_resolution;
-pub(crate) use weneed_protocols::sni_router;
 #[cfg(all(test, feature = "transport-ws"))]
 #[path = "unit_tests/ws_core_tests.rs"]
 mod ws_core_tests;
@@ -235,6 +239,7 @@ pub use core_host_raw_native::statistics::{CoreSessionTotals, SessionCounts};
 pub use core_host_raw_native::statistics::{WsRetirementGroup, WsRetirementTotals};
 pub use core_host_raw_native::{
     CoreNativeRawSocksReport, CoreNativeRawSocksSessionRecord, CoreNativeRawSocksSnapshot,
+    ListenerTaskReport,
 };
 #[cfg(feature = "transport-ws")]
 pub use ws_transport::{
@@ -246,14 +251,13 @@ pub use ws_transport::{
 pub(crate) use weneed_protocols::inbound_reality;
 pub(crate) use weneed_protocols::vless_inbound_transports;
 pub(crate) use weneed_protocols::vmess_inbound;
-pub(crate) use weneed_protocols::vmess_inbound_transports;
-#[cfg(all(feature = "transport-anytls", any(feature = "tun-tcp", test)))]
+#[cfg(feature = "transport-anytls")]
 pub(crate) use weneed_protocols::anytls_client;
 #[cfg(feature = "transport-anytls")]
 pub(crate) use weneed_protocols::anytls_inbound;
 #[cfg(feature = "transport-anytls")]
 pub(crate) use weneed_protocols::anytls_native;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(crate) use weneed_protocols::anytls_uot;
 pub use weneed_protocols::anytls_accounts;
 #[cfg_attr(all(test, feature = "transport-hysteria2"), path = "unit_tests")]
@@ -275,17 +279,17 @@ pub mod tuic {
 pub use weneed_protocols::vmess_accounts;
 pub use weneed_protocols::shadowsocks_accounts;
 pub(crate) use weneed_protocols::shadowsocks_inbound;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(crate) use weneed_protocols::shadowsocks_outbound;
-#[cfg(all(test, feature = "tun-tcp"))]
+#[cfg(all(test, feature = "udp-relay"))]
 pub(crate) use weneed_protocols::shadowsocks_stream;
 pub(crate) use weneed_protocols::trojan_inbound;
 pub use weneed_protocols::trojan_protocol;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 pub(crate) use weneed_protocols::trojan_udp;
-#[cfg(test)]
+#[cfg(all(test, feature = "transport-grpc"))]
 pub(crate) use weneed_protocols::vless_raw_body;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "transport-ws", feature = "transport-grpc")))]
 pub(crate) use weneed_protocols::vless_raw_codec;
 #[cfg(test)]
 #[path = "unit_tests/vless_raw_core_tests.rs"]
@@ -312,7 +316,7 @@ pub use vless_raw_state::{
     VlessRawBodyMode, VlessRawEncryptionHandshake, VlessRawFailure, VlessRawFailureKind,
     VlessRawIoSnapshot, VlessRawPhase, VlessRawSecurity,
 };
-pub(crate) use weneed_xhttp::native_frontend_owner;
+pub(crate) use weneed_stream_transport::native_frontend_owner;
 pub(crate) use weneed_protocols::native_socks_frontend;
 #[cfg(test)]
 #[path = "."]
@@ -342,9 +346,9 @@ mod vless_reports;
 ))]
 #[path = "unit_tests/unscoped_server_dialer.rs"]
 mod unscoped_server_dialer;
-pub(crate) use weneed_xhttp::deadline;
+pub(crate) use weneed_stream_transport::deadline;
 pub(crate) use weneed_protocols::encryption_server_async_buffer;
-pub(crate) use weneed_xhttp::error;
+pub(crate) use weneed_stream_transport::error;
 pub(crate) use weneed_protocols::plain_vless_server;
 pub(crate) use weneed_protocols::plain_vless_tcp;
 #[cfg(all(
@@ -386,7 +390,8 @@ pub(crate) mod raw_tls_config {
 pub use weneed_tls_certs::ktls_fallback_warning_count;
 mod core_reload;
 pub use core_reload::{
-    CoreReloadError, CoreReloadHost, CoreReloadOptions, CoreReloadSnapshot, CoreRetirementFailure,
+    CoreReloadBlock, CoreReloadError, CoreReloadHost, CoreReloadOptions,
+    CoreReloadRecovery, CoreReloadSnapshot, CoreRetirementFailure,
 };
 pub(crate) use weneed_tls_certs::live_reload;
 pub(crate) use weneed_tls_certs::ech_client;
@@ -395,7 +400,7 @@ pub(crate) use weneed_protocols::reality_server_async_buffer;
 pub(crate) use weneed_protocols::reality_server_async_cpu;
 pub(crate) use weneed_protocols::reality_server_async_observe;
 pub use weneed_tls_certs::RawTlsConfigError;
-#[cfg(test)]
+#[cfg(all(test, feature = "transport-ws"))]
 pub(crate) use weneed_protocols::raw_tls_async;
 pub(crate) use weneed_protocols::tls_vless_server;
 pub use tls_vless_server::{
@@ -419,10 +424,10 @@ pub use network_monitor::{
     NetworkMonitorObserver, NetworkMonitorStatus,
 };
 pub use weneed_transport_core::diag_observe as h2_diag_observe;
-pub(crate) use weneed_xhttp::reality_async;
-pub(crate) use weneed_xhttp::reality_client;
-pub(crate) use weneed_xhttp::reality_server;
-pub(crate) use weneed_xhttp::server_service;
+pub(crate) use weneed_stream_transport::reality_async;
+pub(crate) use weneed_stream_transport::reality_client;
+pub(crate) use weneed_stream_transport::reality_server;
+pub(crate) use weneed_stream_transport::server_service;
 pub(crate) use weneed_protocols::socks_handshake;
 pub(crate) use weneed_protocols::{socks_listener, socks_session};
 #[cfg(all(
@@ -455,19 +460,14 @@ pub(crate) use weneed_protocols::server_resolution;
 pub use server_resolution::{LegacyResolutionSnapshot, legacy_resolution_snapshot};
 mod tcp_dispatcher;
 mod tcp_outbound;
-pub(crate) use weneed_xhttp::vision_direct;
-pub(crate) use weneed_xhttp::vision_stream;
-pub(crate) use weneed_xhttp::vless;
-#[cfg(test)]
-pub(crate) use weneed_xhttp::vless_encryption_handshake;
-#[cfg(test)]
+pub(crate) use weneed_stream_transport::vision_direct;
+pub(crate) use weneed_stream_transport::vision_stream;
+pub(crate) use weneed_stream_transport::vless;
+#[cfg(all(test, any(feature = "transport-ws", feature = "transport-grpc")))]
+pub(crate) use weneed_stream_transport::vless_encryption_handshake;
+#[cfg(all(test, any(feature = "transport-ws", feature = "transport-grpc")))]
 pub(crate) use weneed_protocols::vless_encryption_server_async;
-pub(crate) use weneed_xhttp::vless_encryption_stream;
-pub(crate) use weneed_xhttp::xhttp_application_request;
-pub(crate) use weneed_xhttp::xhttp_h1_application_router;
-pub(crate) use weneed_xhttp::xhttp_h2_packet_backpressure;
-pub use xhttp_h2_packet_backpressure::{H2PacketBackpressureSnapshot, H2PacketRequestEnd};
-
+pub(crate) use weneed_stream_transport::vless_encryption_stream;
 pub(crate) use weneed_api::stats_runtime;
 pub use stats_runtime::{
     ActiveConnectionCounters, ActiveConnectionGuard, ActiveConnectionSnapshot,
@@ -476,38 +476,19 @@ pub use stats_runtime::{
     format_vless_account_id,
 };
 
-#[cfg(feature = "experimental-h1-async")]
-pub(crate) use weneed_xhttp::xhttp_h1_close_observation;
-pub(crate) use weneed_xhttp::xhttp_h1_codec;
 #[cfg(feature = "transport-xhttp")]
 pub(crate) use weneed_protocols::xhttp_h1_outbound;
 #[cfg(feature = "transport-xhttp")]
 pub(crate) use weneed_protocols::xhttp_h1_packet_outbound;
-pub(crate) use weneed_xhttp::xhttp_h1_server;
-pub(crate) use weneed_xhttp::xhttp_h2_application_router;
-pub(crate) use weneed_xhttp::xhttp_h2_connection;
-pub(crate) use weneed_xhttp::xhttp_h2_request_envelope;
 #[cfg(feature = "transport-xhttp-h3")]
 pub(crate) use weneed_protocols::xhttp_h3_outbound;
 #[cfg(feature = "transport-xhttp")]
 pub(crate) use weneed_protocols::xhttp_h2_outbound;
-#[cfg(feature = "experimental-h3")]
-pub(crate) use weneed_protocols::xhttp_h3_server;
 #[cfg(all(test, feature = "transport-xhttp-h3"))]
 #[path = "unit_tests/xhttp_mixed_listener_tests.rs"]
 mod xhttp_mixed_listener_tests;
-pub(crate) use weneed_xhttp::xhttp_packet_application;
-pub use xhttp_packet_application::PacketAdmissionRejection;
-pub(crate) use weneed_xhttp::xhttp_packet_materialize;
 #[cfg(feature = "transport-xhttp")]
 pub(crate) use weneed_protocols::xhttp_tcp_tasks;
-pub(crate) use weneed_xhttp::xhttp_packet_request;
-pub(crate) use weneed_xhttp::xhttp_packet_up_server;
-pub(crate) use weneed_xhttp::xhttp_session_registry;
-#[cfg(test)]
-pub(crate) use weneed_xhttp::xhttp_request_cancellation;
-pub(crate) use weneed_protocols::xhttp_vless_application;
-
 
 pub use config_driven_dns::{
     ConfigDrivenDnsCapabilityError, ConfiguredDnsResolver, ConfiguredNetworkOwnerFailure,
@@ -585,7 +566,7 @@ pub use socks_session::{
 pub(crate) use tcp_dispatcher::TcpDispatcher;
 pub use tcp_dispatcher::{TcpDispatchError, TcpDispatcherBuildError, TcpDispatcherReport};
 pub use vision_direct::VisionDirectIo;
-pub use weneed_xhttp::VisionRelayError;
+pub use weneed_stream_transport::VisionRelayError;
 pub use vision_stream::{
     SystemPaddingEntropy, SystemPaddingEntropyError, VisionClientReadHalf, VisionClientWriteHalf,
     VisionStream, vision_client_halves,
@@ -635,73 +616,20 @@ pub use weneed_vision_core::{
     VisionObservationEvent, VisionObservationRecord, VisionObservationSession,
     VisionObservationSnapshot,
 };
-pub use xhttp_application_request::XhttpApplicationRequestPlanError;
-pub use xhttp_h1_application_router::{
-    H1PacketBackpressureSnapshot, XhttpH1ApplicationRouterBuildError,
-    XhttpH1PacketApplicationRouter, XhttpH1PacketEndpointBuildError, XhttpH1PacketEndpointReport,
-    XhttpH1PacketServerEndpoint, XhttpH1VlessApplication,
-};
-#[cfg(feature = "experimental-h1-async")]
-pub use xhttp_h1_close_observation::H1CloseObservation;
-pub use xhttp_h1_codec::{
+#[cfg(any(
+    test,
+    feature = "transport-xhttp",
+    feature = "experimental-h1-async",
+    feature = "experimental-h3"
+))]
+pub use weneed_protocols::xhttp::*;
+pub use weneed_stream_transport::http1::{
     H1BodyFraming, H1ChunkDecoder, H1ChunkProgress, H1CodecError, H1CodecLimits,
     H1CodecLimitsError, H1EncodedRequest, H1HeadDecode, H1Header, H1RequestHead, H1RequestToEncode,
     H1ResponseHead, H1ResponseToEncode, H1StreamingResponseToEncode, H1Version,
     decode_h1_request_head, decode_h1_response_head, encode_h1_request, encode_h1_response,
     encode_h1_streaming_response_head,
 };
-pub use xhttp_h1_server::{
-    H1ServerConnectionEnd, H1ServerConnectionReport, H1ServerEndpoint, H1ServerEndpointBuildError,
-    H1ServerEndpointReport, H1ServerEndpointShutdownError, H1ServerHandler, H1ServerLifecycle,
-    H1ServerPolicy, H1ServerPolicyError, H1ServerRequest, H1ServerResponse, H1ServerSnapshot,
-    H1ServerTimeouts, H1ServerTimeoutsError, serve_h1_connection,
-};
-pub use xhttp_h2_application_router::{
-    XhttpH2ApplicationRoute, XhttpH2ApplicationRouter, XhttpH2ApplicationRouterBuildError,
-    XhttpH2ApplicationRouterError, XhttpH2HandledRequest, XhttpH2LegacyKind, XhttpH2LegacyRequest,
-    XhttpH2RequestOutcome,
-};
-pub use xhttp_h2_connection::{
-    XhttpH2ConnectionError, XhttpH2ConnectionPolicy, XhttpH2ConnectionPolicyError,
-    XhttpH2ConnectionReport, XhttpH2ConnectionService, XhttpH2ConnectionServiceBuildError,
-};
-pub use xhttp_h2_request_envelope::{XhttpH2RequestEnvelope, XhttpH2RequestEnvelopeBuildError};
-#[cfg(feature = "experimental-h3")]
-pub use weneed_xhttp::xhttp_h3_config::{
-    H3_KEEP_ALIVE_INTERVAL, H3_MAX_CONCURRENT_BIDI_STREAMS, H3_MAX_CONCURRENT_UNI_STREAMS,
-    H3_MAX_IDLE_TIMEOUT, H3_RESPONSE_BODY_DRAIN_CAP, H3ClientEndpointPlan,
-};
-#[cfg(feature = "experimental-h3")]
-pub use xhttp_h3_server::{
-    H3AdmissionObservation, H3ConnectionCloseObservation, H3LifecycleStage,
-    H3RequestFailureObservation, H3RequestFailureScope, H3RequestOperation,
-    H3ServerLifecycleSnapshot, XhttpH3ApplicationRouterBuildError, XhttpH3PacketApplicationRouter,
-    XhttpH3PacketEndpointBuildError, XhttpH3PacketEndpointObserver, XhttpH3PacketEndpointReport,
-    XhttpH3PacketEndpointShutdownError, XhttpH3PacketServerEndpoint,
-};
-#[cfg(feature = "transport-xhttp-h3")]
-pub use xhttp_h3_server::inbound::XhttpH3RequestCounts;
-pub use xhttp_packet_materialize::{PacketMaterializedHeader, PacketRequestParts};
-pub use xhttp_packet_request::{
-    PacketHeader, PacketHttpEndpoint, PacketHttpScheme, PacketMetadataMutation, PacketPaddingMutation,
-    PacketPayloadMutation, PacketRequestBuildError, PacketRequestMutation, PacketRequestRandom,
-    PacketRequestRandomError, PacketRequestTemplate, PacketUpSelection, ResolvedPacketFetchHeaders,
-};
-pub use xhttp_packet_up_server::{
-    PacketUpServerError, PacketUpServerInbox, PacketUpServerPolicy, PacketUpServerPolicyError,
-    PacketUpServerReader,
-};
-pub use xhttp_session_registry::{
-    XhttpH2ApplicationPolicy, XhttpH2ApplicationPolicyError, XhttpSessionRegistry,
-    XhttpSessionRegistryError, XhttpSessionRegistryPolicy,
-};
-pub use xhttp_vless_application::{
-    XhttpVlessApplicationError, XhttpVlessApplicationTermination, XhttpVlessDirection,
-    XhttpVlessDirectionError,
-};
-
-
-
 #[cfg(test)]
 #[path = "unit_tests/native_proxy_protocol_and_system_proxy_tests.rs"]
 mod native_proxy_protocol_and_system_proxy_tests;
@@ -736,6 +664,9 @@ mod trojan_native_tests;
 #[path = "unit_tests/vmess_aead_native_tests.rs"]
 mod vmess_aead_native_tests;
 
+#[cfg(all(test, feature = "udp-relay", feature = "transport-httpupgrade"))]
+#[path = "unit_tests/vless_stream_datagram_tests.rs"]
+mod vless_stream_datagram_tests;
 
 #[cfg(all(test, windows, feature = "tun-tcp", feature = "transport-anytls"))]
 #[path = "unit_tests/integrated_protocol_lifecycle_tests.rs"]

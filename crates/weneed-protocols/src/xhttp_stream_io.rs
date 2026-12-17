@@ -13,7 +13,7 @@ use std::task::{Context, Poll, ready};
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
-use crate::xhttp_h2_legacy::{
+use weneed_xhttp::xhttp_h2_legacy::{
     LegacyDownlinkWriter, LegacySessionControl, XhttpH2LegacyApplication,
     XhttpH2LegacyApplicationUpload,
 };

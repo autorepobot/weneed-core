@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::config::GeneralLimits;
 use crate::handler::{DirectDialSources, InboundSocketOptions, OutboundDialOptions};
 use crate::json::JsonObject;
+use crate::json::canonical::canonical_json_bytes;
 use crate::{ConfigError, ConfigWarning};
 
 use super::dial::{
@@ -18,7 +19,7 @@ use super::listen::take_default_inbound_options;
 use super::{
     NativeConnectionPolicyPlan, NativeLifecyclePlan, NativeLogPlan, NativeStatePlan,
     NativeTrustPlan, NativeTunUdpNatPlan, SCHEMA_VERSION, TunHostPlatform, api, connection_policy,
-    integer, invalid, lifecycle, log, ntp, optional_string, quic, required, rules, security, state,
+    integer, invalid, lifecycle, log, ntp, optional_string, quic, required, security, state,
     stats, system_proxy, take_object, trust, tun, version,
 };
 
@@ -37,7 +38,7 @@ pub(super) fn compute_resolver_digests(dns: Option<&JsonObject>) -> HashMap<Stri
         };
         out.extend_from_slice(tag.as_bytes());
         out.push(0);
-        rules::remote::canonical_json_bytes(value, out);
+        canonical_json_bytes(value, out);
         if let Some(settings) = value.get("settings").and_then(Value::as_object)
             && let Some(members) = settings.get("members").and_then(Value::as_array)
         {
@@ -140,7 +141,7 @@ pub(super) fn compute_outbound_digests(
             continue;
         };
         let mut buf = Vec::new();
-        rules::remote::canonical_json_bytes(entry, &mut buf);
+        canonical_json_bytes(entry, &mut buf);
         let dial = entry.get("dial").and_then(Value::as_object);
         let resolver_tag = dial
             .and_then(|d| d.get("domainResolver"))
@@ -299,6 +300,13 @@ pub(super) fn parse_general(
                     &mut limits,
                     "maxUdpDestinationsPerSession",
                 )?,
+                max_draining_generations: u8::try_from(take_limit(&mut limits, "maxDrainingGenerations")?)
+                    .ok()
+                    .filter(|&limit| limit <= 8)
+                    .ok_or_else(|| invalid(
+                        limits.field_path("maxDrainingGenerations"),
+                        "expected a limit between 0 and 8",
+                    ))?,
                 max_memory_bytes: take_u64_limit(&mut limits, "maxMemoryBytes")?,
                 quic: take_object(&mut limits, "quic")?
                     .map(quic::parse_general_quic_limits)

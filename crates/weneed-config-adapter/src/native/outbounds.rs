@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
+mod compiler;
+
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
@@ -11,16 +13,14 @@ use crate::handler::{DirectDialSources, OutboundDialOptions};
 use crate::json::JsonObject;
 use crate::{
     ConfigError, ConfigWarning, OutboundHandlerPlan, OutboundProtocolPlan, SocksUdpEncoding,
-    StreamNetwork, StreamPlan, StreamSecurityPlan,
+    StreamPlan, StreamSecurityPlan,
 };
 
-use super::dial::{OutboundDialExplicit, finalize_outbound_dial_for_node, parse_outbound_dial};
 use super::tun::TunHostPlatform;
 use super::{
-    NativeQuicGeneralPlan, anytls, certificates, connection_policy, dns, egress, group, hysteria2,
-    integer, invalid, missing, optional_name, optional_string, proxy_outbound, quic, rules,
-    shadowsocks, take_object, trojan, tuic, unique_tag, vless, vless_reverse, vmess, wireguard,
-    xhttp, xhttp_download,
+    NativeQuicGeneralPlan, certificates, connection_policy, dns, group, invalid, missing,
+    optional_name, optional_string, quic, rules, shadowsocks, unique_tag, vless, vless_reverse,
+    wireguard,
 };
 
 pub(super) struct OutboundSecurityCtx<'a, 'c> {
@@ -57,34 +57,12 @@ pub(super) struct OutboundCompileCtx<'a, 'c> {
     pub(super) warnings: &'a mut Vec<ConfigWarning>,
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "outbound compiler dispatches every outbound protocol and links certificates, rule sets, DNS, defaults, and policies"
-)]
 pub(super) fn parse_outbounds(
     values: Vec<Value>,
     tag_refs: &OutboundTagRefs<'_>,
     defaults: &OutboundCompileDefaults<'_>,
     ctx: &mut OutboundCompileCtx<'_, '_>,
 ) -> Result<Vec<OutboundHandlerPlan>, ConfigError> {
-    let OutboundTagRefs {
-        inbound_only_tags,
-        reverse_bound_outbound_tags,
-    } = *tag_refs;
-    let OutboundCompileDefaults {
-        limits,
-        general_quic,
-        default_dial,
-        default_fingerprint,
-        tun_platform,
-    } = *defaults;
-    let OutboundCompileCtx {
-        certificates,
-        rule_sets,
-        dns,
-        policy_refs,
-        warnings,
-    } = ctx;
     if values.is_empty() {
         return Err(invalid("$.outbound", "at least one outbound is required"));
     }
@@ -95,7 +73,7 @@ pub(super) fn parse_outbounds(
         .map(|(index, value)| {
             let mut outbound = JsonObject::from_value(value, format!("$.outbound[{index}]"))?;
             let tag = unique_tag(&mut outbound, &mut tags)?;
-            if inbound_only_tags.contains(&tag) {
+            if tag_refs.inbound_only_tags.contains(&tag) {
                 return Err(invalid(
                     outbound.field_path("tag"),
                     "duplicate tag across inbound and outbound",
@@ -120,7 +98,12 @@ pub(super) fn parse_outbounds(
                         &group_path,
                         outbound,
                     )?;
-                    return Ok(OutboundHandlerPlan::native_group(tag, group).with_name(name));
+                    return Ok(OutboundHandlerPlan::native(
+                        tag,
+                        OutboundProtocolPlan::Group(group),
+                        None,
+                    )
+                    .with_name(name));
                 }
                 (Some(kind), None) => kind,
             };
@@ -130,373 +113,21 @@ pub(super) fn parse_outbounds(
                     "ui is only supported on outbound groups",
                 ));
             }
-            let policy = policy_refs.link_optional(&mut outbound)?;
+            let policy = ctx.policy_refs.link_optional(&mut outbound)?;
             if kind == "vlessReverse" {
-                let rev = vless_reverse::parse_outbound(&mut outbound, warnings)?;
+                let rev = vless_reverse::parse_outbound(&mut outbound, ctx.warnings)?;
                 outbound.finish()?;
-                return Ok(OutboundHandlerPlan::native_vless_reverse(tag, rev)
-                    .with_name(name)
-                    .with_policy(policy));
-            }
-            let outbound_base_path = outbound.path().to_owned();
-            let is_unix_server = outbound
-                .get_exact("server")
-                .and_then(|v| v.get("unixPath"))
-                .is_some();
-            let (
-                dial_has_explicit_detour,
-                explicit_resolver,
-                dial_flags,
-                (mut resolver, sources, connect_timeout_secs, mut dial_options),
-            ) = if let Some(dial) = take_object(&mut outbound, "dial")? {
-                let has_explicit_detour = dial.get_exact("detour").is_some();
-                let (res, src, timeout, opts, flags, has_explicit_res) =
-                    parse_outbound_dial(dial, dns, default_dial, tun_platform, warnings)?;
-                (
-                    has_explicit_detour,
-                    has_explicit_res,
-                    flags,
-                    (res, src, timeout, opts),
-                )
-            } else {
-                (
-                    false,
-                    false,
-                    OutboundDialExplicit::default(),
-                    (default_dial.0, default_dial.1, None, default_dial.2.clone()),
-                )
-            };
-            if (dial_has_explicit_detour || is_unix_server) && !explicit_resolver {
-                resolver = None;
-            }
-            let dl_parent_options = if is_unix_server {
-                default_dial.2.clone()
-            } else {
-                dial_options.clone()
-            };
-            let dl_parent_pair = if is_unix_server {
-                (default_dial.0, default_dial.1)
-            } else {
-                (resolver, sources)
-            };
-            let dl_parent_explicit_resolver = !is_unix_server && explicit_resolver;
-            let mut handler = if kind == "vless" {
-                let is_reverse_bound = reverse_bound_outbound_tags.contains(&tag);
-                let (settings, stream) = vless::outbound(
-                    &mut outbound,
-                    certificates,
-                    limits,
-                    general_quic,
-                    xhttp_download::Dial {
-                        dns,
-                        parent: dl_parent_pair,
-                        parent_options: dl_parent_options.clone(),
-                        parent_explicit_resolver: dl_parent_explicit_resolver,
-                        default_fingerprint,
-                        tun_platform,
-                    },
-                    is_reverse_bound,
-                    warnings,
-                )?;
-                outbound.finish()?;
-                OutboundHandlerPlan::native_vless(
+                return Ok(OutboundHandlerPlan::native(
                     tag,
-                    settings.with_physical_dial(resolver, sources),
-                    stream,
-                )
-                .with_name(name)
-                .with_dial_options(dial_options)
-                .with_policy(policy)
-                .with_connect_timeout_secs(connect_timeout_secs)
-            } else if kind == "http" {
-                let mut sec_ctx = OutboundSecurityCtx {
-                    certificates,
-                    dns,
-                    limits,
-                    general_quic,
-                    domain_resolver: resolver,
-                    dial_sources: sources,
-                    default_fingerprint,
-                    has_detour: dl_parent_options.detour.is_some(),
-                    tun_platform,
-                    warnings,
-                };
-                let (plan, stream, _hs_timeout) =
-                    proxy_outbound::http_outbound(&mut outbound, &mut sec_ctx)?;
-                outbound.finish()?;
-                OutboundHandlerPlan::native_http(tag, plan, stream)
-                    .with_name(name)
-                    .with_dial_options(dial_options)
-                    .with_policy(policy)
-                    .with_connect_timeout_secs(connect_timeout_secs)
-            } else if kind == "socks" {
-                let mut sec_ctx = OutboundSecurityCtx {
-                    certificates,
-                    dns,
-                    limits,
-                    general_quic,
-                    domain_resolver: resolver,
-                    dial_sources: sources,
-                    default_fingerprint,
-                    has_detour: dl_parent_options.detour.is_some(),
-                    tun_platform,
-                    warnings,
-                };
-                let (plan, stream, _hs_timeout) =
-                    proxy_outbound::socks_outbound(&mut outbound, &mut sec_ctx)?;
-                outbound.finish()?;
-                OutboundHandlerPlan::native_socks(tag, plan, stream)
-                    .with_name(name)
-                    .with_dial_options(dial_options)
-                    .with_policy(policy)
-                    .with_connect_timeout_secs(connect_timeout_secs)
-            } else if kind == "anytls" {
-                let mut sec_ctx = OutboundSecurityCtx {
-                    certificates,
-                    dns,
-                    limits,
-                    general_quic,
-                    domain_resolver: resolver,
-                    dial_sources: sources,
-                    default_fingerprint,
-                    has_detour: dl_parent_options.detour.is_some(),
-                    tun_platform,
-                    warnings,
-                };
-                let (plan, stream, _hs_timeout) =
-                    anytls::parse_outbound(&mut outbound, &mut sec_ctx)?;
-                outbound.finish()?;
-                OutboundHandlerPlan::native_anytls(tag, plan, stream)
-                    .with_name(name)
-                    .with_dial_options(dial_options)
-                    .with_policy(policy)
-                    .with_connect_timeout_secs(connect_timeout_secs)
-            } else if kind == "hysteria2" {
-                let mut sec_ctx = OutboundSecurityCtx {
-                    certificates,
-                    dns,
-                    limits,
-                    general_quic,
-                    domain_resolver: resolver,
-                    dial_sources: sources,
-                    default_fingerprint,
-                    has_detour: dial_options.detour.is_some(),
-                    tun_platform,
-                    warnings,
-                };
-                let plan = hysteria2::parse_outbound(&mut outbound, &mut sec_ctx)?;
-                outbound.finish()?;
-                OutboundHandlerPlan::native_hysteria2(tag, plan)
-                    .with_name(name)
-                    .with_dial_options(dial_options)
-                    .with_policy(policy)
-                    .with_connect_timeout_secs(connect_timeout_secs)
-            } else if kind == "tuic" {
-                let mut sec_ctx = OutboundSecurityCtx {
-                    certificates,
-                    dns,
-                    limits,
-                    general_quic,
-                    domain_resolver: resolver,
-                    dial_sources: sources,
-                    default_fingerprint,
-                    has_detour: dial_options.detour.is_some(),
-                    tun_platform,
-                    warnings,
-                };
-                let plan = tuic::parse_outbound(&mut outbound, &mut sec_ctx)?;
-                outbound.finish()?;
-                OutboundHandlerPlan::native_tuic(tag, plan)
-                    .with_name(name)
-                    .with_dial_options(dial_options)
-                    .with_policy(policy)
-                    .with_connect_timeout_secs(connect_timeout_secs)
-            } else if kind == "trojan" {
-                let (plan, stream) = trojan::parse_outbound(
-                    &mut outbound,
-                    certificates,
-                    limits,
-                    general_quic,
-                    xhttp_download::Dial {
-                        dns,
-                        parent: dl_parent_pair,
-                        parent_options: dl_parent_options.clone(),
-                        parent_explicit_resolver: dl_parent_explicit_resolver,
-                        default_fingerprint,
-                        tun_platform,
-                    },
-                    tun_platform,
-                    warnings,
-                )?;
-                outbound.finish()?;
-                OutboundHandlerPlan::native_trojan(
-                    tag,
-                    plan.with_physical_dial(resolver, sources),
-                    Some(stream),
-                )
-                .with_name(name)
-                .with_dial_options(dial_options)
-                .with_policy(policy)
-                .with_connect_timeout_secs(connect_timeout_secs)
-            } else if kind == "vmess" {
-                let (settings, stream) = vmess::parse_outbound(
-                    &mut outbound,
-                    certificates,
-                    limits,
-                    general_quic,
-                    xhttp_download::Dial {
-                        dns,
-                        parent: dl_parent_pair,
-                        parent_options: dl_parent_options.clone(),
-                        parent_explicit_resolver: dl_parent_explicit_resolver,
-                        default_fingerprint,
-                        tun_platform,
-                    },
-                    tun_platform,
-                    warnings,
-                )?;
-                outbound.finish()?;
-                OutboundHandlerPlan::native_vmess(
-                    tag,
-                    settings.with_physical_dial(resolver, sources),
-                    stream,
-                )
-                .with_name(name)
-                .with_dial_options(dial_options)
-                .with_policy(policy)
-                .with_connect_timeout_secs(connect_timeout_secs)
-            } else if kind == "shadowsocks" {
-                let (plan, stream) = shadowsocks::parse_outbound(
-                    &mut outbound,
-                    certificates,
-                    limits,
-                    general_quic,
-                    xhttp_download::Dial {
-                        dns,
-                        parent: dl_parent_pair,
-                        parent_options: dl_parent_options,
-                        parent_explicit_resolver: dl_parent_explicit_resolver,
-                        default_fingerprint,
-                        tun_platform,
-                    },
-                    tun_platform,
-                    warnings,
-                )?;
-                outbound.finish()?;
-                OutboundHandlerPlan::native_shadowsocks(
-                    tag,
-                    plan.with_physical_dial(resolver, sources),
-                    Some(stream),
+                    OutboundProtocolPlan::VlessReverse(rev),
                     None,
                 )
                 .with_name(name)
-                .with_dial_options(dial_options)
-                .with_policy(policy)
-                .with_connect_timeout_secs(connect_timeout_secs)
-            } else if kind == "direct" {
-                if dial_has_explicit_detour {
-                    return Err(invalid(
-                        dial_options
-                            .detour_path
-                            .as_deref()
-                            .unwrap_or("$.outbound[].dial.detour"),
-                        "direct outbound cannot specify dial.detour",
-                    ));
-                }
-                dial_options.detour = None;
-                dial_options.detour_index = None;
-                dial_options.detour_path = None;
-                let (egress, proxy_protocol) =
-                    if let Some(mut settings) = take_object(&mut outbound, "settings")? {
-                        let pp_path = settings.field_path("proxyProtocol");
-                        let proxy_protocol = match settings.take_exact("proxyProtocol") {
-                            None => 0u8,
-                            Some(val) => {
-                                let n = integer(&pp_path, &val)?;
-                                if n > 2 {
-                                    return Err(invalid(&pp_path, "proxyProtocol must be 0, 1, or 2"));
-                                }
-                                u8::try_from(n)
-                                    .map_err(|_| invalid(&pp_path, "proxyProtocol must be 0, 1, or 2"))?
-                            }
-                        };
-                        let filter = take_object(&mut settings, "egressFilter")?
-                            .map(|object| egress::parse(object, &tag, rule_sets, warnings))
-                            .transpose()?;
-                        settings.finish()?;
-                        (filter, proxy_protocol)
-                    } else {
-                        (None, 0u8)
-                    };
-                outbound.finish()?;
-                OutboundHandlerPlan::direct_with_proxy_protocol(
-                    tag,
-                    resolver,
-                    sources,
-                    egress,
-                    proxy_protocol,
-                )
-                .with_name(name)
-                .with_dial_options(dial_options)
-                .with_policy(policy)
-                .with_connect_timeout_secs(connect_timeout_secs)
-            } else {
-                return Err(invalid(
-                    outbound.field_path("protocol"),
-                    "supported outbound protocols are direct, vless, vmess, vlessReverse, http, socks, anytls, hysteria2, trojan, and shadowsocks",
-                ));
-            };
-            finalize_outbound_dial_for_node(
-                &mut handler,
-                is_unix_server,
-                explicit_resolver,
-                dial_flags,
-                &outbound_base_path,
-                tun_platform,
-                warnings,
-            )?;
-            validate_outbound_hopping_ip_strategy(&handler, &outbound_base_path)?;
-            {
-                let has_detour = handler.dial_options().detour.is_some();
-                if let Some(stream) = handler.stream_mut() {
-                    let has_dl = stream.xhttp_download().is_some();
-                    if let Some(xhttp) = stream.xhttp_mut() {
-                        xhttp::enforce_single_socket_feasibility(
-                            xhttp,
-                            has_dl,
-                            has_detour,
-                            limits,
-                            warnings,
-                        )?;
-                    }
-                }
+                .with_policy(policy));
             }
-            if let Some(stream) = handler.stream() {
-                if let StreamSecurityPlan::Tls(tls) = stream.security()
-                    && tls.fingerprint() == Some(crate::BrowserFingerprint::Chrome133)
-                    && let Some(nq) = stream.xhttp().and_then(crate::XhttpPlan::native_quic)
-                    && let Some(message) =
-                        quic::chrome_parrot_overridden_warning_message(nq.chrome_parrot_override_mask)
-                {
-                    warnings.push(ConfigWarning {
-                        path: format!("{outbound_base_path}.transport.settings.quic"),
-                        message: message.into(),
-                    });
-                }
-                if let Some(dl) = stream.xhttp_download()
-                    && let StreamSecurityPlan::Tls(tls) = &dl.security
-                    && tls.fingerprint() == Some(crate::BrowserFingerprint::Chrome133)
-                    && let Some(nq) = dl.transport.native_quic()
-                    && let Some(message) =
-                        quic::chrome_parrot_overridden_warning_message(nq.chrome_parrot_override_mask)
-                {
-                    warnings.push(ConfigWarning {
-                        path: format!("{outbound_base_path}.transport.settings.download.quic"),
-                        message: message.into(),
-                    });
-                }
-            }
-            Ok(handler)
+            let reverse_bound = tag_refs.reverse_bound_outbound_tags.contains(&tag);
+            let node = compiler::compile(outbound, tag, &kind, reverse_bound, defaults, ctx)?;
+            Ok(node.with_name(name).with_policy(policy))
         })
         .collect()
 }
@@ -628,15 +259,6 @@ pub(super) fn validate_dial_detours_post_groups(
     dns: &dns::NativeDnsPlan,
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<(), ConfigError> {
-    let xhttp_is_pure_h3 = |xp: &crate::XhttpPlan| {
-        xp.native().is_some_and(|p| match p {
-            xhttp::NativeXhttpPlan::Outbound { version, .. } => {
-                version == xhttp::XhttpHttpVersion::H3
-            }
-            xhttp::NativeXhttpPlan::Negotiated { .. }
-            | xhttp::NativeXhttpPlan::Inbound { .. } => false,
-        })
-    };
     for resolver in dns.resolvers() {
         let Some(server) = resolver.server() else {
             continue;
@@ -679,7 +301,7 @@ pub(super) fn validate_dial_detours_post_groups(
                 .unwrap_or_else(|| {
                     format!("$.outbound[{idx}].transport.settings.download.dial.detour")
                 });
-            if xhttp_is_pure_h3(&dl.transport) {
+            if dl.transport.uses_http3_dial() {
                 if !group::outbound_supports_udp(dl_detour_idx, outbounds) {
                     return Err(invalid(
                         &dl_path,
@@ -704,17 +326,9 @@ pub(super) fn validate_dial_detours_post_groups(
             .detour_path
             .clone()
             .unwrap_or_else(|| format!("$.outbound[{idx}].dial.detour"));
-        let needs_udp = matches!(
-            ob.protocol(),
-            OutboundProtocolPlan::Hysteria2(_) | OutboundProtocolPlan::Tuic(_)
-        ) || matches!(
-            ob.protocol(),
-            OutboundProtocolPlan::Shadowsocks(ss)
-                if !ss.tcp_relay() && ss.udp_encoding() == shadowsocks::ShadowsocksUdpEncoding::Native
-        ) || ob.stream().is_some_and(|s| {
-            matches!(s.network(), StreamNetwork::Quic | StreamNetwork::Mkcp)
-                || s.xhttp().is_some_and(xhttp_is_pure_h3)
-        });
+        let needs_udp = ob.carrier_network() == weneed_routing_core::Network::Udp
+            || matches!(ob.protocol(), OutboundProtocolPlan::Shadowsocks(ss)
+                if !ss.tcp_relay() && ss.udp_encoding() == shadowsocks::ShadowsocksUdpEncoding::Native);
         if needs_udp {
             if !group::outbound_supports_udp(detour_idx, outbounds) {
                 return Err(invalid(
@@ -848,6 +462,9 @@ fn outbound_first_hop_is_encrypted(
     let Some(ob) = outbounds.get(idx) else {
         return false;
     };
+    let secure_transport = ob
+        .stream()
+        .is_some_and(|stream| !matches!(stream.security(), StreamSecurityPlan::None));
     match ob.protocol() {
         OutboundProtocolPlan::Group(group) => {
             let all_members_enc = group
@@ -865,36 +482,17 @@ fn outbound_first_hop_is_encrypted(
         | OutboundProtocolPlan::Wireguard(_)
         | OutboundProtocolPlan::VlessReverse(_) => true,
         OutboundProtocolPlan::Vless(vless) => {
-            !matches!(
+            secure_transport || !matches!(
                 vless.user().encryption(),
                 crate::VlessOutboundEncryptionPlan::None
-            ) || ob
-                .stream()
-                .is_some_and(|s| !matches!(s.security(), StreamSecurityPlan::None))
+            )
         }
-        OutboundProtocolPlan::Vmess(vmess) => {
-            !vmess.cipher().is_plaintext()
-                || ob
-                    .stream()
-                    .is_some_and(|s| !matches!(s.security(), StreamSecurityPlan::None))
-        }
-        OutboundProtocolPlan::Trojan(trojan) => {
-            trojan.shadowsocks().is_some()
-                || ob
-                    .stream()
-                    .is_some_and(|s| !matches!(s.security(), StreamSecurityPlan::None))
-        }
+        OutboundProtocolPlan::Vmess(vmess) => secure_transport || !vmess.cipher().is_plaintext(),
+        OutboundProtocolPlan::Trojan(trojan) => secure_transport || trojan.shadowsocks().is_some(),
         OutboundProtocolPlan::Shadowsocks(ss) => {
-            ss.method() != shadowsocks::ShadowsocksMethod::None
-                || ob
-                    .stream()
-                    .is_some_and(|s| !matches!(s.security(), StreamSecurityPlan::None))
+            secure_transport || ss.method() != shadowsocks::ShadowsocksMethod::None
         }
-        OutboundProtocolPlan::AnyTls(_)
-        | OutboundProtocolPlan::Http(_)
-        | OutboundProtocolPlan::Socks(_) => ob
-            .stream()
-            .is_some_and(|s| !matches!(s.security(), StreamSecurityPlan::None)),
+        _ => secure_transport,
     }
 }
 

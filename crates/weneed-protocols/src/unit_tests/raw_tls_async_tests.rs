@@ -307,6 +307,19 @@ fn read_once(stream: &mut RawTlsAsyncStream<ProbeIo>, cx: &mut Context<'_>) -> i
 }
 
 #[test]
+fn an_incomplete_handshake_cannot_supply_tls_channel_material() {
+    let (client_config, _) = configs(false);
+    let (stream, _, _) = adapter(client(client_config));
+    let mut bytes = [7; 32];
+    let error = stream
+        .inner_ref()
+        .export_keying_material(&mut bytes, b"EXPORTER-Weneed-test", b"")
+        .expect_err("handshake has not started");
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    assert!(bytes.iter().all(|byte| *byte == 0));
+}
+
+#[test]
 fn raw_tls_partial_write_and_real_pending_preserve_exact_plaintext() {
     let (client, mut server) = established();
     let (mut stream, state, facts) = adapter(client);
@@ -510,9 +523,9 @@ fn raw_tls_notify_eof_keeps_upload_but_transport_eof_and_truncation_fail() {
             assert_eq!(
                 snapshot.first_failure.unwrap().source,
                 if mode == 1 {
-                    crate::reality_async::TlsFailureSource::MissingCloseNotify
+                    weneed_stream_transport::reality_async::TlsFailureSource::MissingCloseNotify
                 } else {
-                    crate::reality_async::TlsFailureSource::TruncatedRecord
+                    weneed_stream_transport::reality_async::TlsFailureSource::TruncatedRecord
                 }
             );
             let failure = VlessRawFailure::tls(VlessRawPhase::Read, &error);

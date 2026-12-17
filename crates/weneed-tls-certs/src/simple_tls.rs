@@ -50,6 +50,11 @@ pub trait CertUrlTransport: Send + Sync {
         deadline: Instant,
         cancel: &'a CancellationToken,
     ) -> CertStreamFuture<'a>;
+
+    /// Retire any dial owners before dropping the certificate worker's runtime.
+    fn shutdown(&self, _deadline: Instant) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
 }
 
 /// Minimal async `rustls::ClientConnection` wrapper used when `CertHttpClient`

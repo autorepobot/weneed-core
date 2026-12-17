@@ -925,7 +925,7 @@ async fn server_main(
         None,
     ));
     let _ = ready_tx.send(Ok((local_address, router)));
-    let (report, result) = serve_endpoint(owner, shared, &tracked, local_address, &stop, None).await;
+    let (report, result) = serve_endpoint(owner, shared, &tracked, local_address, &stop, None, None).await;
     result.map(|()| report)
 }
 
@@ -936,6 +936,7 @@ pub async fn serve_endpoint(
     local_address: SocketAddr,
     stop_accept: &CancellationToken,
     protocol_shutdown_budget: Option<std::time::Duration>,
+    admission_stop: Option<&CancellationToken>,
 ) -> (XhttpH3PacketEndpointReport, Result<(), String>) {
     let observer = &shared.observer;
     // Drain buffered events before closing the transport.
@@ -945,11 +946,10 @@ pub async fn serve_endpoint(
     // 4. Join connection tasks after QUIC delivers the buffered stream data.
     // 5. Drain the endpoint, rebind and verify all five counters are zero.
     let mut connections = tokio::task::JoinSet::new();
-    let run = run_accept_loop(&owner, Arc::clone(&shared), &mut connections, stop_accept).await;
+    let run = run_accept_loop(
+        &owner, Arc::clone(&shared), &mut connections, stop_accept, admission_stop,
+    ).await;
     if let Some(budget) = protocol_shutdown_budget {
-        if run.is_err() {
-            stop_accept.cancel();
-        }
         observer.begin_protocol_shutdown(Instant::now() + budget);
     }
     shared.stop.cancel();
@@ -1106,10 +1106,11 @@ async fn run_accept_loop(
     shared: Arc<ServerShared>,
     connections: &mut tokio::task::JoinSet<Result<(), String>>,
     stop_accept: &CancellationToken,
+    admission_stop: Option<&CancellationToken>,
 ) -> Result<(), String> {
     let mut admission_id = 0;
     let (permits, after_socket) = shared.admission_pool();
-    loop {
+    'admission: loop {
         admission_id += 1;
         let accepted = {
             let admission =
@@ -1125,6 +1126,18 @@ async fn run_accept_loop(
                         );
                         return Ok(());
                     },
+                    () = async {
+                        match admission_stop {
+                            Some(stop) => stop.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        shared.observer.admission_cancelled(
+                            admission_id,
+                            owner.endpoint().stats().accepted_handshakes,
+                        );
+                        break 'admission;
+                    }
                     joined = connections.join_next(), if !connections.is_empty() => {
                         if let Some(result) = joined {
                             if result.is_err() {
@@ -1170,6 +1183,10 @@ async fn run_accept_loop(
             Err(error) => return Err(format!("server accept failed: {error}")),
         }
     }
+    // Turn off new QUIC parents; do not run GOAWAY/registry shutdown until the session stop.
+    owner.endpoint().set_server_config(None);
+    stop_accept.cancelled().await;
+    Ok(())
 }
 
 fn listener_admission_progress(
@@ -1411,7 +1428,7 @@ async fn run_pending_admission(
                         .map(|(budgets, listener_budget)| (core.local_addr, budgets, listener_budget))
                 })
             {
-                let eff_ip = crate::proxy_protocol::effective_udp_peer_ip(
+                let eff_ip = weneed_stream_transport::proxy_protocol::effective_udp_peer_ip(
                     local_addr,
                     connection.quic_handle().remote_address(),
                 );
@@ -1549,7 +1566,7 @@ struct H3ConnectionAdmission<'a> {
     work: &'a mut ConnectionWork,
     mtls_admission: Option<&'a weneed_tls_certs::tls_client_auth::ClientCertificateAdmission>,
     #[cfg(feature = "transport-xhttp-h3")]
-    outer_permit: Option<crate::connection_budget::InboundSessionPermit>,
+    outer_permit: Option<weneed_platform_net::connection_budget::InboundSessionPermit>,
 }
 
 #[allow(
@@ -1725,7 +1742,7 @@ async fn admit_connection_requests(admission: H3ConnectionAdmission<'_>) -> bool
             let eff_ip = shared.core.as_ref().map_or_else(
                 || Some(quic.remote_address().ip().to_canonical()),
                 |core| {
-                    crate::proxy_protocol::effective_udp_peer_ip(
+                    weneed_stream_transport::proxy_protocol::effective_udp_peer_ip(
                         core.local_addr,
                         quic.remote_address(),
                     )
@@ -1806,7 +1823,7 @@ async fn run_connection(
     task_guard: weneed_h3_transport::task_runtime::LiveGuard,
     connection_generation: usize,
     #[cfg(feature = "transport-xhttp-h3")] outer_permit: Option<
-        crate::connection_budget::InboundSessionPermit,
+        weneed_platform_net::connection_budget::InboundSessionPermit,
     >,
 ) -> Result<(), String> {
     let _task_guard = task_guard;

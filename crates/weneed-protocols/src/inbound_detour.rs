@@ -3,66 +3,66 @@
 
 //! In-memory `inbound[].detour` stream and packet chaining.
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use tokio::sync::mpsc;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_config_adapter::{AddressPlan, NativeLogLevel, ShadowsocksMethod};
 use weneed_config_adapter::NativeAccountControl;
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::Host;
 use weneed_routing_core::{Destination, DomainName, Network};
 
-use crate::connection_budget::StreamBudget;
+use weneed_platform_net::connection_budget::StreamBudget;
 use crate::connection_policy::EffectiveStreamTimeouts;
-use crate::listener_socket::InboundStreamIo;
+use weneed_platform_net::listener_socket::InboundStreamIo;
 use crate::native_socks_transport::{NativeDispatch, NativeFuture, NativeTcpDispatcher};
-use crate::ntp_sync::NtpClock;
-use crate::proxy_protocol::InboundEndpointContext;
-#[cfg(feature = "tun-tcp")]
+use weneed_platform_net::ntp_clock::NtpClock;
+use weneed_stream_transport::proxy_protocol::InboundEndpointContext;
+#[cfg(feature = "udp-relay")]
 use crate::shadowsocks_inbound::PreparedShadowsocksInbound;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::shadowsocks_udp::{
     ServerUdpDecodeOutcome, decode_server_udp_packet, encode_server_udp_reply,
 };
-#[cfg(feature = "tun-tcp")]
-use crate::sni_router::PreparedInboundSlot;
-use crate::sni_router::SniRouterServices;
+#[cfg(feature = "udp-relay")]
+use crate::inbound::PreparedInboundSlot;
+use crate::inbound::InboundServices;
 use crate::socks_handshake::{PendingSocksConnect, SocksConnectHost};
 use crate::socks_raw_async_session::{DetourStreamReady, RawUploadReady};
 use crate::socks_session::SocksSessionPolicy;
-#[cfg(feature = "tun-tcp")]
-use crate::stats_runtime::NewConnectionMetadata;
-use crate::stats_runtime::{ActiveConnectionCounters, StatsCollector};
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::{TunUdpConnection, TunUdpDispatcher, TunUdpError, TunUdpOpen};
+#[cfg(feature = "udp-relay")]
+use crate::stats_hooks::NewConnectionMetadata;
+use crate::stats_hooks::{ActiveConnectionCounters, DynStatsCollector};
+#[cfg(feature = "udp-relay")]
+use crate::udp_hooks::{UdpConnection, UdpDispatcher, UdpDispatchError, UdpOpen};
 use crate::vless_raw_state::RawRegistry;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::ResolverScope;
 use crate::{AdmittedPolicySession, PolicyRejectReason, TcpDispatchError};
 
 const DETOUR_DUPLEX_BUF_BYTES: usize = 65_536;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 const DETOUR_UDP_CHANNEL_CAP: usize = 128;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 const DETOUR_SS_NAT_CAP: usize = 4096;
 
 /// Returns `root_services` wrapped with `detour` dispatchers if `config.inbounds()[source_inbound_index]`
 /// configures `detour`, or `Arc::clone(root_services)` unchanged otherwise.
 #[must_use]
 pub fn services_for_inbound_slot(
-    root_services: &Arc<SniRouterServices>,
+    root_services: &Arc<InboundServices>,
     source_inbound_index: usize,
     policy: SocksSessionPolicy,
-) -> Arc<SniRouterServices> {
+) -> Arc<InboundServices> {
     let Some(detour) = root_services
-        .config
+        .table.config()
         .inbounds()
         .get(source_inbound_index)
         .and_then(|handler| handler.detour())
@@ -72,62 +72,37 @@ pub fn services_for_inbound_slot(
     services_for_detour_target(root_services, detour.inbound_index, policy)
 }
 
-/// Returns a cloned `SniRouterServices` whose `tcp_dispatcher` and `udp_dispatcher` inject
-/// unwrapped sessions directly into `config.inbounds()[target_inbound_index]`.
+/// Uses the same inbound table and budgets while dispatching unwrapped
+/// sessions directly to the selected inbound.
 #[must_use]
 pub fn services_for_detour_target(
-    root_services: &Arc<SniRouterServices>,
+    root_services: &Arc<InboundServices>,
     target_inbound_index: usize,
     policy: SocksSessionPolicy,
-) -> Arc<SniRouterServices> {
+) -> Arc<InboundServices> {
     let tcp_dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>> =
         Arc::new(DetouringTcpDispatcher {
             root_services: Arc::clone(root_services),
             target_inbound_index,
             policy,
         });
-    #[cfg(feature = "tun-tcp")]
-    let udp_dispatcher: Option<Arc<dyn TunUdpDispatcher>> =
+    #[cfg(feature = "udp-relay")]
+    let udp_dispatcher: Option<Arc<dyn UdpDispatcher>> =
         Some(Arc::new(DetouringUdpDispatcher {
             root_services: Arc::clone(root_services),
             target_inbound_index,
             policy,
         }));
-    Arc::new(SniRouterServices {
-        config: Arc::clone(&root_services.config),
-        platform: root_services.platform.clone(),
-        resolution_backend: root_services.resolution_backend.clone(),
-        selector: Arc::clone(&root_services.selector),
-        log_runtime: Arc::clone(&root_services.log_runtime),
-        slots: Arc::clone(&root_services.slots),
-        dns_slots: Arc::clone(&root_services.dns_slots),
-        portal_registry: Arc::clone(&root_services.portal_registry),
-        #[cfg(feature = "tun-tcp")]
+    Arc::new(InboundServices {
+        #[cfg(feature = "udp-relay")]
         udp_dispatcher,
         tcp_dispatcher,
-        registry: Arc::clone(&root_services.registry),
-        stats: Arc::clone(&root_services.stats),
-        outbound_tags: Arc::clone(&root_services.outbound_tags),
-        establishment_timeout: root_services.establishment_timeout,
-        max_streams_per_connection: root_services.max_streams_per_connection,
-        xudp_global: Arc::clone(&root_services.xudp_global),
-        resource_budgets: Arc::clone(&root_services.resource_budgets),
-        inbound_budgets: Arc::clone(&root_services.inbound_budgets),
+        ..root_services.as_ref().clone()
     })
 }
 
-struct RegisteredDetourObserver(crate::outbound_mux_pool::MuxRegistryGuard);
-
-impl crate::socks_async_session::AsyncSocksSessionObserver for RegisteredDetourObserver {
-    fn core_session_id(&self) -> Option<usize> {
-        Some(self.0.id)
-    }
-
-    fn observe(&self, _event: crate::socks_async_session::AsyncSocksSessionEvent, _at: Instant) {}
-}
-
 struct DetouringTcpDispatcher {
-    root_services: Arc<SniRouterServices>,
+    root_services: Arc<InboundServices>,
     target_inbound_index: usize,
     policy: SocksSessionPolicy,
 }
@@ -176,25 +151,17 @@ impl DetouringTcpDispatcher {
         let policy = self.policy;
         let streams = StreamBudget::default();
         tokio::spawn(async move {
-            let observer = RegisteredDetourObserver(
-                crate::outbound_mux_pool::MuxRegistryGuard::register(&root_services.registry),
-            );
-            let fut = crate::sni_router::dispatch_stream_to_slot(
-                InboundStreamIo::Duplex(server_half),
-                Vec::new(),
+            let observer = root_services.registry.register();
+            let fut = crate::inbound::InboundStream {
+                socket: InboundStreamIo::Duplex(server_half),
                 endpoint,
-                target_idx,
-                false,
-                None,
-                &root_services.config,
-                &root_services,
-                root_services.tcp_dispatcher.as_ref(),
-                Instant::now(),
+                admitted_at: Instant::now(),
                 policy,
-                &cancel_for_task,
-                &observer,
-                &streams,
-            );
+                cancellation: &cancel_for_task,
+                observer: &observer,
+                streams: &streams,
+            }
+            .serve_detour(target_idx, &root_services);
             tokio::pin!(fut);
             tokio::select! {
                 _ = &mut fut => {}
@@ -278,7 +245,7 @@ impl NativeTcpDispatcher for DetouringTcpDispatcher {
             .effective_stream_timeouts(inbound_tag, user_policy, selected_outbound)
     }
 
-    fn stats_collector(&self) -> Option<Arc<StatsCollector>> {
+    fn stats_collector(&self) -> Option<DynStatsCollector> {
         self.root_services.tcp_dispatcher.stats_collector()
     }
 
@@ -325,9 +292,9 @@ impl NativeTcpDispatcher for DetouringTcpDispatcher {
         self.root_services.tcp_dispatcher.raw_registry()
     }
 
-    #[cfg(any(feature = "tun-tcp", feature = "experimental-vless-raw-async"))]
-    fn udp_dispatcher(&self) -> Option<Arc<dyn crate::udp_hooks::TunUdpDispatcher>> {
-        #[cfg(feature = "tun-tcp")]
+    #[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
+    fn udp_dispatcher(&self) -> Option<Arc<dyn crate::udp_hooks::UdpDispatcher>> {
+        #[cfg(feature = "udp-relay")]
         {
             Some(Arc::new(DetouringUdpDispatcher {
                 root_services: Arc::clone(&self.root_services),
@@ -335,7 +302,7 @@ impl NativeTcpDispatcher for DetouringTcpDispatcher {
                 policy: self.policy,
             }))
         }
-        #[cfg(not(feature = "tun-tcp"))]
+        #[cfg(not(feature = "udp-relay"))]
         {
             self.root_services.tcp_dispatcher.udp_dispatcher()
         }
@@ -343,7 +310,7 @@ impl NativeTcpDispatcher for DetouringTcpDispatcher {
 
     fn resource_budgets(
         &self,
-    ) -> Option<Arc<crate::connection_budget::CoreResourceBudgets>> {
+    ) -> Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>> {
         Some(Arc::clone(&self.root_services.resource_budgets))
     }
 
@@ -384,14 +351,14 @@ impl NativeTcpDispatcher for DetouringTcpDispatcher {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct DetouringUdpDispatcher {
-    root_services: Arc<SniRouterServices>,
+    root_services: Arc<InboundServices>,
     target_inbound_index: usize,
     policy: SocksSessionPolicy,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn destination_host_to_socks_host(host: &Host) -> SocksConnectHost {
     match host {
         Host::Ip(ip) => SocksConnectHost::Ip(ip.to_canonical()),
@@ -401,124 +368,36 @@ fn destination_host_to_socks_host(host: &Host) -> SocksConnectHost {
     }
 }
 
-#[cfg(feature = "tun-tcp")]
-fn socks_host_to_routing_host(host: SocksConnectHost) -> Result<Host, TunUdpError> {
+#[cfg(feature = "udp-relay")]
+fn socks_host_to_routing_host(host: SocksConnectHost) -> Result<Host, UdpDispatchError> {
     match host {
         SocksConnectHost::Ip(ip) => Ok(Host::Ip(ip.to_canonical())),
         SocksConnectHost::Domain(bytes) => {
             let text = std::str::from_utf8(&bytes)
-                .map_err(|_| TunUdpError::Dispatch(TcpDispatchError::InvalidDestination))?;
+                .map_err(|_| UdpDispatchError::Dispatch(TcpDispatchError::InvalidDestination))?;
             let domain = DomainName::new(text.to_owned())
-                .map_err(|_| TunUdpError::Dispatch(TcpDispatchError::InvalidDestination))?;
+                .map_err(|_| UdpDispatchError::Dispatch(TcpDispatchError::InvalidDestination))?;
             Ok(Host::Domain(domain))
         }
     }
 }
 
-#[cfg(feature = "tun-tcp")]
-fn address_plan_to_host(plan: &AddressPlan) -> Result<Host, TunUdpError> {
+#[cfg(feature = "udp-relay")]
+fn address_plan_to_host(plan: &AddressPlan) -> Result<Host, UdpDispatchError> {
     match plan {
         AddressPlan::Ip(ip) => Ok(Host::Ip(ip.to_canonical())),
         AddressPlan::Domain(domain) => DomainName::new(domain.clone())
             .map(Host::Domain)
-            .map_err(|_| TunUdpError::Dispatch(TcpDispatchError::InvalidDestination)),
+            .map_err(|_| UdpDispatchError::Dispatch(TcpDispatchError::InvalidDestination)),
     }
 }
 
-#[cfg(feature = "tun-tcp")]
-async fn spawn_loopback_udp_carrier_bridge<F>(
-    source: Option<SocketAddr>,
-    route_local: Option<SocketAddr>,
-    cancel: &CancellationToken,
-    launch: F,
-) -> Result<TunUdpOpen, TunUdpError>
-where
-    F: FnOnce(
-        std::net::UdpSocket,
-        SocketAddr,
-        CancellationToken,
-    ) -> Result<tokio::task::JoinHandle<()>, TunUdpError>,
-{
-    let server_udp = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .map_err(|_| TunUdpError::Unsupported)?;
-    server_udp
-        .set_nonblocking(true)
-        .map_err(|_| TunUdpError::Unsupported)?;
-    let server_addr = server_udp
-        .local_addr()
-        .map_err(|_| TunUdpError::Unsupported)?;
-    let bridge_udp = tokio::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .await
-        .map_err(|_| TunUdpError::Unsupported)?;
-    let bridge_addr = bridge_udp
-        .local_addr()
-        .map_err(|_| TunUdpError::Unsupported)?;
-    bridge_udp
-        .connect(server_addr)
-        .await
-        .map_err(|_| TunUdpError::Unsupported)?;
+#[cfg(all(feature = "udp-relay", any(
+    test, feature = "transport-quic", feature = "transport-mkcp", feature = "transport-xhttp-h3"
+)))]
+mod carrier;
 
-    let peer_guard = crate::proxy_protocol::register_detour_udp_peer(
-        server_addr,
-        bridge_addr,
-        crate::proxy_protocol::DetourUdpPeerMeta {
-            source,
-            route_local,
-        },
-    );
-    let sess_cancel = CancellationToken::new();
-    let carrier_task = launch(server_udp, server_addr, sess_cancel.clone())?;
-    let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(DETOUR_UDP_CHANNEL_CAP);
-    let (downlink_tx, downlink_rx) = mpsc::channel::<Vec<u8>>(DETOUR_UDP_CHANNEL_CAP);
-    let outer_cancel = cancel.clone();
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 65_535];
-        loop {
-            tokio::select! {
-                biased;
-                () = outer_cancel.cancelled() => break,
-                () = sess_cancel.cancelled() => break,
-                up = uplink_rx.recv() => {
-                    let Some(pkt) = up else { break; };
-                    if bridge_udp.send(&pkt).await.is_err() {
-                        break;
-                    }
-                }
-                down = bridge_udp.recv(&mut buf) => {
-                    match down {
-                        Ok(n) if n > 0 => {
-                            if let Some(slice) = buf.get(..n)
-                                && downlink_tx.send(slice.to_vec()).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-        sess_cancel.cancel();
-        let mut carrier_task = carrier_task;
-        if tokio::time::timeout(Duration::from_secs(2), &mut carrier_task)
-            .await
-            .is_err()
-        {
-            carrier_task.abort();
-            let _ = carrier_task.await;
-        }
-        drop(peer_guard);
-    });
-    Ok(TunUdpOpen {
-        outbound_index: 0,
-        connection: Some(TunUdpConnection::from_channel(downlink_rx, uplink_tx)),
-        stream: None,
-        udp_timeout_secs_override: None,
-    })
-}
-
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 impl DetouringUdpDispatcher {
     #[allow(
         clippy::too_many_lines,
@@ -532,11 +411,25 @@ impl DetouringUdpDispatcher {
         scope: Option<ResolverScope>,
         source: Option<SocketAddr>,
         unassigned_host: bool,
-    ) -> Result<TunUdpOpen, TunUdpError> {
+    ) -> Result<UdpOpen, UdpDispatchError> {
+        #[cfg(any(feature = "transport-quic", feature = "transport-mkcp", feature = "transport-xhttp-h3"))]
         let route_local = crate::udp_hooks::current_udp_inbound_local_addr();
-        let Some(slot) = self.root_services.slots.get(self.target_inbound_index) else {
-            return Err(TunUdpError::Unsupported);
+        let Some(slot) = self.root_services.table.slots().get(self.target_inbound_index) else {
+            return Err(UdpDispatchError::Unsupported);
         };
+        #[cfg(feature = "transport-xhttp-h3")]
+        if let Some(xhttp) = slot.xhttp() {
+            let xhttp = Arc::clone(xhttp);
+            return carrier::open(
+                source, route_local, cancel, move |socket, _, stop| {
+                    // The outer listener already admitted this peer. Do not charge
+                    // an injected loopback packet or evaluate its synthetic IP.
+                    let task = xhttp.start_h3(vec![(socket, None)], None, None, stop, None)
+                        .map_err(|error| UdpDispatchError::Io(error.kind()))?;
+                    Ok(async move { task.await.1.map_err(std::io::Error::other) })
+                },
+            ).await;
+        }
         match slot {
             PreparedInboundSlot::Direct(direct) => {
                 let outer_host =
@@ -552,7 +445,7 @@ impl DetouringUdpDispatcher {
                     self.policy,
                 );
                 let Some(next_udp) = next_services.udp_dispatcher.as_ref() else {
-                    return Err(TunUdpError::Unsupported);
+                    return Err(UdpDispatchError::Unsupported);
                 };
                 let mut open = next_udp
                     .open_destination(
@@ -577,14 +470,14 @@ impl DetouringUdpDispatcher {
                 }
                 Ok(open)
             }
-            PreparedInboundSlot::Shadowsocks(ss) if ss.is_bare_network_carrier() => {
+            PreparedInboundSlot::Shadowsocks(ss) if ss.accepts_native_datagrams() => {
                 let next_services = services_for_inbound_slot(
                     &self.root_services,
                     self.target_inbound_index,
                     self.policy,
                 );
                 let Some(next_udp) = next_services.udp_dispatcher.clone() else {
-                    return Err(TunUdpError::Unsupported);
+                    return Err(UdpDispatchError::Unsupported);
                 };
                 let (uplink_tx, uplink_rx) = mpsc::channel::<Vec<u8>>(DETOUR_UDP_CHANNEL_CAP);
                 let (downlink_tx, downlink_rx) = mpsc::channel::<Vec<u8>>(DETOUR_UDP_CHANNEL_CAP);
@@ -604,355 +497,30 @@ impl DetouringUdpDispatcher {
                     )
                     .await;
                 });
-                Ok(TunUdpOpen {
+                Ok(UdpOpen {
                     outbound_index: 0,
-                    connection: Some(TunUdpConnection::from_channel(downlink_rx, uplink_tx)),
+                    connection: Some(UdpConnection::from_channel(downlink_rx, uplink_tx)),
                     stream: None,
                     udp_timeout_secs_override: None,
                 })
             }
-            PreparedInboundSlot::Vless(vless) => {
-                let slot_svcs = services_for_inbound_slot(
-                    &self.root_services,
-                    self.target_inbound_index,
-                    self.policy,
+            #[cfg(any(feature = "transport-mkcp", feature = "transport-quic"))]
+            slot if slot.transport().is_some() => {
+                let services = services_for_inbound_slot(
+                    &self.root_services, self.target_inbound_index, self.policy,
                 );
-                let Some(listener_budget) = self
-                    .root_services
-                    .inbound_budgets
-                    .get(self.target_inbound_index)
-                    .map(Arc::clone)
-                else {
-                    return Err(TunUdpError::Unsupported);
-                };
-                let resource_budgets = Arc::clone(&self.root_services.resource_budgets);
-                let est_timeout = self.policy.establishment_timeout();
-                let vless_c = Arc::clone(vless);
-                spawn_loopback_udp_carrier_bridge(
-                    source,
-                    route_local,
-                    cancel,
-                    move |std_u, sock_local, stop| {
-                    match &vless_c.transport {
-                        #[cfg(feature = "transport-mkcp")]
-                        crate::vmess_inbound_transports::VmessInboundTransport::Mkcp {
-                            options,
-                            max_active_sessions,
-                            drain_budget,
-                        } => {
-                            let options = options.clone();
-                            let max_active = *max_active_sessions;
-                            let drain = *drain_budget;
-                            let prep = Arc::clone(&vless_c);
-                            Ok(tokio::spawn(async move {
-                                crate::vless_inbound_transports::serve_vless_mkcp_listener(
-                                    std_u,
-                                    options,
-                                    max_active,
-                                    drain,
-                                    prep,
-                                    crate::vmess_inbound_transports::UdpCarrierListenerContext {
-                                        establishment_timeout: est_timeout,
-                                        local_addr: sock_local,
-                                        services: slot_svcs,
-                                        listener_budget,
-                                        access_control: None,
-                                        stop,
-                                    },
-                                )
-                                .await;
-                            }))
-                        }
-                        #[cfg(feature = "transport-quic")]
-                        crate::vmess_inbound_transports::VmessInboundTransport::Quic(quic) => {
-                            let quic = Arc::clone(quic);
-                            let prep = Arc::clone(&vless_c);
-                            Ok(tokio::spawn(async move {
-                                crate::vless_inbound_transports::serve_vless_quic_listener(
-                                    std_u,
-                                    quic,
-                                    prep,
-                                    crate::vmess_inbound_transports::UdpCarrierListenerContext {
-                                        establishment_timeout: est_timeout,
-                                        local_addr: sock_local,
-                                        services: slot_svcs,
-                                        listener_budget,
-                                        access_control: None,
-                                        stop,
-                                    },
-                                )
-                                .await;
-                            }))
-                        }
-                        #[cfg(feature = "transport-xhttp-h3")]
-                        crate::vmess_inbound_transports::VmessInboundTransport::Xhttp(xhttp) => {
-                            let _ = (resource_budgets, listener_budget);
-                            let fut = xhttp
-                                .start_and_serve_h3(vec![(std_u, None)], None, None, stop)
-                                .map_err(|_| TunUdpError::Unsupported)?;
-                            Ok(tokio::spawn(fut))
-                        }
-                        _ => {
-                            let _ = (std_u, sock_local, stop, slot_svcs, listener_budget, resource_budgets, est_timeout);
-                            Err(TunUdpError::Unsupported)
-                        }
-                    }
-                })
-                .await
-            }
-            PreparedInboundSlot::Vmess(vmess) => {
-                let slot_svcs = services_for_inbound_slot(
-                    &self.root_services,
-                    self.target_inbound_index,
-                    self.policy,
-                );
-                let Some(listener_budget) = self
-                    .root_services
-                    .inbound_budgets
-                    .get(self.target_inbound_index)
-                    .map(Arc::clone)
-                else {
-                    return Err(TunUdpError::Unsupported);
-                };
-                let resource_budgets = Arc::clone(&self.root_services.resource_budgets);
-                let est_timeout = self.policy.establishment_timeout();
-                let vmess_c = Arc::clone(vmess);
-                spawn_loopback_udp_carrier_bridge(
-                    source,
-                    route_local,
-                    cancel,
-                    move |std_u, sock_local, stop| {
-                    match &vmess_c.transport {
-                        #[cfg(feature = "transport-mkcp")]
-                        crate::vmess_inbound_transports::VmessInboundTransport::Mkcp {
-                            options,
-                            max_active_sessions,
-                            drain_budget,
-                        } => {
-                            let options = options.clone();
-                            let max_active = *max_active_sessions;
-                            let drain = *drain_budget;
-                            let prep = Arc::clone(&vmess_c);
-                            Ok(tokio::spawn(async move {
-                                crate::vmess_inbound_transports::serve_vmess_mkcp_listener(
-                                    std_u,
-                                    options,
-                                    max_active,
-                                    drain,
-                                    prep,
-                                    crate::vmess_inbound_transports::UdpCarrierListenerContext {
-                                        establishment_timeout: est_timeout,
-                                        local_addr: sock_local,
-                                        services: slot_svcs,
-                                        listener_budget,
-                                        access_control: None,
-                                        stop,
-                                    },
-                                )
-                                .await;
-                            }))
-                        }
-                        #[cfg(feature = "transport-quic")]
-                        crate::vmess_inbound_transports::VmessInboundTransport::Quic(quic) => {
-                            let quic = Arc::clone(quic);
-                            let prep = Arc::clone(&vmess_c);
-                            Ok(tokio::spawn(async move {
-                                crate::vmess_inbound_transports::serve_vmess_quic_listener(
-                                    std_u,
-                                    quic,
-                                    prep,
-                                    crate::vmess_inbound_transports::UdpCarrierListenerContext {
-                                        establishment_timeout: est_timeout,
-                                        local_addr: sock_local,
-                                        services: slot_svcs,
-                                        listener_budget,
-                                        access_control: None,
-                                        stop,
-                                    },
-                                )
-                                .await;
-                            }))
-                        }
-                        #[cfg(feature = "transport-xhttp-h3")]
-                        crate::vmess_inbound_transports::VmessInboundTransport::Xhttp(xhttp) => {
-                            let _ = (resource_budgets, listener_budget);
-                            let fut = xhttp
-                                .start_and_serve_h3(vec![(std_u, None)], None, None, stop)
-                                .map_err(|_| TunUdpError::Unsupported)?;
-                            Ok(tokio::spawn(fut))
-                        }
-                        _ => {
-                            let _ = (std_u, sock_local, stop, slot_svcs, listener_budget, resource_budgets, est_timeout);
-                            Err(TunUdpError::Unsupported)
-                        }
-                    }
-                })
-                .await
-            }
-            PreparedInboundSlot::Trojan(trojan) => {
-                let slot_svcs = services_for_inbound_slot(
-                    &self.root_services,
-                    self.target_inbound_index,
-                    self.policy,
-                );
-                let Some(listener_budget) = self
-                    .root_services
-                    .inbound_budgets
-                    .get(self.target_inbound_index)
-                    .map(Arc::clone)
-                else {
-                    return Err(TunUdpError::Unsupported);
-                };
-                let resource_budgets = Arc::clone(&self.root_services.resource_budgets);
-                let streams = resource_budgets.streams.clone();
-                let trojan_c = Arc::clone(trojan);
-                spawn_loopback_udp_carrier_bridge(
-                    source,
-                    route_local,
-                    cancel,
-                    move |std_u, _sock_local, stop| {
-                    match &trojan_c.carrier {
-                        #[cfg(feature = "transport-mkcp")]
-                        crate::trojan_inbound::TrojanInboundCarrier::Mkcp(_) => {
-                            let prep = Arc::clone(&trojan_c);
-                            let p_tok = stop.clone();
-                            Ok(tokio::spawn(async move {
-                                let _ = crate::trojan_inbound::run_trojan_mkcp_listener(
-                                    std_u,
-                                    None,
-                                    prep,
-                                    slot_svcs,
-                                    listener_budget,
-                                    streams,
-                                    p_tok,
-                                    stop,
-                                )
-                                .await;
-                            }))
-                        }
-                        #[cfg(feature = "transport-quic")]
-                        crate::trojan_inbound::TrojanInboundCarrier::Quic(_) => {
-                            let prep = Arc::clone(&trojan_c);
-                            let p_tok = stop.clone();
-                            Ok(tokio::spawn(async move {
-                                let _ = crate::trojan_inbound::run_trojan_quic_listener(
-                                    std_u,
-                                    None,
-                                    prep,
-                                    slot_svcs,
-                                    listener_budget,
-                                    streams,
-                                    true,
-                                    p_tok,
-                                    stop,
-                                )
-                                .await;
-                            }))
-                        }
-                        #[cfg(feature = "transport-xhttp-h3")]
-                        crate::trojan_inbound::TrojanInboundCarrier::Xhttp(_) => {
-                            let _ = (resource_budgets, listener_budget);
-                            trojan_c
-                                .start_detour_xhttp_h3(std_u, &stop)
-                                .map_err(|_| TunUdpError::Unsupported)?
-                                .ok_or(TunUdpError::Unsupported)
-                        }
-                        _ => {
-                            let _unsupported_inputs = (
-                                std_u,
-                                stop,
-                                slot_svcs,
-                                listener_budget,
-                                resource_budgets,
-                                streams,
-                            );
-                            Err(TunUdpError::Unsupported)
-                        }
-                    }
-                })
-                .await
-            }
-            PreparedInboundSlot::Shadowsocks(ss) => {
-                let slot_svcs = services_for_inbound_slot(
-                    &self.root_services,
-                    self.target_inbound_index,
-                    self.policy,
-                );
-                let Some(listener_budget) = self
-                    .root_services
-                    .inbound_budgets
-                    .get(self.target_inbound_index)
-                    .map(Arc::clone)
-                else {
-                    return Err(TunUdpError::Unsupported);
-                };
-                let resource_budgets = Arc::clone(&self.root_services.resource_budgets);
-                let streams = resource_budgets.streams.clone();
-                let ss_c = Arc::clone(ss);
-                spawn_loopback_udp_carrier_bridge(
-                    source,
-                    route_local,
-                    cancel,
-                    move |std_u, _sock_local, stop| {
-                    match &ss_c.carrier {
-                        #[cfg(feature = "transport-mkcp")]
-                        crate::shadowsocks_inbound::ShadowsocksInboundCarrier::Mkcp(_) => {
-                            let prep = Arc::clone(&ss_c);
-                            let p_tok = stop.clone();
-                            Ok(tokio::spawn(async move {
-                                let _ = crate::shadowsocks_inbound::run_shadowsocks_mkcp_listener(
-                                    std_u,
-                                    None,
-                                    prep,
-                                    slot_svcs,
-                                    listener_budget,
-                                    streams,
-                                    p_tok,
-                                    stop,
-                                )
-                                .await;
-                            }))
-                        }
-                        #[cfg(feature = "transport-quic")]
-                        crate::shadowsocks_inbound::ShadowsocksInboundCarrier::Quic(_) => {
-                            let prep = Arc::clone(&ss_c);
-                            let p_tok = stop.clone();
-                            Ok(tokio::spawn(async move {
-                                let _ = crate::shadowsocks_inbound::run_shadowsocks_quic_listener(
-                                    std_u,
-                                    None,
-                                    prep,
-                                    slot_svcs,
-                                    listener_budget,
-                                    streams,
-                                    true,
-                                    p_tok,
-                                    stop,
-                                )
-                                .await;
-                            }))
-                        }
-                        #[cfg(feature = "transport-xhttp-h3")]
-                        crate::shadowsocks_inbound::ShadowsocksInboundCarrier::Xhttp(_) => {
-                            let _ = (resource_budgets, listener_budget);
-                            ss_c.start_detour_xhttp_h3(std_u, &stop)
-                                .map_err(|_| TunUdpError::Unsupported)?
-                                .ok_or(TunUdpError::Unsupported)
-                        }
-                        _ => {
-                            let _unsupported_inputs = (
-                                std_u,
-                                stop,
-                                slot_svcs,
-                                listener_budget,
-                                resource_budgets,
-                                streams,
-                            );
-                            Err(TunUdpError::Unsupported)
-                        }
-                    }
-                })
-                .await
+                let listener_budget = self.root_services.table.budget(self.target_inbound_index)
+                    .cloned().ok_or(UdpDispatchError::Unsupported)?;
+                carrier::open(
+                    source, route_local, cancel, move |socket, local_addr, stop| {
+                        let context = crate::inbound::transport::UdpCarrierListenerContext {
+                            local_addr, services, listener_budget, access_control: None,
+                            admission_stop: None, stop,
+                        };
+                        slot.start_udp_streams(socket, context)
+                            .map_err(|error| UdpDispatchError::Io(error.kind()))
+                    },
+                ).await
             }
             _ => {
                 self.root_services.log_runtime.emit_runtime(
@@ -960,40 +528,40 @@ impl DetouringUdpDispatcher {
                     "inbound",
                     "inbound UDP detour target does not support injected UDP sessions",
                 );
-                Err(TunUdpError::Unsupported)
+                Err(UdpDispatchError::Unsupported)
             }
         }
     }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct DetourSsAdaptiveKey {
     account_id: Box<str>,
     client_session_id: [u8; 8],
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct DetourSsAdaptiveEntry {
     account_id: Box<str>,
     tx: mpsc::Sender<(Destination, Vec<u8>)>,
     cancel: CancellationToken,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct DetourSsRelayKey {
     destination_account_id: Box<str>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct DetourSsRelayEntry {
     account_id: Box<str>,
     tx: mpsc::Sender<Vec<u8>>,
     cancel: CancellationToken,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -1001,8 +569,8 @@ struct DetourSsRelayEntry {
 )]
 async fn run_detour_shadowsocks_udp_session(
     prepared: Arc<PreparedShadowsocksInbound>,
-    services: Arc<SniRouterServices>,
-    udp_dispatcher: Arc<dyn TunUdpDispatcher>,
+    services: Arc<InboundServices>,
+    udp_dispatcher: Arc<dyn UdpDispatcher>,
     source: Option<SocketAddr>,
     scope: Option<ResolverScope>,
     mut uplink_rx: mpsc::Receiver<Vec<u8>>,
@@ -1136,7 +704,8 @@ async fn run_detour_shadowsocks_udp_session(
                             source,
                             scope,
                             weneed_routing_core::InboundPrincipal::authenticated(
-                                weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                                weneed_routing_core::OwnedInboundUser::Account {
+                                    protocol: weneed_routing_core::AccountProtocol::Shadowsocks,
                                     account_id: auth_user.account_id.clone(),
                                     name: auth_user.name.clone(),
                                 },
@@ -1159,7 +728,7 @@ async fn run_detour_shadowsocks_udp_session(
                         outbound_tag: None,
                         network: "shadowsocks-udp",
                         source,
-                        target: crate::stats_runtime::format_destination(&target.destination)
+                        target: crate::stats_hooks::format_destination(&target.destination)
                             .into_boxed_str(),
                         account_id: Some(account_id.clone()),
                         account_name: (!auth_user.name.is_empty()).then(|| auth_user.name.clone()),
@@ -1324,7 +893,8 @@ async fn run_detour_shadowsocks_udp_session(
                                 unassigned_host: false,
                             },
                             principal: weneed_routing_core::InboundPrincipal::authenticated(
-                                weneed_routing_core::OwnedInboundUser::Shadowsocks {
+                                weneed_routing_core::OwnedInboundUser::Account {
+                                    protocol: weneed_routing_core::AccountProtocol::Shadowsocks,
                                     account_id: destination_account_id.clone(),
                                     name: destination_name,
                                 },
@@ -1370,7 +940,7 @@ async fn run_detour_shadowsocks_udp_session(
                         outbound_tag: services.outbound_tags.get(outbound_idx).cloned(),
                         network: "shadowsocks-relay-udp",
                         source,
-                        target: crate::stats_runtime::format_destination(&next_dest)
+                        target: crate::stats_hooks::format_destination(&next_dest)
                             .into_boxed_str(),
                         account_id: Some(destination_account_id.clone()),
                         account_name: (!auth_user.name.is_empty()).then(|| auth_user.name.clone()),
@@ -1504,13 +1074,13 @@ async fn run_detour_shadowsocks_udp_session(
     }
 }
 
-#[cfg(feature = "tun-tcp")]
-impl TunUdpDispatcher for DetouringUdpDispatcher {
+#[cfg(feature = "udp-relay")]
+impl UdpDispatcher for DetouringUdpDispatcher {
     fn open_destination<'a>(
         &'a self,
         req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
         cancel: &'a CancellationToken,
-    ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
+    ) -> NativeFuture<'a, Result<UdpOpen, UdpDispatchError>> {
         Box::pin(async move {
             self.open_detour_udp(
                 req.logical,
@@ -1525,74 +1095,9 @@ impl TunUdpDispatcher for DetouringUdpDispatcher {
     }
 }
 
-#[cfg(all(test, feature = "tun-tcp"))]
+#[cfg(all(test, feature = "udp-relay"))]
 mod udp_detour_source_tests {
     use super::*;
-
-    #[tokio::test]
-    async fn detour_udp_carrier_bridge_preserves_real_client_source_and_cleans_up() {
-        let real_client: SocketAddr = "203.0.113.77:55555".parse().unwrap();
-        let outer_local: SocketAddr = "198.51.100.5:8443".parse().unwrap();
-        let cancel = CancellationToken::new();
-        let (observed_tx, observed_rx) =
-            tokio::sync::oneshot::channel::<(SocketAddr, SocketAddr, Option<SocketAddr>, SocketAddr, Option<IpAddr>)>();
-
-        let open = spawn_loopback_udp_carrier_bridge(
-            Some(real_client),
-            Some(outer_local),
-            &cancel,
-            move |std_u, srv_addr, stop| {
-                let sock = tokio::net::UdpSocket::from_std(std_u)
-                    .map_err(|_| TunUdpError::Unsupported)?;
-                Ok(tokio::spawn(async move {
-                    let mut buf = [0u8; 64];
-                    tokio::select! {
-                        () = stop.cancelled() => {}
-                        Ok((n, peer)) = sock.recv_from(&mut buf) => {
-                            let ep = crate::proxy_protocol::InboundEndpointContext::direct_udp_or_detour(srv_addr, peer);
-                            let eff_ip = crate::proxy_protocol::effective_udp_peer_ip(srv_addr, peer);
-                            let _ = observed_tx.send((srv_addr, peer, ep.verified_client(), ep.route_local(), eff_ip));
-                            let _ = sock.send_to(&buf[..n], peer).await;
-                        }
-                    }
-                }))
-            },
-        )
-        .await
-        .unwrap();
-
-        let (mut reader, mut writer) = open.connection.expect("udp conn").split();
-        writer.send(b"hello-detour").await.unwrap();
-        let (srv_addr, bridge_peer, verified_client, route_local, eff_ip) =
-            tokio::time::timeout(Duration::from_secs(2), observed_rx)
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(verified_client, Some(real_client));
-        assert_eq!(route_local, outer_local);
-        assert_eq!(eff_ip, Some(real_client.ip()));
-        assert_eq!(bridge_peer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
-
-        let echoed = tokio::time::timeout(Duration::from_secs(2), reader.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(echoed, b"hello-detour");
-
-        // Cancelling tears down bridge & carrier task and unregisters the peer mapping cleanly.
-        cancel.cancel();
-        for _ in 0..50 {
-            if crate::proxy_protocol::lookup_detour_udp_peer(srv_addr, bridge_peer).is_none() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            crate::proxy_protocol::lookup_detour_udp_peer(srv_addr, bridge_peer),
-            None
-        );
-    }
-
     #[tokio::test(flavor = "current_thread")]
     #[allow(
         clippy::too_many_lines,
@@ -1661,12 +1166,12 @@ mod udp_detour_source_tests {
             route_override: Option<u64>,
             sent_count: Arc<AtomicUsize>,
         }
-        impl TunUdpDispatcher for MockUdpDispatcher {
+        impl UdpDispatcher for MockUdpDispatcher {
             fn open_destination<'a>(
                 &'a self,
                 _req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
                 _cancel: &'a CancellationToken,
-            ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
+            ) -> NativeFuture<'a, Result<UdpOpen, UdpDispatchError>> {
                 let route_override = self.route_override;
                 let sent_count = Arc::clone(&self.sent_count);
                 Box::pin(async move {
@@ -1678,9 +1183,9 @@ mod udp_detour_source_tests {
                             let _ = dn_tx.send(pkt).await;
                         }
                     });
-                    Ok(TunUdpOpen {
+                    Ok(UdpOpen {
                         outbound_index: 0,
-                        connection: Some(crate::udp_hooks::TunUdpConnection::from_channel(
+                        connection: Some(crate::udp_hooks::UdpConnection::from_channel(
                             dn_rx, up_tx,
                         )),
                         stream: None,
@@ -1767,30 +1272,32 @@ mod udp_detour_source_tests {
                 Arc::new(crate::AllowAllSocketPolicy),
                 crate::PlatformNetworkCoverage::all(),
             );
-            let budgets = crate::connection_budget::CoreResourceBudgets::from_limits(
+            let budgets = weneed_platform_net::connection_budget::CoreResourceBudgets::from_limits(
                 parsed.limits(),
             );
-            let b0 = budgets.new_inbound_listener_budget();
-            let b1 = budgets.new_inbound_listener_budget();
-            let udp_disp: Arc<dyn TunUdpDispatcher> = Arc::new(MockUdpDispatcher {
+            let udp_disp: Arc<dyn UdpDispatcher> = Arc::new(MockUdpDispatcher {
                 route_override,
                 sent_count,
             });
             let (portal_registry, _) =
                 crate::vless_reverse::PortalRegistry::from_config(&parsed, None).unwrap();
-            let services = Arc::new(crate::sni_router::SniRouterServices {
-                config: Arc::clone(&parsed),
+            let table = crate::inbound::InboundTable::prepare(
+                Arc::clone(&parsed),
+                vec![
+                    PreparedInboundSlot::Direct(direct),
+                    PreparedInboundSlot::Shadowsocks(Arc::clone(&ss)),
+                ],
+                Vec::new(),
+                &budgets,
+            ).expect("matching inbound fixture");
+            let services = Arc::new(crate::inbound::InboundServices {
+                table,
                 platform,
                 resolution_backend: crate::server_resolution::ServerResolutionBackend::legacy(
                     Arc::new(NoopResolver),
                 ),
                 selector: Arc::new(weneed_routing_core::FirstAddress),
                 log_runtime: crate::LogRuntime::new_prepared(parsed.log()),
-                slots: Arc::from(vec![
-                    PreparedInboundSlot::Direct(direct),
-                    PreparedInboundSlot::Shadowsocks(Arc::clone(&ss)),
-                ]),
-                dns_slots: Arc::from(Vec::new()),
                 portal_registry: Arc::new(portal_registry),
                 udp_dispatcher: Some(Arc::clone(&udp_disp)),
                 tcp_dispatcher: Arc::new(MockTcpDispatcher {
@@ -1804,7 +1311,6 @@ mod udp_detour_source_tests {
                 max_streams_per_connection: 64,
                 xudp_global: Arc::new(crate::hooks::NoopXudpMigrationTable),
                 resource_budgets: budgets,
-                inbound_budgets: Arc::from(vec![b0, b1]),
             });
             (services, ss, udp_disp)
         };

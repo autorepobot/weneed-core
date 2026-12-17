@@ -195,7 +195,7 @@ pub struct NativeHysteriaRealmInboundPlan {
     explicit_trusted_xff_unix_path: Option<Box<str>>,
     tls: Option<RawTlsServerPlan>,
     handshake_timeout_secs: Option<u64>,
-    unix_listen: Option<(Box<str>, Option<u32>)>,
+    primary_filesystem_listener: bool,
 }
 
 impl NativeHysteriaRealmInboundPlan {
@@ -223,9 +223,7 @@ impl NativeHysteriaRealmInboundPlan {
 
     #[must_use]
     pub fn trusts_unix_proxy(&self) -> bool {
-        self.unix_listen
-            .as_ref()
-            .is_some_and(|(path, _)| !path.starts_with('@'))
+        self.primary_filesystem_listener
             && self
                 .trusted_proxies
                 .as_ref()
@@ -246,13 +244,6 @@ impl NativeHysteriaRealmInboundPlan {
         self.handshake_timeout_secs
     }
 
-    #[must_use]
-    pub fn unix_listen(&self) -> Option<(&str, Option<u32>)> {
-        self.unix_listen
-            .as_ref()
-            .map(|(path, mode)| (&**path, *mode))
-    }
-
     pub(super) fn explicit_trusted_xff_unix_path(&self) -> Option<&str> {
         self.explicit_trusted_xff_unix_path.as_deref()
     }
@@ -265,12 +256,14 @@ impl NativeHysteriaRealmInboundPlan {
         }
     }
 
-    pub(crate) fn with_unix_listen(mut self, unix: Option<(Box<str>, Option<u32>)>) -> Self {
-        if unix.as_ref().is_some_and(|(path, _)| path.starts_with('@')) {
+    pub(super) fn apply_unix_policy(
+        &mut self,
+        primary: Option<&crate::handler::InboundUnixSocketPlan>,
+    ) {
+        self.primary_filesystem_listener = primary.is_some_and(|socket| !socket.is_abstract());
+        if primary.is_some_and(crate::handler::InboundUnixSocketPlan::is_abstract) {
             self.strip_unix_trust();
         }
-        self.unix_listen = unix;
-        self
     }
 }
 
@@ -433,7 +426,7 @@ pub(super) fn parse_inbound(
         explicit_trusted_xff_unix_path,
         tls,
         handshake_timeout_secs,
-        unix_listen: None,
+        primary_filesystem_listener: false,
     };
     Ok((plan, stream, handshake_timeout_secs))
 }

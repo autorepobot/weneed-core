@@ -10,7 +10,7 @@ use weneed_config_adapter::parse_native_config_json;
 use weneed_routing_core::FirstAddress;
 
 use super::{
-    CancellationToken, Endpoint, NoDns, TunIcmpEchoRequest, TunUdpError, open_result, platform,
+    CancellationToken, Endpoint, NoDns, IcmpEchoRequest, UdpDispatchError, open_result, platform,
     target,
 };
 use crate::ConfiguredCoreInstanceBuilder;
@@ -35,7 +35,7 @@ async fn wireguard_icmp_and_udp_are_independent_in_the_tun_dispatcher() {
             "route":{"final":"wg"}
         });
         let plan = parse_native_config_json(&doc.to_string()).expect("valid WireGuard switches");
-        let bundle = crate::tcp_outbound::raw::prepare_tun(
+        let bundle = crate::tcp_outbound::raw::prepare_packet_frontend(
             &plan,
             NoDns,
             FirstAddress,
@@ -54,8 +54,8 @@ async fn wireguard_icmp_and_udp_are_independent_in_the_tun_dispatcher() {
         if !udp {
             let result = open_result(&bundle, target()).await;
             assert!(
-                matches!(result, Err(TunUdpError::Selected { index: 0, error })
-                if matches!(*error, TunUdpError::Unsupported))
+                matches!(result, Err(UdpDispatchError::Selected { index: 0, error })
+                if matches!(*error, UdpDispatchError::Unsupported))
             );
         }
     }
@@ -98,7 +98,7 @@ async fn tun_echo_reaches_wireguard_with_application_udp_disabled() {
     });
     let server = parse_native_config_json(&server.to_string()).expect("echo server");
     let client = parse_native_config_json(&client.to_string()).expect("echo client");
-    let bundle = crate::tcp_outbound::raw::prepare_tun(
+    let bundle = crate::tcp_outbound::raw::prepare_packet_frontend(
         &client,
         NoDns,
         FirstAddress,
@@ -117,7 +117,7 @@ async fn tun_echo_reaches_wireguard_with_application_udp_disabled() {
     let payload = b"tunnel-echo";
     let result = dispatcher
         .forward_icmp_echo(
-            TunIcmpEchoRequest {
+            IcmpEchoRequest {
                 source: None,
                 inbound: None,
                 principal: weneed_routing_core::InboundPrincipal::default(),

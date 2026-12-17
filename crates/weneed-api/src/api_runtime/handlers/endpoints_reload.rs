@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
+use crate::api_runtime::ApiReloadOutcome;
 use super::inbounds::{
     get_inbound_accounts_or_503, map_inbound_account_err, merge_expected_gen,
     parse_if_match_gen, push_warnings_json,
@@ -130,8 +131,7 @@ pub(super) fn handle_endpoint_subroute(
             };
             let res = state
                 .bridge
-                .generation_state()
-                .try_mutate(expected, |_| mgr.add_endpoint_peer(&tag, &parsed));
+                .mutate_accounts(expected, &mgr, &state.auth_revoke, || mgr.add_endpoint_peer(&tag, &parsed));
             match res {
                 Ok((
                     new_gen,
@@ -229,8 +229,7 @@ pub(super) fn handle_endpoint_subroute(
                 };
                 let res = state
                     .bridge
-                    .generation_state()
-                    .try_mutate(expected, |_| mgr.patch_endpoint_peer(&tag, &id, &parsed));
+                    .mutate_accounts(expected, &mgr, &state.auth_revoke, || mgr.patch_endpoint_peer(&tag, &id, &parsed));
                 return match res {
                     Ok((
                         new_gen,
@@ -287,8 +286,7 @@ pub(super) fn handle_endpoint_subroute(
                 };
                 let res = state
                     .bridge
-                    .generation_state()
-                    .try_mutate(expected, |_| mgr.delete_endpoint_peer(&tag, &id));
+                    .mutate_accounts(expected, &mgr, &state.auth_revoke, || mgr.delete_endpoint_peer(&tag, &id));
                 return match res {
                     Ok((
                         new_gen,
@@ -419,91 +417,101 @@ pub(in crate::api_runtime) async fn handle_reload(
         Ok(e) => e,
         Err(msg) => return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers),
     };
-    execute_reload_op(
-        state,
+    let invoke = ApiReloadInvoke {
         expected_config_gen,
-        parsed.discard_runtime_mutations,
-        parsed.inline_config_json,
-        cors_headers,
-    )
-    .await
+        discard_runtime_mutations: parsed.discard_runtime_mutations,
+        allow_interruption: parsed.allow_interruption,
+        inline_config_json: parsed.inline_config_json,
+    };
+    match execute_reload_op(state, invoke).await {
+        Ok(outcome) => DispatchOutcome::json(
+            StatusCode::OK, render_reload_outcome(&outcome), cors_headers,
+        ),
+        Err(ReloadDispatchError::MissingCallback) => DispatchOutcome::json_err(
+            StatusCode::NOT_IMPLEMENTED,
+            "hot reload callback is not attached in this host",
+            cors_headers,
+        ),
+        Err(ReloadDispatchError::Host(failure)) => render_reload_failure(failure, cors_headers),
+    }
+}
+
+pub(in crate::api_runtime) enum ReloadDispatchError {
+    MissingCallback,
+    Host(ApiReloadFailure),
 }
 
 pub(in crate::api_runtime) async fn execute_reload_op(
     state: &ApiEndpointState,
-    expected_config_gen: Option<u64>,
-    discard_runtime_mutations: bool,
-    inline_config_json: Option<String>,
+    mut invoke: ApiReloadInvoke,
+) -> Result<ApiReloadOutcome, ReloadDispatchError> {
+    let (cur_gen, has_mut) = state.bridge.generation_state().snapshot();
+    let callback = state.bridge.reload_callback();
+    if invoke.expected_config_gen.is_some_and(|expected| expected != cur_gen)
+        || (has_mut && !invoke.discard_runtime_mutations && callback.is_none())
+    {
+        return Err(ReloadDispatchError::Host(ApiReloadFailure::Conflict {
+            config_gen: cur_gen,
+            has_runtime_mutations: has_mut,
+        }));
+    }
+    let callback = callback.ok_or(ReloadDispatchError::MissingCallback)?;
+    invoke.expected_config_gen = Some(cur_gen);
+    callback.reload(invoke).await.map_err(ReloadDispatchError::Host)
+}
+
+pub(in crate::api_runtime) fn render_reload_outcome(outcome: &ApiReloadOutcome) -> String {
+    let mut body = String::with_capacity(256);
+    let _ = write!(
+        body,
+        "{{\"ok\":true,\"configGen\":{},\"hasRuntimeMutations\":{},\"drainingGenerations\":{},\"listenerAddrs\":[",
+        outcome.config_gen,
+        outcome.has_runtime_mutations,
+        outcome.draining_generations,
+    );
+    for (i, addr) in outcome.listener_addrs.iter().enumerate() {
+        if i > 0 {
+            body.push(',');
+        }
+        push_json_str(&mut body, &addr.to_string());
+    }
+    body.push_str("],\"apiListenerAddrs\":[");
+    for (i, addr) in outcome.api_listener_addrs.iter().enumerate() {
+        if i > 0 {
+            body.push(',');
+        }
+        push_json_str(&mut body, &addr.to_string());
+    }
+    body.push_str("]}");
+    body
+}
+
+fn render_reload_failure(
+    failure: ApiReloadFailure,
     cors_headers: Vec<(String, String)>,
 ) -> DispatchOutcome {
-    let cur_gen = state.bridge.config_gen();
-    let has_mut = state.bridge.has_runtime_mutations();
-    if expected_config_gen.is_some_and(|exp| exp != cur_gen)
-        || (has_mut && expected_config_gen.is_none() && !discard_runtime_mutations)
-    {
-        let body = format!(
-            "{{\"error\":\"reload conflict\",\"configGen\":{cur_gen},\"hasRuntimeMutations\":{has_mut}}}"
-        );
-        return DispatchOutcome::json(StatusCode::CONFLICT, body, cors_headers);
-    }
-    let Some(cb) = state.bridge.reload_callback() else {
-        return DispatchOutcome::json_err(
-            StatusCode::NOT_IMPLEMENTED,
-            "hot reload callback is not attached in this host",
-            cors_headers,
-        );
-    };
-    let invoke = ApiReloadInvoke {
-        expected_config_gen,
-        discard_runtime_mutations,
-        inline_config_json,
-    };
-    let res = tokio::task::spawn_blocking(move || cb.reload(invoke)).await;
-    match res {
-        Ok(Ok(outcome)) => {
-            let mut body = String::with_capacity(256);
-            let _ = write!(
-                body,
-                "{{\"ok\":true,\"configGen\":{},\"hasRuntimeMutations\":{},\"drainingGenerations\":{},\"listenerAddrs\":[",
-                outcome.config_gen,
-                outcome.has_runtime_mutations,
-                outcome.draining_generations,
-            );
-            for (i, addr) in outcome.listener_addrs.iter().enumerate() {
-                if i > 0 {
-                    body.push(',');
-                }
-                push_json_str(&mut body, &addr.to_string());
-            }
-            body.push_str("],\"apiListenerAddrs\":[");
-            for (i, addr) in outcome.api_listener_addrs.iter().enumerate() {
-                if i > 0 {
-                    body.push(',');
-                }
-                push_json_str(&mut body, &addr.to_string());
-            }
-            body.push_str("]}");
-            DispatchOutcome::json(StatusCode::OK, body, cors_headers)
-        }
-        Ok(Err(ApiReloadFailure::Conflict {
+    match failure {
+        ApiReloadFailure::Conflict {
             config_gen,
             has_runtime_mutations,
-        })) => {
+        } => {
             let body = format!(
                 "{{\"error\":\"reload conflict\",\"configGen\":{config_gen},\"hasRuntimeMutations\":{has_runtime_mutations}}}"
             );
             DispatchOutcome::json(StatusCode::CONFLICT, body, cors_headers)
         }
-        Ok(Err(ApiReloadFailure::InvalidConfig(msg))) => {
+        ApiReloadFailure::Blocked(reason) =>
+            DispatchOutcome::json_err(StatusCode::CONFLICT, &reason, cors_headers),
+        ApiReloadFailure::InvalidConfig(msg) => {
             DispatchOutcome::json_err(StatusCode::BAD_REQUEST, &msg, cors_headers)
         }
-        Ok(Err(ApiReloadFailure::Prepare(msg))) => {
+        ApiReloadFailure::Prepare(msg) => {
             DispatchOutcome::json_err(StatusCode::UNPROCESSABLE_ENTITY, &msg, cors_headers)
         }
-        Ok(Err(ApiReloadFailure::Start(msg))) => {
+        ApiReloadFailure::Start(msg) => {
             DispatchOutcome::json_err(StatusCode::INTERNAL_SERVER_ERROR, &msg, cors_headers)
         }
-        Ok(Err(ApiReloadFailure::Unavailable)) | Err(_) => DispatchOutcome::json_err(
+        ApiReloadFailure::Unavailable => DispatchOutcome::json_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "reload service unavailable",
             cors_headers,

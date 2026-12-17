@@ -197,6 +197,10 @@ pub(super) fn run_supervisor(shared: &CoreShared, owned: &mut CoreOwned) -> Core
         if let Some(failure) = poll_tun_failure(owned) {
             break Some(failure);
         }
+        if shared.retirement_due() {
+            shared.request_shutdown();
+            break dns_failure(owned);
+        }
         shared.wait_poll_or_shutdown(owned.monitor_poll_interval);
     };
     let shutdown_started_at = shared.begin_stopping();

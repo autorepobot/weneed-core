@@ -17,11 +17,11 @@ use weneed_config_adapter::{
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::InboundIdentity;
 
-use crate::api_runtime::sni_or_local_ip_matches_cert;
-use crate::listener_socket::InboundStreamIo;
-use crate::proxy_protocol::InboundEndpointContext;
-use crate::raw_tls_config::PreparedServerTls;
-use crate::reality_async::RustlsAsyncStream;
+use crate::tls_bridge::sni_or_local_ip_matches_cert;
+use weneed_platform_net::listener_socket::InboundStreamIo;
+use weneed_stream_transport::proxy_protocol::InboundEndpointContext;
+use weneed_tls_certs::raw_tls_config::PreparedServerTls;
+use weneed_stream_transport::reality_async::RustlsAsyncStream;
 
 pub(super) const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
 pub(super) const MAX_HTTP_HEADERS: usize = 128;
@@ -35,7 +35,7 @@ pub(super) enum InboundTransport {
         Box<
             RustlsAsyncStream<
                 rustls::ServerConnection,
-                crate::prefixed_io::PrefixedIo<InboundStreamIo>,
+                weneed_platform_net::prefixed_io::PrefixedIo<InboundStreamIo>,
             >,
         >,
     ),
@@ -50,14 +50,14 @@ pub(super) enum InboundTransport {
 }
 
 struct MtlsIoGuard {
-    admission: crate::tls_client_auth::ClientCertificateAdmission,
+    admission: weneed_tls_certs::tls_client_auth::ClientCertificateAdmission,
     invalidated: Arc<std::sync::atomic::AtomicBool>,
     waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
     monitor: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl MtlsIoGuard {
-    fn from_admission(admission: crate::tls_client_auth::ClientCertificateAdmission) -> Option<Self> {
+    fn from_admission(admission: weneed_tls_certs::tls_client_auth::ClientCertificateAdmission) -> Option<Self> {
         if !admission.needs_monitoring() {
             return None;
         }
@@ -177,14 +177,14 @@ impl InboundClientIo {
     pub fn from_tls(
         stream: RustlsAsyncStream<
             rustls::ServerConnection,
-            crate::prefixed_io::PrefixedIo<TcpStream>,
+            weneed_platform_net::prefixed_io::PrefixedIo<TcpStream>,
         >,
         local_addr: SocketAddr,
         peer_addr: SocketAddr,
     ) -> Self {
         let endpoint = InboundEndpointContext::direct_tcp(local_addr, peer_addr);
         // Adapt callers still providing TcpStream-backed RustlsAsyncStream via from_tls_with_context when available.
-        let adapted = stream.map_io(|io| crate::prefixed_io::PrefixedIo {
+        let adapted = stream.map_io(|io| weneed_platform_net::prefixed_io::PrefixedIo {
             io: InboundStreamIo::Tcp(io.io),
             prefix: io.prefix,
         });
@@ -194,7 +194,7 @@ impl InboundClientIo {
     pub fn from_tls_with_context(
         stream: RustlsAsyncStream<
             rustls::ServerConnection,
-            crate::prefixed_io::PrefixedIo<InboundStreamIo>,
+            weneed_platform_net::prefixed_io::PrefixedIo<InboundStreamIo>,
         >,
         endpoint: InboundEndpointContext,
     ) -> Self {
@@ -210,10 +210,10 @@ impl InboundClientIo {
     pub fn from_tls_with_context_and_mtls(
         stream: RustlsAsyncStream<
             rustls::ServerConnection,
-            crate::prefixed_io::PrefixedIo<InboundStreamIo>,
+            weneed_platform_net::prefixed_io::PrefixedIo<InboundStreamIo>,
         >,
         endpoint: InboundEndpointContext,
-        admission: crate::tls_client_auth::ClientCertificateAdmission,
+        admission: weneed_tls_certs::tls_client_auth::ClientCertificateAdmission,
     ) -> Self {
         Self {
             transport: InboundTransport::Tls(Box::new(stream)),
@@ -526,7 +526,7 @@ pub async fn accept_proxy_tls_with_context(
     handshake_timeout: Duration,
     cancellation: &CancellationToken,
 ) -> io::Result<InboundClientIo> {
-    let prefixed = crate::prefixed_io::PrefixedIo {
+    let prefixed = weneed_platform_net::prefixed_io::PrefixedIo {
         io: stream.into(),
         prefix: bytes::Bytes::from(prefix),
     };
@@ -538,7 +538,7 @@ pub async fn accept_proxy_tls_with_context(
         biased;
         () = cancellation.cancelled() => return Err(io::Error::from(io::ErrorKind::Interrupted)),
         () = tokio::time::sleep_until(deadline.into()) => return Err(io::Error::from(io::ErrorKind::TimedOut)),
-        res = crate::raw_tls_config::accept_server_tls_async(
+        res = crate::tls_bridge::accept_server_tls_async(
             prefixed,
             &tls_endpoint,
             verified_ip,
@@ -547,8 +547,8 @@ pub async fn accept_proxy_tls_with_context(
         ) => res,
     };
     let tls_stream = match hs? {
-        crate::raw_tls_config::AcceptServerTlsOutcome::Established(stream) => stream,
-        crate::raw_tls_config::AcceptServerTlsOutcome::AcmeChallengeServed => {
+        crate::tls_bridge::AcceptServerTlsOutcome::Established(stream) => stream,
+        crate::tls_bridge::AcceptServerTlsOutcome::AcmeChallengeServed => {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "ACME tls-alpn-01 challenge completed",
@@ -804,7 +804,7 @@ mod http_proxy_tls_accept_tests {
         {
             let (srv_plan, cert_der) = make_ip_san_tls_plan("127.0.0.1");
             let prepared =
-                crate::raw_tls_config::prepared_server_with_admission(&srv_plan).unwrap();
+                weneed_tls_certs::raw_tls_config::prepared_server_with_admission(&srv_plan).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (cli_res, acc_res) =
@@ -816,7 +816,7 @@ mod http_proxy_tls_accept_tests {
             // Simulate PROXY v2 rewriting dst (route_local) to 198.51.100.42:443 while physical
             // socket_local remains 127.0.0.1:<port>.
             let mut ep =
-                crate::proxy_protocol::InboundEndpointContext::direct_tcp(socket_local, peer_addr);
+                weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(socket_local, peer_addr);
             ep.route_local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)), 443);
 
             let mut roots = rustls::RootCertStore::empty();
@@ -834,13 +834,13 @@ mod http_proxy_tls_accept_tests {
                 ),
             )
             .unwrap();
-            let mut cli_tls = crate::reality_async::RustlsAsyncStream::new(cli_tcp, cli_conn);
+            let mut cli_tls = weneed_stream_transport::reality_async::RustlsAsyncStream::new(cli_tcp, cli_conn);
             let cancel = CancellationToken::new();
 
             let (cli_hs, srv_hs) = tokio::join!(
                 cli_tls.complete_client_handshake(),
                 accept_proxy_tls_with_context(
-                    crate::listener_socket::InboundStreamIo::Tcp(srv_tcp),
+                    weneed_platform_net::listener_socket::InboundStreamIo::Tcp(srv_tcp),
                     Vec::new(),
                     ep,
                     &prepared,
@@ -866,7 +866,7 @@ mod http_proxy_tls_accept_tests {
         {
             let (srv_plan, cert_der) = make_ip_san_tls_plan("198.51.100.42");
             let prepared =
-                crate::raw_tls_config::prepared_server_with_admission(&srv_plan).unwrap();
+                weneed_tls_certs::raw_tls_config::prepared_server_with_admission(&srv_plan).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (cli_res, acc_res) =
@@ -875,7 +875,7 @@ mod http_proxy_tls_accept_tests {
             let (srv_tcp, peer_addr) = acc_res.unwrap();
             let socket_local = srv_tcp.local_addr().unwrap();
             let mut ep =
-                crate::proxy_protocol::InboundEndpointContext::direct_tcp(socket_local, peer_addr);
+                weneed_stream_transport::proxy_protocol::InboundEndpointContext::direct_tcp(socket_local, peer_addr);
             ep.route_local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)), 443);
 
             let mut roots = rustls::RootCertStore::empty();
@@ -893,13 +893,13 @@ mod http_proxy_tls_accept_tests {
                 ),
             )
             .unwrap();
-            let mut cli_tls = crate::reality_async::RustlsAsyncStream::new(cli_tcp, cli_conn);
+            let mut cli_tls = weneed_stream_transport::reality_async::RustlsAsyncStream::new(cli_tcp, cli_conn);
             let cancel = CancellationToken::new();
 
             let (_cli_hs, srv_hs) = tokio::join!(
                 cli_tls.complete_client_handshake(),
                 accept_proxy_tls_with_context(
-                    crate::listener_socket::InboundStreamIo::Tcp(srv_tcp),
+                    weneed_platform_net::listener_socket::InboundStreamIo::Tcp(srv_tcp),
                     Vec::new(),
                     ep,
                     &prepared,

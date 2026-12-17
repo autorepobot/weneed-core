@@ -514,6 +514,9 @@ impl RealityCpuOwner {
     }
 
     fn stop_and_join(&mut self) -> io::Result<()> {
+        if self.workers.is_empty() {
+            return Ok(());
+        }
         self.handle.state.stop.cancel();
         self.handle.slots.close();
         // A reserved mpsc slot may make an empty queue appear full. Stopping

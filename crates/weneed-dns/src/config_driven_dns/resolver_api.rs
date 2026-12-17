@@ -1087,28 +1087,69 @@ pub fn spawn_configured_network_with_platform(
     plan: &PreparedDnsPlan,
     platform: PlatformNetwork,
 ) -> Result<ConfiguredNetworkParts, ConfiguredNetworkSpawnError> {
-    validate_configured_network_start(plan, &platform)?;
-    let network_cancellation = CancellationToken::new();
-    let live_reload = crate::live_reload::current_registry().or_else(|| plan.live_reload.clone());
-    let doh_pool = plan
-        .requires_doh_pool()
-        .then(|| match &plan.doh_roots {
-            Some(roots) => ConfiguredDohPool::from_roots_with_live_reload(
-                roots.as_ref().clone(),
-                DohTrustIdentity::ConfiguredPemRoots,
-                live_reload.as_ref(),
-                platform.clone(),
-                network_cancellation.clone(),
-            ),
-            None => ConfiguredDohPool::public_webpki_with_live_reload(
-                live_reload.as_ref(),
-                platform.clone(),
-                network_cancellation.clone(),
-            ),
+    ConfiguredNetworkStartup::prepare(plan, platform)?.start()
+}
+
+/// Open the configured profile before the host activates any consumer of
+/// persisted routing choices. No owner thread is running at this point.
+pub struct ConfiguredNetworkStartup {
+    plan: PreparedDnsPlan,
+    doh_pool: Option<ConfiguredDohPool>,
+    platform: PlatformNetwork,
+    network_cancellation: CancellationToken,
+    state: Option<Arc<state_store::StateStore>>,
+    disk_cache: Option<disk_cache::DiskCache>,
+}
+
+impl ConfiguredNetworkStartup {
+    /// # Errors
+    /// Returns the validation, TLS, or profile failure before starting the owner.
+    pub fn prepare(
+        plan: &PreparedDnsPlan,
+        platform: PlatformNetwork,
+    ) -> Result<Self, ConfiguredNetworkSpawnError> {
+        validate_configured_network_start(plan, &platform)?;
+        let network_cancellation = CancellationToken::new();
+        let live_reload = crate::live_reload::current_registry().or_else(|| plan.live_reload.clone());
+        let doh_pool = plan
+            .requires_doh_pool()
+            .then(|| match &plan.doh_roots {
+                Some(roots) => ConfiguredDohPool::from_roots_with_live_reload(
+                    roots.as_ref().clone(),
+                    DohTrustIdentity::ConfiguredPemRoots,
+                    live_reload.as_ref(),
+                    platform.clone(),
+                    network_cancellation.clone(),
+                ),
+                None => ConfiguredDohPool::public_webpki_with_live_reload(
+                    live_reload.as_ref(),
+                    platform.clone(),
+                    network_cancellation.clone(),
+                ),
+            })
+            .transpose()
+            .map_err(|_: DohPoolBuildError| ConfiguredNetworkSpawnError::DohTlsProfile)?;
+        let (state, disk_cache) = open_native_state_and_cache(plan)?;
+        Ok(Self {
+            plan: plan.clone(),
+            doh_pool,
+            platform,
+            network_cancellation,
+            state,
+            disk_cache,
         })
-        .transpose()
-        .map_err(|_: DohPoolBuildError| ConfiguredNetworkSpawnError::DohTlsProfile)?;
-    spawn_configured_network_owned(plan, doh_pool, platform, network_cancellation)
+    }
+
+    #[must_use]
+    pub fn state_store(&self) -> Option<&Arc<state_store::StateStore>> {
+        self.state.as_ref()
+    }
+
+    /// # Errors
+    /// Returns the owner startup failure after joining a partially started thread.
+    pub fn start(self) -> Result<ConfiguredNetworkParts, ConfiguredNetworkSpawnError> {
+        spawn_configured_network_owned(self)
+    }
 }
 
 pub(super) fn validate_configured_network_start(
@@ -1120,6 +1161,9 @@ pub(super) fn validate_configured_network_start(
     }
     if plan.requires_remote_dispatcher() && !plan.has_remote_dispatcher() {
         return Err(ConfiguredNetworkSpawnError::RemoteDispatcherUnavailable);
+    }
+    if !plan.detours_ready() {
+        return Err(ConfiguredNetworkSpawnError::DetourUnavailable);
     }
     platform
         .validate_coverage(&plan.required_platform_purposes())
@@ -1185,13 +1229,12 @@ fn wait_owner_startup(
     }
 }
 
-pub(super) fn spawn_configured_network_owned(
-    plan: &PreparedDnsPlan,
-    doh_pool: Option<ConfiguredDohPool>,
-    platform: PlatformNetwork,
-    network_cancellation: CancellationToken,
+fn spawn_configured_network_owned(
+    startup: ConfiguredNetworkStartup,
 ) -> Result<ConfiguredNetworkParts, ConfiguredNetworkSpawnError> {
-    let (state, disk_cache) = open_native_state_and_cache(plan)?;
+    let ConfiguredNetworkStartup {
+        plan, doh_pool, platform, network_cancellation, state, disk_cache,
+    } = startup;
     let (commands, command_receiver) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
     let (cancellation, cancellation_receiver) = watch::channel(false);
     let counters = Arc::new(SharedCounters::default());
@@ -1218,7 +1261,8 @@ pub(super) fn spawn_configured_network_owned(
     });
     let owner_shared = Arc::clone(&shared);
     let state_for_thread = state.clone();
-    let prepared = plan.clone();
+    let native = plan.native.clone();
+    let prepared = plan;
     let (startup, startup_receiver) = std_mpsc::sync_channel(1);
     let join = thread::Builder::new()
         .name(OWNER_THREAD_NAME.to_owned())
@@ -1280,7 +1324,7 @@ pub(super) fn spawn_configured_network_owned(
     Ok(ConfiguredNetworkParts {
         resolver: ConfiguredDnsResolver {
             shared: Arc::clone(&shared),
-            native: plan.native.clone(),
+            native,
         },
         dialer: ConfiguredTcpDialer { shared },
         owner,

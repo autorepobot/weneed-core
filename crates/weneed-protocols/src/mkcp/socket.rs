@@ -8,12 +8,12 @@ use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 
-use crate::anti_dpi::UdpNoiseSender;
+use weneed_platform_net::anti_dpi::UdpNoiseSender;
 use crate::{NetworkAuthority, PathLease};
 
 /// Connected UDP with admission checked at the actual nonblocking syscall.
 pub struct LeasedUdp {
-    pub socket: crate::platform_network::OutboundSocket<UdpSocket>,
+    pub socket: weneed_platform_net::platform_network::OutboundSocket<UdpSocket>,
     pub authority: NetworkAuthority,
     pub lease: PathLease,
     pub udp_noise: Option<Arc<Mutex<UdpNoiseSender>>>,

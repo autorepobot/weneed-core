@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-#[cfg(not(feature = "tun-tcp"))]
+#[cfg(not(feature = "udp-relay"))]
 use weneed_config_adapter::AddressPlan;
 use weneed_config_adapter::{
     GeneralQuicLimits, NativeConnectionPolicyPlan, NativeQuicGeneralPlan, NativeStatsPlan,
@@ -15,7 +15,7 @@ use weneed_config_adapter::{
     OutboundProtocolPlan,
 };
 use weneed_platform_net::netns_runtime::tun_excluded_ifnames;
-use weneed_routing_core::AddressSelector;
+use weneed_routing_core::{AddressSelector, DetourGroups};
 
 use crate::config_driven_dns::ConfiguredDnsResolver;
 use crate::config_driven_dns::state_store::sha256_bytes;
@@ -29,7 +29,7 @@ use crate::{CoreVlessClientConfig, PlatformNetwork};
 
 use super::detour_backend::PreparedRuleSets;
 use super::detour_backend::RuleSetDetourBackend;
-#[cfg(not(feature = "tun-tcp"))]
+#[cfg(not(feature = "udp-relay"))]
 use crate::raw_native::raw_physical_target;
 use super::{EventBusRuleSetSink, RuleSetStartupError, TunExcludeDnsMonitor};
 
@@ -74,76 +74,6 @@ impl<'a> DetourConfigSource<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct DetourTransportNeeds(u8);
-
-impl DetourTransportNeeds {
-    const GRPC: u8 = 1 << 0;
-    const MKCP: u8 = 1 << 1;
-    const QUIC: u8 = 1 << 2;
-    const XHTTP: u8 = 1 << 3;
-
-    pub(super) fn from_outbounds(outbounds: &[OutboundHandlerPlan]) -> Self {
-        let mut mask = 0u8;
-        if cfg!(feature = "transport-grpc")
-            && outbounds.iter().any(|o| {
-                o.stream()
-                    .is_some_and(|s| s.network() == weneed_config_adapter::StreamNetwork::Grpc)
-            })
-        {
-            mask |= Self::GRPC;
-        }
-        if cfg!(feature = "transport-mkcp")
-            && outbounds
-                .iter()
-                .any(|o| o.stream().and_then(weneed_config_adapter::StreamPlan::mkcp).is_some())
-        {
-            mask |= Self::MKCP;
-        }
-        if cfg!(any(feature = "transport-quic", feature = "transport-xhttp-h3"))
-            && outbounds.iter().filter_map(|o| o.stream()).any(|s| {
-                #[cfg(feature = "transport-xhttp-h3")]
-                if crate::xhttp_h3_outbound::is_h3(s)
-                    || crate::xhttp_h3_outbound::has_h3_download(s)
-                {
-                    return true;
-                }
-                cfg!(feature = "transport-quic") && s.quic().is_some()
-            })
-        {
-            mask |= Self::QUIC;
-        }
-        if cfg!(feature = "transport-xhttp")
-            && outbounds
-                .iter()
-                .any(|o| o.stream().and_then(weneed_config_adapter::StreamPlan::xhttp).is_some())
-        {
-            mask |= Self::XHTTP;
-        }
-        Self(mask)
-    }
-
-    #[cfg(feature = "transport-grpc")]
-    const fn grpc(self) -> bool {
-        (self.0 & Self::GRPC) != 0
-    }
-
-    #[cfg(feature = "transport-mkcp")]
-    const fn mkcp(self) -> bool {
-        (self.0 & Self::MKCP) != 0
-    }
-
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    const fn quic(self) -> bool {
-        (self.0 & Self::QUIC) != 0
-    }
-
-    #[cfg(feature = "transport-xhttp")]
-    const fn xhttp(self) -> bool {
-        (self.0 & Self::XHTTP) != 0
-    }
-}
-
 struct DetourBaseState<'a> {
     tun_entries: Vec<DetourTunEntry<'a>>,
     tuns: &'a [weneed_config_adapter::NativeTunPlan],
@@ -151,7 +81,6 @@ struct DetourBaseState<'a> {
     policy_enforcer: Arc<crate::PolicyEnforcer>,
     stats: Arc<crate::stats_runtime::StatsCollector>,
     streams: crate::connection_budget::StreamBudget,
-    quic_max_memory_bytes: u64,
 }
 
 fn build_full_config_detour_state(config: &CoreConfigPlan) -> DetourBaseState<'_> {
@@ -212,11 +141,10 @@ fn build_full_config_detour_state(config: &CoreConfigPlan) -> DetourBaseState<'_
         policy_enforcer,
         stats,
         streams,
-        quic_max_memory_bytes: config.quic_limits().max_memory_bytes,
     }
 }
 
-fn build_outbounds_only_detour_state(source: DetourConfigSource<'_>) -> DetourBaseState<'_> {
+fn build_outbounds_only_detour_state() -> DetourBaseState<'static> {
     let ntp_clock = crate::live_reload::current_registry().map_or_else(
         || Arc::new(crate::ntp_sync::NtpClock::new(false)),
         |reg| reg.ntp_clock(),
@@ -239,7 +167,6 @@ fn build_outbounds_only_detour_state(source: DetourConfigSource<'_>) -> DetourBa
         policy_enforcer,
         stats,
         streams,
-        quic_max_memory_bytes: source.quic_limits().max_memory_bytes,
     }
 }
 
@@ -296,104 +223,14 @@ pub(super) struct DetourDialEnv<'a> {
     pub(super) active_tun_subnets: crate::tcp_outbound::raw::ActiveTunSubnets,
     #[cfg(target_os = "linux")]
     pub(super) netns_map: Option<crate::tcp_outbound::raw::LinuxNetnsMap>,
-    pub(super) ntp_clock: Arc<crate::ntp_sync::NtpClock>,
     pub(super) policy_enforcer: Arc<crate::PolicyEnforcer>,
     pub(super) stats: Arc<crate::stats_runtime::StatsCollector>,
     pub(super) streams: crate::connection_budget::StreamBudget,
     pub(super) selector: Arc<dyn AddressSelector>,
     pub(super) resolution_backend: Option<ServerResolutionBackend>,
-    #[cfg(feature = "transport-grpc")]
-    pub(super) grpc: Option<Arc<std::sync::Mutex<crate::grpc_client::GrpcClientRegistry>>>,
-    #[cfg(feature = "transport-mkcp")]
-    pub(super) mkcp: Option<Arc<crate::mkcp::client::ClientDrivers>>,
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    pub(super) quic: Option<Arc<crate::vless_quic::client::ClientRegistry>>,
-    #[cfg(feature = "transport-xhttp")]
-    pub(super) xhttp_tasks: Option<Arc<crate::xhttp_tcp_tasks::XhttpTcpTasks>>,
     pub(super) owners: Arc<DetourTransportOwners>,
     pub(super) backend: Arc<RuleSetDetourBackend>,
     pub(super) wireguard_runtimes: HashMap<Box<str>, Arc<crate::wireguard::WireguardEndpointRuntime>>,
-}
-
-struct DetourTransportHandles {
-    #[cfg(feature = "transport-grpc")]
-    grpc: Option<Arc<std::sync::Mutex<crate::grpc_client::GrpcClientRegistry>>>,
-    #[cfg(feature = "transport-mkcp")]
-    mkcp: Option<Arc<crate::mkcp::client::ClientDrivers>>,
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    quic: Option<Arc<crate::vless_quic::client::ClientRegistry>>,
-    #[cfg(feature = "transport-xhttp")]
-    xhttp_tasks: Option<Arc<crate::xhttp_tcp_tasks::XhttpTcpTasks>>,
-    owners: Arc<DetourTransportOwners>,
-}
-
-fn build_detour_transport_handles(
-    needs: DetourTransportNeeds,
-    quic_max_memory_bytes: u64,
-    ntp_clock: &Arc<crate::ntp_sync::NtpClock>,
-    local_hub: Arc<crate::dial_detour::DetourHub>,
-) -> DetourTransportHandles {
-    #[cfg(not(any(
-        feature = "transport-grpc",
-        feature = "transport-mkcp",
-        feature = "transport-quic",
-        feature = "transport-xhttp-h3",
-        feature = "transport-xhttp"
-    )))]
-    let _ = needs;
-    #[cfg(feature = "transport-grpc")]
-    let grpc = needs.grpc().then(|| {
-        Arc::new(std::sync::Mutex::new(
-            crate::grpc_client::GrpcClientRegistry::default(),
-        ))
-    });
-    #[cfg(feature = "transport-mkcp")]
-    let mkcp = needs
-        .mkcp()
-        .then(|| Arc::new(crate::mkcp::client::ClientDrivers::new(32)));
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    let quic = needs.quic().then(|| {
-        let registry = crate::vless_quic::client::ClientRegistry::new(32, 16);
-        let registry = match crate::connection_budget::current_resource_budgets() {
-            Some(budgets) => {
-                registry.with_shared_memory_budget(Arc::clone(&budgets.quic_memory))
-            }
-            None => registry.with_memory_budget(quic_max_memory_bytes),
-        };
-        Arc::new(registry)
-    });
-    #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
-    let _ = quic_max_memory_bytes;
-    #[cfg(feature = "transport-xhttp")]
-    let xhttp_tasks = needs
-        .xhttp()
-        .then(|| Arc::new(crate::xhttp_tcp_tasks::XhttpTcpTasks::new()));
-
-    let owners = Arc::new(DetourTransportOwners {
-        #[cfg(feature = "transport-grpc")]
-        _grpc: grpc.clone(),
-        #[cfg(feature = "transport-mkcp")]
-        _mkcp: mkcp.clone(),
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-        _quic: quic.clone(),
-        #[cfg(feature = "transport-xhttp")]
-        _xhttp_tasks: xhttp_tasks.clone(),
-        _ntp_clock: Some(Arc::clone(ntp_clock)),
-        _detour_backend: None,
-        _detour_hub: Some(local_hub),
-    });
-
-    DetourTransportHandles {
-        #[cfg(feature = "transport-grpc")]
-        grpc,
-        #[cfg(feature = "transport-mkcp")]
-        mkcp,
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-        quic,
-        #[cfg(feature = "transport-xhttp")]
-        xhttp_tasks,
-        owners,
-    }
 }
 
 impl<'a> DetourDialEnv<'a> {
@@ -408,7 +245,6 @@ impl<'a> DetourDialEnv<'a> {
         source: DetourConfigSource<'a>,
         platform: &PlatformNetwork,
         dns_slot: Option<&Arc<OnceLock<ConfiguredDnsResolver>>>,
-        needs: DetourTransportNeeds,
     ) -> Result<Self, RuleSetStartupError> {
         let parent_detour_hub = platform.detour_hub();
         let local_hub = crate::dial_detour::DetourHub::new();
@@ -432,16 +268,18 @@ impl<'a> DetourDialEnv<'a> {
 
         let base = match source {
             DetourConfigSource::Full(config) => build_full_config_detour_state(config),
-            DetourConfigSource::OutboundsOnly { .. } => build_outbounds_only_detour_state(source),
+            DetourConfigSource::OutboundsOnly { .. } => build_outbounds_only_detour_state(),
         };
         let selector: Arc<dyn AddressSelector> = Arc::new(weneed_routing_core::FirstAddress);
         let resolution_backend =
             dns_slot.map(|slot| ServerResolutionBackend::configured(Arc::clone(slot)));
-        let transports = build_detour_transport_handles(
-            needs,
-            base.quic_max_memory_bytes,
-            &base.ntp_clock,
+        let owners = DetourTransportOwners::cached(
+            base.ntp_clock,
             local_hub,
+            Arc::clone(&backend.relays),
+            backend.shutdown.clone(),
+            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            source.quic_limits().max_memory_bytes,
         );
 
         Ok(Self {
@@ -452,21 +290,12 @@ impl<'a> DetourDialEnv<'a> {
             active_tun_subnets,
             #[cfg(target_os = "linux")]
             netns_map,
-            ntp_clock: base.ntp_clock,
             policy_enforcer: base.policy_enforcer,
             stats: base.stats,
             streams: base.streams,
             selector,
             resolution_backend,
-            #[cfg(feature = "transport-grpc")]
-            grpc: transports.grpc,
-            #[cfg(feature = "transport-mkcp")]
-            mkcp: transports.mkcp,
-            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-            quic: transports.quic,
-            #[cfg(feature = "transport-xhttp")]
-            xhttp_tasks: transports.xhttp_tasks,
-            owners: transports.owners,
+            owners,
             backend,
             wireguard_runtimes: HashMap::new(),
         })
@@ -655,6 +484,7 @@ fn prepare_freedom_detour(
         DetourConfigSource::OutboundsOnly { .. } => base_platform.clone(),
     };
     Ok(PreparedDetour::Direct {
+        upstream_selection: None,
         meta: DetourMeta::new(outbound.tag(), "direct", TargetHostFamily::Unknown),
         platform: Box::new(leaf_platform),
         sources: freedom.dial_sources(),
@@ -709,7 +539,7 @@ fn prepare_wireguard_detour(
                 res_backend,
                 Arc::clone(&env.policy_enforcer),
                 Arc::clone(&env.stats) as crate::stats_runtime::DynStatsCollector,
-                Arc::clone(&env.ntp_clock),
+                Arc::clone(env.owners.clock()),
                 env.streams.clone(),
                 Arc::clone(&counters),
             )
@@ -745,17 +575,19 @@ fn prepare_wireguard_detour(
                 res_backend,
                 Arc::clone(&env.policy_enforcer),
                 Arc::clone(&env.stats) as crate::stats_runtime::DynStatsCollector,
-                Arc::clone(&env.ntp_clock),
+                Arc::clone(env.owners.clock()),
                 env.streams.clone(),
                 Arc::clone(&counters),
             )
             .with_resource_budgets(wg_budgets),
         );
+        env.owners.register_wireguard(Arc::clone(&rt));
         env.wireguard_runtimes
             .insert(wg_plan.tag.clone(), Arc::clone(&rt));
         rt
     };
     Ok(PreparedDetour::Proxy {
+        upstream_selection: None,
         meta: DetourMeta::new(
             outbound.tag(),
             "wireguard",
@@ -796,7 +628,7 @@ pub(super) fn prepare_leaf_detour(
 
 pub(super) fn prepare_raw_native_detour(
     source: DetourConfigSource<'_>,
-    _idx: usize,
+    idx: usize,
     outbound: &OutboundHandlerPlan,
     client: Option<&CoreVlessClientConfig>,
     env: &mut Option<DetourDialEnv<'_>>,
@@ -808,16 +640,16 @@ pub(super) fn prepare_raw_native_detour(
     let dial = outbound.dial_options();
     let ob_dial = env.build_platform(dial, true)?;
     let counters = Arc::new(RawCounters::default());
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let ws_mode = crate::vless_raw_native::WsDomainResolutionMode::Scoped;
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let ws_mode = crate::vless_raw_native::WsDomainResolutionMode::Startup;
     let download_platform = outbound
         .stream()
         .and_then(weneed_config_adapter::StreamPlan::xhttp_download)
         .map(|leg| env.build_platform(&leg.dial_options, true).map(|dial| dial.platform))
         .transpose()?;
-    let endpoint = RawNativeEndpoint::prepare(
+    let endpoint = env.owners.prepare_endpoint(
         outbound,
         crate::vless_raw_native::RawEndpointPrepareContext {
             platform: ob_dial.platform,
@@ -829,28 +661,18 @@ pub(super) fn prepare_raw_native_detour(
             ws_domain_mode: ws_mode,
             quic_general: source.quic(),
             quic_limits: source.quic_limits(),
-            runtime: Some(crate::vless_raw_native::RawEndpointRuntime {
-                #[cfg(feature = "transport-mkcp")]
-                mkcp: env.mkcp.as_deref(),
-                #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-                quic: env.quic.as_ref(),
-                #[cfg(feature = "transport-xhttp")]
-                xhttp: env.xhttp_tasks.as_ref(),
-                ..crate::vless_raw_native::RawEndpointRuntime::new(&env.ntp_clock)
-            }),
+            runtime: Some(env.owners.runtime(outbound)),
         },
+        idx,
     )
     .map_err(|_| RuleSetStartupError::DetourUnavailable)?;
     #[cfg(feature = "transport-grpc")]
     let mut endpoint = endpoint;
     #[cfg(feature = "transport-grpc")]
-    if let (Some(pool), Some(grpc_reg)) = (endpoint.grpc_mut(), env.grpc.as_ref()) {
-        grpc_reg
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(pool);
+    if let Some(pool) = endpoint.grpc_mut() {
+        env.owners.register(pool);
     }
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let startup_ws_target = endpoint.startup_physical_address_slot().and_then(|slot| {
         let (AddressPlan::Domain(domain), port, resolver) = raw_physical_target(outbound)? else {
             return None;
@@ -862,10 +684,11 @@ pub(super) fn prepare_raw_native_detour(
             slot,
         })
     });
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     let startup_ws_target: Option<StartupWsTarget> = None;
 
     Ok(PreparedDetour::Proxy {
+        upstream_selection: None,
         meta: detour_meta_for_outbound(outbound),
         endpoint: Arc::new(endpoint),
         counters,
@@ -876,8 +699,13 @@ pub(super) fn prepare_raw_native_detour(
 }
 
 impl PreparedRuleSets {
-    pub(crate) fn set_outbound_groups(&self, registry: Arc<crate::OutboundGroupRegistry>) {
-        let _ = self.group_registry_slot.set(registry);
+    pub(crate) fn bind_outbound_groups(
+        &self,
+        registry: Option<&Arc<crate::OutboundGroupRegistry>>,
+    ) -> Result<(), RuleSetStartupError> {
+        self.detour_groups
+            .bind(crate::outbound_group::detour_selector(registry))
+            .map_err(|_| RuleSetStartupError::DetourUnavailable)
     }
 
     pub(crate) fn attach_event_bus(&mut self, bus: Arc<crate::event_bus::EventBus>) {
@@ -893,7 +721,10 @@ impl PreparedRuleSets {
         let Some(runtime) = config.rule_sets().cloned() else {
             return Ok(None);
         };
-        let group_registry_slot = Arc::new(OnceLock::new());
+        if runtime.local_reloads.is_empty() && runtime.remote_groups.is_empty() {
+            return Ok(None);
+        }
+        let mut detour_groups = DetourGroups::default();
         let indices = runtime
             .remote_groups
             .iter()
@@ -904,7 +735,7 @@ impl PreparedRuleSets {
             platform,
             client,
             dns_slot.as_ref(),
-            &group_registry_slot,
+            &mut detour_groups,
         )?;
 
         let live_reload = crate::live_reload::current_registry();
@@ -925,9 +756,11 @@ impl PreparedRuleSets {
 
         let escape_platform = crate::outbound_group::build_internal_escape_platform(config, platform);
         Ok(Some(Self {
+            controls: super::control::Controls::new(&runtime),
+            updates: super::UpdateLease::new(),
             runtime,
             detours,
-            group_registry_slot,
+            detour_groups,
             platform: escape_platform,
             dns_slot,
             live_reload,
@@ -942,8 +775,7 @@ struct DetourPrepareCtx<'a, 'b> {
     base_platform: &'b PlatformNetwork,
     client: Option<&'b CoreVlessClientConfig>,
     env: Option<DetourDialEnv<'a>>,
-    group_registry_slot: &'b Arc<OnceLock<Arc<crate::OutboundGroupRegistry>>>,
-    fallback_registry: Option<Arc<crate::OutboundGroupRegistry>>,
+    detour_groups: &'b mut DetourGroups,
     cache: HashMap<usize, PreparedDetour>,
     visiting: HashSet<usize>,
 }
@@ -989,19 +821,12 @@ fn prepare_group_detour_node(
     let group_tag = outbounds.get(idx).map_or("group", OutboundHandlerPlan::tag);
     let group_meta = DetourMeta::new(group_tag, "group", TargetHostFamily::Unknown);
     match ctx.source {
-        DetourConfigSource::Full(config) => {
-            let fallback = ctx
-                .fallback_registry
-                .get_or_insert_with(|| Arc::new(crate::OutboundGroupRegistry::from_config(config)))
-                .clone();
-            Ok(PreparedDetour::Group {
-                meta: group_meta,
-                registry: Arc::clone(ctx.group_registry_slot),
-                fallback,
-                group_index: idx,
-                leaves,
-            })
-        }
+        DetourConfigSource::Full(_) => Ok(PreparedDetour::Group {
+            meta: group_meta,
+            selection: ctx.detour_groups.require(),
+            group_index: idx,
+            leaves,
+        }),
         DetourConfigSource::OutboundsOnly { .. } => Ok(PreparedDetour::StaticGroup {
             meta: group_meta,
             member_indices: top_group.member_indices().to_vec().into_boxed_slice(),
@@ -1029,23 +854,32 @@ fn prepare_outbound_node(
         if let OutboundProtocolPlan::Group(top_group) = outbound.protocol() {
             prepare_group_detour_node(ctx, idx, top_group)
         } else {
-            if let Some(upstream_idx) = outbound.dial_options().detour_index {
-                let _ = prepare_outbound_node(ctx, upstream_idx)?;
-            }
+            let mut upstream_selection = if let Some(upstream) = outbound.dial_options().detour_index {
+                prepare_outbound_node(ctx, upstream)?.selection().cloned()
+            } else {
+                None
+            };
             if let OutboundProtocolPlan::Wireguard(wg_plan) = outbound.protocol()
                 && ctx.base_platform.detour_hub().is_none()
                 && let Some(ep_plan) = ctx.source.wireguard_endpoint(&wg_plan.tag)
                 && let Some(wg_upstream_idx) = ep_plan.dial.options.detour_index
             {
-                let _ = prepare_outbound_node(ctx, wg_upstream_idx)?;
+                let upstream = prepare_outbound_node(ctx, wg_upstream_idx)?;
+                upstream_selection = upstream_selection.or_else(|| upstream.selection().cloned());
             }
-            prepare_leaf_detour(
+            let mut leaf = prepare_leaf_detour(
                 ctx.source,
                 idx,
                 ctx.base_platform,
                 ctx.client,
                 &mut ctx.env,
-            )
+            )?;
+            if let PreparedDetour::Proxy { upstream_selection: slot, .. }
+                | PreparedDetour::Direct { upstream_selection: slot, .. } = &mut leaf
+            {
+                *slot = upstream_selection;
+            }
+            Ok(leaf)
         }
     })();
     ctx.visiting.remove(&idx);
@@ -1064,7 +898,7 @@ pub(crate) fn prepare_detours_map(
     platform: &PlatformNetwork,
     client: Option<&CoreVlessClientConfig>,
     dns_slot: Option<&Arc<OnceLock<ConfiguredDnsResolver>>>,
-    group_registry_slot: &Arc<OnceLock<Arc<crate::OutboundGroupRegistry>>>,
+    detour_groups: &mut DetourGroups,
 ) -> Result<HashMap<usize, Arc<PreparedDetour>>, RuleSetStartupError> {
     prepare_detours_from_source(
         DetourConfigSource::Full(config),
@@ -1072,7 +906,7 @@ pub(crate) fn prepare_detours_map(
         platform,
         client,
         dns_slot,
-        group_registry_slot,
+        detour_groups,
     )
 }
 
@@ -1082,14 +916,13 @@ pub(crate) fn prepare_dns_detours_from_outbounds(
     platform: &PlatformNetwork,
     dns_slot: Option<&Arc<OnceLock<ConfiguredDnsResolver>>>,
 ) -> Result<HashMap<usize, Arc<PreparedDetour>>, RuleSetStartupError> {
-    let group_registry_slot = Arc::new(OnceLock::new());
     prepare_detours_from_source(
         DetourConfigSource::OutboundsOnly { outbounds },
         indices,
         platform,
         None,
         dns_slot,
-        &group_registry_slot,
+        &mut DetourGroups::default(),
     )
 }
 
@@ -1114,27 +947,21 @@ pub(super) fn prepare_detours_from_source(
     platform: &PlatformNetwork,
     client: Option<&CoreVlessClientConfig>,
     dns_slot: Option<&Arc<OnceLock<ConfiguredDnsResolver>>>,
-    group_registry_slot: &Arc<OnceLock<Arc<crate::OutboundGroupRegistry>>>,
+    detour_groups: &mut DetourGroups,
 ) -> Result<HashMap<usize, Arc<PreparedDetour>>, RuleSetStartupError> {
     let requested: Vec<usize> = indices.into_iter().collect();
     if requested.is_empty() {
         return Ok(HashMap::new());
     }
-    let outbounds = source.outbounds();
-    let needs = DetourTransportNeeds::from_outbounds(outbounds);
-    let env = DetourDialEnv::new(source, platform, dns_slot, needs)?;
-    let owners = Arc::new(DetourTransportOwners {
-        _detour_backend: Some(env.backend.clone()),
-        ..env.owners.as_ref().clone()
-    });
+    let env = DetourDialEnv::new(source, platform, dns_slot)?;
+    let owners = env.owners.lease(env.backend.clone());
 
     let mut ctx = DetourPrepareCtx {
         source,
         base_platform: platform,
         client,
         env: Some(env),
-        group_registry_slot,
-        fallback_registry: None,
+        detour_groups,
         cache: HashMap::new(),
         visiting: HashSet::new(),
     };
@@ -1186,7 +1013,7 @@ mod detour_runtime_reuse_and_routing_tests {
             &PlatformNetwork::default(),
             None,
             Some(&Arc::new(OnceLock::new())),
-            &Arc::new(OnceLock::new()),
+            &mut DetourGroups::default(),
         )
         .unwrap();
         drop(plan);
@@ -1199,7 +1026,7 @@ mod detour_runtime_reuse_and_routing_tests {
             panic!("expected a VLESS detour");
         };
         let slot = endpoint.startup_physical_address_slot();
-        if cfg!(feature = "tun-tcp") {
+        if cfg!(feature = "udp-relay") {
             assert!(startup_ws_target.is_none());
             assert!(slot.is_none());
         } else {
@@ -1292,9 +1119,9 @@ mod detour_runtime_reuse_and_routing_tests {
         let platform_with_hub = PlatformNetwork::default().with_detour_hub(Some(Arc::clone(&hub)));
 
         // Positive 1: Full config `prepare_detours_map` reuses exact canonical WG runtime (even acceptInbound=true).
-        let slot = Arc::new(OnceLock::new());
-        let full_map =
-            prepare_detours_map(&plan, [wg_idx], &platform_with_hub, None, None, &slot).unwrap();
+        let full_map = prepare_detours_map(
+            &plan, [wg_idx], &platform_with_hub, None, None, &mut DetourGroups::default(),
+        ).expect("full WireGuard preparation");
         let PreparedDetour::Proxy { endpoint, .. } = full_map
             .get(&wg_idx)
             .expect("full WireGuard detour")
@@ -1431,9 +1258,7 @@ mod detour_runtime_reuse_and_routing_tests {
         assert!(Arc::ptr_eq(&full_state.ntp_clock, &reg_clock));
         assert_eq!(full_state.ntp_clock.offset_ms(), 42_000);
 
-        let ob_state = build_outbounds_only_detour_state(DetourConfigSource::OutboundsOnly {
-            outbounds: plan.outbounds(),
-        });
+        let ob_state = build_outbounds_only_detour_state();
         assert!(Arc::ptr_eq(&ob_state.ntp_clock, &reg_clock));
         assert_eq!(ob_state.ntp_clock.offset_ms(), 42_000);
     }
@@ -1463,7 +1288,6 @@ mod detour_runtime_reuse_and_routing_tests {
             DetourConfigSource::Full(&plan),
             &PlatformNetwork::default(),
             None,
-            DetourTransportNeeds::from_outbounds(plan.outbounds()),
         )
         .unwrap();
 
@@ -1747,7 +1571,6 @@ mod detour_runtime_reuse_and_routing_tests {
         let dns_owner = dns_parts.owner;
         let dns_slot = Arc::new(OnceLock::new());
         let _ = dns_slot.set(dns_parts.resolver);
-        let group_slot = Arc::new(OnceLock::new());
 
         let full_map = prepare_detours_map(
             &plan,
@@ -1755,7 +1578,7 @@ mod detour_runtime_reuse_and_routing_tests {
             &platform,
             None,
             Some(&dns_slot),
-            &group_slot,
+            &mut DetourGroups::default(),
         )
         .expect("SOCKS4 and SOCKS4a outbounds must be accepted as internal detour targets");
         let ob_map = prepare_dns_detours_from_outbounds(
@@ -1773,7 +1596,7 @@ mod detour_runtime_reuse_and_routing_tests {
             &platform,
             None,
             Some(&dns_slot),
-            &group_slot,
+            &mut DetourGroups::default(),
         ) else {
             panic!("expected DetourUnavailable for tcpRelay:false socks outbound");
         };

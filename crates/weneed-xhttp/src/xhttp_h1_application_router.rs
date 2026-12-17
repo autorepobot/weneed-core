@@ -21,7 +21,7 @@ use crate::xhttp_application_request::{
     ExtractedMetadata, MetadataExtractionError, PacketPayloadError, XhttpApplicationRequestPlan,
     XhttpApplicationRequestPlanError,
 };
-use crate::xhttp_h1_codec::{H1Header, H1RequestHead};
+use weneed_stream_transport::http1::{H1Header, H1RequestHead};
 pub use crate::xhttp_h1_packet_backpressure::H1PacketBackpressureSnapshot;
 use crate::xhttp_h1_packet_backpressure::{
     H1PacketAdmissionContext, H1PacketAdmissionLifetime, H1PacketBackpressureObserver,
@@ -42,7 +42,7 @@ use crate::{
     xhttp_h1_server::H1DuplexResponse,
     xhttp_h2_legacy::{XhttpH2LegacyApplicationDispatcher, XhttpH2LegacyExecutor},
     xhttp_h2_request_envelope::{RequestHead, XhttpH2RequestEnvelope},
-    xhttp_server::DuplexDispatcher,
+    hooks::DuplexDispatcher,
 };
 
 const APPLICATION_TRANSITION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -681,9 +681,9 @@ impl H1ServerHandler for XhttpH1PacketApplicationRouter {
         &self,
         head: &H1RequestHead,
         peer: Option<SocketAddr>,
-        endpoint: Option<&crate::proxy_protocol::InboundEndpointContext>,
+        endpoint: Option<&weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) -> Option<H1DuplexResponse> {
-        use crate::xhttp_h1_codec::H1Version;
+        use weneed_stream_transport::http1::H1Version;
         use crate::xhttp_h2_connection::XhttpH2ApplicationDispatchError;
 
         let H1ApplicationTarget::Core(target) = &self.target else { return None; };

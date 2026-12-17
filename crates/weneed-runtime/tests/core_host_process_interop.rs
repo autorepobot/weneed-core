@@ -40,10 +40,13 @@ use weneed_runtime::{
     CoreVlessClientConfig, PlatformNetwork, PlatformNetworkCoverage, PlatformNetworkPurpose,
     SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
+use weneed_protocols::XhttpVlessApplicationTermination;
 use weneed_runtime::{
-    H1CodecLimits, H1ServerPolicy, H1ServerTimeouts, RealityClientConnector, RealityClientDeadlinePolicy,
-    VlessTcpService, XhttpH1PacketApplicationRouter,
-    XhttpH1PacketEndpointReport, XhttpH1PacketServerEndpoint, XhttpVlessApplicationTermination,
+    H1CodecLimits, RealityClientConnector, RealityClientDeadlinePolicy, VlessTcpService,
+};
+use weneed_xhttp::{
+    H1ServerPolicy, H1ServerTimeouts, XhttpH1PacketApplicationRouter, XhttpH1PacketEndpointReport,
+    XhttpH1PacketServerEndpoint,
 };
 use weneed_vless_encryption::{X25519_KEY_LEN, x25519_public_key};
 

@@ -66,18 +66,65 @@ pub struct WsRetirementGroup {
 }
 
 #[cfg(feature = "transport-ws")]
+#[derive(Clone, Copy)]
+struct WsSample {
+    closed: bool,
+    peer_close: bool,
+    failure: Option<(crate::WsFailureOperation, std::io::ErrorKind)>,
+    outcome: Option<WsRetirementGroup>,
+}
+
+#[cfg(feature = "transport-ws")]
+impl WsSample {
+    fn capture(snapshot: &crate::WsClosureSnapshot) -> Self {
+        let error = snapshot.retirement_error.as_ref();
+        Self {
+            closed: snapshot.protocol_closed_at.is_some(),
+            peer_close: snapshot.peer_close.is_some(),
+            failure: snapshot
+                .first_failure
+                .as_ref()
+                .map(|failure| (failure.operation, failure.error.kind)),
+            outcome: snapshot.outcome.map(|outcome| WsRetirementGroup {
+                outcome,
+                operation: snapshot.retirement_operation,
+                error_kind: error.map(|e| e.kind),
+                error_source: error.map(|e| e.source),
+                raw_os_error: error.and_then(|e| e.raw_os_error),
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "transport-ws")]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WsRetirementTotals {
     pub observed: usize,
     pub protocol_closed: usize,
     pub completed: usize,
     pub pending: usize,
+    pub peer_close: usize,
+    pub first_failures: SessionCounts<(crate::WsFailureOperation, std::io::ErrorKind)>,
     pub outcomes: SessionCounts<WsRetirementGroup>,
 }
 
 #[cfg(feature = "transport-ws")]
 impl WsRetirementTotals {
-    fn record(&mut self, closed: bool, outcome: Option<WsRetirementGroup>) {
+    pub(super) fn observe(&mut self, snapshot: &crate::WsClosureSnapshot) {
+        self.record(WsSample::capture(snapshot));
+    }
+
+    fn record(&mut self, sample: WsSample) {
+        let WsSample {
+            closed,
+            peer_close,
+            failure,
+            outcome,
+        } = sample;
+        self.peer_close = self.peer_close.saturating_add(usize::from(peer_close));
+        if let Some(cause) = failure {
+            self.first_failures.record(cause);
+        }
         self.observed = self.observed.saturating_add(1);
         self.protocol_closed = self.protocol_closed.saturating_add(usize::from(closed));
         if let Some(group) = outcome {
@@ -111,6 +158,8 @@ pub struct CoreSessionTotals {
     pub encryption_direct_write_accepted_bytes: u64,
     #[cfg(feature = "transport-ws")]
     pub ws: WsRetirementTotals,
+    #[cfg(feature = "transport-ws")]
+    pub inbound_ws: WsRetirementTotals,
 }
 
 enum RequestEnd {
@@ -137,7 +186,7 @@ pub(super) struct SessionSample {
     read_bytes: u64,
     write_bytes: u64,
     #[cfg(feature = "transport-ws")]
-    ws: Option<(bool, Option<WsRetirementGroup>)>,
+    ws: Option<WsSample>,
 }
 
 impl SessionSample {
@@ -158,17 +207,7 @@ impl SessionSample {
             (io.negotiated_tls_version == Some(0x0304), alpn)
         });
         #[cfg(feature = "transport-ws")]
-        let ws = io.ws_closure.as_ref().map(|snapshot| {
-            let error = snapshot.retirement_error.as_ref();
-            let group = snapshot.outcome.map(|outcome| WsRetirementGroup {
-                outcome,
-                operation: snapshot.retirement_operation,
-                error_kind: error.map(|e| e.kind),
-                error_source: error.map(|e| e.source),
-                raw_os_error: error.and_then(|e| e.raw_os_error),
-            });
-            (snapshot.protocol_closed_at.is_some(), group)
-        });
+        let ws = io.ws_closure.as_ref().map(WsSample::capture);
         Self {
             first_failure: io.first_failure,
             grpc_response: io.grpc_response_completion,
@@ -235,8 +274,8 @@ impl CoreSessionTotals {
             .encryption_direct_write_accepted_bytes
             .saturating_add(sample.write_bytes);
         #[cfg(feature = "transport-ws")]
-        if let Some((closed, outcome)) = sample.ws {
-            self.ws.record(closed, outcome);
+        if let Some(observation) = sample.ws {
+            self.ws.record(observation);
         }
     }
 }

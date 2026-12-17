@@ -302,6 +302,7 @@ fn drain_client_records(
                 VlessRawUploadEnd::GrpcRequestEndStream { at } => ("GrpcRequestEndStream", at),
                 VlessRawUploadEnd::GrpcPeerStopped { at } => ("GrpcPeerStopped", at),
                 VlessRawUploadEnd::TlsCloseNotifyFlushed { at } => ("TlsCloseNotifyFlushed", at),
+                VlessRawUploadEnd::RequestTerminalFlushed { at } => ("RequestTerminalFlushed", at),
                 VlessRawUploadEnd::WebSocketConnectionClosed { at } => {
                     ("WebSocketConnectionClosed", at)
                 }

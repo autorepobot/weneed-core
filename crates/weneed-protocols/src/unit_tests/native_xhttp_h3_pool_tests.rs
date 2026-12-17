@@ -487,7 +487,7 @@ async fn exercise_h3_replacement(tight: bool) {
         release: Arc::new(Notify::new()),
     };
     let server = TestServer::start(Some(close.clone()), Some(b"two"));
-    let budget = crate::quic_shared::QuicMemoryBudget::new(if tight { u64::MAX } else { 0 });
+    let budget = weneed_quic_transport::QuicMemoryBudget::new(if tight { u64::MAX } else { 0 });
     let client = NativeClient::with_registry(
         &server,
         ClientRegistry::new(4, 2).with_shared_memory_budget(Arc::clone(&budget)),
@@ -685,7 +685,7 @@ async fn xhttp_h3_happy_eyeballs_main_and_split_download_fail_over_from_blackhol
     let blackhole_dl_addr = blackhole_dl.local_addr().expect("download blackhole addr");
 
     let (main_plan, download_plan) = prepare_split_h3_plans(&upload_server, &download_server);
-    let budget = crate::quic_shared::QuicMemoryBudget::new(256 * 1024 * 1024);
+    let budget = weneed_quic_transport::QuicMemoryBudget::new(256 * 1024 * 1024);
     let registry = Arc::new(
         ClientRegistry::new(8, 4).with_shared_memory_budget(Arc::clone(&budget)),
     );

@@ -4,7 +4,7 @@
 //! Purpose gates, failure identity and resource accounting on the shared stream operation.
 
 use std::net::Ipv4Addr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64ct::{Base64, Encoding};
@@ -24,6 +24,9 @@ use crate::{
 };
 
 const UUID: &str = "b2fd7b8e-fd29-4cff-8273-dcdba8731ee8";
+
+#[path = "adapter_tests.rs"]
+mod adapter_tests;
 
 #[path = "detour_lifetime_tests.rs"]
 mod detour_lifetime_tests;
@@ -102,6 +105,7 @@ fn prepare(
             quic_limits: plan.quic_limits(),
             runtime: None,
         },
+        None,
     )
     .expect("prepare selected carrier")
 }
@@ -147,7 +151,7 @@ async fn cancelled_and_expired_requests_are_attributed_before_dial() {
         &network,
         None,
         None,
-        &Arc::new(OnceLock::new()),
+        &mut weneed_routing_core::DetourGroups::default(),
     )
     .expect("prepare all stream-capable detours");
     let dst = target();
@@ -243,7 +247,7 @@ async fn datagram_only_plans_cannot_be_opened_as_streams_or_rule_detours() {
                 &network,
                 None,
                 None,
-                &Arc::new(OnceLock::new())
+                &mut weneed_routing_core::DetourGroups::default()
             )
             .is_err()
         );
@@ -276,7 +280,7 @@ async fn reverse_endpoint_cannot_become_a_bootstrap_detour() {
         .await;
     assert!(matches!(result, Err(StreamOpenError::UnsupportedPurpose)));
     assert!(
-        prepare_detours_map(&plan, [0], &network, None, None, &Arc::new(OnceLock::new())).is_err()
+        prepare_detours_map(&plan, [0], &network, None, None, &mut weneed_routing_core::DetourGroups::default()).is_err()
     );
     assert_eq!(network.report().sockets_created(), 0);
     assert_released(&counts);

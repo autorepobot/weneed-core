@@ -746,9 +746,9 @@ async fn dynamic_live_peer_add_and_patch_resolve_domain_immediately_and_refresh_
     use std::sync::Mutex;
     use weneed_config_adapter::parse_native_config_json;
     use weneed_routing_core::{DomainName, Host, IpPrefix, ResolveError, ResolveQuery, Resolver};
-    use crate::connection_budget::StreamBudget;
+    use weneed_platform_net::connection_budget::StreamBudget;
     use crate::server_resolution::ServerResolutionBackend;
-    use crate::stats_runtime::StatsCollector;
+    use crate::stats_hooks::DynStatsCollector;
     use crate::vless_raw_state::RawCounters;
     use crate::{PlatformNetwork, PolicyEnforcer};
 
@@ -839,9 +839,9 @@ async fn dynamic_live_peer_add_and_patch_resolve_domain_immediately_and_refresh_
         ),
     ])));
     let backend = ServerResolutionBackend::legacy(Arc::new(DynamicMapResolver(Arc::clone(&dns_map))));
-    let ntp = Arc::new(crate::ntp_sync::NtpClock::new(false));
+    let ntp = Arc::new(weneed_platform_net::ntp_clock::NtpClock::new(false));
     let policy = Arc::new(PolicyEnforcer::new(plan.connection_policy().clone(), Arc::clone(&ntp)));
-    let stats: Arc<StatsCollector> = Arc::new(crate::stats_hooks::NoopStatsSink);
+    let stats: DynStatsCollector = Arc::new(crate::stats_hooks::NoopStatsSink);
     let rt = Arc::new(super::endpoint_runtime::WireguardEndpointRuntime::new(
         wg_plan,
         PlatformNetwork::default(),
@@ -1050,9 +1050,9 @@ fn make_wg_network_selection_runtime(
     selected_kind: &str,
 ) -> Arc<super::endpoint_runtime::WireguardEndpointRuntime> {
     use weneed_config_adapter::parse_native_config_json;
-    use crate::connection_budget::StreamBudget;
+    use weneed_platform_net::connection_budget::StreamBudget;
     use crate::server_resolution::ServerResolutionBackend;
-    use crate::stats_runtime::StatsCollector;
+    use crate::stats_hooks::DynStatsCollector;
     use crate::vless_raw_state::RawCounters;
     use crate::{PlatformNetwork, PolicyEnforcer};
 
@@ -1094,12 +1094,12 @@ fn make_wg_network_selection_runtime(
     });
     let plan = parse_native_config_json(&cfg.to_string()).unwrap();
     let wg_plan = plan.endpoints()[0].wireguard().clone();
-    let ntp = Arc::new(crate::ntp_sync::NtpClock::new(false));
+    let ntp = Arc::new(weneed_platform_net::ntp_clock::NtpClock::new(false));
     let policy = Arc::new(PolicyEnforcer::new(
         plan.connection_policy().clone(),
         Arc::clone(&ntp),
     ));
-    let stats: Arc<StatsCollector> = Arc::new(crate::stats_hooks::NoopStatsSink);
+    let stats: DynStatsCollector = Arc::new(crate::stats_hooks::NoopStatsSink);
     let backend = ServerResolutionBackend::configured(Arc::new(std::sync::OnceLock::new()));
     Arc::new(super::endpoint_runtime::WireguardEndpointRuntime::new(
         wg_plan,
@@ -1193,7 +1193,7 @@ async fn wireguard_device_ntp_clock_controls_handshake_admission_and_live_peer_e
     let addr_b: SocketAddr = "127.0.0.1:42302".parse().unwrap();
     let (io_a, io_b) = in_memory_wg_channel_pair(addr_a, addr_b, Duration::ZERO, 128);
 
-    let now_ms = crate::ntp_sync::system_now_unix_ms();
+    let now_ms = weneed_platform_net::ntp_clock::system_now_unix_ms();
     // Peer A is only valid during [now + 100s, now + 200s] — NOT active at unshifted host wall clock!
     let mut peer_a_on_b = make_peer_spec(
         pk_a,
@@ -1205,7 +1205,7 @@ async fn wireguard_device_ntp_clock_controls_handshake_admission_and_live_peer_e
     peer_a_on_b.not_before_unix_ms = Some(now_ms + 100_000);
     peer_a_on_b.expires_at_unix_ms = Some(now_ms + 200_000);
 
-    let ntp_b = Arc::new(crate::ntp_sync::NtpClock::new(true));
+    let ntp_b = Arc::new(weneed_platform_net::ntp_clock::NtpClock::new(true));
 
     let (dev_a, _) = WgDevice::spawn(
         WgEndpointDeviceConfig {
@@ -1368,12 +1368,12 @@ fn make_wg_runtime_with_dial(
     });
     let plan = parse_native_config_json(&cfg.to_string()).expect("valid native WG config");
     let wg_plan = plan.endpoints()[0].wireguard().clone();
-    let ntp = Arc::new(crate::ntp_sync::NtpClock::new(false));
+    let ntp = Arc::new(weneed_platform_net::ntp_clock::NtpClock::new(false));
     let policy = Arc::new(crate::PolicyEnforcer::new(
         plan.connection_policy().clone(),
         Arc::clone(&ntp),
     ));
-    let stats: Arc<crate::stats_runtime::StatsCollector> =
+    let stats: crate::stats_hooks::DynStatsCollector =
         Arc::new(crate::stats_hooks::NoopStatsSink);
     let backend = crate::server_resolution::ServerResolutionBackend::configured(Arc::new(
         std::sync::OnceLock::new(),
@@ -1391,7 +1391,7 @@ fn make_wg_runtime_with_dial(
         policy,
         stats,
         ntp,
-        crate::connection_budget::StreamBudget::default(),
+        weneed_platform_net::connection_budget::StreamBudget::default(),
         Arc::new(crate::vless_raw_state::RawCounters::default()),
     ))
 }
@@ -2436,7 +2436,7 @@ async fn wireguard_weneed_stack_bbr_and_cubic_tcp_transfer() {
     }
 }
 
-#[cfg(all(feature = "experimental-vless-raw-async", feature = "tun-tcp"))]
+#[cfg(all(feature = "experimental-vless-raw-async", feature = "udp-relay"))]
 #[allow(
     clippy::too_many_lines,
     reason = "tests A-07, B-31, and B-34 end-to-end against real WireguardEndpointRuntime inbound paths"
@@ -2452,9 +2452,9 @@ mod wg_inbound_audit_tests {
 
     use crate::native_socks_transport::{NativeDispatch, NativeFuture, NativeTcpDispatcher};
     use crate::socks_raw_async_session::RawUploadReady;
-    use crate::tun_udp_outbound::{
-        ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest, TunIcmpEchoRequest,
-        TunUdpConnection, TunUdpDispatcher, TunUdpError, TunUdpFullConeOpen, TunUdpOpen,
+    use crate::udp_hooks::{
+        ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest, IcmpEchoRequest,
+        UdpConnection, UdpDispatcher, UdpDispatchError, UdpFullConeOpen, UdpOpen,
         UdpRouteBucket,
     };
     use crate::wireguard::{
@@ -2483,26 +2483,29 @@ mod wg_inbound_audit_tests {
         outbound_tighten_secs: Option<u64>,
     }
 
-    impl TunUdpDispatcher for MockRecordingUdpDispatcher {
+    impl UdpDispatcher for MockRecordingUdpDispatcher {
         fn open_destination<'a>(
             &'a self,
             req: crate::udp_hooks::UdpDestinationOpenRequest<'a>,
             _cancel: &'a CancellationToken,
-        ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
+        ) -> NativeFuture<'a, Result<UdpOpen, UdpDispatchError>> {
             if matches!(
                 req.principal.user,
-                Some(weneed_routing_core::OwnedInboundUser::Wireguard { .. })
+                Some(weneed_routing_core::OwnedInboundUser::Account {
+                    protocol: weneed_routing_core::AccountProtocol::Wireguard,
+                    ..
+                })
             ) {
                 self.open_wg_user_calls.fetch_add(1, Ordering::AcqRel);
             }
-            Box::pin(async { Err(TunUdpError::Unsupported) })
+            Box::pin(async { Err(UdpDispatchError::Unsupported) })
         }
 
         fn open_outbound_index<'a>(
             &'a self,
             req: crate::udp_hooks::UdpOutboundOpenRequest,
             _cancel: &'a CancellationToken,
-        ) -> NativeFuture<'a, Result<TunUdpOpen, TunUdpError>> {
+        ) -> NativeFuture<'a, Result<UdpOpen, UdpDispatchError>> {
             let outbound_index = req.outbound_index;
             self.open_explicit_calls.fetch_add(1, Ordering::AcqRel);
             Box::pin(async move {
@@ -2515,9 +2518,9 @@ mod wg_inbound_audit_tests {
                         let _ = rx_tx.send(rep).await;
                     }
                 });
-                Ok(TunUdpOpen {
+                Ok(UdpOpen {
                     outbound_index,
-                    connection: Some(TunUdpConnection::from_channel(rx_rx, tx_tx)),
+                    connection: Some(UdpConnection::from_channel(rx_rx, tx_tx)),
                     stream: None,
                     udp_timeout_secs_override: None,
                 })
@@ -2528,7 +2531,7 @@ mod wg_inbound_audit_tests {
             &'a self,
             request: ServerUdpRouteRequest,
             _cancel: &'a CancellationToken,
-        ) -> NativeFuture<'a, Result<Option<ServerUdpRoutePlan>, TunUdpError>> {
+        ) -> NativeFuture<'a, Result<Option<ServerUdpRoutePlan>, UdpDispatchError>> {
             self.server_plan_calls
                 .lock()
                 .unwrap()
@@ -2554,10 +2557,10 @@ mod wg_inbound_audit_tests {
 
         fn open_full_cone_udp<'a>(
             &'a self,
-            _self_arc: Arc<dyn TunUdpDispatcher>,
+            _self_arc: Arc<dyn UdpDispatcher>,
             req: crate::udp_hooks::UdpFullConeOpenRequest<'a>,
             _cancel: &'a CancellationToken,
-        ) -> NativeFuture<'a, Result<TunUdpFullConeOpen, TunUdpError>> {
+        ) -> NativeFuture<'a, Result<UdpFullConeOpen, UdpDispatchError>> {
             self.full_cone_calls.lock().unwrap().push((
                 req.mapping,
                 req.filtering,
@@ -2577,15 +2580,15 @@ mod wg_inbound_audit_tests {
                         let _ = rx_tx.send(rep).await;
                     }
                 });
-                let conn = TunUdpConnection::from_channel(rx_rx, tx_tx);
+                let conn = UdpConnection::from_channel(rx_rx, tx_tx);
                 let (r, w) = conn.split();
-                Ok(TunUdpFullConeOpen::single_connected(0, target, r, w, None, None))
+                Ok(UdpFullConeOpen::single_connected(0, target, r, w, None, None))
             })
         }
 
         fn forward_icmp_echo<'a>(
             &'a self,
-            req: TunIcmpEchoRequest,
+            req: IcmpEchoRequest,
             _cancel: &'a CancellationToken,
         ) -> NativeFuture<'a, std::io::Result<Option<Vec<u8>>>> {
             self.icmp_forward_calls.fetch_add(1, Ordering::AcqRel);
@@ -2692,12 +2695,12 @@ mod wg_inbound_audit_tests {
         });
         let plan = parse_native_config_json(&cfg.to_string()).expect("valid server WG config");
         let wg_plan = plan.endpoints()[0].wireguard().clone();
-        let ntp = Arc::new(crate::ntp_sync::NtpClock::new(false));
+        let ntp = Arc::new(weneed_platform_net::ntp_clock::NtpClock::new(false));
         let policy = Arc::new(crate::PolicyEnforcer::new(
             plan.connection_policy().clone(),
             Arc::clone(&ntp),
         ));
-        let stats: Arc<crate::stats_runtime::StatsCollector> =
+        let stats: crate::stats_hooks::DynStatsCollector =
             Arc::new(crate::stats_hooks::NoopStatsSink);
         let backend = crate::server_resolution::ServerResolutionBackend::configured(Arc::new(
             std::sync::OnceLock::new(),
@@ -2712,11 +2715,11 @@ mod wg_inbound_audit_tests {
                 policy,
                 stats,
                 ntp,
-                crate::connection_budget::StreamBudget::default(),
+                weneed_platform_net::connection_budget::StreamBudget::default(),
                 Arc::new(crate::vless_raw_state::RawCounters::default()),
             )
             .with_resource_budgets(Some(
-                crate::connection_budget::CoreResourceBudgets::from_limits(plan.limits()),
+                weneed_platform_net::connection_budget::CoreResourceBudgets::from_limits(plan.limits()),
             )),
         )
     }
@@ -2753,7 +2756,7 @@ mod wg_inbound_audit_tests {
         let mock_udp = Arc::new(MockRecordingUdpDispatcher::default());
         let services = WireguardStartServices {
             tcp_dispatcher: Arc::new(NoopTcpDispatcher),
-            udp_dispatcher: Some(Arc::clone(&mock_udp) as Arc<dyn TunUdpDispatcher>),
+            udp_dispatcher: Some(Arc::clone(&mock_udp) as Arc<dyn UdpDispatcher>),
             dns_hijack: None,
             icmp_router: Arc::new(ModeIcmpRouter {
                 mode: AtomicUsize::new(1),
@@ -2843,7 +2846,7 @@ mod wg_inbound_audit_tests {
         let mock_udp2 = Arc::new(MockRecordingUdpDispatcher::default());
         let services2 = WireguardStartServices {
             tcp_dispatcher: Arc::new(NoopTcpDispatcher),
-            udp_dispatcher: Some(Arc::clone(&mock_udp2) as Arc<dyn TunUdpDispatcher>),
+            udp_dispatcher: Some(Arc::clone(&mock_udp2) as Arc<dyn UdpDispatcher>),
             dns_hijack: None,
             icmp_router: Arc::new(ModeIcmpRouter {
                 mode: AtomicUsize::new(1),
@@ -2962,11 +2965,11 @@ mod wg_inbound_audit_tests {
             Duration::from_secs(7)
         );
 
-        let disp_tight: Arc<dyn TunUdpDispatcher> = Arc::new(MockRecordingUdpDispatcher {
+        let disp_tight: Arc<dyn UdpDispatcher> = Arc::new(MockRecordingUdpDispatcher {
             outbound_tighten_secs: Some(20),
             ..MockRecordingUdpDispatcher::default()
         });
-        let disp_none: Arc<dyn TunUdpDispatcher> = Arc::new(MockRecordingUdpDispatcher::default());
+        let disp_none: Arc<dyn UdpDispatcher> = Arc::new(MockRecordingUdpDispatcher::default());
 
         // Route override = 0 -> unlimited (None), beats outbound tightening.
         assert_eq!(
@@ -3058,7 +3061,7 @@ mod wg_inbound_audit_tests {
         });
         let services = WireguardStartServices {
             tcp_dispatcher: Arc::new(NoopTcpDispatcher),
-            udp_dispatcher: Some(Arc::clone(&mock_udp) as Arc<dyn TunUdpDispatcher>),
+            udp_dispatcher: Some(Arc::clone(&mock_udp) as Arc<dyn UdpDispatcher>),
             dns_hijack: None,
             icmp_router: Arc::clone(&icmp_router) as Arc<dyn WgIcmpRouter>,
             outbound_tags: Arc::from([Box::from("direct")]),
@@ -3300,12 +3303,12 @@ mod wg_inbound_audit_tests {
         });
         let plan = parse_native_config_json(&cfg.to_string()).expect("valid client WG config");
         let wg_plan = plan.endpoints()[0].wireguard().clone();
-        let ntp = Arc::new(crate::ntp_sync::NtpClock::new(false));
+        let ntp = Arc::new(weneed_platform_net::ntp_clock::NtpClock::new(false));
         let policy = Arc::new(crate::PolicyEnforcer::new(
             plan.connection_policy().clone(),
             Arc::clone(&ntp),
         ));
-        let stats: Arc<crate::stats_runtime::StatsCollector> =
+        let stats: crate::stats_hooks::DynStatsCollector =
             Arc::new(crate::stats_hooks::NoopStatsSink);
         let backend = crate::server_resolution::ServerResolutionBackend::configured(Arc::new(
             std::sync::OnceLock::new(),
@@ -3320,11 +3323,11 @@ mod wg_inbound_audit_tests {
                 policy,
                 stats,
                 ntp,
-                crate::connection_budget::StreamBudget::default(),
+                weneed_platform_net::connection_budget::StreamBudget::default(),
                 Arc::new(crate::vless_raw_state::RawCounters::default()),
             )
             .with_resource_budgets(Some(
-                crate::connection_budget::CoreResourceBudgets::from_limits(plan.limits()),
+                weneed_platform_net::connection_budget::CoreResourceBudgets::from_limits(plan.limits()),
             )),
         )
     }

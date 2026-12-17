@@ -19,7 +19,13 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
+#[cfg(all(test, unix))]
+use std::sync::Condvar;
+
+#[path = "weneed_core/managed_reload.rs"]
+mod managed_reload;
+use managed_reload::{CliApiReloadCallback, SharedCliHost, wait_for_cli_host_stop};
 use std::time::{Duration, Instant};
 
 #[path = "weneed_core/observations.rs"]
@@ -32,7 +38,7 @@ use weneed_runtime::{
     CoreInstanceBuilder, CorePrepareError, CoreReloadError, CoreReloadHost, CoreReloadOptions,
     CoreRetirementFailure, CoreRunReport, CoreVlessClientConfig, GrpcCorePolicy,
     GrpcResponsePolicy, PlatformNetwork, PlatformNetworkCoverage,
-    PlatformNetworkPurpose, PreparedCorePlan, SocksHandshakePolicy, SocksListenerPolicy,
+    PreparedCorePlan, SocksHandshakePolicy, SocksListenerPolicy,
     SocksSessionPolicy, VlessServerCoreReport,
 };
 
@@ -258,12 +264,6 @@ struct CliState {
     response: GrpcResponsePolicy,
     root: Option<PathBuf>,
     startup_options: CliStartupOptions,
-    shutdown_requested: bool,
-}
-
-struct SharedCliHost {
-    state: Mutex<CliState>,
-    changed: Condvar,
 }
 
 enum CliLoadError {
@@ -358,38 +358,33 @@ fn build_cli_core_host_policy(
     )
 }
 
-fn build_cli_platform_coverage() -> PlatformNetworkCoverage {
-    let coverage = PlatformNetworkCoverage::none()
-        .with(PlatformNetworkPurpose::VlessRawTcp)
-        .with(PlatformNetworkPurpose::TrojanRawTcp)
-        .with(PlatformNetworkPurpose::ShadowsocksRawTcp)
-        .with(PlatformNetworkPurpose::RealityTcp)
-        .with(PlatformNetworkPurpose::FreedomTcp)
-        .with(PlatformNetworkPurpose::FreedomUdp)
-        .with(PlatformNetworkPurpose::DnsTcp)
-        .with(PlatformNetworkPurpose::DnsClassicUdp)
-        .with(PlatformNetworkPurpose::DohTcp)
-        .with(PlatformNetworkPurpose::VmessRawTcp);
-    #[cfg(feature = "transport-anytls")]
-    let coverage = coverage.with(PlatformNetworkPurpose::AnyTlsTcp);
-    #[cfg(feature = "transport-hysteria2")]
-    let coverage = coverage.with(PlatformNetworkPurpose::Hysteria2Udp);
-    #[cfg(feature = "transport-tuic")]
-    let coverage = coverage.with(PlatformNetworkPurpose::TuicUdp);
-    #[cfg(feature = "transport-mkcp")]
-    let coverage = coverage.with(PlatformNetworkPurpose::VlessMkcpUdp);
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    let coverage = coverage.with(PlatformNetworkPurpose::VlessQuicUdp);
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
-    let coverage = coverage.with(PlatformNetworkPurpose::DnsQuicUdp);
-    coverage
+fn prepare_from_json_text(
+    text: &str,
+    directory: &Path,
+    response: GrpcResponsePolicy,
+    root: Option<&Path>,
+    startup_options: &CliStartupOptions,
+) -> Result<(PreparedCorePlan, NativeLifecyclePlan, Vec<String>), CliLoadError> {
+    let (prepared, lifecycle, warnings) =
+        prepare_snapshot(text, directory, response, root, startup_options)?;
+    // Only the current generation keeps the last accepted input. A failed
+    // cutover must never reread the candidate from the same mutable file.
+    let snapshot = zeroize::Zeroizing::new(text.to_owned());
+    let directory = directory.to_owned();
+    let root = root.map(Path::to_owned);
+    let options = startup_options.clone();
+    let prepared = prepared.with_recovery_source(move || {
+        prepare_snapshot(&snapshot, &directory, response, root.as_deref(), &options)
+            .ok().map(|(plan, _, _)| plan)
+    });
+    Ok((prepared, lifecycle, warnings))
 }
 
 #[allow(
     clippy::too_many_lines,
     reason = "wires platform-specific TUN options across five target_os cfg gates for both Core builder variants"
 )]
-fn prepare_from_json_text(
+fn prepare_snapshot(
     text: &str,
     directory: &Path,
     response: GrpcResponsePolicy,
@@ -408,8 +403,10 @@ fn prepare_from_json_text(
     let policy = build_cli_core_host_policy(&configuration, response)?
         .with_session_record_capacity(startup_options.session_record_capacity)
         .map_err(|e| CliLoadError::Other(e.to_string()))?;
-    let coverage = build_cli_platform_coverage();
-    let platform = PlatformNetwork::new(Arc::new(AllowAllSocketPolicy), coverage);
+    let platform = PlatformNetwork::new(
+        Arc::new(AllowAllSocketPolicy),
+        PlatformNetworkCoverage::all(),
+    );
     #[cfg(all(windows, feature = "tun-tcp"))]
     let windows_tun = if configuration.tuns().is_empty() {
         None
@@ -538,10 +535,6 @@ fn prepare_from_file(
         .map_err(CliLoadError::into_message)
 }
 
-struct CliApiReloadCallback {
-    shared: std::sync::Weak<SharedCliHost>,
-}
-
 fn load_api_reload_candidate(
     config_path: &Path,
     inline_json: Option<&str>,
@@ -562,101 +555,6 @@ fn load_api_reload_candidate(
         .parent()
         .ok_or_else(|| CliLoadError::Other("configuration path requires a directory".to_owned()))?;
     prepare_from_json_text(&text, dir, response, root, startup_options)
-}
-
-impl weneed_runtime::api_runtime::ApiReloadCallback for CliApiReloadCallback {
-    fn reload(
-        &self,
-        request: weneed_runtime::api_runtime::ApiReloadInvoke,
-    ) -> Result<
-        weneed_runtime::api_runtime::ApiReloadOutcome,
-        weneed_runtime::api_runtime::ApiReloadFailure,
-    > {
-        use weneed_runtime::api_runtime::{ApiReloadFailure, ApiReloadOutcome};
-        let Some(shared) = self.shared.upgrade() else {
-            return Err(ApiReloadFailure::Unavailable);
-        };
-        let mut guard = shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let config_path = guard.config_path.clone();
-        let response = guard.response;
-        let root = guard.root.clone();
-        let startup_options = guard.startup_options.clone();
-        let Some(host) = guard.host.as_mut() else {
-            return Err(ApiReloadFailure::Unavailable);
-        };
-        let mut warnings_out = Vec::new();
-        let mut load_err: Option<CliLoadError> = None;
-        let res = host.reload_with(
-            CoreReloadOptions {
-                expected_config_gen: request.expected_config_gen,
-                discard_runtime_mutations: request.discard_runtime_mutations,
-                is_signal_reload: false,
-            },
-            || {
-                let prepared_res = load_api_reload_candidate(
-                    &config_path,
-                    request.inline_config_json.as_deref(),
-                    response,
-                    root.as_deref(),
-                    &startup_options,
-                );
-                match prepared_res {
-                    Ok((plan, lc, warns)) => {
-                        warnings_out = warns;
-                        Ok((plan, lc))
-                    }
-                    Err(e) => {
-                        let sentinel = match &e {
-                            CliLoadError::Prepare(p) => *p,
-                            CliLoadError::InvalidConfig(_) | CliLoadError::Other(_) => {
-                                CorePrepareError::NoInbounds
-                            }
-                        };
-                        load_err = Some(e);
-                        Err(sentinel)
-                    }
-                }
-            },
-        );
-        for w in warnings_out {
-            eprintln!("{w}");
-        }
-        match res {
-            Ok(snap) => {
-                if let Some(ctrl) = host.active_control()
-                    && let Some(bridge) = ctrl.api_bridge()
-                {
-                    bridge.set_reload_callback(Arc::new(Self {
-                        shared: Arc::downgrade(&shared),
-                    }));
-                }
-                Ok(ApiReloadOutcome {
-                    config_gen: snap.config_gen,
-                    has_runtime_mutations: snap.has_runtime_mutations,
-                    draining_generations: snap.draining_generations,
-                    listener_addrs: snap.listener_addrs,
-                    api_listener_addrs: snap.api_listener_addrs,
-                })
-            }
-            Err(CoreReloadError::Conflict {
-                current_config_gen,
-                has_runtime_mutations,
-            }) => Err(ApiReloadFailure::Conflict {
-                config_gen: current_config_gen,
-                has_runtime_mutations,
-            }),
-            Err(CoreReloadError::ActiveStopped) => Err(ApiReloadFailure::Unavailable),
-            Err(CoreReloadError::Start(e)) => Err(ApiReloadFailure::Start(e.to_string())),
-            Err(CoreReloadError::Prepare(p)) => match load_err {
-                Some(CliLoadError::InvalidConfig(msg)) => Err(ApiReloadFailure::InvalidConfig(msg)),
-                Some(CliLoadError::Other(msg)) => Err(ApiReloadFailure::Prepare(msg)),
-                _ => Err(ApiReloadFailure::Prepare(p.to_string())),
-            },
-        }
-    }
 }
 
 struct ParsedCliOptions {
@@ -787,28 +685,6 @@ fn parse_cli_config_and_options(
     Ok(Some((path, opts)))
 }
 
-fn wait_for_cli_host_stop(shared: &SharedCliHost) -> Option<CoreReloadHost> {
-    let mut guard = shared
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    loop {
-        if guard.shutdown_requested
-            || guard
-                .host
-                .as_ref()
-                .is_none_or(CoreReloadHost::is_active_finished)
-        {
-            return guard.host.take();
-        }
-        let (next_guard, _) = shared
-            .changed
-            .wait_timeout(guard, Duration::from_millis(25))
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard = next_guard;
-    }
-}
-
 fn run_cli_host(
     shared: &Arc<SharedCliHost>,
     core_started_at: Instant,
@@ -925,10 +801,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    let shared = SharedCliHost::new(CliState {
+        host: None,
+        config_path: path,
+        response: opts.response,
+        root: opts.root,
+        startup_options: opts.startup_options,
+    });
+    if let Some(bridge) = prepared.control().api_bridge() {
+        bridge.set_reload_callback(Arc::new(CliApiReloadCallback {
+            shared: Arc::downgrade(&shared),
+        }));
+    }
     let core_started_at = Instant::now();
     let core = prepared.start()?;
     let api_addrs = core.api_listener_addrs().to_vec();
-    let initial_bridge = core.control().api_bridge();
     println!(
         "Weneed Core running on {:?}; response policy: {:?}; press Enter to stop",
         core.listener_addrs(),
@@ -937,22 +824,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !api_addrs.is_empty() {
         println!("Weneed Core API listening on {api_addrs:?}");
     }
-    let shared = Arc::new(SharedCliHost {
-        state: Mutex::new(CliState {
-            host: Some(CoreReloadHost::new(core, lifecycle)),
-            config_path: path,
-            response: opts.response,
-            root: opts.root,
-            startup_options: opts.startup_options,
-            shutdown_requested: false,
-        }),
-        changed: Condvar::new(),
-    });
-    if let Some(bridge) = initial_bridge {
-        bridge.set_reload_callback(Arc::new(CliApiReloadCallback {
-            shared: Arc::downgrade(&shared),
-        }));
-    }
+    shared.install_active(core, lifecycle);
     run_cli_host(&shared, core_started_at)
 }
 
@@ -1033,6 +905,12 @@ fn read_commands(shared: &Arc<SharedCliHost>, input_error: &Mutex<Option<io::Err
     let mut raw_line = Vec::new();
     loop {
         let read = read_bounded_command_line(&mut reader, &mut raw_line);
+        // Publish stop intent before taking the state lock held during cutover.
+        if matches!(read, Ok(CliCommandLineRead::Eof) | Err(_))
+            || (matches!(read, Ok(CliCommandLineRead::Line)) && raw_line.iter().all(u8::is_ascii_whitespace))
+        {
+            shared.request_stop();
+        }
         let mut error = input_error
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1063,15 +941,7 @@ fn read_commands(shared: &Arc<SharedCliHost>, input_error: &Mutex<Option<io::Err
             Ok(false) => {}
             Err(cause) => *error = Some(cause),
         }
-        let mut guard = shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.shutdown_requested = true;
-        if let Some(control) = guard.host.as_ref().and_then(CoreReloadHost::active_control) {
-            control.request_shutdown();
-        }
-        shared.changed.notify_all();
+        shared.request_stop();
         return;
     }
 }
@@ -1230,6 +1100,9 @@ fn retirement_failure_json(failure: Option<&CoreRetirementFailure>) -> serde_jso
         Some(CoreRetirementFailure::SupervisorJoinPanicked) => {
             serde_json::json!({"kind": "supervisorJoinPanicked"})
         }
+        Some(CoreRetirementFailure::ApiListenerJoinFailed) => {
+            serde_json::json!({"kind": "apiListenerJoinFailed"})
+        }
         Some(CoreRetirementFailure::UncleanReport(report)) => serde_json::json!({
             "kind": "uncleanReport",
             "runtimeFailure": report.runtime_failure().map(|failure| format!("{failure:?}")),
@@ -1237,12 +1110,6 @@ fn retirement_failure_json(failure: Option<&CoreRetirementFailure>) -> serde_jso
             "cleanupFailuresTruncated": report.cleanup_failures_truncated(),
             "shutdownBoundExceeded": report.shutdown_bound_exceeded(),
         }),
-        Some(CoreRetirementFailure::DrainHandoffFailed) => {
-            serde_json::json!({"kind": "drainHandoffFailed"})
-        }
-        Some(CoreRetirementFailure::DrainSpawnFailed(kind)) => {
-            serde_json::json!({"kind": "drainSpawnFailed", "errorKind": format!("{kind:?}")})
-        }
     }
 }
 
@@ -1262,7 +1129,7 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
     let Some(control) = control else {
         return Ok(false);
     };
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    #[cfg(feature = "quic")]
     let quic_memory = {
         let memory = control.quic_memory_snapshot();
         serde_json::json!({
@@ -1272,7 +1139,7 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
             "rejected_total": memory.rejected_total
         })
     };
-    #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
+    #[cfg(not(feature = "quic"))]
     let quic_memory = serde_json::Value::Null;
     let snapshot = control.native_raw_socks_snapshot();
     let storage = control.native_raw_socks_memory_snapshot();
@@ -1283,12 +1150,12 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
         .map(observations::mkcp);
     #[cfg(not(feature = "transport-mkcp"))]
     let mkcp = serde_json::Value::Null;
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    #[cfg(feature = "quic")]
     let quic = snapshot
         .as_ref()
         .and_then(|snapshot| snapshot.quic)
         .map(observations::quic);
-    #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
+    #[cfg(not(feature = "quic"))]
     let quic = serde_json::Value::Null;
     let servers = build_snapshot_servers(&control);
     let resource_reload = reload_snap.resource_reload;
@@ -1309,6 +1176,7 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
             "configGen": reload_snap.config_gen,
             "hasRuntimeMutations": reload_snap.has_runtime_mutations,
             "drainingGenerations": reload_snap.draining_generations,
+            "lastRecovery": reload_snap.last_recovery.map(weneed_runtime::CoreReloadRecovery::as_str),
             "retiredGenerations": reload_snap.retired_generations, "retiredFailedGenerations": reload_snap.retired_failed_generations, "lastRetiredFailure": retired_failure,
             "listenerAddrs": listener_addrs,
             "apiListenerAddrs": api_listener_addrs,
@@ -1386,10 +1254,10 @@ fn handle_command(shared: &Arc<SharedCliHost>, command: &str) -> io::Result<bool
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let config_gen = guard
-                .host
-                .as_mut()
-                .map_or(0, CoreReloadHost::mark_runtime_mutation);
+            let Some(host) = guard.host.as_mut() else {
+                return Ok(false);
+            };
+            let config_gen = host.mark_runtime_mutation().map_err(io::Error::other)?;
             writeln!(
                 io::stdout(),
                 "{}",
@@ -1502,9 +1370,9 @@ fn stop_receipt(
     let xhttp_clients = observations::xhttp_clients(report);
     #[cfg(not(feature = "transport-xhttp"))]
     let xhttp_clients = serde_json::Value::Null;
-    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    #[cfg(feature = "quic")]
     let quic = report.native_raw_socks().and_then(|raw| raw.snapshot.quic).map(observations::quic);
-    #[cfg(not(any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
+    #[cfg(not(feature = "quic"))]
     let quic = serde_json::Value::Null;
     serde_json::json!({"event":"GRPC_CORE_STOP","state":format!("{:?}",report.terminal_state()),"mkcp":mkcp,
         "dns_quic":observations::dns_quic(report),
@@ -1836,6 +1704,11 @@ fn execute_core_reload(
         },
         || match prepare_from_file(&target_path, response, root.as_deref(), &startup_options) {
             Ok((plan, lc, warns)) => {
+                if let Some(bridge) = plan.control().api_bridge() {
+                    bridge.set_reload_callback(Arc::new(CliApiReloadCallback {
+                        shared: Arc::downgrade(shared),
+                    }));
+                }
                 warnings_out = warns;
                 Ok((plan, lc))
             }
@@ -1850,13 +1723,6 @@ fn execute_core_reload(
     }
     match res {
         Ok(snap) => {
-            if let Some(ctrl) = host.active_control()
-                && let Some(bridge) = ctrl.api_bridge()
-            {
-                bridge.set_reload_callback(Arc::new(CliApiReloadCallback {
-                    shared: Arc::downgrade(shared),
-                }));
-            }
             guard.config_path = target_path;
             let addrs: Vec<String> = snap
                 .listener_addrs
@@ -1899,6 +1765,7 @@ fn execute_core_reload(
                     "conflict": conflict,
                     "configGen": current_gen,
                     "hasRuntimeMutations": has_mut,
+                    "recovery": host.snapshot().last_recovery.map(weneed_runtime::CoreReloadRecovery::as_str),
                     "error": err_str
                 })
             )?;
@@ -1982,6 +1849,55 @@ mod cli_signal_reload_tests {
     }
 
     #[test]
+    fn cli_bootstrap_stop_reaches_an_in_flight_reload() {
+        use std::sync::mpsc::sync_channel;
+
+        let directory = std::env::temp_dir();
+        let startup_options = CliStartupOptions::default();
+        let (prepared, lifecycle, _) = prepare_from_json_text(
+            &minimal_native_socks_json(alloc_free_port()), &directory,
+            GrpcResponsePolicy::Strict, None, &startup_options,
+        ).map_err(CliLoadError::into_message).expect("prepare original CLI configuration");
+        let shared = SharedCliHost::new(CliState {
+            host: None,
+            config_path: directory.join("in-memory-cli-config.json"),
+            response: GrpcResponsePolicy::Strict,
+            root: None,
+            startup_options: startup_options.clone(),
+        });
+        shared.install_active(prepared.start().expect("start original"), lifecycle);
+
+        let next = minimal_native_socks_json(alloc_free_port());
+        let (entered_send, entered) = sync_channel(1);
+        let (release, release_recv) = sync_channel(1);
+        let reload_shared = Arc::clone(&shared);
+        let worker = std::thread::spawn(move || {
+            let mut state = reload_shared.state.lock().expect("take host lock for reload");
+            let host = state.host.as_mut().expect("host installed during bootstrap");
+            let outcome = host.reload_controlled(CoreReloadOptions::default(), true, || {
+                let (plan, lifecycle, _) = prepare_from_json_text(
+                    &next, &directory, GrpcResponsePolicy::Strict, None, &startup_options,
+                ).map_err(CliLoadError::into_message).expect("valid replacement configuration");
+                entered_send.send(()).expect("announce in-flight preparation");
+                release_recv.recv_timeout(Duration::from_secs(30)).expect("release preparation after stop");
+                Ok((plan, lifecycle))
+            });
+            (outcome, host.snapshot().config_gen)
+        });
+        entered.recv_timeout(Duration::from_secs(30)).expect("reload holds host lock");
+        shared.request_stop();
+        release.send(()).expect("allow the cutover to reach its stop check");
+        let (outcome, generation) = worker.join().expect("reload worker joined");
+        assert!(matches!(outcome, Err(CoreReloadError::ActiveStopped)), "{outcome:?}");
+        assert_eq!(generation, 1, "stop must prevent publication");
+        let host = shared.state.lock().expect("take host after reload").host.take()
+            .expect("original remains owned until shutdown");
+        let (_, report) = host.shutdown_and_take_control();
+        let report = report.expect("join Core supervisor").expect("original Core report");
+        assert!(report.is_clean(), "{report:?}");
+    }
+
+    #[test]
     fn parse_reload_command_handles_signal_flags_and_rejects_malformed_inputs() {
         // Positive: default signal reload routes to signal_default().
         let parsed_sig = parse_reload_command(["signal"].into_iter());
@@ -2044,16 +1960,12 @@ mod cli_signal_reload_tests {
         )
         .unwrap();
         let core = prepared.start().unwrap();
-        let shared = Arc::new(SharedCliHost {
-            state: Mutex::new(CliState {
-                host: Some(CoreReloadHost::new(core, lifecycle)),
-                config_path: cfg_path.clone(),
-                response: GrpcResponsePolicy::Strict,
-                root: None,
-                startup_options,
-                shutdown_requested: false,
-            }),
-            changed: Condvar::new(),
+        let shared = SharedCliHost::new(CliState {
+            host: Some(CoreReloadHost::new(core, lifecycle)),
+            config_path: cfg_path.clone(),
+            response: GrpcResponsePolicy::Strict,
+            root: None,
+            startup_options,
         });
 
         // Positive: signal reload succeeds and advances configGen from 1 to 2.
@@ -2068,7 +1980,7 @@ mod cli_signal_reload_tests {
         // Negative: after a runtime mutation, non-signal reload without discardMutations returns conflict=true.
         {
             let mut guard = shared.state.lock().unwrap();
-            let gen_id = guard.host.as_mut().unwrap().mark_runtime_mutation();
+            let gen_id = guard.host.as_mut().expect("active host").mark_runtime_mutation().expect("manual update");
             assert_eq!(gen_id, 3);
         }
         std::fs::write(&cfg_path, minimal_native_socks_json(port3)).unwrap();
@@ -2092,14 +2004,22 @@ mod cli_signal_reload_tests {
         assert_eq!(ev2["configGen"], 3);
         assert_eq!(ev2["hasRuntimeMutations"], true);
 
-        // Positive: signal reload (`is_signal_reload = true`) overwrites unsynchronized runtime
-        // mutations (with warning), clears hasRuntimeMutations, and advances configGen to 4.
+        // A signal cannot discard unsynchronized changes.
         out.clear();
-        assert!(execute_signal_reload(&shared, &mut out).unwrap());
-        let ev3: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(ev3["ok"], true, "unexpected CORE_RELOAD event: {ev3}");
-        assert_eq!(ev3["configGen"], 4);
-        assert_eq!(ev3["hasRuntimeMutations"], false);
+        assert!(execute_signal_reload(&shared, &mut out).expect("signal"));
+        let ev3: serde_json::Value = serde_json::from_slice(&out).expect("conflict receipt");
+        assert_eq!(ev3["ok"], false);
+        assert_eq!(ev3["conflict"], true);
+        assert_eq!(ev3["configGen"], 3);
+        assert_eq!(ev3["hasRuntimeMutations"], true);
+        out.clear();
+        assert!(execute_core_reload(&shared, CliReloadRequest {
+            path_arg: None, expected_gen: Some(3), discard_mutations: true, is_signal_reload: false,
+        }, &mut out).expect("approved discard"));
+        let discarded: serde_json::Value = serde_json::from_slice(&out).expect("discard receipt");
+        assert_eq!(discarded["ok"], true);
+        assert_eq!(discarded["configGen"], 4);
+        assert_eq!(discarded["hasRuntimeMutations"], false);
 
         // Negative: reloading an invalid JSON config fails gracefully and preserves live generation 4.
         out.clear();
@@ -2213,16 +2133,12 @@ mod cli_signal_reload_tests {
         )
         .unwrap();
         let core = prepared.start().unwrap();
-        let shared = Arc::new(SharedCliHost {
-            state: Mutex::new(CliState {
-                host: Some(CoreReloadHost::new(core, lifecycle)),
-                config_path: cfg_path.clone(),
-                response: GrpcResponsePolicy::Strict,
-                root: None,
-                startup_options,
-                shutdown_requested: false,
-            }),
-            changed: Condvar::new(),
+        let shared = SharedCliHost::new(CliState {
+            host: Some(CoreReloadHost::new(core, lifecycle)),
+            config_path: cfg_path.clone(),
+            response: GrpcResponsePolicy::Strict,
+            root: None,
+            startup_options,
         });
 
         // Update on-disk config to port2 before sending real SIGHUP.
@@ -2373,16 +2289,12 @@ mod cli_signal_reload_tests {
         let _ = std::fs::remove_dir(&dir);
 
         // Invalid UTF-8 bytes on stdin must report CLI_COMMAND error and keep Core alive (Ok(true)).
-        let shared = Arc::new(SharedCliHost {
-            state: Mutex::new(CliState {
-                host: None,
-                config_path: PathBuf::from("unused.json"),
-                response: GrpcResponsePolicy::Strict,
-                root: None,
-                startup_options: CliStartupOptions::default(),
-                shutdown_requested: false,
-            }),
-            changed: Condvar::new(),
+        let shared = SharedCliHost::new(CliState {
+            host: None,
+            config_path: PathBuf::from("unused.json"),
+            response: GrpcResponsePolicy::Strict,
+            root: None,
+            startup_options: CliStartupOptions::default(),
         });
         let mut out = Vec::new();
         let keep_running = dispatch_raw_command_bytes(&shared, b"reload \xd6\xd0.json\n", &mut out)

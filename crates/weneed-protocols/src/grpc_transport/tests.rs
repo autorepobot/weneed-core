@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::grpc_wire::encode_message;
+use weneed_stream_transport::grpc_wire::encode_message;
 
 const BOUND: Duration = Duration::from_secs(5);
 const SMALL_WINDOW: u32 = 1_024;

@@ -70,6 +70,18 @@ impl StateStore {
         true
     }
 
+    fn pending_successor(&self) -> Arc<Self> {
+        Arc::new(Self {
+            directory: self.directory.clone(),
+            profile_lock: Arc::clone(&self.profile_lock),
+            writer: RwLock::new(WriterState::Pending),
+        })
+    }
+
+    fn is_pending(&self) -> bool {
+        *self.writer.read().unwrap_or_else(std::sync::PoisonError::into_inner) == WriterState::Pending
+    }
+
     /// Drain any admitted commits and fence retained control handles on shutdown.
     pub fn retire_selections(&self) {
         *self.writer.write().unwrap_or_else(std::sync::PoisonError::into_inner) = WriterState::Retired;
@@ -97,12 +109,36 @@ impl StateStoreHandoffGuard {
         Some((previous, candidate))
     }
 
-    /// Promote only after the candidate has successfully started.
-    pub fn commit(mut self) {
-        if let Some((previous, candidate)) = self.take_stores() {
-            previous.retire_selections();
-            candidate.transition(WriterState::Pending, WriterState::Active);
+    /// Fence a failed candidate and give the recovery attempt a fresh writer.
+    pub fn discard_candidate(&mut self) {
+        if let Some((_, candidate)) = self.stores.as_mut() {
+            candidate.retire_selections();
+            let replacement = candidate.pending_successor();
+            HANDOFF_STACK.with(|stack| {
+                for entry in stack.borrow_mut().iter_mut() {
+                    if Arc::ptr_eq(entry, candidate) {
+                        *entry = Arc::clone(&replacement);
+                    }
+                }
+            });
+            *candidate = replacement;
         }
+    }
+
+    /// Promote only after the candidate has successfully started.
+    ///
+    /// # Errors
+    /// Fails if the staged writer is no longer pending, leaving rollback active.
+    pub fn commit(&mut self) -> io::Result<()> {
+        if let Some((_, candidate)) = &self.stores
+            && !candidate.transition(WriterState::Pending, WriterState::Active)
+        {
+            return Err(io::Error::other("state handoff writer is no longer pending"));
+        }
+        if let Some((previous, _)) = self.take_stores() {
+            previous.retire_selections();
+        }
+        Ok(())
     }
 }
 
@@ -120,11 +156,7 @@ impl Drop for StateStoreHandoffGuard {
 #[must_use]
 pub fn enter_handoff(store: Option<Arc<StateStore>>) -> StateStoreHandoffGuard {
     let stores = store.and_then(|previous| {
-        let candidate = Arc::new(StateStore {
-            directory: previous.directory.clone(),
-            profile_lock: Arc::clone(&previous.profile_lock),
-            writer: RwLock::new(WriterState::Pending),
-        });
+        let candidate = previous.pending_successor();
         // Drain old writes before the candidate loads either file. No lock is
         // held across startup, which may need to join the old API runtime.
         if !previous.transition(WriterState::Active, WriterState::Suspended) {
@@ -155,7 +187,7 @@ pub fn open_or_reuse(
                 .borrow()
                 .iter()
                 .rev()
-                .find(|store| store.directory() == candidate)
+                .find(|store| store.directory() == candidate && store.is_pending())
                 .cloned()
         });
         if let Some(store) = reused {
@@ -817,9 +849,16 @@ mod tests {
         drop(handoff);
         assert!(active.begin_selection().is_ok());
         assert!(failed.begin_selection().is_err());
-        let handoff = enter_handoff(Some(Arc::clone(&active)));
+        let mut handoff = enter_handoff(Some(Arc::clone(&active)));
+        let rejected = candidate();
+        rejected.retire_selections();
+        assert!(handoff.commit().is_err(), "a retired writer must not be promoted");
+        handoff.discard_candidate();
         let next = candidate();
-        handoff.commit();
+        assert!(!Arc::ptr_eq(&rejected, &next));
+        assert!(rejected.begin_selection().is_err());
+        assert!(next.begin_selection().is_err(), "recovery writes before publication");
+        handoff.commit().expect("a rebuilt writer must be promoted");
         assert!(active.begin_selection().is_err());
         assert!(next.begin_selection().is_ok());
         let cutover = enter_handoff(Some(Arc::clone(&next)));
@@ -827,7 +866,7 @@ mod tests {
         drop(cutover);
         assert!(next.begin_selection().is_err(), "rollback revived a stopped writer");
         assert!(HANDOFF_STACK.with(|stack| stack.borrow().is_empty()));
-        drop((active, failed, next));
+        drop((active, failed, rejected, next));
         fs::remove_file(dir.join("owner.lock")).expect("release fixture lock");
         fs::remove_dir(dir).expect("remove profile");
     }

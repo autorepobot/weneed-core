@@ -44,7 +44,7 @@ impl PreparedDnsPlan {
             hosts: Arc::from([]),
             bootstraps: Arc::from([]),
             remote_dispatcher: None,
-            detour_clients: Arc::new(HashMap::new()),
+            detours: super::detours::PreparedDetours::default(),
             doh_roots: None,
             flags: PreparedDnsFlags::default(),
             #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
@@ -106,58 +106,6 @@ impl PreparedDnsPlan {
             .min(MAX_DNS_COMMAND_TIMEOUT)
     }
 
-    pub(super) fn attach_detour_clients_from_outbounds(&mut self, outbounds: &[OutboundHandlerPlan]) {
-        let detour_indices: Vec<usize> = self
-            .servers
-            .iter()
-            .filter_map(|server| server.detour_index)
-            .collect();
-        if detour_indices.is_empty() {
-            return;
-        }
-        let platform = PlatformNetwork::default();
-        if let Some(preparer) = crate::hooks::dns_detour_preparer()
-            && let Ok(map) = preparer.prepare_dns_detours(outbounds, detour_indices, &platform)
-        {
-            self.detour_clients = Arc::new(map);
-        }
-    }
-
-    pub(super) fn attach_detour_clients_for_config(
-        &mut self,
-        config: &weneed_config_adapter::CoreConfigPlan,
-        platform: &PlatformNetwork,
-        dns_slot: Option<&Arc<std::sync::OnceLock<ConfiguredDnsResolver>>>,
-        outbound_groups: Option<&Arc<dyn std::any::Any + Send + Sync>>,
-    ) {
-        let detour_indices: Vec<usize> = self
-            .servers
-            .iter()
-            .filter_map(|server| server.detour_index)
-            .collect();
-        if detour_indices.is_empty() {
-            return;
-        }
-        if let Some(preparer) = crate::hooks::dns_detour_preparer()
-            && let Ok(map) = preparer.prepare_dns_detours_full(
-                config,
-                detour_indices,
-                platform,
-                dns_slot,
-                outbound_groups,
-            )
-        {
-            self.detour_clients = Arc::new(map);
-        }
-    }
-
-    /// Late-binds the runtime outbound-group registry into all prepared DNS detour clients.
-    pub fn set_detour_outbound_groups(&self, groups: &Arc<dyn std::any::Any + Send + Sync>) {
-        for client in self.detour_clients.values() {
-            client.set_outbound_groups(groups);
-        }
-    }
-
     /// Attaches a remote DNS dispatcher and outbound detour clients to this plan.
     ///
     /// # Errors
@@ -169,8 +117,10 @@ impl PreparedDnsPlan {
         outbounds: &[OutboundHandlerPlan],
         routing: Option<&RoutingPlan>,
     ) -> Result<(), ConfigDrivenDnsCapabilityError> {
-        self.attach_detour_clients_from_outbounds(outbounds);
-        self.attach_remote_dispatcher_only(outbounds, routing)
+        let detours = self.detours_from_outbounds(outbounds)?;
+        self.attach_remote_dispatcher_only(outbounds, routing)?;
+        self.detours = detours;
+        Ok(())
     }
 
     /// Full-config remote & detour attachment enabling dynamic outbound groups, `WireGuard`
@@ -185,10 +135,12 @@ impl PreparedDnsPlan {
         config: &weneed_config_adapter::CoreConfigPlan,
         platform: &PlatformNetwork,
         dns_slot: Option<&Arc<std::sync::OnceLock<ConfiguredDnsResolver>>>,
-        outbound_groups: Option<&Arc<dyn std::any::Any + Send + Sync>>,
+        outbound_groups: Option<Arc<dyn weneed_routing_core::DetourSelector>>,
     ) -> Result<(), ConfigDrivenDnsCapabilityError> {
-        self.attach_detour_clients_for_config(config, platform, dns_slot, outbound_groups);
-        self.attach_remote_dispatcher_only(config.outbounds(), config.routing())
+        let detours = self.detours_for_config(config, platform, dns_slot, outbound_groups)?;
+        self.attach_remote_dispatcher_only(config.outbounds(), config.routing())?;
+        self.detours = detours;
+        Ok(())
     }
 
     fn attach_remote_dispatcher_only(
@@ -236,8 +188,10 @@ impl PreparedDnsPlan {
         outbounds: &[OutboundHandlerPlan],
         routing: Option<&RoutingPlan>,
     ) -> Result<(), ConfigDrivenDnsCapabilityError> {
-        self.attach_detour_clients_from_outbounds(outbounds);
-        self.attach_tun_remote_dispatcher_only(outbounds, routing)
+        let detours = self.detours_from_outbounds(outbounds)?;
+        self.attach_tun_remote_dispatcher_only(outbounds, routing)?;
+        self.detours = detours;
+        Ok(())
     }
 
     /// Full-config TUN remote & detour attachment enabling dynamic outbound groups, `WireGuard`
@@ -252,10 +206,12 @@ impl PreparedDnsPlan {
         config: &weneed_config_adapter::CoreConfigPlan,
         platform: &PlatformNetwork,
         dns_slot: Option<&Arc<std::sync::OnceLock<ConfiguredDnsResolver>>>,
-        outbound_groups: Option<&Arc<dyn std::any::Any + Send + Sync>>,
+        outbound_groups: Option<Arc<dyn weneed_routing_core::DetourSelector>>,
     ) -> Result<(), ConfigDrivenDnsCapabilityError> {
-        self.attach_detour_clients_for_config(config, platform, dns_slot, outbound_groups);
-        self.attach_tun_remote_dispatcher_only(config.outbounds(), config.routing())
+        let detours = self.detours_for_config(config, platform, dns_slot, outbound_groups)?;
+        self.attach_tun_remote_dispatcher_only(config.outbounds(), config.routing())?;
+        self.detours = detours;
+        Ok(())
     }
 
     fn attach_tun_remote_dispatcher_only(
@@ -577,7 +533,7 @@ pub(super) fn prepare_dns_plan_inner(
         hosts: Arc::from(hosts),
         bootstraps: Arc::from([]),
         remote_dispatcher: None,
-        detour_clients: Arc::new(HashMap::new()),
+        detours: super::detours::PreparedDetours::default(),
         doh_roots: doh_roots.map(Arc::new),
         #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
         quic_limits,

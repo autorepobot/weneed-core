@@ -124,7 +124,7 @@ impl Default for RealityServerAsyncObserver {
 }
 
 impl RealityServerAsyncObserver {
-    pub fn direct_finished(&self, direct: crate::reality_direct::RealityDirectSnapshot) {
+    pub fn direct_finished(&self, direct: weneed_stream_transport::reality_direct::RealityDirectSnapshot) {
         let mut outcomes = self.0.outcomes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         outcomes.direct_read_committed += usize::from(direct.read_committed);
         outcomes.direct_write_committed += usize::from(direct.write_committed);

@@ -20,18 +20,23 @@ pub use wire::{
 pub use ledger::{
     DrainTransition, DrainTrigger, WorkerLedgerEntry, WorkerPoolLedger, WorkerState,
     bridge_pool_digest, effective_drain_timeout, map_bridge_inbound_identity,
-    outbound_config_digest, portal_pool_digest,
+    portal_pool_digest,
 };
 
 #[cfg(feature = "experimental-vless-raw-async")]
 mod async_engine;
 #[cfg(feature = "experimental-vless-raw-async")]
+pub(crate) use async_engine::PortalSession;
+#[cfg(feature = "experimental-vless-raw-async")]
 pub use async_engine::{
-    ActiveReversePools, BridgeDispatchTargets, BridgeManager, BridgePool, PortalOutboundEndpoint,
+    ActiveReversePools, BridgeDispatchTargets, BridgePool, BridgeStartup, PortalOutboundEndpoint,
     PortalPool, PortalRegistry, ReverseIoRuntime, ReverseReloadHandoffGuard,
-    ReverseReloadHandoffHandle, ReverseStreamReader, ReverseStreamWriter, ReverseUdpReader,
+    ReverseReloadHandoffHandle, ReverseShutdown, ReverseStreamReader, ReverseStreamWriter, ReverseUdpReader,
     ReverseUdpWriter, ReverseUploadReady, current_reverse_handoff, enter_reverse_reload_handoff,
 };
+
+#[cfg(test)]
+mod identity_tests;
 
 #[cfg(test)]
 mod tests {

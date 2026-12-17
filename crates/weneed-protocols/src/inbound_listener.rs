@@ -12,7 +12,7 @@ use std::time::Instant;
 use tokio::net::TcpStream;
 use weneed_config_adapter::InboundAccessControl;
 
-use crate::connection_budget::{ConnectionBudget, CoreResourceBudgets, InboundSessionPermit};
+use weneed_platform_net::connection_budget::{ConnectionBudget, CoreResourceBudgets, InboundSessionPermit};
 
 /// Reason an inbound peer connection was rejected before protocol handoff.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -221,6 +221,11 @@ impl<'a> TcpAdmission<'a> {
         vet_before_reserving: bool,
     ) -> io::Result<Option<(AcceptedTcp, P)>> {
         reserve_and_accept(&mut self.vetted, accept, reserve, vet_before_reserving).await
+    }
+
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub(crate) const fn has_pending(&self) -> bool {
+        self.vetted.is_some()
     }
 
     /// Release a prechecked connection before acknowledging a listener stop.

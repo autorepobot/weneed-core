@@ -12,23 +12,23 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use weneed_config_adapter::{NativeAccountControl, VlessFlow};
 use weneed_reality_server_flight::CancellationToken;
 
-use crate::connection_budget::StreamBudget;
-use crate::encryption_direct::EncryptionDirectControl;
+use weneed_platform_net::connection_budget::StreamBudget;
+use weneed_stream_transport::encryption_direct::EncryptionDirectControl;
 use crate::native_socks_transport::{
     NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
-use crate::outbound_mux_pool::{
+use crate::hooks::{
     InboundMuxDispatchContext, VisionMuxCarrierIo, serve_inbound_forward_mux_cool_io,
     serve_inbound_sing_mux_io,
 };
 use crate::plain_vless_tcp::PlainVlessTcpServiceError;
-use crate::proxy_protocol::InboundEndpointContext;
+use weneed_stream_transport::proxy_protocol::InboundEndpointContext;
 use crate::raw_server_async_establish::{
     AcceptedRequest, RawAcceptError, is_incomplete_header, read_and_accept_with,
 };
 use crate::raw_server_async_session::select_establishment;
-use crate::reality_direct::RealityDirectControl;
-use crate::sni_router::{HandshakeDropGuard, SniRouterServices};
+use weneed_stream_transport::reality_direct::RealityDirectControl;
+use crate::inbound::{HandshakeDropGuard, InboundServices};
 use crate::socks_async_session::{
     AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver,
 };
@@ -39,7 +39,7 @@ use crate::socks_raw_async_session::{
     AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawUploadReady,
 };
 use crate::socks_session::SocksSessionError;
-use crate::vless::VlessTransport;
+use weneed_stream_transport::vless::VlessTransport;
 use crate::vless_encryption_server_async::{
     EncryptedServerReader, EncryptedServerWriter, ServerEncryptionHandshakeError,
     encryption_server_handshake, read_encrypted_request_with_options, send_encrypted_response,
@@ -54,7 +54,7 @@ use crate::{
 use super::listener::{
     BoxVlessCarrierIo, HEADER_READ_CHUNK_BYTES, MAX_VLESS_HEADER_BOUND, PreparedVlessInbound,
 };
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::udp::{VlessUdpDispatchInput, dispatch_encrypted_vless_udp, dispatch_plain_vless_udp};
 
 fn vless_addr_to_connect_host(address: &weneed_vless_wire::Address) -> SocksConnectHost {
@@ -72,7 +72,7 @@ pub struct VlessSessionContext<'a, D: ?Sized, O: ?Sized> {
     pub local_addr: SocketAddr,
     pub deadline: Instant,
     pub prepared: &'a PreparedVlessInbound,
-    pub services: &'a SniRouterServices,
+    pub services: &'a InboundServices,
     pub dispatcher: &'a D,
     pub admitted_at: Instant,
     pub cancellation: &'a CancellationToken,
@@ -132,12 +132,47 @@ where
     D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
+    serve_with_handoff(io,meta,ctx,report,handshake_guard,None)
+}
+
+pub(super) struct ReverseSessionHandoff<'a> {
+    pub(super) session: &'a mut Option<crate::vless_reverse::PortalSession>,
+    pub(super) cancellation: &'a CancellationToken,
+    pub(super) acquire_parent: Option<&'a mut (dyn FnMut() + Send)>,
+}
+
+impl ReverseSessionHandoff<'_> {
+    fn begin(&mut self) -> CancellationToken {
+        if let Some(acquire) = self.acquire_parent.as_mut() {
+            acquire();
+        }
+        self.cancellation.clone()
+    }
+}
+
+pub(super) fn serve_with_handoff<'a, IO, D, O>(
+    io: IO,
+    meta: VlessCarrierMeta,
+    ctx: VlessSessionContext<'a, D, O>,
+    report: &'a mut AsyncRawSocksSessionReport,
+    handshake_guard: HandshakeDropGuard<'a, O>,
+    reverse: Option<ReverseSessionHandoff<'a>>,
+) -> Pin<
+    Box<dyn Future<Output = Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>> + Send + 'a>,
+>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
+    O: AsyncSocksSessionObserver + ?Sized + 'a,
+{
     let io: BoxVlessCarrierIo = Box::new(crate::trojan_inbound::AutoFlushIo::new(io));
     Box::pin(async move {
         let state = &ctx.prepared.state;
-        let result = serve_vless_protocol_io_inner::<D, O>(io, meta, ctx, report, handshake_guard).await;
+        let result = serve_vless_protocol_io_inner::<D, O>(
+            io, meta, ctx, report, handshake_guard, reverse,
+        ).await;
         // Raw REALITY has an additional authenticated boundary and TLS EOF facts.
-        if !ctx.prepared.is_pure_tcp || !matches!(ctx.prepared.security, crate::vmess_inbound::VmessInboundSecurity::Reality(_)) {
+        if !ctx.prepared.is_pure_tcp || !matches!(ctx.prepared.security, crate::inbound::InboundSecurity::Reality(_)) {
             state.observe_result(&result);
         }
         state.raw.application_bytes_read_add(report.counters.uplink.committed_bytes);
@@ -320,6 +355,7 @@ pub(super) async fn serve_vless_protocol_io_inner<D, O>(
     ctx: VlessSessionContext<'_, D, O>,
     report: &mut AsyncRawSocksSessionReport,
     handshake_guard: HandshakeDropGuard<'_, O>,
+    mut reverse: Option<ReverseSessionHandoff<'_>>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
     D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
@@ -367,7 +403,7 @@ where
                 let kind = match err {
                     ServerEncryptionHandshakeError::Io(e) => e.kind(),
                     ServerEncryptionHandshakeError::Handshake(error) => {
-                        if !matches!(prepared.security, crate::vmess_inbound::VmessInboundSecurity::Reality(_)) {
+                        if !matches!(prepared.security, crate::inbound::InboundSecurity::Reality(_)) {
                             prepared.state.raw.record_handshake_cause(error.to_string());
                         }
                         io::ErrorKind::InvalidData
@@ -440,7 +476,7 @@ where
                     .request
                     .request()
                     .destination()
-                    .is_some_and(crate::sing_mux::is_sing_mux_destination));
+                    .is_some_and(weneed_stream_transport::sing_mux::is_sing_mux_destination));
         let policy_res = if is_mux_carrier {
             dispatcher.admit_mux_carrier_policy(
                 Some(&prepared.tag),
@@ -459,6 +495,7 @@ where
         };
 
         if command == weneed_vless_wire::Command::Reverse {
+            let cancel = reverse.as_mut().map_or_else(|| cancellation.clone(), ReverseSessionHandoff::begin);
             services
                 .portal_registry
                 .serve_encrypted(
@@ -466,9 +503,10 @@ where
                     decrypted,
                     halves,
                     admitted_policy,
-                    cancellation.clone(),
+                    cancel,
                 )
-                .map_err(|err| handshake_read_err(err.kind()))?;
+                .map_err(|err| handshake_read_err(err.kind()))?
+                .dispatch(reverse.map(|h| h.session));
             return Ok(AsyncRawSocksSessionTermination::DirectionsClosed);
         }
 
@@ -543,7 +581,7 @@ where
             weneed_vless_wire::Command::Tcp => {
                 if body_mode == VlessBodyMode::Plain
                     && prepared.multiplex.is_some_and(|m| m.enabled)
-                    && crate::sing_mux::is_sing_mux_destination(&wire_dest)
+                    && weneed_stream_transport::sing_mux::is_sing_mux_destination(&wire_dest)
                 {
                     let require_padding =
                         prepared.multiplex.is_some_and(|m| m.require_padding);
@@ -588,7 +626,7 @@ where
                 ))
                 .await;
             }
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             weneed_vless_wire::Command::Udp => {
                 let (req_dec, uplink_prefix, _header_lease) = decrypted.into_parts();
                 return Box::pin(dispatch_encrypted_vless_udp(
@@ -599,7 +637,6 @@ where
                         uplink_prefix,
                         wire_dest,
                         admitted_policy,
-                        peer_addr,
                         endpoint_ctx: &endpoint_ctx,
                     },
                     auth,
@@ -659,7 +696,7 @@ where
                 .accepted
                 .request()
                 .destination()
-                .is_some_and(crate::sing_mux::is_sing_mux_destination));
+                .is_some_and(weneed_stream_transport::sing_mux::is_sing_mux_destination));
     let policy_res = if is_mux_carrier {
         dispatcher.admit_mux_carrier_policy(
             Some(&prepared.tag),
@@ -678,6 +715,7 @@ where
     };
 
     if command == weneed_vless_wire::Command::Reverse {
+        let cancel = reverse.as_mut().map_or_else(|| cancellation.clone(), ReverseSessionHandoff::begin);
         services
             .portal_registry
             .serve_plain_or_vision(
@@ -685,9 +723,10 @@ where
                 req.accepted,
                 req.uplink_prefix,
                 admitted_policy,
-                cancellation.clone(),
+                cancel,
             )
-            .map_err(|err| handshake_read_err(err.kind()))?;
+            .map_err(|err| handshake_read_err(err.kind()))?
+            .dispatch(reverse.map(|h| h.session));
         return Ok(AsyncRawSocksSessionTermination::DirectionsClosed);
     }
 
@@ -763,7 +802,7 @@ where
         weneed_vless_wire::Command::Tcp => {
             if body_mode == VlessBodyMode::Plain
                 && prepared.multiplex.is_some_and(|m| m.enabled)
-                && crate::sing_mux::is_sing_mux_destination(&wire_dest)
+                && weneed_stream_transport::sing_mux::is_sing_mux_destination(&wire_dest)
             {
                 let require_padding = prepared.multiplex.is_some_and(|m| m.require_padding);
                 let mut resp_bytes = Vec::with_capacity(2);
@@ -808,7 +847,7 @@ where
             ))
             .await
         }
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         weneed_vless_wire::Command::Udp => {
             Box::pin(dispatch_plain_vless_udp(
                 req.accepted,
@@ -816,7 +855,6 @@ where
                     uplink_prefix: req.uplink_prefix,
                     wire_dest,
                     admitted_policy,
-                    peer_addr,
                     endpoint_ctx: &endpoint_ctx,
                 },
                 auth,
@@ -890,7 +928,7 @@ pub(super) fn make_vless_mux_ctx<D: ?Sized, O: ?Sized>(
         identity: Arc::clone(&prepared.identity),
         peer_addr,
         local_addr,
-        allow_udp: cfg!(feature = "tun-tcp") && prepared.udp_relay,
+        allow_udp: cfg!(feature = "udp-relay") && prepared.udp_relay,
         tcp_relay,
         udp_relay: prepared.udp_relay,
         udp_nat: prepared.udp_nat,
@@ -908,7 +946,7 @@ pub(super) fn make_vless_mux_ctx<D: ?Sized, O: ?Sized>(
         account_user_id: auth.user_id,
         dispatcher: Arc::clone(&services.tcp_dispatcher),
         registry: Arc::clone(&services.registry),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         udp_dispatcher: services.udp_dispatcher.clone(),
         stats: Arc::clone(&services.stats),
         outbound_tags: Arc::clone(&services.outbound_tags),
@@ -926,7 +964,7 @@ pub(super) fn make_vless_mux_ctx<D: ?Sized, O: ?Sized>(
 pub(super) async fn flush_plain_response<IO: AsyncWrite + Unpin>(
     stream: &mut IO,
     resp_bytes: &[u8],
-) -> Result<(), AsyncSocksSessionError> {
+) -> Result<(), SocksSessionError> {
     stream.write_all(resp_bytes).await.map_err(|err| {
         SocksSessionError::Dispatch(TcpDispatchError::SessionPreparation { kind: err.kind() })
     })?;
@@ -1071,12 +1109,12 @@ impl<R: AsyncRead + Unpin + Send> crate::native_socks_transport::TcpSniffSource
 pub(super) enum VlessTcpDispatchOutcome {
     UploadReady {
         session: Box<RawUploadReady>,
-        _stream_permit: Option<crate::connection_budget::StreamPermit>,
+        _stream_permit: Option<weneed_platform_net::connection_budget::StreamPermit>,
     },
     DnsIntercept {
         pending: PendingSocksConnect,
         peer_addr: Option<SocketAddr>,
-        _stream_permit: Option<crate::connection_budget::StreamPermit>,
+        _stream_permit: Option<weneed_platform_net::connection_budget::StreamPermit>,
     },
     Terminated(AsyncRawSocksSessionTermination),
 }

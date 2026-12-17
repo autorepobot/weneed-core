@@ -61,7 +61,7 @@ pub use dns::{
     DnsDomainKind, DnsDomainRulePlan, DnsHostMappingPlan, DnsIpRulePlan, DnsNameServerPlan,
     DnsPlan, DnsQueryStrategy,
 };
-pub use capabilities::{OutboundDescriptor, RelayCapabilities};
+pub use capabilities::{InboundDescriptor, OutboundDescriptor, RelayCapabilities};
 pub use error::{ConfigError, ConfigErrorKind, ConfigWarning};
 pub use fingerprint::BrowserFingerprint;
 pub use grpc::{GrpcMode, GrpcPlan, GrpcPoolPlan};

@@ -5,22 +5,18 @@ use std::collections::BTreeMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-#[cfg(feature = "tun-tcp")]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-#[cfg(feature = "tun-tcp")]
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use weneed_protocols::hooks::{
-    InboundMuxDispatchContext, MuxRegistryGuard, NonSpinningMuxIo, NullMuxObserver,
+    InboundMuxDispatchContext, NonSpinningMuxIo, NullMuxObserver,
 };
 use weneed_reality_server_flight::CancellationToken;
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use weneed_routing_core::Destination as RouteDest;
 
 use crate::AdmittedPolicySession;
@@ -32,10 +28,10 @@ use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 use crate::vless_reverse::{
     MAX_MUX_TCP_CHUNK, MUX_OPT_DATA, MuxFrame, MuxNet, MuxStatus, MuxTarget,
 };
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use {
     crate::connection_budget::InboundUdpSessionPermit,
-    crate::tun_udp_outbound::TunUdpDispatcher,
+    weneed_protocols::udp_hooks::UdpDispatcher,
     weneed_protocols::adaptive_udp_nat_pool::{
         AdaptiveUdpNatConfig, AdaptiveUdpNatPool, AdaptiveUdpReply,
         reserve_inbound_udp_nat_session,
@@ -43,12 +39,12 @@ use {
 };
 
 use super::client::{MuxCoolCloser, MuxTcpStreamReader, MuxTcpStreamWriter};
-#[cfg(feature = "tun-tcp")]
-use super::server_sing_mux::{XudpSharedUdpSession, xudp_table};
+#[cfg(feature = "udp-relay")]
+use super::migration;
 use super::server_sing_mux::{
     InboundMuxDispatchContextExt, is_forbidden_nested_mux_target, is_forbidden_trojan_mux_target,
 };
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::{mux_target_to_route_udp, route_dest_to_mux_target};
 use super::{
     MUX_CHANNEL_CAP, MUX_WRITER_CAP, MuxWireMsg, encode_forward_mux_frame,
@@ -57,7 +53,7 @@ use super::{
 
 enum InboundSubEntry {
     Tcp(mpsc::Sender<Vec<u8>>),
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     Udp {
         tx: mpsc::Sender<(RouteDest, Vec<u8>)>,
         default_dest: RouteDest,
@@ -71,7 +67,7 @@ enum NewFrameAction {
     ProtocolError,
 }
 
-fn mux_end_msg(session_id: u16) -> MuxWireMsg {
+pub(super) fn mux_end_msg(session_id: u16) -> MuxWireMsg {
     MuxWireMsg::plain(MuxFrame {
         session_id,
         status: MuxStatus::End,
@@ -125,7 +121,7 @@ fn prune_closed_subs(subs: &mut BTreeMap<u16, InboundSubEntry>, sub_tasks: &mut 
     while sub_tasks.try_join_next().is_some() {}
     subs.retain(|_, entry| match entry {
         InboundSubEntry::Tcp(tx) => !tx.is_closed(),
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         InboundSubEntry::Udp { tx, .. } => !tx.is_closed(),
     });
 }
@@ -298,7 +294,7 @@ async fn serve_mux_cool_tcp_substream(args: MuxCoolTcpSubstreamArgs) {
         return;
     }
 
-    let reg_guard = MuxRegistryGuard::register(&sub_ctx.registry);
+    let reg_guard = sub_ctx.registry.register();
     let mut sniff_source = weneed_protocols::native_socks_transport::BufferedStreamSniffSource::new(
         &mut cr,
         Vec::new(),
@@ -307,7 +303,7 @@ async fn serve_mux_cool_tcp_substream(args: MuxCoolTcpSubstreamArgs) {
         .dispatcher
         .dispatch_tcp(crate::native_socks_transport::TcpDispatchRequest {
             pending: &pending,
-            session_id: Some(reg_guard.id),
+            session_id: Some(reg_guard.id()),
             deadline,
             cancel: &conn_cancel,
             scope: None,
@@ -354,10 +350,10 @@ async fn serve_mux_cool_tcp_substream(args: MuxCoolTcpSubstreamArgs) {
     drop(reg_guard);
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 fn build_mux_udp_nat_pool(
     sub_ctx: &InboundMuxDispatchContext,
-    udp_dispatcher: &Arc<dyn TunUdpDispatcher>,
+    udp_dispatcher: &Arc<dyn UdpDispatcher>,
     cancel: CancellationToken,
     udp_session_permit: Option<InboundUdpSessionPermit>,
     admitted_policy: Option<&AdmittedPolicySession>,
@@ -408,221 +404,163 @@ fn build_mux_udp_nat_pool(
     )
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct XudpOpenArgs {
-    conn_id: u64,
     sid: u16,
     gid: [u8; 8],
     route_dst: RouteDest,
     initial_payload: Option<Vec<u8>>,
-    udp_dispatcher: Arc<dyn TunUdpDispatcher>,
+    udp_dispatcher: Arc<dyn UdpDispatcher>,
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct XudpTaskArgs {
-    key: (Box<str>, [u8; 16], [u8; 8]),
     sub_ctx: InboundMuxDispatchContext,
-    udp_dispatcher: Arc<dyn TunUdpDispatcher>,
-    shared: Arc<XudpSharedUdpSession>,
-    session_cancel: CancellationToken,
-    xudp_shutdown: CancellationToken,
+    udp_dispatcher: Arc<dyn UdpDispatcher>,
+    shared: Arc<migration::Session>,
     up_rx: mpsc::Receiver<(RouteDest, Vec<u8>)>,
     permit: Option<StreamPermit>,
     admitted_policy: Option<AdmittedPolicySession>,
     udp_session_permit: Option<InboundUdpSessionPermit>,
 }
 
-#[cfg(feature = "tun-tcp")]
-fn spawn_xudp_global_task(args: XudpTaskArgs) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let XudpTaskArgs {
-            key,
-            sub_ctx,
-            udp_dispatcher,
-            shared,
-            session_cancel,
-            xudp_shutdown,
-            mut up_rx,
-            permit,
-            admitted_policy,
-            udp_session_permit,
-        } = args;
-        let keep_permit = permit;
-        let policy_guard = admitted_policy;
-        let policy_watch = policy_guard.as_ref().map(AdmittedPolicySession::watch);
-        let (pool, mut reply_rx) = build_mux_udp_nat_pool(
-            &sub_ctx,
-            &udp_dispatcher,
-            session_cancel.clone(),
-            udp_session_permit,
-            policy_guard.as_ref(),
-        );
-        loop {
-            let idle_deadline = pool.next_policy_idle_deadline();
-            tokio::select! {
-                biased;
-                () = session_cancel.cancelled() => break,
-                () = xudp_shutdown.cancelled() => break,
-                () = async {
-                    match &policy_watch {
-                        Some(w) => w.wait_cancelled_or_expired().await,
-                        None => std::future::pending().await,
-                    }
-                } => break,
-                () = weneed_protocols::connection_policy::sleep_until_optional(idle_deadline) => {
-                    pool.evict_idle_by_policy().await;
-                    if pool.is_session_idle_expired() {
-                        break;
-                    }
-                }
-                pkt = up_rx.recv() => {
-                    let Some((dst, p)) = pkt else { break };
-                    let _ = pool.send_to(dst, p).await;
-                }
-                dn = reply_rx.recv() => {
-                    let Some(reply) = dn else { break };
-                    let (cur_sid, cur_tx) = {
-                        let g = shared.downlink.lock().await;
-                        (g.1, g.2.clone())
-                    };
-                    let _ = cur_tx.send(MuxWireMsg::plain(MuxFrame {
-                        session_id: cur_sid,
-                        status: MuxStatus::Keep,
-                        opt: MUX_OPT_DATA,
-                        target: Some(route_dest_to_mux_target(&reply.source, MuxNet::Udp)),
-                        endpoints: None,
-                        payload: Some(reply.payload),
-                    })).await;
-                }
-            }
-        }
-        session_cancel.cancel();
-        pool.close().await;
-        // Release policy/stream permits before sending the End frame so a
-        // client waiting on End sees the slot already freed.
-        drop(policy_guard);
-        drop(keep_permit);
-        {
-            let mut sessions = xudp_table(&sub_ctx.xudp_global).sessions.lock().await;
-            if sessions
-                .get(&key)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &shared))
-            {
-                sessions.remove(&key);
-            }
-        }
-        let (cur_sid, cur_tx) = {
-            let g = shared.downlink.lock().await;
-            (g.1, g.2.clone())
-        };
-        let _ = cur_tx.try_send(mux_end_msg(cur_sid));
-    })
-}
-
-#[cfg(feature = "tun-tcp")]
-async fn open_xudp_global_substream(
-    state: &mut MuxCoolLoopState<'_>,
-    args: XudpOpenArgs,
-) {
-    let XudpOpenArgs {
-        conn_id,
-        sid,
-        gid,
-        route_dst,
-        initial_payload,
-        udp_dispatcher,
-    } = args;
-    let key = (state.ctx.inbound_tag.clone(), state.ctx.account_user_id, gid);
-    let mut sessions_guard = xudp_table(&state.ctx.xudp_global).sessions.lock().await;
-    if let Some(existing) = sessions_guard.get(&key).cloned()
-        && !existing.cancel.is_cancelled()
-        && !existing
-            .policy_watch
-            .as_ref()
-            .is_some_and(weneed_protocols::connection_policy::AdmittedPolicyWatch::is_cancelled_or_expired)
-    {
-        *existing.downlink.lock().await = (conn_id, sid, state.writer_tx.clone());
-        drop(sessions_guard);
-        if let Some(p) = initial_payload
-            && !p.is_empty()
-        {
-            let _ = existing.send_tx.try_send((route_dst.clone(), p));
-        }
-        state.subs.insert(
-            sid,
-            InboundSubEntry::Udp {
-                tx: existing.send_tx.clone(),
-                default_dest: route_dst,
-                gid: Some(gid),
-            },
-        );
-        return;
-    }
-    let session_cancel = CancellationToken::new();
-    let Ok((permit, admitted_policy)) = state.ctx.admit_substream_opt(session_cancel.clone()) else {
-        let _ = state.writer_tx.try_send(mux_end_msg(sid));
-        return;
-    };
-    let Ok(udp_session_permit) = reserve_inbound_udp_nat_session(
-        state.ctx.resource_budgets.as_ref(),
-        &state.ctx.inbound_tag,
-        state.ctx.udp_nat,
-    ) else {
-        let _ = state.writer_tx.try_send(mux_end_msg(sid));
-        return;
-    };
-    let (up_tx, up_rx) = mpsc::channel::<(RouteDest, Vec<u8>)>(MUX_CHANNEL_CAP);
-    if let Some(p) = initial_payload
-        && !p.is_empty()
-    {
-        let _ = up_tx.try_send((route_dst.clone(), p));
-    }
-    let downlink = Arc::new(Mutex::new((conn_id, sid, state.writer_tx.clone())));
-    let xudp_shutdown = xudp_table(&state.ctx.xudp_global).shutdown.clone();
-    let shared_policy_watch = admitted_policy.as_ref().map(AdmittedPolicySession::watch);
-    let shared = Arc::new(XudpSharedUdpSession {
-        send_tx: up_tx.clone(),
-        downlink,
-        cancel: session_cancel.clone(),
-        policy_watch: shared_policy_watch,
-        task: Mutex::new(None),
-    });
-    sessions_guard.insert(key.clone(), Arc::clone(&shared));
-    drop(sessions_guard);
-    state.subs.insert(
-        sid,
-        InboundSubEntry::Udp {
-            tx: up_tx,
-            default_dest: route_dst,
-            gid: Some(gid),
-        },
-    );
-    let mut sub_ctx = state.ctx.clone();
-    sub_ctx.endpoint_context = sub_ctx
-        .endpoint_context
-        .map(crate::proxy_protocol::InboundEndpointContext::without_brutal_tcp);
-    let handle = spawn_xudp_global_task(XudpTaskArgs {
-        key,
+#[cfg(feature = "udp-relay")]
+async fn run_xudp_association(args: XudpTaskArgs) {
+    let XudpTaskArgs {
         sub_ctx,
         udp_dispatcher,
-        shared: Arc::clone(&shared),
-        session_cancel,
-        xudp_shutdown,
-        up_rx,
+        shared,
+        mut up_rx,
         permit,
         admitted_policy,
         udp_session_permit,
-    });
-    *shared.task.lock().await = Some(handle);
+    } = args;
+    let policy_watch = admitted_policy.as_ref().map(AdmittedPolicySession::watch);
+    let (pool, mut reply_rx) = build_mux_udp_nat_pool(
+        &sub_ctx,
+        &udp_dispatcher,
+        shared.cancel.clone(),
+        udp_session_permit,
+        admitted_policy.as_ref(),
+    );
+    loop {
+        let idle_deadline = pool.next_policy_idle_deadline();
+        tokio::select! {
+            biased;
+            () = shared.cancel.cancelled() => break,
+            () = async {
+                match &policy_watch {
+                    Some(w) => w.wait_cancelled_or_expired().await,
+                    None => std::future::pending().await,
+                }
+            } => break,
+            () = weneed_protocols::connection_policy::sleep_until_optional(idle_deadline) => {
+                pool.evict_idle_by_policy().await;
+                if pool.is_session_idle_expired() {
+                    break;
+                }
+            }
+            pkt = up_rx.recv() => {
+                let Some((destination, payload)) = pkt else { break };
+                // A rejected datagram affects only its destination. Cancellation
+                // closes the whole association, even during a pending open.
+                tokio::select! {
+                    biased;
+                    () = shared.cancel.cancelled() => break,
+                    sent = pool.send_to(destination, payload) => {
+                        if sent.is_err() && shared.cancel.is_cancelled() { break; }
+                    }
+                }
+            }
+            dn = reply_rx.recv() => {
+                let Some(reply) = dn else { break };
+                shared.deliver(|session_id| MuxWireMsg::plain(MuxFrame {
+                    session_id,
+                    status: MuxStatus::Keep,
+                    opt: MUX_OPT_DATA,
+                    target: Some(route_dest_to_mux_target(&reply.source, MuxNet::Udp)),
+                    endpoints: None,
+                    payload: Some(reply.payload),
+                })).await;
+            }
+        }
+    }
+    shared.cancel.cancel();
+    pool.close().await;
+    // An End acknowledgement must not precede the release of its permits.
+    drop(admitted_policy);
+    drop(permit);
+    let (id, writer) = shared.current();
+    // The transport may already be closed or draining a full output queue.
+    match writer.try_send(mux_end_msg(id)) {
+        Ok(()) | Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {}
+    }
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
+fn open_xudp_global_substream(
+    state: &mut MuxCoolLoopState<'_>,
+    args: XudpOpenArgs,
+) -> NewFrameAction {
+    let XudpOpenArgs { sid, gid, route_dst, initial_payload, udp_dispatcher } = args;
+    let key = (state.ctx.inbound_tag.clone(), state.ctx.account_user_id, gid);
+    let route = (sid, state.writer_tx.clone());
+    let session = migration::attach(&state.ctx.xudp_global, key, route, |route| {
+        let cancel = CancellationToken::new();
+        let (permit, admitted_policy) = state.ctx.admit_substream_opt(cancel.clone()).ok()?;
+        let udp_session_permit = reserve_inbound_udp_nat_session(
+            state.ctx.resource_budgets.as_ref(),
+            &state.ctx.inbound_tag,
+            state.ctx.udp_nat,
+        ).ok()?;
+        let (up_tx, up_rx) = mpsc::channel(MUX_CHANNEL_CAP);
+        let policy = admitted_policy.as_ref().map(AdmittedPolicySession::watch);
+        let shared = migration::Session::new(up_tx, route, cancel, policy);
+        let mut sub_ctx = state.ctx.clone();
+        sub_ctx.endpoint_context = sub_ctx
+            .endpoint_context
+            .map(crate::proxy_protocol::InboundEndpointContext::without_brutal_tcp);
+        let task = run_xudp_association(XudpTaskArgs {
+            sub_ctx,
+            udp_dispatcher,
+            shared: Arc::clone(&shared),
+            up_rx,
+            permit,
+            admitted_policy,
+            udp_session_permit,
+        });
+        Some((shared, task))
+    });
+    let reject = || {
+        if state.writer_tx.try_send(mux_end_msg(sid)).is_ok() {
+            NewFrameAction::Continue
+        } else {
+            NewFrameAction::Break
+        }
+    };
+    let Some(session) = session else { return reject() };
+    if let Some(p) = initial_payload.filter(|packet| !packet.is_empty()) {
+        match session.uplink.try_send((route_dst.clone(), p)) {
+            // Keep the bounded UDP drop policy for a saturated association.
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => return reject(),
+        }
+    }
+    state.subs.insert(sid, InboundSubEntry::Udp {
+        tx: session.uplink.clone(),
+        default_dest: route_dst,
+        gid: Some(gid),
+    });
+    NewFrameAction::Continue
+}
+
+#[cfg(feature = "udp-relay")]
 fn open_local_udp_substream(
     state: &mut MuxCoolLoopState<'_>,
     sid: u16,
     route_dst: RouteDest,
     initial_payload: Option<Vec<u8>>,
-    udp_dispatcher: Arc<dyn TunUdpDispatcher>,
+    udp_dispatcher: Arc<dyn UdpDispatcher>,
 ) {
     let Ok((permit, admitted_policy)) = state.ctx.admit_substream_opt(CancellationToken::new()) else {
         let _ = state.writer_tx.try_send(mux_end_msg(sid));
@@ -712,8 +650,6 @@ fn open_local_udp_substream(
 }
 
 struct MuxCoolLoopState<'a> {
-    #[cfg(feature = "tun-tcp")]
-    conn_id: u64,
     per_conn_limit: usize,
     ctx: &'a InboundMuxDispatchContext,
     writer_tx: &'a mpsc::Sender<MuxWireMsg>,
@@ -791,12 +727,12 @@ async fn handle_mux_cool_new_frame(
         return open_mux_cool_tcp_substream(state, frame, &target).await;
     }
 
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     {
         let _ = global_id;
         let _ = state.writer_tx.try_send(mux_end_msg(frame.session_id));
     }
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     {
         if !state.ctx.allow_udp || !state.ctx.udp_relay {
             let _ = state.writer_tx.try_send(mux_end_msg(frame.session_id));
@@ -810,19 +746,16 @@ async fn handle_mux_cool_new_frame(
         };
         let sid = frame.session_id;
         if let Some(gid) = global_id.filter(|g| *g != [0u8; 8]) {
-            open_xudp_global_substream(
+            return open_xudp_global_substream(
                 state,
                 XudpOpenArgs {
-                    conn_id: state.conn_id,
                     sid,
                     gid,
                     route_dst,
                     initial_payload: frame.payload,
                     udp_dispatcher,
                 },
-            )
-            .await;
-            return NewFrameAction::Continue;
+            );
         }
         open_local_udp_substream(state, sid, route_dst, frame.payload, udp_dispatcher);
     }
@@ -847,7 +780,7 @@ async fn handle_mux_cool_keep_frame(
         InboundSubEntry::Tcp(tx) => {
             let _ = tx.send(p).await;
         }
-        #[cfg(feature = "tun-tcp")]
+        #[cfg(feature = "udp-relay")]
         InboundSubEntry::Udp {
             tx, default_dest, ..
         } => {
@@ -867,29 +800,21 @@ async fn handle_mux_cool_keep_frame(
             let _ = tx.send((pkt_dest, p)).await;
         }
     }
-    #[cfg(not(feature = "tun-tcp"))]
+    #[cfg(not(feature = "udp-relay"))]
     let _ = ctx;
 }
 
-#[cfg(feature = "tun-tcp")]
-async fn handle_mux_cool_end_frame(
+#[cfg(feature = "udp-relay")]
+fn handle_mux_cool_end_frame(
     ctx: &InboundMuxDispatchContext,
-    conn_id: u64,
+    writer: &mpsc::Sender<MuxWireMsg>,
     subs: &mut BTreeMap<u16, InboundSubEntry>,
     session_id: u16,
 ) {
     let removed = subs.remove(&session_id);
     if let Some(InboundSubEntry::Udp { gid: Some(gid), .. }) = removed {
         let key = (ctx.inbound_tag.clone(), ctx.account_user_id, gid);
-        let mut sessions = xudp_table(&ctx.xudp_global).sessions.lock().await;
-        if let Some(shared) = sessions.get(&key).cloned() {
-            let g = shared.downlink.lock().await;
-            if g.0 == conn_id && g.1 == session_id {
-                drop(g);
-                shared.cancel.cancel();
-                sessions.remove(&key);
-            }
-        }
+        migration::disconnect(&ctx.xudp_global, &key, session_id, writer);
     }
 }
 
@@ -901,12 +826,6 @@ pub(crate) async fn serve_inbound_forward_mux_cool_io<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    #[cfg(feature = "tun-tcp")]
-    let conn_id = {
-        static NEXT_MUX_CONN_ID: AtomicU64 = AtomicU64::new(1);
-        NEXT_MUX_CONN_ID.fetch_add(1, Ordering::Relaxed)
-    };
-
     let (mut rd, wr) = tokio::io::split(NonSpinningMuxIo(stream));
     let (writer_tx, writer_rx) = mpsc::channel::<MuxWireMsg>(MUX_WRITER_CAP);
     let writer_task = spawn_mux_cool_server_writer(wr, writer_rx, cancellation.clone());
@@ -945,8 +864,6 @@ where
             MuxStatus::KeepAlive => {}
             MuxStatus::New => {
                 let mut state = MuxCoolLoopState {
-                    #[cfg(feature = "tun-tcp")]
-                    conn_id,
                     per_conn_limit,
                     ctx: &ctx,
                     writer_tx: &writer_tx,
@@ -967,9 +884,9 @@ where
                 handle_mux_cool_keep_frame(&ctx, &subs, frame).await;
             }
             MuxStatus::End => {
-                #[cfg(feature = "tun-tcp")]
-                handle_mux_cool_end_frame(&ctx, conn_id, &mut subs, frame.session_id).await;
-                #[cfg(not(feature = "tun-tcp"))]
+                #[cfg(feature = "udp-relay")]
+                handle_mux_cool_end_frame(&ctx, &writer_tx, &mut subs, frame.session_id);
+                #[cfg(not(feature = "udp-relay"))]
                 let _ = subs.remove(&frame.session_id);
             }
         }
@@ -1235,7 +1152,7 @@ mod empty_flow_vision_xudp_tests {
             account_user_id: [0u8; 16],
             dispatcher: Arc::new(DummyTcpDispatcher),
             registry: Arc::new(crate::vless_raw_state::RawRegistry::default()),
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             udp_dispatcher: None,
             stats: Arc::new(crate::stats_runtime::StatsCollector::from_plan(
                 &weneed_config_adapter::NativeStatsPlan::default(),
@@ -1244,7 +1161,7 @@ mod empty_flow_vision_xudp_tests {
             streams: crate::connection_budget::StreamBudget::default(),
             establishment_timeout: std::time::Duration::from_secs(5),
             max_streams_per_connection: 64,
-            xudp_global: Arc::new(crate::outbound_mux_pool::XudpMigrationTable::default()),
+            xudp_global: Arc::new(weneed_protocols::hooks::NoopXudpMigrationTable),
             resource_budgets: None,
             endpoint_context: None,
             brutal: None,
@@ -1256,7 +1173,7 @@ mod empty_flow_vision_xudp_tests {
     fn mux_substreams_preserve_account_kind_and_independent_route_metadata() {
         use weneed_protocols::native_socks_transport::build_tcp_dns_hijack_context;
         use weneed_protocols::socks_handshake::SocksConnectHost;
-        use weneed_protocols::stats_runtime::StatsUserRef;
+        use weneed_protocols::stats_hooks::StatsUserRef;
         use weneed_routing_core::{
             InboundIdentity, InboundPrincipal, InboundProtocol, OwnedInboundUser,
         };
@@ -1264,11 +1181,13 @@ mod empty_flow_vision_xudp_tests {
         for (protocol, user, expected, route_id) in [
             (
                 InboundProtocol::Shadowsocks,
-                OwnedInboundUser::Shadowsocks {
+                OwnedInboundUser::Account {
+                    protocol: weneed_routing_core::AccountProtocol::Shadowsocks,
                     account_id: "ss-id".into(),
                     name: "shared".into(),
                 },
-                StatsUserRef::Shadowsocks {
+                StatsUserRef::Account {
+                    protocol: weneed_routing_core::AccountProtocol::Shadowsocks,
                     account_id: "ss-id",
                     name: Some("shared"),
                 },
@@ -1276,11 +1195,13 @@ mod empty_flow_vision_xudp_tests {
             ),
             (
                 InboundProtocol::Trojan,
-                OwnedInboundUser::Trojan {
+                OwnedInboundUser::Account {
+                    protocol: weneed_routing_core::AccountProtocol::Trojan,
                     account_id: "tr-id".into(),
                     name: "shared".into(),
                 },
-                StatsUserRef::Trojan {
+                StatsUserRef::Account {
+                    protocol: weneed_routing_core::AccountProtocol::Trojan,
                     account_id: "tr-id",
                     name: Some("shared"),
                 },
@@ -1351,8 +1272,6 @@ mod empty_flow_vision_xudp_tests {
             let mut sub_tasks = JoinSet::new();
             let mut state = MuxCoolLoopState {
                 ctx: &ctx,
-                #[cfg(feature = "tun-tcp")]
-                conn_id: 1,
                 per_conn_limit: 64,
                 writer_tx: &writer_tx,
                 cancellation: &cancel,
@@ -1374,8 +1293,6 @@ mod empty_flow_vision_xudp_tests {
         let mut sub_tasks = JoinSet::new();
         let mut state = MuxCoolLoopState {
             ctx: &ctx_non_vision,
-            #[cfg(feature = "tun-tcp")]
-            conn_id: 2,
             per_conn_limit: 64,
             writer_tx: &writer_tx,
             cancellation: &cancel,

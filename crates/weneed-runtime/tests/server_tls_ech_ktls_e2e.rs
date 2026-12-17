@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#![cfg(feature = "tun-tcp")]
+#![cfg(feature = "udp-relay")]
 
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};

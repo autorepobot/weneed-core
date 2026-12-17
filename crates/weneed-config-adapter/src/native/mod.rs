@@ -349,6 +349,7 @@ pub(crate) fn compile_for_platform(
         return Err(ConfigError::new(path, ConfigErrorKind::DuplicateField));
     }
     root.validate_allowed_fields(&ROOT_FIELDS)?;
+    let reverse_identities = vless_reverse::identity::Inputs::collect(&root);
     let mut warnings = Vec::new();
     optional_string(&mut root, "$schema")?;
     let general = parse_general(
@@ -370,6 +371,7 @@ pub(crate) fn compile_for_platform(
         &mut certificates,
         general.state.as_ref(),
         &general.user_agent,
+        &general.api,
         &mut warnings,
     )?;
     let default_access_control = general
@@ -988,6 +990,8 @@ pub(crate) fn compile_for_platform(
         &mut inbounds,
         &mut outbounds,
         &vless_reverse::ReverseValidationContext {
+            peer_inputs: &reverse_identities,
+            outbound_digests: &outbound_digests,
             routing: routing.as_ref(),
             dns: &dns,
             ntp: &ntp,

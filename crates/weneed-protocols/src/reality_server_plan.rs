@@ -20,7 +20,7 @@ use weneed_routing_core::{
 
 use crate::plain_vless_tcp::VlessTcpService;
 use crate::server_network::{ServerNetwork, ServerOperationContext};
-use crate::tcp_inbound::TcpInboundListener;
+use crate::inbound_listener::TcpInboundListener;
 use crate::{
     RealityServer, RealityServerBuildError, RealityServerExecutionLimits, RealityServerRunReport,
     RealityServerServeError,
@@ -343,7 +343,7 @@ where
 
 /// Fully validated Reality VLESS server awaiting its single bind.
 pub struct PreparedRealityVlessServer<R, D, S> {
-    server: crate::reality_server::PreparedRealityServerInputs,
+    server: weneed_stream_transport::reality_server::PreparedRealityServerInputs,
     target: PendingRealityTarget,
     resolver: Arc<R>,
     listen_address: SocketAddr,
@@ -406,7 +406,7 @@ where
             Arc::new(ServerNetwork::new(
                 crate::server_resolution::ServerResolutionBackend::legacy(self.resolver),
                 crate::PlatformNetwork::default(),
-                crate::reality_server::REALITY_FLIGHT_DEADLINE,
+                weneed_stream_transport::reality_server::REALITY_FLIGHT_DEADLINE,
                 self.limits.cancellation_poll(),
             ))
         });
@@ -475,7 +475,7 @@ where
             observer,
         );
         let report =
-            crate::xhttp_runtime_bridge::reality_server_run_report_from_async_observer(observer);
+            crate::tls_bridge::reality_server_run_report_from_async_observer(observer);
         match result {
             Ok(()) => Ok(report),
             Err(crate::raw_server_async::RawAsyncServeFatal::Listener(source)) => {

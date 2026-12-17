@@ -3,41 +3,63 @@
 
 //! Prepared raw/TCP outbound. It creates no runtime, ACK owner or replay loop.
 
+mod carrier;
 mod endpoint_setup;
+mod exchange;
 mod helpers;
+#[cfg(feature = "transport-mkcp")]
+mod mkcp_path;
+mod physical;
+#[cfg(test)]
+mod pool_ownership_tests;
 mod prepare;
+mod protocol_plan;
+mod security_plan;
 mod session_begin;
+mod shadowsocks;
+#[cfg(feature = "udp-relay")]
+mod shadowsocks_udp;
+mod stream_security;
 mod tls_client;
+mod transport;
 mod transport_dial;
+mod trojan;
 mod types;
-mod udp_reverse;
+mod udp;
+mod vless;
+mod vmess;
 #[cfg(test)]
 mod vmess_carrier_tests;
+#[cfg(feature = "transport-xhttp")]
+mod xhttp_dial;
+#[cfg(feature = "transport-xhttp")]
+mod xhttp_download;
+#[cfg(feature = "transport-xhttp")]
+mod xhttp_plan;
 
-pub use types::{
-    NativeVmessCarrier, PhysicalServer, RawEndpoint, RawEndpointPrepareContext, RawEndpointRuntime,
-    VlessRawPrepareError,
-    WsDomainResolutionMode,
-};
-#[cfg(feature = "tun-tcp")]
-pub use types::NativeTrojanUdpCarrierReady;
-#[cfg(feature = "tun-tcp")]
-pub use types::NativeShadowsocksUdpReady;
-#[cfg(feature = "transport-xhttp")]
-pub use types::XhttpDownloadEndpoint;
-#[cfg(feature = "transport-xhttp")]
-pub use types::ReservedDownload;
-#[cfg(feature = "transport-xhttp")]
-pub(crate) use prepare::supports_xhttp_upload;
-pub use tls_client::{PreparedTlsClient, TlsHandshakeContext, TlsSessionMeta};
+#[cfg(feature = "udp-relay")]
+pub use helpers::VlessUdpIoReady;
 pub use helpers::{
     RawTransportDialContext, VmessUdpIoReady, connect_detour_destination_transport_with_ctx,
     connect_detour_resolved_target_transport_with_ctx, connect_reality_client_io,
     connect_reality_client_io_candidates_with_ctx, connect_reality_destination_io,
     connect_reality_unix_io, connect_unix_transport_with_ctx, send_header,
 };
-#[cfg(feature = "tun-tcp")]
-pub use helpers::VlessUdpIoReady;
+pub use physical::PhysicalDial;
+#[cfg(feature = "transport-xhttp")]
+pub(crate) use protocol_plan::supports_xhttp_upload;
+pub use stream_security::StreamSecurity;
+pub use tls_client::{PreparedTlsClient, TlsHandshakeContext, TlsSessionMeta};
+#[cfg(feature = "udp-relay")]
+pub use types::NativeShadowsocksUdpReady;
+#[cfg(feature = "udp-relay")]
+pub use types::NativeTrojanUdpCarrierReady;
+pub use types::{
+    NativeVmessCarrier, PhysicalServer, RawEndpoint, RawEndpointPrepareContext, RawEndpointRuntime,
+    VlessRawPrepareError, WsDomainResolutionMode,
+};
+#[cfg(feature = "transport-xhttp")]
+pub use xhttp_download::{ReservedDownload, XhttpDownloadEndpoint};
 
 #[cfg(all(test, feature = "transport-grpc"))]
 mod grpc_authority_tests;

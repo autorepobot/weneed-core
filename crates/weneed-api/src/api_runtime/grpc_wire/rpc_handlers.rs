@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
+use crate::api_runtime::{ApiReloadFailure, ApiReloadInvoke};
+use std::borrow::Cow;
 
 mod outbounds;
+mod rule_sets;
 
 // ---------- gRPC Server Dispatch ----------
 
@@ -33,6 +36,15 @@ pub(super) async fn dispatch_grpc_rpc(
 
     if path == "/weneed.api.v1.ManagementService/StreamEvents" {
         handle_grpc_stream_events(phys, st, conn_meta, payload, &mut respond, stop).await;
+        return;
+    }
+
+    if path == "/weneed.api.v1.ManagementService/Reload" {
+        let _reply = phys.reload_reply();
+        match handle_mgmt_reload(&st, payload).await {
+            Ok(out) => send_grpc_unary_ok(&mut respond, &out),
+            Err((code, msg)) => send_grpc_error(&mut respond, code, &msg),
+        }
         return;
     }
 
@@ -88,6 +100,8 @@ async fn dispatch_unary_grpc_rpc(
         }
         "/weneed.api.v1.ManagementService/CloseConnection" => handle_mgmt_close_conn(st, payload),
         "/weneed.api.v1.ManagementService/CloseAllConnections" => handle_mgmt_close_all(st),
+        "/weneed.api.v1.ManagementService/ListRuleSets" => rule_sets::list(st, payload),
+        "/weneed.api.v1.ManagementService/RefreshRuleSet" => rule_sets::refresh(st, payload).await,
         "/weneed.api.v1.ManagementService/ListOutbounds" => {
             outbounds::list(&st.bridge.outbound_catalog(), payload)
         }
@@ -102,7 +116,6 @@ async fn dispatch_unary_grpc_rpc(
             Ok(encode_proto_string_msg(1, &render_weneed_mode(st)))
         }
         "/weneed.api.v1.ManagementService/SetMode" => handle_mgmt_set_mode(st, payload).await,
-        "/weneed.api.v1.ManagementService/Reload" => handle_mgmt_reload(st, payload).await,
         _ => Err((GRPC_UNIMPLEMENTED, "unknown gRPC method")),
     }
 }
@@ -119,11 +132,10 @@ fn unwrap_single_grpc_frame(raw: &[u8]) -> Result<&[u8], (&'static str, &'static
     }
     let len = usize::try_from(u32::from_be_bytes([b0, b1, b2, b3]))
         .map_err(|_| (GRPC_INVALID_ARGUMENT, "invalid gRPC frame length"))?;
-    if len > MAX_GRPC_MESSAGE_BYTES {
+    if len > MAX_GRPC_MESSAGE_BYTES || len != rest.len() {
         return Err((GRPC_INVALID_ARGUMENT, "invalid gRPC frame length"));
     }
-    rest.get(..len)
-        .ok_or((GRPC_INVALID_ARGUMENT, "invalid gRPC frame length"))
+    Ok(rest)
 }
 
 fn frame_grpc_bytes(payload: &[u8]) -> Bytes {
@@ -187,6 +199,7 @@ fn percent_encode_grpc_message(msg: &str) -> String {
 enum ProtoField<'a> {
     Varint(u64),
     Len(&'a [u8]),
+    Fixed,
 }
 
 fn decode_proto_fields(mut data: &[u8]) -> Result<Vec<(u32, ProtoField<'_>)>, &'static str> {
@@ -195,8 +208,8 @@ fn decode_proto_fields(mut data: &[u8]) -> Result<Vec<(u32, ProtoField<'_>)>, &'
         let (key, rest) = read_varint(data)?;
         data = rest;
         let field_no = u32::try_from(key >> 3).map_err(|_| "protobuf field number overflow")?;
-        if field_no == 0 {
-            return Err("invalid protobuf field number 0");
+        if field_no == 0 || field_no > 0x1fff_ffff {
+            return Err("invalid protobuf field number");
         }
         match key & 0x07 {
             0 => {
@@ -206,6 +219,7 @@ fn decode_proto_fields(mut data: &[u8]) -> Result<Vec<(u32, ProtoField<'_>)>, &'
             }
             1 => {
                 data = data.get(8..).ok_or("truncated protobuf fixed64")?;
+                out.push((field_no, ProtoField::Fixed));
             }
             2 => {
                 let (len, next) = read_varint(data)?;
@@ -219,6 +233,7 @@ fn decode_proto_fields(mut data: &[u8]) -> Result<Vec<(u32, ProtoField<'_>)>, &'
             }
             5 => {
                 data = data.get(4..).ok_or("truncated protobuf fixed32")?;
+                out.push((field_no, ProtoField::Fixed));
             }
             _ => return Err("unsupported protobuf wire type"),
         }
@@ -230,6 +245,9 @@ fn read_varint(data: &[u8]) -> Result<(u64, &[u8]), &'static str> {
     let mut val = 0u64;
     let mut shift = 0u32;
     for (idx, &b) in data.iter().enumerate().take(10) {
+        if shift == 63 && b > 1 {
+            return Err("protobuf varint overflow");
+        }
         val |= u64::from(b & 0x7F) << shift;
         if (b & 0x80) == 0 {
             let rest = data.get(idx + 1..).ok_or("malformed protobuf varint")?;
@@ -543,27 +561,48 @@ async fn handle_mgmt_select_group(
     st: &ApiEndpointState,
     payload: &[u8],
 ) -> Result<Vec<u8>, (&'static str, &'static str)> {
-    if st.read_only {
+    use crate::api_runtime::selection::GroupSelection;
+    let Some(operation) = GroupSelection::admit(st) else {
         return Err((GRPC_PERMISSION_DENIED, "endpoint is readOnly"));
-    }
+    };
     let fields = decode_proto_fields(payload).map_err(|e| (GRPC_INVALID_ARGUMENT, e))?;
     let mut group = String::new();
     let mut selected = String::new();
-    for (fno, val) in fields {
-        if let ProtoField::Len(b) = val {
-            let s = std::str::from_utf8(b)
-                .map_err(|_| (GRPC_INVALID_ARGUMENT, "non-UTF8 group/member string"))?;
-            match fno {
-                1 => s.clone_into(&mut group),
-                2 => s.clone_into(&mut selected),
-                _ => {}
-            }
-        }
+    for (number, value) in fields {
+        let target = match number {
+            1 => &mut group,
+            2 => &mut selected,
+            _ => continue,
+        };
+        let ProtoField::Len(bytes) = value else {
+            return Err((GRPC_INVALID_ARGUMENT, "invalid group/member string"));
+        };
+        std::str::from_utf8(bytes)
+            .map_err(|_| (GRPC_INVALID_ARGUMENT, "non-UTF8 group/member string"))?
+            .clone_into(target);
     }
     if group.is_empty() || selected.is_empty() {
         return Err((GRPC_INVALID_ARGUMENT, "group and selected are required"));
     }
-    map_dispatch_to_grpc_json(handle_group_select(st, &group, &selected, true, Vec::new()).await)
+    let choice = operation.commit(group, selected).await.map_err(|error| selection_failure(&error))?;
+    Ok(encode_proto_string_msg(1, &choice.json()))
+}
+
+fn selection_failure(
+    failure: &crate::api_runtime::selection::SelectionFailure,
+) -> (&'static str, &'static str) {
+    use crate::OutboundGroupSelectError as Error;
+    use crate::api_runtime::bridge::SelectionJobError;
+    use crate::api_runtime::selection::SelectionFailure::{Admission, Selection};
+    match failure {
+        Admission(SelectionJobError::Revoked) => (GRPC_UNAUTHENTICATED, "unauthenticated"),
+        Admission(SelectionJobError::WorkerUnavailable) | Selection(Error::PersistenceFailed) => {
+            (GRPC_INTERNAL, "internal error")
+        }
+        Selection(Error::GroupNotFound | Error::MemberNotFound) => (GRPC_NOT_FOUND, "resource not found"),
+        Selection(Error::NotSelectable) => (GRPC_INVALID_ARGUMENT, "invalid request argument"),
+        Selection(Error::GenerationInactive) => (GRPC_ABORTED, "generation conflict"),
+    }
 }
 
 async fn handle_mgmt_set_mode(
@@ -591,50 +630,114 @@ async fn handle_mgmt_set_mode(
 async fn handle_mgmt_reload(
     st: &ApiEndpointState,
     payload: &[u8],
-) -> Result<Vec<u8>, (&'static str, &'static str)> {
+) -> Result<Vec<u8>, (&'static str, Cow<'static, str>)> {
     if st.read_only {
-        return Err((GRPC_PERMISSION_DENIED, "endpoint is readOnly"));
+        return Err((GRPC_PERMISSION_DENIED, Cow::Borrowed("endpoint is readOnly")));
     }
-    let fields = decode_proto_fields(payload).map_err(|e| (GRPC_INVALID_ARGUMENT, e))?;
+    let fields = decode_proto_fields(payload)
+        .map_err(|msg| (GRPC_INVALID_ARGUMENT, Cow::Borrowed(msg)))?;
+    let invoke = decode_reload_fields(fields).map_err(|msg| (GRPC_INVALID_ARGUMENT, Cow::Borrowed(msg)))?;
+    let outcome = execute_reload_op(st, invoke).await.map_err(map_reload_failure)?;
+    Ok(encode_proto_string_msg(1, &render_reload_outcome(&outcome)))
+}
+
+fn map_reload_failure(error: ReloadDispatchError) -> (&'static str, Cow<'static, str>) {
+    match error {
+        ReloadDispatchError::MissingCallback => (
+            GRPC_UNIMPLEMENTED, Cow::Borrowed("hot reload callback is not attached in this host"),
+        ),
+        ReloadDispatchError::Host(error) => match error {
+            ApiReloadFailure::Conflict { .. } => (GRPC_ABORTED, Cow::Borrowed("generation conflict")),
+            ApiReloadFailure::Blocked(reason) => (GRPC_FAILED_PRECONDITION, Cow::Owned(reason)),
+            ApiReloadFailure::InvalidConfig(_) => (GRPC_INVALID_ARGUMENT, Cow::Borrowed("invalid configuration")),
+            ApiReloadFailure::Prepare(_) => (GRPC_FAILED_PRECONDITION, Cow::Borrowed("candidate preparation failed")),
+            ApiReloadFailure::Start(_) => (GRPC_INTERNAL, Cow::Borrowed("candidate startup failed")),
+            ApiReloadFailure::Unavailable => (GRPC_UNAVAILABLE, Cow::Borrowed("service unavailable")),
+        },
+    }
+}
+
+fn decode_reload_fields(
+    fields: Vec<(u32, ProtoField<'_>)>,
+) -> Result<ApiReloadInvoke, &'static str> {
     let mut inline_config_json = None;
     let mut expected_val = None;
     let mut has_expected = false;
     let mut discard = false;
+    let mut allow_interruption = false;
     for (fno, val) in fields {
         match (fno, val) {
             (1, ProtoField::Len(b)) => {
-                let s = std::str::from_utf8(b)
-                    .map_err(|_| (GRPC_INVALID_ARGUMENT, "non-UTF8 inline_config_json"))?;
+                let s = std::str::from_utf8(b).map_err(|_| "non-UTF8 inline_config_json")?;
                 if !s.is_empty() {
                     inline_config_json = Some(s.to_owned());
                 }
             }
-            (2, ProtoField::Varint(v)) => {
-                expected_val = Some(v);
-                has_expected = true;
-            }
-            (3, ProtoField::Varint(v)) => has_expected = v != 0,
-            (4, ProtoField::Varint(v)) => discard = v != 0,
+            (2, ProtoField::Varint(v)) => expected_val = Some(v),
+            (3, ProtoField::Varint(v @ 0..=1)) => has_expected = v == 1,
+            (4, ProtoField::Varint(v @ 0..=1)) => discard = v == 1,
+            (5, ProtoField::Varint(v @ 0..=1)) => allow_interruption = v == 1,
+            (1..=5, _) => return Err("invalid reload field"),
             _ => {}
         }
     }
-    let expected_gen = if has_expected { expected_val } else { None };
-    let outcome = execute_reload_op(st, expected_gen, discard, inline_config_json, Vec::new()).await;
-    map_dispatch_to_grpc_json(outcome)
+    // Proto3 producers omit a zero-valued scalar. A separate presence flag
+    // must still preserve an explicit zero precondition in that representation.
+    Ok(ApiReloadInvoke {
+        expected_config_gen: expected_val.or(has_expected.then_some(0)),
+        discard_runtime_mutations: discard,
+        allow_interruption,
+        inline_config_json,
+    })
+}
+
+#[test]
+fn reload_generation_presence_is_independent_of_wire_order() {
+    assert_eq!(decode_reload_fields(vec![]).expect("no precondition").expected_config_gen, None);
+    assert_eq!(
+        decode_reload_fields(vec![(3, ProtoField::Varint(1))])
+            .expect("proto3 default value with presence").expected_config_gen,
+        Some(0)
+    );
+    for fields in [
+        vec![(2, ProtoField::Varint(0)), (3, ProtoField::Varint(0))],
+        vec![(3, ProtoField::Varint(0)), (2, ProtoField::Varint(0))],
+    ] {
+        assert_eq!(
+            decode_reload_fields(fields).expect("explicit generation").expected_config_gen,
+            Some(0)
+        );
+    }
+    let request = decode_reload_fields(vec![(5, ProtoField::Varint(1))]).expect("interruption flag");
+    assert!(request.allow_interruption);
+}
+
+#[test]
+fn reload_policy_rejection_is_distinct_from_generation_conflict() {
+    let error = ApiReloadFailure::Blocked("another generation is draining".to_owned());
+    assert_eq!(
+        map_reload_failure(ReloadDispatchError::Host(error)),
+        (GRPC_FAILED_PRECONDITION, Cow::Borrowed("another generation is draining"))
+    );
+    let error = ApiReloadFailure::Conflict { config_gen: 1, has_runtime_mutations: false };
+    assert_eq!(
+        map_reload_failure(ReloadDispatchError::Host(error)),
+        (GRPC_ABORTED, Cow::Borrowed("generation conflict"))
+    );
 }
 
 #[test]
 fn selection_errors_keep_distinct_grpc_statuses() {
-    for (status, expected) in [
-        (StatusCode::UNAUTHORIZED, GRPC_UNAUTHENTICATED),
-        (StatusCode::CONFLICT, GRPC_ABORTED),
-        (StatusCode::NOT_FOUND, GRPC_NOT_FOUND),
-        (StatusCode::INTERNAL_SERVER_ERROR, GRPC_INTERNAL),
+    use crate::OutboundGroupSelectError as Error;
+    use crate::api_runtime::bridge::SelectionJobError;
+    use crate::api_runtime::selection::SelectionFailure::{Admission, Selection};
+    for (error, expected) in [
+        (Admission(SelectionJobError::Revoked), GRPC_UNAUTHENTICATED),
+        (Selection(Error::GenerationInactive), GRPC_ABORTED),
+        (Selection(Error::MemberNotFound), GRPC_NOT_FOUND),
+        (Selection(Error::PersistenceFailed), GRPC_INTERNAL),
     ] {
-        let response = crate::api_runtime::handlers::error_response(status, "selection", Vec::new());
-        let (code, _) = map_dispatch_to_grpc_json(DispatchOutcome::Immediate(response))
-            .expect_err("map failed selection");
-        assert_eq!(code, expected);
+        assert_eq!(selection_failure(&error).0, expected);
     }
 }
 
@@ -676,31 +779,30 @@ fn map_dispatch_to_grpc_json(
     }
 }
 
-async fn handle_grpc_stream_events(
-    phys: Arc<ApiPhysicalListener>,
-    st: Arc<ApiEndpointState>,
-    conn_meta: Arc<ConnSessionMeta>,
-    payload: &[u8],
-    respond: &mut SendResponse<Bytes>,
-    stop: CancellationToken,
-) {
-    let fields = match decode_proto_fields(payload) {
-        Ok(f) => f,
-        Err(msg) => {
-            send_grpc_error(respond, GRPC_INVALID_ARGUMENT, msg);
-            return;
-        }
-    };
+#[test]
+fn unary_body_requires_one_complete_frame() {
+    let frame = frame_grpc_bytes(b"abc");
+    assert_eq!(unwrap_single_grpc_frame(&frame), Ok(&b"abc"[..]));
+    let mut trailing = frame.to_vec();
+    trailing.extend_from_slice(&[0; 5]);
+    for body in [&frame[..4], &frame[..7], &trailing] {
+        assert_eq!(
+            unwrap_single_grpc_frame(body).expect_err("reject truncated or extra frame").0,
+            GRPC_INVALID_ARGUMENT,
+        );
+    }
+    assert!(read_varint(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2]).is_err());
+}
+
+fn event_resume(payload: &[u8]) -> Result<Option<crate::api_runtime::events::Resume>, &'static str> {
+    let fields = decode_proto_fields(payload)?;
     let mut boot_id: Option<String> = None;
     let mut since_seq = 0u64;
     let mut has_since_seq = false;
     for (fno, val) in fields {
         match (fno, val) {
             (1, ProtoField::Len(b)) => {
-                let Ok(s) = std::str::from_utf8(b) else {
-                    send_grpc_error(respond, GRPC_INVALID_ARGUMENT, "non-UTF8 bootId");
-                    return;
-                };
+                let s = std::str::from_utf8(b).map_err(|_| "non-UTF8 bootId")?;
                 if !s.is_empty() {
                     boot_id = Some(s.to_owned());
                 }
@@ -712,15 +814,32 @@ async fn handle_grpc_stream_events(
             (3, ProtoField::Varint(v)) => {
                 has_since_seq = v != 0;
             }
+            (1..=3, _) => return Err("invalid event cursor wire type"),
             _ => {}
         }
     }
-    let resume = if has_since_seq || boot_id.is_some() {
-        Some((boot_id, since_seq))
-    } else {
-        None
-    };
+    Ok((has_since_seq || boot_id.is_some()).then_some((boot_id, since_seq)))
+}
 
+async fn handle_grpc_stream_events(
+    phys: Arc<ApiPhysicalListener>,
+    st: Arc<ApiEndpointState>,
+    conn_meta: Arc<ConnSessionMeta>,
+    payload: &[u8],
+    respond: &mut SendResponse<Bytes>,
+    stop: CancellationToken,
+) {
+    let resume = match event_resume(payload) {
+        Ok(resume) => resume,
+        Err(msg) => {
+            send_grpc_error(respond, GRPC_INVALID_ARGUMENT, msg);
+            return;
+        }
+    };
+    let mut feed = EventFeed::new(
+        StreamAccess::new(&st, Some(&phys), &conn_meta, &stop),
+        resume.as_ref(),
+    );
     let Ok(resp) = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/grpc+proto")
@@ -732,49 +851,27 @@ async fn handle_grpc_stream_events(
         return;
     };
 
-    let resume_ref = resume.as_ref().map(|(b, seq)| (b.as_deref(), *seq));
-    let mut sub = st.bridge.event_bus.subscribe(resume_ref);
-    let mut poll_auth = tokio::time::interval(Duration::from_millis(250));
-    poll_auth.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    let end_status = loop {
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => break GRPC_OK,
-            () = st.auth_revoke.cancelled() => {
-                let gap = st.bridge.event_bus.format_delivery_json(&EventDelivery::Gap {
-                    reason: "authChanged",
-                    dropped_count: 0,
-                    from_seq: st.bridge.event_bus.current_seq().saturating_add(1),
-                    next_seq: st.bridge.event_bus.current_seq().saturating_add(1),
-                });
-                let msg = encode_proto_string_msg(1, &gap);
-                let _ = send.send_data(frame_grpc_bytes(&msg), false);
-                break GRPC_UNAUTHENTICATED;
+    let encode = |event: &EventDelivery| {
+        let json = st.bridge.event_bus.format_delivery_json(event);
+        frame_grpc_bytes(&encode_proto_string_msg(1, &json))
+    };
+    let Some(end) = event_output::pump(&mut send, &mut feed, encode).await else {
+        return;
+    };
+    let status = match end {
+        StreamEnd::Stopped => GRPC_OK,
+        StreamEnd::Revoked => {
+            if send.send_data(encode(&feed.access.changed_gap()), false).is_err() {
+                return;
             }
-            _ = poll_auth.tick(), if ConnSessionMeta::has_live_auth_checks(&st) => {
-                #[cfg(unix)]
-                let _ = enforce_unix_acl_tick(&phys);
-                let cur = phys.current_state();
-                if !conn_meta.still_authorized(&cur) {
-                    let status = if cur.acl_revoked {
-                        GRPC_PERMISSION_DENIED
-                    } else {
-                        GRPC_UNAUTHENTICATED
-                    };
-                    break status;
-                }
-            }
-            delivery = sub.next() => {
-                let json = st.bridge.event_bus.format_delivery_json(&delivery);
-                let msg = encode_proto_string_msg(1, &json);
-                if send.send_data(frame_grpc_bytes(&msg), false).is_err() {
-                    return;
-                }
-            }
+            GRPC_UNAUTHENTICATED
         }
+        StreamEnd::Unauthorized => GRPC_UNAUTHENTICATED,
+        StreamEnd::Forbidden => GRPC_PERMISSION_DENIED,
     };
     let mut trailers = HeaderMap::new();
-    trailers.insert("grpc-status", HeaderValue::from_static(end_status));
-    let _ = send.send_trailers(trailers);
+    trailers.insert("grpc-status", HeaderValue::from_static(status));
+    if send.send_trailers(trailers).is_err() {
+        send.send_reset(h2::Reason::CANCEL);
+    }
 }

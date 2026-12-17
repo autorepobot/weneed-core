@@ -130,6 +130,7 @@ fn startup_faults_and_bind_conflict_release_each_xhttp_owner_without_socket_or_d
             Some(RawCoreTestFault::AfterRuntime),
             Some(RawCoreTestFault::AfterAuth),
             Some(RawCoreTestFault::AfterBind),
+            Some(RawCoreTestFault::AfterListeners),
             None,
         ] {
             let Fixture {

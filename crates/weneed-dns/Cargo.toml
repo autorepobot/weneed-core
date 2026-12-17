@@ -11,7 +11,8 @@ rust-version.workspace = true
 
 [features]
 default = []
-tun-tcp = ["dep:weneed-tun-tcp", "weneed-platform-net/tun-tcp"]
+udp-relay = ["weneed-platform-net/udp-relay"]
+tun-tcp = ["udp-relay", "dep:weneed-tun-tcp", "weneed-platform-net/tun-tcp"]
 transport-quic = ["dep:quinn", "weneed-platform-net/transport-quic"]
 transport-xhttp-h3 = [
     "dep:quinn",

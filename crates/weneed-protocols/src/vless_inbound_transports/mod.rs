@@ -13,15 +13,14 @@
 mod listener;
 mod observation;
 pub use observation::VlessInboundState;
+#[cfg(any(feature = "transport-legacy-http", feature = "transport-grpc"))]
 mod carriers;
 mod protocol_tcp;
+#[cfg(any(feature = "transport-grpc", feature = "transport-legacy-http"))]
+mod reverse_h2;
+#[cfg(feature = "udp-relay")]
 mod udp;
 
-pub use listener::{PreparedVlessInbound, VlessListenerContext, serve_vless_direct_listener};
-#[cfg(feature = "transport-xhttp")]
-pub use carriers::{VlessXhttpAppConfig, run_vless_xhttp_applications};
-#[cfg(feature = "transport-mkcp")]
-pub use carriers::serve_vless_mkcp_listener;
-#[cfg(feature = "transport-quic")]
-pub use carriers::serve_vless_quic_listener;
+pub use listener::PreparedVlessInbound;
+pub(crate) use listener::serve_vless_direct_listener;
 pub use protocol_tcp::{VlessCarrierMeta, VlessSessionContext, serve_vless_protocol_io};

@@ -14,24 +14,27 @@ use weneed_config_adapter::CoreConfigPlan;
 use weneed_reality_server_flight::CancellationToken;
 
 mod admission;
+mod handoff;
+pub use handoff::{AdmissionHandle, AdmissionRequests, PausedAdmission};
 #[cfg(test)]
 mod admission_tests;
 
 use admission::{InboundSocket, ListenerAdmission};
 use crate::CoreHostPolicy;
-use crate::native_frontend_owner::NativeFrontendTaskOwner;
+use crate::vless_raw_state::SessionRegistration;
+use weneed_stream_transport::native_frontend_owner::NativeFrontendTaskOwner;
 #[cfg(feature = "experimental-vless-raw-async")]
-use crate::listener_socket::InboundStreamIo;
+use weneed_platform_net::listener_socket::InboundStreamIo;
 #[cfg(feature = "experimental-vless-raw-async")]
-use crate::proxy_protocol::{InboundEndpointContext, read_proxy_protocol_header};
+use weneed_stream_transport::proxy_protocol::{InboundEndpointContext, read_proxy_protocol_header};
 #[cfg(feature = "experimental-vless-raw-async")]
-use crate::sni_router::{SniRouterServices, dispatch_stream_to_slot};
+use crate::inbound::{InboundServices, InboundStream};
 use crate::native_socks_transport::{
     NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
 use crate::socks_async_auth::SocksAsyncAuthHandle;
 use crate::socks_async_session::{AsyncSocksSessionEvent, AsyncSocksSessionObserver};
-use crate::tcp_inbound::{AcceptedTcp, TcpAdmission};
+use crate::inbound_listener::{AcceptedTcp, TcpAdmission};
 
 /// Methods perform bounded synchronous bookkeeping on the concrete owner.
 /// No extra queue, observer allocation or report wrapper is introduced here.
@@ -40,18 +43,14 @@ pub trait NativeFrontendAccounting: Send + Sync + 'static {
 
     fn permit_reserved(&self, handshake: bool);
     fn permit_reservation_released(&self, handshake: bool);
-    fn session_admitted(&self) -> usize;
+    fn session_admitted(&self) -> SessionRegistration;
     fn handshake_released(&self);
     fn session_finished(&self);
-    fn session_finished_id(&self, _id: usize) {
-        self.session_finished();
-    }
-    fn session_cancellation(&self, _id: usize) -> Option<CancellationToken> {
-        None
-    }
     fn session_future_started(&self, bytes: usize);
     fn session_future_finished(&self, bytes: usize);
     fn observe_session(&self, event: AsyncSocksSessionEvent, at: Instant);
+    #[cfg(feature = "transport-ws")]
+    fn observe_inbound_ws(&self, _snapshot: &crate::ws_transport::WsClosureSnapshot) {}
     fn frontend_joined(&self, result: Result<(), tokio::task::JoinError>);
     fn frontend_population(&self, len: usize);
     fn accept_failed(&self);
@@ -124,7 +123,7 @@ async fn reserve_capacity<O: NativeFrontendAccounting>(
 
 struct SessionLease<O: NativeFrontendAccounting> {
     inbound: Option<Arc<crate::vless_inbound_transports::VlessInboundState>>,
-    id: usize,
+    registration: SessionRegistration,
     socks_peer: std::net::SocketAddr,
     observer: Arc<O>,
     handshake: Mutex<Option<OwnedSemaphorePermit>>,
@@ -150,28 +149,37 @@ impl<O: NativeFrontendAccounting> Drop for SessionFutureStorage<'_, O> {
 impl<O: NativeFrontendAccounting> AsyncSocksSessionObserver for SessionLease<O> {
     #[cfg(any(test, feature = "test-support"))]
     fn test_connect_reply_failure_after(&self) -> Option<usize> {
-        self.observer.test_connect_reply_failure_after(self.id)
+        self.observer.test_connect_reply_failure_after(self.registration.id())
     }
     fn core_session_id(&self) -> Option<usize> {
-        Some(self.id)
+        Some(self.registration.id())
     }
     fn socks_peer_addr(&self) -> Option<std::net::SocketAddr> {
         Some(self.socks_peer)
     }
+    #[cfg(feature = "transport-ws")]
+    fn observe_inbound_ws(&self, snapshot: &crate::ws_transport::WsClosureSnapshot) {
+        self.observer.observe_inbound_ws(snapshot);
+    }
+
     fn observe(&self, event: AsyncSocksSessionEvent, at: Instant) {
-        self.observer.observe_session(event, at);
-        if event == AsyncSocksSessionEvent::HandshakeFinished {
-            let mut permit = self
-                .handshake
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(released) = permit.take() {
-                if let Some(raw) = &self.inbound {
-                    raw.handshake_finished();
-                }
-                self.observer.handshake_released();
-                drop(released);
+        if event != AsyncSocksSessionEvent::HandshakeFinished {
+            self.observer.observe_session(event, at);
+            return;
+        }
+        // Protocol completion and final lease cleanup share one capability.
+        let permit = self
+            .handshake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(released) = permit {
+            self.observer.observe_session(event, at);
+            if let Some(raw) = &self.inbound {
+                raw.handshake_finished();
             }
+            self.observer.handshake_released();
+            drop(released);
         }
     }
 }
@@ -181,7 +189,7 @@ impl<O: NativeFrontendAccounting> Drop for SessionLease<O> {
         if let Some(raw) = &self.inbound {
             raw.frontend_finished();
         }
-        self.observer.session_finished_id(self.id);
+        self.observer.session_finished();
     }
 }
 
@@ -213,11 +221,11 @@ pub async fn accept_native_sessions<D, O>(
     policy: CoreHostPolicy,
     dispatcher: Arc<D>,
     auth: Option<SocksAsyncAuthHandle>,
-    resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
-    listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    resource_budgets: Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>,
+    listener_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
     parent: &CancellationToken,
     stop: &CancellationToken,
-    accept_stop: &crate::core_host::AcceptStopSignal,
+    accept_stop: &crate::policy_types::AcceptStopSignal,
     on_accept_stop: Option<Box<dyn FnOnce() + Send>>,
     observer: &Arc<O>,
     frontend: &mut NativeFrontendTaskOwner<()>,
@@ -240,6 +248,7 @@ where
         stop,
         accept_stop,
         on_accept_stop,
+        None,
         observer,
         frontend,
     )
@@ -267,12 +276,13 @@ pub async fn accept_native_sessions_with_netns<D, O>(
     policy: CoreHostPolicy,
     dispatcher: Arc<D>,
     auth: Option<SocksAsyncAuthHandle>,
-    resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
-    listener_budget: Option<Arc<crate::connection_budget::ConnectionBudget>>,
+    resource_budgets: Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>,
+    listener_budget: Option<Arc<weneed_platform_net::connection_budget::ConnectionBudget>>,
     parent: &CancellationToken,
     stop: &CancellationToken,
-    accept_stop: &crate::core_host::AcceptStopSignal,
+    accept_stop: &crate::policy_types::AcceptStopSignal,
     mut on_accept_stop: Option<Box<dyn FnOnce() + Send>>,
+    mut requests: Option<AdmissionRequests>,
     observer: &Arc<O>,
     frontend: &mut NativeFrontendTaskOwner<()>,
 ) -> io::Result<()>
@@ -299,18 +309,29 @@ where
         listener_budget.unwrap_or_else(|| resource_budgets.new_inbound_listener_budget());
     let mut admission = TcpAdmission::new(primary_inbound.access_control().map(Arc::as_ref));
     let mut listener = Some(listener);
+    let mut stopped = false;
     loop {
         tokio::select! {
             biased;
             () = parent.cancelled() => return Ok(()),
             () = stop.cancelled() => return Ok(()),
-            () = accept_stop.cancel.cancelled(), if listener.is_some() => {
+            () = accept_stop.cancel.cancelled(), if !stopped => {
+                stopped = true;
                 admission.discard_pending();
                 drop(listener.take());
                 if let Some(cb) = on_accept_stop.take() {
                     cb();
                 }
                 accept_stop.mark_stopped();
+            }
+            request = handoff::next(&mut requests), if !stopped && requests.is_some() => {
+                if admission.has_pending() {
+                    request.reject();
+                } else {
+                    request.apply(
+                        requests.as_ref(), &mut listener, &config, parent, stop, &accept_stop.cancel,
+                    ).await?;
+                }
             }
             result = frontend.join_next(), if !frontend.is_empty() => {
                 if let Some(result) = result {
@@ -331,7 +352,7 @@ where
                 else {
                     continue;
                 };
-                crate::listener_socket::apply_accepted_tcp_options(
+                weneed_platform_net::listener_socket::apply_accepted_tcp_options(
                     &socket,
                     primary_inbound.socket_options(),
                 );
@@ -351,10 +372,12 @@ where
                 };
                 let active = active.admit();
                 let handshake = handshake.admit();
-                let id = observer.session_admitted();
+                let registration = observer.session_admitted();
+                let id = registration.id();
+                let cancellation = registration.cancellation().clone();
                 let lease = SessionLease {
                     inbound: None,
-                    id,
+                    registration,
                     socks_peer: peer_addr,
                     observer: Arc::clone(observer),
                     handshake: Mutex::new(Some(handshake)),
@@ -367,8 +390,6 @@ where
                 #[cfg(target_os = "linux")]
                 let session_netns = physical_netns.clone();
                 let parent_session = stop.clone();
-                let local_session = observer.session_cancellation(id);
-                let cancellation = local_session.clone().unwrap_or_else(|| parent_session.clone());
                 frontend.spawn(async move {
                     let _outer_permit = outer_permit;
                     #[cfg(any(test, feature = "test-support"))]
@@ -399,7 +420,7 @@ where
                         },
                     ));
                     let storage = SessionFutureStorage::new(lease.observer.as_ref(), std::mem::size_of_val(session.as_ref().get_ref()));
-                    let report = await_session_owner(session, local_session, &parent_session, None).await;
+                    let report = await_session_owner(session, &cancellation, &parent_session, None).await;
                     drop(storage);
                     lease.observer.record_session(id, admitted_at, peer_addr, report);
                 })?;
@@ -409,17 +430,14 @@ where
     }
 }
 
-/// Forward Core stop to an optional session token while retaining and awaiting
+/// Forward Core stop to the session token while retaining and awaiting
 /// the original business future. Runs inside its existing frontend task.
-async fn await_session_owner<F: std::future::Future>(
+pub async fn await_session_owner<F: std::future::Future>(
     session: F,
-    local: Option<CancellationToken>,
+    local: &CancellationToken,
     parent: &CancellationToken,
     inbound_stop: Option<&CancellationToken>,
 ) -> F::Output {
-    let Some(local) = local else {
-        return session.await;
-    };
     tokio::pin!(session);
     tokio::select! {
         biased;
@@ -436,6 +454,7 @@ async fn await_session_owner<F: std::future::Future>(
 }
 
 #[cfg(feature = "experimental-vless-raw-async")]
+#[derive(Clone)]
 pub struct PreparedRawInbound {
     pub index: usize,
     pub access_control: Option<Arc<weneed_config_adapter::InboundAccessControl>>,
@@ -446,6 +465,7 @@ pub struct PreparedRawInbound {
 pub struct BoundRawInbound {
     pub listener: tokio::net::TcpListener,
     pub spec: PreparedRawInbound,
+    pub accepted_driver: Option<tokio::runtime::Handle>,
     #[cfg(target_os = "linux")]
     pub netns: Option<Arc<weneed_platform_net::netns_runtime::LinuxNetnsHandle>>,
 }
@@ -462,26 +482,23 @@ pub struct BoundRawInbound {
     clippy::too_many_lines,
     reason = "Multi-listener round-robin accept loop owns all explicit Core admission, budget, and stop handles"
 )]
-pub async fn accept_native_inbound_listeners<D, O>(
+pub async fn accept_native_inbound_listeners<O>(
     listeners: Vec<BoundRawInbound>,
-    config: Arc<CoreConfigPlan>,
     policy: CoreHostPolicy,
-    dispatcher: Arc<D>,
-    services: Arc<SniRouterServices>,
+    services: Arc<InboundServices>,
     auth: Option<SocksAsyncAuthHandle>,
     parent: &CancellationToken,
     stop: &CancellationToken,
-    accept_stop: &crate::core_host::AcceptStopSignal,
+    accept_stop: &crate::policy_types::AcceptStopSignal,
     mut on_accept_stop: Option<Box<dyn FnOnce() + Send>>,
+    mut requests: Option<AdmissionRequests>,
     observer: &Arc<O>,
     frontend: &mut NativeFrontendTaskOwner<()>,
 ) -> io::Result<()>
 where
-    D: NativeTcpDispatcher<Session = crate::socks_raw_async_session::RawUploadReady>
-        + ?Sized
-        + 'static,
-    O: NativeFrontendAccounting<Report = <D::Session as NativeUploadReady>::Report>,
+    O: NativeFrontendAccounting<Report = crate::socks_raw_async_session::AsyncRawSocksSessionReport>,
 {
+    use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
     let active = Arc::new(Semaphore::new(policy.listener().max_active_sessions()));
     let handshakes = Arc::new(Semaphore::new(policy.listener().max_pending_handshakes()));
     let streams = services.resource_budgets.streams.clone();
@@ -493,10 +510,7 @@ where
     }
     for bound in &listeners {
         let idx = bound.spec.index;
-        if config.inbounds().get(idx).is_none()
-            || services.inbound_budgets.get(idx).is_none()
-            || services.slots.get(idx).is_none()
-        {
+        if services.table.target(idx).is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("multi-inbound listener index {idx} is out of bounds"),
@@ -505,13 +519,13 @@ where
     }
     // Keep one persistent cancellation waiter per VLESS slot. A stop must
     // release every bound address even when no new connections arrive.
-    let mut stops = services.slots.iter().enumerate().filter_map(|(index, slot)| {
-        let crate::sni_router::PreparedInboundSlot::Vless(vless) = slot else { return None };
+    let mut stops = services.table.slots().iter().enumerate().filter_map(|(index, slot)| {
+        let crate::inbound::PreparedInboundSlot::Vless(vless) = slot else { return None };
         listeners.iter().any(|entry| entry.spec.index == index).then(|| {
             (index, vless.state.listener(), Box::pin(vless.state.stop.cancelled()))
         })
     }).collect::<Vec<_>>();
-    let mut admission = ListenerAdmission::new(listeners, &config);
+    let mut admission = ListenerAdmission::new(listeners, services.table.config());
     let mut tcp_stopped = false;
     loop {
         tokio::select! {
@@ -534,6 +548,11 @@ where
                 let (index, _lease, _wait) = stops.swap_remove(pos);
                 admission.stop_inbound(index);
             }
+            request = handoff::next(&mut requests), if !tcp_stopped && requests.is_some() => {
+                request.apply(
+                    requests.as_ref(), &mut admission, services.table.config(), parent, stop, &accept_stop.cancel,
+                ).await?;
+            }
             result = frontend.join_next(), if !frontend.is_empty() => {
                 if let Some(result) = result {
                     joined(result, observer.as_ref());
@@ -552,9 +571,9 @@ where
                     #[cfg(target_os = "linux")]
                     physical_netns,
                 } = inbound_socket;
-                crate::listener_socket::apply_accepted_tcp_options(&socket, &physical_socket_options);
+                weneed_platform_net::listener_socket::apply_accepted_tcp_options(&socket, &physical_socket_options);
                 let accept_proxy_protocol = physical_socket_options.accept_proxy_protocol;
-                let Some(inbound_budget) = services.inbound_budgets.get(inbound_index) else {
+                let Some(inbound_budget) = services.table.budget(inbound_index) else {
                     drop(socket);
                     continue;
                 };
@@ -567,8 +586,8 @@ where
                 };
                 let active_permit = active_reserved.admit();
                 let handshake_permit = handshake_reserved.admit();
-                let vless = match services.slots.get(inbound_index) {
-                    Some(crate::sni_router::PreparedInboundSlot::Vless(vless)) => Some(&vless.state),
+                let vless = match services.table.slots().get(inbound_index) {
+                    Some(crate::inbound::PreparedInboundSlot::Vless(vless)) => Some(&vless.state),
                     _ => None,
                 };
                 let inbound_stop = vless.map(|state| state.stop.clone());
@@ -583,39 +602,33 @@ where
                     Box::new(move |error: Option<&tokio::task::JoinError>| raw.frontend_joined(error))
                         as Box<dyn FnOnce(Option<&tokio::task::JoinError>) + Send + Sync>
                 });
-                let id = observer.session_admitted();
+                let registration = observer.session_admitted();
+                let id = registration.id();
+                let cancellation = registration.cancellation().clone();
                 let lease = SessionLease {
                     inbound,
-                    id,
+                    registration,
                     socks_peer: peer_addr,
                     observer: Arc::clone(observer),
                     handshake: Mutex::new(Some(handshake_permit)),
                     _active: active_permit,
                 };
-                let config = Arc::clone(&config);
-                let dispatcher = Arc::clone(&dispatcher);
                 let services = Arc::clone(&services);
                 let streams = streams.clone();
                 let auth = if inbound_index == 0 { auth.clone() } else { None };
                 let parent_session = stop.clone();
-                let local_session = observer.session_cancellation(id)
-                    .or_else(|| inbound_stop.as_ref().map(|_| CancellationToken::new()));
-                let cancellation = local_session.clone().unwrap_or_else(|| parent_session.clone());
                 frontend.spawn_observed(async move {
                     let _outer_permit = outer_permit;
                     #[cfg(any(test, feature = "test-support"))]
                     lease.observer.before_session(id);
-                    let (Some(inbound_handler), Some(_)) = (
-                        config.inbounds().get(inbound_index),
-                        services.slots.get(inbound_index),
-                    ) else {
+                    let Some((inbound_handler, _)) = services.table.target(inbound_index) else {
                         return;
                     };
                     let session_fut = async {
                         let local_addr = match socket.local_addr() {
                             Ok(addr) => addr,
                             Err(err) => {
-                                let mut r = <D::Session as NativeUploadReady>::Report::new_report();
+                                let mut r = AsyncRawSocksSessionReport::new_report();
                                 r.set_result(Err(crate::SocksSessionError::LocalAddress {
                                     kind: err.kind(),
                                 }
@@ -634,7 +647,7 @@ where
                             endpoint = endpoint.with_physical_netns(physical_netns);
                         }
                         if accept_proxy_protocol {
-                            let hs_timeout = dispatcher
+                            let hs_timeout = services.tcp_dispatcher
                                 .inbound_handshake_timeout(Some(inbound_handler.tag()))
                                 .unwrap_or_else(|| policy.listener().session().handshake().timeout());
                             let deadline = admitted_at + hs_timeout;
@@ -643,10 +656,10 @@ where
                                     endpoint = endpoint.with_proxy_header(hdr);
                                 }
                                 Err(err) => {
-                                    let mut r = <D::Session as NativeUploadReady>::Report::new_report();
+                                    let mut r = AsyncRawSocksSessionReport::new_report();
                                     if err.kind() == io::ErrorKind::Interrupted && cancellation.is_cancelled() {
                                         r.set_result(Ok(
-                                            <D::Session as NativeUploadReady>::Report::cancelled(),
+                                            AsyncRawSocksSessionReport::cancelled(),
                                         ));
                                     } else {
                                         r.set_result(Err(crate::SocksSessionError::Handshake(
@@ -659,22 +672,16 @@ where
                                 }
                             }
                         }
-                        dispatch_stream_to_slot(
-                            InboundStreamIo::Tcp(socket),
-                            Vec::new(),
+                        InboundStream {
+                            socket: InboundStreamIo::Tcp(socket),
                             endpoint,
-                            inbound_index,
-                            true,
-                            auth.as_ref(),
-                            &config,
-                            &services,
-                            dispatcher.as_ref(),
                             admitted_at,
-                            policy.listener().session(),
-                            &cancellation,
-                            &lease,
-                            &streams,
-                        )
+                            policy: policy.listener().session(),
+                            cancellation: &cancellation,
+                            observer: &lease,
+                            streams: &streams,
+                        }
+                        .serve_listener(inbound_index, &services, auth.as_ref())
                         .await
                     };
                     let session = Box::pin(session_fut);
@@ -682,7 +689,7 @@ where
                         lease.observer.as_ref(),
                         std::mem::size_of_val(session.as_ref().get_ref()),
                     );
-                    let report = await_session_owner(session, local_session, &parent_session, inbound_stop.as_ref()).await;
+                    let report = await_session_owner(session, &cancellation, &parent_session, inbound_stop.as_ref()).await;
                     drop(storage);
                     lease.observer.record_session(id, admitted_at, peer_addr, report);
                 }, joined)?;
@@ -745,19 +752,30 @@ mod fast_path_tcp_options_tests {
         }
     }
 
-    struct NoopObserver;
-    impl NativeFrontendAccounting for NoopObserver {
+    #[derive(Default)]
+    struct Observer {
+        completed: std::sync::atomic::AtomicUsize,
+        released: std::sync::atomic::AtomicUsize,
+    }
+
+    impl NativeFrontendAccounting for Observer {
         type Report = AsyncRawSocksSessionReport;
         fn permit_reserved(&self, _handshake: bool) {}
         fn permit_reservation_released(&self, _handshake: bool) {}
-        fn session_admitted(&self) -> usize {
-            1
+        fn session_admitted(&self) -> SessionRegistration {
+            Arc::new(crate::vless_raw_state::RawRegistry::default()).register()
         }
-        fn handshake_released(&self) {}
+        fn handshake_released(&self) {
+            self.released.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         fn session_finished(&self) {}
         fn session_future_started(&self, _bytes: usize) {}
         fn session_future_finished(&self, _bytes: usize) {}
-        fn observe_session(&self, _event: AsyncSocksSessionEvent, _at: Instant) {}
+        fn observe_session(&self, event: AsyncSocksSessionEvent, _at: Instant) {
+            if event == AsyncSocksSessionEvent::HandshakeFinished {
+                self.completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         fn frontend_joined(&self, _result: Result<(), tokio::task::JoinError>) {}
         fn frontend_population(&self, _len: usize) {}
         fn accept_failed(&self) {}
@@ -768,6 +786,34 @@ mod fast_path_tcp_options_tests {
             _peer_addr: SocketAddr,
             _report: Self::Report,
         ) {
+        }
+    }
+
+    #[test]
+    fn admission_completes_once_on_finish_or_drop() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        for signals in 0..=2 {
+            let pending = Arc::new(Semaphore::new(1));
+            let observer = Arc::new(Observer::default());
+            let lease = SessionLease {
+                inbound: None,
+                registration: observer.session_admitted(),
+                socks_peer: SocketAddr::from(([127, 0, 0, 1], 0)),
+                observer: Arc::clone(&observer),
+                handshake: Mutex::new(Some(
+                    Arc::clone(&pending).try_acquire_owned().expect("pending admission"),
+                )),
+                _active: Arc::new(Semaphore::new(1)).try_acquire_owned().expect("active session"),
+            };
+            for _ in 0..signals {
+                lease.observe(AsyncSocksSessionEvent::HandshakeFinished, Instant::now());
+            }
+            assert_eq!(pending.available_permits(), usize::from(signals != 0));
+            drop(lease);
+            assert_eq!(observer.completed.load(Relaxed), 1);
+            assert_eq!(observer.released.load(Relaxed), 1);
+            assert_eq!(pending.available_permits(), 1);
         }
     }
 
@@ -803,13 +849,13 @@ mod fast_path_tcp_options_tests {
             let lp = SocksListenerPolicy::new(8, 8, poll, Duration::from_secs(2), sess).unwrap();
             let policy = CoreHostPolicy::new(4, lp, poll, poll, Duration::from_secs(2)).unwrap();
             let dispatcher = Arc::new(RejectDispatcher);
-            let budgets = crate::connection_budget::CoreResourceBudgets::from_limits(
+            let budgets = weneed_platform_net::connection_budget::CoreResourceBudgets::from_limits(
                 weneed_config_adapter::GeneralLimits::default(),
             );
             let parent = CancellationToken::new();
             let stop = CancellationToken::new();
-            let accept_stop = crate::core_host::AcceptStopSignal::new();
-            let observer = Arc::new(NoopObserver);
+            let accept_stop = crate::policy_types::AcceptStopSignal::new();
+            let observer = Arc::new(Observer::default());
             let mut frontend =
                 NativeFrontendTaskOwner::new(tokio::runtime::Handle::current(), 8);
 

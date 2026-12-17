@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use http::header::{IF_MATCH, LOCATION};
 use http::{HeaderMap, Method, StatusCode};
@@ -23,7 +23,8 @@ use weneed_config_adapter::{
 };
 use weneed_reality_server_flight::CancellationToken;
 
-use crate::event_bus::{EventDelivery, parse_last_event_id};
+use crate::event_bus::parse_last_event_id;
+use super::events::{EventFeed, StreamAccess, StreamEnd};
 use crate::inbound_accounts::{
     AuthModeResult, EndpointPeerDeleteResult, EndpointPeerMutationResult, InboundAccountError,
     InboundAccountManager, UserDeleteResult, UserMutationResult,
@@ -31,6 +32,7 @@ use crate::inbound_accounts::{
 use crate::log_runtime::{format_rfc3339_utc, push_json_str};
 use crate::stats_runtime::StatsConnectionsDisabledError;
 
+use super::selection::{GroupSelection, SelectionFailure};
 use super::http_wire::{
     ParsedHttpRequest, has_query_param, percent_decode, query_param, write_http_chunk,
     write_http_response, write_streaming_headers,
@@ -341,13 +343,13 @@ pub(super) async fn dispatch_request(
                 );
             }
             (Method::PUT, path) if path.starts_with("/api/v1/groups/") => {
-                if state.read_only {
+                let Some(operation) = GroupSelection::admit(&state) else {
                     return DispatchOutcome::json_err(
                         StatusCode::FORBIDDEN,
                         "endpoint is readOnly",
                         cors_headers,
                     );
-                }
+                };
                 let raw_tag = path.strip_prefix("/api/v1/groups/").unwrap_or("");
                 let Ok(tag) = percent_decode(raw_tag) else {
                     return DispatchOutcome::json_err(
@@ -366,7 +368,7 @@ pub(super) async fn dispatch_request(
                         );
                     }
                 };
-                return handle_group_select(&state, &tag, &selected, true, cors_headers).await;
+                return select_group_http(operation, tag, selected, true, cors_headers).await;
             }
             (Method::GET | Method::HEAD, "/api/v1/mode") => {
                 return DispatchOutcome::json(
@@ -401,6 +403,9 @@ pub(super) async fn dispatch_request(
                     render_weneed_rulesets(&state),
                     cors_headers,
                 );
+            }
+            (Method::POST, path) if path.starts_with("/api/v1/rulesets/") => {
+                return rule_sets::refresh(&state, path, &req.body, cors_headers).await;
             }
             (Method::POST, "/api/v1/ws-ticket" | "/ws-ticket") => {
                 if let Err(msg) = parse_api_ws_ticket_request(&req.body) {
@@ -531,13 +536,13 @@ pub(super) async fn dispatch_request(
                 };
             }
             (Method::PUT, path) if path.starts_with("/proxies/") => {
-                if state.read_only {
+                let Some(operation) = GroupSelection::admit(&state) else {
                     return DispatchOutcome::json_err(
                         StatusCode::FORBIDDEN,
                         "endpoint is readOnly",
                         cors_headers,
                     );
-                }
+                };
                 let raw_name = path.strip_prefix("/proxies/").unwrap_or("");
                 let Ok(group_name) = percent_decode(raw_name) else {
                     return DispatchOutcome::json_err(
@@ -556,7 +561,7 @@ pub(super) async fn dispatch_request(
                         );
                     }
                 };
-                return handle_group_select(&state, &group_name, &selected, false, cors_headers).await;
+                return select_group_http(operation, group_name, selected, false, cors_headers).await;
             }
             (Method::GET | Method::HEAD, "/connections") => {
                 return DispatchOutcome::json(
@@ -707,6 +712,10 @@ async fn run_events_sse_stream<T: AsyncRead + AsyncWrite + Unpin>(
     resume: Option<&(Option<String>, u64)>,
     ctx: StreamIoCtx<'_>,
 ) {
+    let mut feed = EventFeed::new(
+        StreamAccess::new(&ctx.state, None, ctx.conn_meta, &ctx.shutdown),
+        resume,
+    );
     if write_streaming_headers(
         io,
         "text/event-stream; charset=utf-8",
@@ -718,42 +727,29 @@ async fn run_events_sse_stream<T: AsyncRead + AsyncWrite + Unpin>(
     {
         return;
     }
-    let resume_ref = resume.map(|(b, seq)| (b.as_deref(), *seq));
-    let mut sub = ctx.state.bridge.event_bus.subscribe(resume_ref);
-    let mut poll_auth = tokio::time::interval(Duration::from_millis(250));
-    poll_auth.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
-            biased;
-            () = ctx.shutdown.cancelled() => break,
-            () = ctx.state.auth_revoke.cancelled() => {
-                let gap = ctx.state.bridge.event_bus.format_sse_frame(&EventDelivery::Gap {
-                    reason: "authChanged",
-                    dropped_count: 0,
-                    from_seq: ctx.state.bridge.event_bus.current_seq().saturating_add(1),
-                    next_seq: ctx.state.bridge.event_bus.current_seq().saturating_add(1),
-                });
-                let _ = io.write_all(gap.as_bytes()).await;
-                let _ = io.flush().await;
+        let delivery = match feed.next().await {
+            Ok(event) => event,
+            Err(StreamEnd::Revoked) => {
+                let gap = ctx.state.bridge.event_bus.format_sse_frame(&feed.access.changed_gap());
+                if io.write_all(gap.as_bytes()).await.is_err() {
+                    return;
+                }
                 break;
             }
-            _ = poll_auth.tick(), if ConnSessionMeta::has_live_auth_checks(&ctx.state) => {
-                if !ctx.conn_meta.still_authorized(&ctx.state) {
-                    break;
-                }
-            }
-            delivery = sub.next() => {
-                let frame = ctx.state.bridge.event_bus.format_sse_frame(&delivery);
-                if io.write_all(frame.as_bytes()).await.is_err() {
-                    break;
-                }
-                if io.flush().await.is_err() {
-                    break;
-                }
-            }
+            Err(_) => break,
+        };
+        let frame = ctx.state.bridge.event_bus.format_sse_frame(&delivery);
+        tokio::select! {
+            biased;
+            _ = feed.access.closed() => return,
+            write = async {
+                io.write_all(frame.as_bytes()).await?;
+                io.flush().await
+            } => if write.is_err() { return; }
         }
     }
-    let _ = io.shutdown().await;
+    drop(io.shutdown().await);
 }
 
 async fn run_events_ws_stream<T: AsyncRead + AsyncWrite + Unpin>(
@@ -763,60 +759,49 @@ async fn run_events_ws_stream<T: AsyncRead + AsyncWrite + Unpin>(
     key: &str,
     ctx: StreamIoCtx<'_>,
 ) {
+    let mut feed = EventFeed::new(
+        StreamAccess::new(&ctx.state, None, ctx.conn_meta, &ctx.shutdown),
+        resume,
+    );
     if send_upgrade_101(io, key, &ctx.extra_headers).await.is_err() {
         return;
     }
-    let resume_ref = resume.map(|(b, seq)| (b.as_deref(), *seq));
-    let mut sub = ctx.state.bridge.event_bus.subscribe(resume_ref);
-    let mut poll_auth = tokio::time::interval(Duration::from_millis(250));
-    poll_auth.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
+        let event = tokio::select! {
             biased;
-            () = ctx.shutdown.cancelled() => {
-                let _ = write_server_frame(io, OP_CLOSE, &[]).await;
-                break;
-            }
-            () = ctx.state.auth_revoke.cancelled() => {
-                let gap = ctx.state.bridge.event_bus.format_delivery_json(&EventDelivery::Gap {
-                    reason: "authChanged",
-                    dropped_count: 0,
-                    from_seq: ctx.state.bridge.event_bus.current_seq().saturating_add(1),
-                    next_seq: ctx.state.bridge.event_bus.current_seq().saturating_add(1),
-                });
-                let _ = write_server_frame(io, OP_TEXT, gap.as_bytes()).await;
-                let _ = write_server_frame(io, OP_CLOSE, &[]).await;
-                break;
-            }
-            _ = poll_auth.tick(), if ConnSessionMeta::has_live_auth_checks(&ctx.state) => {
-                if !ctx.conn_meta.still_authorized(&ctx.state) {
-                    let _ = write_server_frame(io, OP_CLOSE, &[]).await;
-                    break;
+            end = feed.access.closed() => {
+                if end == StreamEnd::Revoked {
+                    let gap = ctx.state.bridge.event_bus.format_delivery_json(&feed.access.changed_gap());
+                    if write_server_frame(io, OP_TEXT, gap.as_bytes()).await.is_err() {
+                        return;
+                    }
                 }
+                break;
             }
             client = read_client_frame(io, prebuf) => {
                 match client {
-                    Ok(WsClientFrame::Ping(p)) => {
-                        if write_server_frame(io, OP_PONG, &p).await.is_err() {
-                            break;
+                    Ok(WsClientFrame::Ping(payload)) => {
+                        if write_server_frame(io, OP_PONG, &payload).await.is_err() {
+                            return;
                         }
                     }
-                    Ok(WsClientFrame::Close | WsClientFrame::Eof) | Err(_) => {
-                        let _ = write_server_frame(io, OP_CLOSE, &[]).await;
-                        break;
-                    }
+                    Ok(WsClientFrame::Close | WsClientFrame::Eof) | Err(_) => break,
                     Ok(_) => {}
                 }
+                continue;
             }
-            delivery = sub.next() => {
-                let json = ctx.state.bridge.event_bus.format_delivery_json(&delivery);
-                if write_server_frame(io, OP_TEXT, json.as_bytes()).await.is_err() {
-                    break;
-                }
-            }
+            event = feed.subscription.next() => event,
+        };
+        let json = ctx.state.bridge.event_bus.format_delivery_json(&event);
+        tokio::select! {
+            biased;
+            _ = feed.access.closed() => return,
+            result = write_server_frame(io, OP_TEXT, json.as_bytes()) => if result.is_err() { return; }
         }
     }
-    let _ = io.shutdown().await;
+    if write_server_frame(io, OP_CLOSE, &[]).await.is_ok() {
+        drop(io.shutdown().await);
+    }
 }
 
 async fn run_clash_traffic_stream<T: AsyncRead + AsyncWrite + Unpin>(
@@ -972,52 +957,35 @@ fn selection_job_error(
     DispatchOutcome::json_err(status, message, cors_headers)
 }
 
-pub(super) async fn handle_group_select(
-    state: &ApiEndpointState,
-    group_tag: &str,
-    member_tag: &str,
+pub(super) async fn select_group_http(
+    operation: GroupSelection<'_>,
+    group: String,
+    member: String,
     weneed_shape: bool,
     cors_headers: Vec<(String, String)>,
 ) -> DispatchOutcome {
-    let group = group_tag.to_owned();
-    let member = member_tag.to_owned();
-    let result = state.bridge.run_selection(&state.auth_revoke, move |handles| {
-        handles.outbound_groups
-            .ok_or(crate::OutboundGroupSelectError::GroupNotFound)?
-            .select_member(&group, &member)
-    }).await;
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => return selection_job_error(error, cors_headers),
-    };
-    match result {
-        Ok(changed) => {
-            if weneed_shape {
-                let mut body = String::from("{\"ok\":true,\"group\":");
-                push_json_str(&mut body, group_tag);
-                body.push_str(",\"selected\":");
-                push_json_str(&mut body, member_tag);
-                let _ = write!(body, ",\"changed\":{changed}}}");
-                DispatchOutcome::json(StatusCode::OK, body, cors_headers)
-            } else {
-                DispatchOutcome::Immediate(ImmediateResponse {
-                    status: StatusCode::NO_CONTENT,
-                    content_type: None,
-                    extra_headers: cors_headers,
-                    body: Vec::new(),
-                })
-            }
-        }
-        Err(crate::OutboundGroupSelectError::GroupNotFound | crate::OutboundGroupSelectError::MemberNotFound) => {
+    use crate::OutboundGroupSelectError as Error;
+    use SelectionFailure::{Admission, Selection};
+
+    match operation.commit(group, member).await {
+        Ok(choice) if weneed_shape => DispatchOutcome::json(StatusCode::OK, choice.json(), cors_headers),
+        Ok(_) => DispatchOutcome::Immediate(ImmediateResponse {
+            status: StatusCode::NO_CONTENT,
+            content_type: None,
+            extra_headers: cors_headers,
+            body: Vec::new(),
+        }),
+        Err(Admission(error)) => selection_job_error(error, cors_headers),
+        Err(Selection(Error::GroupNotFound | Error::MemberNotFound)) => {
             DispatchOutcome::json_err(StatusCode::NOT_FOUND, "group or member not found", cors_headers)
         }
-        Err(crate::OutboundGroupSelectError::NotSelectable) => {
+        Err(Selection(Error::NotSelectable)) => {
             DispatchOutcome::json_err(StatusCode::BAD_REQUEST, "group is not selector", cors_headers)
         }
-        Err(crate::OutboundGroupSelectError::GenerationInactive) => {
+        Err(Selection(Error::GenerationInactive)) => {
             DispatchOutcome::json_err(StatusCode::CONFLICT, "selection generation is inactive", cors_headers)
         }
-        Err(crate::OutboundGroupSelectError::PersistenceFailed) => {
+        Err(Selection(Error::PersistenceFailed)) => {
             DispatchOutcome::json_err(StatusCode::INTERNAL_SERVER_ERROR, "failed to persist group selection", cors_headers)
         }
     }
@@ -1073,9 +1041,10 @@ pub(super) async fn handle_mode_select(
 mod endpoints_reload;
 mod inbounds;
 mod outbounds;
+mod rule_sets;
 mod renderers;
 use endpoints_reload::{handle_endpoint_subroute, handle_list_endpoints};
-pub(super) use endpoints_reload::{execute_reload_op, handle_reload};
+pub(super) use endpoints_reload::{ReloadDispatchError, execute_reload_op, handle_reload, render_reload_outcome};
 use inbounds::{handle_inbound_subroute, handle_list_inbounds};
 pub(super) use renderers::{
     render_clash_configs, render_clash_proxies, render_prometheus_metrics,
@@ -1084,5 +1053,6 @@ pub(super) use renderers::{
 };
 use renderers::{
     json_str, render_clash_connections, render_clash_single_proxy,
-    render_weneed_rulesets, render_weneed_rulesets_array, serve_static_ui,
+    serve_static_ui,
 };
+use rule_sets::{render_weneed_rulesets, render_weneed_rulesets_array};

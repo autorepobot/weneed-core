@@ -22,6 +22,8 @@ pub struct VmessRawReader {
     header: Vec<u8>,
     plaintext: Vec<u8>,
     plaintext_offset: usize,
+    #[cfg(feature = "transport-ws")]
+    pub(crate) frame_order: Option<crate::ws_transport::WsDeadlineHandle>,
 }
 
 impl VmessRawReader {
@@ -32,6 +34,8 @@ impl VmessRawReader {
             header: Vec::with_capacity(MAX_RESPONSE_HEADER_BYTES),
             plaintext: Vec::new(),
             plaintext_offset: 0,
+            #[cfg(feature = "transport-ws")]
+            frame_order: None,
         }
     }
 
@@ -88,6 +92,10 @@ impl VmessRawReader {
         self.response.finish_body()
     }
 
+    pub(crate) fn received_terminal(&self) -> bool {
+        self.response.is_terminated()
+    }
+
     /// Returns buffered plaintext, terminal EOF, or `None` when another socket
     /// fragment is needed to finish a body frame.
     pub fn read(&mut self, output: &mut [u8]) -> Option<usize> {
@@ -104,7 +112,14 @@ impl VmessRawReader {
             }
             return Some(count);
         }
-        self.response.is_terminated().then_some(0)
+        if !self.response.is_terminated() {
+            return None;
+        }
+        #[cfg(feature = "transport-ws")]
+        if let Some(order) = self.frame_order.take() {
+            order.received_terminal();
+        }
+        Some(0)
     }
 }
 
@@ -122,6 +137,11 @@ impl VmessRawWriter {
             pending: Vec::new(),
             pending_offset: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn has_terminal_frame(&self) -> bool {
+        self.encoder.has_terminal_frame()
     }
 
     /// Advances the wire encoder exactly once for this application fragment.

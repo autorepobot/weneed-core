@@ -19,7 +19,7 @@ use super::{
 };
 use crate::json::JsonObject;
 use crate::{
-    AddressPlan, ConfigError, ConfigWarning, InboundHandlerPlan, InboundProtocolPlan,
+    AddressPlan, ConfigError, ConfigWarning, InboundHandlerPlan,
     OutboundHandlerPlan, OutboundProtocolPlan, RemoteOrigin, ServerCertEntryPlan,
     StaticTlsMaterial, StreamSecurityPlan, TlsMaterial,
 };
@@ -1347,42 +1347,9 @@ fn validate_l16_02_inplace_alpn_reachability(
     Ok(())
 }
 
-fn stream_supports_tcp_listener(stream: Option<&crate::StreamPlan>) -> bool {
-    if let Some(s) = stream {
-        if matches!(
-            s.network(),
-            crate::StreamNetwork::Mkcp | crate::StreamNetwork::Quic
-        ) {
-            return false;
-        }
-        if let Some(super::NativeXhttpPlan::Inbound { versions, .. }) =
-            s.xhttp().and_then(crate::XhttpPlan::native)
-        {
-            return versions.tcp_versions().is_some();
-        }
-    }
-    true
-}
-
 fn inbound_supports_tcp_listener(inbound: &InboundHandlerPlan) -> bool {
-    match inbound.protocol() {
-        InboundProtocolPlan::SniRouter(_)
-        | InboundProtocolPlan::Http(_)
-        | InboundProtocolPlan::Mixed(_)
-        | InboundProtocolPlan::Socks(_)
-        | InboundProtocolPlan::AnyTls(_)
-        | InboundProtocolPlan::HysteriaRealm(_) => true,
-        InboundProtocolPlan::Direct(d) => d.owns_tcp(),
-        InboundProtocolPlan::Trojan(_)
-        | InboundProtocolPlan::Vless(_)
-        | InboundProtocolPlan::Vmess(_)
-        | InboundProtocolPlan::Shadowsocks(_) => stream_supports_tcp_listener(inbound.stream()),
-        InboundProtocolPlan::Hysteria2(_)
-        | InboundProtocolPlan::Tuic(_)
-        | InboundProtocolPlan::VlessReverse(_)
-        | InboundProtocolPlan::Redirect(_)
-        | InboundProtocolPlan::Tproxy(_) => false,
-    }
+    super::listen::listener_networks(inbound.protocol(), inbound.stream())
+        .contains(&weneed_routing_core::Network::Tcp)
 }
 
 fn inbound_supports_tcp_tls(inbound: &InboundHandlerPlan) -> bool {

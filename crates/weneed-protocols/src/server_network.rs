@@ -26,10 +26,10 @@ use weneed_routing_core::{
     ResolveError, ResolveQuery,
 };
 
-use crate::connection_budget::{
+use weneed_platform_net::connection_budget::{
     ConnectionBudget, ConnectionPermit, CoreResourceBudgets, StreamBudget, StreamPermit,
 };
-use crate::platform_network::OutboundSocket;
+use weneed_platform_net::platform_network::OutboundSocket;
 use crate::server_resolution::{ScopedServerResolver, ServerResolutionBackend};
 use crate::{PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose, ResolverScope};
 #[cfg(any(
@@ -39,10 +39,15 @@ use crate::{PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose, Resol
     feature = "transport-quic",
     feature = "transport-xhttp"
 ))]
-use crate::{
-    plain_vless_tcp::PlainVlessTcpServiceError, platform_network::PreparedUdpSocket,
-    routing_resolution::RequestResolver,
-};
+use weneed_platform_net::platform_network::PreparedUdpSocket;
+#[cfg(any(
+    feature = "transport-httpupgrade",
+    feature = "transport-legacy-http",
+    feature = "transport-mkcp",
+    feature = "transport-quic",
+    feature = "transport-xhttp"
+))]
+use crate::{plain_vless_tcp::PlainVlessTcpServiceError, server_resolution::RequestResolver};
 
 /// One immutable absolute budget and the actual owning session's stop signal.
 #[derive(Clone)]
@@ -77,7 +82,7 @@ pub struct ServerNetwork {
     streams: StreamBudget,
     resource_budgets: Option<Arc<CoreResourceBudgets>>,
     policy_enforcer: Option<Arc<crate::PolicyEnforcer>>,
-    stats: Option<Arc<crate::stats_runtime::StatsCollector>>,
+    stats: Option<crate::stats_hooks::DynStatsCollector>,
     log_runtime: Option<Arc<crate::LogRuntime>>,
     event_bus: Option<Arc<crate::EventBus>>,
     vless_inbounds: Mutex<BTreeMap<Box<str>, crate::VlessInboundRuntime>>,
@@ -99,7 +104,7 @@ pub struct ServerTargetLease {
         clippy::pub_underscore_fields,
         reason = "Public RAII drop guard retains existing ServerTargetLease field layout"
     )]
-    pub _active_conn: Option<crate::stats_runtime::ActiveConnectionGuard>,
+    pub _active_conn: Option<crate::stats_hooks::ActiveConnectionGuard>,
     pub stats_kick: Option<CancellationToken>,
 }
 
@@ -118,7 +123,7 @@ impl ServerTargetLease {
         connection_permit: Option<ConnectionPermit>,
         stream_permit: Option<StreamPermit>,
         policy_session: Option<crate::AdmittedPolicySession>,
-        active_conn: Option<crate::stats_runtime::ActiveConnectionGuard>,
+        active_conn: Option<crate::stats_hooks::ActiveConnectionGuard>,
         stats_kick: Option<CancellationToken>,
     ) -> Self {
         Self {
@@ -188,7 +193,7 @@ impl ServerNetwork {
             operation_timeout,
             poll,
             streams: StreamBudget::default(),
-            resource_budgets: crate::connection_budget::current_resource_budgets(),
+            resource_budgets: weneed_platform_net::connection_budget::current_resource_budgets(),
             policy_enforcer: None,
             stats: None,
             log_runtime: None,
@@ -221,7 +226,7 @@ impl ServerNetwork {
         let resource_budgets = self
             .resource_budgets
             .clone()
-            .or_else(crate::connection_budget::current_resource_budgets);
+            .or_else(weneed_platform_net::connection_budget::current_resource_budgets);
         let inbound_budget = resource_budgets
             .as_ref()
             .map(|budgets| budgets.new_inbound_listener_budget());
@@ -255,13 +260,13 @@ impl ServerNetwork {
     #[must_use]
     pub fn with_stats(
         mut self,
-        stats: Arc<crate::stats_runtime::StatsCollector>,
+        stats: crate::stats_hooks::DynStatsCollector,
     ) -> Self {
         self.stats = Some(stats);
         self
     }
 
-    pub fn stats(&self) -> Option<&Arc<crate::stats_runtime::StatsCollector>> {
+    pub fn stats(&self) -> Option<&crate::stats_hooks::DynStatsCollector> {
         self.stats.as_ref()
     }
 
@@ -594,7 +599,7 @@ impl ServerNetwork {
             let socket = self.platform.prepare_udp_connect(
                 address,
                 source,
-                crate::tcp_dispatcher::address_attempt_deadline(context.deadline, count - index),
+                crate::tcp_session::address_attempt_deadline(context.deadline, count - index),
                 &context.cancellation,
                 resolver.used_scope(),
             );
@@ -757,7 +762,7 @@ impl Dialer for ServerScopedDialer<'_> {
             let source = self.dial_sources.for_address(address.ip()).or(self.source);
             let platform = &self.network.platform;
             let permit = platform.reserve_outbound_socket().map_err(map_server_platform_error)?;
-            let deadline = crate::tcp_dispatcher::address_attempt_deadline(self.context.deadline, count - index);
+            let deadline = crate::tcp_session::address_attempt_deadline(self.context.deadline, count - index);
             let connected = if let Some(scope) = self.resolver_scope {
                 platform.connect_tcp_with_lease_scoped(
                     PlatformNetworkPurpose::FreedomTcp, address, source, deadline, self.network.poll,
@@ -776,8 +781,8 @@ impl Dialer for ServerScopedDialer<'_> {
                 Err(error) => return Err(map_server_platform_error(error)),
             };
             if self.egress.is_some()
-                && stream.peer_addr().ok().map(crate::tcp_dispatcher::canonical_socket)
-                    != Some(crate::tcp_dispatcher::canonical_socket(address))
+                && stream.peer_addr().ok().map(crate::tcp_session::canonical_socket)
+                    != Some(crate::tcp_session::canonical_socket(address))
             {
                 return Err(DialError::new("direct egress peer differs from the permitted address"));
             }

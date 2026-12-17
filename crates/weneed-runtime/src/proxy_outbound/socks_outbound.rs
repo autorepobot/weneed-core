@@ -3,7 +3,9 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(feature = "udp-relay")]
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,13 +17,13 @@ use weneed_config_adapter::{
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{AddressSelector, Destination, DomainName, Host, ResolveQuery};
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use crate::dial_detour::PlatformNetworkDetourExt as _;
 use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_raw_async_session::RawUploadReady;
 use crate::tcp_dispatcher::check_dispatch_lifetime;
-#[cfg(feature = "tun-tcp")]
-use crate::tun_udp_outbound::{TunUdpConnection, TunUdpError};
+#[cfg(feature = "udp-relay")]
+use weneed_protocols::udp_hooks::{UdpConnection, UdpDispatchError};
 #[cfg(unix)]
 use crate::unix_outbound::UnixDialBuffers;
 use crate::vless_raw_io::{self, EstablishmentAdmission, OwnedRawIo};
@@ -33,17 +35,17 @@ use crate::vless_raw_state::{
 use crate::ws_resolution::ResolutionBlockingBridge;
 use crate::{CoreVlessClientConfig, PlatformNetwork, PlatformNetworkPurpose};
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::socks_udp::{SocksUdpConnectionKind, encode_uot_v1_dest, map_raw_failure_to_tun_udp};
 use super::socks_udp::{
     encode_socks5_dest, is_socks4a_sentinel_v4, map_dispatch_deadline, read_exact_deadline,
     reject_socks4a_sentinel_target, write_all_deadline,
 };
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 use super::{SING_UOT_V1_DOMAIN, SING_UOT_V2_DOMAIN, TargetDialMeta, select_dial_source};
 use super::{
     OuterTransportSecurity, ProxyPhysicalServer, ProxyPhysicalServerInit, ProxyRawReader,
-    ProxyStreamReader, ProxyStreamWriter, ProxyTargetDial, ProxyUploadReady, Socks5BoundAddr,
+    ProxyStreamReader, ProxyStreamWriter, ProxyTargetDial, ProxyUploadReady,
     map_resolve_failure, prepare_legacy_source,
 };
 
@@ -59,7 +61,7 @@ enum Socks4Target<'a> {
     Domain(&'a str),
 }
 
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 struct SocksUdpControlCtx {
     owned: OwnedRawIo,
     lease: crate::PathLease,
@@ -73,6 +75,7 @@ pub(crate) struct SocksOutboundEndpoint {
     pub(super) server: ProxyPhysicalServer,
     #[cfg(unix)]
     pub(super) unix_buffers: UnixDialBuffers,
+    #[cfg(feature = "udp-relay")]
     pub(super) ip_strategy: Option<weneed_config_adapter::NativeDnsIpStrategy>,
     pub(super) legacy_source: Option<IpAddr>,
     pub(super) security: OuterTransportSecurity,
@@ -121,6 +124,7 @@ impl SocksOutboundEndpoint {
             server,
             #[cfg(unix)]
             unix_buffers: UnixDialBuffers::from_dial_options(dial_options),
+            #[cfg(feature = "udp-relay")]
             ip_strategy: dial_options.ip_strategy,
             legacy_source,
             security,
@@ -131,6 +135,7 @@ impl SocksOutboundEndpoint {
         })
     }
 
+    #[cfg(feature = "udp-relay")]
     pub(crate) const fn supports_udp(&self) -> bool {
         self.plan.udp_relay() && matches!(self.plan.version(), SocksOutboundVersion::V5)
     }
@@ -483,17 +488,14 @@ impl SocksOutboundEndpoint {
         atyp: u8,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<Socks5BoundAddr, VlessRawFailure> {
+    ) -> Result<(Host, u16), VlessRawFailure> {
         match atyp {
             0x01 => {
                 let mut rest = [0u8; 6];
                 read_exact_deadline(io, &mut rest, deadline, cancel, Phase::ResponseHeader).await?;
                 let ip = Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3]);
                 let port = u16::from_be_bytes([rest[4], rest[5]]);
-                Ok(Socks5BoundAddr {
-                    host: Host::Ip(IpAddr::V4(ip)),
-                    port,
-                })
+                Ok((Host::Ip(IpAddr::V4(ip)), port))
             }
             0x04 => {
                 let mut rest = [0u8; 18];
@@ -502,10 +504,7 @@ impl SocksOutboundEndpoint {
                 octets.copy_from_slice(&rest[..16]);
                 let ip = Ipv6Addr::from(octets);
                 let port = u16::from_be_bytes([rest[16], rest[17]]);
-                Ok(Socks5BoundAddr {
-                    host: Host::Ip(IpAddr::V6(ip)),
-                    port,
-                })
+                Ok((Host::Ip(IpAddr::V6(ip)), port))
             }
             0x03 => {
                 let mut len = [0u8; 1];
@@ -538,10 +537,7 @@ impl SocksOutboundEndpoint {
                     )
                 })?;
                 let port = u16::from_be_bytes(port_arr);
-                Ok(Socks5BoundAddr {
-                    host: Host::Domain(domain),
-                    port,
-                })
+                Ok((Host::Domain(domain), port))
             }
             _ => Err(VlessRawFailure::new(
                 Phase::ResponseHeader,
@@ -558,7 +554,7 @@ impl SocksOutboundEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         facts: &Arc<RawSessionFacts>,
-    ) -> Result<Option<Socks5BoundAddr>, VlessRawFailure> {
+    ) -> Result<(Host, u16), VlessRawFailure> {
         let mut req = Vec::with_capacity(64);
         req.extend_from_slice(&[0x05, cmd, 0x00]);
         encode_socks5_dest(&mut req, target.host(), target.port()).map_err(|()| {
@@ -592,9 +588,10 @@ impl SocksOutboundEndpoint {
         }
         let bound = Self::read_socks5_bound_addr(io, head[3], deadline, cancel).await?;
         facts.update(|s| s.response_validated_at = Some(Instant::now()));
-        Ok(Some(bound))
+        Ok(bound)
     }
 
+    #[cfg(feature = "udp-relay")]
     pub(super) async fn resolve_udp_relay_domain(
         &self,
         domain: &DomainName,
@@ -683,7 +680,7 @@ impl SocksOutboundEndpoint {
             .collect())
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     async fn open_udp_sing_uot_v2_multi(
         &self,
         mut owned: OwnedRawIo,
@@ -692,30 +689,30 @@ impl SocksOutboundEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         facts: &Arc<RawSessionFacts>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
+    ) -> Result<UdpConnection, UdpDispatchError> {
         let magic = Destination::new(
             weneed_routing_core::Network::Tcp,
             Host::Domain(
-                DomainName::new(SING_UOT_V2_DOMAIN.to_owned()).map_err(|_| TunUdpError::Wire)?,
+                DomainName::new(SING_UOT_V2_DOMAIN.to_owned()).map_err(|_| UdpDispatchError::Wire)?,
             ),
             0,
         );
-        let _ = self
+        self
             .handshake_socks5_command(&mut owned, 0x01, &magic, deadline, cancel, facts)
             .await
             .map_err(map_raw_failure_to_tun_udp)?;
         let mut init = Vec::with_capacity(16);
         init.push(0x00); // isConnect = 0 (multi-target Full-Cone datagram mode)
         encode_socks5_dest(&mut init, &Host::Ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), 0)
-            .map_err(|()| TunUdpError::Wire)?;
+            .map_err(|()| UdpDispatchError::Wire)?;
         write_all_deadline(&mut owned, &init, deadline, cancel, Phase::RequestHeader)
             .await
             .map_err(map_raw_failure_to_tun_udp)?;
         let mut fixed_addr = Vec::with_capacity(64);
         encode_uot_v1_dest(&mut fixed_addr, logical.host(), logical.port())
-            .map_err(|()| TunUdpError::Wire)?;
+            .map_err(|()| UdpDispatchError::Wire)?;
         let (read, write) = tokio::io::split(owned);
-        Ok(crate::tun_udp_outbound::RuntimeUdpConnection::SocksUdp {
+        Ok(crate::udp_outbound::RuntimeUdpConnection::SocksUdp {
             lease,
             inner: SocksUdpConnectionKind::SingUotV2Multi {
                 read,
@@ -726,7 +723,7 @@ impl SocksOutboundEndpoint {
         .into())
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     async fn open_udp_sing_uot_v2(
         &self,
         mut owned: OwnedRawIo,
@@ -735,34 +732,34 @@ impl SocksOutboundEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         facts: &Arc<RawSessionFacts>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
+    ) -> Result<UdpConnection, UdpDispatchError> {
         let magic = Destination::new(
             weneed_routing_core::Network::Tcp,
             Host::Domain(
-                DomainName::new(SING_UOT_V2_DOMAIN.to_owned()).map_err(|_| TunUdpError::Wire)?,
+                DomainName::new(SING_UOT_V2_DOMAIN.to_owned()).map_err(|_| UdpDispatchError::Wire)?,
             ),
             0,
         );
-        let _ = self
+        self
             .handshake_socks5_command(&mut owned, 0x01, &magic, deadline, cancel, facts)
             .await
             .map_err(map_raw_failure_to_tun_udp)?;
         let mut init = Vec::with_capacity(64);
         init.push(0x01); // isConnect = 1
         encode_socks5_dest(&mut init, logical.host(), logical.port())
-            .map_err(|()| TunUdpError::Wire)?;
+            .map_err(|()| UdpDispatchError::Wire)?;
         write_all_deadline(&mut owned, &init, deadline, cancel, Phase::RequestHeader)
             .await
             .map_err(map_raw_failure_to_tun_udp)?;
         let (read, write) = tokio::io::split(owned);
-        Ok(crate::tun_udp_outbound::RuntimeUdpConnection::SocksUdp {
+        Ok(crate::udp_outbound::RuntimeUdpConnection::SocksUdp {
             lease,
             inner: SocksUdpConnectionKind::SingUotV2 { read, write },
         }
         .into())
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     async fn open_udp_sing_uot_v1(
         &self,
         mut owned: OwnedRawIo,
@@ -771,23 +768,23 @@ impl SocksOutboundEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         facts: &Arc<RawSessionFacts>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
+    ) -> Result<UdpConnection, UdpDispatchError> {
         let magic = Destination::new(
             weneed_routing_core::Network::Tcp,
             Host::Domain(
-                DomainName::new(SING_UOT_V1_DOMAIN.to_owned()).map_err(|_| TunUdpError::Wire)?,
+                DomainName::new(SING_UOT_V1_DOMAIN.to_owned()).map_err(|_| UdpDispatchError::Wire)?,
             ),
             0,
         );
-        let _ = self
+        self
             .handshake_socks5_command(&mut owned, 0x01, &magic, deadline, cancel, facts)
             .await
             .map_err(map_raw_failure_to_tun_udp)?;
         let mut fixed_addr = Vec::with_capacity(64);
         encode_uot_v1_dest(&mut fixed_addr, logical.host(), logical.port())
-            .map_err(|()| TunUdpError::Wire)?;
+            .map_err(|()| UdpDispatchError::Wire)?;
         let (read, write) = tokio::io::split(owned);
-        Ok(crate::tun_udp_outbound::RuntimeUdpConnection::SocksUdp {
+        Ok(crate::udp_outbound::RuntimeUdpConnection::SocksUdp {
             lease,
             inner: SocksUdpConnectionKind::SingUotV1 {
                 read,
@@ -798,7 +795,7 @@ impl SocksOutboundEndpoint {
         .into())
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     async fn negotiate_socks5_udp_relay(
         &self,
         owned: &mut OwnedRawIo,
@@ -806,32 +803,28 @@ impl SocksOutboundEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         facts: &Arc<RawSessionFacts>,
-    ) -> Result<(Host, u16), TunUdpError> {
-        let assoc_ip = match &meta.effective_control_target {
+    ) -> Result<(Host, u16), UdpDispatchError> {
+        let control_target = meta.as_ref().map(|(host, _member)| host);
+        let assoc_ip = match control_target {
             Some(Host::Ip(IpAddr::V6(_))) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         };
         let assoc_dest = Destination::new(weneed_routing_core::Network::Udp, Host::Ip(assoc_ip), 0);
-        let bound = self
+        let (bound_host, bound_port) = self
             .handshake_socks5_command(owned, 0x03, &assoc_dest, deadline, cancel, facts)
             .await
             .map_err(map_raw_failure_to_tun_udp)?;
-        let Some(bound) = bound else {
-            return Err(TunUdpError::Wire);
-        };
-        if bound.port == 0 {
-            return Err(TunUdpError::Wire);
+        if bound_port == 0 {
+            return Err(UdpDispatchError::Wire);
         }
         let is_wildcard = matches!(
-            &bound.host,
+            &bound_host,
             Host::Ip(ip) if ip.to_canonical().is_unspecified()
         );
         let relay_host = if is_wildcard {
-            meta.effective_control_target
-                .clone()
-                .ok_or(TunUdpError::Wire)?
+            control_target.cloned().ok_or(UdpDispatchError::Wire)?
         } else {
-            match bound.host {
+            match bound_host {
                 Host::Ip(ip) => Host::Ip(ip.to_canonical()),
                 Host::Domain(domain) => Host::Domain(domain),
             }
@@ -842,10 +835,10 @@ impl SocksOutboundEndpoint {
                 "SOCKS5 UDP ASSOCIATE using domain relay host fallback; forwarding UDP relay destination without local DNS",
             );
         }
-        Ok((relay_host, bound.port))
+        Ok((relay_host, bound_port))
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     async fn open_udp_native(
         &self,
         mut ctrl: SocksUdpControlCtx,
@@ -853,32 +846,33 @@ impl SocksOutboundEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         facts: &Arc<RawSessionFacts>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
+    ) -> Result<UdpConnection, UdpDispatchError> {
         let (relay_host, relay_port) = self
             .negotiate_socks5_udp_relay(&mut ctrl.owned, &ctrl.meta, deadline, cancel, facts)
             .await?;
         let mut header = vec![0x00, 0x00, 0x00];
         encode_socks5_dest(&mut header, logical.host(), logical.port())
-            .map_err(|()| TunUdpError::Wire)?;
+            .map_err(|()| UdpDispatchError::Wire)?;
         let (ctrl_read, ctrl_write) = tokio::io::split(ctrl.owned);
         if let Some(detour) = self.platform.detour_dialer() {
             let locked_member = ctrl
                 .meta
-                .locked_detour_member
-                .ok_or(TunUdpError::Unsupported)?;
+                .as_ref()
+                .and_then(|(_target, member)| *member)
+                .ok_or(UdpDispatchError::Unsupported)?;
             let udp_dest =
                 Destination::new(weneed_routing_core::Network::Udp, relay_host, relay_port);
             let open = detour
                 .open_udp_on_member(locked_member, udp_dest, deadline, cancel.clone())
                 .await
-                .map_err(TunUdpError::Platform)?;
+                .map_err(UdpDispatchError::Platform)?;
             let Some(conn) = open.connection else {
-                return Err(TunUdpError::Dispatch(
+                return Err(UdpDispatchError::Dispatch(
                     crate::TcpDispatchError::RouteRejected,
                 ));
             };
             let (det_reader, det_writer) = conn.split();
-            return Ok(crate::tun_udp_outbound::RuntimeUdpConnection::SocksUdp {
+            return Ok(crate::udp_outbound::RuntimeUdpConnection::SocksUdp {
                 lease: ctrl.lease,
                 inner: SocksUdpConnectionKind::DetourNative {
                     reader: Box::new(det_reader),
@@ -899,7 +893,7 @@ impl SocksOutboundEndpoint {
                 .map_err(map_raw_failure_to_tun_udp)?,
         };
         let udp = self.connect_udp_relay_candidates(&relay_addrs, deadline, cancel, ctrl.scope)?;
-        Ok(crate::tun_udp_outbound::RuntimeUdpConnection::SocksUdp {
+        Ok(crate::udp_outbound::RuntimeUdpConnection::SocksUdp {
             lease: ctrl.lease,
             inner: SocksUdpConnectionKind::Native {
                 socket: Arc::new(udp),
@@ -911,18 +905,18 @@ impl SocksOutboundEndpoint {
         .into())
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(super) fn connect_udp_relay_candidates(
         &self,
         relay_addrs: &[SocketAddr],
         deadline: Instant,
         cancel: &CancellationToken,
         scope: Option<crate::ResolverScope>,
-    ) -> Result<crate::platform_network::LeasedUdpSocket, TunUdpError> {
+    ) -> Result<crate::platform_network::LeasedUdpSocket, UdpDispatchError> {
         let total = relay_addrs.len();
-        let mut last_err: Option<TunUdpError> = None;
+        let mut last_err: Option<UdpDispatchError> = None;
         for (idx, &relay_addr) in relay_addrs.iter().enumerate() {
-            check_dispatch_lifetime(deadline, cancel).map_err(TunUdpError::Dispatch)?;
+            check_dispatch_lifetime(deadline, cancel).map_err(UdpDispatchError::Dispatch)?;
             let udp_source = match select_dial_source(
                 self.legacy_source,
                 self.plan.dial_sources(),
@@ -953,17 +947,17 @@ impl SocksOutboundEndpoint {
                     if weneed_protocols::dial_failover::is_local_unreachable_platform_error(&err)
                         && idx + 1 < total
                     {
-                        last_err = Some(TunUdpError::Platform(err));
+                        last_err = Some(UdpDispatchError::Platform(err));
                         continue;
                     }
-                    return Err(TunUdpError::Platform(err));
+                    return Err(UdpDispatchError::Platform(err));
                 }
             }
         }
-        Err(last_err.unwrap_or(TunUdpError::Io(io::ErrorKind::HostUnreachable)))
+        Err(last_err.unwrap_or(UdpDispatchError::Io(io::ErrorKind::HostUnreachable)))
     }
 
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     pub(crate) async fn open_udp_with_mode(
         &self,
         logical: &Destination,
@@ -971,11 +965,11 @@ impl SocksOutboundEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         expected_scope: Option<crate::ResolverScope>,
-    ) -> Result<TunUdpConnection, TunUdpError> {
+    ) -> Result<UdpConnection, UdpDispatchError> {
         if !self.supports_udp() {
-            return Err(TunUdpError::Unsupported);
+            return Err(UdpDispatchError::Unsupported);
         }
-        check_dispatch_lifetime(deadline, cancel).map_err(TunUdpError::Dispatch)?;
+        check_dispatch_lifetime(deadline, cancel).map_err(UdpDispatchError::Dispatch)?;
         reject_socks4a_sentinel_target(logical).map_err(map_raw_failure_to_tun_udp)?;
 
         let facts = Arc::new(RawSessionFacts::new());
@@ -998,7 +992,7 @@ impl SocksOutboundEndpoint {
             .connect_target(&dial)
             .await
             .map_err(map_raw_failure_to_tun_udp)?;
-        let lease = io.network_lease().cloned().ok_or(TunUdpError::Unsupported)?;
+        let lease = io.network_lease().cloned().ok_or(UdpDispatchError::Unsupported)?;
         let admission = EstablishmentAdmission::new(
             self.platform.network_authority().clone(),
             scope,
@@ -1006,7 +1000,7 @@ impl SocksOutboundEndpoint {
             true,
         );
         let mut owned = OwnedRawIo::new(io, Arc::clone(&facts), &self.counters)
-            .map_err(TunUdpError::from)?
+            .map_err(UdpDispatchError::from)?
             .with_establishment_admission(admission);
 
         self.handshake_socks5_auth(&mut owned, deadline, cancel, &facts)

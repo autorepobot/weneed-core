@@ -3,7 +3,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -691,150 +691,13 @@ fn dhcp_loop_filter_and_tc_fallback_plus_mdns_cache_flush() {
     mdns.finish().unwrap();
 }
 
+#[path = "dns_group_tests.rs"]
+mod group_detours;
+
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "end-to-end DNS TCP detour test with dynamic group switch and WireGuard full-config check"
-)]
-fn dns_tcp_detour_full_config_supports_dynamic_group_switch_and_wireguard() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
+fn dns_tcp_detour_full_config_wireguard_requires_tcp_relay() {
     crate::dns_runtime_bridge::ensure_dns_runtime_hooks_registered();
-
-    // Helper: tiny local HTTP CONNECT proxy that accepts CONNECT to any host:port and
-    // directly speaks RFC 1035 TCP DNS returning `answer_ip` while recording requested host.
-    let spawn_connect_dns_proxy = |answer_ip: Ipv4Addr| {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-        let seen_target = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let seen_srv = Arc::clone(&seen_target);
-        let handle = thread::spawn(move || {
-            while !stop_srv.load(Ordering::Acquire) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                };
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                let mut hdr = Vec::new();
-                let mut b = [0u8; 1];
-                while hdr.len() < 4096 {
-                    if stream.read_exact(&mut b).is_err() {
-                        break;
-                    }
-                    hdr.push(b[0]);
-                    if hdr.ends_with(b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                if let Some(first_line) = String::from_utf8_lossy(&hdr).lines().next() {
-                    seen_srv.lock().unwrap().push(first_line.to_owned());
-                }
-                if stream
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .is_err()
-                {
-                    continue;
-                }
-                let mut lbuf = [0u8; 2];
-                while stream.read_exact(&mut lbuf).is_ok() {
-                    let qlen = usize::from(u16::from_be_bytes(lbuf));
-                    let mut q = vec![0u8; qlen];
-                    if stream.read_exact(&mut q).is_err() {
-                        break;
-                    }
-                    let mut qend = 12;
-                    while qend < q.len() && q[qend] != 0 {
-                        qend += 1 + usize::from(q[qend]);
-                    }
-                    qend = (qend + 5).min(q.len());
-                    let mut resp = q[..qend].to_vec();
-                    resp[2] = 0x81;
-                    resp[3] = 0x80;
-                    resp[6..8].copy_from_slice(&1u16.to_be_bytes());
-                    resp[8..12].fill(0);
-                    let oct = answer_ip.octets();
-                    resp.extend_from_slice(&[
-                        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, oct[0], oct[1], oct[2], oct[3],
-                    ]);
-                    let rlen = u16::try_from(resp.len()).unwrap().to_be_bytes();
-                    if stream.write_all(&rlen).is_err() || stream.write_all(&resp).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        (addr, stop, seen_target, handle)
-    };
-
-    let (addr_a, stop_a, seen_a, handle_a) = spawn_connect_dns_proxy(Ipv4Addr::new(198, 51, 100, 11));
-    let (addr_b, stop_b, seen_b, handle_b) = spawn_connect_dns_proxy(Ipv4Addr::new(198, 51, 100, 22));
-
-    let cfg = json!({
-        "general": {"schema": {"major": 1, "minor": 0}},
-        "inbound": [{"tag": "socks-in", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": 1080}, "settings": {"udpRelay": false}}],
-        "outbound": [
-            {"tag": "proxy-a", "protocol": "http", "server": {"address": addr_a.ip().to_string(), "port": addr_a.port()}},
-            {"tag": "proxy-b", "protocol": "http", "server": {"address": addr_b.ip().to_string(), "port": addr_b.port()}},
-            {"tag": "dns-grp", "group": "selector", "settings": {"members": ["proxy-a", "proxy-b"], "default": "proxy-a"}}
-        ],
-        "dns": {
-            "resolvers": [{
-                "tag": "detour-tcp",
-                "type": "tcp",
-                "server": {"address": "dns-via-group.test", "port": 53},
-                "dial": {"detour": "dns-grp"}
-            }],
-            "final": "detour-tcp"
-        },
-        "route": {"final": "dns-grp"}
-    });
-    let plan = parse_native_config_json(&cfg.to_string()).unwrap();
     let platform = permissive_platform();
-    let groups = Arc::new(crate::OutboundGroupRegistry::from_config(&plan));
-    let mut prepared = prepare_dns_plan_with_remote_and_quic(plan.dns(), plan.quic()).unwrap();
-    prepared
-        .attach_remote_dispatcher_for_config(&plan, &platform, None, None)
-        .unwrap();
-    // Late-bind live OutboundGroupRegistry just like CoreHost / TunRuntimeBridge do.
-    let any_groups: Arc<dyn std::any::Any + Send + Sync> =
-        Arc::clone(&groups) as Arc<dyn std::any::Any + Send + Sync>;
-    prepared.set_detour_outbound_groups(&any_groups);
-
-    let parts = spawn_configured_network_with_platform(&prepared, platform.clone()).unwrap();
-
-    // Positive 1: initial selector member `proxy-a` handles domain-target TCP DNS detour.
-    let dom1 = DomainName::new("group-first.test").unwrap();
-    let ips1 = parts.resolver.lookup(&dom1, ResolveQuery::IPV4).unwrap();
-    assert_eq!(ips1, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11))]);
-    assert!(
-        seen_a.lock().unwrap().iter().any(|l| l.contains("dns-via-group.test:53")),
-        "proxy-a must receive domain CONNECT target dns-via-group.test:53"
-    );
-
-    // Positive 2: live runtime switch to `proxy-b` immediately takes effect on DNS detour!
-    groups.select_member("dns-grp", "proxy-b").unwrap();
-    let dom2 = DomainName::new("group-second.test").unwrap();
-    let ips2 = parts.resolver.lookup(&dom2, ResolveQuery::IPV4).unwrap();
-    assert_eq!(ips2, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 22))]);
-    assert!(
-        seen_b.lock().unwrap().iter().any(|l| l.contains("dns-via-group.test:53")),
-        "proxy-b must receive domain CONNECT target after dynamic selector switch"
-    );
-
-    parts.owner.finish().unwrap();
-    stop_a.store(true, Ordering::Release);
-    stop_b.store(true, Ordering::Release);
-    let _ = handle_a.join();
-    let _ = handle_b.join();
-
-    // Positive 3 vs Negative: WireGuard endpoint detour succeeds under Full config (tcpRelay: true)
-    // while OutboundsOnly fails with DetourUnavailable, and tcpRelay: false fails closed!
     let wg_priv = "oK4l+3X0c5c2J9h0x6v1m2n3b4v5c6x7z8a9s0d1f2E=";
     let wg_pub = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1Y=";
     for (tcp_relay, expect_full_ok) in [(true, true), (false, false)] {
@@ -876,7 +739,7 @@ fn dns_tcp_detour_full_config_supports_dynamic_group_switch_and_wireguard() {
             },
             "route": {"final": "direct"}
         });
-        let wg_plan = parse_native_config_json(&wg_cfg.to_string()).unwrap();
+        let wg_plan = parse_native_config_json(&wg_cfg.to_string()).expect("WireGuard detour plan");
         let wg_idx = wg_plan
             .outbounds()
             .iter()
@@ -895,7 +758,9 @@ fn dns_tcp_detour_full_config_supports_dynamic_group_switch_and_wireguard() {
         );
         // Full config succeeds iff tcpRelay is enabled!
         let detour_hook = weneed_dns::hooks::dns_detour_preparer().expect("runtime detour preparer registered");
-        let full_res = detour_hook.prepare_dns_detours_full(&wg_plan, vec![wg_idx], &platform, None, None);
+        let full_res = detour_hook.prepare_dns_detours_full(
+            &wg_plan, vec![wg_idx], &platform, None, &mut weneed_routing_core::DetourGroups::default(),
+        );
         assert_eq!(
             full_res.is_ok(),
             expect_full_ok,
@@ -905,7 +770,7 @@ fn dns_tcp_detour_full_config_supports_dynamic_group_switch_and_wireguard() {
     }
 }
 
-#[cfg(all(feature = "tun-tcp", any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
+#[cfg(all(feature = "udp-relay", any(feature = "transport-quic", feature = "transport-xhttp-h3")))]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -917,8 +782,8 @@ fn dns_doq_detour_forwards_detour_domain_and_bind_source() {
     use rcgen::{CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair};
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use crate::dial_detour::{DetourBackend, DetourHub, PlatformNetworkDetourExt as _};
-    use crate::tun_udp_outbound::{
-        ProtocolUdpReader, ProtocolUdpWriter, TunUdpConnection, TunUdpError, TunUdpOpen,
+    use weneed_protocols::udp_hooks::{
+        ProtocolUdpReader, ProtocolUdpWriter, UdpConnection, UdpDispatchError, UdpOpen,
     };
     use weneed_platform_net::{PlatformIoErrorKind, PlatformNetworkError};
 
@@ -926,25 +791,25 @@ fn dns_doq_detour_forwards_detour_domain_and_bind_source() {
     struct SocketBridgeReader(Arc<tokio::net::UdpSocket>);
     struct SocketBridgeWriter(Arc<tokio::net::UdpSocket>);
     impl ProtocolUdpReader for SocketBridgeReader {
-        fn recv<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TunUdpError>> + Send + 'a>> {
+        fn recv<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, UdpDispatchError>> + Send + 'a>> {
             Box::pin(async move {
                 let mut buf = vec![0u8; 2048];
-                let n = self.0.recv(&mut buf).await.map_err(|e| TunUdpError::Io(e.kind()))?;
+                let n = self.0.recv(&mut buf).await.map_err(|e| UdpDispatchError::Io(e.kind()))?;
                 buf.truncate(n);
                 Ok(buf)
             })
         }
     }
     impl ProtocolUdpWriter for SocketBridgeWriter {
-        fn send<'a>(&'a mut self, payload: &'a [u8]) -> Pin<Box<dyn Future<Output = Result<(), TunUdpError>> + Send + 'a>> {
+        fn send<'a>(&'a mut self, payload: &'a [u8]) -> Pin<Box<dyn Future<Output = Result<(), UdpDispatchError>> + Send + 'a>> {
             Box::pin(async move {
-                self.0.send(payload).await.map(|_| ()).map_err(|e| TunUdpError::Io(e.kind()))
+                self.0.send(payload).await.map(|_| ()).map_err(|e| UdpDispatchError::Io(e.kind()))
             })
         }
-        fn close<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = Result<(), TunUdpError>> + Send + 'a>> {
+        fn close<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = Result<(), UdpDispatchError>> + Send + 'a>> {
             Box::pin(async { Ok(()) })
         }
-        fn finish<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = Result<(), TunUdpError>> + Send + 'a>> {
+        fn finish<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = Result<(), UdpDispatchError>> + Send + 'a>> {
             Box::pin(async { Ok(()) })
         }
     }
@@ -972,7 +837,7 @@ fn dns_doq_detour_forwards_detour_domain_and_bind_source() {
             target: Destination,
             _deadline: Instant,
             _cancel: CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<TunUdpOpen, PlatformNetworkError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<UdpOpen, PlatformNetworkError>> + Send + 'a>> {
             Box::pin(async move {
                 self.seen_targets.lock().unwrap().push((outbound_index, target.clone()));
                 if !self.allow_domain {
@@ -985,14 +850,14 @@ fn dns_doq_detour_forwards_detour_domain_and_bind_source() {
                     .await
                     .map_err(|_| PlatformNetworkError::Connect { kind: PlatformIoErrorKind::Other })?;
                 let sock = Arc::new(sock);
-                let conn = TunUdpConnection::from_parts(
+                let conn = UdpConnection::from_parts(
                     Box::new(SocketBridgeReader(Arc::clone(&sock))),
                     Box::new(SocketBridgeWriter(sock)),
                     None,
                     #[cfg(feature = "transport-mkcp")]
                     None,
                 );
-                Ok(TunUdpOpen {
+                Ok(UdpOpen {
                     outbound_index,
                     connection: Some(conn),
                     stream: None,
@@ -1203,7 +1068,7 @@ fn dns_doq_detour_forwards_detour_domain_and_bind_source() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-#[cfg(all(feature = "tun-tcp", feature = "transport-xhttp-h3"))]
+#[cfg(all(feature = "udp-relay", feature = "transport-xhttp-h3"))]
 #[test]
 #[allow(
     clippy::too_many_lines,

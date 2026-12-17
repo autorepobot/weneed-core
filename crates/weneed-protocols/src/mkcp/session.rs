@@ -30,13 +30,13 @@ const TERMINATE_LINGER: Duration = Duration::from_millis(1250);
 
 pub enum PacketIo {
     Dialed(LeasedUdp),
-    #[cfg(feature = "tun-tcp")]
+    #[cfg(feature = "udp-relay")]
     Detour {
-        reader: tokio::sync::Mutex<crate::tun_udp_outbound::TunUdpReader>,
-        writer: tokio::sync::Mutex<crate::tun_udp_outbound::TunUdpWriter>,
+        reader: tokio::sync::Mutex<crate::udp_hooks::UdpReader>,
+        writer: tokio::sync::Mutex<crate::udp_hooks::UdpWriter>,
         authority: crate::NetworkAuthority,
         lease: crate::PathLease,
-        _stream: Option<crate::connection_budget::StreamPermit>,
+        _stream: Option<weneed_platform_net::connection_budget::StreamPermit>,
     },
     Accepted {
         socket: Arc<UdpSocket>,
@@ -54,7 +54,7 @@ impl PacketIo {
                     .get_mut(..len)
                     .and_then(|wire| options.codec.decode(wire)))
             }
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             Self::Detour {
                 reader,
                 authority,
@@ -85,7 +85,7 @@ impl PacketIo {
                     return Err(io::ErrorKind::WriteZero.into());
                 }
             }
-            #[cfg(feature = "tun-tcp")]
+            #[cfg(feature = "udp-relay")]
             Self::Detour {
                 writer,
                 authority,
@@ -283,17 +283,17 @@ pub type BoxedDriver = Pin<Box<dyn Future<Output = DriverEnd> + Send + 'static>>
 ///
 /// # Errors
 /// Returns an error if generating the conversation ID fails.
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_arguments,
     reason = "Public detour dial preparation accepts explicit TUN UDP halves, admission authority, and options"
 )]
 pub fn prepare_dial_detour(
-    reader: crate::tun_udp_outbound::TunUdpReader,
-    writer: crate::tun_udp_outbound::TunUdpWriter,
+    reader: crate::udp_hooks::UdpReader,
+    writer: crate::udp_hooks::UdpWriter,
     authority: crate::NetworkAuthority,
     lease: crate::PathLease,
-    stream: Option<crate::connection_budget::StreamPermit>,
+    stream: Option<weneed_platform_net::connection_budget::StreamPermit>,
     options: Options,
     cancel: CancellationToken,
 ) -> io::Result<(Stream, BoxedDriver)> {
@@ -320,17 +320,17 @@ pub fn prepare_dial_detour(
 ///
 /// # Errors
 /// Returns an error if generating the conversation ID or spawning the client driver fails.
-#[cfg(feature = "tun-tcp")]
+#[cfg(feature = "udp-relay")]
 #[allow(
     clippy::too_many_arguments,
     reason = "Public detour dial entrypoint accepts explicit TUN UDP halves, admission authority, and driver owner"
 )]
 pub fn dial_detour(
-    reader: crate::tun_udp_outbound::TunUdpReader,
-    writer: crate::tun_udp_outbound::TunUdpWriter,
+    reader: crate::udp_hooks::UdpReader,
+    writer: crate::udp_hooks::UdpWriter,
     authority: crate::NetworkAuthority,
     lease: crate::PathLease,
-    stream: Option<crate::connection_budget::StreamPermit>,
+    stream: Option<weneed_platform_net::connection_budget::StreamPermit>,
     options: Options,
     cancel: CancellationToken,
     owner: &super::client::ClientDriverHandle,
