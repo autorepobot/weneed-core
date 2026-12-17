@@ -1472,6 +1472,7 @@ fn synthetic_multi_nic_routing_snapshot() -> weneed_network_source::host_routes:
 {
     use weneed_network_source::HostInterfaceKind as K;
     weneed_network_source::host_routes::HostRoutingSnapshot {
+        routes_define_on_link: [false; 2],
         interfaces: vec![
             test_iface((2, 2), "eth0", "Ethernet WAN", false, K::Ethernet, 10, &[("10.0.0.2", 24), ("2001:db8:10::2", 64), ("fe80::10", 64)]),
             test_iface((3, 7), "eth1", "Ethernet LAN", false, K::Ethernet, 50, &[("192.168.50.10", 24), ("2001:db8:50::10", 64), ("fe80::50", 64)]),
@@ -1613,6 +1614,7 @@ fn ipv6_link_local_zone_auto_populates_from_unique_selection_or_explicit_iface()
     let ll_unzoned = SocketAddrV6::new("fe80::42".parse::<Ipv6Addr>().unwrap(), 443, 0, 0);
 
     let single_snapshot = HostRoutingSnapshot {
+        routes_define_on_link: [false; 2],
         interfaces: vec![full_snapshot.interfaces[1].clone()],
         routes: Vec::new(),
     };
@@ -1962,6 +1964,7 @@ fn ipv6_link_local_udp_bind_resolves_source_scope_id() {
     assert_eq!(resolved_wifi.source_scope_id, Some(12));
 
     let single_snapshot = HostRoutingSnapshot {
+        routes_define_on_link: [false; 2],
         interfaces: vec![full_snapshot.interfaces[1].clone()],
         routes: Vec::new(),
     };

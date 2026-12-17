@@ -940,6 +940,7 @@ fn synthetic_wg_routing_snapshot() -> weneed_network_source::host_routes::HostRo
             .collect(),
     };
     HostRoutingSnapshot {
+        routes_define_on_link: [false; 2],
         interfaces: vec![
             mk_iface(2, 2, "eth0", "Ethernet WAN", HostInterfaceKind::Ethernet, 10, &[("10.0.0.2", 24), ("fe80::10", 64)]),
             mk_iface(3, 3, "eth1", "Ethernet LAN", HostInterfaceKind::Ethernet, 40, &[("192.168.50.2", 24)]),

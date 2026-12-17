@@ -49,6 +49,22 @@ pub struct HostRouteEntry {
 pub struct HostRoutingSnapshot {
     pub interfaces: Vec<HostInterfaceRouteInfo>,
     pub routes: Vec<HostRouteEntry>,
+    /// Use the route table for on-link prefixes, in IPv4 then IPv6 order.
+    pub routes_define_on_link: [bool; 2],
+}
+
+impl HostRoutingSnapshot {
+    fn inferred_on_link_prefixes<'a>(
+        &self,
+        iface: &'a HostInterfaceRouteInfo,
+        want_v6: bool,
+    ) -> &'a [HostPrefixAddress] {
+        if self.routes_define_on_link[usize::from(want_v6)] {
+            &[]
+        } else {
+            &iface.addresses
+        }
+    }
 }
 
 /// How a route selection matched an egress interface.
@@ -471,7 +487,7 @@ fn best_specific_match_for_ip<'a>(
         } else {
             iface.ipv4_metric
         };
-        for addr in &iface.addresses {
+        for addr in snapshot.inferred_on_link_prefixes(iface, want_v6) {
             let norm = normalize_ip_addr(addr.addr);
             if norm.is_ipv6() != want_v6
                 || addr.prefix_len == 0
@@ -576,8 +592,8 @@ fn best_default_match_for_family<'a>(
 
 /// Runs pure, deterministic fine-grained host route selection against `snapshot`:
 /// 1. Exempts loopback/multicast/unspecified and the host's own active non-TUN interface IPs.
-/// 2. Matches on-link direct subnet prefixes and non-default static OS routes by Longest Prefix Match,
-///    skipping TUN, loopback, down, and excluded interfaces.
+/// 2. Matches on-link prefixes and non-default OS routes by longest prefix.
+///    Skips TUN, loopback, down, and excluded interfaces.
 /// 3. Falls back to the lowest-metric default route on an eligible interface.
 #[must_use]
 pub fn select_host_route_for_ip(
@@ -647,7 +663,7 @@ fn best_specific_for_iface(
         cand.0 > cur.0
             || (cand.0 == cur.0 && (cand.1 && !cur.1 || (cand.1 == cur.1 && cand.2 < cur.2)))
     };
-    for addr in &iface.addresses {
+    for addr in snapshot.inferred_on_link_prefixes(iface, want_v6) {
         let norm = normalize_ip_addr(addr.addr);
         if norm.is_ipv6() != want_v6
             || addr.prefix_len == 0
@@ -1746,7 +1762,9 @@ mod windows_routes {
                 });
             }
         }
-        Ok(HostRoutingSnapshot { interfaces, routes })
+        Ok(HostRoutingSnapshot {
+            interfaces, routes, ..HostRoutingSnapshot::default()
+        })
     }
 }
 
@@ -1859,16 +1877,14 @@ mod linux_routes {
             }
         }
 
+        let v4 = read_proc_net_file("/proc/thread-self/net/route", "/proc/net/route");
+        let v6 = read_proc_net_file("/proc/thread-self/net/ipv6_route", "/proc/net/ipv6_route");
         let mut routes = Vec::new();
-        if let Some(v4_text) =
-            read_proc_net_file("/proc/thread-self/net/route", "/proc/net/route")
-        {
-            routes.extend(parse_proc_net_route_v4(&v4_text));
+        if let Some(text) = &v4 {
+            routes.extend(parse_proc_net_route_v4(text));
         }
-        if let Some(v6_text) =
-            read_proc_net_file("/proc/thread-self/net/ipv6_route", "/proc/net/ipv6_route")
-        {
-            routes.extend(parse_proc_net_route_v6(&v6_text));
+        if let Some(text) = &v6 {
+            routes.extend(parse_proc_net_route_v6(text));
         }
 
         for route in &mut routes {
@@ -1883,7 +1899,13 @@ mod linux_routes {
 
         let mut interfaces: Vec<HostInterfaceRouteInfo> = by_name.into_values().collect();
         interfaces.sort_by(|a, b| a.index.cmp(&b.index).then_with(|| a.name.cmp(&b.name)));
-        Ok(HostRoutingSnapshot { interfaces, routes })
+        Ok(HostRoutingSnapshot {
+            interfaces,
+            routes,
+            // A readable empty table still disproves a route inferred from an address.
+            routes_define_on_link: [v4.is_some(), v6.is_some()]
+                .map(|read| cfg!(target_os = "linux") && read),
+        })
     }
 }
 
@@ -2026,7 +2048,9 @@ mod bsd_routes {
         let mut routes = fetch_bsd_rt_dump()
             .map_or_default(|buf| parse_bsd_rt_dump(&buf, BsdRouteLayout::darwin()));
         attach_interface_names(&interfaces, &mut routes);
-        Ok(HostRoutingSnapshot { interfaces, routes })
+        Ok(HostRoutingSnapshot {
+            interfaces, routes, ..HostRoutingSnapshot::default()
+        })
     }
 
     #[cfg(target_os = "freebsd")]
@@ -2072,7 +2096,9 @@ mod bsd_routes {
             )
         });
         attach_interface_names(&interfaces, &mut routes);
-        Ok(HostRoutingSnapshot { interfaces, routes })
+        Ok(HostRoutingSnapshot {
+            interfaces, routes, ..HostRoutingSnapshot::default()
+        })
     }
 }
 
@@ -2111,6 +2137,7 @@ mod tests {
     #[test]
     fn on_link_direct_subnet_prefers_non_default_nic() {
         let snapshot = HostRoutingSnapshot {
+            routes_define_on_link: [false; 2],
             interfaces: vec![
                 mk_iface(
                     2,
@@ -2158,6 +2185,39 @@ mod tests {
                 metric: 50,
             }
         );
+
+        // Only fall back to interface prefixes for the family whose table was unreadable.
+        let mut linux = snapshot.clone();
+        linux.interfaces[0].addresses.push(HostPrefixAddress {
+            addr: "2001:db8:1::2".parse().unwrap(),
+            prefix_len: 64,
+        });
+        linux.interfaces[1].addresses.push(HostPrefixAddress {
+            addr: "2001:db8:2::2".parse().unwrap(),
+            prefix_len: 64,
+        });
+        let policy = RouteSelectionPolicy::default();
+        for available in [[false, false], [true, false], [false, true], [true, true]] {
+            linux.routes_define_on_link = available;
+            for (family, (addr, default)) in [
+                ("10.50.0.99", "0.0.0.0"),
+                ("2001:db8:2::99", "::"),
+            ].into_iter().enumerate() {
+                let target = Some(addr.parse().unwrap());
+                let is_v6 = family == 1;
+                let expected = if available[family] { "eth0" } else { "eth1" };
+                let mut fixture = linux.clone();
+                fixture.routes[0].destination = default.parse().unwrap();
+                assert!(matches!(
+                    select_host_route_for_ip(&fixture, target, is_v6, &policy),
+                    RouteSelectionOutcome::Selected { interface_name, .. } if interface_name == expected
+                ));
+                assert_eq!(
+                    rank_interfaces_for_target(&fixture, target, is_v6, &policy)[0].interface_name,
+                    expected
+                );
+            }
+        }
 
         // Public target falls back to default route eth0.
         let pub_res = select_host_route_for_ip(
@@ -2212,6 +2272,7 @@ mod tests {
     #[test]
     fn static_route_lpm_beats_shorter_prefix_and_default_while_skipping_tun_and_excluded() {
         let snapshot = HostRoutingSnapshot {
+            routes_define_on_link: [false; 2],
             interfaces: vec![
                 mk_iface(2, "eth0", HostInterfaceKind::Ethernet, false, 10, vec![(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 24)]),
                 mk_iface(3, "eth1", HostInterfaceKind::Ethernet, false, 20, vec![(IpAddr::V4(Ipv4Addr::new(192, 168, 2, 10)), 24)]),
@@ -2291,6 +2352,7 @@ mod tests {
     fn ipv6_link_local_zone_auto_binds_and_rejects_wrong_or_excluded_explicit_zones() {
         let ll_unscoped = SocketAddrV6::new("fe80::1234".parse().unwrap(), 443, 0, 0);
         let single_snapshot = HostRoutingSnapshot {
+            routes_define_on_link: [false; 2],
             interfaces: vec![
                 mk_iface(7, "eth0", HostInterfaceKind::Ethernet, false, 10, vec![(IpAddr::V6("fe80::1".parse().unwrap()), 64)]),
                 mk_iface(9, "tun0", HostInterfaceKind::Other, true, 1, vec![(IpAddr::V6("fe80::9".parse().unwrap()), 64)]),
@@ -2306,6 +2368,7 @@ mod tests {
         assert_eq!((resolved.scope_id(), ifname.as_str()), (7, "eth0"));
 
         let mut multi_snapshot = HostRoutingSnapshot {
+            routes_define_on_link: [false; 2],
             interfaces: vec![
                 mk_iface(7, "eth0", HostInterfaceKind::Ethernet, false, 10, vec![(IpAddr::V6("fe80::1".parse().unwrap()), 64)]),
                 mk_iface(12, "wlan0", HostInterfaceKind::Wifi, false, 20, vec![(IpAddr::V6("fe80::2".parse().unwrap()), 64)]),
