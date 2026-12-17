@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use crate::handler::OutboundDialOptions;
@@ -54,7 +54,7 @@ pub(super) fn validate_tun_group(tuns: &[NativeTunPlan]) -> Result<(), ConfigErr
         return Ok(());
     }
     let mut seen_fds = HashSet::new();
-    let mut seen_ifaces = HashSet::new();
+    let mut seen_ifaces = HashMap::new();
     let mut seen_ips: HashSet<(Option<&str>, IpAddr)> = HashSet::new();
     let mut http_proxy_count = 0usize;
     let mut auto_redirect_netns = HashSet::new();
@@ -69,8 +69,11 @@ pub(super) fn validate_tun_group(tuns: &[NativeTunPlan]) -> Result<(), ConfigErr
                 "multiple TUN inbounds cannot share the same fileDescriptor",
             ));
         }
+        let template = tun.linux_tun_name_template() == Some(true);
         if let Some(iface) = tun.interface_name()
-            && !seen_ifaces.insert((ns, iface))
+            && seen_ifaces
+                .insert((ns, iface), template)
+                .is_some_and(|first| !(first && template))
         {
             return Err(invalid(
                 "$.inbound",

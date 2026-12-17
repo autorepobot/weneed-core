@@ -6,7 +6,7 @@
 //! Safe Linux system-TUN lifecycle runtime (`IFF_TUN | IFF_NO_PI`, dual-stack IPv4/IPv6,
 //! `weneed`/`smoltcp` stacks, policy routing, live `ruleSets` sync, `filter`, `autoRedirect`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -245,13 +245,14 @@ where
     let has_dns = config.dns().is_some();
 
     let mut seen_fds = BTreeSet::new();
-    let mut seen_ifnames = BTreeSet::new();
+    let mut seen_ifnames = BTreeMap::new();
     let mut seen_auto_tables = BTreeSet::new();
     let mut seen_auto_rules = BTreeSet::new();
     let mut devices = Vec::with_capacity(tuns.len());
 
     for (dev_idx, tun) in tuns.iter().enumerate() {
-        validate_linux_tun_capabilities(tun).map_err(SystemTunPrepareError::Platform)?;
+        let template =
+            validate_linux_tun_capabilities(tun).map_err(SystemTunPrepareError::Platform)?;
         if let Some(fd) = tun.file_descriptor()
             && !seen_fds.insert(fd)
         {
@@ -261,7 +262,9 @@ where
         }
         let ns_key = tun.netns().map(str::to_owned);
         if let Some(ifname) = tun.interface_name()
-            && !seen_ifnames.insert((ns_key.clone(), ifname.to_owned()))
+            && seen_ifnames
+                .insert((ns_key.clone(), ifname.to_owned()), template)
+                .is_some_and(|first| !(first && template))
         {
             return Err(SystemTunPrepareError::Platform(
                 "Linux TUN interfaceName must be unique within the same network namespace",
@@ -416,7 +419,7 @@ where
     })
 }
 
-fn validate_linux_tun_capabilities(tun: &NativeTunPlan) -> Result<(), &'static str> {
+fn validate_linux_tun_capabilities(tun: &NativeTunPlan) -> Result<bool, &'static str> {
     if tun.ipv4_addresses().len() + tun.ipv6_addresses().len() > 8 {
         return Err("Linux TUN accepts at most 8 address prefixes per TUN inbound");
     }
@@ -447,28 +450,8 @@ fn validate_linux_tun_capabilities(tun: &NativeTunPlan) -> Result<(), &'static s
     if tun.auto_redirect().enabled && !tun.route().auto_route() {
         return Err("Linux TUN autoRedirect requires route.autoRoute true");
     }
-    let creates_device = !tun.external_device() && tun.file_descriptor().is_none();
-    if tun
-        .interface_name()
-        .is_some_and(|name| !valid_linux_tun_name(name, creates_device))
-    {
-        return Err("invalid Linux TUN interfaceName");
-    }
-    Ok(())
-}
-
-fn valid_linux_tun_name(name: &str, creates_device: bool) -> bool {
-    // Linux dev_valid_name() uses byte-level whitespace rules.
-    const INVALID: &[u8] = b"\0/: \t\n\x0b\x0c\r\xa0";
-
-    !name.is_empty()
-        && name.len() <= 15
-        && !matches!(name, "." | "..")
-        && !name.as_bytes().iter().any(|b| INVALID.contains(b))
-        && (!creates_device
-            || name.split_once('%').is_none_or(|(_, suffix)| {
-                suffix.starts_with('d') && !suffix.contains('%')
-            }))
+    tun.linux_tun_name_template()
+        .ok_or("invalid Linux TUN interfaceName")
 }
 
 mod lifecycle;
@@ -482,46 +465,6 @@ mod tests {
     use weneed_config_adapter::{
         NativeTunAutoRedirectPlan, TunHostPlatform, parse_native_config_json_for_platform,
     };
-
-    #[test]
-    fn linux_tun_interface_name_follows_kernel_byte_rules() {
-        for name in [
-            "",
-            ".",
-            "..",
-            "a\0b",
-            "office tunnel",
-            "tun/0",
-            "tun:0",
-            "tun\t0",
-            "tun\n0",
-            "tun\x0b0",
-            "tun\x0c0",
-            "tun\r0",
-            "tun你",
-            "1234567890123456",
-        ] {
-            assert!(!valid_linux_tun_name(name, true), "{name:?}");
-        }
-        for name in [
-            "office-tunnel",
-            "office_tunnel",
-            "tuné",
-            "tun%d",
-            "tun%dtail",
-            "123456789012345",
-        ] {
-            assert!(valid_linux_tun_name(name, true), "{name:?}");
-        }
-    }
-
-    #[test]
-    fn linux_tun_name_templates_are_checked_only_when_creating_devices() {
-        for name in ["tun%", "tun%s", "tun%02d", "tun%%", "tun%d%d"] {
-            assert!(!valid_linux_tun_name(name, true), "{name:?}");
-            assert!(valid_linux_tun_name(name, false), "{name:?}");
-        }
-    }
 
     #[test]
     fn linux_tun_dualstack_stacks_filter_auto_redirect_and_rule_sets_matrix() {
@@ -664,7 +607,7 @@ mod tests {
                     "tag": "t-multi-1",
                     "protocol": "tun",
                     "settings": {
-                        "interfaceName": "wntest1",
+                        "interfaceName": "wntest%d",
                         "address": [
                             "172.19.0.1/30",
                             "172.19.0.5/30",
@@ -700,7 +643,7 @@ mod tests {
                     "tag": "t-multi-2",
                     "protocol": "tun",
                     "settings": {
-                        "interfaceName": "wntest2",
+                        "interfaceName": "wntest%d",
                         "address": ["172.19.1.1/30"],
                         "mtu": 1400,
                         "stack": "smoltcp",
@@ -716,6 +659,17 @@ mod tests {
             "outbound": [{"tag": "d", "protocol": "direct"}],
             "route": {"final": "d"}
         });
+        for name in ["wntest0", "wntest%02d", "wn pair%d", "abcdefghijklmn%d"] {
+            let mut bad = cfg.clone();
+            for i in 0..2 {
+                bad["inbound"][i]["settings"]["interfaceName"] = name.into();
+            }
+            assert!(
+                parse_native_config_json_for_platform(&bad.to_string(), None, TunHostPlatform::Linux)
+                    .is_err(),
+                "{name:?}"
+            );
+        }
         let plan = parse_native_config_json_for_platform(
             &cfg.to_string(),
             None,

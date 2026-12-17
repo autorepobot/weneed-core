@@ -512,6 +512,25 @@ impl NativeTunPlan {
         self.interface_name.as_deref()
     }
 
+    /// Returns whether this plan requests a Linux name template, or `None` if invalid.
+    #[must_use]
+    pub fn linux_tun_name_template(&self) -> Option<bool> {
+        // Linux dev_valid_name() uses byte-level whitespace rules.
+        const INVALID: &[u8] = b"\0/: \t\n\x0b\x0c\r\xa0";
+        let Some(name) = self.interface_name() else {
+            return Some(false);
+        };
+        let template = name
+            .split_once('%')
+            .filter(|_| !self.external_device() && self.file_descriptor().is_none());
+        (!name.is_empty()
+            && name.len() <= 15
+            && !matches!(name, "." | "..")
+            && !name.as_bytes().iter().any(|b| INVALID.contains(b))
+            && template.is_none_or(|(_, tail)| tail.starts_with('d') && !tail.contains('%')))
+        .then_some(template.is_some() && self.host_platform() == TunHostPlatform::Linux)
+    }
+
     #[must_use]
     pub const fn external_device(&self) -> bool {
         self.flags.has(TunPlanFlags::EXTERNAL_DEVICE)
@@ -1502,6 +1521,59 @@ mod tests {
 
     use super::*;
     use crate::parse_native_config_json_for_platform;
+
+    #[test]
+    fn linux_tun_name_templates_follow_kernel_byte_rules() {
+        let raw = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{"tag": "tun", "protocol": "tun", "settings": {
+                "address": ["172.19.0.1/30"],
+                "dns": {"mode": "disabled"},
+                "route": {"autoRoute": false}
+            }}],
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {"final": "direct"}
+        });
+        let plan =
+            parse_native_config_json_for_platform(&raw.to_string(), None, TunHostPlatform::Linux)
+                .expect("valid Linux TUN config");
+        let mut tun = plan.tun().expect("tun plan").clone();
+        assert_eq!(tun.linux_tun_name_template(), Some(false));
+        for name in [
+            "", ".", "..", "a\0b", "office tunnel", "tun/0", "tun:0", "tun\t0",
+            "tun\n0", "tun\x0b0", "tun\x0c0", "tun\r0", "tun你", "1234567890123456",
+        ] {
+            tun.interface_name = Some(name.to_owned());
+            assert_eq!(tun.linux_tun_name_template(), None, "{name:?}");
+        }
+        for name in [
+            "office-tunnel", "office_tunnel", "tuné", "123456789012345", "tun%d", "tun%dtail",
+        ] {
+            tun.interface_name = Some(name.to_owned());
+            assert_eq!(
+                tun.linux_tun_name_template(),
+                Some(name.contains('%')),
+                "{name:?}"
+            );
+        }
+        for name in ["tun%", "tun%s", "tun%02d", "tun%%", "tun%d%d", "tun%d"] {
+            tun.interface_name = Some(name.to_owned());
+            tun.flags.set(TunPlanFlags::EXTERNAL_DEVICE, false);
+            assert_eq!(
+                tun.linux_tun_name_template(),
+                (name == "tun%d").then_some(true),
+                "{name:?}"
+            );
+            tun.flags.set(TunPlanFlags::EXTERNAL_DEVICE, true);
+            assert_eq!(tun.linux_tun_name_template(), Some(false), "{name:?}");
+        }
+        tun.flags.set(TunPlanFlags::EXTERNAL_DEVICE, false);
+        tun.file_descriptor = Some(3);
+        assert_eq!(tun.linux_tun_name_template(), Some(false));
+        tun.file_descriptor = None;
+        tun.host_platform = TunHostPlatform::FreeBsd;
+        assert_eq!(tun.linux_tun_name_template(), Some(false));
+    }
 
     #[test]
     fn tun_allows_zero_udp_timeout_zero_max_sessions_multi_cidr_and_match_domains() {
