@@ -121,9 +121,12 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                 }
                 let tun = dev.tun;
                 let tun_netns = dev.tun_netns;
-                let (precheck_v4_iface, precheck_v6_iface) = if tun.route().auto_detect_interface() {
-                    let want_v4 = !tun.ipv4_addresses().is_empty() || tun.external_device();
-                    let want_v6 = !tun.ipv6_addresses().is_empty() || tun.external_device();
+                let detect_defaults = |has_v4: bool, has_v6: bool| -> io::Result<_> {
+                    if !tun.route().auto_detect_interface() {
+                        return Ok((None, None));
+                    }
+                    let want_v4 = has_v4 || tun.external_device();
+                    let want_v6 = has_v6 || tun.external_device();
                     let v4_default = if want_v4 {
                         in_tun_netns(tun_netns.as_deref(), detect_default_ipv4_interface)?
                     } else {
@@ -134,19 +137,13 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                     } else {
                         None
                     };
-                    if !tun.ipv4_addresses().is_empty()
-                        && tun.ipv6_addresses().is_empty()
-                        && v4_default.is_none()
-                    {
+                    if has_v4 && !has_v6 && v4_default.is_none() {
                         return Err(io::Error::new(
                             io::ErrorKind::NotFound,
                             "autoDetectInterface is enabled but no Linux default IPv4 route exists",
                         ));
                     }
-                    if !tun.ipv6_addresses().is_empty()
-                        && tun.ipv4_addresses().is_empty()
-                        && v6_default.is_none()
-                    {
+                    if has_v6 && !has_v4 && v6_default.is_none() {
                         return Err(io::Error::new(
                             io::ErrorKind::NotFound,
                             "autoDetectInterface is enabled but no Linux default IPv6 route exists",
@@ -158,12 +155,18 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                             "autoDetectInterface is enabled but no Linux default route exists",
                         ));
                     }
-                    (
+                    Ok((
                         v4_default.map(|d| d.interface.name),
                         v6_default.map(|d| d.interface.name),
-                    )
+                    ))
+                };
+                let prechecked = if tun.file_descriptor().is_some() {
+                    None
                 } else {
-                    (None, None)
+                    Some(detect_defaults(
+                        !tun.ipv4_addresses().is_empty(),
+                        !tun.ipv6_addresses().is_empty(),
+                    )?)
                 };
 
                 let (fd, actual_ifname, actual_v4, actual_v6, actual_mtu, is_self_built) =
@@ -175,7 +178,6 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                             )
                         })?;
                         let dup_fd = dup_fd_cloexec(raw_fd, 3)?;
-                        set_fd_nonblocking(dup_fd.as_raw_fd(), true)?;
                         let fd_info = inspect_tun_fd(dup_fd.as_fd())?;
                         if (fd_info.flags & IFF_TUN) == 0 || (fd_info.flags & IFF_NO_PI) == 0 {
                             return Err(io::Error::new(
@@ -188,7 +190,7 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                             tun.interface_name(),
                             &fd_info.name,
                         )?;
-                        let (v4, v6, mtu) = inspect_existing_tun_interface(
+                        let (v4, v6, mtu, _) = inspect_existing_tun_interface(
                             tun_netns.as_deref(),
                             &fd_info.name,
                             &tun,
@@ -202,7 +204,7 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                                 "externalDevice requires interfaceName on Linux",
                             )
                         })?;
-                        let (v4, v6, mtu) = inspect_existing_tun_interface(
+                        let (v4, v6, mtu, index) = inspect_existing_tun_interface(
                             tun_netns.as_deref(),
                             ifname,
                             &tun,
@@ -211,10 +213,28 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                         let attached_fd = {
                             let ifname_owned = ifname.to_owned();
                             in_tun_netns(tun_netns.as_deref(), move || {
-                                open_tun_device(Some(ifname_owned.as_str()), false)
+                                use weneed_network_source::linux::if_name_to_index;
+                                let check_index = || {
+                                    if if_name_to_index(&ifname_owned)? != index {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::NotFound,
+                                            "external Linux TUN interface changed during attach",
+                                        ));
+                                    }
+                                    Ok(())
+                                };
+                                check_index()?;
+                                let (fd, _) = match open_tun_device(Some(&ifname_owned), false) {
+                                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                                        check_index()?;
+                                        open_tun_device(Some(&ifname_owned), true)?
+                                    }
+                                    result => result?,
+                                };
+                                check_index()?;
+                                Ok(fd)
                             })?
-                        }
-                        .0;
+                        };
                         (attached_fd, ifname.to_owned(), v4, v6, mtu, false)
                     } else {
                         let requested = tun.interface_name().map(str::to_owned);
@@ -227,6 +247,11 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                         (fd, assigned_name, v4, v6, mtu, true)
                     };
 
+                // An inherited FD can supply both address families through kernel readback.
+                let (precheck_v4_iface, precheck_v6_iface) = match prechecked {
+                    Some(routes) => routes,
+                    None => detect_defaults(!actual_v4.is_empty(), !actual_v6.is_empty())?,
+                };
                 if precheck_v4_iface.as_deref() == Some(actual_ifname.as_str())
                     || precheck_v6_iface.as_deref() == Some(actual_ifname.as_str())
                 {
@@ -236,6 +261,9 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                     ));
                 }
 
+                if tun.file_descriptor().is_some() {
+                    set_fd_nonblocking(fd.as_raw_fd(), true)?;
+                }
                 let hold_raw = dup_fd_cloexec(fd.as_raw_fd(), 3)?;
                 owner.hold_files.push(File::from(hold_raw));
                 let tun_file = File::from(fd);

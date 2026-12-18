@@ -402,7 +402,7 @@ pub(super) fn apply_linux_auto_redirect(
 }
 
 #[cfg(not(target_os = "android"))]
-pub(super) type ExistingTunInterfaceInfo = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>, u16);
+pub(super) type ExistingTunInterfaceInfo = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>, u16, u32);
 
 #[cfg(not(target_os = "android"))]
 #[allow(
@@ -538,7 +538,7 @@ pub(super) fn inspect_existing_tun_interface(
         ));
     }
 
-    Ok((v4, v6, actual_mtu))
+    Ok((v4, v6, actual_mtu, iface.index))
 }
 
 #[cfg(not(target_os = "android"))]

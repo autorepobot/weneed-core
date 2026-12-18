@@ -1774,6 +1774,10 @@ fn execute_core_reload(
     Ok(true)
 }
 
+#[cfg(all(test, target_os = "linux", feature = "tun-tcp"))]
+#[path = "weneed_core/linux_tun_attach_tests.rs"]
+mod linux_tun_attach_tests;
+
 #[cfg(test)]
 #[path = "weneed_core/reload_command_tests.rs"]
 mod reload_command_tests;
