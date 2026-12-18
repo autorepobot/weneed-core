@@ -46,7 +46,7 @@ Safety · Portability · Reliability
 
 This repository is available on Fedora Copr, supporting Fedora Linux, Red Hat Enterprise Linux, Rocky Linux, and AlmaLinux.
 
-本仓库已经接入 Fedora Copr 仓库，支持 Fedora Linux、Red Hat Enterprise Linux、Rocky Linux、Almalinux。
+本仓库已经接入 Fedora Copr 仓库，支持 Fedora Linux、Red Hat Enterprise Linux、Rocky Linux、AlmaLinux。
 
 https://copr.fedorainfracloud.org/coprs/repobot/weneed-core/
 
