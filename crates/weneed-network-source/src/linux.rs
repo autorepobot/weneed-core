@@ -996,6 +996,41 @@ pub fn get_if_index_via_ioctl(ifname: &str) -> io::Result<u32> {
     u32::try_from(idx).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative ifindex"))
 }
 
+#[cfg(target_os = "linux")]
+#[path = "linux_addresses.rs"]
+mod addresses;
+
+/// Reads a single Linux interface by kernel index, independently of address labels.
+///
+/// # Errors
+/// Returns an error if the interface disappears or its address dump fails.
+#[cfg(target_os = "linux")]
+pub fn query_linux_interface(name: &str) -> io::Result<LinuxInterfaceInfo> {
+    let lookup = || {
+        if_name_to_index(name).map_err(|e| match e.raw_os_error() {
+            Some(libc::ENODEV | libc::ENXIO) => io::Error::new(io::ErrorKind::NotFound, e),
+            _ => e,
+        })
+    };
+    let index = lookup()?;
+    let flags = u32::from(get_if_flags(name)?.cast_unsigned());
+    let mtu = get_if_mtu_with_sock(dummy_ioctl_socket()?.as_raw_fd(), name).ok();
+    let addresses = addresses::for_link(index)?;
+    if lookup()? != index {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "network interface replaced",
+        ));
+    }
+    Ok(LinuxInterfaceInfo {
+        index,
+        name: name.to_owned(),
+        flags,
+        mtu,
+        addresses,
+    })
+}
+
 /// Enumerates Linux network interfaces and their addresses via `getifaddrs` (returns empty on Android).
 ///
 /// # Errors

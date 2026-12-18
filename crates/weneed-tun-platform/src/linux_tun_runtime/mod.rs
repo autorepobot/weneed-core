@@ -24,7 +24,7 @@ use weneed_config_adapter::{
 #[cfg(not(target_os = "android"))]
 use weneed_network_source::linux::{
     IFF_NO_PI, IFF_TUN, detect_default_ipv4_interface, detect_default_ipv6_interface,
-    dup_fd_cloexec, inspect_tun_fd, open_tun_device, query_linux_interfaces, set_fd_nonblocking,
+    dup_fd_cloexec, inspect_tun_fd, open_tun_device, query_linux_interface, set_fd_nonblocking,
     set_if_mtu,
 };
 use weneed_reality_server_flight::CancellationToken;

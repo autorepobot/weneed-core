@@ -155,6 +155,36 @@ fn external_tun_attaches_with_either_queue_mode() -> TestResult {
     })
 }
 
+#[test]
+#[ignore = "requires Linux TUN and unprivileged user/network namespaces; see module prerequisites"]
+fn external_tun_recognizes_labelled_ipv4_address() -> TestResult {
+    in_new_netns(|| {
+        let name = "wnlab0";
+        let fd = create_tun(name, &[], false)?;
+        set_tun_persist(fd.as_fd(), true)?;
+        drop(fd);
+        ip(&["-4", "addr", "add", V4, "dev", name, "label", "wnlab0:lab"])?;
+        let settings =
+            |addr: &str| json!({"interfaceName": name, "externalDevice": true, "address": [addr]});
+        check_start(settings(V4), false, None)?;
+        check_start(
+            json!({"interfaceName": name, "externalDevice": true}),
+            false,
+            None,
+        )?;
+        for wrong in ["198.51.100.2/30", "198.51.100.1/31"] {
+            check_start(
+                settings(wrong),
+                false,
+                Some(CoreStartFailure::LinuxTun {
+                    kind: io::ErrorKind::AddrNotAvailable,
+                }),
+            )?;
+        }
+        Ok(())
+    })
+}
+
 fn check_single_family(addr: &str, wan_addr: &str, family: &str, gateway: &str) -> TestResult {
     let _wan = create_tun("wnwan0", &[wan_addr], false)?;
     let fd = create_tun("wnfd0", &[addr], false)?;

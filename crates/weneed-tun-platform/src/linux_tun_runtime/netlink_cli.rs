@@ -6,7 +6,7 @@ use super::NativeTunPlan;
 use super::{
     Arc, Command, FakeIpRanges, IpAddr, Ipv4Addr, Ipv6Addr, LinuxNetnsHandle, NativeTunFilterPlan,
     NativeTunFilterRange, RollbackCommand, Stdio, Write, check_fake_ip_v4_overlap,
-    check_fake_ip_v6_overlap, io, query_linux_interfaces,
+    check_fake_ip_v6_overlap, io, query_linux_interface,
 };
 
 #[cfg(not(target_os = "android"))]
@@ -415,16 +415,8 @@ pub(super) fn inspect_existing_tun_interface(
     tun: &NativeTunPlan,
     fake_ip_ranges: &FakeIpRanges,
 ) -> io::Result<ExistingTunInterfaceInfo> {
-    let ifaces = in_tun_netns(netns, query_linux_interfaces)?;
-    let iface = ifaces
-        .into_iter()
-        .find(|entry| entry.name == ifname)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Linux TUN interface {ifname} does not exist"),
-            )
-        })?;
+    let name = ifname.to_owned();
+    let iface = in_tun_netns(netns, move || query_linux_interface(&name))?;
     if !iface.is_up() {
         return Err(io::Error::new(
             io::ErrorKind::NotConnected,

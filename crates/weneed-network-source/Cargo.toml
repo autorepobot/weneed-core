@@ -12,6 +12,13 @@ rust-version.workspace = true
 [features]
 test-support = []
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+netlink-packet-core = { version = "0.9", default-features = false }
+netlink-packet-route = { version = "0.34", default-features = false }
+netlink-sys = { version = "0.9", default-features = false }
+socket2 = "0.6"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [
   "Win32_Foundation",
