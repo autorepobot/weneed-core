@@ -49,3 +49,31 @@ This repository is available on Fedora Copr, supporting Fedora Linux, Red Hat En
 本仓库已经接入 Fedora Copr 仓库，支持 Fedora Linux、Red Hat Enterprise Linux、Rocky Linux、Almalinux。
 
 https://copr.fedorainfracloud.org/coprs/repobot/weneed-core/
+
+---
+
+## Platform Support / 平台支持
+
+Official support for new platforms in this repository requires the following:\
+新平台纳入本仓库官方支持范围须满足以下要求：
+
+```text
+1. Testing via GitHub Actions, QEMU, or official system emulators.
+   支持通过 GitHub Actions、QEMU 或官方系统模拟器进行测试。
+
+2. Publicly available and independently reproducible test environments.
+   SDK availability alone is insufficient.
+   测试环境须公开可获取，且能够独立复现。
+   仅提供 SDK 不满足要求。
+
+3. Test environments must be globally accessible without regional restrictions.
+   测试环境须面向全球开放，不得存在国家或地区访问限制。
+
+4. Testing on the target system or its official testing environment.
+   Substitute systems and compatibility layers are not accepted.
+   测试须基于目标系统本身或其官方测试环境，
+   不接受替代系统或兼容层。
+
+5. At least two long-term maintainers per operating system.
+   每个操作系统至少应有两名长期维护人员。
+```
