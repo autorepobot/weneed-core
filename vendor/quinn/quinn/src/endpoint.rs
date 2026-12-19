@@ -19,14 +19,14 @@ use std::{
 use crate::runtime::default_runtime;
 use crate::{
     Instant,
-    runtime::{AsyncUdpSocket, Runtime},
+    runtime::{AsyncTimer, AsyncUdpSocket, Runtime},
     udp_transmit,
 };
 use bytes::{Bytes, BytesMut};
 use pin_project_lite::pin_project;
 use proto::{
     self as proto, ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent,
-    EndpointEvent, ServerConfig,
+    ServerConfig,
 };
 use rustc_hash::FxHashMap;
 #[cfg(all(not(wasm_browser), any(feature = "aws-lc-rs", feature = "ring"),))]
@@ -36,7 +36,7 @@ use tracing::{Instrument, Span};
 use udp::{BATCH_SIZE, RecvMeta};
 
 use crate::{
-    ConnectionEvent, EndpointConfig, IO_LOOP_BOUND, RECV_TIME_BOUND, VarInt,
+    ConnectionEvent, DriverEndpointEvent, EndpointConfig, IO_LOOP_BOUND, RECV_TIME_BOUND, VarInt,
     connection::Connecting, incoming::Incoming, work_limiter::WorkLimiter,
 };
 
@@ -149,7 +149,10 @@ impl Endpoint {
             addr.is_ipv6(),
             runtime.clone(),
         );
-        let driver = EndpointDriver(rc.clone());
+        let driver = EndpointDriver {
+            inner: rc.clone(),
+            prev_socket_timer: None,
+        };
         runtime.spawn(Box::pin(
             async {
                 if let Err(e) = driver.await {
@@ -278,8 +281,10 @@ impl Endpoint {
     pub fn rebind_abstract(&self, socket: Arc<dyn AsyncUdpSocket>) -> io::Result<()> {
         let addr = socket.local_addr()?;
         let mut inner = self.inner.state.lock().unwrap();
-        inner.prev_socket = Some(mem::replace(&mut inner.socket, socket));
+        inner.candidate_socket = None;
+        inner.prev_socket = Some((mem::replace(&mut inner.socket, socket), None));
         inner.ipv6 = addr.is_ipv6();
+        self.inner.shared.candidate_settled.notify_waiters();
 
         // Update connection socket references
         for sender in inner.recv_state.connections.senders.values() {
@@ -292,6 +297,110 @@ impl Endpoint {
         }
 
         Ok(())
+    }
+
+    /// Stage a candidate UDP socket for independent RFC 9000 path pre-validation before
+    /// switching the active transmit path.
+    ///
+    /// Intended for single-connection client endpoints (`SessionPool` maintains one connection
+    /// per `Endpoint`). While pre-validation is in progress, non-probing application traffic
+    /// continues over the active socket; the candidate socket only transmits pure-probing
+    /// `PATH_CHALLENGE` / `PATH_RESPONSE` packets until return reachability is verified or
+    /// `3 * PTO` expires.
+    pub fn begin_rebind_abstract(&self, socket: Arc<dyn AsyncUdpSocket>) -> io::Result<u64> {
+        let _addr = socket.local_addr()?;
+        let mut inner = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.driver_lost
+            || inner.recv_state.connections.close.is_some()
+            || inner.recv_state.connections.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "endpoint has no active connections",
+            ));
+        }
+
+        let next_gen = inner.next_candidate_generation.wrapping_add(1).max(1);
+        inner.next_candidate_generation = next_gen;
+        let mut delivered = false;
+        for sender in inner.recv_state.connections.senders.values() {
+            if sender
+                .send(ConnectionEvent::BeginCandidateRebind {
+                    generation: next_gen,
+                    socket: socket.clone(),
+                })
+                .is_ok()
+            {
+                delivered = true;
+            }
+        }
+        if !delivered {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "endpoint connections already closed",
+            ));
+        }
+
+        inner.candidate_socket = Some((next_gen, socket));
+        if let Some(driver) = inner.driver.take() {
+            driver.wake();
+        }
+        Ok(next_gen)
+    }
+
+    /// Returns `true` when a staged candidate UDP socket is currently undergoing pre-validation.
+    #[must_use]
+    pub fn has_candidate_rebind_in_flight(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .candidate_socket
+            .is_some()
+    }
+
+    /// Wait until any in-flight candidate socket pre-validation commits or aborts.
+    pub async fn wait_candidate_rebind_settled(&self) {
+        loop {
+            {
+                let endpoint = &mut *self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if endpoint.candidate_socket.is_none() || endpoint.driver_lost {
+                    break;
+                }
+                self.inner.shared.candidate_settled.notified()
+            }
+            .await;
+        }
+    }
+
+    /// Release any superseded receive socket whose bounded drain deadline has elapsed.
+    pub fn reap_expired_prev_socket(&self) {
+        let expired = {
+            let mut inner = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = inner.runtime.now();
+            if inner
+                .prev_socket
+                .as_ref()
+                .is_some_and(|(_, keep_until)| keep_until.is_some_and(|deadline| now >= deadline))
+            {
+                inner.prev_socket.take()
+            } else {
+                None
+            }
+        };
+        drop(expired);
     }
 
     /// Replace the server configuration, affecting new incoming connections only
@@ -324,6 +433,8 @@ impl Endpoint {
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         let reason = Bytes::copy_from_slice(reason);
         let mut endpoint = self.inner.state.lock().unwrap();
+        endpoint.candidate_socket = None;
+        endpoint.prev_socket = None;
         endpoint.recv_state.connections.close = Some((error_code, reason.clone()));
         for sender in endpoint.recv_state.connections.senders.values() {
             // Ignoring errors from dropped connections
@@ -332,6 +443,7 @@ impl Endpoint {
                 reason: reason.clone(),
             });
         }
+        self.inner.shared.candidate_settled.notify_waiters();
         self.inner.shared.incoming.notify_waiters();
     }
 
@@ -386,32 +498,78 @@ pub struct EndpointStats {
 /// an I/O error occurs.
 #[must_use = "endpoint drivers must be spawned for I/O to occur"]
 #[derive(Debug)]
-pub(crate) struct EndpointDriver(pub(crate) EndpointRef);
+pub(crate) struct EndpointDriver {
+    pub(crate) inner: EndpointRef,
+    prev_socket_timer: Option<(Instant, Pin<Box<dyn AsyncTimer>>)>,
+}
 
 impl Future for EndpointDriver {
     type Output = Result<(), io::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        let mut endpoint = self.0.state.lock().unwrap();
+        let this = self.get_mut();
+        let mut expired_prev = None;
+        let mut endpoint = this
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if endpoint.driver.is_none() {
             endpoint.driver = Some(cx.waker().clone());
         }
 
         let now = endpoint.runtime.now();
         let mut keep_going = false;
-        keep_going |= endpoint.drive_recv(cx, now)?;
-        keep_going |= endpoint.handle_events(cx, &self.0.shared);
+        keep_going |= endpoint.drive_recv(cx, now, &this.inner.shared)?;
+        keep_going |= endpoint.handle_events(cx, &this.inner.shared);
 
-        if !endpoint.recv_state.incoming.is_empty() {
-            self.0.shared.incoming.notify_waiters();
+        if let Some(deadline) = endpoint
+            .prev_socket
+            .as_ref()
+            .and_then(|(_, keep_until)| *keep_until)
+        {
+            let now_after = endpoint.runtime.now();
+            if now_after >= deadline {
+                this.prev_socket_timer = None;
+                expired_prev = endpoint.prev_socket.take();
+            } else {
+                match &mut this.prev_socket_timer {
+                    Some((armed, timer)) if *armed != deadline => {
+                        timer.as_mut().reset(deadline);
+                        *armed = deadline;
+                    }
+                    Some(_) => {}
+                    None => {
+                        this.prev_socket_timer =
+                            Some((deadline, endpoint.runtime.new_timer(deadline)));
+                    }
+                }
+                let timer_fired = this
+                    .prev_socket_timer
+                    .as_mut()
+                    .is_some_and(|(_, timer)| timer.as_mut().poll(cx).is_ready());
+                if timer_fired {
+                    this.prev_socket_timer = None;
+                    expired_prev = endpoint.prev_socket.take();
+                }
+            }
+        } else {
+            this.prev_socket_timer = None;
         }
 
-        if self.0.shared.ref_count.load(Ordering::Relaxed) == 0
+        if !endpoint.recv_state.incoming.is_empty() {
+            this.inner.shared.incoming.notify_waiters();
+        }
+
+        if this.inner.shared.ref_count.load(Ordering::Relaxed) == 0
             && endpoint.recv_state.connections.is_empty()
         {
+            drop(endpoint);
+            drop(expired_prev);
             Poll::Ready(Ok(()))
         } else {
             drop(endpoint);
+            drop(expired_prev);
             // If there is more work to do schedule the endpoint task again.
             // `wake_by_ref()` is called outside the lock to minimize
             // lock contention on a multithreaded runtime.
@@ -425,9 +583,17 @@ impl Future for EndpointDriver {
 
 impl Drop for EndpointDriver {
     fn drop(&mut self) {
-        let mut endpoint = self.0.state.lock().unwrap();
+        let mut endpoint = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         endpoint.driver_lost = true;
-        self.0.shared.incoming.notify_waiters();
+        endpoint.candidate_socket = None;
+        endpoint.prev_socket = None;
+        self.prev_socket_timer = None;
+        self.inner.shared.candidate_settled.notify_waiters();
+        self.inner.shared.incoming.notify_waiters();
         // Drop all outgoing channels, signaling the termination of the endpoint to the associated
         // connections.
         endpoint.recv_state.connections.senders.clear();
@@ -497,14 +663,17 @@ impl EndpointInner {
 #[derive(Debug)]
 pub(crate) struct State {
     socket: Arc<dyn AsyncUdpSocket>,
-    /// During an active migration, abandoned_socket receives traffic
-    /// until the first packet arrives on the new socket.
-    prev_socket: Option<Arc<dyn AsyncUdpSocket>>,
+    /// Superseded active socket retained for trailing downlink packets until its drain
+    /// deadline (for validated candidate promotions) or first new-socket arrival (legacy rebind).
+    prev_socket: Option<(Arc<dyn AsyncUdpSocket>, Option<Instant>)>,
+    /// Staged candidate socket `(generation, socket)` undergoing pre-validation.
+    candidate_socket: Option<(u64, Arc<dyn AsyncUdpSocket>)>,
+    next_candidate_generation: u64,
     inner: proto::Endpoint,
     recv_state: RecvState,
     driver: Option<Waker>,
     ipv6: bool,
-    events: mpsc::UnboundedReceiver<(ConnectionHandle, EndpointEvent)>,
+    events: mpsc::UnboundedReceiver<(ConnectionHandle, DriverEndpointEvent)>,
     driver_lost: bool,
     runtime: Arc<dyn Runtime>,
     stats: EndpointStats,
@@ -514,39 +683,84 @@ pub(crate) struct State {
 pub(crate) struct Shared {
     incoming: Notify,
     idle: Notify,
+    candidate_settled: Notify,
     /// Number of live handles that can be used to initiate or handle I/O; excludes the driver
     ref_count: AtomicUsize,
 }
 
 impl State {
-    fn drive_recv(&mut self, cx: &mut Context, now: Instant) -> Result<bool, io::Error> {
+    fn drive_recv(
+        &mut self,
+        cx: &mut Context,
+        now: Instant,
+        shared: &Shared,
+    ) -> Result<bool, io::Error> {
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
-        if let Some(socket) = &self.prev_socket {
-            // We don't care about the `PollProgress` from old sockets.
-            let poll_res =
-                self.recv_state
-                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime, now);
+        if let Some((socket, _)) = &self.prev_socket {
+            // Drain any packets still queued on the superseded socket before enforcing its
+            // drain deadline below; we don't care about `PollProgress` from old sockets.
+            let poll_res = self.recv_state.poll_socket(
+                cx,
+                &mut self.inner,
+                &**socket,
+                &*self.runtime,
+                now,
+                None,
+            );
             if poll_res.is_err() {
                 self.prev_socket = None;
             }
-        };
-        let poll_res =
-            self.recv_state
-                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, now);
+        }
+        let mut keep_going = false;
+        if let Some((generation, socket)) = &self.candidate_socket {
+            let generation = *generation;
+            match self.recv_state.poll_socket(
+                cx,
+                &mut self.inner,
+                &**socket,
+                &*self.runtime,
+                now,
+                Some(generation),
+            ) {
+                Ok(cand_progress) => {
+                    keep_going |= cand_progress.keep_going;
+                }
+                Err(_) => {
+                    self.candidate_socket = None;
+                    for sender in self.recv_state.connections.senders.values() {
+                        drop(sender.send(ConnectionEvent::CancelCandidateRebind { generation }));
+                    }
+                    shared.candidate_settled.notify_waiters();
+                }
+            }
+        }
+        let poll_res = self.recv_state.poll_socket(
+            cx,
+            &mut self.inner,
+            &*self.socket,
+            &*self.runtime,
+            now,
+            None,
+        );
         self.recv_state.recv_limiter.finish_cycle(get_time);
         let poll_res = poll_res?;
-        if poll_res.received_connection_packet {
-            // Traffic has arrived on self.socket, therefore there is no need for the abandoned
-            // one anymore. TODO: Account for multiple outgoing connections.
+        if self
+            .prev_socket
+            .as_ref()
+            .is_some_and(|(_, keep_until)| match keep_until {
+                Some(deadline) => self.runtime.now() >= *deadline,
+                None => poll_res.received_connection_packet,
+            })
+        {
             self.prev_socket = None;
         }
-        Ok(poll_res.keep_going)
+        Ok(keep_going || poll_res.keep_going)
     }
 
     fn handle_events(&mut self, cx: &mut Context, shared: &Shared) -> bool {
         for _ in 0..IO_LOOP_BOUND {
-            let (ch, event) = match self.events.poll_recv(cx) {
+            let (ch, driver_event) = match self.events.poll_recv(cx) {
                 Poll::Ready(Some(x)) => x,
                 Poll::Ready(None) => unreachable!("EndpointInner owns one sender"),
                 Poll::Pending => {
@@ -554,23 +768,55 @@ impl State {
                 }
             };
 
-            if event.is_drained() {
-                self.recv_state.connections.senders.remove(&ch);
-                if self.recv_state.connections.is_empty() {
-                    shared.idle.notify_waiters();
+            match driver_event {
+                DriverEndpointEvent::Proto(event) => {
+                    if event.is_drained() {
+                        self.recv_state.connections.senders.remove(&ch);
+                        if self.recv_state.connections.is_empty() {
+                            self.prev_socket = None;
+                            self.candidate_socket = None;
+                            shared.candidate_settled.notify_waiters();
+                            shared.idle.notify_waiters();
+                        }
+                    }
+                    let Some(event) = self.inner.handle_event(ch, event) else {
+                        continue;
+                    };
+                    if let Some(sender) = self.recv_state.connections.senders.get_mut(&ch) {
+                        drop(sender.send(ConnectionEvent::Proto(event)));
+                    }
+                }
+                DriverEndpointEvent::CandidateCommitted {
+                    generation,
+                    drain_duration,
+                } => {
+                    if self
+                        .candidate_socket
+                        .as_ref()
+                        .is_some_and(|(g, _)| *g == generation)
+                    {
+                        if let Some((_, new_socket)) = self.candidate_socket.take() {
+                            if let Ok(addr) = new_socket.local_addr() {
+                                self.ipv6 = addr.is_ipv6();
+                            }
+                            let drain_until = self.runtime.now() + drain_duration;
+                            let old_socket = mem::replace(&mut self.socket, new_socket);
+                            self.prev_socket = Some((old_socket, Some(drain_until)));
+                            shared.candidate_settled.notify_waiters();
+                        }
+                    }
+                }
+                DriverEndpointEvent::CandidateAborted { generation } => {
+                    if self
+                        .candidate_socket
+                        .as_ref()
+                        .is_some_and(|(g, _)| *g == generation)
+                    {
+                        self.candidate_socket = None;
+                        shared.candidate_settled.notify_waiters();
+                    }
                 }
             }
-            let Some(event) = self.inner.handle_event(ch, event) else {
-                continue;
-            };
-            // Ignoring errors from dropped connections that haven't yet been cleaned up
-            let _ = self
-                .recv_state
-                .connections
-                .senders
-                .get_mut(&ch)
-                .unwrap()
-                .send(ConnectionEvent::Proto(event));
         }
 
         true
@@ -623,7 +869,7 @@ struct ConnectionSet {
     /// Senders for communicating with the endpoint's connections
     senders: FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
     /// Stored to give out clones to new ConnectionInners
-    sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+    sender: mpsc::UnboundedSender<(ConnectionHandle, DriverEndpointEvent)>,
     /// Set if the endpoint has been manually closed
     close: Option<(VarInt, Bytes)>,
 }
@@ -715,11 +961,14 @@ impl EndpointRef {
             shared: Shared {
                 incoming: Notify::new(),
                 idle: Notify::new(),
+                candidate_settled: Notify::new(),
                 ref_count: AtomicUsize::new(0),
             },
             state: Mutex::new(State {
                 socket,
                 prev_socket: None,
+                candidate_socket: None,
+                next_candidate_generation: 0,
                 inner,
                 ipv6,
                 events,
@@ -772,7 +1021,7 @@ struct RecvState {
 
 impl RecvState {
     fn new(
-        sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+        sender: mpsc::UnboundedSender<(ConnectionHandle, DriverEndpointEvent)>,
         max_receive_segments: usize,
         endpoint: &proto::Endpoint,
     ) -> Self {
@@ -801,6 +1050,7 @@ impl RecvState {
         socket: &dyn AsyncUdpSocket,
         runtime: &dyn Runtime,
         now: Instant,
+        candidate_generation: Option<u64>,
     ) -> Result<PollProgress, io::Error> {
         let mut received_connection_packet = false;
         let mut metas = [RecvMeta::default(); BATCH_SIZE];
@@ -844,12 +1094,18 @@ impl RecvState {
                                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                                     // Ignoring errors from dropped connections that haven't yet been cleaned up
                                     received_connection_packet = true;
-                                    let _ = self
-                                        .connections
-                                        .senders
-                                        .get_mut(&handle)
-                                        .unwrap()
-                                        .send(ConnectionEvent::Proto(event));
+                                    let conn_event = match candidate_generation {
+                                        Some(generation) => ConnectionEvent::CandidateProto {
+                                            generation,
+                                            event,
+                                        },
+                                        None => ConnectionEvent::Proto(event),
+                                    };
+                                    if let Some(sender) =
+                                        self.connections.senders.get_mut(&handle)
+                                    {
+                                        drop(sender.send(conn_event));
+                                    }
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
                                     respond(transmit, &response_buffer, socket);

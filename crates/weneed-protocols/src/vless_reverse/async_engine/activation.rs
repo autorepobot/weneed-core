@@ -105,6 +105,7 @@ impl BridgeStartup<'_> {
                     ws_domain_mode: WsDomainResolutionMode::Startup,
                     quic_general: config.quic(),
                     quic_limits: config.quic_limits(),
+                    resource_budgets: Some(Arc::clone(&self.services.resource_budgets)),
                     runtime: None,
                 },
             )

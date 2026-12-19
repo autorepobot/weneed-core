@@ -344,6 +344,7 @@ fn parse_condition_leaf(
                     Some("anytls") => Ok(InboundProtocol::AnyTls),
                     Some("hysteria2") => Ok(InboundProtocol::Hysteria2),
                     Some("tuic") => Ok(InboundProtocol::Tuic),
+                    Some("nowhere") => Ok(InboundProtocol::Nowhere),
                     Some("trojan") => Ok(InboundProtocol::Trojan),
                     Some("shadowsocks") => Ok(InboundProtocol::Shadowsocks),
                     Some("vlessReverse") => Ok(InboundProtocol::VlessReverse),

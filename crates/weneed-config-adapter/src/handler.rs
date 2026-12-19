@@ -229,6 +229,7 @@ pub enum OutboundProtocolPlan {
     AnyTls(NativeAnyTlsOutboundPlan),
     Hysteria2(crate::native::NativeHysteria2OutboundPlan),
     Tuic(crate::native::NativeTuicOutboundPlan),
+    Nowhere(crate::native::NativeNowhereOutboundPlan),
     Trojan(NativeTrojanOutboundPlan),
     Shadowsocks(crate::native::NativeShadowsocksOutboundPlan),
     Vmess(NativeVmessOutboundPlan),
@@ -250,6 +251,7 @@ impl OutboundProtocolPlan {
             Self::AnyTls(p) => p.udp_association_mode(),
             Self::Hysteria2(p) => p.udp_association_mode(),
             Self::Tuic(p) => p.udp_association_mode(),
+            Self::Nowhere(p) => p.udp_association_mode(),
             Self::Trojan(p) => p.udp_association_mode(),
             Self::Shadowsocks(p) => p.udp_association_mode(),
             Self::Vmess(p) => p.udp_association_mode(),
@@ -277,6 +279,8 @@ pub enum InboundProtocolPlan {
     Hysteria2(crate::native::NativeHysteria2InboundPlan),
     /// Native TUIC v5 server settings.
     Tuic(crate::native::NativeTuicInboundPlan),
+    /// Native Nowhere Protocol (NW3) Portal server settings.
+    Nowhere(crate::native::NativeNowhereInboundPlan),
     /// Native Hysteria Realm coordinator server settings.
     HysteriaRealm(crate::native::NativeHysteriaRealmInboundPlan),
     /// Native Trojan server settings.
@@ -311,6 +315,7 @@ impl InboundProtocolPlan {
             Self::AnyTls(p) => Some(p.udp_nat()),
             Self::Hysteria2(p) => Some(p.udp_nat()),
             Self::Tuic(p) => Some(p.udp_nat()),
+            Self::Nowhere(p) => Some(p.udp_nat()),
             Self::Trojan(p) => Some(p.udp_nat()),
             Self::Shadowsocks(p) if !p.is_relay() => Some(p.udp_nat()),
             Self::Socks(p) => Some(p.udp_nat()),
@@ -924,6 +929,15 @@ impl InboundHandlerPlan {
         }
     }
 
+    /// Returns native Nowhere Portal inbound settings when this is a Nowhere inbound.
+    #[must_use]
+    pub const fn nowhere(&self) -> Option<&crate::native::NativeNowhereInboundPlan> {
+        match &self.protocol {
+            InboundProtocolPlan::Nowhere(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
     /// Returns native `hysteriaRealm` coordinator inbound settings when applicable.
     #[must_use]
     pub const fn hysteria_realm(
@@ -1268,6 +1282,24 @@ impl OutboundHandlerPlan {
     pub const fn vless_reverse(&self) -> Option<&crate::native::NativeVlessReverseOutboundPlan> {
         match &self.protocol {
             OutboundProtocolPlan::VlessReverse(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    /// Returns native Nowhere Vector outbound settings when this is a Nowhere outbound.
+    #[must_use]
+    pub const fn nowhere(&self) -> Option<&crate::native::NativeNowhereOutboundPlan> {
+        match &self.protocol {
+            OutboundProtocolPlan::Nowhere(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn nowhere_mut(
+        &mut self,
+    ) -> Option<&mut crate::native::NativeNowhereOutboundPlan> {
+        match &mut self.protocol {
+            OutboundProtocolPlan::Nowhere(plan) => Some(plan),
             _ => None,
         }
     }

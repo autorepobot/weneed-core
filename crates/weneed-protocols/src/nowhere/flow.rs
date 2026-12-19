@@ -1,0 +1,264 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Per-flow NW3 request setup, policy admission, `SetupResult` signaling,
+//! and TCP/UDP outbound relay handoff.
+
+use std::io;
+use std::sync::Arc;
+use std::time::Instant;
+
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use weneed_config_adapter::NativeAccountControl;
+use weneed_nowhere_wire::wire::{Request, SetupResult};
+use weneed_platform_net::connection_budget::StreamBudget;
+use weneed_reality_server_flight::CancellationToken;
+use weneed_routing_core::{Destination, Host, Network};
+use weneed_stream_transport::proxy_protocol::InboundEndpointContext;
+
+use super::address::{nowhere_address_to_destination, read_request, send_setup_result};
+use super::portal::Portal;
+use crate::connection_policy::AdmittedPolicySession;
+use crate::inbound::{DynHandshakeDropGuard, InboundServices};
+use crate::native_socks_transport::{NativeDispatch, NativeUploadReady, TcpDispatchRequest};
+use crate::raw_server_async_session::select_establishment;
+use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionObserver};
+use crate::socks_handshake::{
+    PendingSocksConnect, SocksConnectHost, SocksHandshakeIoError, SocksReplyVersion,
+};
+use crate::socks_raw_async_session::{
+    AsyncRawSocksSessionReport as Report, AsyncRawSocksSessionTermination as End,
+};
+use crate::socks_session::SocksSessionError;
+
+pub(super) type FlowResult = std::result::Result<End, AsyncSocksSessionError>;
+
+pub(super) fn handshake_error(kind: io::ErrorKind) -> AsyncSocksSessionError {
+    SocksSessionError::Handshake(SocksHandshakeIoError::Read { kind }).into()
+}
+
+pub(super) struct Flow<'a> {
+    pub portal: &'a Portal,
+    pub services: &'a InboundServices,
+    pub endpoint: InboundEndpointContext,
+    pub streams: &'a StreamBudget,
+    pub observer: &'a dyn AsyncSocksSessionObserver,
+    pub cancel: &'a CancellationToken,
+    pub admitted_at: Instant,
+    pub deadline: Instant,
+}
+
+impl Flow<'_> {
+    pub(super) async fn run<R, W>(
+        &self,
+        mut read: R,
+        mut write: W,
+        first_byte: Option<u8>,
+        handshake_guard: Option<DynHandshakeDropGuard<'_>>,
+        #[cfg(all(feature = "quic", feature = "udp-relay"))] quic_channel: Option<
+            super::quic::Channel,
+        >,
+        report: &mut Report,
+    ) -> FlowResult
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let parsed = select_establishment(
+            read_request(&mut read, first_byte),
+            Some(self.deadline),
+            self.cancel,
+        )
+        .await;
+        drop(handshake_guard);
+
+        let request = match parsed {
+            Ok(req) => req,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Err(handshake_error(err.kind()));
+            }
+            Err(_) => {
+                return self.reject(&mut write, SetupResult::InvalidRequest).await;
+            }
+        };
+
+        let relay_allowed = match &request {
+            Request::Tcp(_) => self.portal.plan.tcp_relay(),
+            Request::Udp => self.portal.plan.udp_relay(),
+        };
+        if !relay_allowed {
+            return self.reject(&mut write, SetupResult::DialFailed).await;
+        }
+
+        let Ok(_stream_permit) = self.streams.reserve() else {
+            return self.reject(&mut write, SetupResult::FlowLimit).await;
+        };
+
+        let Ok(policy) = self.services.tcp_dispatcher.admit_socks_policy(
+            Some(&self.portal.tag),
+            Some((
+                self.portal.plan.account_id(),
+                &NativeAccountControl::default(),
+            )),
+            self.endpoint.verified_client_ip(),
+        ) else {
+            return self.reject(&mut write, SetupResult::FlowLimit).await;
+        };
+
+        match request {
+            Request::Tcp(wire_target) => {
+                let Ok(target) = nowhere_address_to_destination(&wire_target, Network::Tcp) else {
+                    return self.reject(&mut write, SetupResult::InvalidRequest).await;
+                };
+                self.serve_tcp(&mut read, &mut write, &target, policy, report)
+                    .await
+            }
+            Request::Udp => {
+                #[cfg(all(feature = "quic", feature = "udp-relay"))]
+                if let Some(channel) = quic_channel {
+                    return channel.serve(self, read, write, policy.as_ref()).await;
+                }
+                #[cfg(feature = "udp-relay")]
+                {
+                    super::outlet::serve(self, read, write, policy.as_ref()).await
+                }
+                #[cfg(not(feature = "udp-relay"))]
+                {
+                    drop(policy);
+                    self.reject(&mut write, SetupResult::InternalError).await
+                }
+            }
+        }
+    }
+
+    pub(super) async fn reject(
+        &self,
+        write: &mut (impl AsyncWrite + Unpin),
+        status: SetupResult,
+    ) -> FlowResult {
+        select_establishment(
+            async {
+                send_setup_result(write, status).await?;
+                write.shutdown().await
+            },
+            Some(self.deadline),
+            self.cancel,
+        )
+        .await
+        .map_err(|e| handshake_error(e.kind()))?;
+        Ok(End::Blocked)
+    }
+
+    pub(super) async fn ready(
+        &self,
+        write: &mut (impl AsyncWrite + Unpin),
+    ) -> std::result::Result<(), AsyncSocksSessionError> {
+        select_establishment(
+            send_setup_result(write, SetupResult::Ready),
+            Some(self.deadline),
+            self.cancel,
+        )
+        .await
+        .map_err(|e| handshake_error(e.kind()))
+    }
+
+    pub(super) fn record_counters(&self, selected: Option<usize>, up: u64, down: u64) {
+        let outbound_tag =
+            selected.and_then(|i| self.services.outbound_tags.get(i).map(Box::as_ref));
+        self.services.stats.record_bytes(
+            Some(&self.portal.tag),
+            outbound_tag,
+            Some(self.portal.plan.account_id()),
+            up,
+            down,
+        );
+    }
+
+    async fn serve_tcp(
+        &self,
+        reader: &mut (impl AsyncRead + Unpin + Send),
+        writer: &mut (impl AsyncWrite + Unpin + Send),
+        target: &Destination,
+        policy: Option<AdmittedPolicySession>,
+        report: &mut Report,
+    ) -> FlowResult {
+        let dispatcher = self.services.tcp_dispatcher.as_ref();
+        let host = match target.host() {
+            Host::Ip(ip) => SocksConnectHost::Ip(*ip),
+            Host::Domain(domain) => SocksConnectHost::Domain(domain.as_str().as_bytes().into()),
+        };
+        let pending = PendingSocksConnect::for_inbound(
+            host,
+            target.port(),
+            Vec::new(),
+            Some(Arc::clone(&self.portal.identity)),
+            self.portal.principal(),
+        )
+        .with_endpoint_context(self.endpoint.clone());
+        let source = self.endpoint.verified_client();
+        if !dispatcher.accepts_target(pending.host())
+            || dispatcher
+                .precheck_static_route(&pending, source, self.cancel)
+                .is_err()
+        {
+            return self.reject(writer, SetupResult::DialFailed).await;
+        }
+
+        let existing = self.observer.core_session_id();
+        let registration = existing
+            .is_none()
+            .then(|| self.services.registry.register());
+        let session_id = existing.or_else(|| {
+            registration
+                .as_ref()
+                .map(crate::vless_raw_state::SessionRegistration::id)
+        });
+        let outcome = dispatcher
+            .dispatch_tcp(TcpDispatchRequest {
+                pending: &pending,
+                session_id,
+                deadline: self.deadline,
+                cancel: self.cancel,
+                scope: None,
+                source,
+                sniff_source: None,
+                report_route_drop: true,
+            })
+            .await;
+        let Ok(NativeDispatch::UploadReady(ready)) = outcome else {
+            return self.reject(writer, SetupResult::DialFailed).await;
+        };
+        let selected = ready.selected_outbound_index();
+        let timeouts = dispatcher
+            .effective_stream_timeouts(Some(&self.portal.tag), None, selected)
+            .map(|t| t.with_live_counters(dispatcher.live_conn_counters(session_id)));
+        let ready = ready.with_policy_guard(policy, timeouts);
+        self.ready(writer).await?;
+        let result = ready
+            .serve_ready_split_io(
+                reader,
+                writer,
+                self.endpoint.route_local(),
+                Vec::new(),
+                SocksReplyVersion::V5,
+                true,
+                self.deadline,
+                self.admitted_at,
+                self.cancel,
+                self.observer,
+                report,
+            )
+            .await;
+        self.record_counters(
+            selected,
+            report.counters.uplink.committed_bytes,
+            report.counters.downlink.committed_bytes,
+        );
+        result.map_err(Into::into)
+    }
+}

@@ -15,6 +15,7 @@ pub enum InboundProtocol {
     AnyTls,
     Hysteria2,
     Tuic,
+    Nowhere,
     HysteriaRealm,
     Trojan,
     Shadowsocks,
@@ -59,6 +60,7 @@ impl InboundIdentity {
 pub enum AccountProtocol {
     AnyTls,
     Hysteria2,
+    Nowhere,
     Trojan,
     Shadowsocks,
     Wireguard,
@@ -71,6 +73,7 @@ impl AccountProtocol {
         match self {
             Self::AnyTls => "anytls",
             Self::Hysteria2 => "hy2",
+            Self::Nowhere => "nowhere",
             Self::Trojan => "trojan",
             Self::Shadowsocks => "ss",
             Self::Wireguard => "wg",
@@ -241,6 +244,7 @@ mod tests {
         for protocol in [
             AccountProtocol::AnyTls,
             AccountProtocol::Hysteria2,
+            AccountProtocol::Nowhere,
             AccountProtocol::Trojan,
             AccountProtocol::Shadowsocks,
             AccountProtocol::Wireguard,

@@ -429,10 +429,13 @@ pub(super) fn parse_resolver(
                         && !explicit_name
                         && tls.get_exact("verifyServerNames").is_none()
                         && tls.get_exact("insecure").and_then(Value::as_bool) != Some(true)
+                        && !super::super::security::json_trust_has_nameless_anchor(
+                            tls.get_exact("trust"),
+                        )
                     {
                         return Err(invalid(
                             tls.path(),
-                            "DNS resolver using server.unixPath with TLS requires explicit tls.serverName or tls.verifyServerNames",
+                            "DNS resolver using server.unixPath with TLS requires explicit tls.serverName, tls.verifyServerNames, or pinnedCertSha256Only",
                         ));
                     }
                     let protocol = match kind.as_str() {

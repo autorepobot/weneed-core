@@ -61,7 +61,7 @@ use crate::native_socks_transport::{
 use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
 use weneed_platform_net::platform_network::PreparedUdpSocket;
 use weneed_quic_transport::{
-    HopDialFn, HoppingUdpSocket, QuicMemoryBudget, QuicTransportSpec,
+    HopDialFn, HoppingController, QuicMemoryBudget, QuicTransportSpec,
     QuicWindowDefaults, build_transport_windows, sample_hop_destination,
 };
 use weneed_tls_certs::raw_tls_config::{cert_not_after_unix_secs, load_client_identity};
@@ -122,14 +122,14 @@ struct DialedTransport {
     remote: SocketAddr,
     endpoint_socket: Arc<dyn quinn::AsyncUdpSocket>,
     initial_lease: crate::PathLease,
-    hopping_guard: Option<Arc<HoppingUdpSocket>>,
+    hopping_guard: Option<Arc<HoppingController>>,
 }
 
 struct Hy2EstablishedCandidate {
     endpoint: quinn::Endpoint,
     conn: quinn::Connection,
     initial_lease: crate::PathLease,
-    hopping_guard: Option<Arc<HoppingUdpSocket>>,
+    hopping_guard: Option<Arc<HoppingController>>,
     drivers: Arc<SessionTasks>,
     memory_guard: weneed_quic_transport::QuicMemoryGuard,
 }
@@ -232,6 +232,7 @@ struct EndpointInner {
     local_resumption: Option<Arc<GenerationClientSessionStore>>,
     client_cert_resolver: Option<Arc<weneed_tls_certs::live_reload::LiveClientCertResolver>>,
     static_client_cert_not_after: Option<i64>,
+    peer_expiry_policy: weneed_tls_certs::raw_tls_config::PeerCertExpiryPolicy,
     earliest_peer_not_after: Arc<AtomicI64>,
     ntp_clock: Mutex<Option<Arc<NtpClock>>>,
     dispatcher: OnceLock<Weak<dyn crate::native_socks_transport::NativeTcpDispatcher<Session = crate::socks_raw_async_session::RawUploadReady>>>,
@@ -375,6 +376,10 @@ impl Hysteria2OutboundEndpoint {
                 local_resumption,
                 client_cert_resolver,
                 static_client_cert_not_after,
+                peer_expiry_policy:
+                    weneed_tls_certs::raw_tls_config::PeerCertExpiryPolicy::from_remote_tls_plan(
+                        Some(plan.tls()),
+                    ),
                 earliest_peer_not_after: Arc::new(AtomicI64::new(i64::MAX)),
                 ntp_clock: Mutex::new(ntp_clock),
                 dispatcher: OnceLock::new(),
@@ -795,15 +800,20 @@ impl Hysteria2OutboundEndpoint {
 
         let live_client_not_after = self.current_client_cert_not_after();
         let cert_not_after = AtomicI64::new(live_client_not_after.unwrap_or(i64::MAX));
-        let server_min = conn
+        let peer_certs = conn
             .peer_identity()
-            .and_then(|any| any.downcast::<Vec<CertificateDer<'static>>>().ok())
-            .and_then(|certs| {
-                certs
-                    .iter()
-                    .filter_map(|der| cert_not_after_unix_secs(der.as_ref()))
-                    .min()
-            });
+            .and_then(|any| any.downcast::<Vec<CertificateDer<'static>>>().ok());
+        let peer_slice = peer_certs.as_deref().map(Vec::as_slice);
+        let server_min = self
+            .inner
+            .peer_expiry_policy
+            .enforces_peer_expiry(peer_slice)
+            .then(|| {
+                peer_slice.and_then(
+                    weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs,
+                )
+            })
+            .flatten();
         if let Some(s_min) = server_min {
             self.inner
                 .earliest_peer_not_after
@@ -1018,7 +1028,7 @@ impl Hysteria2OutboundEndpoint {
         socket_tracker: SocketTracker,
     ) -> (
         Arc<dyn quinn::AsyncUdpSocket>,
-        Option<Arc<HoppingUdpSocket>>,
+        Option<Arc<HoppingController>>,
     ) {
         let Some(hopping) = self.inner.plan.hopping() else {
             return (obfs_abstract, None);
@@ -1046,15 +1056,13 @@ impl Hysteria2OutboundEndpoint {
                 .await
             })
         });
-        let hopper = HoppingUdpSocket::new(
+        let (sock_dyn, hopper) = HoppingController::bind_initial(
             initial_remote,
             initial_remote,
             obfs_abstract,
             hopping.clone(),
             dialer,
         );
-        let sock_dyn: Arc<dyn quinn::AsyncUdpSocket> =
-            Arc::clone(&hopper) as Arc<dyn quinn::AsyncUdpSocket>;
         (sock_dyn, Some(hopper))
     }
 
@@ -1263,7 +1271,7 @@ impl Hysteria2OutboundEndpoint {
         resources: &SessionResources,
         conn: Option<quinn::Connection>,
         endpoint: Option<quinn::Endpoint>,
-        hopping_guard: Option<Arc<HoppingUdpSocket>>,
+        hopping_guard: Option<Arc<HoppingController>>,
         drivers: &Arc<SessionTasks>,
         memory_guard: weneed_quic_transport::QuicMemoryGuard,
     ) {

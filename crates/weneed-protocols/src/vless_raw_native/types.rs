@@ -222,6 +222,7 @@ pub struct RawEndpointPrepareContext<'a> {
     pub ws_domain_mode: WsDomainResolutionMode,
     pub quic_general: weneed_config_adapter::NativeQuicGeneralPlan,
     pub quic_limits: weneed_config_adapter::GeneralQuicLimits,
+    pub resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
     pub runtime: Option<RawEndpointRuntime<'a>>,
 }
 
@@ -239,8 +240,32 @@ impl RawEndpointPrepareContext<'_> {
             ws_domain_mode: WsDomainResolutionMode::Scoped,
             quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
             quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+            resource_budgets: None,
             runtime: None,
         }
+    }
+
+    /// Attaches explicit per-instance resource budgets (including `QuicMemoryBudget`)
+    /// so carrier preparation never relies on thread-local budget state.
+    #[must_use]
+    pub fn with_resource_budgets(
+        mut self,
+        resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
+    ) -> Self {
+        self.resource_budgets = resource_budgets;
+        self
+    }
+
+    /// Returns the explicit per-instance [`weneed_platform_net::quic_memory_budget::QuicMemoryBudget`],
+    /// if provided on this preparation context.
+    #[cfg(feature = "quic")]
+    #[must_use]
+    pub fn explicit_quic_memory(
+        &self,
+    ) -> Option<Arc<weneed_platform_net::quic_memory_budget::QuicMemoryBudget>> {
+        self.resource_budgets
+            .as_ref()
+            .map(|budgets| Arc::clone(&budgets.quic_memory))
     }
 }
 

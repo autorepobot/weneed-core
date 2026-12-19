@@ -411,9 +411,11 @@ where
     ///
     /// Returns the first stable capability/reference/resource failure.
     pub fn prepare(self) -> Result<PreparedCorePlan, CorePrepareError> {
-        let diagnostics = self.config.quic_capacity_diagnostics();
+        let quic_diagnostics = self.config.quic_capacity_diagnostics();
+        let nowhere_diagnostics = self.config.nowhere_handshake_diagnostics();
         let mut plan = self.prepare_inner()?;
-        plan.quic_diagnostics = diagnostics;
+        plan.quic_diagnostics = quic_diagnostics;
+        plan.nowhere_diagnostics = nowhere_diagnostics;
         Ok(plan)
     }
 
@@ -726,9 +728,11 @@ where
     ///
     /// Returns the first stable capability/reference/resource failure.
     pub fn prepare(self) -> Result<PreparedCorePlan, CorePrepareError> {
-        let diagnostics = self.config.quic_capacity_diagnostics();
+        let quic_diagnostics = self.config.quic_capacity_diagnostics();
+        let nowhere_diagnostics = self.config.nowhere_handshake_diagnostics();
         let mut plan = self.prepare_inner()?;
-        plan.quic_diagnostics = diagnostics;
+        plan.quic_diagnostics = quic_diagnostics;
+        plan.nowhere_diagnostics = nowhere_diagnostics;
         Ok(plan)
     }
 

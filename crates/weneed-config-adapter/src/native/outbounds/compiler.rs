@@ -16,8 +16,8 @@ use crate::native::dial::{
     OutboundDialExplicit, finalize_outbound_dial_for_node, parse_outbound_dial,
 };
 use crate::native::{
-    anytls, egress, hysteria2, integer, invalid, proxy_outbound, quic, shadowsocks, take_object,
-    trojan, tuic, vless, vmess, xhttp, xhttp_download,
+    anytls, egress, hysteria2, integer, invalid, nowhere, proxy_outbound, quic, shadowsocks,
+    take_object, trojan, tuic, vless, vmess, xhttp, xhttp_download,
 };
 use crate::{
     ConfigError, ConfigWarning, OutboundHandlerPlan, OutboundProtocolPlan as Protocol, StreamPlan,
@@ -150,7 +150,7 @@ impl NodeDial {
             domain_resolver: self.resolver,
             dial_sources: self.sources,
             default_fingerprint: defaults.default_fingerprint,
-            has_detour: if matches!(kind, "hysteria2" | "tuic") {
+            has_detour: if matches!(kind, "hysteria2" | "tuic" | "nowhere") {
                 self.options.detour.is_some()
             } else {
                 parent_options.detour.is_some()
@@ -180,6 +180,10 @@ impl NodeDial {
                 Protocol::Tuic(tuic::parse_outbound(input, &mut security)?),
                 None,
             )),
+            "nowhere" => {
+                let (plan, stream) = nowhere::parse_outbound(input, &mut security)?;
+                Ok((Protocol::Nowhere(plan), Some(stream)))
+            }
             _ => self.stream_proxy(input, kind, reverse_bound, defaults, ctx),
         }
     }
@@ -277,7 +281,7 @@ impl NodeDial {
             _ => {
                 return Err(invalid(
                     input.field_path("protocol"),
-                    "supported outbound protocols are direct, vless, vmess, vlessReverse, http, socks, anytls, hysteria2, tuic, trojan, and shadowsocks",
+                    "supported outbound protocols are direct, vless, vmess, vlessReverse, http, socks, anytls, hysteria2, tuic, nowhere, trojan, and shadowsocks",
                 ));
             }
         };

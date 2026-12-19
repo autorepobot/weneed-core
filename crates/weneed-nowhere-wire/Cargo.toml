@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-nowhere-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["crypto"]
+crypto = [
+    "dep:aes",
+    "dep:aws-lc-rs",
+    "dep:bytes",
+    "dep:chacha20",
+    "dep:idna",
+]
+
+[lints]
+workspace = true
+
+[dependencies]
+aes = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true, features = ["aws-lc-sys", "prebuilt-nasm"] }
+bytes = { workspace = true, optional = true }
+chacha20 = { workspace = true, optional = true }
+idna = { workspace = true, optional = true }
+zeroize.workspace = true

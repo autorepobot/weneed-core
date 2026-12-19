@@ -241,10 +241,13 @@ pub(super) fn parse(
             .and_then(|st| st.get("insecure"))
             .and_then(Value::as_bool)
             != Some(true)
+        && !super::security::json_trust_has_nameless_anchor(
+            sec_settings.and_then(|st| st.get("trust")),
+        )
     {
         return Err(invalid(
             download.field_path("security"),
-            "hopping.ips with insecure: false requires security.settings.serverName or verifyServerNames",
+            "hopping.ips with insecure: false requires security.settings.serverName, verifyServerNames, or pinnedCertSha256Only",
         ));
     }
     let mut version_field = JsonObject::from_value(

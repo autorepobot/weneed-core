@@ -128,6 +128,7 @@ impl Default for NativePolicyValues {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativePolicyProfile {
     pub values: NativePolicyValues,
+    pub explicit_handshake_secs: Option<NonZeroU64>,
     pub explicit_conn_idle_secs: Option<NonZeroU64>,
     pub explicit_uplink_only_secs: Option<NonZeroU64>,
     pub explicit_downlink_only_secs: Option<NonZeroU64>,
@@ -149,6 +150,7 @@ pub struct MergedSessionPolicy {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NativeConnectionPolicyPlan {
     pub global: NativePolicyValues,
+    pub explicit_global_handshake_secs: Option<NonZeroU64>,
     pub profiles: BTreeMap<Box<str>, NativePolicyProfile>,
 }
 
@@ -184,6 +186,34 @@ impl NativeConnectionPolicyPlan {
                 })
         });
         Duration::from_secs(secs.max(1))
+    }
+
+    /// Returns an explicitly configured `handshakeTimeoutSecs` from the referenced
+    /// inbound profile or `general.connectionPolicy`, or `None` when both omitted it.
+    #[must_use]
+    pub fn explicit_inbound_handshake_timeout_secs(
+        &self,
+        inbound_policy: Option<&str>,
+    ) -> Option<u64> {
+        inbound_policy
+            .and_then(|name| self.profiles.get(name))
+            .and_then(|p| p.explicit_handshake_secs)
+            .or(self.explicit_global_handshake_secs)
+            .map(NonZeroU64::get)
+    }
+
+    /// Returns an explicitly configured `handshakeTimeoutSecs` from the referenced
+    /// outbound profile or `general.connectionPolicy`, or `None` when both omitted it.
+    #[must_use]
+    pub fn explicit_outbound_handshake_timeout_secs(
+        &self,
+        outbound_policy: Option<&str>,
+    ) -> Option<u64> {
+        outbound_policy
+            .and_then(|name| self.profiles.get(name))
+            .and_then(|p| p.explicit_handshake_secs)
+            .or(self.explicit_global_handshake_secs)
+            .map(NonZeroU64::get)
     }
 
     #[must_use]
@@ -411,6 +441,7 @@ pub(super) fn parse(
                 name.into_boxed_str(),
                 NativePolicyProfile {
                     values: parsed.values,
+                    explicit_handshake_secs: parsed.explicit_handshake_secs,
                     explicit_conn_idle_secs: parsed.explicit_conn_idle_secs,
                     explicit_uplink_only_secs: parsed.explicit_uplink_only_secs,
                     explicit_downlink_only_secs: parsed.explicit_downlink_only_secs,
@@ -422,11 +453,16 @@ pub(super) fn parse(
     }
 
     obj.finish()?;
-    Ok(NativeConnectionPolicyPlan { global, profiles })
+    Ok(NativeConnectionPolicyPlan {
+        global,
+        explicit_global_handshake_secs: parsed_global.explicit_handshake_secs,
+        profiles,
+    })
 }
 
 struct ParsedValues {
     values: NativePolicyValues,
+    explicit_handshake_secs: Option<NonZeroU64>,
     explicit_conn_idle_secs: Option<NonZeroU64>,
     explicit_uplink_only_secs: Option<NonZeroU64>,
     explicit_downlink_only_secs: Option<NonZeroU64>,
@@ -485,6 +521,7 @@ fn parse_values(
 ) -> Result<ParsedValues, ConfigError> {
     let connect_timeout_secs =
         take_positive_secs(obj, "connectTimeoutSecs", base.connect_timeout_secs)?;
+    let explicit_hs = obj.get_exact("handshakeTimeoutSecs").is_some();
     let handshake_timeout_secs =
         take_positive_secs(obj, "handshakeTimeoutSecs", base.handshake_timeout_secs)?;
     let (conn_idle_timeout_secs, exp_idle) =
@@ -535,6 +572,9 @@ fn parse_values(
             ip_limit,
             rate_limit,
         },
+        explicit_handshake_secs: explicit_hs
+            .then(|| NonZeroU64::new(handshake_timeout_secs))
+            .flatten(),
         explicit_conn_idle_secs: exp_idle.and_then(NonZeroU64::new),
         explicit_uplink_only_secs: exp_uplink.and_then(NonZeroU64::new),
         explicit_downlink_only_secs: exp_downlink.and_then(NonZeroU64::new),

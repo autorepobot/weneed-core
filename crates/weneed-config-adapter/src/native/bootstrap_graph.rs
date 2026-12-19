@@ -475,6 +475,13 @@ impl GraphContext<'_> {
                 tu.domain_resolver(),
                 tu.discovery(),
             ),
+            OutboundProtocolPlan::Nowhere(nw)
+                if nw.carrier() == super::nowhere::NowhereCarrier::Quic =>
+            (
+                matches!(nw.server().address, AddressPlan::Domain(_)),
+                nw.domain_resolver(),
+                nw.discovery(),
+            ),
             protocol => {
                 let Some(server) = protocol.stream_server() else {
                     return;

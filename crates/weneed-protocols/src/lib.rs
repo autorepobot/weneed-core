@@ -94,7 +94,8 @@ pub mod policy_types;
     feature = "transport-quic",
     feature = "transport-xhttp-h3",
     feature = "transport-tuic",
-    feature = "transport-hysteria2"
+    feature = "transport-hysteria2",
+    all(feature = "transport-nowhere", feature = "quic")
 ))]
 pub mod quic_happy_eyeballs;
 pub mod stats_hooks;
@@ -154,6 +155,10 @@ pub mod hysteria_realm;
 
 // TUIC v5
 pub mod tuic;
+
+// Nowhere (NW3)
+#[cfg(feature = "transport-nowhere")]
+pub mod nowhere;
 
 // Shadowsocks
 pub mod shadowsocks_accounts;

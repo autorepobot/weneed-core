@@ -167,6 +167,8 @@ pub struct HoppingUdpSocket {
     hopping: NativeQuicHoppingPlan,
     dialer: HopDialFn,
     closed: AtomicBool,
+    endpoint_driver_attached: AtomicBool,
+    stop_notify: Arc<tokio::sync::Notify>,
     state: Mutex<HoppingState>,
     reader_waker: Mutex<Option<Waker>>,
     writer_waker: Mutex<Option<Waker>>,
@@ -198,6 +200,8 @@ impl HoppingUdpSocket {
             hopping,
             dialer,
             closed: AtomicBool::new(false),
+            endpoint_driver_attached: AtomicBool::new(false),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
             state: Mutex::new(HoppingState {
                 current: initial_socket,
                 previous: None,
@@ -236,6 +240,33 @@ impl HoppingUdpSocket {
 
     pub fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
+    }
+
+    /// Spawns a tracked proactive hopping loop onto `aux` that dials candidate sockets on
+    /// schedule and stages each one into `endpoint` via `begin_rebind_abstract` so Quinn
+    /// independently pre-validates return reachability (`PATH_CHALLENGE` / `PATH_RESPONSE`)
+    /// with a reserved spare remote CID before switching the active transmit path.
+    ///
+    /// Holds only a `Weak<HoppingUdpSocket>` inside the spawned task; `HoppingUdpSocket`
+    /// never stores `quinn::Endpoint`, preventing any reference cycle.
+    pub fn start_endpoint_hopping(
+        self: &Arc<Self>,
+        endpoint: &quinn::Endpoint,
+        aux: &Arc<crate::runtime::Tasks>,
+    ) {
+        if self.hopping.interval_secs.1 == 0
+            || self.closed.load(Ordering::Acquire)
+            || self.endpoint_driver_attached.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let endpoint = endpoint.clone();
+        let weak = Arc::downgrade(self);
+        let stop_notify = Arc::clone(&self.stop_notify);
+        aux.spawn(async move {
+            run_endpoint_hopping_loop(weak, stop_notify, endpoint).await;
+        });
     }
 
     fn wake_rw(&self) {
@@ -258,6 +289,9 @@ impl HoppingUdpSocket {
     }
 
     fn maybe_trigger_hop(&self) {
+        if self.endpoint_driver_attached.load(Ordering::Acquire) {
+            return;
+        }
         let Some(interval) = sample_hop_interval(self.hopping.interval_secs) else {
             return;
         };
@@ -334,6 +368,402 @@ impl HoppingUdpSocket {
     fn canonicalize(&self, meta: &mut [RecvMeta], count: usize) {
         for item in meta.iter_mut().take(count) {
             item.addr = self.canonical_remote;
+        }
+    }
+}
+
+struct HopCandidateSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+    canonical_remote: SocketAddr,
+    destination: SocketAddr,
+}
+
+/// Zero-socket proactive QUIC port-hopping controller for pooled `quinn::Endpoint` sessions.
+///
+/// Separates long-lived hopping schedule and dial state from physical UDP sockets and pollers:
+/// the initial socket `S0` and all subsequent hop sockets `S1, S2, ...` are wrapped in
+/// `HopCandidateSocket` and owned solely by `quinn::Endpoint` and `ConnectionDriver`, so every
+/// superseded socket (including `S0`) closes promptly once its bounded drain window expires.
+pub struct HoppingController {
+    canonical_remote: SocketAddr,
+    hopping: NativeQuicHoppingPlan,
+    dialer: HopDialFn,
+    closed: AtomicBool,
+    endpoint_driver_attached: AtomicBool,
+    stop_notify: Arc<tokio::sync::Notify>,
+    next_hop_at: Mutex<Option<Instant>>,
+}
+
+impl std::fmt::Debug for HoppingController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HoppingController")
+            .field("canonical_remote", &self.canonical_remote)
+            .field("interval_secs", &self.hopping.interval_secs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HoppingController {
+    /// Wraps `initial_socket` into an endpoint-owned `AsyncUdpSocket` and returns the decoupled,
+    /// zero-socket `HoppingController` handle for `SessionResources`.
+    #[must_use]
+    pub fn bind_initial(
+        canonical_remote: SocketAddr,
+        initial_destination: SocketAddr,
+        initial_socket: Arc<dyn AsyncUdpSocket>,
+        hopping: NativeQuicHoppingPlan,
+        dialer: HopDialFn,
+    ) -> (Arc<dyn AsyncUdpSocket>, Arc<Self>) {
+        let endpoint_socket: Arc<dyn AsyncUdpSocket> = Arc::new(HopCandidateSocket {
+            inner: initial_socket,
+            canonical_remote,
+            destination: initial_destination,
+        });
+        let next_hop_at = sample_hop_interval(hopping.interval_secs).map(|d| Instant::now() + d);
+        let controller = Arc::new(Self {
+            canonical_remote,
+            hopping,
+            dialer,
+            closed: AtomicBool::new(false),
+            endpoint_driver_attached: AtomicBool::new(false),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
+            next_hop_at: Mutex::new(next_hop_at),
+        });
+        (endpoint_socket, controller)
+    }
+
+    pub fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
+    }
+
+    /// Spawns a tracked proactive hopping loop onto `aux` that dials candidate sockets on
+    /// schedule and stages each one into `endpoint` via `begin_rebind_abstract`.
+    pub fn start_endpoint_hopping(
+        self: &Arc<Self>,
+        endpoint: &quinn::Endpoint,
+        aux: &Arc<crate::runtime::Tasks>,
+    ) {
+        if self.hopping.interval_secs.1 == 0
+            || self.closed.load(Ordering::Acquire)
+            || self.endpoint_driver_attached.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let endpoint = endpoint.clone();
+        let weak = Arc::downgrade(self);
+        let stop_notify = Arc::clone(&self.stop_notify);
+        aux.spawn(async move {
+            run_controller_hopping_loop(weak, stop_notify, endpoint).await;
+        });
+    }
+}
+
+async fn run_controller_hopping_loop(
+    weak: Weak<HoppingController>,
+    stop_notify: Arc<tokio::sync::Notify>,
+    endpoint: quinn::Endpoint,
+) {
+    loop {
+        let sleep_notified = stop_notify.notified();
+        tokio::pin!(sleep_notified);
+        sleep_notified.as_mut().enable();
+
+        let next_deadline = {
+            let Some(this) = weak.upgrade() else {
+                break;
+            };
+            if this.closed.load(Ordering::Acquire) {
+                break;
+            }
+            *this
+                .next_hop_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let Some(deadline) = next_deadline else {
+            break;
+        };
+
+        tokio::select! {
+            biased;
+            () = &mut sleep_notified => break,
+            () = tokio::time::sleep_until(deadline.into()) => {}
+        }
+
+        if endpoint.has_candidate_rebind_in_flight() {
+            let settle_notified = stop_notify.notified();
+            tokio::pin!(settle_notified);
+            settle_notified.as_mut().enable();
+            let closed = weak
+                .upgrade()
+                .is_none_or(|this| this.closed.load(Ordering::Acquire));
+            if closed {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = &mut settle_notified => break,
+                () = endpoint.wait_candidate_rebind_settled() => {}
+            }
+        }
+
+        endpoint.reap_expired_prev_socket();
+
+        let dial_notified = stop_notify.notified();
+        tokio::pin!(dial_notified);
+        dial_notified.as_mut().enable();
+
+        let dial_step = {
+            let Some(this) = weak.upgrade() else {
+                break;
+            };
+            if this.closed.load(Ordering::Acquire) {
+                break;
+            }
+            if let Ok(dest) = sample_hop_destination(this.canonical_remote, &this.hopping) {
+                Some((dest, (this.dialer)(dest)))
+            } else {
+                *this
+                    .next_hop_at
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    sample_hop_interval(this.hopping.interval_secs).map(|d| Instant::now() + d);
+                None
+            }
+        };
+        let Some((next_dest, dial_fut)) = dial_step else {
+            continue;
+        };
+
+        let dial_result = tokio::select! {
+            biased;
+            () = &mut dial_notified => break,
+            res = dial_fut => res,
+        };
+
+        let Some(this) = weak.upgrade() else {
+            break;
+        };
+        if this.closed.load(Ordering::Acquire) {
+            break;
+        }
+
+        let schedule_ok = {
+            let mut next_slot = this
+                .next_hop_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if this.closed.load(Ordering::Acquire) {
+                false
+            } else {
+                *next_slot =
+                    sample_hop_interval(this.hopping.interval_secs).map(|d| Instant::now() + d);
+                true
+            }
+        };
+        if !schedule_ok {
+            break;
+        }
+
+        if let Ok(new_sock) = dial_result {
+            let candidate_socket: Arc<dyn AsyncUdpSocket> = Arc::new(HopCandidateSocket {
+                inner: new_sock,
+                canonical_remote: this.canonical_remote,
+                destination: next_dest,
+            });
+            if endpoint.begin_rebind_abstract(candidate_socket).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for HopCandidateSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HopCandidateSocket")
+            .field("canonical_remote", &self.canonical_remote)
+            .field("destination", &self.destination)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncUdpSocket for HopCandidateSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Arc::clone(&self.inner).create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        let mapped = Transmit {
+            destination: self.destination,
+            ecn: transmit.ecn,
+            contents: transmit.contents,
+            segment_size: transmit.segment_size,
+            src_ip: None,
+        };
+        match self.inner.try_send(&mapped) {
+            Ok(()) => Ok(()),
+            Err(err) if is_soft_udp_error(&err) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        match self.inner.poll_recv(cx, buffers, meta) {
+            Poll::Ready(Ok(count)) => {
+                for item in meta.iter_mut().take(count) {
+                    item.addr = self.canonical_remote;
+                }
+                Poll::Ready(Ok(count))
+            }
+            Poll::Ready(Err(err)) if is_soft_udp_error(&err) => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+async fn run_endpoint_hopping_loop(
+    weak: Weak<HoppingUdpSocket>,
+    stop_notify: Arc<tokio::sync::Notify>,
+    endpoint: quinn::Endpoint,
+) {
+    loop {
+        let sleep_notified = stop_notify.notified();
+        tokio::pin!(sleep_notified);
+        sleep_notified.as_mut().enable();
+
+        let next_deadline = {
+            let Some(this) = weak.upgrade() else {
+                break;
+            };
+            if this.closed.load(Ordering::Acquire) {
+                break;
+            }
+            this.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next_hop_at
+        };
+        let Some(deadline) = next_deadline else {
+            break;
+        };
+
+        tokio::select! {
+            biased;
+            () = &mut sleep_notified => break,
+            () = tokio::time::sleep_until(deadline.into()) => {}
+        }
+
+        if endpoint.has_candidate_rebind_in_flight() {
+            let settle_notified = stop_notify.notified();
+            tokio::pin!(settle_notified);
+            settle_notified.as_mut().enable();
+            let closed = weak
+                .upgrade()
+                .is_none_or(|this| this.closed.load(Ordering::Acquire));
+            if closed {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = &mut settle_notified => break,
+                () = endpoint.wait_candidate_rebind_settled() => {}
+            }
+        }
+
+        endpoint.reap_expired_prev_socket();
+
+        let dial_notified = stop_notify.notified();
+        tokio::pin!(dial_notified);
+        dial_notified.as_mut().enable();
+
+        let dial_step = {
+            let Some(this) = weak.upgrade() else {
+                break;
+            };
+            if this.closed.load(Ordering::Acquire) {
+                break;
+            }
+            if let Ok(dest) = sample_hop_destination(this.canonical_remote, &this.hopping) {
+                Some((dest, (this.dialer)(dest)))
+            } else {
+                this.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .next_hop_at =
+                    sample_hop_interval(this.hopping.interval_secs).map(|d| Instant::now() + d);
+                None
+            }
+        };
+        let Some((next_dest, dial_fut)) = dial_step else {
+            continue;
+        };
+
+        let dial_result = tokio::select! {
+            biased;
+            () = &mut dial_notified => break,
+            res = dial_fut => res,
+        };
+
+        let Some(this) = weak.upgrade() else {
+            break;
+        };
+        if this.closed.load(Ordering::Acquire) {
+            break;
+        }
+
+        let schedule_ok = {
+            let mut state = this
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.hop_in_flight = false;
+            if this.closed.load(Ordering::Acquire) {
+                false
+            } else {
+                state.next_hop_at =
+                    sample_hop_interval(this.hopping.interval_secs).map(|d| Instant::now() + d);
+                true
+            }
+        };
+        if !schedule_ok {
+            break;
+        }
+
+        if let Ok(new_sock) = dial_result {
+            let candidate_socket: Arc<dyn AsyncUdpSocket> = Arc::new(HopCandidateSocket {
+                inner: new_sock,
+                canonical_remote: this.canonical_remote,
+                destination: next_dest,
+            });
+            if endpoint.begin_rebind_abstract(candidate_socket).is_err() {
+                break;
+            }
         }
     }
 }

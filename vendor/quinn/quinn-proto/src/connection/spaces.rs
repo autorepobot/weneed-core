@@ -2,7 +2,7 @@ use std::{
     cmp,
     collections::{BTreeMap, VecDeque},
     mem,
-    ops::{Bound, Index, IndexMut, Range},
+    ops::{Bound, Index, IndexMut},
 };
 
 use rand::{Rng, RngExt};
@@ -339,16 +339,16 @@ pub struct Retransmits {
 }
 
 impl Retransmits {
-    pub(super) fn retire_cids(&mut self, cids: Range<u64>) -> Result<(), TransportError> {
+    pub(super) fn retire_cids(&mut self, cids: &[u64]) -> Result<(), TransportError> {
         // We don't bother counting in-flight frames because those are bounded by congestion control.
-        let num = cids.end.saturating_sub(cids.start);
+        let num = cids.len() as u64;
         if (self.retire_cids.len() as u64).saturating_add(num) > Self::MAX_PENDING_RETIRED_CIDS {
             return Err(TransportError::CONNECTION_ID_LIMIT_ERROR(
                 "queued too many retired CIDs",
             ));
         }
 
-        self.retire_cids.extend(cids);
+        self.retire_cids.extend_from_slice(cids);
         Ok(())
     }
 

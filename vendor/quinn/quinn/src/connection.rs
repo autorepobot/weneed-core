@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    collections::VecDeque,
     fmt,
     future::Future,
     io,
@@ -20,7 +21,7 @@ use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
 use tracing::{Instrument, Span, debug_span};
 
 use crate::{
-    ConnectionEvent, Duration, Instant, VarInt,
+    ConnectionEvent, DriverEndpointEvent, Duration, Instant, VarInt,
     mutex::Mutex,
     recv_stream::RecvStream,
     runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller},
@@ -28,8 +29,8 @@ use crate::{
     udp_transmit,
 };
 use proto::{
-    ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent,
-    StreamId, congestion::Controller,
+    CandidatePathOutcome, ConnectionError, ConnectionHandle, ConnectionStats, Dir, Side,
+    StreamEvent, StreamId, congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -44,7 +45,7 @@ impl Connecting {
     pub(crate) fn new(
         handle: ConnectionHandle,
         conn: proto::Connection,
-        endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+        endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, DriverEndpointEvent)>,
         conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
         socket: Arc<dyn AsyncUdpSocket>,
         runtime: Arc<dyn Runtime>,
@@ -288,7 +289,14 @@ impl ConnectionDriverCompletion {
 
 impl Drop for ConnectionDriver {
     fn drop(&mut self) {
-        let drained = self.conn.state.lock("driver done").inner.is_drained();
+        let drained = {
+            let mut state = self.conn.state.lock("driver done");
+            state.inner.cancel_candidate_path(None);
+            state.candidate_socket = None;
+            state.sync_candidate_socket_outcome();
+            state.forward_endpoint_events();
+            state.inner.is_drained()
+        };
         let completion = &self.conn.shared.driver_completion;
         completion
             .state
@@ -968,7 +976,7 @@ impl ConnectionRef {
     fn new(
         handle: ConnectionHandle,
         conn: proto::Connection,
-        endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+        endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, DriverEndpointEvent)>,
         conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
         on_handshake_data: oneshot::Sender<()>,
         on_connected: oneshot::Sender<bool>,
@@ -987,12 +995,14 @@ impl ConnectionRef {
                 timer_deadline: None,
                 conn_events,
                 endpoint_events,
+                pending_driver_events: VecDeque::new(),
                 blocked_writers: FxHashMap::default(),
                 blocked_readers: FxHashMap::default(),
                 stopped: FxHashMap::default(),
                 error: None,
                 io_poller: socket.clone().create_io_poller(),
                 socket,
+                candidate_socket: None,
                 runtime,
                 send_buffer: Vec::new(),
                 buffered_transmit: None,
@@ -1059,6 +1069,14 @@ pub(crate) struct Shared {
     ref_count: AtomicUsize,
 }
 
+struct CandidateSocketState {
+    generation: u64,
+    socket: Arc<dyn AsyncUdpSocket>,
+    poller: Pin<Box<dyn UdpPoller>>,
+    send_buffer: Vec<u8>,
+    buffered_transmit: Option<proto::Transmit>,
+}
+
 pub(crate) struct State {
     pub(crate) inner: proto::Connection,
     driver: Option<Waker>,
@@ -1069,7 +1087,8 @@ pub(crate) struct State {
     timer: Option<Pin<Box<dyn AsyncTimer>>>,
     timer_deadline: Option<Instant>,
     conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
-    endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+    endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, DriverEndpointEvent)>,
+    pending_driver_events: VecDeque<DriverEndpointEvent>,
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
     pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
@@ -1077,6 +1096,7 @@ pub(crate) struct State {
     pub(crate) error: Option<ConnectionError>,
     socket: Arc<dyn AsyncUdpSocket>,
     io_poller: Pin<Box<dyn UdpPoller>>,
+    candidate_socket: Option<CandidateSocketState>,
     runtime: Arc<dyn Runtime>,
     send_buffer: Vec<u8>,
     /// We buffer a transmit when the underlying I/O would block
@@ -1088,8 +1108,116 @@ impl State {
         self.runtime.now()
     }
 
+    fn sync_candidate_socket_outcome(&mut self) {
+        while let Some(outcome) = self.inner.poll_candidate_outcome() {
+            match outcome {
+                CandidatePathOutcome::Committed {
+                    generation,
+                    drain_duration,
+                } => {
+                    if self
+                        .candidate_socket
+                        .as_ref()
+                        .is_some_and(|c| c.generation == generation)
+                    {
+                        if let Some(cand) = self.candidate_socket.take() {
+                            if let Some(t) = self.buffered_transmit.take() {
+                                drop(
+                                    self.socket
+                                        .try_send(&udp_transmit(&t, &self.send_buffer[..t.size])),
+                                );
+                            }
+                            self.socket = cand.socket;
+                            self.io_poller = cand.poller;
+                        }
+                    }
+                    self.pending_driver_events
+                        .push_back(DriverEndpointEvent::CandidateCommitted {
+                            generation,
+                            drain_duration,
+                        });
+                }
+                CandidatePathOutcome::Aborted { generation } => {
+                    if self
+                        .candidate_socket
+                        .as_ref()
+                        .is_some_and(|c| c.generation == generation)
+                    {
+                        self.candidate_socket = None;
+                    }
+                    self.pending_driver_events
+                        .push_back(DriverEndpointEvent::CandidateAborted { generation });
+                }
+            }
+        }
+    }
+
+    fn drive_candidate_transmit(&mut self, cx: &mut Context, now: Instant) -> bool {
+        let mut transmits = 0;
+        loop {
+            let Some(cand) = self.candidate_socket.as_mut() else {
+                return false;
+            };
+            let cand_generation = cand.generation;
+
+            let t = match cand.buffered_transmit.take() {
+                Some(t) => t,
+                None => {
+                    cand.send_buffer.clear();
+                    let Some((generation, t)) = self
+                        .inner
+                        .poll_candidate_transmit(now, &mut cand.send_buffer)
+                    else {
+                        break;
+                    };
+                    if generation != cand_generation {
+                        break;
+                    }
+                    transmits += 1;
+                    t
+                }
+            };
+
+            match cand.poller.as_mut().poll_writable(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Pending => {
+                    cand.buffered_transmit = Some(t);
+                    return false;
+                }
+                Poll::Ready(Err(_)) => {
+                    self.inner.cancel_candidate_path(Some(cand_generation));
+                    self.sync_candidate_socket_outcome();
+                    return false;
+                }
+            }
+
+            let len = t.size;
+            match cand
+                .socket
+                .try_send(&udp_transmit(&t, &cand.send_buffer[..len]))
+            {
+                Ok(()) => {}
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    cand.buffered_transmit = Some(t);
+                    continue;
+                }
+                Err(_) => {
+                    self.inner.cancel_candidate_path(Some(cand_generation));
+                    self.sync_candidate_socket_outcome();
+                    return false;
+                }
+            }
+
+            if transmits >= MAX_TRANSMIT_DATAGRAMS {
+                return true;
+            }
+        }
+        false
+    }
+
     fn drive_transmit(&mut self, cx: &mut Context) -> io::Result<bool> {
         let now = self.runtime.now();
+        let candidate_keep_going = self.drive_candidate_transmit(cx, now);
         let mut transmits = 0;
 
         let max_datagrams = self
@@ -1153,13 +1281,19 @@ impl State {
             }
         }
 
-        Ok(false)
+        Ok(candidate_keep_going)
     }
 
     fn forward_endpoint_events(&mut self) {
+        while let Some(driver_event) = self.pending_driver_events.pop_front() {
+            drop(self.endpoint_events.send((self.handle, driver_event)));
+        }
         while let Some(event) = self.inner.poll_endpoint_events() {
             // If the endpoint driver is gone, noop.
-            let _ = self.endpoint_events.send((self.handle, event));
+            drop(
+                self.endpoint_events
+                    .send((self.handle, DriverEndpointEvent::Proto(event))),
+            );
         }
     }
 
@@ -1172,12 +1306,49 @@ impl State {
         loop {
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(socket))) => {
+                    self.inner.cancel_candidate_path(None);
+                    self.candidate_socket = None;
+                    self.sync_candidate_socket_outcome();
                     self.socket = socket;
                     self.io_poller = self.socket.clone().create_io_poller();
                     self.inner.local_address_changed();
                 }
+                Poll::Ready(Some(ConnectionEvent::BeginCandidateRebind {
+                    generation,
+                    socket,
+                })) => {
+                    let now = self.runtime.now();
+                    let started = self.inner.begin_candidate_path(now, generation);
+                    self.sync_candidate_socket_outcome();
+                    if started {
+                        let poller = socket.clone().create_io_poller();
+                        self.candidate_socket = Some(CandidateSocketState {
+                            generation,
+                            socket,
+                            poller,
+                            send_buffer: Vec::new(),
+                            buffered_transmit: None,
+                        });
+                    }
+                }
+                Poll::Ready(Some(ConnectionEvent::CancelCandidateRebind { generation })) => {
+                    self.inner.cancel_candidate_path(Some(generation));
+                    if self
+                        .candidate_socket
+                        .as_ref()
+                        .is_some_and(|cand| cand.generation == generation)
+                    {
+                        self.candidate_socket = None;
+                    }
+                    self.sync_candidate_socket_outcome();
+                }
                 Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
                     self.inner.handle_event(event);
+                    self.sync_candidate_socket_outcome();
+                }
+                Poll::Ready(Some(ConnectionEvent::CandidateProto { generation, event })) => {
+                    self.inner.handle_candidate_event(generation, event);
+                    self.sync_candidate_socket_outcome();
                 }
                 Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
                     self.close(error_code, reason, shared);
@@ -1261,6 +1432,7 @@ impl State {
         let now = self.runtime.now();
         if now >= deadline {
             self.inner.handle_timeout(now);
+            self.sync_candidate_socket_outcome();
             self.timer_deadline = None;
             return true;
         }
@@ -1288,6 +1460,7 @@ impl State {
 
         // The deadline elapsed in the window between the clock check and poll.
         self.inner.handle_timeout(self.runtime.now());
+        self.sync_candidate_socket_outcome();
         self.timer_deadline = None;
         true
     }
@@ -1322,6 +1495,8 @@ impl State {
 
     fn close(&mut self, error_code: VarInt, reason: Bytes, shared: &Shared) {
         self.inner.close(self.runtime.now(), error_code, reason);
+        self.candidate_socket = None;
+        self.sync_candidate_socket_outcome();
         self.terminate(ConnectionError::LocallyClosed, shared);
         self.wake();
     }
@@ -1345,11 +1520,23 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        if let Some(cand) = self.candidate_socket.take() {
+            drop(self.endpoint_events.send((
+                self.handle,
+                DriverEndpointEvent::CandidateAborted {
+                    generation: cand.generation,
+                },
+            )));
+        }
+        while let Some(driver_event) = self.pending_driver_events.pop_front() {
+            drop(self.endpoint_events.send((self.handle, driver_event)));
+        }
         if !self.inner.is_drained() {
             // Ensure the endpoint can tidy up
-            let _ = self
-                .endpoint_events
-                .send((self.handle, proto::EndpointEvent::drained()));
+            drop(self.endpoint_events.send((
+                self.handle,
+                DriverEndpointEvent::Proto(proto::EndpointEvent::drained()),
+            )));
         }
     }
 }

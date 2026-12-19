@@ -1228,6 +1228,7 @@ mod tests {
                 ws_domain_mode: crate::vless_raw_native::WsDomainResolutionMode::Startup,
                 quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
                 quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+                resource_budgets: None,
                 runtime: None,
             },
         )

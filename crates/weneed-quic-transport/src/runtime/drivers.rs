@@ -378,7 +378,7 @@ impl Tasks {
         joins.abort_all();
     }
 
-    pub(super) async fn stop_auxiliary(&self) {
+    pub(crate) async fn stop_auxiliary(&self) {
         // Close admission under the spawn lock before cancelling parents
         // and nested readers. A normal auxiliary stop is not a forced drain.
         let mut joins = self.take_supervisors();

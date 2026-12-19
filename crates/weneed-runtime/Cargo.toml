@@ -25,6 +25,7 @@ production = [
     "transport-xhttp-h3",
     "transport-hysteria2",
     "transport-tuic",
+    "transport-nowhere",
 ]
 # Proxy datagrams and DNS detours without a TUN device.
 udp-relay = [
@@ -75,6 +76,8 @@ transport-anytls = ["dep:weneed-anytls-session", "weneed-platform-net/transport-
 transport-hysteria2 = ["quic", "dep:weneed-h3-transport", "dep:serde_json", "weneed-platform-net/transport-hysteria2", "weneed-protocols/transport-hysteria2", "weneed-tun-platform?/transport-hysteria2"]
 # TUIC v5 over shared QUIC transport.
 transport-tuic = ["quic", "dep:serde_json", "weneed-platform-net/transport-tuic", "weneed-protocols/transport-tuic", "weneed-tun-platform?/transport-tuic"]
+# Nowhere (NW3) direct Portal and Vector over TLS 1.3 and optional shared QUIC transport.
+transport-nowhere = ["weneed-platform-net/transport-nowhere", "weneed-protocols/transport-nowhere"]
 # Optional non-recursive file event hints. Independent verification always remains enabled.
 native-file-watch = ["dep:notify"]
 # Explicit H1/plain application-bridge experiment; does not enable H3.

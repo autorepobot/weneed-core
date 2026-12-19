@@ -297,30 +297,27 @@ impl RawIo {
         }
     }
 
-    pub fn tls_server_cert_not_after_unix_secs(&self) -> Option<i64> {
+    pub fn tls_peer_certificates(
+        &self,
+    ) -> Option<&[rustls::pki_types::CertificateDer<'static>]> {
         match self {
-            Self::Tls(stream) => stream
-                .peer_certificates()
-                .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs),
-            Self::AntiDpiTls(stream) => stream
-                .peer_certificates()
-                .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs),
-            Self::TfoTls(stream) => stream
-                .peer_certificates()
-                .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs),
+            Self::Tls(stream) => stream.peer_certificates(),
+            Self::AntiDpiTls(stream) => stream.peer_certificates(),
+            Self::TfoTls(stream) => stream.peer_certificates(),
             #[cfg(unix)]
-            Self::UnixTls(stream) => stream
-                .peer_certificates()
-                .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs),
+            Self::UnixTls(stream) => stream.peer_certificates(),
             #[cfg(feature = "transport-mkcp")]
-            Self::MkcpTls { stream, .. } => stream
-                .peer_certificates()
-                .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs),
-            Self::Prefixed(stream) => stream.io.tls_server_cert_not_after_unix_secs(),
-            Self::Shadowsocks(stream) => stream.get_ref().tls_server_cert_not_after_unix_secs(),
-            Self::Network(network) => network.inner.tls_server_cert_not_after_unix_secs(),
+            Self::MkcpTls { stream, .. } => stream.peer_certificates(),
+            Self::Prefixed(stream) => stream.io.tls_peer_certificates(),
+            Self::Shadowsocks(stream) => stream.get_ref().tls_peer_certificates(),
+            Self::Network(network) => network.inner.tls_peer_certificates(),
             _ => None,
         }
+    }
+
+    pub fn tls_server_cert_not_after_unix_secs(&self) -> Option<i64> {
+        self.tls_peer_certificates()
+            .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs)
     }
 
     #[must_use]

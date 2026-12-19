@@ -4,7 +4,6 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rustls::ProtocolVersion::{TLSv1_2, TLSv1_3};
@@ -45,6 +44,16 @@ pub struct TlsSessionMeta {
 
 impl TlsSessionMeta {
     #[must_use]
+    pub fn from_guard(guard: weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard) -> Self {
+        Self {
+            tls_auth_gen: guard.tls_auth_gen,
+            client_cert_gen: guard.client_cert_gen,
+            cert_not_after_unix_secs: guard.cert_not_after_unix_secs,
+            ntp_clock: guard.ntp_clock,
+        }
+    }
+
+    #[must_use]
     pub fn into_guard(self) -> weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard {
         weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard {
             tls_auth_gen: self.tls_auth_gen,
@@ -67,11 +76,7 @@ pub struct PreparedTlsClient {
     pub(super) versions: weneed_config_adapter::TlsVersions,
     pub(super) require_tls13: bool,
     pub(super) ech: Option<weneed_tls_certs::ech_client::PreparedClientEch>,
-    pub(super) tls_auth_gen: Option<Arc<std::sync::atomic::AtomicU64>>,
-    pub(super) client_cert_gen: Option<Arc<std::sync::atomic::AtomicU64>>,
-    pub(super) client_cert_resolver: Option<Arc<weneed_tls_certs::live_reload::LiveClientCertResolver>>,
-    pub(super) static_client_leaf_der: Option<rustls::pki_types::CertificateDer<'static>>,
-    pub(super) ntp_clock: Option<Arc<weneed_platform_net::NtpClock>>,
+    pub(super) session_template: weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate,
 }
 
 impl PreparedTlsClient {
@@ -95,6 +100,7 @@ impl PreparedTlsClient {
             None => weneed_tls_certs::raw_tls_config::prepared_client_meta(plan)
                 .map_err(VlessRawPrepareError::TlsConfiguration)?,
         };
+        let session_template = meta.session_template();
         let ech = weneed_tls_certs::ech_client::PreparedClientEch::prepare_raw(plan, roots, false, false)
             .map_err(VlessRawPrepareError::TlsConfiguration)?;
         let server_name = weneed_tls_certs::client_tls_verifier::effective_client_server_name(plan, None)
@@ -105,11 +111,7 @@ impl PreparedTlsClient {
             versions: plan.options().versions,
             require_tls13: false,
             ech,
-            tls_auth_gen: meta.tls_auth_gen,
-            client_cert_gen: meta.client_cert_gen,
-            client_cert_resolver: meta.client_cert_resolver,
-            static_client_leaf_der: meta.static_client_leaf_der,
-            ntp_clock: meta.ntp_clock,
+            session_template,
         })
     }
 
@@ -123,73 +125,14 @@ impl PreparedTlsClient {
         &self,
         stream: &RawTlsAsyncStream<IO>,
     ) -> TlsSessionMeta {
-        let server_not_after = stream
-            .peer_certificates()
-            .and_then(weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs);
-        let client_leaf = self
-            .static_client_leaf_der
-            .clone()
-            .or_else(|| {
-                self.client_cert_resolver
-                    .as_ref()
-                    .and_then(|resolver| resolver.current_leaf_der())
-            });
-        let client_not_after = client_leaf
-            .as_ref()
-            .and_then(|der| weneed_tls_certs::raw_tls_config::cert_not_after_unix_secs(der.as_ref()));
-        let cert_not_after_unix_secs = match (server_not_after, client_not_after) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        TlsSessionMeta {
-            tls_auth_gen: self
-                .tls_auth_gen
-                .as_ref()
-                .map(|g| (Arc::clone(g), g.load(Ordering::Acquire))),
-            client_cert_gen: self
-                .client_cert_gen
-                .as_ref()
-                .map(|g| (Arc::clone(g), g.load(Ordering::Acquire))),
-            cert_not_after_unix_secs,
-            ntp_clock: self.ntp_clock.clone(),
-        }
+        TlsSessionMeta::from_guard(self.session_template.capture(stream.peer_certificates()))
     }
 
     pub fn capture_raw_io_meta(&self, io: &RawIo) -> TlsSessionMeta {
-        if let Some(stream) = io.tls_stream() {
-            return self.capture_session_meta(stream);
-        }
-        let server_not_after = io.tls_server_cert_not_after_unix_secs();
-        let client_leaf = self
-            .static_client_leaf_der
-            .clone()
-            .or_else(|| {
-                self.client_cert_resolver
-                    .as_ref()
-                    .and_then(|resolver| resolver.current_leaf_der())
-            });
-        let client_not_after = client_leaf
-            .as_ref()
-            .and_then(|der| weneed_tls_certs::raw_tls_config::cert_not_after_unix_secs(der.as_ref()));
-        let cert_not_after_unix_secs = match (server_not_after, client_not_after) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        TlsSessionMeta {
-            tls_auth_gen: self
-                .tls_auth_gen
-                .as_ref()
-                .map(|g| (Arc::clone(g), g.load(Ordering::Acquire))),
-            client_cert_gen: self
-                .client_cert_gen
-                .as_ref()
-                .map(|g| (Arc::clone(g), g.load(Ordering::Acquire))),
-            cert_not_after_unix_secs,
-            ntp_clock: self.ntp_clock.clone(),
-        }
+        TlsSessionMeta::from_guard(self.session_template.capture(io.tls_peer_certificates()))
     }
 
-    async fn with_ech_retry<T, F, Fut>(
+    pub(crate) async fn with_ech_retry<T, F, Fut>(
         &self,
         deadline: Instant,
         cancel: &CancellationToken,
@@ -606,7 +549,7 @@ impl PreparedTlsClient {
         }
     }
 
-    pub(super) async fn handshake_tls_io<IO>(
+    pub(crate) async fn handshake_tls_io<IO>(
         &self,
         config: &Arc<rustls::ClientConfig>,
         io: IO,
@@ -762,11 +705,7 @@ mod tests {
             versions: Tls12And13,
             require_tls13: false,
             ech: None,
-            tls_auth_gen: None,
-            client_cert_gen: None,
-            client_cert_resolver: None,
-            static_client_leaf_der: None,
-            ntp_clock: None,
+            session_template: weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate::default(),
         };
         (Arc::new(server_cfg), prepared)
     }
@@ -965,6 +904,7 @@ mod tests {
                     ws_domain_mode: crate::vless_raw_native::WsDomainResolutionMode::Startup,
                     quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
                     quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+                    resource_budgets: None,
                     runtime: None,
                 },
             )
@@ -1054,6 +994,7 @@ mod tests {
                     ws_domain_mode: crate::vless_raw_native::types::WsDomainResolutionMode::Startup,
                     quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
                     quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+                    resource_budgets: None,
                     runtime: None,
                 },
             )

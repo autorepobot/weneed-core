@@ -14,8 +14,9 @@ use crate::{
     DEFAULT_QUIC_SERVER_INIT_CONN_RECEIVE_WINDOW, DEFAULT_QUIC_SERVER_INIT_STREAM_RECEIVE_WINDOW,
     DEFAULT_QUIC_SERVER_MAX_CONN_RECEIVE_WINDOW, DEFAULT_QUIC_SERVER_MAX_STREAM_RECEIVE_WINDOW,
     EffectiveQuicWindows, GeneralQuicLimits, NativeHysteria2InboundPlan,
-    NativeHysteria2OutboundPlan, NativeQuicWindowPlan, NativeTuicInboundPlan,
-    NativeTuicOutboundPlan, TuicUdpEncoding,
+    NativeHysteria2OutboundPlan, NativeNowhereInboundPlan, NativeNowhereOutboundPlan,
+    NativeQuicWindowPlan, NativeTuicInboundPlan, NativeTuicOutboundPlan, NowhereCarrier,
+    TuicUdpEncoding,
 };
 
 pub const DEFAULT_QUIC_PROXY_SEND_WINDOW: u64 = 10 * 1024 * 1024;
@@ -86,6 +87,55 @@ impl NativeTuicInboundPlan {
     }
 }
 
+impl NativeNowhereInboundPlan {
+    #[must_use]
+    pub const fn datagram_queues(&self) -> QuicDatagrams {
+        if self.udp_relay() {
+            QuicDatagrams::Relay
+        } else {
+            QuicDatagrams::Disabled
+        }
+    }
+
+    /// Computes the exact per-connection QUIC memory reservation for this Nowhere Portal inbound,
+    /// including `quic.udpQueueBytes` when `udpRelay` is enabled (`None` for TLS-only inbounds).
+    #[must_use]
+    pub fn quic_reservation(&self, limits: GeneralQuicLimits) -> Option<u64> {
+        let quic = self.quic()?;
+        Some(
+            quic.windows
+                .proxy_windows(true, limits)
+                .reservation_with_extra(false, self.datagram_queues(), self.effective_udp_queue_bytes()),
+        )
+    }
+}
+
+impl NativeNowhereOutboundPlan {
+    #[must_use]
+    pub const fn datagram_queues(&self) -> QuicDatagrams {
+        if self.udp_relay() {
+            QuicDatagrams::Relay
+        } else {
+            QuicDatagrams::Disabled
+        }
+    }
+
+    /// Computes the exact per-connection QUIC memory reservation for this Nowhere Vector outbound,
+    /// including `quic.udpQueueBytes` when `udpRelay` is enabled (`None` for TLS outbounds).
+    #[must_use]
+    pub fn quic_reservation(&self, limits: GeneralQuicLimits) -> Option<u64> {
+        if self.carrier() != NowhereCarrier::Quic {
+            return None;
+        }
+        let quic = self.quic()?;
+        Some(
+            quic.windows
+                .proxy_windows(false, limits)
+                .reservation_with_extra(false, self.datagram_queues(), self.effective_udp_queue_bytes()),
+        )
+    }
+}
+
 impl NativeQuicWindowPlan {
     #[must_use]
     pub fn proxy_windows(self, server: bool, limits: GeneralQuicLimits) -> EffectiveQuicWindows {
@@ -152,6 +202,18 @@ impl EffectiveQuicWindows {
             self.max_conn
         };
         queues.with_windows(quic_window_bytes(receive, self.send))
+    }
+
+    /// Extends [`Self::reservation`] with protocol-level upper-layer datagram/reassembly queues
+    /// (such as Nowhere `settings.quic.udpQueueBytes`).
+    #[must_use]
+    pub const fn reservation_with_extra(
+        self,
+        chrome: bool,
+        queues: QuicDatagrams,
+        extra_bytes: u64,
+    ) -> u64 {
+        self.reservation(chrome, queues).saturating_add(extra_bytes)
     }
 }
 

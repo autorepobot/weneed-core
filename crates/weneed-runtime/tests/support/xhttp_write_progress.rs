@@ -186,6 +186,7 @@ fn packet_fixture(encrypted: bool, outcome: Outcome) -> PacketFixture {
             ws_domain_mode: weneed_protocols::vless_raw_native::WsDomainResolutionMode::Startup,
             quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
             quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+            resource_budgets: None,
             runtime: None,
         },
     )

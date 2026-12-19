@@ -34,6 +34,7 @@ pub(in crate::native) use ech::{
 };
 pub(super) use reality::{resolve_reality_server_detours, validate_reality_server_post_compile};
 use reality::reality_with_default;
+pub(in crate::native) use trust::json_trust_has_nameless_anchor;
 pub(super) use trust::{ClientVerificationOptions, parse_client_verification_fields};
 
 #[derive(Clone, Copy)]
@@ -331,10 +332,11 @@ pub(super) fn parse_proxy_outbound_security(
                 && settings.get_exact("serverName").is_none()
                 && settings.get_exact("verifyServerNames").is_none()
                 && settings.get_exact("insecure").and_then(Value::as_bool) != Some(true)
+                && !json_trust_has_nameless_anchor(settings.get_exact("trust"))
             {
                 return Err(invalid(
                     settings.field_path("serverName"),
-                    "Unix outbound TLS requires security.settings.serverName or verifyServerNames",
+                    "Unix outbound TLS requires security.settings.serverName, verifyServerNames, or pinnedCertSha256Only",
                 ));
             }
             let mut overrides = parse_client_hello_overrides(&mut settings)?;
@@ -853,10 +855,11 @@ fn tls(
                 && settings.get_exact("serverName").is_none()
                 && settings.get_exact("verifyServerNames").is_none()
                 && settings.get_exact("insecure").and_then(Value::as_bool) != Some(true)
+                && !json_trust_has_nameless_anchor(settings.get_exact("trust"))
             {
                 return Err(invalid(
                     settings.field_path("serverName"),
-                    "Unix outbound TLS requires security.settings.serverName or verifyServerNames",
+                    "Unix outbound TLS requires security.settings.serverName, verifyServerNames, or pinnedCertSha256Only",
                 ));
             }
             let ech_obj = take_object(&mut settings, "ech")?;

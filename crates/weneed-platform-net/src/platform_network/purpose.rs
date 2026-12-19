@@ -71,6 +71,12 @@ socket_purposes! {
     /// `TUIC v5` carrier UDP, independently covered from Hysteria 2 / VLESS QUIC / DNS UDP.
     #[cfg(feature = "transport-tuic")]
     TuicUdp = 15 => Udp,
+    /// `Nowhere` physical TCP carrier (`TLS 1.3` with optional Morph stream masking).
+    #[cfg(feature = "transport-nowhere")]
+    NowhereTcp = 16 => Tcp,
+    /// `Nowhere` physical UDP carrier (`QUIC v1` with optional Morph datagram masking).
+    #[cfg(all(feature = "transport-nowhere", feature = "quic"))]
+    NowhereQuic = 17 => Udp,
     /// Trojan raw physical TCP carrying ordinary TLS for both TCP and UDP sessions.
     #[cfg(feature = "experimental-vless-raw-async")]
     TrojanRawTcp = 8 => Tcp,

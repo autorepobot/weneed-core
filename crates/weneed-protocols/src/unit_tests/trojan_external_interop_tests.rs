@@ -79,6 +79,7 @@ fn endpoint(config: &CoreConfigPlan) -> RawEndpoint {
             ws_domain_mode: WsDomainResolutionMode::Scoped,
             quic_general: config.quic(),
             quic_limits: config.quic_limits(),
+            resource_budgets: None,
             runtime: None,
         },
     )

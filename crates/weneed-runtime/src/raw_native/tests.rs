@@ -52,13 +52,21 @@ fn stream_config(tcp: bool) -> CoreConfigPlan {
         ("hysteria2", json!({"password":"test-account"})),
         #[cfg(feature = "transport-tuic")]
         ("tuic", json!({"uuid":UUID,"password":"test-account"})),
+        #[cfg(feature = "transport-nowhere")]
+        (
+            "nowhere",
+            json!({
+                "carrier": "tls",
+                "key": "0123456789abcdef0123456789abcdef"
+            }),
+        ),
     ] {
         settings["tcpRelay"] = json!(tcp);
         let mut node = json!({
             "tag":name,"protocol":name,"server":{"address":"127.0.0.1","port":port},
             "settings":settings
         });
-        if matches!(name, "anytls" | "trojan" | "hysteria2" | "tuic") {
+        if matches!(name, "anytls" | "trojan" | "hysteria2" | "tuic" | "nowhere") {
             node["security"] = json!({"type":"tls","settings":{"serverName":"test.invalid"}});
         }
         nodes.push(node);
@@ -103,6 +111,7 @@ fn prepare(
             ws_domain_mode: WsDomainResolutionMode::Scoped,
             quic_general: plan.quic(),
             quic_limits: plan.quic_limits(),
+            resource_budgets: None,
             runtime: None,
         },
         None,

@@ -255,6 +255,7 @@ pub(super) fn outbound_explicit_handshake_timeout_secs(
         .or_else(|| match outbound.protocol() {
             OutboundProtocolPlan::Hysteria2(plan) => plan.handshake_timeout_secs(),
             OutboundProtocolPlan::Tuic(plan) => plan.handshake_timeout_secs(),
+            OutboundProtocolPlan::Nowhere(plan) => plan.handshake_timeout_secs(),
             _ => None,
         })
 }

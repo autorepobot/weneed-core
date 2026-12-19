@@ -88,6 +88,7 @@ impl PendingNtp {
                         outbound.protocol(),
                         crate::OutboundProtocolPlan::Hysteria2(_)
                             | crate::OutboundProtocolPlan::Tuic(_)
+                            | crate::OutboundProtocolPlan::Nowhere(_)
                     ) || outbound.stream().is_some_and(|stream| {
                         matches!(
                             stream.security(),

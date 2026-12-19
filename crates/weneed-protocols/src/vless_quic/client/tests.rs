@@ -1481,6 +1481,7 @@ async fn g09_quic_client_evicts_and_retires_stale_parent_on_tls_auth_gen_and_exp
             client_cert_resolver: None,
             static_client_leaf_der: None,
             ntp_clock: Some(Arc::clone(&ntp)),
+            ..Default::default()
         }));
 
         let platform = PlatformNetwork::default();

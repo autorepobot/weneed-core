@@ -35,6 +35,7 @@ impl Listeners<'_> {
     #[cfg(any(
         feature = "transport-tuic",
         feature = "transport-hysteria2",
+        all(feature = "transport-nowhere", feature = "quic"),
         feature = "transport-mkcp",
         feature = "transport-quic"
     ))]
@@ -64,7 +65,11 @@ impl Listeners<'_> {
                 index,
                 self.policy.listener().session(),
             );
-            #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+            #[cfg(any(
+                feature = "transport-hysteria2",
+                feature = "transport-tuic",
+                all(feature = "transport-nowhere", feature = "quic")
+            ))]
             {
                 let primary = group
                     .first()
@@ -109,6 +114,30 @@ impl Listeners<'_> {
                         )?;
                         tasks.jobs().spawn(crate::tuic::run_tuic_endpoint(
                             Arc::clone(tuic),
+                            endpoint,
+                            acl,
+                            cost,
+                            primary,
+                            services,
+                            self.budget(index)?,
+                            limits.max_active_sessions(),
+                            Arc::clone(&self.services.resource_budgets.quic_memory),
+                            self.accept_stop.clone(),
+                            self.stop.clone(),
+                        ));
+                        continue;
+                    }
+                    #[cfg(all(feature = "transport-nowhere", feature = "quic"))]
+                    PreparedInboundSlot::Nowhere(portal) => {
+                        let (endpoint, acl, cost) =
+                            weneed_protocols::nowhere::prepare_nowhere_quic_endpoint(
+                                portal,
+                                group,
+                                &services,
+                                limits.max_pending_handshakes(),
+                            )?;
+                        tasks.jobs().spawn(weneed_protocols::nowhere::run_nowhere_quic_endpoint(
+                            Arc::clone(portal),
                             endpoint,
                             acl,
                             cost,

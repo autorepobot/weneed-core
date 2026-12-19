@@ -453,6 +453,11 @@ fn detour_meta_for_outbound(outbound: &OutboundHandlerPlan) -> DetourMeta {
         OutboundProtocolPlan::Hysteria2(hy2) => hy2.endpoint()
             .map_or(TargetHostFamily::Unknown, |ep| address_plan_host_family(&ep.address)),
         OutboundProtocolPlan::Tuic(tuic) => address_plan_host_family(&tuic.endpoint().address),
+        OutboundProtocolPlan::Nowhere(nowhere) => nowhere
+            .direct_endpoint()
+            .map_or(TargetHostFamily::Unknown, |(addr, _)| {
+                address_plan_host_family(addr)
+            }),
         OutboundProtocolPlan::Wireguard(wg) => wireguard_peer_host_family(wg),
         other => other
             .stream_server()
@@ -661,6 +666,7 @@ pub(super) fn prepare_raw_native_detour(
             ws_domain_mode: ws_mode,
             quic_general: source.quic(),
             quic_limits: source.quic_limits(),
+            resource_budgets: crate::connection_budget::current_resource_budgets(),
             runtime: Some(env.owners.runtime(outbound)),
         },
         idx,

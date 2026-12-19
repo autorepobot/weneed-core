@@ -26,6 +26,7 @@ pub enum RemoteTlsTrustExpr {
     CaCertificates(Arc<[TlsMaterial]>),
     CaDirectories(Box<[Box<str>]>),
     PinnedCertificate(Box<[[u8; 32]]>),
+    PinnedCertificateOnly(Box<[[u8; 32]]>),
     PinnedCaCertificate(Box<[[u8; 32]]>),
     PinnedPublicKey(Box<[[u8; 32]]>),
     All(Box<[Self]>),
@@ -53,6 +54,123 @@ impl RemoteTlsTrustExpr {
             Self::CaDirectories(_) => true,
             Self::All(items) | Self::Any(items) => items.iter().any(Self::has_file_sources),
             Self::Not(inner) => inner.has_file_sources(),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when the entire trust expression tree consists solely of positive
+    /// [`Self::PinnedCertificateOnly`] leaves (combined via non-empty [`Self::All`] or
+    /// [`Self::Any`]), with no [`Self::Not`] negations or CA/SAN-verifying branches.
+    #[must_use]
+    pub fn is_pinned_certificate_only(&self) -> bool {
+        match self {
+            Self::PinnedCertificateOnly(_) => true,
+            Self::All(items) | Self::Any(items) => {
+                !items.is_empty() && items.iter().all(Self::is_pinned_certificate_only)
+            }
+            _ => false,
+        }
+    }
+
+    /// Evaluates whether an established TLS session presenting a peer end-entity leaf
+    /// certificate with SHA-256 digest `leaf_sha256` remains trusted after the peer
+    /// certificate chain's `notAfter` timestamp has passed.
+    ///
+    /// - Returns `false` unless [`Self::has_anchor`] is `true` (`not` can never independently
+    ///   grant trust or exempt peer certificate expiry).
+    /// - Evaluates the boolean trust tree when all expiry-enforcing leaf primitives
+    ///   ([`Self::SystemRoots`], [`Self::CaCertificates`], [`Self::CaDirectories`],
+    ///   [`Self::PinnedCertificate`], [`Self::PinnedCaCertificate`], [`Self::PinnedPublicKey`])
+    ///   evaluate to `false` (expired) and [`Self::PinnedCertificateOnly`] evaluates via
+    ///   constant-time comparison of `leaf_sha256`.
+    /// - Evaluates [`Self::Not`] conservatively via Kleene dual negation
+    ///   (`!inner.may_match_ignoring_expiry(leaf_sha256)`): leaf-hash exclusions
+    ///   (`Not(PinnedCertificateOnly(pins))` and `Not(PinnedCertificate(pins))`) succeed
+    ///   when `leaf_sha256` is absent from `pins`, whereas negated CA or SPKI predicates
+    ///   conservatively return `false` so expiry cannot silently invert a CA/SPKI exclusion.
+    #[must_use]
+    pub fn exempts_peer_expiry_for_leaf(&self, leaf_sha256: &[u8; 32]) -> bool {
+        self.has_anchor() && self.eval_post_expiry(leaf_sha256)
+    }
+
+    fn eval_post_expiry(&self, leaf_sha256: &[u8; 32]) -> bool {
+        match self {
+            Self::PinnedCertificateOnly(pins) => pin_list_matches_ct(pins, leaf_sha256),
+            Self::SystemRoots
+            | Self::CaCertificates(_)
+            | Self::CaDirectories(_)
+            | Self::PinnedCertificate(_)
+            | Self::PinnedCaCertificate(_)
+            | Self::PinnedPublicKey(_) => false,
+            Self::Any(items) => items
+                .iter()
+                .any(|item| item.eval_post_expiry(leaf_sha256)),
+            Self::All(items) => {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|item| item.eval_post_expiry(leaf_sha256))
+            }
+            Self::Not(inner) => !inner.may_match_ignoring_expiry(leaf_sha256),
+        }
+    }
+
+    fn may_match_ignoring_expiry(&self, leaf_sha256: &[u8; 32]) -> bool {
+        match self {
+            Self::PinnedCertificateOnly(pins) | Self::PinnedCertificate(pins) => {
+                pin_list_matches_ct(pins, leaf_sha256)
+            }
+            Self::SystemRoots
+            | Self::CaCertificates(_)
+            | Self::CaDirectories(_)
+            | Self::PinnedCaCertificate(_)
+            | Self::PinnedPublicKey(_) => true,
+            Self::All(items) => {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|item| item.may_match_ignoring_expiry(leaf_sha256))
+            }
+            Self::Any(items) => items
+                .iter()
+                .any(|item| item.may_match_ignoring_expiry(leaf_sha256)),
+            Self::Not(inner) => !inner.eval_post_expiry(leaf_sha256),
+        }
+    }
+
+    /// Returns `true` when this trust expression contains only nameless leaf
+    /// predicates (never invoking hostname/SAN verification even inside `not`).
+    #[must_use]
+    pub fn is_nameless_predicate(&self) -> bool {
+        match self {
+            Self::PinnedCertificateOnly(_) => true,
+            Self::Any(items) | Self::All(items) => {
+                !items.is_empty() && items.iter().all(Self::is_nameless_predicate)
+            }
+            Self::Not(inner) => inner.is_nameless_predicate(),
+            Self::SystemRoots
+            | Self::CaCertificates(_)
+            | Self::CaDirectories(_)
+            | Self::PinnedCaCertificate(_)
+            | Self::PinnedCertificate(_)
+            | Self::PinnedPublicKey(_) => false,
+        }
+    }
+
+    /// Returns `true` when this trust expression can positively authenticate a server
+    /// leaf certificate without requiring an SNI hostname or `verifyServerNames`.
+    #[must_use]
+    pub fn has_nameless_anchor(&self) -> bool {
+        match self {
+            Self::PinnedCertificateOnly(_) => true,
+            Self::Any(items) => !items.is_empty() && items.iter().any(Self::has_nameless_anchor),
+            Self::All(items) => {
+                items.iter().any(Self::has_nameless_anchor)
+                    && items.iter().all(|item| match item {
+                        Self::Not(inner) => inner.is_nameless_predicate(),
+                        other => other.has_nameless_anchor(),
+                    })
+            }
             _ => false,
         }
     }
@@ -91,6 +209,7 @@ impl RemoteTlsTrustExpr {
                 }
             }
             Self::PinnedCertificate(pins) => encode_pin_list(4, pins, out),
+            Self::PinnedCertificateOnly(pins) => encode_pin_list(10, pins, out),
             Self::PinnedCaCertificate(pins) => encode_pin_list(5, pins, out),
             Self::PinnedPublicKey(pins) => encode_pin_list(6, pins, out),
             Self::All(children) => {
@@ -194,6 +313,19 @@ pub(crate) fn encode_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 
 pub(crate) fn encode_len_str(out: &mut Vec<u8>, text: &str) {
     encode_len_bytes(out, text.as_bytes());
+}
+
+fn pin_list_matches_ct(pins: &[[u8; 32]], target: &[u8; 32]) -> bool {
+    let mut matched = 0_u8;
+    for pin in pins {
+        let mut diff = 0_u8;
+        for (&lhs, &rhs) in pin.iter().zip(target.iter()) {
+            diff |= lhs ^ rhs;
+        }
+        let eq = ((u16::from(diff).wrapping_sub(1)) >> 8) as u8 & 1;
+        matched |= eq;
+    }
+    matched != 0
 }
 
 fn encode_pin_list(tag: u8, pins: &[[u8; 32]], out: &mut Vec<u8>) {

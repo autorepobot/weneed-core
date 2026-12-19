@@ -35,6 +35,7 @@ impl InboundHandlerPlan {
             Plan::Hysteria2(p) => (Id::Hysteria2, relay(true, p.udp_relay())),
             Plan::HysteriaRealm(_) => (Id::HysteriaRealm, relay(false, false)),
             Plan::Tuic(p) => (Id::Tuic, relay(true, p.udp_relay())),
+            Plan::Nowhere(p) => (Id::Nowhere, relay(p.tcp_relay(), p.udp_relay())),
             Plan::Trojan(p) => (Id::Trojan, relay(true, p.udp_relay())),
             Plan::Shadowsocks(p) => (
                 Id::Shadowsocks,
@@ -92,6 +93,11 @@ impl OutboundHandlerPlan {
             OutboundProtocolPlan::Hysteria2(_)
             | OutboundProtocolPlan::Tuic(_)
             | OutboundProtocolPlan::Wireguard(_) => Network::Udp,
+            OutboundProtocolPlan::Nowhere(p)
+                if p.carrier() == crate::NowhereCarrier::Quic =>
+            {
+                Network::Udp
+            }
             _ if self.stream().is_some_and(|stream| {
                 matches!(
                     stream.network(),
@@ -166,6 +172,7 @@ impl OutboundProtocolPlan {
             Self::AnyTls(p) => ("anytls", transport(p.tcp_relay(), p.udp_relay())),
             Self::Hysteria2(p) => ("hysteria2", transport(p.tcp_relay(), p.udp_relay())),
             Self::Tuic(p) => ("tuic", transport(p.tcp_relay(), p.udp_relay())),
+            Self::Nowhere(p) => ("nowhere", transport(p.tcp_relay(), p.udp_relay())),
             Self::Socks(p) => ("socks", transport(p.tcp_relay(), p.udp_relay())),
             Self::Wireguard(p) => (
                 "wireguard",

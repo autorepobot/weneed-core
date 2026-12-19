@@ -99,6 +99,11 @@ transport-tuic = [
     "dep:serde_json",
     "weneed-platform-net/transport-tuic",
 ]
+transport-nowhere = [
+    "experimental-vless-raw-async",
+    "dep:weneed-nowhere-wire",
+    "weneed-platform-net/transport-nowhere",
+]
 experimental-h1-async = [
     "weneed-platform-net/experimental-h1-async",
     "weneed-xhttp/experimental-h1-async",
@@ -136,6 +141,7 @@ weneed-routing-core = { path = "../weneed-routing-core" }
 weneed-socks-wire = { path = "../weneed-socks-wire" }
 weneed-transport-core = { path = "../weneed-transport-core" }
 weneed-anytls-session = { path = "../weneed-anytls-session", optional = true }
+weneed-nowhere-wire = { path = "../weneed-nowhere-wire", optional = true }
 weneed-quic-transport = { path = "../weneed-quic-transport", optional = true }
 weneed-h3-transport = { path = "../weneed-h3-transport", optional = true, features = [
     "experimental-h3",

@@ -1,0 +1,26 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Nowhere (`NW3`) over QUIC v1: Morph UDP 12-byte MTU deduction, Stream 0
+//! authentication, multi-socket server listener, `HoppingUdpSocket` client pool,
+//! and (`#[cfg(feature = "udp-relay")]`) `DATA`/`FRAGMENT`/`CLOSE` UDP routes.
+
+#[cfg(feature = "udp-relay")]
+mod channel;
+mod client;
+#[cfg(feature = "udp-relay")]
+mod datagram;
+mod establish;
+#[cfg(feature = "udp-relay")]
+mod routes;
+mod server;
+mod session;
+mod transport;
+
+#[cfg(feature = "udp-relay")]
+pub(super) use channel::Channel;
+pub(super) use client::Client;
+pub(super) use server::ListenOriginTracker;
+#[cfg(all(test, feature = "udp-relay"))]
+pub(super) use transport::configure_endpoint_config;
+pub use server::{prepare_nowhere_quic_endpoint, run_nowhere_quic_endpoint};

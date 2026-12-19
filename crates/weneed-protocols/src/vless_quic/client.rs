@@ -2308,13 +2308,7 @@ impl Client {
             ));
         }
         let tls_prepared = weneed_tls_certs::raw_tls_config::prepared_client_meta(tls).map_err(tls_error)?;
-        let tls_meta = Some(weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate {
-            tls_auth_gen: tls_prepared.tls_auth_gen,
-            client_cert_gen: tls_prepared.client_cert_gen,
-            client_cert_resolver: tls_prepared.client_cert_resolver,
-            static_client_leaf_der: tls_prepared.static_client_leaf_der,
-            ntp_clock: tls_prepared.ntp_clock,
-        });
+        let tls_meta = Some(tls_prepared.session_template());
         let mut tls_config = tls_prepared.config;
         let chrome_parrot =
             tls.fingerprint() == Some(weneed_config_adapter::BrowserFingerprint::Chrome133);
@@ -3187,13 +3181,7 @@ impl PreparedDnsQuic {
         limits: weneed_config_adapter::GeneralQuicLimits,
     ) -> Result<Self, RawTlsConfigError> {
         let (tls_prepared, identity) = weneed_tls_certs::raw_tls_config::prepared_dns_client_meta(tls)?;
-        let tls_meta = Some(weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate {
-            tls_auth_gen: tls_prepared.tls_auth_gen,
-            client_cert_gen: tls_prepared.client_cert_gen,
-            client_cert_resolver: tls_prepared.client_cert_resolver,
-            static_client_leaf_der: tls_prepared.static_client_leaf_der,
-            ntp_clock: tls_prepared.ntp_clock,
-        });
+        let tls_meta = Some(tls_prepared.session_template());
         let mut tls_config = tls_prepared.config;
         let chrome_parrot =
             tls.fingerprint() == Some(weneed_config_adapter::BrowserFingerprint::Chrome133);
@@ -3275,13 +3263,7 @@ impl PreparedDnsQuic {
         limits: weneed_config_adapter::GeneralQuicLimits,
     ) -> Result<Self, RawTlsConfigError> {
         let (tls_prepared, identity) = weneed_tls_certs::raw_tls_config::prepared_dns_client_meta(tls)?;
-        let tls_meta = Some(weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate {
-            tls_auth_gen: tls_prepared.tls_auth_gen,
-            client_cert_gen: tls_prepared.client_cert_gen,
-            client_cert_resolver: tls_prepared.client_cert_resolver,
-            static_client_leaf_der: tls_prepared.static_client_leaf_der,
-            ntp_clock: tls_prepared.ntp_clock,
-        });
+        let tls_meta = Some(tls_prepared.session_template());
         let mut tls_config = tls_prepared.config;
         let chrome_parrot =
             tls.fingerprint() == Some(weneed_config_adapter::BrowserFingerprint::Chrome133);

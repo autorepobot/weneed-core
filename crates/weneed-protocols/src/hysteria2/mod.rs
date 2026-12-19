@@ -14,7 +14,11 @@ pub mod masquerade;
 pub mod obfs;
 #[cfg(feature = "transport-hysteria2")]
 pub mod protocol;
-#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+#[cfg(any(
+    feature = "transport-hysteria2",
+    feature = "transport-tuic",
+    all(feature = "transport-nowhere", feature = "quic")
+))]
 pub(crate) mod quic_ech;
 #[cfg(feature = "transport-hysteria2")]
 pub mod server;

@@ -43,8 +43,17 @@ pub fn effective_client_server_name(
         return ServerName::try_from(plan.server_name().to_owned())
             .map_err(|_| RawTlsConfigError::InvalidServerName);
     }
-    if plan.disable_sni() || plan.insecure() || plan.verify_server_names().is_some() {
+    if plan.disable_sni()
+        || plan.insecure()
+        || plan.verify_server_names().is_some()
+        || plan
+            .trust()
+            .is_some_and(RemoteTlsTrustExpr::has_nameless_anchor)
+    {
         let ip = peer_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    if let Some(ip) = peer_ip {
         return Ok(ServerName::IpAddress(ip.into()));
     }
     Err(RawTlsConfigError::InvalidServerName)
@@ -83,6 +92,7 @@ pub fn collect_trust_paths(expr: &RemoteTlsTrustExpr) -> (Vec<PathBuf>, Vec<Path
             RemoteTlsTrustExpr::Not(inner) => walk(inner, files, dirs),
             RemoteTlsTrustExpr::SystemRoots
             | RemoteTlsTrustExpr::PinnedCertificate(_)
+            | RemoteTlsTrustExpr::PinnedCertificateOnly(_)
             | RemoteTlsTrustExpr::PinnedCaCertificate(_)
             | RemoteTlsTrustExpr::PinnedPublicKey(_) => {}
         }
@@ -100,6 +110,7 @@ pub fn strip_pins_from_trust(expr: &RemoteTlsTrustExpr) -> Option<RemoteTlsTrust
         | RemoteTlsTrustExpr::CaCertificates(_)
         | RemoteTlsTrustExpr::CaDirectories(_) => Some(expr.clone()),
         RemoteTlsTrustExpr::PinnedCertificate(_)
+        | RemoteTlsTrustExpr::PinnedCertificateOnly(_)
         | RemoteTlsTrustExpr::PinnedCaCertificate(_)
         | RemoteTlsTrustExpr::PinnedPublicKey(_) => None,
         RemoteTlsTrustExpr::All(items) => {
@@ -435,6 +446,7 @@ enum LoadedTrust {
     CustomRoots(Arc<dyn ServerCertVerifier>),
     EmptyRoots,
     Leaf(Box<[[u8; 32]]>),
+    LeafOnly(Box<[[u8; 32]]>),
     Ca(Box<[[u8; 32]]>),
     PublicKey(Box<[[u8; 32]]>),
     All(Box<[Self]>),
@@ -514,6 +526,7 @@ impl LoadedTrust {
                 }
             }
             RemoteTlsTrustExpr::PinnedCertificate(pins) => Self::Leaf(pins.clone()),
+            RemoteTlsTrustExpr::PinnedCertificateOnly(pins) => Self::LeafOnly(pins.clone()),
             RemoteTlsTrustExpr::PinnedCaCertificate(pins) => Self::Ca(pins.clone()),
             RemoteTlsTrustExpr::PinnedPublicKey(pins) => Self::PublicKey(pins.clone()),
             RemoteTlsTrustExpr::All(items) => Self::All(
@@ -561,18 +574,28 @@ impl LoadedTrust {
             Self::EmptyRoots => Err(TlsError::InvalidCertificate(CertificateError::UnknownIssuer)),
             Self::Leaf(pins) => {
                 let hash = sha256_arr(end_entity.as_ref());
-                if !pins.contains(&hash) {
+                if !pin_list_matches(pins, &hash) {
                     return Err(TlsError::InvalidCertificate(
                         CertificateError::ApplicationVerificationFailure,
                     ));
                 }
                 verify_leaf_usage_and_name(end_entity, names, now)
             }
+            Self::LeafOnly(pins) => {
+                let hash = sha256_arr(end_entity.as_ref());
+                if pin_list_matches(pins, &hash) {
+                    Ok(())
+                } else {
+                    Err(TlsError::InvalidCertificate(
+                        CertificateError::ApplicationVerificationFailure,
+                    ))
+                }
+            }
             Self::PublicKey(pins) => {
                 let (_, cert) = parse_x509_certificate(end_entity.as_ref())
                     .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
                 let hash = sha256_arr(cert.public_key().raw);
-                if !pins.contains(&hash) {
+                if !pin_list_matches(pins, &hash) {
                     return Err(TlsError::InvalidCertificate(
                         CertificateError::ApplicationVerificationFailure,
                     ));
@@ -702,6 +725,16 @@ fn verify_pinned_ca_chain(
     Err(TlsError::InvalidCertificate(
         CertificateError::ApplicationVerificationFailure,
     ))
+}
+
+fn pin_list_matches(pins: &[[u8; 32]], actual: &[u8; 32]) -> bool {
+    let mut matched = 0u8;
+    for pin in pins {
+        matched |= u8::from(
+            aws_lc_rs::constant_time::verify_slices_are_equal(actual, pin).is_ok(),
+        );
+    }
+    matched != 0
 }
 
 fn sha256_arr(bytes: &[u8]) -> [u8; 32] {
@@ -951,5 +984,660 @@ mod tests {
                 .verify_server_cert(&cert, &[], &peer_ip, &[], UnixTime::now())
                 .is_err()
         );
+    }
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            write!(&mut out, "{b:02x}").expect("hex formatting");
+        }
+        out
+    }
+
+    fn expired_localhost_client_eku_cert() -> (CertificateDer<'static>, KeyPair, [u8; 32]) {
+        let kp = KeyPair::generate().expect("generate keypair");
+        let mut params =
+            CertificateParams::new(vec!["localhost".to_owned()]).expect("cert params");
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params.self_signed(&kp).expect("self-sign cert");
+        let der = CertificateDer::from(cert.der().to_vec());
+        let pin = sha256_arr(der.as_ref());
+        (der, kp, pin)
+    }
+
+    fn tls13_server_config_with_cert_and_key(
+        cert_der: CertificateDer<'static>,
+        signing_kp: &KeyPair,
+    ) -> Arc<rustls::ServerConfig> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(signing_kp.serialize_der().into());
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3 server versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .expect("server cert/key");
+        cfg.alpn_protocols = vec![b"nw3".to_vec()];
+        Arc::new(cfg)
+    }
+
+    #[derive(Debug)]
+    struct FixedCertifiedKeyResolver(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for FixedCertifiedKeyResolver {
+        fn resolve(
+            &self,
+            _client_hello: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    fn drive_tls13_handshake(
+        client: &mut rustls::ClientConnection,
+        server: &mut rustls::ServerConnection,
+    ) -> Result<(), rustls::Error> {
+        use std::io::{Read as _, Write as _};
+
+        for _ in 0..32 {
+            let mut progressed = false;
+            if client.wants_write() {
+                let mut buf = Vec::new();
+                client.write_tls(&mut buf).expect("client write_tls");
+                let mut slice = buf.as_slice();
+                while !slice.is_empty() {
+                    server.read_tls(&mut slice).expect("server read_tls");
+                    server.process_new_packets()?;
+                }
+                progressed = true;
+            }
+            if server.wants_write() {
+                let mut buf = Vec::new();
+                server.write_tls(&mut buf).expect("server write_tls");
+                let mut slice = buf.as_slice();
+                while !slice.is_empty() {
+                    client.read_tls(&mut slice).expect("client read_tls");
+                    client.process_new_packets()?;
+                }
+                progressed = true;
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                client
+                    .writer()
+                    .write_all(b"ping")
+                    .expect("client payload write");
+                let mut buf = Vec::new();
+                client.write_tls(&mut buf).expect("flush client payload");
+                let mut slice = buf.as_slice();
+                server.read_tls(&mut slice).expect("server read payload");
+                server.process_new_packets()?;
+                let mut got = [0u8; 4];
+                server
+                    .reader()
+                    .read_exact(&mut got)
+                    .expect("server payload read");
+                assert_eq!(&got, b"ping");
+                return Ok(());
+            }
+            assert!(progressed, "TLS 1.3 handshake stalled without progress");
+        }
+        panic!("TLS 1.3 handshake exceeded iteration bound");
+    }
+
+    fn raw_client_for_endpoint(
+        server_obj: &serde_json::Value,
+        tls_settings: &serde_json::Value,
+    ) -> (RawTlsClientPlan, Vec<String>) {
+        let cfg = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": "s",
+                "protocol": "socks",
+                "listen": {"address": "127.0.0.1", "port": 10808},
+                "settings": {"versions": ["5"], "udpRelay": false}
+            }],
+            "outbound": [{
+                "tag": "p",
+                "protocol": "vless",
+                "server": server_obj,
+                "security": {"type": "tls", "settings": tls_settings},
+                "settings": {"uuid": "11111111-2222-4333-8444-555555555555"}
+            }],
+            "route": {"final": "p"}
+        });
+        let plan = weneed_config_adapter::parse_native_config_json_for_platform(
+            &cfg.to_string(),
+            None,
+            weneed_config_adapter::TunHostPlatform::Linux,
+        )
+        .expect("valid test config");
+        let warnings = plan
+            .warnings()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let StreamSecurityPlan::Tls(tls) = plan.outbounds()[0]
+            .stream()
+            .expect("vless stream")
+            .security()
+        else {
+            panic!("expected tls");
+        };
+        (tls.raw_client().expect("raw client").clone(), warnings)
+    }
+
+    #[test]
+    fn pinned_cert_sha256_only_tls13_handshake_accepts_wrong_san_expired_and_non_server_eku() {
+        let (cert_der, kp, pin) = expired_localhost_client_eku_cert();
+        let pin_hex = hex_lower(&pin);
+        let server_cfg = tls13_server_config_with_cert_and_key(cert_der, &kp);
+
+        // 1. Dial IP literal 127.0.0.1 against expired self-signed `localhost` cert lacking serverAuth EKU.
+        let (raw_ip, warnings_ip) = raw_client_for_endpoint(
+            &json!({"address": "127.0.0.1", "port": 2000}),
+            &json!({
+                "alpn": ["nw3"],
+                "trust": {"pinnedCertSha256Only": [pin_hex]}
+            }),
+        );
+        assert!(warnings_ip.is_empty(), "unexpected warnings: {warnings_ip:?}");
+        let client_cfg_ip = crate::raw_tls_config::prepared_client(&raw_ip)
+            .expect("prepare client for IP literal");
+        let name_ip =
+            effective_client_server_name(&raw_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+                .expect("effective ServerName for IP literal");
+        let mut client_conn =
+            rustls::ClientConnection::new(client_cfg_ip, name_ip).expect("client conn");
+        let mut server_conn =
+            rustls::ServerConnection::new(Arc::clone(&server_cfg)).expect("server conn");
+        drive_tls13_handshake(&mut client_conn, &mut server_conn)
+            .expect("TLS 1.3 handshake must pass with pinnedCertSha256Only");
+        assert_eq!(
+            client_conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(client_conn.alpn_protocol(), Some(b"nw3".as_slice()));
+        let template_ip = crate::raw_tls_config::prepared_client_meta(&raw_ip)
+            .expect("prepare client meta for IP literal")
+            .session_template();
+        let guard = template_ip.capture(client_conn.peer_certificates());
+        assert!(
+            !guard.is_stale(),
+            "centralized session_template().capture() must exempt expired pinnedCertSha256Only leaf"
+        );
+        assert_eq!(guard.cert_not_after_unix_secs, None);
+
+        // 2. Dial mismatched domain `portal.invalid`.
+        let (raw_domain, _) = raw_client_for_endpoint(
+            &json!({"address": "127.0.0.1", "port": 2000}),
+            &json!({
+                "serverName": "portal.invalid",
+                "alpn": ["nw3"],
+                "trust": {"pinnedCertSha256Only": [Base64::encode_string(&pin)]}
+            }),
+        );
+        let client_cfg_dom = crate::raw_tls_config::prepared_client(&raw_domain)
+            .expect("prepare client for mismatched domain");
+        let name_dom = effective_client_server_name(&raw_domain, None)
+            .expect("effective ServerName for portal.invalid");
+        let mut client_dom =
+            rustls::ClientConnection::new(client_cfg_dom, name_dom).expect("client conn");
+        let mut server_dom =
+            rustls::ServerConnection::new(Arc::clone(&server_cfg)).expect("server conn");
+        drive_tls13_handshake(&mut client_dom, &mut server_dom)
+            .expect("TLS 1.3 handshake must ignore mismatched serverName SAN");
+
+        // 3. Empty serverName (`unixPath` / `hopping.ips` omitting `server.address`) falls back to IpAddress.
+        let (raw_hop, _) = raw_client_for_endpoint(
+            &json!({"unixPath": "/tmp/portal.sock"}),
+            &json!({
+                "alpn": ["nw3"],
+                "trust": {"pinnedCertSha256Only": [hex_lower(&pin)]}
+            }),
+        );
+        assert_eq!(raw_hop.server_name(), "");
+        assert!(matches!(
+            effective_client_server_name(&raw_hop, None),
+            Ok(ServerName::IpAddress(_))
+        ));
+        let hop_name =
+            effective_client_server_name(&raw_hop, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+                .expect("fallback peer_ip ServerName");
+        let client_cfg_hop =
+            crate::raw_tls_config::prepared_client(&raw_hop).expect("prepare hopping client");
+        let mut client_hop =
+            rustls::ClientConnection::new(client_cfg_hop, hop_name).expect("client conn");
+        let mut server_hop =
+            rustls::ServerConnection::new(Arc::clone(&server_cfg)).expect("server conn");
+        drive_tls13_handshake(&mut client_hop, &mut server_hop)
+            .expect("TLS 1.3 handshake must pass with empty serverName + pinnedCertSha256Only");
+
+        // 4. Contrast: regular `pinnedCertSha256` rejects the exact same expired/wrong-SAN/EKU cert.
+        let (raw_strict, _) = raw_client_for_endpoint(
+            &json!({"address": "127.0.0.1", "port": 2000}),
+            &json!({
+                "alpn": ["nw3"],
+                "trust": {"pinnedCertSha256": [hex_lower(&pin)]}
+            }),
+        );
+        let strict_cfg =
+            crate::raw_tls_config::prepared_client(&raw_strict).expect("prepare strict client");
+        let strict_name =
+            effective_client_server_name(&raw_strict, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+                .expect("strict name");
+        let mut strict_client =
+            rustls::ClientConnection::new(strict_cfg, strict_name).expect("strict client conn");
+        let mut strict_server =
+            rustls::ServerConnection::new(server_cfg).expect("strict server conn");
+        assert!(
+            drive_tls13_handshake(&mut strict_client, &mut strict_server).is_err(),
+            "regular pinnedCertSha256 must still reject expired/wrong-SAN/wrong-EKU leaf"
+        );
+    }
+
+    #[test]
+    fn pinned_cert_sha256_only_tls13_handshake_rejects_wrong_pin_and_tampered_signature() {
+        let (cert_der, kp, pin) = expired_localhost_client_eku_cert();
+        let server_cfg = tls13_server_config_with_cert_and_key(cert_der.clone(), &kp);
+
+        // 1. Wrong pin must fail during TLS 1.3 handshake.
+        let (raw_wrong_pin, _) = raw_client_for_endpoint(
+            &json!({"address": "127.0.0.1", "port": 2000}),
+            &json!({
+                "alpn": ["nw3"],
+                "trust": {"pinnedCertSha256Only": [hex_lower(&[0x99_u8; 32])]}
+            }),
+        );
+        let wrong_cfg =
+            crate::raw_tls_config::prepared_client(&raw_wrong_pin).expect("wrong pin client");
+        let peer_name =
+            effective_client_server_name(&raw_wrong_pin, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+                .expect("peer name");
+        let mut wrong_client =
+            rustls::ClientConnection::new(wrong_cfg, peer_name.clone()).expect("client");
+        let mut real_server =
+            rustls::ServerConnection::new(server_cfg).expect("server");
+        let wrong_err = drive_tls13_handshake(&mut wrong_client, &mut real_server)
+            .expect_err("mismatched leaf pin must fail TLS 1.3 handshake");
+        assert!(
+            matches!(
+                wrong_err,
+                rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure
+                )
+            ),
+            "unexpected wrong-pin error: {wrong_err:?}"
+        );
+
+        // 2. Impersonator replays the exact pinned leaf DER (matching `pinnedCertSha256Only`)
+        //    but signs TLS 1.3 `CertificateVerify` with a different private key.
+        let attacker_kp = KeyPair::generate().expect("attacker keypair");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let attacker_key = provider
+            .key_provider
+            .load_private_key(rustls::pki_types::PrivateKeyDer::Pkcs8(
+                attacker_kp.serialize_der().into(),
+            ))
+            .expect("load attacker signing key");
+        let forged_ck = Arc::new(rustls::sign::CertifiedKey::new(
+            vec![cert_der],
+            attacker_key,
+        ));
+        let mut forged_server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(FixedCertifiedKeyResolver(forged_ck)));
+        forged_server_cfg.alpn_protocols = vec![b"nw3".to_vec()];
+
+        let (raw_valid_pin, _) = raw_client_for_endpoint(
+            &json!({"address": "127.0.0.1", "port": 2000}),
+            &json!({
+                "alpn": ["nw3"],
+                "trust": {"pinnedCertSha256Only": [hex_lower(&pin)]}
+            }),
+        );
+        let valid_cfg =
+            crate::raw_tls_config::prepared_client(&raw_valid_pin).expect("valid pin client");
+        let mut victim_client =
+            rustls::ClientConnection::new(valid_cfg, peer_name).expect("victim client");
+        let mut forged_server =
+            rustls::ServerConnection::new(Arc::new(forged_server_cfg)).expect("forged server");
+        let sig_err = drive_tls13_handshake(&mut victim_client, &mut forged_server)
+            .expect_err("forged TLS 1.3 CertificateVerify signature must be rejected");
+        assert!(
+            matches!(
+                sig_err,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)
+            ),
+            "expected BadSignature on forged TLS 1.3 handshake signature, got: {sig_err:?}"
+        );
+    }
+
+    #[test]
+    fn pinned_cert_sha256_only_warns_on_verify_server_names_and_rejects_server_mtls() {
+        let (cert_der, _kp, pin) = expired_localhost_client_eku_cert();
+        let other_pin = [0x11_u8; 32];
+
+        // Explicit verifyServerNames + pure pinnedCertSha256Only emits ConfigWarning;
+        // multi-pin rotation accepts second pin.
+        let (raw_warn, warnings) = raw_client_for_endpoint(
+            &json!({"address": "127.0.0.1", "port": 2000}),
+            &json!({
+                "alpn": ["nw3"],
+                "verifyServerNames": ["ignored.example"],
+                "trust": {"pinnedCertSha256Only": [hex_lower(&other_pin), hex_lower(&pin)]}
+            }),
+        );
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert!(
+            warnings[0].contains("pinnedCertSha256Only"),
+            "warning must explain pinnedCertSha256Only hostname skip: {:?}",
+            warnings[0]
+        );
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier =
+            build_raw_client_verifier(&raw_warn, None, &provider).expect("rotation verifier");
+        let name = ServerName::try_from("other.invalid".to_owned()).expect("server name");
+        verifier
+            .verify_server_cert(&cert_der, &[], &name, &[], UnixTime::now())
+            .expect("multi-pin rotation must accept matching leaf pin");
+
+        // Server inbound mTLS `clientAuth.trust` must reject `pinnedCertSha256Only`.
+        let mtls_cfg = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": "in-tls",
+                "protocol": "socks",
+                "listen": {"address": "127.0.0.1", "port": 10808},
+                "settings": {"versions": ["5"], "udpRelay": false},
+                "security": {
+                    "type": "tls",
+                    "settings": {
+                        "certificates": [{
+                            "certPem": "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----",
+                            "keyPem": "-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----"
+                        }],
+                        "clientAuth": {
+                            "enabled": true,
+                            "required": true,
+                            "trust": {"pinnedCertSha256Only": [hex_lower(&pin)]}
+                        }
+                    }
+                }
+            }],
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {"final": "direct"}
+        });
+        let err = parse_native_config_json(&mtls_cfg.to_string())
+            .expect_err("server inbound clientAuth.trust must reject pinnedCertSha256Only");
+        assert!(
+            err.to_string().contains("clientAuth.trust.pinnedCertSha256Only"),
+            "unexpected mTLS error: {err}"
+        );
+    }
+
+    #[test]
+    fn session_template_capture_enforces_exact_mixed_trust_peer_expiry_matrix() {
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, date_time_ymd};
+        use weneed_platform_net::NtpClock;
+
+        let clock = Arc::new(NtpClock::default());
+        let set_clock_secs = |target_secs: i64| {
+            let target_ms = target_secs * 1000;
+            let offset = target_ms - weneed_platform_net::ntp_clock::system_now_unix_ms();
+            clock.apply_sample(offset, target_ms, 1);
+        };
+
+        // Build a CA (valid until 2045) + CA-issued server leaf (valid until 2035)
+        // + independent already-expired self-signed leaf (expired in 2021).
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.not_before = date_time_ymd(2020, 1, 1);
+        ca_params.not_after = date_time_ymd(2045, 1, 1);
+        let ca_issuer =
+            CertifiedIssuer::self_signed(ca_params, KeyPair::generate().expect("ca key"))
+                .expect("ca self-sign");
+        let ca_pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            Base64::encode_string(ca_issuer.as_ref().der())
+        );
+
+        let mut ca_leaf_params =
+            CertificateParams::new(vec!["ca-server.example".to_owned()]).expect("leaf params");
+        ca_leaf_params.not_before = date_time_ymd(2020, 1, 1);
+        ca_leaf_params.not_after = date_time_ymd(2035, 1, 1);
+        let ca_leaf_kp = KeyPair::generate().expect("ca leaf key");
+        let ca_leaf = ca_leaf_params
+            .signed_by(&ca_leaf_kp, &ca_issuer)
+            .expect("sign ca leaf");
+        let ca_leaf_der = CertificateDer::from(ca_leaf.der().to_vec());
+        let ca_leaf_pin = sha256_arr(ca_leaf_der.as_ref());
+        let ca_leaf_not_after =
+            crate::raw_tls_config::cert_not_after_unix_secs(ca_leaf_der.as_ref())
+                .expect("ca leaf notAfter");
+
+        let (expired_self_der, _self_kp, self_pin) = expired_localhost_client_eku_cert();
+        let other_pin = [0x55_u8; 32];
+
+        let template_for = |tls_settings: serde_json::Value| {
+            let (raw, _) = raw_client_for_endpoint(
+                &json!({"address": "ca-server.example", "port": 443}),
+                &tls_settings,
+            );
+            let mut tmpl = crate::raw_tls_config::prepared_client_meta(&raw)
+                .expect("prepare meta")
+                .session_template();
+            tmpl.ntp_clock = Some(Arc::clone(&clock));
+            tmpl
+        };
+
+        // 1. Omitted `trust` (default SystemRoots): enforces peer `server_not_after`.
+        set_clock_secs(1_893_456_000); // 2030-01-01
+        let default_tmpl = template_for(json!({}));
+        let g_default = default_tmpl.capture(Some(std::slice::from_ref(&ca_leaf_der)));
+        assert_eq!(g_default.cert_not_after_unix_secs, Some(ca_leaf_not_after));
+        assert!(!g_default.is_stale());
+        set_clock_secs(ca_leaf_not_after);
+        assert!(g_default.is_stale());
+
+        // 2. Legacy `pinnedCertSha256`: enforces peer `server_not_after`.
+        let legacy_tmpl =
+            template_for(json!({"trust": {"pinnedCertSha256": [hex_lower(&ca_leaf_pin)]}}));
+        let g_legacy = legacy_tmpl.capture(Some(std::slice::from_ref(&ca_leaf_der)));
+        assert_eq!(g_legacy.cert_not_after_unix_secs, Some(ca_leaf_not_after));
+        assert!(g_legacy.is_stale());
+
+        // 3. `insecure: true`: BypassInsecure exempts peer `server_not_after`.
+        let insecure_tmpl = template_for(json!({"insecure": true}));
+        assert_eq!(
+            insecure_tmpl.peer_expiry_policy,
+            crate::raw_tls_config::PeerCertExpiryPolicy::BypassInsecure
+        );
+        let g_insecure = insecure_tmpl.capture(Some(std::slice::from_ref(&expired_self_der)));
+        assert_eq!(g_insecure.cert_not_after_unix_secs, None);
+        assert!(!g_insecure.is_stale());
+
+        // 4. `any` ([caCerts, pinnedCertSha256Only]): exempts when presenting pinned self-signed
+        //    leaf, but STILL enforces expiry when presenting CA-authenticated leaf!
+        let any_tmpl = template_for(json!({
+            "trust": {
+                "any": [
+                    {"caCerts": [ca_pem.clone()]},
+                    {"pinnedCertSha256Only": [hex_lower(&self_pin)]}
+                ]
+            }
+        }));
+        let g_any_pin = any_tmpl.capture(Some(std::slice::from_ref(&expired_self_der)));
+        assert_eq!(g_any_pin.cert_not_after_unix_secs, None);
+        assert!(!g_any_pin.is_stale());
+
+        set_clock_secs(1_893_456_000);
+        let g_any_ca = any_tmpl.capture(Some(std::slice::from_ref(&ca_leaf_der)));
+        assert_eq!(g_any_ca.cert_not_after_unix_secs, Some(ca_leaf_not_after));
+        assert!(!g_any_ca.is_stale());
+        set_clock_secs(ca_leaf_not_after);
+        assert!(
+            g_any_ca.is_stale(),
+            "CA-matched branch of `any` must expire once peer cert passes notAfter"
+        );
+
+        // 5. `all` ([caCerts, pinnedCertSha256Only]): MUST STILL EXPIRE even when leaf matches pin!
+        let all_tmpl = template_for(json!({
+            "trust": {
+                "all": [
+                    {"caCerts": [ca_pem.clone()]},
+                    {"pinnedCertSha256Only": [hex_lower(&ca_leaf_pin)]}
+                ]
+            }
+        }));
+        let g_all = all_tmpl.capture(Some(std::slice::from_ref(&ca_leaf_der)));
+        assert_eq!(g_all.cert_not_after_unix_secs, Some(ca_leaf_not_after));
+        assert!(g_all.is_stale());
+
+        // 6. `not`: leaf exclusion (`Not(PinnedCertificate([other]))`) preserves exemption,
+        //    whereas `Not(CaCertificates)` conservatively enforces expiry.
+        let not_leaf_tmpl = template_for(json!({
+            "trust": {
+                "all": [
+                    {"pinnedCertSha256Only": [hex_lower(&self_pin)]},
+                    {"not": {"pinnedCertSha256": [hex_lower(&other_pin)]}}
+                ]
+            }
+        }));
+        let g_not_leaf = not_leaf_tmpl.capture(Some(std::slice::from_ref(&expired_self_der)));
+        assert_eq!(g_not_leaf.cert_not_after_unix_secs, None);
+        assert!(!g_not_leaf.is_stale());
+
+        let not_ca_tmpl = template_for(json!({
+            "trust": {
+                "all": [
+                    {"pinnedCertSha256Only": [hex_lower(&ca_leaf_pin)]},
+                    {"not": {"caCerts": [ca_pem]}}
+                ]
+            }
+        }));
+        let g_not_ca = not_ca_tmpl.capture(Some(std::slice::from_ref(&ca_leaf_der)));
+        assert_eq!(g_not_ca.cert_not_after_unix_secs, Some(ca_leaf_not_after));
+
+        // 7. `NativeRemoteTlsPlan` template builder (`for_remote_tls_plan`).
+        let remote_pin = NativeRemoteTlsPlan {
+            fingerprint: None,
+            disable_pq_key_exchange: false,
+            key_exchange_groups: None,
+            tls12_cipher_suites: None,
+            versions: TlsVersions::Tls13,
+            session_tickets: true,
+            alpn: None,
+            server_name: None,
+            verify_server_names: None,
+            trust: Some(RemoteTlsTrustExpr::PinnedCertificateOnly(Box::new([self_pin]))),
+            trust_auto_reload: false,
+            client_cert: None,
+            insecure: false,
+            ech: None,
+            ktls: weneed_config_adapter::KtlsPlan::default(),
+            key_log_file: None,
+        };
+        let remote_tmpl =
+            crate::raw_tls_config::ClientTlsSessionTemplate::for_remote_tls_plan(Some(&remote_pin), true)
+                .expect("remote template");
+        assert_eq!(
+            remote_tmpl
+                .capture(Some(std::slice::from_ref(&expired_self_der)))
+                .cert_not_after_unix_secs,
+            None
+        );
+        let remote_default =
+            crate::raw_tls_config::ClientTlsSessionTemplate::for_remote_tls_plan(None, true)
+                .expect("default remote template");
+        assert_eq!(
+            remote_default
+                .capture(Some(std::slice::from_ref(&ca_leaf_der)))
+                .cert_not_after_unix_secs,
+            Some(ca_leaf_not_after)
+        );
+    }
+
+    #[test]
+    fn session_template_capture_always_enforces_mtls_client_not_after_even_when_peer_exempted() {
+        use rcgen::{CertificateParams, date_time_ymd};
+        use weneed_platform_net::NtpClock;
+
+        let (expired_server_der, _srv_kp, server_pin) = expired_localhost_client_eku_cert();
+
+        let mut cli_params =
+            CertificateParams::new(vec!["mtls-client.example".to_owned()]).expect("cli params");
+        cli_params.not_before = date_time_ymd(2025, 1, 1);
+        cli_params.not_after = date_time_ymd(2036, 1, 1);
+        let cli_kp = KeyPair::generate().expect("client key");
+        let cli_cert = cli_params.self_signed(&cli_kp).expect("self-sign client cert");
+        let cli_cert_pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            Base64::encode_string(cli_cert.der().as_ref())
+        );
+        let cli_key_pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            Base64::encode_string(&cli_kp.serialize_der())
+        );
+        let cli_not_after =
+            crate::raw_tls_config::cert_not_after_unix_secs(cli_cert.der().as_ref())
+                .expect("client cert notAfter");
+
+        let clock = Arc::new(NtpClock::default());
+        let set_clock_secs = |target_secs: i64| {
+            let target_ms = target_secs * 1000;
+            let offset = target_ms - weneed_platform_net::ntp_clock::system_now_unix_ms();
+            clock.apply_sample(offset, target_ms, 1);
+        };
+
+        for tls_settings in [
+            json!({
+                "alpn": ["nw3"],
+                "trust": {"pinnedCertSha256Only": [hex_lower(&server_pin)]},
+                "clientCert": {
+                    "cert": cli_cert_pem.clone(),
+                    "key": cli_key_pem.clone()
+                }
+            }),
+            json!({
+                "insecure": true,
+                "clientCert": {
+                    "cert": cli_cert_pem,
+                    "key": cli_key_pem
+                }
+            }),
+        ] {
+            let (raw, _) = raw_client_for_endpoint(
+                &json!({"address": "127.0.0.1", "port": 2000}),
+                &tls_settings,
+            );
+            let mut tmpl = crate::raw_tls_config::prepared_client_meta(&raw)
+                .expect("prepare mTLS client meta")
+                .session_template();
+            tmpl.ntp_clock = Some(Arc::clone(&clock));
+
+            let guard = tmpl.capture(Some(std::slice::from_ref(&expired_server_der)));
+            assert_eq!(
+                guard.cert_not_after_unix_secs,
+                Some(cli_not_after),
+                "client mTLS notAfter must always be tracked even when peer expiry is exempted"
+            );
+
+            // Server cert expired in 2021, but at 2030 client mTLS cert is still valid.
+            set_clock_secs(1_893_456_000); // 2030-01-01
+            assert!(!guard.is_stale());
+
+            // Once clock reaches client mTLS `notAfter`, session guard MUST become stale!
+            set_clock_secs(cli_not_after);
+            assert!(
+                guard.is_stale(),
+                "expired client mTLS certificate must invalidate session even under pinnedCertSha256Only / insecure"
+            );
+        }
     }
 }

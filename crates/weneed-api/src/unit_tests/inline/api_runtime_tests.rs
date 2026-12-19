@@ -1443,3 +1443,56 @@ fn still_authorized_rejects_cancelled_auth_revoke_before_state_swap() {
         "Gate-1 must reject once auth_revoke is cancelled even before swap_state advances auth_gen"
     );
 }
+
+#[test]
+fn clash_summary_and_catalog_project_nowhere_outbound() {
+    let raw = serde_json::json!({
+        "general": {"schema": {"major": 1, "minor": 0}},
+        "inbound": [{
+            "tag": "socks-in",
+            "protocol": "socks",
+            "listen": {"address": "127.0.0.1", "port": 19190}
+        }],
+        "outbound": [
+            {
+                "tag": "nw-quic",
+                "protocol": "nowhere",
+                "server": {"address": "192.0.2.10", "port": 8443},
+                "settings": {
+                    "carrier": "quic",
+                    "key": "0123456789abcdef0123456789abcdef",
+                    "udpRelay": true
+                },
+                "security": {
+                    "type": "tls",
+                    "settings": {"serverName": "nowhere.example"}
+                }
+            },
+            {
+                "tag": "nw-tls-tcp-only",
+                "protocol": "nowhere",
+                "server": {"address": "192.0.2.11", "port": 443},
+                "settings": {
+                    "carrier": "tls",
+                    "key": "fedcba9876543210fedcba9876543210",
+                    "udpRelay": false
+                },
+                "security": {
+                    "type": "tls",
+                    "settings": {"serverName": "nowhere.example"}
+                }
+            }
+        ],
+        "route": {"final": "nw-quic"}
+    });
+    let plan = weneed_config_adapter::parse_native_config_json(&raw.to_string())
+        .expect("parse Nowhere outbound config");
+    let summary = ApiClashConfigSummary::from_config(&plan);
+    assert_eq!(summary.leaf_outbounds.len(), 2);
+    assert_eq!(summary.leaf_outbounds[0].tag.as_ref(), "nw-quic");
+    assert_eq!(summary.leaf_outbounds[0].clash_type, "Nowhere");
+    assert!(summary.leaf_outbounds[0].udp);
+    assert_eq!(summary.leaf_outbounds[1].tag.as_ref(), "nw-tls-tcp-only");
+    assert_eq!(summary.leaf_outbounds[1].clash_type, "Nowhere");
+    assert!(!summary.leaf_outbounds[1].udp);
+}

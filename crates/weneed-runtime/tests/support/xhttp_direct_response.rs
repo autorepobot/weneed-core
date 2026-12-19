@@ -58,6 +58,7 @@ async fn direct_fault(fault: Response) {
             ws_domain_mode: weneed_protocols::vless_raw_native::WsDomainResolutionMode::Startup,
             quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
             quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+            resource_budgets: None,
             runtime: None,
         },
     )

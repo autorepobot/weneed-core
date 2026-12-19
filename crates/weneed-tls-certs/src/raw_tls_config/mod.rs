@@ -13,8 +13,8 @@ use std::fmt;
 use weneed_config_adapter::TlsVersions;
 
 pub use client::{
-    ClientConfigExtras, ClientTlsSessionGuard, ClientTlsSessionTemplate, PreparedClientTlsMeta,
-    SslKeyLogFile, cert_not_after_unix_secs, lookup_client_config_extras,
+    ClientConfigExtras, ClientTlsSessionGuard, ClientTlsSessionTemplate, PeerCertExpiryPolicy,
+    PreparedClientTlsMeta, SslKeyLogFile, cert_not_after_unix_secs, lookup_client_config_extras,
     mark_client_config_vision, min_cert_chain_not_after_unix_secs, prepared_client,
     prepared_client_meta, prepared_client_with_roots, prepared_client_with_roots_meta,
     prepared_client_with_verifier, prepared_dns_client, prepared_dns_client_meta,

@@ -53,6 +53,10 @@ pub use datagrams::{Datagrams, SendDatagramError};
 mod guarded_path;
 use guarded_path::{GuardedPath, PathAdmission};
 
+mod candidate_path;
+pub use candidate_path::CandidatePathOutcome;
+use candidate_path::{CandidatePath, DeferredCidRetirement, PendingMigrationCommit};
+
 mod mtud;
 mod pacing;
 
@@ -154,6 +158,11 @@ pub struct Connection {
     allow_mtud: bool,
     prev_path: Option<(ConnectionId, PathData)>,
     guarded_path: Option<GuardedPath>,
+    candidate_path: Option<CandidatePath>,
+    pending_migration_commit: Option<PendingMigrationCommit>,
+    deferred_retire_cids: VecDeque<DeferredCidRetirement>,
+    candidate_outcomes: VecDeque<CandidatePathOutcome>,
+    active_candidate_recv_generation: Option<u64>,
     state: State,
     side: ConnectionSide,
     /// Whether or not 0-RTT was enabled during the handshake. Does not imply acceptance.
@@ -301,6 +310,11 @@ impl Connection {
             local_ip,
             prev_path: None,
             guarded_path: None,
+            candidate_path: None,
+            pending_migration_commit: None,
+            deferred_retire_cids: VecDeque::new(),
+            candidate_outcomes: VecDeque::new(),
+            active_candidate_recv_generation: None,
             state,
             side: connection_side,
             zero_rtt_enabled: false,
@@ -396,7 +410,12 @@ impl Connection {
     /// - a call was made to `handle_timeout`
     #[must_use]
     pub fn poll_timeout(&mut self) -> Option<Instant> {
-        self.timers.next_timeout()
+        match (self.timers.next_timeout(), self.candidate_path_timeout()) {
+            (Some(a), Some(b)) => Some(cmp::min(a, b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Returns application-facing events
@@ -504,8 +523,12 @@ impl Connection {
         // The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
         let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
 
+        self.flush_ready_deferred_retire_cids(now);
         if let Some(probe) = self.send_guarded_path_probe(now, buf) {
             return Some(probe);
+        }
+        if let Some(commit) = self.send_migration_commit_packet(now, buf) {
+            return Some(commit);
         }
         if let Some(challenge) = self.send_path_challenge(now, buf) {
             return Some(challenge);
@@ -1246,6 +1269,13 @@ impl Connection {
         }
     }
 
+    /// Process a `ConnectionEvent` whose datagram arrived over a staged candidate UDP socket.
+    pub fn handle_candidate_event(&mut self, generation: u64, event: ConnectionEvent) {
+        self.active_candidate_recv_generation = Some(generation);
+        self.handle_event(event);
+        self.active_candidate_recv_generation = None;
+    }
+
     /// Process timer expirations
     ///
     /// Executes protocol logic, potentially preparing signals (including application `Event`s,
@@ -1257,6 +1287,7 @@ impl Connection {
     /// no-op and therefore are safe.
     pub fn handle_timeout(&mut self, now: Instant) {
         self.record_now(now);
+        self.handle_candidate_path_timeout(now);
         for &timer in &Timer::VALUES {
             if !self.timers.is_expired(timer, now) {
                 continue;
@@ -2414,17 +2445,31 @@ impl Connection {
                 let Ok(Some(decrypted)) = self.authenticate_packet(&mut packet) else {
                     return;
                 };
-                match self.admit_guarded_path_packet(now, remote, &packet, decrypted.number) {
-                    PathAdmission::Pending => return,
-                    PathAdmission::Approved => {
-                        self.apply_authenticated_keys(now, packet.header.space(), &decrypted);
-                        Ok((packet, Some(decrypted.number)))
-                    }
-                    PathAdmission::Denied => {
-                        path_denied = true;
-                        Err(Some(TransportError::NO_VIABLE_PATH(
-                            "peer address not admitted",
-                        )))
+                // RFC 9000 Section 9.3.3: authenticated in-flight packets arriving slightly late
+                // from the immediately preceding validated path (`number < rx_packet`) cannot
+                // trigger migration back to that path and are delivered normally without opening
+                // a spurious `GuardedPath` candidate probe on the retiring path.
+                let is_trailing_prev_path = decrypted.number < self.spaces[SpaceId::Data].rx_packet
+                    && self
+                        .prev_path
+                        .as_ref()
+                        .is_some_and(|(_, prev)| prev.validated && prev.remote == remote);
+                if is_trailing_prev_path {
+                    self.apply_authenticated_keys(now, packet.header.space(), &decrypted);
+                    Ok((packet, Some(decrypted.number)))
+                } else {
+                    match self.admit_guarded_path_packet(now, remote, &packet, decrypted.number) {
+                        PathAdmission::Pending => return,
+                        PathAdmission::Approved => {
+                            self.apply_authenticated_keys(now, packet.header.space(), &decrypted);
+                            Ok((packet, Some(decrypted.number)))
+                        }
+                        PathAdmission::Denied => {
+                            path_denied = true;
+                            Err(Some(TransportError::NO_VIABLE_PATH(
+                                "peer address not admitted",
+                            )))
+                        }
                     }
                 }
             }
@@ -2882,6 +2927,11 @@ impl Connection {
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
+        let on_active_candidate = self.active_candidate_recv_generation.is_some()
+            && self.candidate_path.as_ref().is_some_and(|cand| {
+                Some(cand.generation) == self.active_candidate_recv_generation
+            });
+        let mut candidate_response_verified = false;
         for result in frame::Iter::new(payload)? {
             let frame = result?;
             let span = match frame {
@@ -2951,18 +3001,32 @@ impl Connection {
                     close = Some(reason);
                 }
                 Frame::PathChallenge(token) => {
-                    self.path_responses.push(number, token, remote);
-                    if remote == self.path.remote {
-                        // PATH_CHALLENGE on active path, possible off-path packet forwarding
-                        // attack. Send a non-probing packet to recover the active path.
-                        match self.peer_supports_ack_frequency() {
-                            true => self.immediate_ack(),
-                            false => self.ping(),
+                    if on_active_candidate {
+                        if let Some(cand) = self.candidate_path.as_mut() {
+                            cand.peer_challenge = Some(token);
+                            cand.peer_response_pending = true;
+                        }
+                    } else {
+                        self.path_responses.push(number, token, remote);
+                        if remote == self.path.remote {
+                            // PATH_CHALLENGE on active path, possible off-path packet forwarding
+                            // attack. Send a non-probing packet to recover the active path.
+                            match self.peer_supports_ack_frequency() {
+                                true => self.immediate_ack(),
+                                false => self.ping(),
+                            }
                         }
                     }
                 }
                 Frame::PathResponse(token) => {
-                    if self.path.challenge == Some(token) && remote == self.path.remote {
+                    if on_active_candidate
+                        && self
+                            .candidate_path
+                            .as_ref()
+                            .is_some_and(|cand| cand.challenge == token)
+                    {
+                        candidate_response_verified = true;
+                    } else if self.path.challenge == Some(token) && remote == self.path.remote {
                         trace!("new path validated");
                         self.timers.stop(Timer::PathValidation);
                         self.path.challenge = None;
@@ -3062,8 +3126,9 @@ impl Connection {
                     match self.rem_cids.insert(frame) {
                         Ok(None) => {}
                         Ok(Some((retired, reset_token))) => {
-                            self.spaces[SpaceId::Data].pending.retire_cids(retired)?;
+                            self.spaces[SpaceId::Data].pending.retire_cids(&retired)?;
                             self.set_reset_token(reset_token);
+                            self.on_rem_cids_advanced();
                         }
                         Err(InsertError::ExceedsLimit) => {
                             return Err(TransportError::CONNECTION_ID_LIMIT_ERROR(""));
@@ -3075,7 +3140,7 @@ impl Connection {
                             // was retired all at once via retire_prior_to.
                             self.spaces[SpaceId::Data]
                                 .pending
-                                .retire_cids(frame.sequence..frame.sequence.saturating_add(1))?;
+                                .retire_cids(&[frame.sequence])?;
                             continue;
                         }
                     };
@@ -3170,6 +3235,8 @@ impl Connection {
             self.error = Some(reason.into());
             self.state = State::Draining;
             self.close = true;
+        } else if candidate_response_verified {
+            self.commit_candidate_path(now);
         }
 
         if remote != self.path.remote
@@ -3622,6 +3689,9 @@ impl Connection {
 
     fn close_common(&mut self) {
         trace!("connection closed");
+        self.abort_candidate_path();
+        self.pending_migration_commit = None;
+        self.deferred_retire_cids.clear();
         for &timer in &Timer::VALUES {
             self.timers.stop(timer);
         }
@@ -3813,12 +3883,15 @@ impl Connection {
     /// Whether no timers but keepalive, idle, rtt, pushnewcid, and key discard are running
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
-        Timer::VALUES
-            .iter()
-            .filter(|&&t| !matches!(t, Timer::KeepAlive | Timer::PushNewCid | Timer::KeyDiscard))
-            .filter_map(|&t| Some((t, self.timers.get(t)?)))
-            .min_by_key(|&(_, time)| time)
-            .is_none_or(|(timer, _)| timer == Timer::Idle)
+        self.candidate_path.is_none()
+            && self.pending_migration_commit.is_none()
+            && self.deferred_retire_cids.is_empty()
+            && Timer::VALUES
+                .iter()
+                .filter(|&&t| !matches!(t, Timer::KeepAlive | Timer::PushNewCid | Timer::KeyDiscard))
+                .filter_map(|&t| Some((t, self.timers.get(t)?)))
+                .min_by_key(|&(_, time)| time)
+                .is_none_or(|(timer, _)| timer == Timer::Idle)
     }
 
     /// Whether explicit congestion notification is in use on outgoing packets.

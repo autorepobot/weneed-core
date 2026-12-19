@@ -1245,10 +1245,15 @@ pub(super) fn parse_outbound(
     } else if has_hopping_ips
         && parsed_tls.tls.server_name.is_none()
         && parsed_tls.tls.verify_server_names.is_none()
+        && !parsed_tls
+            .tls
+            .trust
+            .as_ref()
+            .is_some_and(crate::RemoteTlsTrustExpr::has_nameless_anchor)
     {
         return Err(invalid(
             &tls_settings_path,
-            "hopping.ips with insecure: false requires security.settings.serverName or verifyServerNames",
+            "hopping.ips with insecure: false requires security.settings.serverName, verifyServerNames, or pinnedCertSha256Only",
         ));
     }
 

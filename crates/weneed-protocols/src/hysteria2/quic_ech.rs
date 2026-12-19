@@ -447,7 +447,9 @@ fn parse_crypto_frames(plaintext: &[u8], out: &mut Vec<(u64, Vec<u8>)>) {
 )]
 pub(crate) mod test_support {
     use super::{QUIC_VERSION_2, TLS_CLIENT_HELLO_TYPE};
+    #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
     use base64ct::{Base64, Encoding as _};
+    #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
     use rustls::crypto::hpke::Hpke as _;
 
     fn encode_quic_varint(v: u64, out: &mut Vec<u8>) {
@@ -570,6 +572,7 @@ pub(crate) mod test_support {
     }
 
     /// Generates an Xray-style base64 binary ECH server keyset containing multiple X25519 keys.
+    #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
     pub(crate) fn build_multi_key_ech_keys_b64(specs: &[(u8, &str)]) -> String {
         let mut raw = Vec::new();
         for &(config_id, public_name) in specs {

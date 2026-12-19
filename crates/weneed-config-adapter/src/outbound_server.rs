@@ -76,10 +76,14 @@ impl OutboundProtocolPlan {
             Self::Vmess(p) => (p.endpoint(), p.physical_resolver(), p.dial_sources()),
             Self::Shadowsocks(p) => (p.endpoint(), p.physical_resolver(), p.physical_sources()),
             Self::AnyTls(p) => (p.endpoint(), p.domain_resolver(), p.dial_sources()),
+            Self::Nowhere(p) if matches!(p.carrier(), crate::NowhereCarrier::Tls) => {
+                (p.endpoint(), p.domain_resolver(), p.dial_sources())
+            }
             Self::Http(p) => (p.endpoint(), p.domain_resolver(), p.dial_sources()),
             Self::Socks(p) => (p.endpoint(), p.domain_resolver(), p.dial_sources()),
             Self::Hysteria2(_)
             | Self::Tuic(_)
+            | Self::Nowhere(_)
             | Self::VlessReverse(_)
             | Self::Wireguard(_)
             | Self::Group(_)

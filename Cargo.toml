@@ -33,6 +33,7 @@ members = [
     "crates/weneed-vless-encryption",
     "crates/weneed-vless-wire",
     "crates/weneed-vmess-wire",
+    "crates/weneed-nowhere-wire",
     "crates/weneed-vision-core",
     "crates/weneed-quic-transport",
     "crates/weneed-h3-transport",
@@ -51,6 +52,7 @@ version = "0.1.0"
 aes = "=0.9.4"
 aws-lc-rs = { version = "=1.19.0", default-features = false }
 blake3 = { version = "=1.8.8", default-features = false, features = ["pure", "zeroize"] }
+chacha20 = "=0.10.2"
 md-5 = "=0.11.0"
 shake = "=0.1.0"
 bytes = "=1.12.2"
@@ -144,6 +146,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.weneed-vmess-wire]
+opt-level = 3
+
+[profile.release.package.weneed-nowhere-wire]
 opt-level = 3
 
 [profile.release.package.weneed-vision-core]

@@ -41,7 +41,18 @@ impl Capacity {
         pinned: bool,
         datagrams: QuicDatagrams,
     ) {
-        let cost = windows.reservation(pinned, datagrams);
+        self.add_with_extra(name, windows, pinned, datagrams, 0);
+    }
+
+    fn add_with_extra(
+        &mut self,
+        name: String,
+        windows: EffectiveQuicWindows,
+        pinned: bool,
+        datagrams: QuicDatagrams,
+        extra_bytes: u64,
+    ) {
+        let cost = windows.reservation_with_extra(pinned, datagrams, extra_bytes);
         if pinned {
             self.pinned.push(name.clone());
         }
@@ -211,6 +222,17 @@ impl CoreConfigPlan {
                     false,
                     plan.datagram_queues(),
                 ),
+                InboundProtocolPlan::Nowhere(plan) => {
+                    if let Some(quic) = plan.quic() {
+                        capacity.add_with_extra(
+                            format!("inbound {tag:?} Nowhere"),
+                            quic.windows.proxy_windows(true, limits),
+                            false,
+                            plan.datagram_queues(),
+                            plan.effective_udp_queue_bytes(),
+                        );
+                    }
+                }
                 _ => {
                     if let Some(stream) = handler.stream() {
                         capacity.stream(tag, stream, true);
@@ -233,6 +255,17 @@ impl CoreConfigPlan {
                     plan.tls().fingerprint == Some(BrowserFingerprint::Chrome133),
                     plan.datagram_queues(),
                 ),
+                OutboundProtocolPlan::Nowhere(plan) => {
+                    if let Some(quic) = plan.quic() {
+                        capacity.add_with_extra(
+                            format!("outbound {tag:?} Nowhere"),
+                            quic.windows.proxy_windows(false, limits),
+                            false,
+                            plan.datagram_queues(),
+                            plan.effective_udp_queue_bytes(),
+                        );
+                    }
+                }
                 _ => {
                     if let Some(stream) = handler.stream() {
                         capacity.stream(tag, stream, false);
@@ -242,6 +275,36 @@ impl CoreConfigPlan {
         }
         capacity.dns(self);
         capacity.messages()
+    }
+
+    /// Startup and `--check` diagnostics reporting effective Nowhere Morph TCP handshake timeouts.
+    #[must_use]
+    pub fn nowhere_handshake_diagnostics(&self) -> Vec<(NativeLogLevel, String)> {
+        let mut out = Vec::new();
+        for handler in self.inbounds() {
+            let InboundProtocolPlan::Nowhere(plan) = handler.protocol() else {
+                continue;
+            };
+            if !plan.has_tls_carrier() || !plan.morph().enabled {
+                continue;
+            }
+            let millis = u64::try_from(plan.tcp_handshake_timeout().as_millis()).unwrap_or(u64::MAX);
+            let source = if plan.uses_derived_tcp_handshake_timeout() {
+                "derived from SharedKey"
+            } else {
+                "explicit override"
+            };
+            out.push((
+                NativeLogLevel::Info,
+                format!(
+                    "inbound {:?} Nowhere Morph TCP effective handshakeTimeout={}.{:01}s ({millis}ms, {source})",
+                    handler.tag(),
+                    millis / 1000,
+                    (millis % 1000) / 100,
+                ),
+            ));
+        }
+        out
     }
 }
 

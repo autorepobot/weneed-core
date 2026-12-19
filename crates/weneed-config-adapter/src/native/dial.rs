@@ -459,6 +459,10 @@ pub(super) fn finalize_outbound_dial_for_node(
         OutboundProtocolPlan::Hysteria2(_) | OutboundProtocolPlan::Tuic(_)
     ) || matches!(
         handler.protocol(),
+        OutboundProtocolPlan::Nowhere(nw)
+            if nw.carrier() == super::nowhere::NowhereCarrier::Quic
+    ) || matches!(
+        handler.protocol(),
         OutboundProtocolPlan::Shadowsocks(ss)
             if !ss.tcp_relay()
                 && ss.udp_encoding() == shadowsocks::ShadowsocksUdpEncoding::Native

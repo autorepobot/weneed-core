@@ -91,6 +91,7 @@ fn endpoint(
             ws_domain_mode: crate::vless_raw_native::WsDomainResolutionMode::Startup,
             quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
             quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+            resource_budgets: None,
             runtime: None,
         },
     )
@@ -236,7 +237,7 @@ async fn run(version: &str, fingerprint: &str, tfo: bool) {
     else {
         panic!("expected the TLS dial path");
     };
-    Arc::make_mut(tls).tls_auth_gen = Some(Arc::clone(&generation));
+    Arc::make_mut(tls).session_template.tls_auth_gen = Some(Arc::clone(&generation));
     let tasks = Arc::new(XhttpTcpTasks::new());
     ep.set_xhttp_tcp_registry(&tasks);
     let super::transport::Transport::Xhttp(plan) = &ep.transport else {

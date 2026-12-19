@@ -44,6 +44,8 @@ impl InboundAccountRuntimes {
             Slot::Tuic(entry) => {
                 self.tuic.insert(tag.into(), entry.runtime.clone());
             }
+            #[cfg(feature = "transport-nowhere")]
+            Slot::Nowhere(_) => {}
             Slot::Trojan(entry) => {
                 self.trojan.insert(tag.into(), entry.runtime.clone());
             }

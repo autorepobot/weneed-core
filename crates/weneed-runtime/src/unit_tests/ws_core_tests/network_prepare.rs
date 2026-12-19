@@ -90,6 +90,7 @@ async fn ordinary_tls_endpoint_stop_wakes_a_silent_handshake_before_deadline() {
             ws_domain_mode: weneed_protocols::vless_raw_native::WsDomainResolutionMode::Startup,
             quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
             quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+            resource_budgets: None,
             runtime: None,
         },
     )
@@ -172,6 +173,7 @@ async fn wss_network_tls_protocol_close_precedes_native_retirement(
             ws_domain_mode: weneed_protocols::vless_raw_native::WsDomainResolutionMode::Startup,
             quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
             quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+            resource_budgets: None,
             runtime: None,
         },
     )

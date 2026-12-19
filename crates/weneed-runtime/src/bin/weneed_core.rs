@@ -319,6 +319,9 @@ fn build_cli_core_host_policy(
                     weneed_config_adapter::OutboundProtocolPlan::Tuic(p) => {
                         p.handshake_timeout_secs()
                     }
+                    weneed_config_adapter::OutboundProtocolPlan::Nowhere(p) => {
+                        p.handshake_timeout_secs()
+                    }
                     _ => None,
                 });
             let handshake = configuration
@@ -784,6 +787,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if opts.check {
         for (level, message) in prepared.quic_capacity_diagnostics() {
             eprintln!("{} [quic.memory] {message}", level.as_str().to_ascii_uppercase());
+        }
+        for (level, message) in prepared.nowhere_handshake_diagnostics() {
+            eprintln!("{} [nowhere] {message}", level.as_str().to_ascii_uppercase());
         }
         let api_addrs: Vec<String> = prepared
             .api_listener_addrs()

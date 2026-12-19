@@ -145,6 +145,20 @@ impl RawNativeEndpoint {
                 }
                 Ok(EndpointTransport::Relay(adapter::Binding::new(endpoint)))
             }
+            #[cfg(feature = "transport-nowhere")]
+            OutboundProtocolPlan::Nowhere(plan) => {
+                let endpoint = weneed_protocols::nowhere::Vector::prepare(outbound, plan, inputs)
+                    .map_err(RawNativePrepareError::Transport)?;
+                #[cfg(feature = "quic")]
+                if let Some((owners, _)) = registration {
+                    endpoint
+                        .register_pool(&mut owners.quic)
+                        .map_err(RawNativePrepareError::Transport)?;
+                }
+                #[cfg(not(feature = "quic"))]
+                let _ = registration;
+                Ok(EndpointTransport::Relay(adapter::Binding::new(endpoint)))
+            }
             OutboundProtocolPlan::Http(_) => {
                 let endpoint = crate::proxy_outbound::HttpOutboundEndpoint::prepare(
                     outbound,
@@ -188,6 +202,10 @@ impl RawNativeEndpoint {
             #[cfg(not(feature = "transport-tuic"))]
             OutboundProtocolPlan::Tuic(_) => {
                 Err(RawNativePrepareError::Unsupported("TUIC disabled"))
+            }
+            #[cfg(not(feature = "transport-nowhere"))]
+            OutboundProtocolPlan::Nowhere(_) => {
+                Err(RawNativePrepareError::Unsupported("Nowhere disabled"))
             }
             OutboundProtocolPlan::Blackhole
             | OutboundProtocolPlan::Freedom(_)

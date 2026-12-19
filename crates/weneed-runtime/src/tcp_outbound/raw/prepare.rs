@@ -311,6 +311,7 @@ where
                 ws_domain_mode,
                 quic_general: config.quic(),
                 quic_limits: config.quic_limits(),
+                resource_budgets: Some(Arc::clone(&resource_budgets)),
                 runtime: Some(crate::vless_raw_native::RawEndpointRuntime {
                     #[cfg(feature = "transport-mkcp")]
                     mkcp: mkcp.as_ref(),

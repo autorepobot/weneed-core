@@ -100,7 +100,30 @@ enum ConnectionEvent {
         reason: bytes::Bytes,
     },
     Proto(proto::ConnectionEvent),
+    CandidateProto {
+        generation: u64,
+        event: proto::ConnectionEvent,
+    },
     Rebind(Arc<dyn AsyncUdpSocket>),
+    BeginCandidateRebind {
+        generation: u64,
+        socket: Arc<dyn AsyncUdpSocket>,
+    },
+    CancelCandidateRebind {
+        generation: u64,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) enum DriverEndpointEvent {
+    Proto(proto::EndpointEvent),
+    CandidateCommitted {
+        generation: u64,
+        drain_duration: Duration,
+    },
+    CandidateAborted {
+        generation: u64,
+    },
 }
 
 fn udp_transmit<'a>(t: &proto::Transmit, buffer: &'a [u8]) -> udp::Transmit<'a> {

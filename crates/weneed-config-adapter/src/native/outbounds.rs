@@ -44,6 +44,7 @@ pub(super) struct OutboundTagRefs<'a> {
 pub(super) struct OutboundCompileDefaults<'a> {
     pub(super) limits: GeneralLimits,
     pub(super) general_quic: NativeQuicGeneralPlan,
+    pub(super) connection_policy: &'a connection_policy::NativeConnectionPolicyPlan,
     pub(super) default_dial: &'a (Option<DnsResolverId>, DirectDialSources, OutboundDialOptions),
     pub(super) default_fingerprint: Option<crate::BrowserFingerprint>,
     pub(super) tun_platform: TunHostPlatform,
@@ -126,8 +127,16 @@ pub(super) fn parse_outbounds(
                 .with_policy(policy));
             }
             let reverse_bound = tag_refs.reverse_bound_outbound_tags.contains(&tag);
-            let node = compiler::compile(outbound, tag, &kind, reverse_bound, defaults, ctx)?;
-            Ok(node.with_name(name).with_policy(policy))
+            let mut node = compiler::compile(outbound, tag, &kind, reverse_bound, defaults, ctx)?
+                .with_name(name)
+                .with_policy(policy);
+            let explicit_policy_hs = defaults
+                .connection_policy
+                .explicit_outbound_handshake_timeout_secs(node.policy());
+            if let Some(nw) = node.nowhere_mut() {
+                nw.resolve_policy_handshake_timeout(explicit_policy_hs);
+            }
+            Ok(node)
         })
         .collect()
 }
@@ -421,6 +430,15 @@ fn validate_outbound_hopping_ip_strategy(
                 )?;
             }
         }
+        OutboundProtocolPlan::Nowhere(nw) => {
+            if let Some(hopping) = nw.hopping() {
+                validate_hopping_ips_vs_ip_strategy(
+                    hopping,
+                    strategy,
+                    format!("{outbound_path}.settings.hopping.ips"),
+                )?;
+            }
+        }
         _ => {}
     }
     if let Some(stream) = handler.stream() {
@@ -479,6 +497,7 @@ fn outbound_first_hop_is_encrypted(
         OutboundProtocolPlan::Freedom(_) | OutboundProtocolPlan::Blackhole => false,
         OutboundProtocolPlan::Hysteria2(_)
         | OutboundProtocolPlan::Tuic(_)
+        | OutboundProtocolPlan::Nowhere(_)
         | OutboundProtocolPlan::Wireguard(_)
         | OutboundProtocolPlan::VlessReverse(_) => true,
         OutboundProtocolPlan::Vless(vless) => {

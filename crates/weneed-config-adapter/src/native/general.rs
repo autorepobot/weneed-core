@@ -163,8 +163,14 @@ pub(super) fn compute_outbound_digests(
         if let Some(v6) = default_dial.ipv6 {
             buf.extend_from_slice(&v6.octets());
         }
+        let is_nowhere_quic = entry.get("protocol").and_then(Value::as_str) == Some("nowhere")
+            && entry
+                .get("settings")
+                .and_then(|s| s.get("carrier"))
+                .and_then(Value::as_str)
+                == Some("quic");
         buf.push(5);
-        if let Some(fp) = default_fingerprint {
+        if !is_nowhere_quic && let Some(fp) = default_fingerprint {
             buf.extend_from_slice(security::native_fingerprint_name(fp).as_bytes());
         }
         buf.push(6);

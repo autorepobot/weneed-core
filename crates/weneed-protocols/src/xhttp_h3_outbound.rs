@@ -242,13 +242,7 @@ impl ClientPlan {
                 weneed_tls_certs::raw_tls_config::prepared_client_meta(raw)
             }
             .map_err(VlessRawPrepareError::TlsConfiguration)?;
-            let meta = weneed_tls_certs::raw_tls_config::ClientTlsSessionTemplate {
-                tls_auth_gen: prepared.tls_auth_gen,
-                client_cert_gen: prepared.client_cert_gen,
-                client_cert_resolver: prepared.client_cert_resolver,
-                static_client_leaf_der: prepared.static_client_leaf_der,
-                ntp_clock: prepared.ntp_clock,
-            };
+            let meta = prepared.session_template();
             (Arc::unwrap_or_clone(prepared.config), Some(meta))
         } else {
             let cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(client.crypto_provider()))

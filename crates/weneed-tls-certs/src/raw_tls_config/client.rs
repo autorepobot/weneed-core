@@ -8,7 +8,10 @@ use std::sync::Arc;
 use aws_lc_rs::digest::{Context, SHA256};
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
-use weneed_config_adapter::{BrowserFingerprint, KtlsPlan, RawTlsClientPlan, TlsVersions};
+use weneed_config_adapter::{
+    BrowserFingerprint, KtlsPlan, NativeRemoteTlsPlan, RawTlsClientPlan, RemoteTlsTrustExpr,
+    TlsVersions,
+};
 
 use super::material::{
     CERTIFICATE_FILE_LIMIT, ROOT_LIMIT, certificates, load_client_identity, read_material,
@@ -313,6 +316,69 @@ fn client_crypto_provider(
     .map_err(|_| RawTlsConfigError::TlsConfiguration)
 }
 
+fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut ctx = Context::new(&SHA256);
+    ctx.update(bytes);
+    finish_sha256(ctx)
+}
+
+/// Post-handshake peer certificate `notAfter` enforcement policy for pooled client TLS/QUIC sessions.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum PeerCertExpiryPolicy {
+    /// Enforce the minimum `notAfter` across the presented peer certificate chain.
+    #[default]
+    Enforce,
+    /// Skip peer certificate `notAfter` tracking because `insecure: true` is configured.
+    BypassInsecure,
+    /// Evaluate [`RemoteTlsTrustExpr::exempts_peer_expiry_for_leaf`] against `SHA256(peer_certs[0])`.
+    ByTrustExpr(RemoteTlsTrustExpr),
+}
+
+impl PeerCertExpiryPolicy {
+    /// Derives the peer certificate expiry policy from a validated [`RawTlsClientPlan`].
+    #[must_use]
+    pub fn from_raw_client_plan(plan: &RawTlsClientPlan) -> Self {
+        if plan.insecure() {
+            Self::BypassInsecure
+        } else if let Some(trust) = plan.trust() {
+            Self::ByTrustExpr(trust.clone())
+        } else {
+            Self::Enforce
+        }
+    }
+
+    /// Derives the peer certificate expiry policy from an optional [`NativeRemoteTlsPlan`].
+    #[must_use]
+    pub fn from_remote_tls_plan(plan: Option<&NativeRemoteTlsPlan>) -> Self {
+        let Some(plan) = plan else {
+            return Self::Enforce;
+        };
+        if plan.insecure {
+            Self::BypassInsecure
+        } else if let Some(trust) = &plan.trust {
+            Self::ByTrustExpr(trust.clone())
+        } else {
+            Self::Enforce
+        }
+    }
+
+    /// Returns `true` when peer certificate chain `notAfter` must be enforced for `peer_certs`.
+    #[must_use]
+    pub fn enforces_peer_expiry(&self, peer_certs: Option<&[CertificateDer<'_>]>) -> bool {
+        match self {
+            Self::Enforce => true,
+            Self::BypassInsecure => false,
+            Self::ByTrustExpr(expr) => {
+                let Some(leaf) = peer_certs.and_then(|certs| certs.first()) else {
+                    return true;
+                };
+                let leaf_sha256 = sha256_digest(leaf.as_ref());
+                !expr.exempts_peer_expiry_for_leaf(&leaf_sha256)
+            }
+        }
+    }
+}
+
 pub struct PreparedClientTlsMeta {
     pub config: Arc<ClientConfig>,
     pub tls_auth_gen: Option<Arc<std::sync::atomic::AtomicU64>>,
@@ -320,6 +386,7 @@ pub struct PreparedClientTlsMeta {
     pub client_cert_resolver: Option<Arc<crate::live_reload::LiveClientCertResolver>>,
     pub static_client_leaf_der: Option<CertificateDer<'static>>,
     pub ntp_clock: Option<Arc<weneed_platform_net::NtpClock>>,
+    pub peer_expiry_policy: PeerCertExpiryPolicy,
 }
 
 impl PreparedClientTlsMeta {
@@ -331,11 +398,12 @@ impl PreparedClientTlsMeta {
             client_cert_resolver: self.client_cert_resolver.clone(),
             static_client_leaf_der: self.static_client_leaf_der.clone(),
             ntp_clock: self.ntp_clock.clone(),
+            peer_expiry_policy: self.peer_expiry_policy.clone(),
         }
     }
 }
 
-/// Reusable client TLS generation/clock template used to snapshot per-connection
+/// Reusable client TLS generation/clock/expiry template used to snapshot per-connection
 /// [`ClientTlsSessionGuard`] instances after each TLS handshake.
 #[derive(Clone, Default)]
 pub struct ClientTlsSessionTemplate {
@@ -344,6 +412,7 @@ pub struct ClientTlsSessionTemplate {
     pub client_cert_resolver: Option<Arc<crate::live_reload::LiveClientCertResolver>>,
     pub static_client_leaf_der: Option<CertificateDer<'static>>,
     pub ntp_clock: Option<Arc<weneed_platform_net::NtpClock>>,
+    pub peer_expiry_policy: PeerCertExpiryPolicy,
 }
 
 impl fmt::Debug for ClientTlsSessionTemplate {
@@ -354,6 +423,7 @@ impl fmt::Debug for ClientTlsSessionTemplate {
             .field("has_client_cert_resolver", &self.client_cert_resolver.is_some())
             .field("has_static_client_leaf", &self.static_client_leaf_der.is_some())
             .field("has_ntp_clock", &self.ntp_clock.is_some())
+            .field("peer_expiry_policy", &self.peer_expiry_policy)
             .finish()
     }
 }
@@ -367,12 +437,96 @@ impl ClientTlsSessionTemplate {
             client_cert_resolver: None,
             static_client_leaf_der: None,
             ntp_clock: Some(registry.ntp_clock()),
+            peer_expiry_policy: PeerCertExpiryPolicy::Enforce,
         }
     }
 
+    /// Builds a template carrying [`PeerCertExpiryPolicy::from_raw_client_plan`] and any active
+    /// thread-local [`crate::live_reload::LiveReloadRegistry`] generation/NTP handles.
+    #[must_use]
+    pub fn for_raw_client_plan(plan: &RawTlsClientPlan) -> Self {
+        let mut base = crate::live_reload::current_registry()
+            .as_ref()
+            .map_or_else(Self::default, Self::from_live_reload);
+        base.peer_expiry_policy = PeerCertExpiryPolicy::from_raw_client_plan(plan);
+        base
+    }
+
+    /// Builds a template for an optional [`NativeRemoteTlsPlan`], resolving mTLS client identity
+    /// expiry and live-reload handles when `is_initial_origin` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RawTlsConfigError`] if loading or registering a configured mTLS `client_cert` fails.
+    pub fn for_remote_tls_plan(
+        plan: Option<&NativeRemoteTlsPlan>,
+        is_initial_origin: bool,
+    ) -> Result<Self, RawTlsConfigError> {
+        let registry = crate::live_reload::current_registry();
+        let mut client_cert_gen = None;
+        let mut client_cert_resolver = None;
+        let mut static_client_leaf_der = None;
+        if is_initial_origin
+            && let Some(p) = plan
+            && let Some(material) = &p.client_cert
+        {
+            if material.auto_reload()
+                && let Some(reg) = registry.as_ref()
+            {
+                let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+                let resolver = reg.client_cert_resolver(material, &provider)?;
+                client_cert_gen = Some(resolver.generation_handle());
+                client_cert_resolver = Some(resolver);
+            } else {
+                let (chain, _) = load_client_identity(material)?;
+                static_client_leaf_der = chain.first().cloned();
+            }
+        }
+        Ok(Self {
+            tls_auth_gen: registry.as_ref().map(|reg| reg.tls_auth_gen_handle()),
+            client_cert_gen,
+            client_cert_resolver,
+            static_client_leaf_der,
+            ntp_clock: registry.as_ref().map(|reg| reg.ntp_clock()),
+            peer_expiry_policy: PeerCertExpiryPolicy::from_remote_tls_plan(plan),
+        })
+    }
+
+    /// Overrides the peer certificate expiry policy on this template.
+    #[must_use]
+    pub fn with_peer_expiry_policy(mut self, policy: PeerCertExpiryPolicy) -> Self {
+        self.peer_expiry_policy = policy;
+        self
+    }
+
+    /// Captures a per-connection session guard using this template's stored
+    /// [`PeerCertExpiryPolicy`], while always enforcing mTLS `client_not_after`.
     #[must_use]
     pub fn capture(&self, peer_certs: Option<&[CertificateDer<'_>]>) -> ClientTlsSessionGuard {
-        let server_not_after = peer_certs.and_then(min_cert_chain_not_after_unix_secs);
+        self.capture_with_policy(peer_certs, &self.peer_expiry_policy)
+    }
+
+    /// Captures a per-connection session guard evaluating `plan`'s exact
+    /// [`PeerCertExpiryPolicy`] against `peer_certs`, while always enforcing mTLS `client_not_after`.
+    #[must_use]
+    pub fn capture_for_plan(
+        &self,
+        plan: &RawTlsClientPlan,
+        peer_certs: Option<&[CertificateDer<'_>]>,
+    ) -> ClientTlsSessionGuard {
+        let policy = PeerCertExpiryPolicy::from_raw_client_plan(plan);
+        self.capture_with_policy(peer_certs, &policy)
+    }
+
+    fn capture_with_policy(
+        &self,
+        peer_certs: Option<&[CertificateDer<'_>]>,
+        policy: &PeerCertExpiryPolicy,
+    ) -> ClientTlsSessionGuard {
+        let enforce_peer_expiry = policy.enforces_peer_expiry(peer_certs);
+        let server_not_after = enforce_peer_expiry
+            .then(|| peer_certs.and_then(min_cert_chain_not_after_unix_secs))
+            .flatten();
         let client_leaf = self.static_client_leaf_der.clone().or_else(|| {
             self.client_cert_resolver
                 .as_ref()
@@ -438,6 +592,25 @@ impl ClientTlsSessionGuard {
             tls_auth_gen: None,
             client_cert_gen: None,
             cert_not_after_unix_secs: peer_certs.and_then(min_cert_chain_not_after_unix_secs),
+            ntp_clock,
+        }
+    }
+
+    /// Builds a session guard from peer certificates while honoring `plan`'s expiry policy.
+    #[must_use]
+    pub fn from_peer_certs_for_plan(
+        plan: &RawTlsClientPlan,
+        peer_certs: Option<&[CertificateDer<'_>]>,
+        ntp_clock: Option<Arc<weneed_platform_net::NtpClock>>,
+    ) -> Self {
+        let enforce_peer_expiry =
+            PeerCertExpiryPolicy::from_raw_client_plan(plan).enforces_peer_expiry(peer_certs);
+        Self {
+            tls_auth_gen: None,
+            client_cert_gen: None,
+            cert_not_after_unix_secs: enforce_peer_expiry
+                .then(|| peer_certs.and_then(min_cert_chain_not_after_unix_secs))
+                .flatten(),
             ntp_clock,
         }
     }
@@ -661,6 +834,7 @@ fn build_client_config_meta(
         client_cert_resolver,
         static_client_leaf_der,
         ntp_clock: registry.map(|reg| reg.ntp_clock()),
+        peer_expiry_policy: PeerCertExpiryPolicy::from_raw_client_plan(plan),
     })
 }
 

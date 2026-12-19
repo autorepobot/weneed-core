@@ -348,6 +348,15 @@ pub(super) fn prepare_native_inbound_entry(
         Plan::Tuic(_) => PreSlot::Tuic,
         #[cfg(not(feature = "transport-tuic"))]
         Plan::Tuic(_) => return Err(Unsupported("TUIC inbound requires transport-tuic")),
+        #[cfg(feature = "transport-nowhere")]
+        Plan::Nowhere(plan) => {
+            if plan.has_quic_carrier() && !cfg!(feature = "quic") {
+                return Err(Unsupported("Nowhere QUIC inbound requires quic feature"));
+            }
+            PreSlot::Nowhere
+        }
+        #[cfg(not(feature = "transport-nowhere"))]
+        Plan::Nowhere(_) => return Err(Unsupported("Nowhere inbound requires transport-nowhere")),
         Plan::VlessReverse(_) => return Ok(PreSlot::VlessReverse),
     };
     prepare_physical_listeners(index, inbound, targets)?;

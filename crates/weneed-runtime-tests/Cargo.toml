@@ -27,6 +27,7 @@ weneed-runtime = { path = "../weneed-runtime", features = [
     "transport-xhttp-h3",
     "transport-hysteria2",
     "transport-tuic",
+    "transport-nowhere",
 ] }
 
 [dev-dependencies]
@@ -62,3 +63,7 @@ path = "tests/h2_peer_close_controls.rs"
 [[test]]
 name = "trojan_raw_core_tests"
 path = "tests/trojan_raw_core_tests.rs"
+
+[[test]]
+name = "nowhere_raw_core_tests"
+path = "tests/nowhere_raw_core_tests.rs"

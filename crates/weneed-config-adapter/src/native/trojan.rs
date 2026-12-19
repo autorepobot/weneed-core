@@ -1236,10 +1236,13 @@ pub(super) fn parse_outbound(
         && !has_explicit_server_name
         && !has_verify_server_names
         && !is_insecure
+        && !super::security::json_trust_has_nameless_anchor(
+            sec_settings.and_then(|st| st.get("trust")),
+        )
     {
         return Err(invalid(
             format!("{}.settings.serverName", object.field_path("security")),
-            "hopping.ips with insecure: false requires security.settings.serverName or verifyServerNames",
+            "hopping.ips with insecure: false requires security.settings.serverName, verifyServerNames, or pinnedCertSha256Only",
         ));
     }
 

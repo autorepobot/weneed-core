@@ -3,7 +3,9 @@
 
 //! Runtime build gates independent of a node's configured relay networks.
 
-use weneed_config_adapter::{CoreConfigPlan, InboundProtocolPlan, OutboundProtocolPlan};
+use weneed_config_adapter::{
+    CoreConfigPlan, InboundProtocolPlan, NowhereCarrier, OutboundProtocolPlan,
+};
 
 /// Order preserves the existing diagnostic priority for a mixed configuration.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -11,6 +13,7 @@ pub(crate) enum ProtocolFeature {
     AnyTls,
     Hysteria2,
     Tuic,
+    Nowhere,
 }
 
 impl ProtocolFeature {
@@ -19,8 +22,15 @@ impl ProtocolFeature {
             Self::AnyTls => cfg!(feature = "transport-anytls"),
             Self::Hysteria2 => cfg!(feature = "transport-hysteria2"),
             Self::Tuic => cfg!(feature = "transport-tuic"),
+            Self::Nowhere => cfg!(feature = "transport-nowhere"),
         };
         if compiled { None } else { Some(self) }
+    }
+
+    const fn missing_nowhere(needs_quic: bool) -> Option<Self> {
+        let compiled =
+            cfg!(feature = "transport-nowhere") && (!needs_quic || cfg!(feature = "quic"));
+        if compiled { None } else { Some(Self::Nowhere) }
     }
 
     pub(crate) fn missing_outbound(protocol: &OutboundProtocolPlan) -> Option<Self> {
@@ -28,6 +38,9 @@ impl ProtocolFeature {
             OutboundProtocolPlan::AnyTls(_) => Self::AnyTls.missing(),
             OutboundProtocolPlan::Hysteria2(_) => Self::Hysteria2.missing(),
             OutboundProtocolPlan::Tuic(_) => Self::Tuic.missing(),
+            OutboundProtocolPlan::Nowhere(plan) => {
+                Self::missing_nowhere(plan.carrier() == NowhereCarrier::Quic)
+            }
             OutboundProtocolPlan::Vless(_)
             | OutboundProtocolPlan::Vmess(_)
             | OutboundProtocolPlan::Trojan(_)
@@ -52,6 +65,9 @@ impl ProtocolFeature {
                     Self::Hysteria2.missing()
                 }
                 InboundProtocolPlan::Tuic(_) => Self::Tuic.missing(),
+                InboundProtocolPlan::Nowhere(nowhere) => {
+                    Self::missing_nowhere(nowhere.has_quic_carrier())
+                }
                 InboundProtocolPlan::Vless(_)
                 | InboundProtocolPlan::Vmess(_)
                 | InboundProtocolPlan::Trojan(_)
@@ -77,6 +93,7 @@ impl ProtocolFeature {
             Self::AnyTls => "AnyTLS transport is disabled",
             Self::Hysteria2 => "Hysteria 2 transport is disabled",
             Self::Tuic => "TUIC transport is disabled",
+            Self::Nowhere => "Nowhere transport is disabled",
         }
     }
 }
@@ -104,6 +121,23 @@ mod tests {
                 "anytls",
                 json!({"password":"fixture"}),
                 (!cfg!(feature = "transport-anytls")).then_some(ProtocolFeature::AnyTls),
+            ),
+            (
+                "nowhere",
+                json!({
+                    "carrier": "tls",
+                    "key": "0123456789abcdef0123456789abcdef"
+                }),
+                (!cfg!(feature = "transport-nowhere")).then_some(ProtocolFeature::Nowhere),
+            ),
+            (
+                "nowhere",
+                json!({
+                    "carrier": "quic",
+                    "key": "0123456789abcdef0123456789abcdef"
+                }),
+                (!(cfg!(feature = "transport-nowhere") && cfg!(feature = "quic")))
+                    .then_some(ProtocolFeature::Nowhere),
             ),
         ] {
             let doc = json!({

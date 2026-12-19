@@ -184,7 +184,8 @@ impl State {
 enum StartupPlan {
     Sockets {
         plan: Box<PreparedCorePlan>,
-        socks: bool,
+        socks_tcp_index: Option<usize>,
+        expects_native_raw: bool,
     },
     Packets(Box<PreparedTunCore>),
 }
@@ -282,9 +283,27 @@ impl Instance {
         session_capacity: u32,
         policy: HostPolicy,
     ) -> AbiResult<Self> {
-        let single_socks = matches!(config.inbounds(), [inbound] if inbound.socks().is_some());
+        if config.tun().is_some()
+            || !config.tuns().is_empty()
+            || config.inbounds().len() > weneed_runtime::MAX_CORE_INBOUNDS
+        {
+            return Err(INVALID_ARGUMENT);
+        }
         let dns_only = config.inbounds().is_empty() && !config.dns_inbounds().is_empty();
-        if config.tun().is_some() || !(single_socks || dns_only) {
+        let mut socks_count = 0usize;
+        let allowed_inbounds = !config.inbounds().is_empty()
+            && config
+                .inbounds()
+                .iter()
+                .all(|inbound| match inbound.protocol() {
+                    weneed_config_adapter::InboundProtocolPlan::Socks(_) => {
+                        socks_count = socks_count.saturating_add(1);
+                        socks_count <= 1
+                    }
+                    weneed_config_adapter::InboundProtocolPlan::Nowhere(_) => true,
+                    _ => false,
+                });
+        if !(allowed_inbounds || dns_only) {
             return Err(INVALID_ARGUMENT);
         }
         Self::prepare(
@@ -332,7 +351,11 @@ impl Instance {
 
     fn build_coverage(config: &CoreConfigPlan, packets: bool) -> PlatformNetworkCoverage {
         let mut coverage = PlatformNetworkCoverage::none().with(PlatformNetworkPurpose::FreedomTcp);
-        if packets || !config.endpoints().is_empty() {
+        let inbound_needs_direct_udp = config
+            .inbounds()
+            .iter()
+            .any(weneed_config_adapter::InboundHandlerPlan::requires_udp_dispatcher);
+        if packets || !config.endpoints().is_empty() || inbound_needs_direct_udp {
             coverage = coverage.with(PlatformNetworkPurpose::FreedomUdp);
         }
         coverage
@@ -344,12 +367,50 @@ impl Instance {
             .with(PlatformNetworkPurpose::AnyTlsTcp)
             .with(PlatformNetworkPurpose::Hysteria2Udp)
             .with(PlatformNetworkPurpose::TuicUdp)
+            .with(PlatformNetworkPurpose::NowhereTcp)
+            .with(PlatformNetworkPurpose::NowhereQuic)
             .with(PlatformNetworkPurpose::VlessMkcpUdp)
             .with(PlatformNetworkPurpose::VlessQuicUdp)
             .with(PlatformNetworkPurpose::VlessRawTcp)
             .with(PlatformNetworkPurpose::TrojanRawTcp)
             .with(PlatformNetworkPurpose::VmessRawTcp)
             .with(PlatformNetworkPurpose::ShadowsocksRawTcp)
+    }
+
+    fn locate_socks_tcp_listener(config: &CoreConfigPlan) -> Option<usize> {
+        let mut tcp_cursor = 0usize;
+        for inbound in config.inbounds() {
+            let primary_tcp_count =
+                if inbound.has_ip_tcp_listener() && !inbound.primary_is_udp_only() {
+                    inbound
+                        .ports()
+                        .iter()
+                        .map(|range| usize::from(range.to().saturating_sub(range.from())) + 1)
+                        .sum::<usize>()
+                } else {
+                    0
+                };
+            if inbound.socks().is_some() && primary_tcp_count > 0 {
+                return Some(tcp_cursor);
+            }
+            tcp_cursor = tcp_cursor
+                .saturating_add(primary_tcp_count)
+                .saturating_add(inbound.additional_tcp_listeners().len());
+        }
+        None
+    }
+
+    fn expects_native_raw_runtime(config: &CoreConfigPlan) -> bool {
+        !config.inbounds().is_empty()
+            || !config.endpoints().is_empty()
+            || config.outbounds().iter().any(|outbound| {
+                !matches!(
+                    outbound.protocol(),
+                    weneed_config_adapter::OutboundProtocolPlan::Freedom(_)
+                        | weneed_config_adapter::OutboundProtocolPlan::Blackhole
+                        | weneed_config_adapter::OutboundProtocolPlan::Group(_)
+                )
+            })
     }
 
     fn resolve_ffi_listener_active_capacity(config: &CoreConfigPlan) -> usize {
@@ -365,10 +426,31 @@ impl Instance {
 
     fn build_core_policy(config: &CoreConfigPlan) -> AbiResult<CoreHostPolicy> {
         let poll = Duration::from_millis(10);
+        let nowhere_budget = config
+            .inbounds()
+            .iter()
+            .filter_map(|inbound| match inbound.protocol() {
+                weneed_config_adapter::InboundProtocolPlan::Nowhere(nowhere) => {
+                    Some(nowhere.tcp_handshake_timeout().max(nowhere.quic_handshake_timeout()))
+                }
+                _ => None,
+            })
+            .chain(config.outbounds().iter().filter_map(|outbound| match outbound.protocol() {
+                weneed_config_adapter::OutboundProtocolPlan::Nowhere(nowhere) => {
+                    let connect = config
+                        .connection_policy()
+                        .outbound_connect_timeout(outbound.policy(), outbound.connect_timeout_secs());
+                    Some(connect.saturating_add(nowhere.handshake_timeout()))
+                }
+                _ => None,
+            }))
+            .max()
+            .unwrap_or(Duration::ZERO);
+        let establishment = Duration::from_secs(5).max(nowhere_budget);
         let handshake =
             SocksHandshakePolicy::new(Duration::from_secs(3), poll).map_err(|_| INTERNAL)?;
-        let session = SocksSessionPolicy::new(handshake, Duration::from_secs(5), poll)
-            .map_err(|_| INTERNAL)?;
+        let session =
+            SocksSessionPolicy::new(handshake, establishment, poll).map_err(|_| INTERNAL)?;
         let max_active = Self::resolve_ffi_listener_active_capacity(config);
         let listener = SocksListenerPolicy::new(
             DEFAULT_FFI_MAX_PENDING_HANDSHAKES,
@@ -378,7 +460,12 @@ impl Instance {
             session,
         )
         .map_err(|_| INTERNAL)?;
-        CoreHostPolicy::new(1, listener, poll, poll, SHUTDOWN_BUDGET).map_err(|_| INTERNAL)
+        let max_inbounds = config
+            .inbounds()
+            .len()
+            .clamp(1, weneed_runtime::MAX_CORE_INBOUNDS);
+        CoreHostPolicy::new(max_inbounds, listener, poll, poll, SHUTDOWN_BUDGET)
+            .map_err(|_| INTERNAL)
     }
 
     fn prepare(
@@ -428,7 +515,9 @@ impl Instance {
                 let core_policy = core_policy
                     .with_session_record_capacity(session_capacity as usize)
                     .map_err(|_| INVALID_ARGUMENT)?;
-                let socks = !config.inbounds().is_empty();
+                let socks_tcp_index = Self::locate_socks_tcp_listener(&config);
+                let expects_native_raw = Self::expects_native_raw_runtime(&config);
+                let has_inbounds = !config.inbounds().is_empty();
                 let plan = ConfiguredCoreInstanceBuilder::new(config, FirstAddress, platform, core_policy)
                     .with_vless_client(native_client)
                     .prepare()
@@ -438,11 +527,12 @@ impl Instance {
                 (
                     StartupPlan::Sockets {
                         plan: Box::new(plan),
-                        socks,
+                        socks_tcp_index,
+                        expects_native_raw,
                     },
                     Frontend::Sockets {
                         control,
-                        recording: socks && session_capacity != 0,
+                        recording: has_inbounds && session_capacity != 0,
                     },
                     authority,
                 )
@@ -709,9 +799,14 @@ impl Instance {
     fn run_core(&self) -> AbiResult<StopReceipt> {
         let plan = lock(&self.state).plan.take().ok_or(INTERNAL)?;
         match (plan, &self.frontend) {
-            (StartupPlan::Sockets { plan, socks }, Frontend::Sockets { control, .. }) => {
-                self.run_sockets(*plan, control, socks)
-            }
+            (
+                StartupPlan::Sockets {
+                    plan,
+                    socks_tcp_index,
+                    expects_native_raw,
+                },
+                Frontend::Sockets { control, .. },
+            ) => self.run_sockets(*plan, control, socks_tcp_index, expects_native_raw),
             (StartupPlan::Packets(plan), Frontend::Packets { channel, platform }) => {
                 self.run_packets(*plan, channel, platform)
             }
@@ -723,24 +818,25 @@ impl Instance {
         &self,
         plan: PreparedCorePlan,
         control: &CoreControl,
-        socks: bool,
+        socks_tcp_index: Option<usize>,
+        expects_native_raw: bool,
     ) -> AbiResult<StopReceipt> {
         let core = match plan.start() {
             Ok(core) => core,
             // The existing start transaction returns only after rollback.
-            Err(error) => return Ok(self.terminal_report(error.report(), socks)),
+            Err(error) => return Ok(self.terminal_report(error.report(), expects_native_raw)),
         };
         {
             let mut state = lock(&self.state);
-            if socks {
-                let listener = core.listener_addrs().first().ok_or(INTERNAL)?;
+            if let Some(index) = socks_tcp_index {
+                let listener = core.listener_addrs().get(index).ok_or(INTERNAL)?;
                 state.socks_port = u32::from(listener.port());
             }
             state.ready = true;
         }
         self.apply_observations(|| control.status().state() == CoreLifecycleState::Running);
         let report = core.wait().map_err(|_| CORE_FAILED)?;
-        Ok(self.terminal_report(&report, socks))
+        Ok(self.terminal_report(&report, expects_native_raw))
     }
 
     fn run_packets(
@@ -828,14 +924,14 @@ impl Instance {
         }
     }
 
-    fn terminal_report(&self, report: &CoreRunReport, socks: bool) -> StopReceipt {
+    fn terminal_report(&self, report: &CoreRunReport, expects_native_raw: bool) -> StopReceipt {
         let native = report.native_raw_socks();
         let snapshot = native.map_or_default(|report| report.snapshot);
         let network = self.authority.snapshot();
         let callbacks_in_flight = self.policy.in_flight();
         let clean = report.terminal_state() == CoreLifecycleState::Stopped
             && report.is_clean()
-            && native.map_or(!socks, |report| report.resource_cleanup_clean)
+            && native.map_or(!expects_native_raw, |report| report.resource_cleanup_clean)
             && callbacks_in_flight == 0
             && network.stopped
             && network.active_leases == 0;
@@ -1414,5 +1510,325 @@ mod tests {
         assert_eq!(receipt.clean, 1);
         assert_eq!(receipt.cleanup_failures, 0);
         assert_eq!(crate::weneed_core_release(handle), OK);
+    }
+
+    const NOWHERE_FFI_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBTDCB86ADAgECAgg/5ADUkWVafzAKBggqhkjOPQQDAjAbMRkwFwYDVQQDExBu\n\
+b3doZXJlLWZmaS50ZXN0MCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAw\n\
+WjAbMRkwFwYDVQQDExBub3doZXJlLWZmaS50ZXN0MFkwEwYHKoZIzj0CAQYIKoZI\n\
+zj0DAQcDQgAEk9J2DHl3GDe0+AkznwKZvV/BDmxEGR+V5mWc/aIvnSt7ioCTOh7v\n\
+i+Nd03BiuGfQD1QGuD8qKmM6d8tQ5roG16MfMB0wGwYDVR0RBBQwEoIQbm93aGVy\n\
+ZS1mZmkudGVzdDAKBggqhkjOPQQDAgNIADBFAiBjHl18/YV2qtERotlpxGW12zqt\n\
+EFGPsyzV3dB4dppUFwIhAMkcguX3rH9FG7rxB01Z3RJbd6aAbJjYc6l+djPHg3V+\n\
+-----END CERTIFICATE-----";
+
+    const NOWHERE_FFI_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgjYdT9w2zklx7lcO6\n\
+kQxtA8RkykWCw3Fzw7k5v398G3GhRANCAAST0nYMeXcYN7T4CTOfApm9X8EObEQZ\n\
+H5XmZZz9oi+dK3uKgJM6Hu+L413TcGK4Z9APVAa4PyoqYzp3y1DmugbX\n\
+-----END PRIVATE KEY-----";
+
+    const NOWHERE_FFI_CERT_PIN: &str =
+        "4a27563447d1a485b7058034b7433a0513517bc5bf1ea3d4eda0b575173878a7";
+    const NOWHERE_FFI_SHARED_KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    fn json_escape_pem(pem: &str) -> String {
+        pem.replace('\n', "\\n")
+    }
+
+    #[test]
+    fn ffi_native_sockets_rejects_disallowed_inbounds_and_duplicate_socks() {
+        unsafe extern "C" fn allow_all_policy(
+            _ctx: *mut c_void,
+            _gen: u64,
+            _attempt: u64,
+            _sock: usize,
+        ) -> i32 {
+            0
+        }
+
+        let two_socks = r#"{
+            "general": { "schema": { "major": 1, "minor": 0 } },
+            "inbound": [
+                { "tag": "s1", "protocol": "socks", "listen": { "address": "127.0.0.1", "port": 19801 } },
+                { "tag": "s2", "protocol": "socks", "listen": { "address": "127.0.0.1", "port": 19802 } }
+            ],
+            "outbound": [{ "tag": "direct", "protocol": "direct" }],
+            "route": { "final": "direct" }
+        }"#;
+        let http_inbound = r#"{
+            "general": { "schema": { "major": 1, "minor": 0 } },
+            "inbound": [
+                { "tag": "h1", "protocol": "http", "listen": { "address": "127.0.0.1", "port": 19803 } }
+            ],
+            "outbound": [{ "tag": "direct", "protocol": "direct" }],
+            "route": { "final": "direct" }
+        }"#;
+
+        for doc in [two_socks, http_inbound] {
+            let mut handle = 0_u64;
+            // SAFETY: `doc` is valid UTF-8 and `&raw mut handle` is aligned, exclusively writable storage.
+            let rc = unsafe {
+                crate::weneed_core_create_json(
+                    doc.as_ptr(),
+                    doc.len(),
+                    Some(allow_all_policy),
+                    std::ptr::null_mut(),
+                    &raw mut handle,
+                )
+            };
+            assert_eq!(rc, INVALID_ARGUMENT);
+            assert_eq!(handle, 0);
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end Windows C FFI smoke test exercising Nowhere Portal + Vector over both TLS and QUIC carriers with TCP and UDP relay"
+    )]
+    fn ffi_nowhere_tls_and_quic_portal_and_vector_relay_tcp_and_udp_and_stop_cleanly() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream, UdpSocket};
+
+        unsafe extern "C" fn allow_all_policy(
+            _ctx: *mut c_void,
+            _gen: u64,
+            _attempt: u64,
+            _sock: usize,
+        ) -> i32 {
+            0
+        }
+
+        let tcp_echo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind FFI TCP echo");
+        let tcp_echo_port = tcp_echo.local_addr().expect("TCP echo addr").port();
+        let tcp_echo_worker = thread::spawn(move || {
+            let (mut stream, _) = tcp_echo.accept().expect("accept FFI TCP echo");
+            let mut buf = [0_u8; 64];
+            let n = stream.read(&mut buf).expect("read FFI TCP echo");
+            stream.write_all(&buf[..n]).expect("write FFI TCP echo");
+        });
+
+        let udp_echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind FFI UDP echo");
+        udp_echo
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set FFI UDP echo timeout");
+        let udp_echo_port = udp_echo.local_addr().expect("UDP echo addr").port();
+        let udp_echo_worker = thread::spawn(move || {
+            let mut buf = [0_u8; 256];
+            let (n, peer) = udp_echo.recv_from(&mut buf).expect("recv FFI UDP echo");
+            udp_echo
+                .send_to(&buf[..n], peer)
+                .expect("send FFI UDP echo");
+        });
+
+        let portal_tls_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("reserve portal TLS port")
+            .local_addr()
+            .expect("portal TLS local_addr")
+            .port();
+        let portal_quic_port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("reserve portal QUIC port")
+            .local_addr()
+            .expect("portal QUIC local_addr")
+            .port();
+        let client_socks_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("reserve client SOCKS port")
+            .local_addr()
+            .expect("client SOCKS local_addr")
+            .port();
+
+        let cert_json = json_escape_pem(NOWHERE_FFI_CERT_PEM);
+        let key_json = json_escape_pem(NOWHERE_FFI_KEY_PEM);
+        let server_json = format!(
+            r#"{{
+                "general": {{
+                    "schema": {{ "major": 1, "minor": 0 }},
+                    "lifecycle": {{ "shutdownDrainSecs": 0 }}
+                }},
+                "inbound": [{{
+                    "tag": "ffi-portal",
+                    "protocol": "nowhere",
+                    "listen": [
+                        {{ "address": "127.0.0.1", "port": {portal_tls_port}, "networks": ["tcp"] }},
+                        {{ "address": "127.0.0.1", "port": {portal_quic_port}, "networks": ["udp"] }}
+                    ],
+                    "settings": {{
+                        "key": "{NOWHERE_FFI_SHARED_KEY}",
+                        "udpRelay": true,
+                        "morph": {{ "enabled": true, "grade": "core", "cipher": "aes-128-ctr" }}
+                    }},
+                    "security": {{
+                        "type": "tls",
+                        "settings": {{
+                            "certificates": [{{ "cert": "{cert_json}", "key": "{key_json}" }}]
+                        }}
+                    }}
+                }}],
+                "outbound": [{{ "tag": "direct", "protocol": "direct" }}],
+                "route": {{ "final": "direct" }}
+            }}"#
+        );
+
+        let client_json = format!(
+            r#"{{
+                "general": {{
+                    "schema": {{ "major": 1, "minor": 0 }},
+                    "lifecycle": {{ "shutdownDrainSecs": 0 }}
+                }},
+                "inbound": [{{
+                    "tag": "ffi-socks",
+                    "protocol": "socks",
+                    "listen": {{ "address": "127.0.0.1", "port": {client_socks_port} }},
+                    "settings": {{ "versions": ["5"], "udpRelay": true }}
+                }}],
+                "outbound": [
+                    {{
+                        "tag": "ffi-nw-tls",
+                        "protocol": "nowhere",
+                        "server": {{ "address": "127.0.0.1", "port": {portal_tls_port} }},
+                        "settings": {{
+                            "carrier": "tls",
+                            "key": "{NOWHERE_FFI_SHARED_KEY}",
+                            "udpRelay": false,
+                            "morph": {{ "enabled": true, "grade": "core", "cipher": "aes-128-ctr", "prelude": "fade" }}
+                        }},
+                        "security": {{
+                            "type": "tls",
+                            "settings": {{ "trust": {{ "pinnedCertSha256Only": ["{NOWHERE_FFI_CERT_PIN}"] }} }}
+                        }}
+                    }},
+                    {{
+                        "tag": "ffi-nw-quic",
+                        "protocol": "nowhere",
+                        "server": {{ "address": "127.0.0.1", "port": {portal_quic_port} }},
+                        "settings": {{
+                            "carrier": "quic",
+                            "key": "{NOWHERE_FFI_SHARED_KEY}",
+                            "udpRelay": true,
+                            "morph": {{ "enabled": true, "grade": "core", "cipher": "aes-128-ctr", "prelude": "fade" }}
+                        }},
+                        "security": {{
+                            "type": "tls",
+                            "settings": {{ "trust": {{ "pinnedCertSha256Only": ["{NOWHERE_FFI_CERT_PIN}"] }} }}
+                        }}
+                    }}
+                ],
+                "route": {{
+                    "rules": [
+                        {{ "when": {{ "network": ["tcp"] }}, "action": {{ "type": "route", "outbound": "ffi-nw-tls" }} }},
+                        {{ "when": {{ "network": ["udp"] }}, "action": {{ "type": "route", "outbound": "ffi-nw-quic" }} }}
+                    ],
+                    "final": "ffi-nw-quic"
+                }}
+            }}"#
+        );
+
+        let mut server_handle = 0_u64;
+        // SAFETY: `server_json` is valid UTF-8 and `&raw mut server_handle` is aligned, exclusively writable storage.
+        let rc_srv = unsafe {
+            crate::weneed_core_create_json(
+                server_json.as_ptr(),
+                server_json.len(),
+                Some(allow_all_policy),
+                std::ptr::null_mut(),
+                &raw mut server_handle,
+            )
+        };
+        assert_eq!(rc_srv, OK);
+        assert_eq!(crate::weneed_core_start(server_handle), OK);
+        let srv_status = wait_running_and_publish_observation(server_handle, 1, 0);
+        assert_eq!(srv_status.socks_port, 0);
+
+        let mut client_handle = 0_u64;
+        // SAFETY: `client_json` is valid UTF-8 and `&raw mut client_handle` is aligned, exclusively writable storage.
+        let rc_cli = unsafe {
+            crate::weneed_core_create_json(
+                client_json.as_ptr(),
+                client_json.len(),
+                Some(allow_all_policy),
+                std::ptr::null_mut(),
+                &raw mut client_handle,
+            )
+        };
+        assert_eq!(rc_cli, OK);
+        assert_eq!(crate::weneed_core_start(client_handle), OK);
+        let cli_status = wait_running_and_publish_observation(client_handle, 1, 0);
+        assert_eq!(cli_status.socks_port, u32::from(client_socks_port));
+
+        // 1. TCP relay routed over Nowhere TLS carrier.
+        {
+            let mut client =
+                TcpStream::connect((Ipv4Addr::LOCALHOST, client_socks_port)).expect("connect SOCKS");
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("set TCP read timeout");
+            client.write_all(&[5, 1, 0]).expect("write SOCKS greeting");
+            let mut method = [0_u8; 2];
+            client.read_exact(&mut method).expect("read SOCKS method");
+            assert_eq!(method, [5, 0]);
+            let [p_hi, p_lo] = tcp_echo_port.to_be_bytes();
+            client
+                .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, p_hi, p_lo])
+                .expect("write SOCKS CONNECT");
+            let mut reply = [0_u8; 10];
+            client.read_exact(&mut reply).expect("read SOCKS CONNECT reply");
+            assert_eq!(reply[1], 0);
+            client.write_all(b"ffi-nowhere-tcp-ok").expect("write TCP payload");
+            let mut echoed = [0_u8; 18];
+            client.read_exact(&mut echoed).expect("read echoed TCP payload");
+            assert_eq!(&echoed, b"ffi-nowhere-tcp-ok");
+        }
+        tcp_echo_worker.join().expect("join FFI TCP echo worker");
+
+        // 2. UDP relay routed over Nowhere QUIC carrier.
+        {
+            let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, client_socks_port))
+                .expect("connect SOCKS UDP control");
+            control
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("set UDP control timeout");
+            control.write_all(&[5, 1, 0]).expect("write UDP control greeting");
+            let mut method = [0_u8; 2];
+            control.read_exact(&mut method).expect("read UDP control method");
+            assert_eq!(method, [5, 0]);
+            control
+                .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+                .expect("write SOCKS UDP ASSOCIATE");
+            let mut reply = [0_u8; 10];
+            control.read_exact(&mut reply).expect("read UDP ASSOCIATE reply");
+            assert_eq!(reply[1], 0);
+            let relay_port = u16::from_be_bytes([reply[8], reply[9]]);
+
+            let udp_client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind UDP client");
+            udp_client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("set UDP client timeout");
+            let [u_hi, u_lo] = udp_echo_port.to_be_bytes();
+            let mut pkt = vec![0, 0, 0, 1, 127, 0, 0, 1, u_hi, u_lo];
+            pkt.extend_from_slice(b"ffi-nowhere-udp-ok");
+            udp_client
+                .send_to(&pkt, (Ipv4Addr::LOCALHOST, relay_port))
+                .expect("send SOCKS UDP datagram");
+            let mut resp = [0_u8; 64];
+            let (n, _) = udp_client.recv_from(&mut resp).expect("recv SOCKS UDP reply");
+            assert_eq!(&resp[10..n], b"ffi-nowhere-udp-ok");
+        }
+        udp_echo_worker.join().expect("join FFI UDP echo worker");
+
+        for handle in [client_handle, server_handle] {
+            assert_eq!(crate::weneed_core_request_stop(handle), OK);
+            let mut receipt = StopReceipt::default();
+            // SAFETY: `&raw mut receipt` is aligned, exclusively writable storage for one `StopReceipt`.
+            let wait_rc =
+                unsafe { crate::weneed_core_wait_stopped(handle, 15_000, &raw mut receipt) };
+            assert_eq!(wait_rc, OK);
+            assert_eq!(receipt.phase, STOPPED);
+            assert_eq!(receipt.clean, 1);
+            assert_eq!(receipt.cleanup_failures, 0);
+            assert_eq!(receipt.active_leases, 0);
+            assert_eq!(receipt.callbacks_in_flight, 0);
+            assert_eq!(crate::weneed_core_release(handle), OK);
+        }
     }
 }

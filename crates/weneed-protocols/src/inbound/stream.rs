@@ -190,6 +190,13 @@ async fn serve(
         Slot::HysteriaRealm(target) => {
             Box::pin(serve_realm(request, target, services, &mut report)).await
         }
+        #[cfg(feature = "transport-nowhere")]
+        Slot::Nowhere(portal) => {
+            if !matches!(entry, Entry::Listener(_)) {
+                return internal(at);
+            }
+            Box::pin(portal.serve(request, services, &mut report)).await
+        }
         Slot::VlessReverse | Slot::SniRouter => return internal(at),
         #[cfg(feature = "transport-tuic")]
         Slot::Tuic(_) => return internal(at),

@@ -85,6 +85,8 @@ pub enum PreparedInboundSlot {
     Hysteria2(Arc<crate::hysteria2::PreparedHysteria2Inbound>),
     #[cfg(feature = "transport-tuic")]
     Tuic(Arc<crate::tuic::PreparedTuicInbound>),
+    #[cfg(feature = "transport-nowhere")]
+    Nowhere(Arc<crate::nowhere::Portal>),
     #[cfg(feature = "transport-hysteria2")]
     HysteriaRealm(Arc<crate::hysteria_realm::PreparedHysteriaRealmInbound>),
     Trojan(Arc<crate::trojan_inbound::PreparedTrojanInbound>),

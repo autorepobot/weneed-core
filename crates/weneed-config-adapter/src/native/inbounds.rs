@@ -31,7 +31,7 @@ use super::proxy_inbound::{parse_http, parse_mixed, parse_socks};
 use super::tun::{NativeTunPlan, NativeTunUdpNatPlan, TunHostPlatform};
 use super::{
     NativeQuicGeneralPlan, access_control, anytls, certificates, connection_policy, direct_inbound,
-    dns_inbound, empty_object, hysteria2, hysteria_realm, invalid, missing, optional_name,
+    dns_inbound, empty_object, hysteria2, hysteria_realm, invalid, missing, nowhere, optional_name,
     optional_string, required_string, rules, security, shadowsocks, sni_router, take_object,
     transparent_inbound, trojan, tuic, tun, unique_tag, vless, vless_reverse, vmess,
 };
@@ -224,6 +224,7 @@ pub(super) struct InboundProtocolCtx<'a, 'c> {
 pub(super) struct ParseInboundsOptions<'a> {
     pub(super) limits: GeneralLimits,
     pub(super) general_quic: NativeQuicGeneralPlan,
+    pub(super) connection_policy: &'a connection_policy::NativeConnectionPolicyPlan,
     pub(super) default_access_control: Option<&'a Arc<InboundAccessControl>>,
     pub(super) default_trusted_proxies: Option<&'a Arc<access_control::SourceList>>,
     pub(super) default_inbound_options: &'a InboundSocketOptions,
@@ -253,6 +254,7 @@ pub(super) fn parse_inbounds(
     let ParseInboundsOptions {
         limits,
         general_quic,
+        connection_policy,
         default_access_control,
         default_trusted_proxies,
         default_inbound_options,
@@ -652,6 +654,32 @@ pub(super) fn parse_inbounds(
                     false,
                 )
             }
+            "nowhere" => {
+                let policy = policy_refs.link_optional(&mut inbound)?;
+                let explicit_policy_hs =
+                    connection_policy.explicit_inbound_handshake_timeout_secs(policy.as_deref());
+                let mut proto_ctx = InboundProtocolCtx {
+                    certificates,
+                    policy_refs,
+                    limits,
+                    general_quic,
+                    startup_now_ms,
+                    tun_platform,
+                    default_udp_nat: default_inbound_udp_nat.map(|(plan, _)| plan),
+                    warnings,
+                };
+                let (settings, stream, hs_timeout) =
+                    nowhere::parse_inbound(&mut inbound, explicit_policy_hs, &mut proto_ctx)?;
+                (
+                    ParsedInboundProtocol::proxy(
+                        InboundProtocolPlan::Nowhere(settings),
+                        Some(stream),
+                    ),
+                    policy,
+                    hs_timeout,
+                    false,
+                )
+            }
             "hysteriaRealm" => {
                 let policy = policy_refs.link_optional(&mut inbound)?;
                 let (settings, stream, hs_timeout) = hysteria_realm::parse_inbound(
@@ -753,7 +781,7 @@ pub(super) fn parse_inbounds(
             _ => {
                 return Err(invalid(
                     inbound.field_path("protocol"),
-                    "supported inbound protocols are http, socks, mixed, vless, vmess, anytls, hysteria2, hysteriaRealm, trojan, vlessReverse, direct, sniRouter, redirect, tproxy, dns and tun",
+                    "supported inbound protocols are http, socks, mixed, vless, vmess, anytls, hysteria2, tuic, nowhere, hysteriaRealm, trojan, shadowsocks, vlessReverse, direct, sniRouter, redirect, tproxy, dns and tun",
                 ));
             }
         };
@@ -797,16 +825,18 @@ pub(super) fn parse_inbounds(
                 ParsedInboundProtocol::Dns(dns_inbound::NativeDnsInboundTransport::Doh(doh))
                     if doh.tls().is_none()
             );
-            let is_udp_only_proxy = matches!(
+            let requires_physical_listener = matches!(
                 &protocol,
                 ParsedInboundProtocol::Proxy(boxed)
                     if matches!(
                         boxed.0,
-                        InboundProtocolPlan::Hysteria2(_) | InboundProtocolPlan::Tuic(_)
+                        InboundProtocolPlan::Hysteria2(_)
+                            | InboundProtocolPlan::Tuic(_)
+                            | InboundProtocolPlan::Nowhere(_)
                     )
             );
             if sni_router_mode
-                || is_udp_only_proxy
+                || requires_physical_listener
                 || (matches!(protocol, ParsedInboundProtocol::Dns(_)) && !allows_listenerless_dns)
             {
                 return Err(missing(&inbound, "listen"));
@@ -860,6 +890,15 @@ pub(super) fn parse_inbounds(
             &protocol,
             ParsedInboundProtocol::Proxy(boxed) if matches!(boxed.0, InboundProtocolPlan::Tuic(_))
         );
+        let is_nowhere_inbound = matches!(
+            &protocol,
+            ParsedInboundProtocol::Proxy(boxed) if matches!(boxed.0, InboundProtocolPlan::Nowhere(_))
+        );
+        let is_nowhere_quic_only = matches!(
+            &protocol,
+            ParsedInboundProtocol::Proxy(boxed)
+                if matches!(boxed.0, InboundProtocolPlan::Nowhere(ref nw) if !nw.has_tls_carrier())
+        );
         let allowed: &[Network] = match &protocol {
             ParsedInboundProtocol::Dns(transport) => transport.networks(),
             ParsedInboundProtocol::Proxy(boxed) => listener_networks(&boxed.0, boxed.1.as_ref()),
@@ -868,11 +907,13 @@ pub(super) fn parse_inbounds(
             protocol,
             ParsedInboundProtocol::Dns(dns_inbound::NativeDnsInboundTransport::Plain)
         );
-        let supports_unix = allowed.contains(&Network::Tcp) && !is_dns_plain;
+        let supports_unix = allowed.contains(&Network::Tcp) && !is_dns_plain && !is_nowhere_inbound;
         let unix_err = if is_hy2_inbound {
             "hysteria2 inbound is UDP-only and does not support unixPath"
         } else if is_tuic_inbound {
             "tuic inbound is UDP-only and does not support unixPath"
+        } else if is_nowhere_inbound {
+            "nowhere inbound does not support unixPath"
         } else if is_dns_plain {
             "plain DNS inbound does not support unixPath"
         } else if matches!(protocol, ParsedInboundProtocol::Dns(_)) {
@@ -885,6 +926,8 @@ pub(super) fn parse_inbounds(
             "hysteria2 inbound does not support acceptProxyProtocol"
         } else if is_tuic_inbound {
             "tuic inbound does not support acceptProxyProtocol"
+        } else if is_nowhere_quic_only {
+            "QUIC-only nowhere inbound does not support acceptProxyProtocol"
         } else if matches!(protocol, ParsedInboundProtocol::Dns(_)) {
             "UDP-only DNS inbound does not support acceptProxyProtocol"
         } else {

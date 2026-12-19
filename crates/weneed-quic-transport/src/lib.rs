@@ -29,7 +29,9 @@ pub use config::{
     QuicTransportSpec, QuicWindowDefaults, apply_windows, build_transport_config,
     build_transport_windows, congestion_factory,
 };
-pub use hopping::{HopDialFn, HopDialFuture, HoppingUdpSocket, sample_hop_destination};
+pub use hopping::{
+    HopDialFn, HopDialFuture, HoppingController, HoppingUdpSocket, sample_hop_destination,
+};
 pub use multi_socket::MultiSocketUdpAdapter;
 pub use reset::{KnownHmacKey, StatelessResetFilterSocket, prepare_endpoint_config};
 pub use weneed_platform_net::quic_memory_budget::{QuicMemoryBudget, QuicMemoryGuard};

@@ -1799,6 +1799,7 @@ fn account_origin_never_falls_back_to_destination_hashing() {
         AccountProtocol::Wireguard,
         AccountProtocol::Trojan,
         AccountProtocol::AnyTls,
+        AccountProtocol::Nowhere,
     ] {
         let ingress = IngressContext {
             user: Some(InboundUser::Account {

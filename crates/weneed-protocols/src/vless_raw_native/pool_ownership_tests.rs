@@ -41,6 +41,7 @@ fn prepare(
             ws_domain_mode: WsDomainResolutionMode::Scoped,
             quic_general: weneed_config_adapter::NativeQuicGeneralPlan::default(),
             quic_limits: weneed_config_adapter::GeneralQuicLimits::default(),
+            resource_budgets: None,
             runtime: owner.map(RawEndpointRuntime::new),
         },
     )

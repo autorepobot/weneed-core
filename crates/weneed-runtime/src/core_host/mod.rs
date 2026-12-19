@@ -71,6 +71,7 @@ pub enum CorePrepareError {
     AnyTlsFeatureUnavailable,
     Hysteria2FeatureUnavailable,
     TuicFeatureUnavailable,
+    NowhereFeatureUnavailable,
     GrpcFeatureUnavailable,
     LegacyHttpFeatureUnavailable,
     XhttpInboundFeatureUnavailable,
@@ -167,6 +168,9 @@ impl fmt::Display for CorePrepareError {
             Self::TuicFeatureUnavailable => {
                 formatter.write_str("TUIC requires transport-tuic")
             }
+            Self::NowhereFeatureUnavailable => formatter.write_str(
+                "Nowhere requires transport-nowhere (and quic for QUIC carrier)",
+            ),
             Self::GrpcFeatureUnavailable => {
                 formatter.write_str("streamSettings.grpcSettings requires transport-grpc")
             }
@@ -279,6 +283,7 @@ impl Error for CorePrepareError {
             | Self::AnyTlsFeatureUnavailable
             | Self::Hysteria2FeatureUnavailable
             | Self::TuicFeatureUnavailable
+            | Self::NowhereFeatureUnavailable
             | Self::GrpcFeatureUnavailable
             | Self::LegacyHttpFeatureUnavailable
             | Self::XhttpInboundFeatureUnavailable

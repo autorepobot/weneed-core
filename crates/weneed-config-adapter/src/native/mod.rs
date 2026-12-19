@@ -44,6 +44,7 @@ mod hysteria2;
 mod hysteria_realm;
 mod lifecycle;
 mod log;
+mod nowhere;
 mod ntp;
 mod proxy_outbound;
 mod quic;
@@ -194,6 +195,17 @@ pub use tuic::{
     TuicLiveUserInput, TuicLiveUserValidated, TuicOutboundQuicPlan, TuicServerEndpoint,
     TuicUdpEncoding, format_canonical_tuic_uuid, tuic_account_id, validate_tuic_live_name,
     validate_tuic_live_user,
+};
+pub use nowhere::{
+    DEFAULT_NOWHERE_QUIC_KEEP_ALIVE_SECS, DEFAULT_NOWHERE_QUIC_MAX_IDLE_TIMEOUT_SECS,
+    DEFAULT_NOWHERE_QUIC_MAX_INCOMING_STREAMS, DEFAULT_NOWHERE_UDP_QUEUE_BYTES,
+    MAX_NOWHERE_QUIC_MAX_IDLE_TIMEOUT_SECS, MAX_NOWHERE_UDP_QUEUE_BYTES,
+    MIN_NOWHERE_QUIC_MAX_IDLE_TIMEOUT_SECS, MIN_NOWHERE_QUIC_MAX_INCOMING_STREAMS,
+    MIN_NOWHERE_UDP_QUEUE_BYTES, NOWHERE_ALPN, NativeNowhereInboundPlan,
+    NativeNowhereOutboundPlan, NowhereCarrier, NowhereInboundMorphPlan, NowhereInboundQuicPlan,
+    NowhereMorphCipher, NowhereMorphGrade, NowhereMorphPrelude, NowhereOutboundMorphPlan,
+    NowhereOutboundQuicPlan, NowhereServerEndpoint, nowhere_account_id,
+    nowhere_derived_handshake_timeout,
 };
 pub use hysteria_realm::{
     HysteriaRealmLiveUserInput, HysteriaRealmLiveUserValidated, NativeHysteriaRealmInboundPlan,
@@ -399,6 +411,7 @@ pub(crate) fn compile_for_platform(
         &ParseInboundsOptions {
             limits: general.limits,
             general_quic: general.quic,
+            connection_policy: &general.connection_policy,
             default_access_control: default_access_control.as_ref(),
             default_trusted_proxies: default_trusted_proxies.as_ref(),
             default_inbound_options: &general.default_inbound_options,
@@ -656,6 +669,7 @@ pub(crate) fn compile_for_platform(
             &OutboundCompileDefaults {
                 limits: general.limits,
                 general_quic: general.quic,
+                connection_policy: &general.connection_policy,
                 default_dial: &default_dial_tuple,
                 default_fingerprint: general.default_outbound_fingerprint,
                 tun_platform,

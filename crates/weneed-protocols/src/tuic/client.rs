@@ -67,7 +67,7 @@ use crate::native_socks_transport::{
 use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
 use weneed_platform_net::platform_network::PreparedUdpSocket;
 use weneed_quic_transport::{
-    HopDialFn, HoppingUdpSocket, QuicMemoryBudget, QuicTransportSpec,
+    HopDialFn, HoppingController, QuicMemoryBudget, QuicTransportSpec,
     QuicWindowDefaults, build_transport_windows, congestion_factory, sample_hop_destination,
 };
 use weneed_tls_certs::raw_tls_config::{cert_not_after_unix_secs, load_client_identity};
@@ -97,7 +97,7 @@ struct TuicDialedTransport {
     remote: SocketAddr,
     endpoint_socket: Arc<dyn quinn::AsyncUdpSocket>,
     initial_lease: crate::PathLease,
-    hopping_guard: Option<Arc<HoppingUdpSocket>>,
+    hopping_guard: Option<Arc<HoppingController>>,
 }
 
 struct TuicEstablishedCandidate {
@@ -105,7 +105,7 @@ struct TuicEstablishedCandidate {
     conn: quinn::Connection,
     zero_rtt_accepted: Option<quinn::ZeroRttAccepted>,
     initial_lease: crate::PathLease,
-    hopping_guard: Option<Arc<HoppingUdpSocket>>,
+    hopping_guard: Option<Arc<HoppingController>>,
     drivers: Arc<SessionTasks>,
     memory_guard: weneed_quic_transport::QuicMemoryGuard,
 }
@@ -655,6 +655,7 @@ struct EndpointInner {
     local_resumption: Option<Arc<GenerationClientSessionStore>>,
     client_cert_resolver: Option<Arc<LiveClientCertResolver>>,
     static_client_cert_not_after: Option<i64>,
+    peer_expiry_policy: weneed_tls_certs::raw_tls_config::PeerCertExpiryPolicy,
     earliest_peer_not_after: Arc<AtomicI64>,
     ntp_clock: Mutex<Option<Arc<NtpClock>>>,
     pool: Arc<SessionPool<PooledSession>>,
@@ -804,6 +805,10 @@ impl TuicOutboundEndpoint {
                 local_resumption,
                 client_cert_resolver,
                 static_client_cert_not_after,
+                peer_expiry_policy:
+                    weneed_tls_certs::raw_tls_config::PeerCertExpiryPolicy::from_remote_tls_plan(
+                        Some(plan.tls()),
+                    ),
                 earliest_peer_not_after: Arc::new(AtomicI64::new(i64::MAX)),
                 ntp_clock: Mutex::new(ntp_clock),
                 pool: SessionPool::new(),
@@ -1037,6 +1042,7 @@ impl TuicOutboundEndpoint {
             let cw = cmd_writer.clone();
             let c_conn = conn.clone();
             let c_not_after = Arc::clone(&cert_not_after);
+            let peer_expiry_policy = self.inner.peer_expiry_policy.clone();
             aux_tasks.spawn(async move {
                 let _accepted = zrtt.await;
                 let live_client_not_after = resolve_client_cert_not_after(
@@ -1045,6 +1051,7 @@ impl TuicOutboundEndpoint {
                 );
                 update_cert_not_after(
                     &c_conn,
+                    &peer_expiry_policy,
                     live_client_not_after,
                     &c_not_after,
                     &endpoint_not_after,
@@ -1057,6 +1064,7 @@ impl TuicOutboundEndpoint {
         } else {
             update_cert_not_after(
                 &conn,
+                &self.inner.peer_expiry_policy,
                 initial_client_not_after,
                 &cert_not_after,
                 &endpoint_not_after,
@@ -1275,7 +1283,7 @@ impl TuicOutboundEndpoint {
         socket_tracker: SocketTracker,
     ) -> (
         Arc<dyn quinn::AsyncUdpSocket>,
-        Option<Arc<HoppingUdpSocket>>,
+        Option<Arc<HoppingController>>,
     ) {
         let Some(hopping) = self.inner.plan.hopping() else {
             return (wrapped_sock, None);
@@ -1303,15 +1311,13 @@ impl TuicOutboundEndpoint {
                 .await
             })
         });
-        let hopper = HoppingUdpSocket::new(
+        let (sock_dyn, hopper) = HoppingController::bind_initial(
             initial_remote,
             initial_remote,
             wrapped_sock,
             hopping.clone(),
             dialer,
         );
-        let sock_dyn: Arc<dyn quinn::AsyncUdpSocket> =
-            Arc::clone(&hopper) as Arc<dyn quinn::AsyncUdpSocket>;
         (sock_dyn, Some(hopper))
     }
 
@@ -1523,7 +1529,7 @@ impl TuicOutboundEndpoint {
         resources: &SessionResources,
         conn: Option<quinn::Connection>,
         endpoint: Option<quinn::Endpoint>,
-        hopping_guard: Option<Arc<HoppingUdpSocket>>,
+        hopping_guard: Option<Arc<HoppingController>>,
         drivers: &Arc<SessionTasks>,
         memory_guard: weneed_quic_transport::QuicMemoryGuard,
     ) {
@@ -2386,19 +2392,23 @@ fn resolve_client_cert_not_after(
 
 fn update_cert_not_after(
     conn: &quinn::Connection,
+    peer_expiry_policy: &weneed_tls_certs::raw_tls_config::PeerCertExpiryPolicy,
     client_not_after: Option<i64>,
     session_not_after: &AtomicI64,
     endpoint_not_after: &AtomicI64,
 ) {
-    let server_min = conn
+    let peer_certs = conn
         .peer_identity()
-        .and_then(|any| any.downcast::<Vec<CertificateDer<'static>>>().ok())
-        .and_then(|certs| {
-            certs
-                .iter()
-                .filter_map(|der| cert_not_after_unix_secs(der.as_ref()))
-                .min()
-        });
+        .and_then(|any| any.downcast::<Vec<CertificateDer<'static>>>().ok());
+    let peer_slice = peer_certs.as_deref().map(Vec::as_slice);
+    let server_min = peer_expiry_policy
+        .enforces_peer_expiry(peer_slice)
+        .then(|| {
+            peer_slice.and_then(
+                weneed_tls_certs::raw_tls_config::min_cert_chain_not_after_unix_secs,
+            )
+        })
+        .flatten();
     let combined = match (server_min, client_not_after) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),

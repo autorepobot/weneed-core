@@ -15,7 +15,7 @@ use super::drivers::{Counters, StreamGuard, Tasks};
 use super::retirement::Retirement;
 use super::window::{WindowHandoffs, WindowSource};
 use crate::QuicTransportSnapshot;
-use crate::{HoppingUdpSocket, QuicMemoryBudget, QuicMemoryGuard};
+use crate::{HoppingController, QuicMemoryBudget, QuicMemoryGuard};
 use weneed_platform_net::PathLease;
 use weneed_platform_net::network_causal::NetworkOwnerKind;
 
@@ -99,9 +99,9 @@ pub struct SessionResources {
     // Keep the reservation accessible to connection observers through auth.
     window: OnceLock<QuicMemoryGuard>,
     window_source: Mutex<Option<WindowSource<()>>>,
-    hopper: OnceLock<Arc<HoppingUdpSocket>>,
+    hopper: OnceLock<Arc<HoppingController>>,
     race_drivers: Mutex<Vec<Arc<Tasks>>>,
-    race_hoppers: Mutex<Vec<Arc<HoppingUdpSocket>>>,
+    race_hoppers: Mutex<Vec<Arc<HoppingController>>>,
 }
 
 impl SessionResources {
@@ -126,7 +126,7 @@ impl SessionResources {
     ///
     /// # Errors
     /// Rejects a second hopping socket for the same parent.
-    pub fn install_hopper(&self, hopper: Arc<HoppingUdpSocket>) -> Result<(), SessionError> {
+    pub fn install_hopper(&self, hopper: Arc<HoppingController>) -> Result<(), SessionError> {
         self.hopper
             .set(hopper)
             .map_err(|_| SessionError::InvalidState)
@@ -158,14 +158,14 @@ impl SessionResources {
             .retain(|item| !Arc::ptr_eq(item, drivers));
     }
 
-    pub fn register_race_hopper(&self, hopper: &Arc<HoppingUdpSocket>) {
+    pub fn register_race_hopper(&self, hopper: &Arc<HoppingController>) {
         self.race_hoppers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(Arc::clone(hopper));
     }
 
-    pub fn unregister_race_hopper(&self, hopper: &Arc<HoppingUdpSocket>) {
+    pub fn unregister_race_hopper(&self, hopper: &Arc<HoppingController>) {
         self.race_hoppers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -558,6 +558,9 @@ impl SessionIo {
         let counters = drivers.counters();
         counters.connection_established();
         let active = super::drivers::ConnectionGuard::new(Arc::clone(counters));
+        if let Some(hopper) = self.resources.hopper.get() {
+            hopper.start_endpoint_hopping(&self.endpoint, &self.resources.aux);
+        }
         tokio::select! {
             biased;
             () = self.lease.cancelled_by(NetworkOwnerKind::QuicParent) => {}
@@ -574,6 +577,7 @@ impl SessionIo {
         self.resources.aux.stop_auxiliary().await;
         drop(self.released);
         if !stop.is_cancelled() {
+            let active_drivers = self.drivers.as_deref().unwrap_or(drivers);
             Retirement {
                 stop,
                 shutdown,
@@ -582,8 +586,13 @@ impl SessionIo {
                 endpoint_kind: "pooled",
                 close_deadline,
             }
-            .close(drivers, self.endpoint, self.code)
+            .close(active_drivers, self.endpoint, self.code)
             .await;
+            if self.drivers.is_some() {
+                drivers
+                    .drain(Instant::now() + DRIVER_BUDGET, false)
+                    .await;
+            }
             return;
         }
         self.endpoint.close(self.code.into(), b"");
@@ -602,8 +611,10 @@ impl SessionIo {
             }
         };
         drop(self.endpoint);
-        drivers
-            .drain(end.min(Instant::now() + DRIVER_BUDGET), abort)
-            .await;
+        let drain_deadline = end.min(Instant::now() + DRIVER_BUDGET);
+        if let Some(ref session_drivers) = self.drivers {
+            session_drivers.drain(drain_deadline, abort).await;
+        }
+        drivers.drain(drain_deadline, abort).await;
     }
 }

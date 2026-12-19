@@ -25,6 +25,7 @@ pub(super) fn validate_transports(
             ProtocolFeature::AnyTls => CorePrepareError::AnyTlsFeatureUnavailable,
             ProtocolFeature::Hysteria2 => CorePrepareError::Hysteria2FeatureUnavailable,
             ProtocolFeature::Tuic => CorePrepareError::TuicFeatureUnavailable,
+            ProtocolFeature::Nowhere => CorePrepareError::NowhereFeatureUnavailable,
         });
     }
     let inbound_streams = || config.inbounds().iter().filter_map(|node| node.stream());

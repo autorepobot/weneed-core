@@ -502,7 +502,7 @@ pub use core_host::{
     CorePrepareError, CoreRunReport, CoreRuntimeFailure,
     CoreStartError, CoreStartFailure, CoreStatus, CoreVlessClientConfig,
     CoreVlessEndpointStartFailure,
-    CoreWaitError, DrainOutcome, PreparedCorePlan,
+    CoreWaitError, DrainOutcome, MAX_CORE_INBOUNDS, PreparedCorePlan,
 };
 pub use vless_reports::{VlessServerCoreReport, VlessServerInboundReport};
 pub use deadline::{RealityClientDeadlinePolicy, RealityClientPhase, RealityClientPolicyError};

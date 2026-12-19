@@ -73,6 +73,9 @@ pub(in crate::native) fn parse_client_trust_expr(
         "pinnedCertSha256" => Ok(RemoteTlsTrustExpr::PinnedCertificate(array_entries(
             value, &field, parse_pin,
         )?)),
+        "pinnedCertSha256Only" => Ok(RemoteTlsTrustExpr::PinnedCertificateOnly(array_entries(
+            value, &field, parse_pin,
+        )?)),
         "pinnedCaCertSha256" => Ok(RemoteTlsTrustExpr::PinnedCaCertificate(array_entries(
             value, &field, parse_pin,
         )?)),
@@ -203,6 +206,7 @@ pub(in crate::native) fn parse_client_verification_fields(
     };
 
     let verify_path = settings.field_path("verifyServerNames");
+    let explicit_verify_server_names = settings.get_exact("verifyServerNames").is_some();
     let mut verify_server_names = if let Some(val) = settings.take_exact("verifyServerNames") {
         if insecure {
             return Err(invalid(
@@ -253,6 +257,17 @@ pub(in crate::native) fn parse_client_verification_fields(
         None
     };
 
+    if explicit_verify_server_names
+        && trust
+            .as_ref()
+            .is_some_and(RemoteTlsTrustExpr::is_pinned_certificate_only)
+    {
+        warnings.push(ConfigWarning {
+            path: verify_path,
+            message: "verifyServerNames has no effect when trust only uses pinnedCertSha256Only, which skips hostname and SAN verification".into(),
+        });
+    }
+
     let reload_path = settings.field_path("trustAutoReload");
     let trust_auto_reload = optional_bool(settings, "trustAutoReload")?;
     if insecure && trust_auto_reload.is_some() {
@@ -283,5 +298,107 @@ pub(in crate::native) fn parse_client_verification_fields(
         trust_auto_reload,
         client_cert,
     })
+}
+
+/// Checks whether a raw unparsed JSON `trust` object contains a nameless positive
+/// trust anchor (`pinnedCertSha256Only`), allowing `hopping.ips` or `server.unixPath`
+/// TLS outbounds to omit `serverName` and `verifyServerNames` before full TLS parsing.
+pub(in crate::native) fn json_trust_has_nameless_anchor(value: Option<&Value>) -> bool {
+    fn is_nameless_predicate(val: &Value, depth: usize) -> bool {
+        if depth > MAX_CLIENT_TRUST_DEPTH {
+            return false;
+        }
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        if obj.len() != 1 {
+            return false;
+        }
+        let Some((key, inner)) = obj.iter().next() else {
+            return false;
+        };
+        match key.as_str() {
+            "pinnedCertSha256Only" => inner.as_array().is_some_and(|arr| !arr.is_empty()),
+            "any" | "all" => inner.as_array().is_some_and(|arr| {
+                !arr.is_empty() && arr.iter().all(|item| is_nameless_predicate(item, depth + 1))
+            }),
+            "not" => is_nameless_predicate(inner, depth + 1),
+            _ => false,
+        }
+    }
+
+    fn walk(val: &Value, depth: usize) -> bool {
+        if depth > MAX_CLIENT_TRUST_DEPTH {
+            return false;
+        }
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        if obj.len() != 1 {
+            return false;
+        }
+        let Some((key, inner)) = obj.iter().next() else {
+            return false;
+        };
+        match key.as_str() {
+            "pinnedCertSha256Only" => inner.as_array().is_some_and(|arr| !arr.is_empty()),
+            "any" => inner
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty() && arr.iter().any(|item| walk(item, depth + 1))),
+            "all" => inner.as_array().is_some_and(|arr| {
+                arr.iter().any(|item| walk(item, depth + 1))
+                    && arr.iter().all(|item| {
+                        item.as_object()
+                            .filter(|o| o.len() == 1)
+                            .and_then(|o| o.get("not"))
+                            .is_some_and(|neg| is_nameless_predicate(neg, depth + 1))
+                            || walk(item, depth + 1)
+                    })
+            }),
+            _ => false,
+        }
+    }
+
+    value.is_some_and(|v| walk(v, 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::json_trust_has_nameless_anchor;
+    use serde_json::json;
+
+    #[test]
+    fn json_nameless_anchor_requires_pure_nameless_inner_for_not() {
+        let pin_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let pin_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let pure_nameless = json!({
+            "all": [
+                {"pinnedCertSha256Only": [pin_a]},
+                {"not": {"pinnedCertSha256Only": [pin_b]}}
+            ]
+        });
+        assert!(json_trust_has_nameless_anchor(Some(&pure_nameless)));
+
+        for denied in [
+            json!({"systemRoots": true}),
+            json!({"caCertFiles": ["/etc/ssl/ca.pem"]}),
+            json!({"pinnedCertSha256": [pin_b]}),
+            json!({"pinnedPublicKeySha256": [pin_b]}),
+            json!({"pinnedCaCertSha256": [pin_b]}),
+            json!({"any": [{"pinnedCertSha256Only": [pin_b]}, {"systemRoots": true}]}),
+        ] {
+            let trust = json!({
+                "all": [
+                    {"pinnedCertSha256Only": [pin_a]},
+                    {"not": denied}
+                ]
+            });
+            assert!(
+                !json_trust_has_nameless_anchor(Some(&trust)),
+                "JSON Not({trust}) must not qualify as a nameless anchor"
+            );
+        }
+    }
 }
 

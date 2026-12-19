@@ -992,6 +992,7 @@ fn outbound_server_endpoint(outbound: &OutboundHandlerPlan) -> Option<(&AddressP
     match outbound.protocol() {
         OutboundProtocolPlan::Hysteria2(h) => h.direct_endpoint(),
         OutboundProtocolPlan::Tuic(t) => t.direct_endpoint(),
+        OutboundProtocolPlan::Nowhere(nw) => nw.direct_endpoint(),
         protocol => protocol.stream_server()?.endpoint.network(),
     }
 }

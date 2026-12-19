@@ -305,7 +305,8 @@ impl DetourDialer {
             feature = "transport-quic",
             feature = "transport-xhttp-h3",
             feature = "transport-hysteria2",
-            feature = "transport-tuic"
+            feature = "transport-tuic",
+            all(feature = "transport-nowhere", feature = "quic")
         )
     ))]
     pub async fn open_quinn_udp_socket(
@@ -340,7 +341,8 @@ impl DetourDialer {
             feature = "transport-quic",
             feature = "transport-xhttp-h3",
             feature = "transport-hysteria2",
-            feature = "transport-tuic"
+            feature = "transport-tuic",
+            all(feature = "transport-nowhere", feature = "quic")
         )
     ))]
     pub async fn open_quinn_udp_destination(
@@ -386,7 +388,8 @@ impl DetourDialer {
         feature = "transport-quic",
         feature = "transport-xhttp-h3",
         feature = "transport-hysteria2",
-        feature = "transport-tuic"
+        feature = "transport-tuic",
+        all(feature = "transport-nowhere", feature = "quic")
     )
 ))]
 mod quinn_detour {

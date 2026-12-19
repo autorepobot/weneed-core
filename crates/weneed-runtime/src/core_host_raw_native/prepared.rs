@@ -55,6 +55,8 @@ pub(super) enum PreSlot {
     HysteriaRealm,
     #[cfg(feature = "transport-tuic")]
     Tuic,
+    #[cfg(feature = "transport-nowhere")]
+    Nowhere,
     Trojan,
     Vmess,
     Shadowsocks,
@@ -443,6 +445,17 @@ impl PreparedNativeRawCore {
                     &bundle.ntp_clock,
                     config.quic(),
                     config.quic_limits(),
+                )
+                .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
+            )),
+            #[cfg(feature = "transport-nowhere")]
+            PreSlot::Nowhere => weneed_protocols::inbound::PreparedInboundSlot::Nowhere(Arc::new(
+                weneed_protocols::nowhere::Portal::prepare(
+                    handler,
+                    policy,
+                    config.quic(),
+                    config.quic_limits(),
+                    &bundle.ntp_clock,
                 )
                 .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
             )),

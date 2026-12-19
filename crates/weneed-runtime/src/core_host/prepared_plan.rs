@@ -36,6 +36,7 @@ mod system_tun_controls;
 /// Pure validated Core plan with one remaining start attempt.
 pub struct PreparedCorePlan {
     pub(super) quic_diagnostics: Vec<(weneed_config_adapter::NativeLogLevel, String)>,
+    pub(super) nowhere_diagnostics: Vec<(weneed_config_adapter::NativeLogLevel, String)>,
     pub(super) network_notifications: Option<Arc<dyn crate::NetworkChangeSource>>,
     pub(super) local_addrs: Box<[SocketAddr]>,
     pub(super) api_addrs: Box<[SocketAddr]>,
@@ -110,6 +111,14 @@ impl PreparedCorePlan {
         &self.quic_diagnostics
     }
 
+    /// Non-fatal Nowhere Morph TCP effective handshake-timeout diagnostics available before starting listeners.
+    #[must_use]
+    pub fn nowhere_handshake_diagnostics(
+        &self,
+    ) -> &[(weneed_config_adapter::NativeLogLevel, String)] {
+        &self.nowhere_diagnostics
+    }
+
     pub(super) fn new_empty(
         platform: PlatformNetwork,
         policy: CoreHostPolicy,
@@ -144,6 +153,7 @@ impl PreparedCorePlan {
             local_time: None,
             route_mode: None,
             quic_diagnostics: Vec::new(),
+            nowhere_diagnostics: Vec::new(),
             log_runtime: None,
             api_server: None,
             system_proxy: None,
@@ -473,6 +483,9 @@ impl PreparedCorePlan {
             self.shared.resource_budgets.quic_memory.set_logger(&log);
             for (level, message) in &self.quic_diagnostics {
                 log.emit_runtime(*level, "quic.memory", message);
+            }
+            for (level, message) in &self.nowhere_diagnostics {
+                log.emit_runtime(*level, "nowhere", message);
             }
         }
         Ok(CoreInstance {

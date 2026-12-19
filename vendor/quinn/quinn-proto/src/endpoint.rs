@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, hash_map},
+    collections::{HashMap, VecDeque, hash_map},
     convert::TryFrom,
     fmt, mem,
     net::{IpAddr, SocketAddr},
@@ -37,6 +37,11 @@ use crate::{
     token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload},
     transport_parameters::{PreferredAddress, TransportParameters},
 };
+
+/// Reordering/drain grace window during which a newly retired local CID remains demuxable
+/// in `ConnectionIndex` for trailing packets sent on a superseded path (RFC 9000 Section 5.1.2).
+const RETIRED_LOC_CID_DRAIN_GRACE: Duration = Duration::from_secs(2);
+const MAX_RETIRED_LOC_CIDS_PER_CONN: usize = 8;
 
 /// The main entry point to the library
 ///
@@ -122,9 +127,21 @@ impl Endpoint {
                 }
             }
             RetireConnectionId(now, seq, allow_more_cids) => {
+                self.reap_expired_retired_cids(ch, now);
                 if let Some(cid) = self.connections[ch].loc_cids.remove(&seq) {
                     trace!("peer retired CID {}: {}", seq, cid);
-                    self.index.retire(cid);
+                    if self.connections[ch].retired_loc_cids.len()
+                        >= MAX_RETIRED_LOC_CIDS_PER_CONN
+                    {
+                        if let Some((_, evicted)) =
+                            self.connections[ch].retired_loc_cids.pop_front()
+                        {
+                            self.index.retire(evicted);
+                        }
+                    }
+                    self.connections[ch]
+                        .retired_loc_cids
+                        .push_back((now + RETIRED_LOC_CID_DRAIN_GRACE, cid));
                     if allow_more_cids {
                         return Some(self.send_new_identifiers(now, ch, 1));
                     }
@@ -248,10 +265,13 @@ impl Endpoint {
 
                     None
                 }
-                RouteDatagramTo::Connection(ch) => Some(DatagramEvent::ConnectionEvent(
-                    ch,
-                    ConnectionEvent(ConnectionEventInner::Datagram(event)),
-                )),
+                RouteDatagramTo::Connection(ch) => {
+                    self.reap_expired_retired_cids(ch, now);
+                    Some(DatagramEvent::ConnectionEvent(
+                        ch,
+                        ConnectionEvent(ConnectionEventInner::Datagram(event)),
+                    ))
+                }
             }
         } else if self
             .server_config
@@ -903,6 +923,7 @@ impl Endpoint {
             init_cid,
             cids_issued,
             loc_cids,
+            retired_loc_cids: VecDeque::new(),
             addresses,
             side,
             reset_token: None,
@@ -912,6 +933,21 @@ impl Endpoint {
         self.index.insert_conn(addresses, loc_cid, ch, side);
 
         conn
+    }
+
+    fn reap_expired_retired_cids(&mut self, ch: ConnectionHandle, now: Instant) {
+        let Some(meta) = self.connections.get_mut(ch.0) else {
+            return;
+        };
+        while meta
+            .retired_loc_cids
+            .front()
+            .is_some_and(|&(expire_at, _)| now >= expire_at)
+        {
+            if let Some((_, expired_cid)) = meta.retired_loc_cids.pop_front() {
+                self.index.retire(expired_cid);
+            }
+        }
     }
 
     fn initial_close(
@@ -1129,6 +1165,9 @@ impl ConnectionIndex {
         for cid in conn.loc_cids.values() {
             self.connection_ids.remove(cid);
         }
+        for &(_, ref cid) in &conn.retired_loc_cids {
+            self.connection_ids.remove(cid);
+        }
         self.incoming_connection_remotes.remove(&conn.addresses);
         self.outgoing_connection_remotes
             .remove(&conn.addresses.remote);
@@ -1174,6 +1213,7 @@ pub(crate) struct ConnectionMeta {
     /// Number of local connection IDs that have been issued in NEW_CONNECTION_ID frames.
     cids_issued: u64,
     loc_cids: FxHashMap<u64, ConnectionId>,
+    retired_loc_cids: VecDeque<(Instant, ConnectionId)>,
     /// Remote/local addresses the connection began with
     ///
     /// Only needed to support connections with zero-length CIDs, which cannot migrate, so we don't

@@ -14,6 +14,45 @@ use crate::{
 use super::dns_inbound::NativeDnsInboundPlan;
 use super::{dns_inbound, hysteria_realm, invalid, sni_router};
 
+const FORBIDDEN_DETOUR_TARGET_MSG: &str = "inbound detour cannot target redirect, tproxy, tun, vlessReverse, nowhere, sniRouter, hysteria2, hysteriaRealm, tuic, or dns";
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SniTargetClass {
+    Eligible,
+    SniRouter,
+    Nowhere,
+    DirectUdpOnly,
+    Unsupported,
+}
+
+fn classify_sni_target(h: &InboundHandlerPlan) -> SniTargetClass {
+    match h.protocol() {
+        InboundProtocolPlan::SniRouter(_) => SniTargetClass::SniRouter,
+        InboundProtocolPlan::Nowhere(_) => SniTargetClass::Nowhere,
+        InboundProtocolPlan::Direct(d) if h.has_listener() && !d.owns_tcp() => {
+            SniTargetClass::DirectUdpOnly
+        }
+        InboundProtocolPlan::Shadowsocks(ss) if h.has_listener() && !ss.owns_tcp() => {
+            SniTargetClass::DirectUdpOnly
+        }
+        InboundProtocolPlan::Direct(d) if !h.has_listener() || d.owns_tcp() => {
+            SniTargetClass::Eligible
+        }
+        _ if h.stream().is_some_and(|s| {
+            super::listen::listener_networks(h.protocol(), Some(s))
+                .contains(&weneed_routing_core::Network::Tcp)
+                && matches!(
+                    s.security(),
+                    crate::StreamSecurityPlan::Tls(_) | crate::StreamSecurityPlan::Reality(_)
+                )
+        }) =>
+        {
+            SniTargetClass::Eligible
+        }
+        _ => SniTargetClass::Unsupported,
+    }
+}
+
 pub(super) fn inbound_detour_source_l4(inb: &InboundHandlerPlan) -> (bool, bool) {
     let networks = inb.descriptor().capabilities;
     (networks.tcp, networks.udp)
@@ -34,9 +73,7 @@ pub(super) fn inbound_detour_target_l4(
         | InboundProtocolPlan::Vmess(_)
         | InboundProtocolPlan::Trojan(_) => Ok((tcp, !tcp)),
         InboundProtocolPlan::Shadowsocks(_) => Ok((tcp, !tcp || inb.accepts_shadowsocks_datagrams())),
-        _ => Err(
-            "inbound detour cannot target redirect, tproxy, tun, vlessReverse, sniRouter, hysteria2, hysteriaRealm, tuic, or dns",
-        ),
+        _ => Err(FORBIDDEN_DETOUR_TARGET_MSG),
     }
 }
 
@@ -86,10 +123,7 @@ pub(super) fn resolve_inbounds_sni_and_detours(
         if dns_inbounds.iter().any(|d| d.tag() == target_tag)
             || tuns.iter().any(|t| t.tag() == target_tag)
         {
-            return Err(invalid(
-                detour_path,
-                "inbound detour cannot target redirect, tproxy, tun, vlessReverse, sniRouter, hysteria2, hysteriaRealm, tuic, or dns",
-            ));
+            return Err(invalid(detour_path, FORBIDDEN_DETOUR_TARGET_MSG));
         }
         let Some(target_idx) = socket_inbounds.iter().position(|h| h.tag() == target_tag) else {
             return Err(invalid(detour_path, "inbound detour target tag does not exist"));
@@ -137,39 +171,10 @@ pub(super) fn resolve_inbounds_sni_and_detours(
         pending_detours,
     } = pending;
     let mut sni_referenced = HashSet::new();
-    let meta: Vec<(String, usize, bool, bool, bool, bool)> = socket_inbounds
+    let meta: Vec<(String, usize, SniTargetClass)> = socket_inbounds
         .iter()
         .enumerate()
-        .map(|(index, h)| {
-            let is_sni_router = matches!(h.protocol(), InboundProtocolPlan::SniRouter(_));
-            let is_direct_tcp = matches!(
-                h.protocol(),
-                InboundProtocolPlan::Direct(d) if !h.has_listener() || d.owns_tcp()
-            );
-            let is_direct_udp_only = matches!(
-                h.protocol(),
-                InboundProtocolPlan::Direct(d) if h.has_listener() && !d.owns_tcp()
-            ) || matches!(
-                h.protocol(),
-                InboundProtocolPlan::Shadowsocks(ss) if h.has_listener() && !ss.owns_tcp()
-            );
-            let is_proxy_tls = h.stream().is_some_and(|s| {
-                super::listen::listener_networks(h.protocol(), Some(s))
-                    .contains(&weneed_routing_core::Network::Tcp)
-                    && matches!(
-                        s.security(),
-                        crate::StreamSecurityPlan::Tls(_) | crate::StreamSecurityPlan::Reality(_)
-                    )
-            });
-            (
-                h.tag().to_owned(),
-                index,
-                is_sni_router,
-                is_direct_tcp,
-                is_direct_udp_only,
-                is_proxy_tls,
-            )
-        })
+        .map(|(index, h)| (h.tag().to_owned(), index, classify_sni_target(h)))
         .collect();
 
     for inbound in socket_inbounds.iter_mut() {
@@ -196,34 +201,36 @@ pub(super) fn resolve_inbounds_sni_and_detours(
                 if tag == self_tag {
                     return Err(invalid(path.as_str(), "sniRouter cannot target itself"));
                 }
-                if let Some(&(
-                    _,
-                    target_idx,
-                    is_sni_router,
-                    is_direct_tcp,
-                    is_direct_udp_only,
-                    is_proxy_tls,
-                )) = meta.iter().find(|(cand_tag, ..)| cand_tag == &tag)
+                if let Some(&(_, target_idx, target_class)) =
+                    meta.iter().find(|(cand_tag, ..)| cand_tag == &tag)
                 {
-                    if is_sni_router {
-                        return Err(invalid(
-                            path.as_str(),
-                            "sniRouter cannot target another sniRouter inbound",
-                        ));
+                    match target_class {
+                        SniTargetClass::Eligible => resolved.push(ResolvedSni::Inbound(target_idx)),
+                        SniTargetClass::SniRouter => {
+                            return Err(invalid(
+                                path.as_str(),
+                                "sniRouter cannot target another sniRouter inbound",
+                            ));
+                        }
+                        SniTargetClass::Nowhere => {
+                            return Err(invalid(
+                                path.as_str(),
+                                "sniRouter cannot target nowhere inbound",
+                            ));
+                        }
+                        SniTargetClass::DirectUdpOnly => {
+                            return Err(invalid(
+                                path.as_str(),
+                                "sniRouter cannot target UDP-only direct inbound",
+                            ));
+                        }
+                        SniTargetClass::Unsupported => {
+                            return Err(invalid(
+                                path.as_str(),
+                                "sniRouter target inbound must use TCP TLS/REALITY security (or TCP direct)",
+                            ));
+                        }
                     }
-                    if is_direct_udp_only {
-                        return Err(invalid(
-                            path.as_str(),
-                            "sniRouter cannot target UDP-only direct inbound",
-                        ));
-                    }
-                    if !is_direct_tcp && !is_proxy_tls {
-                        return Err(invalid(
-                            path.as_str(),
-                            "sniRouter target inbound must use TCP TLS/REALITY security (or TCP direct)",
-                        ));
-                    }
-                    resolved.push(ResolvedSni::Inbound(target_idx));
                 } else if let Some(dns_idx) = dns_inbounds.iter().position(|d| d.tag() == tag) {
                     let ok_tls = dns_inbounds.get(dns_idx).is_some_and(|dns_inb| {
                         matches!(
@@ -685,7 +692,9 @@ pub(super) fn evaluate_inbound_exposure_warnings(
         let hop_encrypted = cur.outer_encrypted
             || matches!(
                 inb.protocol(),
-                InboundProtocolPlan::Hysteria2(_) | InboundProtocolPlan::Tuic(_)
+                InboundProtocolPlan::Hysteria2(_)
+                    | InboundProtocolPlan::Tuic(_)
+                    | InboundProtocolPlan::Nowhere(_)
             )
             || inb.stream().is_some_and(|s| {
                 !matches!(s.security(), crate::StreamSecurityPlan::None)
