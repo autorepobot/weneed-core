@@ -38,6 +38,9 @@ use crate::log_runtime::push_json_str;
 
 const MAX_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const H2_STREAM_BODY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Concurrent streams one management H2 connection may hold, bounding per-connection
+/// buffering and handler tasks (the `h2` default is unbounded).
+pub(super) const MAX_CONCURRENT_STREAMS_PER_CONNECTION: u32 = 32;
 
 const GRPC_OK: &str = "0";
 const GRPC_INVALID_ARGUMENT: &str = "3";
@@ -58,6 +61,7 @@ pub(super) async fn serve_h2_connection(
 ) {
     let mut builder = h2::server::Builder::new();
     builder.max_header_list_size(u32::try_from(MAX_HEAD_BYTES).unwrap_or(u32::MAX));
+    builder.max_concurrent_streams(MAX_CONCURRENT_STREAMS_PER_CONNECTION);
     let hs = tokio::select! {
         biased;
         () = stop.cancelled() => return,
@@ -315,6 +319,29 @@ fn send_h2_cors_preflight(
     );
 }
 
+fn enforce_h2_write_csrf_gate(
+    parsed: &ParsedHttpRequest,
+    st: &ApiEndpointState,
+    normalized_origin: Option<&str>,
+    respond: &mut SendResponse<Bytes>,
+    cors_headers: &[(String, String)],
+) -> bool {
+    if st.transport.is_tcp
+        && matches!(
+            parsed.method,
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        )
+        && let Err((status, msg)) = check_write_csrf_gate(parsed, st, normalized_origin)
+    {
+        st.bridge
+            .event_bus
+            .publish_auth_failure("csrfGateRejected", &parsed.path);
+        send_h2_json_err(respond, status, msg, cors_headers, parsed.method == Method::HEAD);
+        return false;
+    }
+    true
+}
+
 async fn handle_h2_http_stream(
     ctx: H2HttpContext,
     req: http::Request<RecvStream>,
@@ -343,44 +370,47 @@ async fn handle_h2_http_stream(
     } else {
         DEFAULT_MAX_BODY_BYTES
     };
-    let Ok(body) = read_h2_body(req.into_body(), body_limit, &stop).await else {
-        send_h2_json_err(
-            respond, StatusCode::PAYLOAD_TOO_LARGE, "request body too large or timed out",
-            &cors_headers, method == Method::HEAD,
-        );
-        return;
-    };
-
-    let parsed = ParsedHttpRequest {
+    let mut parsed = ParsedHttpRequest {
         method,
         path: req_path.clone(),
         query,
         headers,
-        body,
+        body: Vec::new(),
         keep_alive: true,
         is_ws_upgrade: false,
         ws_key: None,
     };
 
-    if st.transport.is_tcp
-        && matches!(
-            parsed.method,
-            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-        )
-        && let Err((status, msg)) = check_write_csrf_gate(&parsed, &st, normalized_origin.as_deref())
-    {
-        st.bridge
-            .event_bus
-            .publish_auth_failure("csrfGateRejected", &req_path);
-        send_h2_json_err(respond, status, msg, &cors_headers, parsed.method == Method::HEAD);
+    // Gate 4 (header phase): reject cross-site and simple-header mutations before buffering
+    // the request body or running credential checks, matching HTTP/1 gate ordering.
+    if !enforce_h2_write_csrf_gate(&parsed, &st, normalized_origin.as_deref(), respond, &cors_headers) {
         return;
     }
 
+    // Gate 5: Authenticate before buffering the body so an unauthenticated peer cannot make the
+    // listener hold up to `body_limit` bytes per stream. Credentials never depend on the body.
     if let Err((status, msg)) = verify_credentials(&parsed, &st, &conn_meta) {
         st.bridge
             .event_bus
             .publish_auth_failure("credentialsRejected", &req_path);
         send_h2_json_err(respond, status, msg, &cors_headers, parsed.method == Method::HEAD);
+        return;
+    }
+
+    let Ok(body) = read_h2_body(req.into_body(), body_limit, &stop).await else {
+        send_h2_json_err(
+            respond, StatusCode::PAYLOAD_TOO_LARGE, "request body too large or timed out",
+            &cors_headers, parsed.method == Method::HEAD,
+        );
+        return;
+    };
+    parsed.body = body;
+
+    // Gate 4 (body phase): an authenticated request that sent non-empty body bytes still
+    // requires `Content-Type: application/json`, matching HTTP/1 CSRF semantics.
+    if !parsed.body.is_empty()
+        && !enforce_h2_write_csrf_gate(&parsed, &st, normalized_origin.as_deref(), respond, &cors_headers)
+    {
         return;
     }
 

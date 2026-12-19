@@ -152,6 +152,92 @@ async fn exercise(sender: &mut SendRequest<Bytes>, addr: SocketAddr, bus: &Arc<E
 }
 
 #[tokio::test]
+async fn unauthenticated_h2_request_is_rejected_before_its_body_is_read() {
+    let (owner, addr, _bus) = start();
+    let io = TcpStream::connect(addr).await.expect("connect local H2");
+    let (sender, connection) = h2::client::handshake(io).await.expect("H2 handshake");
+    let driver = tokio::spawn(connection);
+    let mut sender = timeout(BOUND, sender.ready())
+        .await
+        .expect("ready deadline")
+        .expect("H2 ready");
+    // The request body stays open. A listener that buffers the body before authenticating
+    // would wait for it until the body read timeout and answer 413 instead of 401.
+    let request = Request::post(format!("http://{addr}/api/v1/reload"))
+        .header("content-type", "application/json")
+        .body(())
+        .expect("POST");
+    let (response, mut open_body) = sender
+        .send_request(request, false)
+        .expect("send POST headers");
+    let response = timeout(BOUND, response)
+        .await
+        .expect("response deadline")
+        .expect("response headers");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    // The server's SETTINGS frame has been processed once a response arrived.
+    assert_eq!(
+        sender.current_max_send_streams(),
+        usize::try_from(crate::api_runtime::grpc_wire::MAX_CONCURRENT_STREAMS_PER_CONNECTION)
+            .expect("stream limit fits usize"),
+        "management H2 must advertise a bounded per-connection stream limit"
+    );
+    // Release the still-open request stream so the client connection can close.
+    open_body.send_reset(h2::Reason::CANCEL);
+    drop((response, open_body));
+
+    // A simple cross-origin-style mutation without JSON/custom header/credentials must fail
+    // Gate 4 (CSRF, 403) before Gate 5 (401) and before buffering its still-open body.
+    let mut sender = timeout(BOUND, sender.ready())
+        .await
+        .expect("ready deadline for CSRF check")
+        .expect("H2 ready for CSRF check");
+    let csrf_request = Request::post(format!("http://{addr}/api/v1/reload"))
+        .header("content-type", "text/plain")
+        .body(())
+        .expect("CSRF POST");
+    let (csrf_response, mut csrf_open_body) = sender
+        .send_request(csrf_request, false)
+        .expect("send CSRF POST headers");
+    let csrf_response = timeout(BOUND, csrf_response)
+        .await
+        .expect("CSRF response deadline")
+        .expect("CSRF response headers");
+    assert_eq!(csrf_response.status(), StatusCode::FORBIDDEN);
+    csrf_open_body.send_reset(h2::Reason::CANCEL);
+
+    // An authenticated write with a non-empty non-JSON body still hits post-body CSRF (403).
+    let mut sender = timeout(BOUND, sender.ready())
+        .await
+        .expect("ready deadline for authenticated non-JSON check")
+        .expect("H2 ready for authenticated non-JSON check");
+    let auth_text_request = Request::post(format!("http://{addr}/api/v1/reload"))
+        .header("authorization", AUTH)
+        .header("content-type", "text/plain")
+        .body(())
+        .expect("authenticated non-JSON POST");
+    let (auth_text_response, mut auth_text_body) = sender
+        .send_request(auth_text_request, false)
+        .expect("send authenticated non-JSON POST");
+    auth_text_body
+        .send_data(Bytes::from_static(b"not-json"), true)
+        .expect("send non-JSON body");
+    let auth_text_response = timeout(BOUND, auth_text_response)
+        .await
+        .expect("authenticated non-JSON response deadline")
+        .expect("authenticated non-JSON response headers");
+    assert_eq!(auth_text_response.status(), StatusCode::FORBIDDEN);
+
+    drop((csrf_response, csrf_open_body, auth_text_response, auth_text_body, sender));
+    timeout(BOUND, driver)
+        .await
+        .expect("client exit deadline")
+        .expect("client join")
+        .expect("client exit");
+    assert!(owner.shutdown());
+}
+
+#[tokio::test]
 async fn idle_or_stalled_event_reset_releases_without_another_publish() {
     let (owner, addr, bus) = start();
     let io = TcpStream::connect(addr).await.expect("connect local H2");
