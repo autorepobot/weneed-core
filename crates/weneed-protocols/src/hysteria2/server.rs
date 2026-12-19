@@ -75,6 +75,11 @@ const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MASQ_BODY_CAP: usize = 512 * 1024;
 const UNATTENDED_MASQ_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LISTEN_ORIGIN_ENTRIES: usize = 4096;
+const H3_UNI_STREAM_CONTROL: u64 = 0x00;
+const H3_UNI_STREAM_QPACK_ENCODER: u64 = 0x02;
+const H3_UNI_STREAM_QPACK_DECODER: u64 = 0x03;
+const MAX_PENDING_UNI_CLASSIFIERS: usize = 8;
+const UNI_STREAM_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct ListenPacketOrigin {
@@ -1300,7 +1305,9 @@ async fn serve_hy2_connection(
     };
 
     // Keep h3_conn alive (never drop or call accept() again) while raw QUIC
-    // bi-streams and RFC 9221 datagrams own the rest of the connection lifetime.
+    // bi-streams and RFC 9221 datagrams own the rest of the connection lifetime;
+    // run_server_uni_loop retains any delayed client H3 critical uni-streams
+    // that arrive after auth so the client never sees H3_CLOSED_CRITICAL_STREAM.
     let _keep_h3_alive = h3_conn;
 
     let dispatcher = Arc::clone(&services.tcp_dispatcher);
@@ -1394,20 +1401,7 @@ async fn serve_hy2_connection(
 
     let uni_conn = conn.clone();
     let uni_cancel = session_cancel.clone();
-    let uni_fut = async move {
-        loop {
-            tokio::select! {
-                biased;
-                () = uni_cancel.cancelled() => break,
-                res = uni_conn.accept_uni() => match res {
-                    Ok(mut recv) => {
-                        let _ = recv.stop(0u32.into());
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-    };
+    let uni_fut = run_server_uni_loop(uni_conn, uni_cancel);
 
     let revoke_fut = async {
         let mut recheck_tick = tokio::time::interval(Duration::from_secs(2));
@@ -1683,6 +1677,61 @@ impl Hy2SessionContext {
         .ok()
         .map(|()| peer)
     }
+}
+
+const fn critical_h3_uni_slot(stream_type: u64) -> Option<usize> {
+    match stream_type {
+        H3_UNI_STREAM_CONTROL => Some(0),
+        H3_UNI_STREAM_QPACK_ENCODER => Some(1),
+        H3_UNI_STREAM_QPACK_DECODER => Some(2),
+        _ => None,
+    }
+}
+
+async fn run_server_uni_loop(conn: quinn::Connection, cancel: CancellationToken) {
+    let mut retained_critical: [Option<quinn::RecvStream>; 3] = [None, None, None];
+    let mut classifiers: JoinSet<(quinn::RecvStream, Option<u64>)> = JoinSet::new();
+
+    loop {
+        let can_accept = classifiers.len() < MAX_PENDING_UNI_CLASSIFIERS;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            Some(joined) = classifiers.join_next(), if !classifiers.is_empty() => {
+                if let Ok((mut recv, stream_type)) = joined {
+                    if let Some(slot) = stream_type.and_then(critical_h3_uni_slot)
+                        && let Some(entry) = retained_critical.get_mut(slot)
+                        && entry.is_none()
+                    {
+                        *entry = Some(recv);
+                    } else {
+                        let _ = recv.stop(0u32.into());
+                    }
+                }
+            }
+            res = conn.accept_uni(), if can_accept => match res {
+                Ok(mut recv) => {
+                    let read_cancel = cancel.clone();
+                    classifiers.spawn(async move {
+                        let stream_type = tokio::select! {
+                            biased;
+                            () = read_cancel.cancelled() => None,
+                            result = tokio::time::timeout(
+                                UNI_STREAM_HEADER_READ_TIMEOUT,
+                                read_varint(&mut recv),
+                            ) => result.ok().and_then(Result::ok),
+                        };
+                        (recv, stream_type)
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    classifiers.abort_all();
+    while classifiers.join_next().await.is_some() {}
+    drop(retained_critical);
 }
 
 async fn run_server_tcp_loop(
@@ -2752,6 +2801,141 @@ mod tests {
         cli_conn.close(0u32.into(), b"done");
         let received = srv_task.await.unwrap();
         assert_eq!(received, payload);
+        cli_ep.wait_idle().await;
+    }
+
+    fn build_loopback_h3_endpoints() -> (quinn::Endpoint, quinn::Endpoint, std::net::SocketAddr) {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::Arc;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("generate self-signed cert");
+        let certs = vec![cert.cert.der().clone()];
+        let key = rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der())
+            .expect("parse private key");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut tls_srv = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("server TLS 1.3")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server cert");
+        tls_srv.alpn_protocols = vec![b"h3".to_vec()];
+        let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls_srv).expect("quic server"),
+        ));
+        let srv_ep = quinn::Endpoint::server(srv_cfg, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind server endpoint");
+        let srv_addr = srv_ep.local_addr().expect("server local addr");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).expect("add root cert");
+        let mut tls_cli = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("client TLS 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls_cli.alpn_protocols = vec![b"h3".to_vec()];
+        let cli_cfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls_cli).expect("quic client"),
+        ));
+        let mut cli_ep = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind client endpoint");
+        cli_ep.set_default_client_config(cli_cfg);
+        (srv_ep, cli_ep, srv_addr)
+    }
+
+    #[tokio::test]
+    async fn hysteria2_post_auth_uni_loop_preserves_delayed_h3_critical_streams() {
+        use super::{CLOSE_ERR_CODE_OK, run_server_uni_loop};
+        use std::time::Duration;
+        use weneed_reality_server_flight::CancellationToken;
+
+        let (srv_ep, cli_ep, srv_addr) = build_loopback_h3_endpoints();
+        let srv_cancel = CancellationToken::new();
+        let srv_cancel_c = srv_cancel.clone();
+        let srv_task = tokio::spawn(async move {
+            let conn = srv_ep
+                .accept()
+                .await
+                .expect("incoming conn")
+                .await
+                .expect("accept conn");
+            let uni_task = tokio::spawn(run_server_uni_loop(conn.clone(), srv_cancel_c));
+            let (mut send, mut recv) = conn.accept_bi().await.expect("accept echo bi-stream");
+            let mut ping = [0u8; 4];
+            recv.read_exact(&mut ping).await.expect("read ping");
+            assert_eq!(&ping, b"ping");
+            send.write_all(b"pong").await.expect("write pong");
+            send.finish().expect("finish pong");
+            let _ = conn.closed().await;
+            uni_task.await.expect("uni loop exit");
+        });
+
+        let cli_conn = cli_ep
+            .connect(srv_addr, "localhost")
+            .expect("connect quic")
+            .await
+            .expect("quic handshake");
+
+        let _stalled = cli_conn.open_uni().await.expect("open stalled uni");
+        let mut ctrl_a = cli_conn.open_uni().await.expect("open control uni a");
+        ctrl_a
+            .write_all(&[0x00, 0x04, 0x00])
+            .await
+            .expect("write control a");
+        let mut enc_uni = cli_conn.open_uni().await.expect("open qpack encoder uni");
+        enc_uni.write_all(&[0x02]).await.expect("write encoder");
+        let mut dec_uni = cli_conn.open_uni().await.expect("open qpack decoder uni");
+        dec_uni.write_all(&[0x03]).await.expect("write decoder");
+        let mut unknown_uni = cli_conn.open_uni().await.expect("open unknown uni");
+        unknown_uni
+            .write_all(&[0x21])
+            .await
+            .expect("write unknown");
+
+        let unknown_stop = tokio::time::timeout(Duration::from_secs(10), unknown_uni.stopped())
+            .await
+            .expect("unknown uni must be stopped promptly")
+            .expect("unknown uni stop result");
+        assert_eq!(unknown_stop, Some(quinn::VarInt::from_u32(0)));
+
+        let mut ctrl_b = cli_conn.open_uni().await.expect("open duplicate control");
+        ctrl_b.write_all(&[0x00]).await.expect("write control b");
+        let (dup_stopped, mut kept_ctrl) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                res = ctrl_a.stopped() => (res.expect("ctrl_a stop"), ctrl_b),
+                res = ctrl_b.stopped() => (res.expect("ctrl_b stop"), ctrl_a),
+            }
+        })
+        .await
+        .expect("duplicate control uni must be stopped");
+        assert_eq!(dup_stopped, Some(quinn::VarInt::from_u32(0)));
+
+        let (mut bi_send, mut bi_recv) = cli_conn.open_bi().await.expect("open bi");
+        bi_send.write_all(b"ping").await.expect("write ping");
+        bi_send.finish().expect("finish ping");
+        let mut pong = [0u8; 4];
+        bi_recv.read_exact(&mut pong).await.expect("read pong");
+        assert_eq!(&pong, b"pong");
+
+        assert!(cli_conn.close_reason().is_none(), "connection must stay open");
+        for (label, stream) in [
+            ("control", &mut kept_ctrl),
+            ("qpack encoder", &mut enc_uni),
+            ("qpack decoder", &mut dec_uni),
+        ] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), stream.stopped())
+                    .await
+                    .is_err(),
+                "retained {label} stream must not receive STOP_SENDING"
+            );
+        }
+
+        srv_cancel.cancel();
+        cli_conn.close(CLOSE_ERR_CODE_OK.into(), b"done");
+        srv_task.await.expect("server task exit");
         cli_ep.wait_idle().await;
     }
 }
