@@ -502,6 +502,41 @@ async fn returning_a_borrow_enforces_the_idle_pool_limit() {
 }
 
 #[tokio::test]
+async fn expired_newer_idle_session_does_not_consume_the_idle_pool_limit() {
+    let mut fx = fixture(None, Duration::from_hours(1), Duration::from_hours(1), 0);
+    Arc::get_mut(&mut fx.client.inner)
+        .expect("unique fixture")
+        .max_idle = Some(1);
+    let mut first = open(&fx.client).await;
+    let mut first_peer = fx.peers.recv().await.expect("first peer");
+    drain_authentication_and_first_open(&mut first_peer).await;
+    let older = any_session(&fx.client);
+    let mut second = open(&fx.client).await;
+    let mut second_peer = fx.peers.recv().await.expect("second peer");
+    drain_authentication_and_first_open(&mut second_peer).await;
+    second.writer.close_session().await.expect("second return");
+    let newer = fx
+        .client
+        .inner
+        .latest_session(None)
+        .expect("newer idle session");
+    assert_ne!(newer.seq(), older.seq(), "second open used a new session");
+    // A missing idle timestamp is treated as expired, which deterministically ages
+    // the newer session past the idle timeout without relying on wall-clock sleeps.
+    newer.state().idle_since = None;
+    first.writer.close_session().await.expect("first return");
+    let newer_closed = newer.is_closed();
+    let older_closed = older.is_closed();
+    let older_admits = older.admits_new(None);
+    fx.client.shutdown().await;
+    assert!(newer_closed, "expired idle session survived the sweep");
+    assert!(
+        !older_closed && older_admits,
+        "fresh idle session was evicted because an expired session consumed maxIdle"
+    );
+}
+
+#[tokio::test]
 async fn pool_reuses_idle_session_and_expires_only_when_unreserved() {
     let mut expiring = fixture(None, Duration::from_millis(15), Duration::ZERO, 0);
     let mut first = open(&expiring.client).await;

@@ -307,8 +307,14 @@ impl AnyTlsClientInner {
             .rev()
             .cloned()
             .collect::<Vec<_>>();
-        let mut retained = 0usize;
-        let mut idle_seen = 0usize;
+        // Only sessions actually kept idle count toward `min_idle` and `max_idle`.
+        // Each decision is committed under the session lock it was evaluated in, so an
+        // expired or concurrently borrowed session never consumes the retention budget.
+        let mut retention = IdleRetention {
+            retained: 0,
+            min_idle: self.min_idle,
+            max_idle: self.max_idle,
+        };
         let mut close = Vec::new();
         for session in sessions {
             if session.is_stale_or_expired(now_unix) {
@@ -324,18 +330,9 @@ impl AnyTlsClientInner {
                 }
                 continue;
             }
-            if session.is_idle_candidate() {
-                idle_seen += 1;
-                if self.max_idle.is_some_and(|max| idle_seen > max) {
-                    if session.claim_idle_close() {
-                        close.push(session);
-                    }
-                    continue;
-                }
-            }
-            match session.idle_action(now, self.idle_timeout, retained < self.min_idle) {
+            match session.idle_action(now, self.idle_timeout, retention) {
                 SessionIdleAction::Skip => {}
-                SessionIdleAction::Retain => retained += 1,
+                SessionIdleAction::Retain => retention.retained += 1,
                 SessionIdleAction::Close => close.push(session),
             }
         }
@@ -792,6 +789,15 @@ enum SessionIdleAction {
     Close,
 }
 
+/// Idle pool retention budget accumulated across one newest-first sweep.
+#[derive(Clone, Copy)]
+struct IdleRetention {
+    /// Idle sessions already kept by this sweep.
+    retained: usize,
+    min_idle: usize,
+    max_idle: Option<usize>,
+}
+
 enum SessionOpenError {
     ScopeMismatch,
     Unavailable,
@@ -926,15 +932,6 @@ impl AnyTlsSessionInner {
             && state.active == 0
     }
 
-    fn is_idle_candidate(&self) -> bool {
-        let state = self.state();
-        !state.closing
-            && !state.cleanup_claimed
-            && state.accepting_new
-            && state.borrowed.is_none()
-            && state.active == 0
-    }
-
     fn claim_idle_close(&self) -> bool {
         let mut state = self.state();
         if state.closing || state.cleanup_claimed || state.borrowed.is_some() || state.active != 0 {
@@ -969,18 +966,35 @@ impl AnyTlsSessionInner {
         self.state().accepting_new = false;
     }
 
-    fn idle_action(&self, now: Instant, timeout: Duration, reserve: bool) -> SessionIdleAction {
+    fn idle_action(
+        &self,
+        now: Instant,
+        timeout: Duration,
+        retention: IdleRetention,
+    ) -> SessionIdleAction {
         let mut state = self.state();
-        if state.closing || state.cleanup_claimed || state.borrowed.is_some() || state.active != 0 {
+        if state.closing
+            || state.cleanup_claimed
+            || !state.accepting_new
+            || state.borrowed.is_some()
+            || state.active != 0
+        {
             return SessionIdleAction::Skip;
         }
-        if reserve {
-            return SessionIdleAction::Retain;
-        }
-        let expired = state.idle_since.is_none_or(|since| {
-            timeout.is_zero() || now.saturating_duration_since(since) >= timeout
-        });
-        if !expired {
+        // `max_idle` takes precedence over the `min_idle` reserve.
+        let close = if retention
+            .max_idle
+            .is_some_and(|max| retention.retained >= max)
+        {
+            true
+        } else if retention.retained < retention.min_idle {
+            false
+        } else {
+            state.idle_since.is_none_or(|since| {
+                timeout.is_zero() || now.saturating_duration_since(since) >= timeout
+            })
+        };
+        if !close {
             return SessionIdleAction::Retain;
         }
         state.cleanup_claimed = true;
