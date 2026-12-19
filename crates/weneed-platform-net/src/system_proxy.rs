@@ -464,6 +464,60 @@ pub struct HandoffSlotState {
     log: Option<Arc<LogRuntime>>,
     adopted: bool,
     restored: bool,
+    /// Set while this slot has taken over a still-active predecessor but the reload has not
+    /// committed yet; cleared by [`SystemProxyHandoffGuard::mark_adopted`].
+    takeover: Option<PendingTakeover>,
+}
+
+/// Owned typed registry value recorded so a candidate can undo its own writes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum OwnedProxyValue {
+    Dword(u32),
+    Text(String),
+}
+
+impl OwnedProxyValue {
+    fn as_proxy_value(&self) -> ProxyValue<'_> {
+        match self {
+            Self::Dword(value) => ProxyValue::Dword(*value),
+            Self::Text(value) => ProxyValue::String(value),
+        }
+    }
+}
+
+fn wininet_attr_value(state: &WinInetProxyState, attr: ProxyAttr) -> Option<OwnedProxyValue> {
+    match attr {
+        ProxyAttr::ProxyEnable => state.proxy_enable.map(OwnedProxyValue::Dword),
+        ProxyAttr::ProxyServer => state.proxy_server.clone().map(OwnedProxyValue::Text),
+        ProxyAttr::ProxyOverride => state.proxy_override.clone().map(OwnedProxyValue::Text),
+    }
+}
+
+/// One `WinINet` attribute written by `apply_with_backend` and the value it replaced.
+#[derive(Clone, Debug)]
+struct WinInetWrite {
+    attr: ProxyAttr,
+    written: Option<OwnedProxyValue>,
+    previous: Option<OwnedProxyValue>,
+}
+
+/// One desktop entry written by `apply_with_kv_backend` and the value it replaced.
+#[derive(Clone, Debug)]
+struct DesktopWrite {
+    key: String,
+    written: Option<String>,
+    previous: Option<String>,
+}
+
+enum TakeoverWrites {
+    WinInet(Vec<WinInetWrite>),
+    Desktop(Vec<DesktopWrite>),
+}
+
+/// Uncommitted takeover of a predecessor generation's OS proxy state.
+struct PendingTakeover {
+    predecessor: Arc<Mutex<HandoffSlotState>>,
+    writes: TakeoverWrites,
 }
 
 /// Weakly referenced handle carried from the active `CoreInstance` into `CoreReloadHost`.
@@ -474,7 +528,6 @@ pub struct SystemProxyHandoffHandle {
 
 struct ActiveHandoffFrame {
     prev: Option<Arc<Mutex<HandoffSlotState>>>,
-    candidate_adopted: bool,
 }
 
 thread_local! {
@@ -487,11 +540,37 @@ pub struct SystemProxyHandoffGuard {
     pushed: bool,
     prev: Option<Arc<Mutex<HandoffSlotState>>>,
     old_stopped: bool,
+    adopted: bool,
 }
 
 impl SystemProxyHandoffGuard {
     pub fn mark_old_stopped(&mut self) {
         self.old_stopped = true;
+    }
+
+    /// Commits the candidate generation's takeover of the previous generation's OS proxy state.
+    ///
+    /// Until commit the previous generation keeps restore ownership: a candidate rolled back
+    /// while the previous generation is still active reverts only its own writes to the
+    /// predecessor's values instead of resetting the OS proxy to the pre-Core baseline.
+    pub fn mark_adopted(&mut self, candidate: Option<&SystemProxyHandoffHandle>) {
+        let Some(candidate) = candidate else {
+            return;
+        };
+        let takeover = candidate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .takeover
+            .take();
+        if let Some(takeover) = takeover {
+            takeover
+                .predecessor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .adopted = true;
+            self.adopted = true;
+        }
     }
 }
 
@@ -500,10 +579,10 @@ impl Drop for SystemProxyHandoffGuard {
         if !self.pushed {
             return;
         }
-        let adopted = SYSPROXY_HANDOFF_STACK
-            .try_with(|stack| stack.borrow_mut().pop().is_some_and(|f| f.candidate_adopted))
-            .unwrap_or(false);
-        if !adopted
+        // The frame only scopes `current_handoff_prev`; during thread-local teardown there is
+        // nothing left to pop.
+        drop(SYSPROXY_HANDOFF_STACK.try_with(|stack| stack.borrow_mut().pop()));
+        if !self.adopted
             && self.old_stopped
             && let Some(slot) = &self.prev
         {
@@ -518,15 +597,13 @@ pub fn enter_system_proxy_handoff(
 ) -> SystemProxyHandoffGuard {
     let prev = handle.map(|h| Arc::clone(&h.state));
     SYSPROXY_HANDOFF_STACK.with(|stack| {
-        stack.borrow_mut().push(ActiveHandoffFrame {
-            prev: prev.clone(),
-            candidate_adopted: false,
-        });
+        stack.borrow_mut().push(ActiveHandoffFrame { prev: prev.clone() });
     });
     SystemProxyHandoffGuard {
         pushed: true,
         prev,
         old_stopped: false,
+        adopted: false,
     }
 }
 
@@ -542,18 +619,17 @@ fn current_handoff_prev() -> Option<Arc<Mutex<HandoffSlotState>>> {
         .flatten()
 }
 
-fn is_handoff_in_progress() -> bool {
+fn is_current_handoff_predecessor(slot: &Arc<Mutex<HandoffSlotState>>) -> bool {
     SYSPROXY_HANDOFF_STACK
-        .try_with(|stack| !stack.borrow().is_empty())
+        .try_with(|stack| {
+            stack.borrow().iter().any(|frame| {
+                frame
+                    .prev
+                    .as_ref()
+                    .is_some_and(|prev| Arc::ptr_eq(prev, slot))
+            })
+        })
         .unwrap_or(false)
-}
-
-fn mark_handoff_candidate_adopted() {
-    let _ = SYSPROXY_HANDOFF_STACK.try_with(|stack| {
-        if let Some(frame) = stack.borrow_mut().last_mut() {
-            frame.candidate_adopted = true;
-        }
-    });
 }
 
 /// Active OS system-proxy transaction guard owned by `CoreOwned` until shutdown.
@@ -636,72 +712,93 @@ impl SystemProxyGuard {
         let target = ManagedValues::from_plan(plan);
         let handoff_prev = current_handoff_prev();
 
-        let (baseline, rollback_target, prev_bypass_written, prev_bypass_baseline) =
-            if let Some(prev_arc) = &handoff_prev
-                && let HandoffSlotKind::WinInet {
-                    baseline: prev_base,
-                    written: prev_written,
-                    ..
-                } = &prev_arc
+        let (active_prev, baseline, rollback_target, prev_bypass_written, prev_bypass_baseline) =
+            if let Some(prev_arc) = handoff_prev {
+                let prev = prev_arc
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .kind
-            {
-                let prev_state = WinInetProxyState {
-                    proxy_enable: prev_written.enable.or(prev_base.proxy_enable),
-                    proxy_server: prev_written
-                        .server
-                        .clone()
-                        .or_else(|| prev_base.proxy_server.clone()),
-                    proxy_override: prev_written
-                        .bypass_override
-                        .clone()
-                        .or_else(|| prev_base.proxy_override.clone()),
-                };
-                (
-                    prev_base.clone(),
-                    prev_state,
-                    prev_written.bypass_override.clone(),
-                    prev_base.proxy_override.clone(),
-                )
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !prev.restored
+                    && !prev.adopted
+                    && let HandoffSlotKind::WinInet {
+                        baseline: prev_base,
+                        written: prev_written,
+                        ..
+                    } = &prev.kind
+                {
+                    let prev_state = WinInetProxyState {
+                        proxy_enable: prev_written.enable.or(prev_base.proxy_enable),
+                        proxy_server: prev_written
+                            .server
+                            .clone()
+                            .or_else(|| prev_base.proxy_server.clone()),
+                        proxy_override: prev_written
+                            .bypass_override
+                            .clone()
+                            .or_else(|| prev_base.proxy_override.clone()),
+                    };
+                    let info = (
+                        prev_base.clone(),
+                        prev_state,
+                        prev_written.bypass_override.clone(),
+                        prev_base.proxy_override.clone(),
+                    );
+                    drop(prev);
+                    (Some(prev_arc), info.0, info.1, info.2, info.3)
+                } else {
+                    drop(prev);
+                    let initial = backend.read_state()?;
+                    (None, initial.clone(), initial, None, None)
+                }
             } else {
                 let initial = backend.read_state()?;
-                (initial.clone(), initial, None, None)
+                (None, initial.clone(), initial, None, None)
             };
 
-        let mut applied: Vec<(ProxyAttr, Option<String>, Option<u32>)> = Vec::new();
+        let mut applied: Vec<WinInetWrite> = Vec::new();
         let current = backend.read_state()?;
 
         let write_result: io::Result<()> = (|| {
             if let Some(server) = &target.server {
-                let rollback_str = rollback_target.proxy_server.clone();
                 backend.write_attr(ProxyAttr::ProxyServer, Some(ProxyValue::String(server)))?;
-                applied.push((ProxyAttr::ProxyServer, rollback_str, None));
+                applied.push(WinInetWrite {
+                    attr: ProxyAttr::ProxyServer,
+                    written: Some(OwnedProxyValue::Text(server.clone())),
+                    previous: rollback_target.proxy_server.clone().map(OwnedProxyValue::Text),
+                });
             }
             if let Some(override_val) = &target.bypass_override {
-                let rollback_str = rollback_target.proxy_override.clone();
                 backend.write_attr(
                     ProxyAttr::ProxyOverride,
                     Some(ProxyValue::String(override_val)),
                 )?;
-                applied.push((ProxyAttr::ProxyOverride, rollback_str, None));
+                applied.push(WinInetWrite {
+                    attr: ProxyAttr::ProxyOverride,
+                    written: Some(OwnedProxyValue::Text(override_val.clone())),
+                    previous: rollback_target.proxy_override.clone().map(OwnedProxyValue::Text),
+                });
             } else if let Some(old_written_bypass) = &prev_bypass_written {
                 // Gen N managed ProxyOverride, Gen N+1 omitted bypass: restore baseline if untouched.
                 if current.proxy_override.as_deref() == Some(old_written_bypass.as_str()) {
-                    let rollback_str = rollback_target.proxy_override.clone();
                     let val = prev_bypass_baseline
                         .as_deref()
                         .map(ProxyValue::String);
                     backend.write_attr(ProxyAttr::ProxyOverride, val)?;
-                    applied.push((ProxyAttr::ProxyOverride, rollback_str, None));
+                    applied.push(WinInetWrite {
+                        attr: ProxyAttr::ProxyOverride,
+                        written: prev_bypass_baseline.clone().map(OwnedProxyValue::Text),
+                        previous: rollback_target.proxy_override.clone().map(OwnedProxyValue::Text),
+                    });
                 } else {
                     emit_external_change_warning(log.as_deref(), ProxyAttr::ProxyOverride);
                 }
             }
             if let Some(enable) = target.enable {
-                let rollback_num = rollback_target.proxy_enable;
                 backend.write_attr(ProxyAttr::ProxyEnable, Some(ProxyValue::Dword(enable)))?;
-                applied.push((ProxyAttr::ProxyEnable, None, rollback_num));
+                applied.push(WinInetWrite {
+                    attr: ProxyAttr::ProxyEnable,
+                    written: Some(OwnedProxyValue::Dword(enable)),
+                    previous: rollback_target.proxy_enable.map(OwnedProxyValue::Dword),
+                });
             }
             Ok(())
         })();
@@ -715,13 +812,11 @@ impl SystemProxyGuard {
             emit_refresh_failure_warning(log.as_deref(), "apply", &refresh_err);
         }
 
-        if let Some(prev_arc) = handoff_prev {
-            let mut prev = prev_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            prev.adopted = true;
-            mark_handoff_candidate_adopted();
-        }
+        // The predecessor keeps restore ownership until the reload commits.
+        let takeover = active_prev.map(|predecessor| PendingTakeover {
+            predecessor,
+            writes: TakeoverWrites::WinInet(applied),
+        });
 
         let slot = Arc::new(Mutex::new(HandoffSlotState {
             kind: HandoffSlotKind::WinInet {
@@ -732,6 +827,7 @@ impl SystemProxyGuard {
             log,
             adopted: false,
             restored: false,
+            takeover,
         }));
         Ok(Self { slot: Some(slot) })
     }
@@ -749,27 +845,35 @@ impl SystemProxyGuard {
         let handoff_prev = current_handoff_prev();
         let current = backend.read_entries(&target)?;
 
-        let (mut baseline, prev_written) = if let Some(prev_arc) = &handoff_prev
-            && let HandoffSlotKind::Desktop {
-                backend: prev_backend,
-                baseline: prev_base,
-                written: prev_written,
-            } = &prev_arc
+        let (active_prev, mut baseline, prev_written) = if let Some(prev_arc) = handoff_prev {
+            let prev = prev_arc
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .kind
-            && prev_backend.backend_tag() == backend.backend_tag()
-        {
-            let mut merged = prev_base.clone();
-            for (k, v) in &current {
-                merged.entry(k.clone()).or_insert_with(|| v.clone());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !prev.restored
+                && !prev.adopted
+                && let HandoffSlotKind::Desktop {
+                    backend: prev_backend,
+                    baseline: prev_base,
+                    written: prev_written,
+                } = &prev.kind
+                && prev_backend.backend_tag() == backend.backend_tag()
+            {
+                let mut merged = prev_base.clone();
+                for (k, v) in &current {
+                    merged.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                let prev_w = prev_written.clone();
+                drop(prev);
+                (Some(prev_arc), merged, Some(prev_w))
+            } else {
+                drop(prev);
+                (None, current.clone(), None)
             }
-            (merged, Some(prev_written.clone()))
         } else {
-            (current.clone(), None)
+            (None, current.clone(), None)
         };
 
-        let mut applied: Vec<(String, Option<String>)> = Vec::new();
+        let mut applied: Vec<DesktopWrite> = Vec::new();
         let write_result: io::Result<()> = (|| {
             // If Gen N wrote a key omitted by Gen N+1 (e.g. HTTP -> SOCKS reload), restore it if untouched.
             if let Some(prev_w) = &prev_written {
@@ -781,7 +885,11 @@ impl SystemProxyGuard {
                     if cur_val.as_deref() == old_written_val.as_deref() {
                         let base_val = baseline.get(k).cloned().flatten();
                         backend.write_entry(k, base_val.as_deref())?;
-                        applied.push((k.clone(), old_written_val.clone()));
+                        applied.push(DesktopWrite {
+                            key: k.clone(),
+                            written: base_val,
+                            previous: old_written_val.clone(),
+                        });
                         baseline.remove(k);
                     } else if let Some(log) = &log {
                         log.emit_runtime(
@@ -800,27 +908,29 @@ impl SystemProxyGuard {
                     .and_then(|pw| pw.get(k).cloned().flatten())
                     .or_else(|| current.get(k).cloned().flatten());
                 backend.write_entry(k, target_val.as_deref())?;
-                applied.push((k.clone(), rollback_val));
+                applied.push(DesktopWrite {
+                    key: k.clone(),
+                    written: target_val.clone(),
+                    previous: rollback_val,
+                });
             }
             Ok(())
         })();
 
         if let Err(err) = write_result {
-            for (k, old_val) in applied.into_iter().rev() {
-                let _ = backend.write_entry(&k, old_val.as_deref());
+            for write in applied.into_iter().rev() {
+                let _ = backend.write_entry(&write.key, write.previous.as_deref());
             }
             backend.finish_mutation();
             return Err(err);
         }
         backend.finish_mutation();
 
-        if let Some(prev_arc) = handoff_prev {
-            let mut prev = prev_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            prev.adopted = true;
-            mark_handoff_candidate_adopted();
-        }
+        // The predecessor keeps restore ownership until the reload commits.
+        let takeover = active_prev.map(|predecessor| PendingTakeover {
+            predecessor,
+            writes: TakeoverWrites::Desktop(applied),
+        });
 
         let slot = Arc::new(Mutex::new(HandoffSlotState {
             kind: HandoffSlotKind::Desktop {
@@ -831,6 +941,7 @@ impl SystemProxyGuard {
             log,
             adopted: false,
             restored: false,
+            takeover,
         }));
         Ok(Self { slot: Some(slot) })
     }
@@ -853,7 +964,7 @@ impl SystemProxyGuard {
 
 impl Drop for SystemProxyGuard {
     fn drop(&mut self) {
-        if is_handoff_in_progress() {
+        if self.slot.as_ref().is_some_and(is_current_handoff_predecessor) {
             return;
         }
         self.restore();
@@ -875,19 +986,15 @@ fn emit_external_change_warning(log: Option<&LogRuntime>, attr: ProxyAttr) {
 
 fn rollback_wininet_writes(
     backend: &dyn SystemProxyBackend,
-    applied: Vec<(ProxyAttr, Option<String>, Option<u32>)>,
+    applied: Vec<WinInetWrite>,
     log: Option<&LogRuntime>,
 ) {
     let had_writes = !applied.is_empty();
-    for (attr, old_str, old_num) in applied.into_iter().rev() {
-        match attr {
-            ProxyAttr::ProxyEnable => {
-                let _ = backend.write_attr(attr, old_num.map(ProxyValue::Dword));
-            }
-            ProxyAttr::ProxyServer | ProxyAttr::ProxyOverride => {
-                let _ = backend.write_attr(attr, old_str.as_deref().map(ProxyValue::String));
-            }
-        }
+    for write in applied.into_iter().rev() {
+        let _ = backend.write_attr(
+            write.attr,
+            write.previous.as_ref().map(OwnedProxyValue::as_proxy_value),
+        );
     }
     if had_writes && let Err(refresh_err) = backend.finish_mutation() {
         emit_refresh_failure_warning(log, "rollback", &refresh_err);
@@ -1037,6 +1144,96 @@ fn restore_desktop_slot(
     backend.finish_mutation();
 }
 
+fn emit_system_proxy_warning(log: Option<&LogRuntime>, message: &str) {
+    if let Some(log) = log {
+        log.emit_runtime(NativeLogLevel::Warn, "core.systemProxy", message);
+    }
+}
+
+/// Reverts a rolled-back candidate's own `WinINet` writes to the values of the still-active
+/// predecessor, preserving attributes modified externally since the candidate wrote them.
+fn revert_wininet_takeover(
+    backend: &dyn SystemProxyBackend,
+    writes: &[WinInetWrite],
+    log: Option<&LogRuntime>,
+) {
+    let Ok(current) = backend.read_state() else {
+        emit_system_proxy_warning(
+            log,
+            "failed to query system proxy state during candidate rollback",
+        );
+        return;
+    };
+    let mut mutated = false;
+    for write in writes.iter().rev() {
+        if wininet_attr_value(&current, write.attr) != write.written {
+            emit_external_change_warning(log, write.attr);
+            continue;
+        }
+        match backend.write_attr(
+            write.attr,
+            write.previous.as_ref().map(OwnedProxyValue::as_proxy_value),
+        ) {
+            Ok(()) => mutated = true,
+            Err(err) => emit_system_proxy_warning(
+                log,
+                &format!(
+                    "failed to revert {} during candidate rollback: {err}",
+                    write.attr.registry_name()
+                ),
+            ),
+        }
+    }
+    if mutated && let Err(refresh_err) = backend.finish_mutation() {
+        emit_refresh_failure_warning(log, "candidate rollback", &refresh_err);
+    }
+}
+
+/// Desktop counterpart of [`revert_wininet_takeover`].
+fn revert_desktop_takeover(
+    backend: &dyn DesktopKvBackend,
+    writes: &[DesktopWrite],
+    log: Option<&LogRuntime>,
+) {
+    let keys = writes
+        .iter()
+        .map(|write| (write.key.clone(), write.written.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let Ok(current) = backend.read_entries(&keys) else {
+        emit_system_proxy_warning(
+            log,
+            "failed to query desktop system proxy state during candidate rollback",
+        );
+        return;
+    };
+    let mut mutated = false;
+    for write in writes.iter().rev() {
+        if current.get(&write.key).cloned().flatten() != write.written {
+            emit_system_proxy_warning(
+                log,
+                &format!(
+                    "systemProxy attribute {} was modified externally; preserving external value instead of overwriting",
+                    write.key
+                ),
+            );
+            continue;
+        }
+        match backend.write_entry(&write.key, write.previous.as_deref()) {
+            Ok(()) => mutated = true,
+            Err(err) => emit_system_proxy_warning(
+                log,
+                &format!(
+                    "failed to revert systemProxy attribute {} during candidate rollback: {err}",
+                    write.key
+                ),
+            ),
+        }
+    }
+    if mutated {
+        backend.finish_mutation();
+    }
+}
+
 fn restore_slot(slot_arc: &Arc<Mutex<HandoffSlotState>>) {
     let mut slot = slot_arc
         .lock()
@@ -1046,6 +1243,33 @@ fn restore_slot(slot_arc: &Arc<Mutex<HandoffSlotState>>) {
     }
     slot.restored = true;
     let log = slot.log.clone();
+    if let Some(takeover) = slot.takeover.take() {
+        // Lock order: candidate slot, then its strictly older predecessor.
+        let predecessor_active = {
+            let predecessor = takeover
+                .predecessor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            !predecessor.adopted && !predecessor.restored
+        };
+        if predecessor_active {
+            // The kind and the takeover writes are recorded together by the same `apply_*`.
+            let reverted = match (&slot.kind, &takeover.writes) {
+                (HandoffSlotKind::WinInet { backend, .. }, TakeoverWrites::WinInet(writes)) => {
+                    revert_wininet_takeover(backend.as_ref(), writes, log.as_deref());
+                    true
+                }
+                (HandoffSlotKind::Desktop { backend, .. }, TakeoverWrites::Desktop(writes)) => {
+                    revert_desktop_takeover(backend.as_ref(), writes, log.as_deref());
+                    true
+                }
+                _ => false,
+            };
+            if reverted {
+                return;
+            }
+        }
+    }
     match &slot.kind {
         HandoffSlotKind::WinInet {
             backend,
@@ -1747,6 +1971,10 @@ mod wininet_refresh_tests {
     }
 
     fn sample_system_proxy_plan() -> NativeSystemProxyPlan {
+        system_proxy_plan_on_port(18080)
+    }
+
+    fn system_proxy_plan_on_port(port: u16) -> NativeSystemProxyPlan {
         let cfg = serde_json::json!({
             "general": {
                 "schema": { "major": 1, "minor": 0 },
@@ -1759,7 +1987,7 @@ mod wininet_refresh_tests {
             "inbound": [{
                 "tag": "http-in",
                 "protocol": "http",
-                "listen": { "address": "127.0.0.1", "port": 18080 }
+                "listen": { "address": "127.0.0.1", "port": port }
             }],
             "outbound": [{ "tag": "direct", "protocol": "direct" }],
             "route": { "final": "direct" }
@@ -1771,6 +1999,144 @@ mod wininet_refresh_tests {
         )
         .expect("valid systemProxy config");
         core.system_proxy().expect("systemProxy plan").clone()
+    }
+
+    fn pre_core_state() -> WinInetProxyState {
+        WinInetProxyState {
+            proxy_enable: Some(0),
+            proxy_server: None,
+            proxy_override: None,
+        }
+    }
+
+    #[test]
+    fn candidate_rollback_before_commit_hands_proxy_back_to_active_predecessor() {
+        let mock = Arc::new(MockWinInetBackend::new(pre_core_state()));
+        let backend = Arc::clone(&mock) as Arc<dyn SystemProxyBackend>;
+        let mut active = SystemProxyGuard::apply_with_backend(
+            &system_proxy_plan_on_port(18080),
+            Arc::clone(&backend),
+            None,
+        )
+        .expect("active generation applies");
+        let active_state = mock.read_state().expect("read active state");
+        let active_handle = active.handoff_handle().expect("active slot");
+
+        let handoff = enter_system_proxy_handoff(Some(&active_handle));
+        let mut candidate = SystemProxyGuard::apply_with_backend(
+            &system_proxy_plan_on_port(28080),
+            Arc::clone(&backend),
+            None,
+        )
+        .expect("candidate applies");
+        assert_eq!(
+            mock.read_state().expect("read candidate state").proxy_server.as_deref(),
+            Some("127.0.0.1:28080")
+        );
+        // A later candidate startup step fails while the active generation keeps serving.
+        candidate.restore();
+        drop(handoff);
+        assert_eq!(
+            mock.read_state().expect("read state after candidate rollback"),
+            active_state,
+            "candidate rollback must hand the OS proxy back to the active generation"
+        );
+
+        // The active generation still owns the pre-Core baseline restore.
+        active.restore();
+        assert_eq!(mock.read_state().expect("read final state"), pre_core_state());
+    }
+
+    #[test]
+    fn committed_candidate_owns_restore_and_predecessor_shutdown_is_a_no_op() {
+        let mock = Arc::new(MockWinInetBackend::new(pre_core_state()));
+        let backend = Arc::clone(&mock) as Arc<dyn SystemProxyBackend>;
+        let mut retiring = SystemProxyGuard::apply_with_backend(
+            &system_proxy_plan_on_port(18080),
+            Arc::clone(&backend),
+            None,
+        )
+        .expect("active generation applies");
+        let retiring_handle = retiring.handoff_handle().expect("active slot");
+
+        let mut handoff = enter_system_proxy_handoff(Some(&retiring_handle));
+        let mut candidate = SystemProxyGuard::apply_with_backend(
+            &system_proxy_plan_on_port(28080),
+            Arc::clone(&backend),
+            None,
+        )
+        .expect("candidate applies");
+        handoff.mark_adopted(candidate.handoff_handle().as_ref());
+        handoff.mark_old_stopped();
+        drop(handoff);
+        let candidate_state = mock.read_state().expect("read committed state");
+        assert_eq!(candidate_state.proxy_server.as_deref(), Some("127.0.0.1:28080"));
+
+        retiring.restore();
+        assert_eq!(
+            mock.read_state().expect("read state after predecessor shutdown"),
+            candidate_state,
+            "a retired predecessor must not clobber the committed candidate"
+        );
+        candidate.restore();
+        assert_eq!(mock.read_state().expect("read final state"), pre_core_state());
+    }
+
+    #[test]
+    fn dropped_candidate_during_handoff_and_post_restore_failure_never_leak_stale_proxy() {
+        let mock = Arc::new(MockWinInetBackend::new(pre_core_state()));
+        let backend = Arc::clone(&mock) as Arc<dyn SystemProxyBackend>;
+
+        // 1. Fresh candidate (predecessor had no systemProxy) dropped while handoff is active
+        // must still restore the pre-Core baseline instead of leaking candidate writes.
+        let handoff_none = enter_system_proxy_handoff(None);
+        let candidate_only = SystemProxyGuard::apply_with_backend(
+            &system_proxy_plan_on_port(28081),
+            Arc::clone(&backend),
+            None,
+        )
+        .expect("fresh candidate applies");
+        assert_eq!(
+            mock.read_state().expect("read candidate state").proxy_server.as_deref(),
+            Some("127.0.0.1:28081")
+        );
+        drop(candidate_only);
+        drop(handoff_none);
+        assert_eq!(
+            mock.read_state().expect("read restored baseline"),
+            pre_core_state(),
+            "dropping an uncommitted candidate inside handoff(None) must restore baseline"
+        );
+
+        // 2. If the predecessor has already been restored before candidate apply fails mid-write,
+        // rollback must restore the live pre-Core baseline rather than the dead predecessor port.
+        let mut active = SystemProxyGuard::apply_with_backend(
+            &system_proxy_plan_on_port(18082),
+            Arc::clone(&backend),
+            None,
+        )
+        .expect("active generation applies");
+        let active_handle = active.handoff_handle().expect("active slot");
+        let handoff = enter_system_proxy_handoff(Some(&active_handle));
+        active.restore();
+        assert_eq!(mock.read_state().expect("predecessor restored"), pre_core_state());
+
+        *mock.fail_write_attr.lock().expect("fail_write_attr lock") = Some(ProxyAttr::ProxyEnable);
+        assert!(
+            SystemProxyGuard::apply_with_backend(
+                &system_proxy_plan_on_port(28082),
+                Arc::clone(&backend),
+                None,
+            )
+            .is_err()
+        );
+        *mock.fail_write_attr.lock().expect("fail_write_attr lock") = None;
+        drop(handoff);
+        assert_eq!(
+            mock.read_state().expect("read state after mid-apply failure"),
+            pre_core_state(),
+            "mid-apply rollback after predecessor restore must not write dead predecessor state"
+        );
     }
 
     #[test]

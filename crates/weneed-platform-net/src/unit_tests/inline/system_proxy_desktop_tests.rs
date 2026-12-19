@@ -354,3 +354,83 @@ fn linux_gnome_and_kde_backends_apply_bypass_empty_and_restore() {
     }
     assert_eq!(*kde_runner.dbus_calls.lock().unwrap(), 2);
 }
+
+#[test]
+fn desktop_candidate_drop_during_handoff_reverts_to_active_predecessor_and_keeps_baseline() {
+    let gnome_http_plan = |port: u16| {
+        let cfg = serde_json::json!({
+            "general": {
+                "schema": { "major": 1, "minor": 0 },
+                "systemProxy": { "enabled": true, "inbound": "h", "bypass": ["localhost"] }
+            },
+            "inbound": [{
+                "tag": "h",
+                "protocol": "http",
+                "listen": { "address": "127.0.0.1", "port": port }
+            }],
+            "outbound": [{ "tag": "d", "protocol": "direct" }],
+            "route": { "final": "d" }
+        });
+        parse_native_config_json_for_platform(&cfg.to_string(), None, TunHostPlatform::Linux)
+            .expect("valid Linux systemProxy config")
+            .system_proxy()
+            .expect("systemProxy plan")
+            .clone()
+    };
+
+    let runner = Arc::new(MockLinuxRunner::gnome());
+    let backend: Arc<dyn DesktopKvBackend> =
+        Arc::new(LinuxDesktopProxyBackend::discover(runner.clone()).expect("GNOME backend"));
+
+    let mut active = SystemProxyGuard::apply_with_kv_backend(
+        &gnome_http_plan(18080),
+        Arc::clone(&backend),
+        None,
+    )
+    .expect("active GNOME apply");
+    let active_state = runner.gsettings.lock().expect("gsettings lock").clone();
+    let active_handle = active.handoff_handle().expect("active handle");
+
+    let handoff = enter_system_proxy_handoff(Some(&active_handle));
+    let candidate = SystemProxyGuard::apply_with_kv_backend(
+        &gnome_http_plan(28080),
+        Arc::clone(&backend),
+        None,
+    )
+    .expect("candidate GNOME apply");
+    assert_eq!(
+        runner
+            .gsettings
+            .lock()
+            .expect("gsettings lock")
+            .get(&("org.gnome.system.proxy.http".into(), "port".into()))
+            .map(String::as_str),
+        Some("28080")
+    );
+
+    // Dropping the uncommitted candidate while the handoff frame is still active must revert
+    // only candidate writes back to the active predecessor without resetting pre-Core baseline.
+    drop(candidate);
+    drop(handoff);
+    assert_eq!(
+        *runner.gsettings.lock().expect("gsettings lock"),
+        active_state,
+        "desktop candidate rollback must hand proxy settings back to active predecessor"
+    );
+
+    active.restore();
+    let final_map = runner.gsettings.lock().expect("gsettings lock");
+    assert_eq!(
+        final_map.get(&("org.gnome.system.proxy".into(), "mode".into())).map(String::as_str),
+        Some("none"),
+        "active predecessor must retain pre-Core desktop baseline restore ownership"
+    );
+    assert_eq!(
+        final_map.get(&("org.gnome.system.proxy.http".into(), "port".into())).map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        final_map.get(&("org.gnome.system.proxy".into(), "ignore-hosts".into())).map(String::as_str),
+        Some("['localhost']")
+    );
+}

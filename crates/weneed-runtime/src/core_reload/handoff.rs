@@ -89,6 +89,8 @@ impl Handoff {
     ) -> crate::api_runtime::ApiHandoffSet {
         let current = next.control();
         self.preparation.reverse.mark_adopted();
+        self.proxy
+            .mark_adopted(current.system_proxy_handoff_handle().as_ref());
         self.proxy.mark_old_stopped();
         self.preparation
             .netns
