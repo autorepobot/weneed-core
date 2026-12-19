@@ -16,6 +16,7 @@ pub enum InboundProtocol {
     Hysteria2,
     Tuic,
     Nowhere,
+    NowhereEgress,
     HysteriaRealm,
     Trojan,
     Shadowsocks,

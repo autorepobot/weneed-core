@@ -357,6 +357,14 @@ pub(super) fn prepare_native_inbound_entry(
         }
         #[cfg(not(feature = "transport-nowhere"))]
         Plan::Nowhere(_) => return Err(Unsupported("Nowhere inbound requires transport-nowhere")),
+        #[cfg(feature = "transport-nowhere")]
+        Plan::NowhereEgress(_) => return Ok(PreSlot::NowhereEgress),
+        #[cfg(not(feature = "transport-nowhere"))]
+        Plan::NowhereEgress(_) => {
+            return Err(Unsupported(
+                "nowhereEgress inbound requires transport-nowhere",
+            ));
+        }
         Plan::VlessReverse(_) => return Ok(PreSlot::VlessReverse),
     };
     prepare_physical_listeners(index, inbound, targets)?;

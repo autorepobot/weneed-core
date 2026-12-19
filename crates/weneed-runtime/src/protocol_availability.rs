@@ -41,6 +41,7 @@ impl ProtocolFeature {
             OutboundProtocolPlan::Nowhere(plan) => {
                 Self::missing_nowhere(plan.carrier() == NowhereCarrier::Quic)
             }
+            OutboundProtocolPlan::NowhereEgress(_) => Self::Nowhere.missing(),
             OutboundProtocolPlan::Vless(_)
             | OutboundProtocolPlan::Vmess(_)
             | OutboundProtocolPlan::Trojan(_)
@@ -68,6 +69,7 @@ impl ProtocolFeature {
                 InboundProtocolPlan::Nowhere(nowhere) => {
                     Self::missing_nowhere(nowhere.has_quic_carrier())
                 }
+                InboundProtocolPlan::NowhereEgress(_) => Self::Nowhere.missing(),
                 InboundProtocolPlan::Vless(_)
                 | InboundProtocolPlan::Vmess(_)
                 | InboundProtocolPlan::Trojan(_)
@@ -160,5 +162,59 @@ mod tests {
                 "{protocol}"
             );
         }
+    }
+
+    #[test]
+    fn nowhere_egress_roles_report_missing_transport_when_feature_disabled() {
+        let expected = (!cfg!(feature = "transport-nowhere")).then_some(ProtocolFeature::Nowhere);
+        let portal_doc = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": "nw-portal",
+                "protocol": "nowhere",
+                "listen": {"address": "127.0.0.1", "port": 18443},
+                "settings": {"key": "0123456789abcdef0123456789abcdef"},
+                "security": {
+                    "type": "tls",
+                    "settings": {"certificates": [{"cert": "/tmp/p.crt", "key": "/tmp/p.key"}]}
+                }
+            }],
+            "outbound": [{
+                "tag": "egress-pool",
+                "protocol": "nowhereEgress",
+                "settings": {"inbound": "nw-portal"}
+            }],
+            "route": {"final": "egress-pool"}
+        });
+        let portal_plan =
+            parse_native_config_json(&portal_doc.to_string()).expect("valid portal egress plan");
+        assert_eq!(ProtocolFeature::first_missing(&portal_plan), expected);
+        assert_eq!(
+            ProtocolFeature::missing_outbound(portal_plan.outbounds()[0].protocol()),
+            expected
+        );
+
+        let responder_doc = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": "egress-worker",
+                "protocol": "nowhereEgress",
+                "settings": {"outbound": "nw-up"}
+            }],
+            "outbound": [
+                {
+                    "tag": "nw-up",
+                    "protocol": "nowhere",
+                    "server": {"address": "192.0.2.1", "port": 443},
+                    "settings": {"carrier": "tls", "key": "0123456789abcdef0123456789abcdef"},
+                    "security": {"type": "tls", "settings": {"serverName": "example.test"}}
+                },
+                {"tag": "direct", "protocol": "direct"}
+            ],
+            "route": {"final": "direct"}
+        });
+        let responder_plan = parse_native_config_json(&responder_doc.to_string())
+            .expect("valid responder egress plan");
+        assert_eq!(ProtocolFeature::first_missing(&responder_plan), expected);
     }
 }

@@ -26,6 +26,8 @@ use crate::{
 };
 
 mod routing;
+#[cfg(feature = "udp-relay")]
+pub(crate) use routing::UnaddressedUdpRoutePlan;
 
 /// Pure-preparation failure while building the immutable TCP dispatcher.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

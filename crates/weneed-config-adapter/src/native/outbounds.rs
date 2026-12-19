@@ -19,8 +19,8 @@ use crate::{
 use super::tun::TunHostPlatform;
 use super::{
     NativeQuicGeneralPlan, certificates, connection_policy, dns, group, invalid, missing,
-    optional_name, optional_string, quic, rules, shadowsocks, unique_tag, vless, vless_reverse,
-    wireguard,
+    nowhere_egress, optional_name, optional_string, quic, rules, shadowsocks, unique_tag, vless,
+    vless_reverse, wireguard,
 };
 
 pub(super) struct OutboundSecurityCtx<'a, 'c> {
@@ -37,8 +37,9 @@ pub(super) struct OutboundSecurityCtx<'a, 'c> {
 }
 
 pub(super) struct OutboundTagRefs<'a> {
-    pub(super) inbound_only_tags: &'a HashSet<String>,
-    pub(super) reverse_bound_outbound_tags: &'a HashSet<String>,
+    pub(super) inbound_only: &'a HashSet<String>,
+    pub(super) vless_reverse_bound: &'a HashSet<String>,
+    pub(super) nowhere_egress_bound: &'a HashSet<String>,
 }
 
 pub(super) struct OutboundCompileDefaults<'a> {
@@ -74,7 +75,7 @@ pub(super) fn parse_outbounds(
         .map(|(index, value)| {
             let mut outbound = JsonObject::from_value(value, format!("$.outbound[{index}]"))?;
             let tag = unique_tag(&mut outbound, &mut tags)?;
-            if tag_refs.inbound_only_tags.contains(&tag) {
+            if tag_refs.inbound_only.contains(&tag) {
                 return Err(invalid(
                     outbound.field_path("tag"),
                     "duplicate tag across inbound and outbound",
@@ -126,7 +127,22 @@ pub(super) fn parse_outbounds(
                 .with_name(name)
                 .with_policy(policy));
             }
-            let reverse_bound = tag_refs.reverse_bound_outbound_tags.contains(&tag);
+            if kind == "nowhereEgress" {
+                let eg = nowhere_egress::parse_outbound(&mut outbound)?;
+                outbound.finish()?;
+                return Ok(OutboundHandlerPlan::native(
+                    tag,
+                    OutboundProtocolPlan::NowhereEgress(eg),
+                    None,
+                )
+                .with_name(name)
+                .with_policy(policy));
+            }
+            let reverse_bound = if kind == "nowhere" {
+                tag_refs.nowhere_egress_bound.contains(&tag)
+            } else {
+                tag_refs.vless_reverse_bound.contains(&tag)
+            };
             let mut node = compiler::compile(outbound, tag, &kind, reverse_bound, defaults, ctx)?
                 .with_name(name)
                 .with_policy(policy);
@@ -150,6 +166,7 @@ pub(super) fn link_all_dial_detours(
     wg_plans: &mut [(wireguard::NativeWireguardEndpointPlan, Option<u64>)],
     dns: &mut dns::NativeDnsPlan,
     reverse_bound_outbound_tags: &HashSet<String>,
+    nowhere_egress_bound_tags: &HashSet<String>,
 ) -> Result<(), ConfigError> {
     let mut tag_to_index: HashMap<String, usize> =
         HashMap::with_capacity(outbounds.len() + wg_plans.len());
@@ -185,6 +202,12 @@ pub(super) fn link_all_dial_detours(
             return Err(invalid(
                 path,
                 "dial.detour cannot target a reverse-bound vless outbound",
+            ));
+        }
+        if nowhere_egress_bound_tags.contains(target_tag) {
+            return Err(invalid(
+                path,
+                "dial.detour cannot target a reverse-bound nowhere outbound",
             ));
         }
         Ok(target_idx)
@@ -499,7 +522,8 @@ fn outbound_first_hop_is_encrypted(
         | OutboundProtocolPlan::Tuic(_)
         | OutboundProtocolPlan::Nowhere(_)
         | OutboundProtocolPlan::Wireguard(_)
-        | OutboundProtocolPlan::VlessReverse(_) => true,
+        | OutboundProtocolPlan::VlessReverse(_)
+        | OutboundProtocolPlan::NowhereEgress(_) => true,
         OutboundProtocolPlan::Vless(vless) => {
             secure_transport || !matches!(
                 vless.user().encryption(),

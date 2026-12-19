@@ -33,6 +33,7 @@ pub(super) async fn serve(
         cancellation,
         observer,
         streams,
+        outer_permit: _outer_permit,
     } = request.stream;
     let dispatcher = services.tcp_dispatcher.as_ref();
     let prefix = request.prefix;

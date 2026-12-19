@@ -295,6 +295,57 @@ async fn reverse_endpoint_cannot_become_a_bootstrap_detour() {
     assert_released(&counts);
 }
 
+#[cfg(feature = "transport-nowhere")]
+#[tokio::test]
+async fn nowhere_egress_endpoint_cannot_become_a_bootstrap_detour() {
+    let doc = json!({
+        "general": {"schema": {"major": 1, "minor": 0}},
+        "inbound": [{
+            "tag": "portal",
+            "protocol": "nowhere",
+            "listen": {"address": "127.0.0.1", "port": crate::test_ports::free_v4_tcp_port()},
+            "settings": {"key": "0123456789abcdef0123456789abcdef"},
+            "security": {
+                "type": "tls",
+                "settings": {"certificates": [{"cert": "/tmp/nw.crt", "key": "/tmp/nw.key"}]}
+            }
+        }],
+        "outbound": [{
+            "tag": "egress",
+            "protocol": "nowhereEgress",
+            "settings": {"inbound": "portal"}
+        }],
+        "route": {"final": "egress"}
+    });
+    let plan = parse_native_config_json(&doc.to_string()).expect("nowhereEgress endpoint");
+    assert!(plan.outbounds()[0].protocol().descriptor().forbids_detour);
+    let network = PlatformNetwork::default();
+    let counts = Arc::new(RawCounters::default());
+    let ep = prepare(&plan, 0, &network, &counts);
+    let result = ep
+        .open_stream(StreamRequest {
+            target: &target(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancel: &CancellationToken::new(),
+            purpose: OpenPurpose::Detour { counters: &counts },
+        })
+        .await;
+    assert!(matches!(result, Err(StreamOpenError::UnsupportedPurpose)));
+    assert!(
+        prepare_detours_map(
+            &plan,
+            [0],
+            &network,
+            None,
+            None,
+            &mut weneed_routing_core::DetourGroups::default()
+        )
+        .is_err()
+    );
+    assert_eq!(network.report().sockets_created(), 0);
+    assert_released(&counts);
+}
+
 struct RejectSockets;
 impl PlatformSocketPolicy for RejectSockets {
     fn protect(

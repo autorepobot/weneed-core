@@ -345,6 +345,7 @@ fn parse_condition_leaf(
                     Some("hysteria2") => Ok(InboundProtocol::Hysteria2),
                     Some("tuic") => Ok(InboundProtocol::Tuic),
                     Some("nowhere") => Ok(InboundProtocol::Nowhere),
+                    Some("nowhereEgress") => Ok(InboundProtocol::NowhereEgress),
                     Some("trojan") => Ok(InboundProtocol::Trojan),
                     Some("shadowsocks") => Ok(InboundProtocol::Shadowsocks),
                     Some("vlessReverse") => Ok(InboundProtocol::VlessReverse),

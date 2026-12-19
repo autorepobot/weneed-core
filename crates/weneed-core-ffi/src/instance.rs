@@ -300,7 +300,8 @@ impl Instance {
                         socks_count = socks_count.saturating_add(1);
                         socks_count <= 1
                     }
-                    weneed_config_adapter::InboundProtocolPlan::Nowhere(_) => true,
+                    weneed_config_adapter::InboundProtocolPlan::Nowhere(_)
+                    | weneed_config_adapter::InboundProtocolPlan::NowhereEgress(_) => true,
                     _ => false,
                 });
         if !(allowed_inbounds || dns_only) {
@@ -355,7 +356,17 @@ impl Instance {
             .inbounds()
             .iter()
             .any(weneed_config_adapter::InboundHandlerPlan::requires_udp_dispatcher);
-        if packets || !config.endpoints().is_empty() || inbound_needs_direct_udp {
+        let outbound_needs_direct_udp = config.outbounds().iter().any(|outbound| {
+            matches!(
+                outbound.protocol(),
+                weneed_config_adapter::OutboundProtocolPlan::NowhereEgress(eg) if eg.udp_relay()
+            )
+        });
+        if packets
+            || !config.endpoints().is_empty()
+            || inbound_needs_direct_udp
+            || outbound_needs_direct_udp
+        {
             coverage = coverage.with(PlatformNetworkPurpose::FreedomUdp);
         }
         coverage
@@ -1262,7 +1273,24 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(st.phase, RUNNING);
+        if st.phase != RUNNING {
+            let mut receipt = StopReceipt::default();
+            // SAFETY: `&raw mut receipt` is aligned, exclusively writable storage for one `StopReceipt`.
+            let wait_rc =
+                unsafe { crate::weneed_core_wait_stopped(handle, 5_000, &raw mut receipt) };
+            panic!(
+                "expected FFI phase RUNNING ({RUNNING}), got {} (generation={}, socks_port={}, wait_rc={wait_rc}, stop_phase={}, stop_result={}, clean={}, cleanup_failures={}, authority_stopped={}, sockets={})",
+                st.phase,
+                st.generation,
+                st.socks_port,
+                receipt.phase,
+                receipt.result,
+                receipt.clean,
+                receipt.cleanup_failures,
+                receipt.authority_stopped,
+                receipt.sockets
+            );
+        }
 
         let obs = Observation {
             generation: st.generation,
@@ -1532,6 +1560,49 @@ H5XmZZz9oi+dK3uKgJM6Hu+L413TcGK4Z9APVAa4PyoqYzp3y1DmugbX\n\
         "4a27563447d1a485b7058034b7433a0513517bc5bf1ea3d4eda0b575173878a7";
     const NOWHERE_FFI_SHARED_KEY: &str = "0123456789abcdef0123456789abcdef";
 
+    fn next_non_ephemeral_candidate() -> u16 {
+        use std::sync::LazyLock;
+        use std::sync::atomic::{AtomicU16, Ordering};
+        const BASE: u16 = 22_000;
+        const SPAN: u16 = 20_000;
+        static NEXT_OFFSET: LazyLock<AtomicU16> = LazyLock::new(|| {
+            let pid_seed = u16::try_from(std::process::id() % u32::from(SPAN / 2)).unwrap_or(0);
+            AtomicU16::new(pid_seed)
+        });
+        let offset = NEXT_OFFSET.fetch_add(1, Ordering::AcqRel) % SPAN;
+        BASE + offset
+    }
+
+    fn reserve_non_ephemeral_tcp_port() -> u16 {
+        for _ in 0..2_048 {
+            let port = next_non_ephemeral_candidate();
+            if let Ok(listener) = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                let bound = listener
+                    .local_addr()
+                    .expect("reserved non-ephemeral TCP port local_addr")
+                    .port();
+                drop(listener);
+                return bound;
+            }
+        }
+        panic!("exhausted non-ephemeral TCP test port probes");
+    }
+
+    fn reserve_non_ephemeral_udp_port() -> u16 {
+        for _ in 0..2_048 {
+            let port = next_non_ephemeral_candidate();
+            if let Ok(socket) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+                let bound = socket
+                    .local_addr()
+                    .expect("reserved non-ephemeral UDP port local_addr")
+                    .port();
+                drop(socket);
+                return bound;
+            }
+        }
+        panic!("exhausted non-ephemeral UDP test port probes");
+    }
+
     fn json_escape_pem(pem: &str) -> String {
         pem.replace('\n', "\\n")
     }
@@ -1622,21 +1693,9 @@ H5XmZZz9oi+dK3uKgJM6Hu+L413TcGK4Z9APVAa4PyoqYzp3y1DmugbX\n\
                 .expect("send FFI UDP echo");
         });
 
-        let portal_tls_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .expect("reserve portal TLS port")
-            .local_addr()
-            .expect("portal TLS local_addr")
-            .port();
-        let portal_quic_port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .expect("reserve portal QUIC port")
-            .local_addr()
-            .expect("portal QUIC local_addr")
-            .port();
-        let client_socks_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .expect("reserve client SOCKS port")
-            .local_addr()
-            .expect("client SOCKS local_addr")
-            .port();
+        let portal_tls_port = reserve_non_ephemeral_tcp_port();
+        let portal_quic_port = reserve_non_ephemeral_udp_port();
+        let client_socks_port = reserve_non_ephemeral_tcp_port();
 
         let cert_json = json_escape_pem(NOWHERE_FFI_CERT_PEM);
         let key_json = json_escape_pem(NOWHERE_FFI_KEY_PEM);
@@ -1817,6 +1876,246 @@ H5XmZZz9oi+dK3uKgJM6Hu+L413TcGK4Z9APVAa4PyoqYzp3y1DmugbX\n\
         udp_echo_worker.join().expect("join FFI UDP echo worker");
 
         for handle in [client_handle, server_handle] {
+            assert_eq!(crate::weneed_core_request_stop(handle), OK);
+            let mut receipt = StopReceipt::default();
+            // SAFETY: `&raw mut receipt` is aligned, exclusively writable storage for one `StopReceipt`.
+            let wait_rc =
+                unsafe { crate::weneed_core_wait_stopped(handle, 15_000, &raw mut receipt) };
+            assert_eq!(wait_rc, OK);
+            assert_eq!(receipt.phase, STOPPED);
+            assert_eq!(receipt.clean, 1);
+            assert_eq!(receipt.cleanup_failures, 0);
+            assert_eq!(receipt.active_leases, 0);
+            assert_eq!(receipt.callbacks_in_flight, 0);
+            assert_eq!(crate::weneed_core_release(handle), OK);
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end Windows C FFI smoke test exercising nowhereEgress Portal + Responder over QUIC with TCP and UDP relay"
+    )]
+    fn ffi_nowhere_egress_portal_and_responder_relay_tcp_and_udp_and_stop_cleanly() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream, UdpSocket};
+
+        unsafe extern "C" fn allow_all_policy(
+            _ctx: *mut c_void,
+            _gen: u64,
+            _attempt: u64,
+            _sock: usize,
+        ) -> i32 {
+            0
+        }
+
+        let tcp_echo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind FFI TCP echo");
+        let tcp_echo_port = tcp_echo.local_addr().expect("TCP echo addr").port();
+        let tcp_echo_worker = thread::spawn(move || {
+            let (mut stream, _) = tcp_echo.accept().expect("accept FFI TCP echo");
+            let mut buf = [0_u8; 64];
+            let n = stream.read(&mut buf).expect("read FFI TCP echo");
+            stream.write_all(&buf[..n]).expect("write FFI TCP echo");
+        });
+
+        let udp_echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind FFI UDP echo");
+        udp_echo
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set FFI UDP echo timeout");
+        let udp_echo_port = udp_echo.local_addr().expect("UDP echo addr").port();
+        let udp_echo_worker = thread::spawn(move || {
+            let mut buf = [0_u8; 256];
+            let (n, peer) = udp_echo.recv_from(&mut buf).expect("recv FFI UDP echo");
+            udp_echo
+                .send_to(&buf[..n], peer)
+                .expect("send FFI UDP echo");
+        });
+
+        let portal_quic_port = reserve_non_ephemeral_udp_port();
+        let portal_socks_port = reserve_non_ephemeral_tcp_port();
+
+        let cert_json = json_escape_pem(NOWHERE_FFI_CERT_PEM);
+        let key_json = json_escape_pem(NOWHERE_FFI_KEY_PEM);
+        let portal_json = format!(
+            r#"{{
+                "general": {{
+                    "schema": {{ "major": 1, "minor": 0 }},
+                    "lifecycle": {{ "shutdownDrainSecs": 0 }}
+                }},
+                "inbound": [
+                    {{
+                        "tag": "ffi-portal",
+                        "protocol": "nowhere",
+                        "listen": [
+                            {{ "address": "127.0.0.1", "port": {portal_quic_port}, "networks": ["udp"] }}
+                        ],
+                        "settings": {{
+                            "carriers": ["quic"],
+                            "key": "{NOWHERE_FFI_SHARED_KEY}",
+                            "udpRelay": true
+                        }},
+                        "security": {{
+                            "type": "tls",
+                            "settings": {{
+                                "certificates": [{{ "cert": "{cert_json}", "key": "{key_json}" }}]
+                            }}
+                        }}
+                    }},
+                    {{
+                        "tag": "ffi-socks",
+                        "protocol": "socks",
+                        "listen": {{ "address": "127.0.0.1", "port": {portal_socks_port} }},
+                        "settings": {{ "versions": ["5"], "udpRelay": true }}
+                    }}
+                ],
+                "outbound": [
+                    {{
+                        "tag": "ffi-egress-out",
+                        "protocol": "nowhereEgress",
+                        "settings": {{ "inbound": "ffi-portal", "tcpRelay": true, "udpRelay": true }}
+                    }}
+                ],
+                "route": {{ "final": "ffi-egress-out" }}
+            }}"#
+        );
+        let responder_json = format!(
+            r#"{{
+                "general": {{
+                    "schema": {{ "major": 1, "minor": 0 }},
+                    "lifecycle": {{ "shutdownDrainSecs": 0 }}
+                }},
+                "inbound": [
+                    {{
+                        "tag": "ffi-egress-in",
+                        "protocol": "nowhereEgress",
+                        "settings": {{ "outbound": "ffi-nw-up", "reconnectIntervalSecs": 1 }}
+                    }}
+                ],
+                "outbound": [
+                    {{
+                        "tag": "ffi-nw-up",
+                        "protocol": "nowhere",
+                        "server": {{ "address": "127.0.0.1", "port": {portal_quic_port} }},
+                        "settings": {{
+                            "carrier": "quic",
+                            "key": "{NOWHERE_FFI_SHARED_KEY}",
+                            "udpRelay": true
+                        }},
+                        "security": {{
+                            "type": "tls",
+                            "settings": {{ "trust": {{ "pinnedCertSha256Only": ["{NOWHERE_FFI_CERT_PIN}"] }} }}
+                        }}
+                    }},
+                    {{ "tag": "direct", "protocol": "direct" }}
+                ],
+                "route": {{ "final": "direct" }}
+            }}"#
+        );
+
+        let mut portal_handle = 0_u64;
+        // SAFETY: `portal_json` is valid UTF-8 and `&raw mut portal_handle` is aligned, exclusively writable storage.
+        let rc_portal = unsafe {
+            crate::weneed_core_create_json(
+                portal_json.as_ptr(),
+                portal_json.len(),
+                Some(allow_all_policy),
+                std::ptr::null_mut(),
+                &raw mut portal_handle,
+            )
+        };
+        assert_eq!(rc_portal, OK);
+        assert_eq!(crate::weneed_core_start(portal_handle), OK);
+        let portal_status = wait_running_and_publish_observation(portal_handle, 1, 0);
+        assert_eq!(portal_status.socks_port, u32::from(portal_socks_port));
+
+        let mut responder_handle = 0_u64;
+        // SAFETY: `responder_json` is valid UTF-8 and `&raw mut responder_handle` is aligned, exclusively writable storage.
+        let rc_resp = unsafe {
+            crate::weneed_core_create_json(
+                responder_json.as_ptr(),
+                responder_json.len(),
+                Some(allow_all_policy),
+                std::ptr::null_mut(),
+                &raw mut responder_handle,
+            )
+        };
+        assert_eq!(rc_resp, OK);
+        assert_eq!(crate::weneed_core_start(responder_handle), OK);
+        let resp_status = wait_running_and_publish_observation(responder_handle, 1, 0);
+        assert_eq!(resp_status.socks_port, 0);
+
+        // Wait boundedly for the QUIC Egress responder to register with Portal and relay TCP.
+        let reg_deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let mut client =
+                TcpStream::connect((Ipv4Addr::LOCALHOST, portal_socks_port)).expect("connect SOCKS");
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("set TCP read timeout");
+            client.write_all(&[5, 1, 0]).expect("write SOCKS greeting");
+            let mut method = [0_u8; 2];
+            client.read_exact(&mut method).expect("read SOCKS method");
+            assert_eq!(method, [5, 0]);
+            let [p_hi, p_lo] = tcp_echo_port.to_be_bytes();
+            client
+                .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, p_hi, p_lo])
+                .expect("write SOCKS CONNECT");
+            let mut reply = [0_u8; 10];
+            if client.read_exact(&mut reply).is_ok() && reply[1] == 0 {
+                client
+                    .write_all(b"ffi-egress-tcp-ok")
+                    .expect("write Egress TCP payload");
+                let mut echoed = [0_u8; 17];
+                client
+                    .read_exact(&mut echoed)
+                    .expect("read echoed Egress TCP payload");
+                assert_eq!(&echoed, b"ffi-egress-tcp-ok");
+                break;
+            }
+            assert!(
+                Instant::now() < reg_deadline,
+                "timed out waiting for FFI nowhereEgress QUIC registration"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        tcp_echo_worker.join().expect("join FFI TCP echo worker");
+
+        // UDP relay over the registered nowhereEgress QUIC carrier.
+        {
+            let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, portal_socks_port))
+                .expect("connect SOCKS UDP control");
+            control
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("set UDP control timeout");
+            control.write_all(&[5, 1, 0]).expect("write UDP control greeting");
+            let mut method = [0_u8; 2];
+            control.read_exact(&mut method).expect("read UDP control method");
+            assert_eq!(method, [5, 0]);
+            control
+                .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+                .expect("write SOCKS UDP ASSOCIATE");
+            let mut reply = [0_u8; 10];
+            control.read_exact(&mut reply).expect("read UDP ASSOCIATE reply");
+            assert_eq!(reply[1], 0);
+            let relay_port = u16::from_be_bytes([reply[8], reply[9]]);
+
+            let udp_client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind UDP client");
+            udp_client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("set UDP client timeout");
+            let [u_hi, u_lo] = udp_echo_port.to_be_bytes();
+            let mut pkt = vec![0, 0, 0, 1, 127, 0, 0, 1, u_hi, u_lo];
+            pkt.extend_from_slice(b"ffi-egress-udp-ok");
+            udp_client
+                .send_to(&pkt, (Ipv4Addr::LOCALHOST, relay_port))
+                .expect("send SOCKS UDP datagram");
+            let mut resp = [0_u8; 64];
+            let (n, _) = udp_client.recv_from(&mut resp).expect("recv SOCKS UDP reply");
+            assert_eq!(&resp[10..n], b"ffi-egress-udp-ok");
+        }
+        udp_echo_worker.join().expect("join FFI UDP echo worker");
+
+        for handle in [responder_handle, portal_handle] {
             assert_eq!(crate::weneed_core_request_stop(handle), OK);
             let mut receipt = StopReceipt::default();
             // SAFETY: `&raw mut receipt` is aligned, exclusively writable storage for one `StopReceipt`.

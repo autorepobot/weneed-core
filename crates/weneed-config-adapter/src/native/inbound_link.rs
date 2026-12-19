@@ -14,7 +14,7 @@ use crate::{
 use super::dns_inbound::NativeDnsInboundPlan;
 use super::{dns_inbound, hysteria_realm, invalid, sni_router};
 
-const FORBIDDEN_DETOUR_TARGET_MSG: &str = "inbound detour cannot target redirect, tproxy, tun, vlessReverse, nowhere, sniRouter, hysteria2, hysteriaRealm, tuic, or dns";
+const FORBIDDEN_DETOUR_TARGET_MSG: &str = "inbound detour cannot target redirect, tproxy, tun, vlessReverse, nowhere, nowhereEgress, sniRouter, hysteria2, hysteriaRealm, tuic, or dns";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SniTargetClass {
@@ -386,6 +386,12 @@ pub(super) fn resolve_inbounds_sni_and_detours(
         {
             edges.push((t_idx, format!("$.inbound[{idx}].detour")));
         }
+        if let Some(eg) = inb.nowhere_egress()
+            && let Some(dtag) = eg.detour_tag()
+            && let Some(t_idx) = socket_inbounds.iter().position(|h| h.tag() == dtag)
+        {
+            edges.push((t_idx, format!("$.inbound[{idx}].detour")));
+        }
         if let Some(sr) = inb.sni_router() {
             for rule in sr.rules() {
                 if let sni_router::SniRouterTarget::Inbound {
@@ -582,6 +588,9 @@ pub(super) fn resolve_inbounds_sni_and_detours(
                 || other
                     .vless_reverse()
                     .is_some_and(|rev| rev.detour_tag() == Some(tag))
+                || other
+                    .nowhere_egress()
+                    .is_some_and(|eg| eg.detour_tag() == Some(tag))
         }) || tuns
             .iter()
             .any(|t| t.detour().is_some_and(|d| d.inbound_index == idx));

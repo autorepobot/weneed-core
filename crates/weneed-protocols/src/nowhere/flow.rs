@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Per-flow NW3 request setup, policy admission, `SetupResult` signaling,
-//! and TCP/UDP outbound relay handoff.
+//! and TCP/UDP outbound relay handoff shared by Portal and Egress endpoints.
 
 use std::io;
 use std::sync::Arc;
@@ -10,13 +10,16 @@ use std::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use weneed_config_adapter::NativeAccountControl;
+#[cfg(feature = "udp-relay")]
+use weneed_config_adapter::NativeTunUdpNatPlan;
 use weneed_nowhere_wire::wire::{Request, SetupResult};
 use weneed_platform_net::connection_budget::StreamBudget;
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{Destination, Host, Network};
+use weneed_routing_core::{Destination, Host, InboundIdentity, InboundPrincipal, Network};
 use weneed_stream_transport::proxy_protocol::InboundEndpointContext;
 
 use super::address::{nowhere_address_to_destination, read_request, send_setup_result};
+use super::egress::EgressDispatchContext;
 use super::portal::Portal;
 use crate::connection_policy::AdmittedPolicySession;
 use crate::inbound::{DynHandshakeDropGuard, InboundServices};
@@ -37,8 +40,66 @@ pub(super) fn handshake_error(kind: io::ErrorKind) -> AsyncSocksSessionError {
     SocksSessionError::Handshake(SocksHandshakeIoError::Read { kind }).into()
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum FlowOwner<'a> {
+    Portal(&'a Portal),
+    Egress(&'a EgressDispatchContext),
+}
+
+impl<'a> FlowOwner<'a> {
+    pub(super) fn inbound_tag(self) -> &'a str {
+        match self {
+            Self::Portal(portal) => &portal.tag,
+            Self::Egress(ctx) => &ctx.inbound_tag,
+        }
+    }
+
+    pub(super) fn identity(self) -> &'a Arc<InboundIdentity> {
+        match self {
+            Self::Portal(portal) => &portal.identity,
+            Self::Egress(ctx) => &ctx.identity,
+        }
+    }
+
+    pub(super) fn principal(self) -> InboundPrincipal {
+        match self {
+            Self::Portal(portal) => portal.principal(),
+            Self::Egress(_) => InboundPrincipal::default(),
+        }
+    }
+
+    pub(super) fn account_id(self) -> Option<&'a str> {
+        match self {
+            Self::Portal(portal) => Some(portal.plan.account_id()),
+            Self::Egress(_) => None,
+        }
+    }
+
+    pub(super) fn tcp_relay(self) -> bool {
+        match self {
+            Self::Portal(portal) => portal.plan.tcp_relay(),
+            Self::Egress(ctx) => ctx.tcp_relay,
+        }
+    }
+
+    pub(super) fn udp_relay(self) -> bool {
+        match self {
+            Self::Portal(portal) => portal.plan.udp_relay(),
+            Self::Egress(ctx) => ctx.udp_relay,
+        }
+    }
+
+    #[cfg(feature = "udp-relay")]
+    pub(super) fn udp_nat(self) -> NativeTunUdpNatPlan {
+        match self {
+            Self::Portal(portal) => portal.plan.udp_nat(),
+            Self::Egress(ctx) => ctx.udp_nat,
+        }
+    }
+}
+
 pub(super) struct Flow<'a> {
-    pub portal: &'a Portal,
+    pub owner: FlowOwner<'a>,
     pub services: &'a InboundServices,
     pub endpoint: InboundEndpointContext,
     pub streams: &'a StreamBudget,
@@ -88,8 +149,8 @@ impl Flow<'_> {
         };
 
         let relay_allowed = match &request {
-            Request::Tcp(_) => self.portal.plan.tcp_relay(),
-            Request::Udp => self.portal.plan.udp_relay(),
+            Request::Tcp(_) => self.owner.tcp_relay(),
+            Request::Udp => self.owner.udp_relay(),
         };
         if !relay_allowed {
             return self.reject(&mut write, SetupResult::DialFailed).await;
@@ -99,12 +160,11 @@ impl Flow<'_> {
             return self.reject(&mut write, SetupResult::FlowLimit).await;
         };
 
+        let default_ctrl = NativeAccountControl::default();
+        let account_pair = self.owner.account_id().map(|id| (id, &default_ctrl));
         let Ok(policy) = self.services.tcp_dispatcher.admit_socks_policy(
-            Some(&self.portal.tag),
-            Some((
-                self.portal.plan.account_id(),
-                &NativeAccountControl::default(),
-            )),
+            Some(self.owner.inbound_tag()),
+            account_pair,
             self.endpoint.verified_client_ip(),
         ) else {
             return self.reject(&mut write, SetupResult::FlowLimit).await;
@@ -121,11 +181,13 @@ impl Flow<'_> {
             Request::Udp => {
                 #[cfg(all(feature = "quic", feature = "udp-relay"))]
                 if let Some(channel) = quic_channel {
-                    return channel.serve(self, read, write, policy.as_ref()).await;
+                    return channel
+                        .serve(self, read, write, policy.as_ref(), report)
+                        .await;
                 }
                 #[cfg(feature = "udp-relay")]
                 {
-                    super::outlet::serve(self, read, write, policy.as_ref()).await
+                    super::outlet::serve(self, read, write, policy.as_ref(), report).await
                 }
                 #[cfg(not(feature = "udp-relay"))]
                 {
@@ -171,9 +233,9 @@ impl Flow<'_> {
         let outbound_tag =
             selected.and_then(|i| self.services.outbound_tags.get(i).map(Box::as_ref));
         self.services.stats.record_bytes(
-            Some(&self.portal.tag),
+            Some(self.owner.inbound_tag()),
             outbound_tag,
-            Some(self.portal.plan.account_id()),
+            self.owner.account_id(),
             up,
             down,
         );
@@ -196,8 +258,8 @@ impl Flow<'_> {
             host,
             target.port(),
             Vec::new(),
-            Some(Arc::clone(&self.portal.identity)),
-            self.portal.principal(),
+            Some(Arc::clone(self.owner.identity())),
+            self.owner.principal(),
         )
         .with_endpoint_context(self.endpoint.clone());
         let source = self.endpoint.verified_client();
@@ -235,7 +297,7 @@ impl Flow<'_> {
         };
         let selected = ready.selected_outbound_index();
         let timeouts = dispatcher
-            .effective_stream_timeouts(Some(&self.portal.tag), None, selected)
+            .effective_stream_timeouts(Some(self.owner.inbound_tag()), None, selected)
             .map(|t| t.with_live_counters(dispatcher.live_conn_counters(session_id)));
         let ready = ready.with_policy_guard(policy, timeouts);
         self.ready(writer).await?;

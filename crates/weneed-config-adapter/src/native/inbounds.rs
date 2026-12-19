@@ -31,9 +31,10 @@ use super::proxy_inbound::{parse_http, parse_mixed, parse_socks};
 use super::tun::{NativeTunPlan, NativeTunUdpNatPlan, TunHostPlatform};
 use super::{
     NativeQuicGeneralPlan, access_control, anytls, certificates, connection_policy, direct_inbound,
-    dns_inbound, empty_object, hysteria2, hysteria_realm, invalid, missing, nowhere, optional_name,
-    optional_string, required_string, rules, security, shadowsocks, sni_router, take_object,
-    transparent_inbound, trojan, tuic, tun, unique_tag, vless, vless_reverse, vmess,
+    dns_inbound, empty_object, hysteria2, hysteria_realm, invalid, missing, nowhere,
+    nowhere_egress, optional_name, optional_string, required_string, rules, security, shadowsocks,
+    sni_router, take_object, transparent_inbound, trojan, tuic, tun, unique_tag, vless,
+    vless_reverse, vmess,
 };
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -342,6 +343,30 @@ pub(super) fn parse_inbounds(
                 InboundHandlerPlan::native_listenerless(
                     tag,
                     InboundProtocolPlan::VlessReverse(rev),
+                    None,
+                )
+                .with_name(name)
+                .with_policy(inbound_policy),
+            );
+            continue;
+        }
+        if kind == "nowhereEgress" {
+            if listen.is_some() {
+                return Err(invalid(
+                    &listen_path,
+                    "nowhereEgress inbound does not accept listen",
+                ));
+            }
+            let inbound_policy = policy_refs.link_optional(&mut inbound)?;
+            let eg = nowhere_egress::parse_inbound(
+                &mut inbound,
+                default_inbound_udp_nat.map(|(plan, _)| plan),
+            )?;
+            inbound.finish()?;
+            socket_inbounds.push(
+                InboundHandlerPlan::native_listenerless(
+                    tag,
+                    InboundProtocolPlan::NowhereEgress(eg),
                     None,
                 )
                 .with_name(name)
@@ -781,7 +806,7 @@ pub(super) fn parse_inbounds(
             _ => {
                 return Err(invalid(
                     inbound.field_path("protocol"),
-                    "supported inbound protocols are http, socks, mixed, vless, vmess, anytls, hysteria2, tuic, nowhere, hysteriaRealm, trojan, shadowsocks, vlessReverse, direct, sniRouter, redirect, tproxy, dns and tun",
+                    "supported inbound protocols are http, socks, mixed, vless, vmess, anytls, hysteria2, tuic, nowhere, nowhereEgress, hysteriaRealm, trojan, shadowsocks, vlessReverse, direct, sniRouter, redirect, tproxy, dns and tun",
                 ));
             }
         };

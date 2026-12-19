@@ -19,6 +19,23 @@ use super::{
     classify_outbound_error, classify_resolve_error, classify_route_error,
 };
 
+#[cfg(feature = "udp-relay")]
+pub(crate) struct UnaddressedUdpRoutePlan {
+    pub(crate) outbound_index: usize,
+    pub(crate) options: weneed_routing_core::RouteOptions,
+    pub(crate) group_cancel: Option<crate::GroupCancellation>,
+    pub(crate) audit_tags: Box<[Box<str>]>,
+    pub(crate) matched_asn: Option<Box<str>>,
+}
+
+#[cfg(feature = "udp-relay")]
+struct UnaddressedRuleWalk {
+    initial_index: usize,
+    options: weneed_routing_core::RouteOptions,
+    audit_tags: Vec<Box<str>>,
+    matched_asn: Option<Box<str>>,
+}
+
 impl<R, S> TcpDispatcher<R, S>
 where
     R: Resolver,
@@ -397,6 +414,275 @@ where
             .iter()
             .position(|outbound| outbound.tag.as_ref() == tag)
             .ok_or(TcpDispatchError::UnknownOutbound)
+    }
+
+    #[cfg(feature = "udp-relay")]
+    pub(crate) fn resolve_fake_ip_udp_dest(
+        &self,
+        target: &Destination,
+    ) -> Result<Destination, TcpDispatchError> {
+        let Host::Ip(ip) = target.host() else {
+            return Ok(target.clone());
+        };
+        match self.fake_ip.lookup(*ip, Instant::now()) {
+            crate::config_driven_dns::fake_ip::FakeIpReverseLookup::Mapped(domain) => Ok(
+                Destination::new(target.network(), Host::Domain(domain), target.port()),
+            ),
+            crate::config_driven_dns::fake_ip::FakeIpReverseLookup::UnmappedInFakeRange => {
+                Err(TcpDispatchError::RouteRejected)
+            }
+            crate::config_driven_dns::fake_ip::FakeIpReverseLookup::NotFakeIp => Ok(target.clone()),
+        }
+    }
+
+    #[cfg(feature = "udp-relay")]
+    pub(crate) fn emit_unaddressed_udp_route_telemetry(
+        &self,
+        inbound: &InboundIdentity,
+        source: Option<SocketAddr>,
+        outbound_index: usize,
+        effective_target: &Destination,
+        audit_tags: &[Box<str>],
+        matched_asn: Option<&str>,
+    ) {
+        let outbound_tag = self
+            .outbounds
+            .get(outbound_index)
+            .map_or("", |o| o.tag.as_ref());
+        if let Some(log) = &self.log_runtime
+            && log.access_enabled()
+        {
+            log.emit_access(&crate::AccessLogRecord {
+                inbound_tag: inbound.tag(),
+                outbound_tag,
+                network: Network::Udp,
+                source,
+                target: effective_target,
+                action: "route",
+                audit_tags,
+                matched_asn,
+                result: "accepted",
+            });
+        }
+        let ingress = IngressContext {
+            source,
+            inbound: Some(inbound),
+            route_network: Some(weneed_routing_core::RouteNetwork::Udp),
+            ..Default::default()
+        };
+        self.emit_audit_event(outbound_tag, effective_target, &ingress, audit_tags);
+    }
+
+    #[cfg(feature = "udp-relay")]
+    pub(crate) fn try_plan_unaddressed_udp(
+        &self,
+        req: &weneed_protocols::udp_hooks::UnaddressedMultiTargetUdpRequest<'_>,
+        leaf_supports: impl Fn(usize) -> bool,
+    ) -> Result<Option<UnaddressedUdpRoutePlan>, TcpDispatchError> {
+        let mut ingress = IngressContext {
+            source: req.source,
+            local_addr: req
+                .local_addr
+                .or_else(weneed_protocols::udp_hooks::current_udp_inbound_local_addr),
+            inbound: Some(req.inbound.as_ref()),
+            user: req
+                .principal
+                .user
+                .as_ref()
+                .map(weneed_routing_core::OwnedInboundUser::as_borrowed),
+            route_id: req.principal.route_id,
+            inbound_target_unknown: true,
+            source_rewritten: req.source_rewritten,
+            route_network: Some(weneed_routing_core::RouteNetwork::Udp),
+            ..Default::default()
+        };
+        let resolved_owner = self.process_lookup.lookup_ingress(Network::Udp, &ingress);
+        crate::process_info::enrich_ingress(&mut ingress, resolved_owner.as_ref());
+
+        let Some(router) = &self.router else {
+            if !self.can_preopen_unaddressed_udp(0, &ingress, &leaf_supports) {
+                return Ok(None);
+            }
+            return self.finalize_unaddressed_udp_index(
+                UnaddressedRuleWalk {
+                    initial_index: 0,
+                    options: weneed_routing_core::RouteOptions::default(),
+                    audit_tags: Vec::new(),
+                    matched_asn: None,
+                },
+                &ingress,
+            );
+        };
+        let Some(rules) = router.native_rules() else {
+            return Ok(None);
+        };
+        let shared_env = weneed_routing_core::NativeRouteRule::find_shared_route_env(rules);
+        if let Some(env) = shared_env {
+            crate::process_info::ensure_shared_route_env_wired(env, self.ntp_clock.as_ref());
+        }
+        let host_env_owned = shared_env
+            .and_then(|env| ingress.host_env.is_none().then(|| env.host_network_snapshot()).flatten());
+        let neighbor_owned = shared_env.and_then(|env| {
+            (!ingress.source_rewritten
+                && env.is_neighbor_collection_active()
+                && (ingress.source_mac.is_none() || ingress.source_hostname.is_none()))
+            .then(|| ingress.source.map(|src| env.neighbor_resolver().lookup_ip(src.ip())))
+            .flatten()
+        });
+        let step_ingress = build_precheck_step_ingress(
+            &ingress,
+            shared_env,
+            host_env_owned.as_ref(),
+            neighbor_owned.as_ref(),
+        );
+        let Some(walk) =
+            self.walk_unaddressed_udp_rules(rules, router.final_outbound(), &step_ingress)?
+        else {
+            return Ok(None);
+        };
+        if walk.options.udp_connect == Some(true)
+            || !self.can_preopen_unaddressed_udp(walk.initial_index, &step_ingress, &leaf_supports)
+        {
+            return Ok(None);
+        }
+        self.finalize_unaddressed_udp_index(walk, &step_ingress)
+    }
+
+    #[cfg(feature = "udp-relay")]
+    fn can_preopen_unaddressed_udp(
+        &self,
+        initial_index: usize,
+        ingress: &IngressContext<'_>,
+        leaf_supports: &impl Fn(usize) -> bool,
+    ) -> bool {
+        let Some(outbound) = self.outbounds.get(initial_index) else {
+            return false;
+        };
+        if matches!(outbound.kind, PreparedTcpOutboundKind::Group) {
+            self.groups.as_ref().is_some_and(|groups| {
+                groups.group_supports_unaddressed_udp_preopen(initial_index, ingress, leaf_supports)
+            })
+        } else {
+            leaf_supports(initial_index)
+        }
+    }
+
+    #[cfg(feature = "udp-relay")]
+    fn walk_unaddressed_udp_rules(
+        &self,
+        rules: &[weneed_routing_core::NativeRouteRule],
+        final_outbound: Option<&str>,
+        step_ingress: &IngressContext<'_>,
+    ) -> Result<Option<UnaddressedRuleWalk>, TcpDispatchError> {
+        use weneed_routing_core::{NativeRouteAction, RouteRuleExt, Truth};
+
+        let target_view =
+            weneed_routing_core::MatchTarget::unaddressed_flow(Network::Udp).with_ingress(*step_ingress);
+        let mut stack = vec![(rules, 0usize)];
+        let mut options = weneed_routing_core::RouteOptions::default();
+        let mut audit_tags: Vec<Box<str>> = Vec::new();
+        let mut matched_asn: Option<Box<str>> = None;
+        let mut selected_tag: Option<&str> = None;
+
+        while let Some((slice, idx)) = stack.last_mut() {
+            let Some(rule) = slice.get(*idx) else {
+                stack.pop();
+                continue;
+            };
+            *idx += 1;
+            if matches!(
+                rule.ext,
+                RouteRuleExt::EnvCarrier(_) | RouteRuleExt::BypassOnly
+            ) {
+                continue;
+            }
+            let truth = rule
+                .when
+                .as_ref()
+                .map_or(Truth::True, |when| when.evaluate(&target_view));
+            match truth {
+                Truth::False => continue,
+                Truth::Unknown => return Ok(None),
+                Truth::True => {}
+            }
+            if matched_asn.is_none()
+                && let Some(asn) = target_view.matched_asn()
+            {
+                matched_asn = Some(asn.into());
+            }
+            if let Some(tag) = &rule.audit_tag
+                && !audit_tags.iter().any(|existing| existing == tag)
+            {
+                audit_tags.push(tag.clone());
+            }
+            if matches!(rule.ext, RouteRuleExt::Sniff(_)) {
+                return Ok(None);
+            }
+            match &rule.action {
+                NativeRouteAction::SetOptions(update) => {
+                    options.apply(update);
+                }
+                NativeRouteAction::SubRule { rules: sub, .. } => {
+                    stack.push((sub, 0));
+                }
+                NativeRouteAction::Outbound {
+                    tag,
+                    options: rule_opts,
+                } => {
+                    options.apply(rule_opts);
+                    selected_tag = Some(tag.as_str());
+                    break;
+                }
+                NativeRouteAction::Reject
+                | NativeRouteAction::HijackDns
+                | NativeRouteAction::Resolve { .. } => return Ok(None),
+            }
+        }
+
+        let initial_index = match selected_tag.or(final_outbound) {
+            None => 0,
+            Some(tag) => self.find_outbound_index(tag)?,
+        };
+        Ok(Some(UnaddressedRuleWalk {
+            initial_index,
+            options,
+            audit_tags,
+            matched_asn,
+        }))
+    }
+
+    #[cfg(feature = "udp-relay")]
+    fn finalize_unaddressed_udp_index(
+        &self,
+        walk: UnaddressedRuleWalk,
+        ingress: &IngressContext<'_>,
+    ) -> Result<Option<UnaddressedUdpRoutePlan>, TcpDispatchError> {
+        let UnaddressedRuleWalk {
+            initial_index,
+            options,
+            audit_tags,
+            matched_asn,
+        } = walk;
+        let (outbound_index, group_cancel) = if matches!(
+            self.outbounds.get(initial_index).map(|o| &o.kind),
+            Some(PreparedTcpOutboundKind::Group)
+        ) {
+            let groups = self.groups.as_ref().ok_or(TcpDispatchError::UnknownOutbound)?;
+            let Some(resolved) = groups.resolve_unaddressed_udp_outbound(initial_index, ingress)?
+            else {
+                return Ok(None);
+            };
+            resolved
+        } else {
+            (initial_index, None)
+        };
+        Ok(Some(UnaddressedUdpRoutePlan {
+            outbound_index,
+            options,
+            group_cancel,
+            audit_tags: audit_tags.into_boxed_slice(),
+            matched_asn,
+        }))
     }
 
     pub(crate) fn precheck_static_route_index(

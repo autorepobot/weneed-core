@@ -422,7 +422,9 @@ where
                     let storage = SessionFutureStorage::new(lease.observer.as_ref(), std::mem::size_of_val(session.as_ref().get_ref()));
                     let report = await_session_owner(session, &cancellation, &parent_session, None).await;
                     drop(storage);
-                    lease.observer.record_session(id, admitted_at, peer_addr, report);
+                    if !report.is_detached_carrier() {
+                        lease.observer.record_session(id, admitted_at, peer_addr, report);
+                    }
                 })?;
                 observer.frontend_population(frontend.len());
             }
@@ -618,7 +620,7 @@ where
                 let auth = if inbound_index == 0 { auth.clone() } else { None };
                 let parent_session = stop.clone();
                 frontend.spawn_observed(async move {
-                    let _outer_permit = outer_permit;
+                    let mut outer_permit = Some(outer_permit);
                     #[cfg(any(test, feature = "test-support"))]
                     lease.observer.before_session(id);
                     let Some((inbound_handler, _)) = services.table.target(inbound_index) else {
@@ -680,6 +682,7 @@ where
                             cancellation: &cancellation,
                             observer: &lease,
                             streams: &streams,
+                            outer_permit: outer_permit.take(),
                         }
                         .serve_listener(inbound_index, &services, auth.as_ref())
                         .await
@@ -691,7 +694,9 @@ where
                     );
                     let report = await_session_owner(session, &cancellation, &parent_session, inbound_stop.as_ref()).await;
                     drop(storage);
-                    lease.observer.record_session(id, admitted_at, peer_addr, report);
+                    if !report.is_detached_carrier() {
+                        lease.observer.record_session(id, admitted_at, peer_addr, report);
+                    }
                 }, joined)?;
                 observer.frontend_population(frontend.len());
             }

@@ -66,7 +66,14 @@ struct QuicMorphPlan {
     keys: MorphKeys,
 }
 
+pub(super) struct PeerRoleParams {
+    pub role: AuthRole,
+    pub max_incoming_bidi_streams: u32,
+    pub stop: CancellationToken,
+}
+
 pub(super) struct Peer {
+    role: AuthRole,
     platform: PlatformNetwork,
     server: PhysicalServer,
     legacy_source: Option<IpAddr>,
@@ -144,14 +151,19 @@ fn classify_race_error(err: &Failure) -> QuicAttemptFailureClass {
 }
 
 impl Peer {
-    pub(super) fn prepare(
+    pub(super) fn prepare_with_role(
         outbound: &OutboundHandlerPlan,
         plan: &NativeNowhereOutboundPlan,
         ctx: &RawEndpointPrepareContext<'_>,
         auth_keys: AuthKeys,
         morph_keys: MorphKeys,
-        stop: CancellationToken,
+        params: PeerRoleParams,
     ) -> Result<Arc<Self>, PrepareError> {
+        let PeerRoleParams {
+            role,
+            max_incoming_bidi_streams,
+            stop,
+        } = params;
         let legacy_source = match outbound.send_through() {
             None => None,
             Some(s) if s.prefix().is_some() => {
@@ -182,11 +194,15 @@ impl Peer {
         // Nowhere strictly disables 0-RTT while preserving configured 1-RTT sessionTickets.
         base_tls_cfg.enable_early_data = false;
 
-        let (transport_cfg, cost) =
-            transport::build_client_transport_config(plan, ctx.quic_general, ctx.quic_limits)
-                .ok_or(PrepareError::Configuration(
-                    "invalid Nowhere QUIC transport configuration",
-                ))?;
+        let (transport_cfg, cost) = transport::build_client_transport_config(
+            plan,
+            ctx.quic_general,
+            ctx.quic_limits,
+            max_incoming_bidi_streams,
+        )
+        .ok_or(PrepareError::Configuration(
+            "invalid Nowhere QUIC transport configuration",
+        ))?;
 
         let morph_plan = plan.morph();
         let mut endpoint_cfg = quinn::EndpointConfig::default();
@@ -231,6 +247,7 @@ impl Peer {
         };
 
         Ok(Arc::new(Self {
+            role,
             platform: ctx.platform.clone(),
             server,
             legacy_source,
@@ -265,6 +282,11 @@ impl Peer {
     #[must_use]
     pub(super) const fn max_open_streams(&self) -> u32 {
         self.max_open_streams
+    }
+
+    #[must_use]
+    pub(super) const fn handshake_timeout(&self) -> Duration {
+        self.handshake_timeout
     }
 
     fn source_for(&self, remote: SocketAddr) -> Option<IpAddr> {
@@ -470,7 +492,7 @@ impl Peer {
             let tls_guard = self.tls_template.capture(peer_certs.as_deref());
             let frame =
                 self.auth_keys
-                    .compute_frame(AuthRole::Vector, AuthTransport::Quic, &exporter);
+                    .compute_frame(self.role, AuthTransport::Quic, &exporter);
             let (mut writer, mut reader) = conn.open_bi().await.map_err(|_| rejected())?;
             if u64::from(writer.id()) != 0 {
                 return Err(rejected());
@@ -480,6 +502,18 @@ impl Peer {
                 .await
                 .map_err(|_| rejected())?;
             writer.finish().map_err(|_| rejected())?;
+            if self.role == AuthRole::Egress {
+                let mut reg_byte = [0u8; 1];
+                reader
+                    .read_exact(&mut reg_byte)
+                    .await
+                    .map_err(|_| rejected())?;
+                if weneed_nowhere_wire::wire::RegistrationResult::decode(reg_byte[0])
+                    != Ok(weneed_nowhere_wire::wire::RegistrationResult::Accepted)
+                {
+                    return Err(rejected());
+                }
+            }
             let mut extra = [0u8; 1];
             if AsyncReadExt::read(&mut reader, &mut extra)
                 .await

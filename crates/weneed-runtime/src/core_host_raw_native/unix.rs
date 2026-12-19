@@ -254,6 +254,7 @@ impl BoundUnixSlotListener {
 impl UnixRequest {
     async fn serve(
         self,
+        outer_permit: weneed_platform_net::connection_budget::InboundSessionPermit,
         services: Arc<InboundServices>,
         auth: Option<SocksAsyncAuthHandle>,
         policy: crate::SocksListenerPolicy,
@@ -268,6 +269,7 @@ impl UnixRequest {
             admitted_at,
             accept_proxy,
         } = self;
+        let mut outer_permit = Some(outer_permit);
         let cancellation = registration.cancellation();
         let session = async {
             if accept_proxy {
@@ -301,6 +303,7 @@ impl UnixRequest {
                 cancellation,
                 observer: &registration,
                 streams: &services.resource_budgets.streams,
+                outer_permit: outer_permit.take(),
             }
             .serve_listener(slot, &services, auth.as_ref())
             .await;
@@ -374,12 +377,14 @@ async fn run_unified_unix_listener(
                     continue;
                 };
                 let session = request.serve(
-                    Arc::clone(&services), auth.clone(), listener_policy, session_stop.clone(), slot_stop.clone(),
+                    permit,
+                    Arc::clone(&services),
+                    auth.clone(),
+                    listener_policy,
+                    session_stop.clone(),
+                    slot_stop.clone(),
                 );
-                sessions.spawn(async move {
-                    let _permit = permit;
-                    session.await;
-                });
+                sessions.spawn(session);
             }
         }
     };

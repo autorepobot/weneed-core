@@ -48,6 +48,7 @@ impl InboundHandlerPlan {
             Plan::Tproxy(p) => (Id::Tproxy, relay(p.owns_tcp(), p.owns_udp())),
             Plan::Redirect(_) => (Id::Redirect, relay(true, false)),
             Plan::VlessReverse(_) => (Id::VlessReverse, relay(true, true)),
+            Plan::NowhereEgress(_) => (Id::NowhereEgress, relay(true, true)),
             Plan::SniRouter(_) => {
                 return InboundDescriptor {
                     protocol: None,
@@ -142,17 +143,26 @@ impl RelayCapabilities {
 
 /// Non-secret identity and configured relay networks for an outbound.
 /// Group selection, availability and runtime health remain independent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OutboundDescriptor {
     pub name: &'static str,
     pub capabilities: RelayCapabilities,
+    pub forbids_detour: bool,
 }
 
 impl OutboundProtocolPlan {
+    /// Returns `true` when this outbound protocol represents a reverse Portal pool
+    /// (`vlessReverse` or `nowhereEgress`) that cannot serve `OpenPurpose::Detour` dials.
+    #[must_use]
+    pub const fn forbids_detour(&self) -> bool {
+        matches!(self, Self::VlessReverse(_) | Self::NowhereEgress(_))
+    }
+
     /// Project the canonical name and effective networks from the same validated variant.
     #[must_use]
     pub fn descriptor(&self) -> OutboundDescriptor {
         let transport = RelayCapabilities::transport;
+        let forbids_detour = self.forbids_detour();
         let (name, capabilities) = match self {
             Self::Freedom(_) => (
                 "direct",
@@ -173,6 +183,7 @@ impl OutboundProtocolPlan {
             Self::Hysteria2(p) => ("hysteria2", transport(p.tcp_relay(), p.udp_relay())),
             Self::Tuic(p) => ("tuic", transport(p.tcp_relay(), p.udp_relay())),
             Self::Nowhere(p) => ("nowhere", transport(p.tcp_relay(), p.udp_relay())),
+            Self::NowhereEgress(p) => ("nowhereEgress", transport(p.tcp_relay(), p.udp_relay())),
             Self::Socks(p) => ("socks", transport(p.tcp_relay(), p.udp_relay())),
             Self::Wireguard(p) => (
                 "wireguard",
@@ -184,7 +195,11 @@ impl OutboundProtocolPlan {
             ),
             Self::Group(group) => ("group", group.relay_capabilities()),
         };
-        OutboundDescriptor { name, capabilities }
+        OutboundDescriptor {
+            name,
+            capabilities,
+            forbids_detour,
+        }
     }
 
     #[must_use]

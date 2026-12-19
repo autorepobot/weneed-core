@@ -8,8 +8,8 @@ mod association;
 use association::{AddressedInput, FixedInput, ReplyPath};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -18,7 +18,9 @@ use weneed_config_adapter::{NativeTunUdpNatPolicy, UdpAssociationMode};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, Host, InboundIdentity, InboundPrincipal, Network};
 
-use super::{AdaptiveUdpReply, LogicalDestKey, LogicalHostKey, PoolCounters};
+use super::{
+    AdaptiveUdpReply, LogicalDestKey, LogicalHostKey, PoolCounters, PreopenedProxySeed,
+};
 use crate::ResolverScope;
 use crate::udp_hooks::{
     ServerProxyUdpAssociation, UdpDispatchError, UdpDispatcher, UdpRouteBucket,
@@ -69,8 +71,10 @@ struct ProxyAssocDatagram {
     payload: Vec<u8>,
 }
 
+/// Reverse source-address translation table for multi-target upstream proxy UDP associations
+/// under route `overrideAddress` / `overridePort` rewrites and `udpNat.filtering` policy.
 #[derive(Default)]
-struct ProxyReplyReverseTable {
+pub struct ProxyReplyReverseTable {
     domain_reverse: HashMap<(Box<str>, u16), (Destination, bool)>,
     domain_orig_host: HashMap<Box<str>, Host>,
     port_domains: HashMap<u16, HashMap<Box<str>, (Destination, bool)>>,
@@ -80,7 +84,8 @@ struct ProxyReplyReverseTable {
 }
 
 impl ProxyReplyReverseTable {
-    fn record_outbound(
+    /// Records an outbound datagram sent to `effective_dest` on behalf of client `original_dest`.
+    pub fn record_outbound(
         &mut self,
         original_dest: &Destination,
         effective_dest: &Destination,
@@ -114,7 +119,10 @@ impl ProxyReplyReverseTable {
         }
     }
 
-    fn resolve_reply(
+    /// Resolves a downstream reply arriving from `reply_dest` back to the client-visible logical
+    /// [`Destination`] and a boolean indicating whether a direct logical reverse mapping matched.
+    #[must_use]
+    pub fn resolve_reply(
         &self,
         reply_dest: &Destination,
         filtering: NativeTunUdpNatPolicy,
@@ -263,6 +271,7 @@ pub(super) struct ProxyBucket {
     bucket_last_active_ns: Arc<AtomicU64>,
     effective_idle_ns: AtomicU64,
     rate_limiter: Option<Arc<crate::connection_policy::PolicyRateLimiter>>,
+    preopened_seed: Option<Arc<Mutex<Option<PreopenedProxySeed>>>>,
     created_at: Instant,
     cancel: CancellationToken,
     inner: tokio::sync::Mutex<ProxyBucketInner>,
@@ -292,6 +301,7 @@ impl ProxyBucket {
         last_active_ns: Arc<AtomicU64>,
         effective_idle: Option<Duration>,
         rate_limiter: Option<Arc<crate::connection_policy::PolicyRateLimiter>>,
+        preopened_seed: Option<Arc<Mutex<Option<PreopenedProxySeed>>>>,
         created_at: Instant,
         parent_cancel: &CancellationToken,
     ) -> Self {
@@ -313,6 +323,7 @@ impl ProxyBucket {
             bucket_last_active_ns: Arc::new(AtomicU64::new(now_ns)),
             effective_idle_ns: AtomicU64::new(idle_ns),
             rate_limiter,
+            preopened_seed,
             created_at,
             cancel,
             inner: tokio::sync::Mutex::new(ProxyBucketInner {
@@ -460,10 +471,34 @@ impl ProxyBucket {
         let allow_multi = !matches!(assoc_key, ProxyAssocKey::PerTarget(_));
         let domain_only = matches!(assoc_key, ProxyAssocKey::PerDomainPort { .. });
         let force_per_target = Arc::clone(&self.force_per_target);
+        let claimed_seed = self.preopened_seed.as_ref().and_then(|seed_slot| {
+            let mut guard = seed_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .as_ref()
+                .is_some_and(|(seed_idx, ..)| *seed_idx == path.outbound_index)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        });
         let guard = ProxyTaskGuard::new(Arc::clone(&self.counters));
 
         inner.tasks.spawn(async move {
             let _task_guard = guard;
+            if let Some((_, reader, writer, stream)) = claimed_seed {
+                let _stream = stream;
+                let input = AddressedInput {
+                    first,
+                    packets,
+                    filtering,
+                    domain_only,
+                };
+                path.addressed(&cancel, input, reader, writer).await;
+                return (assoc_key, task_gen);
+            }
             let Some(deadline) = Instant::now().checked_add(est_timeout) else {
                 return (assoc_key, task_gen);
             };

@@ -60,9 +60,7 @@ impl RawNativeEndpoint {
             cancel,
             purpose,
         } = request;
-        if matches!(self.transport, EndpointTransport::VlessReverse(_))
-            && matches!(purpose, OpenPurpose::Detour { .. })
-        {
+        if self.descriptor.forbids_detour && matches!(purpose, OpenPurpose::Detour { .. }) {
             return Err(StreamOpenError::UnsupportedPurpose);
         }
         if !self.descriptor.capabilities.tcp {

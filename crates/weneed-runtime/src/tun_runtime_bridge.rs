@@ -886,7 +886,7 @@ impl PreparedTunCore {
     ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<TunCore>> + Send>> {
         // Capture the transaction on the caller thread before crossing either
         // the Tokio task boundary or the co-hosted blocking startup pool.
-        let reverse_handoff = crate::vless_reverse::current_reverse_handoff();
+        let reverse_handoff = weneed_protocols::reverse::current_reverse_handoff();
         Box::pin(async move {
             validate_prepared_tun_devices(
                 &mut devices,
@@ -1414,7 +1414,7 @@ pub(crate) struct RuntimeTunHostMeta {
     pub(crate) groups: Option<Arc<crate::OutboundGroupRegistry>>,
     pub(crate) live_reload: Arc<crate::live_reload::LiveReloadRegistry>,
     pub(crate) fake_ip: Option<Arc<crate::config_driven_dns::fake_ip::FakeIpRegistry>>,
-    pub(crate) reverse_handoff: Option<crate::vless_reverse::ReverseReloadHandoffHandle>,
+    pub(crate) reverse_handoff: Option<weneed_protocols::reverse::ReverseReloadHandoffHandle>,
     #[cfg(target_os = "linux")]
     pub(crate) netns_handoff: Option<crate::netns_runtime::LinuxNetnsHandoffHandle>,
     pub(crate) stats: Arc<crate::StatsCollector>,

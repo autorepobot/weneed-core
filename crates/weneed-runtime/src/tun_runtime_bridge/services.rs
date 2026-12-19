@@ -79,7 +79,7 @@ impl RuntimeTunOwnerServices {
         parent: CancellationToken,
         wireguard: Option<crate::wireguard::WireguardStartServices>,
         cohosted: Option<PreparedNativeRawCore>,
-        reverse_handoff: Option<crate::vless_reverse::ActiveReversePools>,
+        reverse_handoff: Option<weneed_protocols::reverse::ActiveReversePools>,
         local_time: Option<crate::local_timezone::PreparedLocalTime>,
     ) -> io::Result<Box<[SocketAddr]>> {
         if let Some(services) = wireguard {

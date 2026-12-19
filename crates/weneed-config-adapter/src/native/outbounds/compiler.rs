@@ -181,7 +181,7 @@ impl NodeDial {
                 None,
             )),
             "nowhere" => {
-                let (plan, stream) = nowhere::parse_outbound(input, &mut security)?;
+                let (plan, stream) = nowhere::parse_outbound(input, reverse_bound, &mut security)?;
                 Ok((Protocol::Nowhere(plan), Some(stream)))
             }
             _ => self.stream_proxy(input, kind, reverse_bound, defaults, ctx),
@@ -281,7 +281,7 @@ impl NodeDial {
             _ => {
                 return Err(invalid(
                     input.field_path("protocol"),
-                    "supported outbound protocols are direct, vless, vmess, vlessReverse, http, socks, anytls, hysteria2, tuic, nowhere, trojan, and shadowsocks",
+                    "supported outbound protocols are direct, vless, vmess, vlessReverse, http, socks, anytls, hysteria2, tuic, nowhere, nowhereEgress, trojan, and shadowsocks",
                 ));
             }
         };

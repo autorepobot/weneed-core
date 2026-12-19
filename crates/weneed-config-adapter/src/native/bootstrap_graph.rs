@@ -370,7 +370,9 @@ impl GraphContext<'_> {
             return;
         };
         match ob.protocol() {
-            OutboundProtocolPlan::Blackhole | OutboundProtocolPlan::VlessReverse(_) => return,
+            OutboundProtocolPlan::Blackhole
+            | OutboundProtocolPlan::VlessReverse(_)
+            | OutboundProtocolPlan::NowhereEgress(_) => return,
             OutboundProtocolPlan::Group(group) => {
                 for &m in group.member_indices() {
                     self.push_edge(

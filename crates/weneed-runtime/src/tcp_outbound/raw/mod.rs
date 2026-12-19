@@ -69,6 +69,8 @@ pub(crate) struct RawDispatchBundle {
     pub(crate) selector: Arc<dyn AddressSelector>,
     pub(crate) outbound_tags: Arc<[Box<str>]>,
     pub(crate) portal_registry: Arc<crate::vless_reverse::PortalRegistry>,
+    #[cfg(feature = "transport-nowhere")]
+    pub(crate) nowhere_egress_registry: Arc<weneed_protocols::nowhere::PortalEgressRegistry>,
     #[cfg(feature = "tun-tcp")]
     pub(crate) active_tun_subnets: ActiveTunSubnets,
     pub(crate) wireguard_endpoints:
@@ -143,6 +145,8 @@ impl RawDispatchBundle {
             selector: Arc::clone(&self.selector),
             outbound_tags: Arc::clone(&self.outbound_tags),
             portal_registry: Arc::clone(&self.portal_registry),
+            #[cfg(feature = "transport-nowhere")]
+            nowhere_egress_registry: Arc::clone(&self.nowhere_egress_registry),
             #[cfg(feature = "tun-tcp")]
             active_tun_subnets: self.active_tun_subnets.clone(),
             wireguard_endpoints: self.wireguard_endpoints.clone(),

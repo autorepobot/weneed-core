@@ -337,7 +337,7 @@ impl CoreControl {
 
     pub(crate) fn reverse_handoff_handle(
         &self,
-    ) -> Option<crate::vless_reverse::ReverseReloadHandoffHandle> {
+    ) -> Option<weneed_protocols::reverse::ReverseReloadHandoffHandle> {
         self.shared.reverse_handoff()
     }
 

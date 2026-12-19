@@ -66,7 +66,14 @@ pub(crate) async fn serve_shadowsocks_direct_listener(
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     let PendingStream {
         stream: InboundStream {
-            socket, endpoint, admitted_at, policy: session_policy, cancellation, observer, streams,
+            socket,
+            endpoint,
+            admitted_at,
+            policy: session_policy,
+            cancellation,
+            observer,
+            streams,
+            outer_permit: _outer_permit,
         },
         prefix: prebuf,
         guard: handshake_guard,

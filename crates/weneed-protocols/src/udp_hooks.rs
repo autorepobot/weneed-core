@@ -11,11 +11,13 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use weneed_config_adapter::{NativeTunUdpNatPolicy, UdpAssociationMode};
+use weneed_config_adapter::{NativeTunUdpNatPlan, NativeTunUdpNatPolicy, UdpAssociationMode};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, EgressFilter, Host, InboundPrincipal, NetworkSelectionPlan};
 
-use weneed_platform_net::connection_budget::{ConnectionPermit, StreamPermit};
+use weneed_platform_net::connection_budget::{
+    ConnectionPermit, InboundUdpSessionPermit, StreamPermit,
+};
 use crate::native_socks_transport::NativeFuture;
 use crate::policy_types::DirectSocketTarget;
 use crate::{NetworkAuthority, PathLease, PlatformNetworkError, ResolverScope, TcpDispatchError};
@@ -335,6 +337,82 @@ pub enum ServerProxyUdpAssociation {
         writer: Box<dyn ProtocolMultiTargetUdpWriter>,
         stream: Option<StreamPermit>,
     },
+}
+
+/// Request passed to [`UdpDispatcher::try_open_unaddressed_multi_target_udp`] by multi-target
+/// UDP protocol flows (such as Nowhere `Request::Udp`) whose initial setup frame precedes the
+/// first addressed datagram.
+pub struct UnaddressedMultiTargetUdpRequest<'a> {
+    pub inbound: Arc<weneed_routing_core::InboundIdentity>,
+    pub inbound_tag: &'a str,
+    pub principal: InboundPrincipal,
+    pub udp_nat: NativeTunUdpNatPlan,
+    pub source: Option<SocketAddr>,
+    pub local_addr: Option<SocketAddr>,
+    pub source_rewritten: bool,
+    pub capture_domain: Option<Box<str>>,
+    pub deadline: Instant,
+    pub scope: Option<ResolverScope>,
+}
+
+/// Resolves per-packet effective target and bucket metadata for a pre-selected
+/// unaddressed multi-target UDP route without re-running outbound group selection.
+pub trait PreopenedUdpRoutePlanner: Send + Sync {
+    /// Plans one datagram to `logical` against the already-committed outbound route.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UdpDispatchError`] if the route was cancelled, `FakeIP` lookup failed,
+    /// or the effective destination is invalid.
+    fn plan_preopened_packet(
+        &self,
+        logical: &Destination,
+        base_mapping: NativeTunUdpNatPolicy,
+        base_filtering: NativeTunUdpNatPolicy,
+    ) -> Result<ServerUdpRoutePlan, UdpDispatchError>;
+}
+
+/// Pre-opened multi-target upstream UDP association returned when an inbound's UDP routing
+/// deterministically selects an unaddressed multi-target outbound (such as `nowhere`
+/// `portal_outbound`) without per-packet target-dependent predicates.
+/// Drop-cancelling guard for a per-flow pre-opened route cancellation token.
+///
+/// Dropping this guard cancels its inner [`CancellationToken`] so any bridged
+/// outbound-group cancellation task exits promptly on both normal flow close
+/// and early error paths before [`crate::adaptive_udp_nat_pool::AdaptiveUdpNatPool::new`].
+#[derive(Debug)]
+pub struct PreopenedRouteCancel(CancellationToken);
+
+impl PreopenedRouteCancel {
+    #[must_use]
+    pub const fn new(token: CancellationToken) -> Self {
+        Self(token)
+    }
+
+    #[must_use]
+    pub const fn token(&self) -> &CancellationToken {
+        &self.0
+    }
+
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+}
+
+impl Drop for PreopenedRouteCancel {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+pub struct PreopenedMultiTargetUdp {
+    pub outbound_index: usize,
+    pub reader: Box<dyn ProtocolMultiTargetUdpReader>,
+    pub writer: Box<dyn ProtocolMultiTargetUdpWriter>,
+    pub stream: Option<StreamPermit>,
+    pub session_permit: Option<InboundUdpSessionPermit>,
+    pub route_cancel: Option<PreopenedRouteCancel>,
+    pub route_planner: Arc<dyn PreopenedUdpRoutePlanner>,
 }
 
 pub struct IcmpEchoRequest {
@@ -1043,6 +1121,22 @@ pub trait UdpDispatcher: Send + Sync {
                 stream: open.stream,
             })
         })
+    }
+
+    /// Pre-opens an unaddressed multi-target upstream UDP association before the first datagram
+    /// arrives when the current routing table deterministically selects a multi-target outbound
+    /// (such as `nowhere` `portal_outbound`) without inspecting per-packet destination host/port
+    /// or sniffed protocol predicates, applying any matched `overrideAddress`/`overridePort` and
+    /// `maxUdpSessions` / `udpNat.maxSessions` admission.
+    ///
+    /// Returns `Ok(None)` when per-packet destination routing via [`crate::adaptive_udp_nat_pool::AdaptiveUdpNatPool`]
+    /// is required instead.
+    fn try_open_unaddressed_multi_target_udp<'a>(
+        &'a self,
+        _req: UnaddressedMultiTargetUdpRequest<'a>,
+        _cancel: &'a CancellationToken,
+    ) -> NativeFuture<'a, Result<Option<PreopenedMultiTargetUdp>, UdpDispatchError>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Returns the effective native `general.connectionPolicy.udpIdleTimeoutSecs` merged across

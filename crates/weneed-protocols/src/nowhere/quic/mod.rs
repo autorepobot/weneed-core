@@ -6,20 +6,20 @@
 //! and (`#[cfg(feature = "udp-relay")]`) `DATA`/`FRAGMENT`/`CLOSE` UDP routes.
 
 #[cfg(feature = "udp-relay")]
-mod channel;
-mod client;
+pub(in crate::nowhere) mod channel;
+pub(in crate::nowhere) mod client;
 #[cfg(feature = "udp-relay")]
-mod datagram;
+pub(in crate::nowhere) mod datagram;
 mod establish;
 #[cfg(feature = "udp-relay")]
-mod routes;
+pub(in crate::nowhere) mod routes;
 mod server;
 mod session;
-mod transport;
+pub(in crate::nowhere) mod transport;
 
 #[cfg(feature = "udp-relay")]
-pub(super) use channel::Channel;
-pub(super) use client::Client;
+pub(in crate::nowhere) use channel::Channel;
+pub(in crate::nowhere) use client::{Client, QuicEgressClient, Session as QuicSession};
 pub(super) use server::ListenOriginTracker;
 #[cfg(all(test, feature = "udp-relay"))]
 pub(super) use transport::configure_endpoint_config;

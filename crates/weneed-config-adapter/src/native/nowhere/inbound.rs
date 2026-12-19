@@ -37,6 +37,12 @@ use super::{
     reject_nowhere_ktls,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EgressRegistrationGate {
+    Disabled,
+    Enabled,
+}
+
 /// Validated `inbound[].protocol = "nowhere"` (Portal) configuration plan.
 #[derive(Clone, Eq, PartialEq)]
 pub struct NativeNowhereInboundPlan {
@@ -57,6 +63,7 @@ pub struct NativeNowhereInboundPlan {
     tcp_handshake_timeout: Duration,
     quic_handshake_timeout: Duration,
     uses_derived_tcp_handshake_timeout: bool,
+    egress_registration: EgressRegistrationGate,
 }
 
 impl fmt::Debug for NativeNowhereInboundPlan {
@@ -79,6 +86,10 @@ impl fmt::Debug for NativeNowhereInboundPlan {
             .field(
                 "uses_derived_tcp_handshake_timeout",
                 &self.uses_derived_tcp_handshake_timeout,
+            )
+            .field(
+                "allows_egress_registration",
+                &self.allows_egress_registration(),
             )
             .finish_non_exhaustive()
     }
@@ -217,6 +228,21 @@ impl NativeNowhereInboundPlan {
     pub const fn uses_derived_tcp_handshake_timeout(&self) -> bool {
         self.uses_derived_tcp_handshake_timeout
     }
+
+    /// Reports whether this Portal inbound is bound by a `nowhereEgress` outbound
+    /// and therefore accepts `egress-authentication` role registrations.
+    #[must_use]
+    pub const fn allows_egress_registration(&self) -> bool {
+        matches!(self.egress_registration, EgressRegistrationGate::Enabled)
+    }
+
+    pub(in crate::native) fn set_allows_egress_registration(&mut self, allowed: bool) {
+        self.egress_registration = if allowed {
+            EgressRegistrationGate::Enabled
+        } else {
+            EgressRegistrationGate::Disabled
+        };
+    }
 }
 
 pub(in crate::native) fn parse_inbound(
@@ -333,6 +359,7 @@ pub(in crate::native) fn parse_inbound(
             tcp_handshake_timeout,
             quic_handshake_timeout,
             uses_derived_tcp_handshake_timeout: uses_derived,
+            egress_registration: EgressRegistrationGate::Disabled,
         },
         stream,
         handshake_timeout_secs,

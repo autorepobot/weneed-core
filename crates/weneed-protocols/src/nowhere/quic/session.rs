@@ -19,7 +19,7 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_stream_transport::proxy_protocol::InboundEndpointContext;
 use weneed_tls_certs::tls_client_auth::{ClientCertificateAdmission, bind_mtls_cancellation};
 
-use super::super::flow::Flow;
+use super::super::flow::{Flow, FlowOwner};
 use super::super::portal::Portal;
 #[cfg(feature = "udp-relay")]
 use super::{channel::Channel, routes::Table};
@@ -143,10 +143,6 @@ pub(super) async fn serve_nowhere_quic_connection(
         conn.close(CLOSE_CODE_REJECTED.into(), b"");
         return;
     };
-    if role != AuthRole::Vector {
-        conn.close(CLOSE_CODE_REJECTED.into(), b"");
-        return;
-    }
 
     let peer_ip = conn.remote_address().ip().to_canonical();
     let Ok(admitted_mux) = services.tcp_dispatcher.admit_mux_carrier_policy(
@@ -158,12 +154,6 @@ pub(super) async fn serve_nowhere_quic_connection(
         return;
     };
     let admitted_policy = admitted_mux.map(Arc::new);
-
-    #[cfg(feature = "udp-relay")]
-    if let Some(ref active_table) = table {
-        active_table.mark_authenticated();
-    }
-    conn.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(post_auth_stream_limit));
 
     let stats_kick = CancellationToken::new();
     let _active_stats_conn = services.stats.open_connection_with_cancel(
@@ -179,6 +169,37 @@ pub(super) async fn serve_nowhere_quic_connection(
         },
         Some(stats_kick.clone()),
     );
+
+    if role == AuthRole::Egress {
+        let Some(pool) = services
+            .nowhere_egress_registry
+            .pool_for_inbound_tag(&portal.tag)
+        else {
+            conn.close(CLOSE_CODE_REJECTED.into(), b"");
+            return;
+        };
+        let _permit_guard = session_permit;
+        pool.serve_registered_quic_session(
+            conn,
+            stream_zero,
+            client_admission,
+            admitted_policy,
+            #[cfg(feature = "udp-relay")]
+            table,
+            handshake_deadline,
+            &stop,
+            &stats_kick,
+            datagram_pump,
+        )
+        .await;
+        return;
+    }
+
+    #[cfg(feature = "udp-relay")]
+    if let Some(ref active_table) = table {
+        active_table.mark_authenticated();
+    }
+    conn.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(post_auth_stream_limit));
 
     let (mtls_stop, _mtls_guard) = bind_mtls_cancellation(&stop, &client_admission);
     let policy_watch = admitted_policy.as_ref().map(|p| p.watch());
@@ -290,7 +311,12 @@ async fn authenticate_stream_zero(
     read.read_exact(&mut tag).await.ok()?;
     let role = portal
         .auth_keys
-        .authenticate_frame(&tag, AuthTransport::Quic, &exporter, false)
+        .authenticate_frame(
+            &tag,
+            AuthTransport::Quic,
+            &exporter,
+            portal.plan.allows_egress_registration(),
+        )
         .ok()?;
     Some(((write, read), admission, role))
 }
@@ -375,7 +401,7 @@ impl ParentSession {
             .map(|table| Channel::new(&self.conn, table, flow_id, &write));
         let registration = self.services.registry.register();
         let flow = Flow {
-            portal: &self.portal,
+            owner: FlowOwner::Portal(&self.portal),
             services: &self.services,
             endpoint,
             streams: &self.services.resource_budgets.streams,

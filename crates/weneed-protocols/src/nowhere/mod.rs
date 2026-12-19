@@ -8,6 +8,7 @@
 mod address;
 #[cfg(feature = "udp-relay")]
 mod datagrams;
+mod egress;
 mod flow;
 mod morph_tcp;
 #[cfg(feature = "quic")]
@@ -22,6 +23,10 @@ mod stream;
 mod uot_io;
 mod vector;
 
+pub use egress::{
+    NowhereEgressSupervisor, PortalEgressOutbound, PortalEgressPool, PortalEgressRegistry,
+    PreparedNowhereEgressInbound, stage_nowhere_egress,
+};
 pub use portal::Portal;
 #[cfg(feature = "quic")]
 pub use quic::{prepare_nowhere_quic_endpoint, run_nowhere_quic_endpoint};

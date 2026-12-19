@@ -22,10 +22,11 @@ use super::{
 use weneed_platform_net::connection_budget::CoreResourceBudgets;
 use crate::native_socks_transport::NativeFuture;
 use crate::udp_hooks::{
-    BoundServerDirectUdpSocket, ProtocolMultiTargetUdpReader,
-    ProtocolMultiTargetUdpWriter, ServerDirectUdpBindRequest, ServerProxyUdpAssociation,
-    ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest, UdpDispatcher,
-    UdpDispatchError, UdpOpen, UdpRouteBucket,
+    BoundServerDirectUdpSocket, PreopenedMultiTargetUdp, PreopenedRouteCancel,
+    PreopenedUdpRoutePlanner,
+    ProtocolMultiTargetUdpReader, ProtocolMultiTargetUdpWriter, ServerDirectUdpBindRequest,
+    ServerProxyUdpAssociation, ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest,
+    UdpDispatcher, UdpDispatchError, UdpOpen, UdpRouteBucket,
 };
 
 #[derive(Clone, Default)]
@@ -1284,4 +1285,700 @@ async fn single_send_dual_target_first_packets_deliver_via_shared_proxy_and_dire
     );
 
     pool.close().await;
+}
+
+struct TestPreopenedPlanner {
+    outbound_index: usize,
+    override_port: Option<u16>,
+    plan_calls: AtomicU64,
+}
+
+impl PreopenedUdpRoutePlanner for TestPreopenedPlanner {
+    fn plan_preopened_packet(
+        &self,
+        logical: &Destination,
+        base_mapping: NativeTunUdpNatPolicy,
+        base_filtering: NativeTunUdpNatPolicy,
+    ) -> Result<ServerUdpRoutePlan, UdpDispatchError> {
+        self.plan_calls.fetch_add(1, Ordering::AcqRel);
+        let effective_target = match self.override_port {
+            Some(port) => Destination::new(Network::Udp, logical.host().clone(), port),
+            None => logical.clone(),
+        };
+        Ok(ServerUdpRoutePlan {
+            bucket: UdpRouteBucket {
+                outbound_index: self.outbound_index,
+                mapping: base_mapping,
+                filtering: base_filtering,
+            },
+            effective_target,
+            outbound_kind: ServerUdpOutboundKind::Proxy {
+                supports_multi_target: true,
+                assoc_mode: UdpAssociationMode::Auto,
+            },
+            resolver_scope: None,
+            udp_timeout_secs_override: None,
+            udp_disable_domain_unmapping: false,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn effective_destination_billing_deduplicates_override_port_and_blocks_excess_targets() {
+    let dispatcher = LocalAdaptiveTestDispatcher::new();
+    let shared_effective = domain_dest("effective-shared.test", 5353);
+    let distinct_effective = domain_dest("effective-other.test", 5354);
+    dispatcher.set_override(
+        "raw-one.test",
+        RouteOverrideRule {
+            outbound_index: 1,
+            override_dest: Some(shared_effective.clone()),
+            proxy_multi_target: true,
+            ..Default::default()
+        },
+    );
+    dispatcher.set_override(
+        "raw-two.test",
+        RouteOverrideRule {
+            outbound_index: 1,
+            override_dest: Some(shared_effective),
+            proxy_multi_target: true,
+            ..Default::default()
+        },
+    );
+    dispatcher.set_override(
+        "raw-three.test",
+        RouteOverrideRule {
+            outbound_index: 1,
+            override_dest: Some(distinct_effective),
+            proxy_multi_target: true,
+            ..Default::default()
+        },
+    );
+
+    let limits = weneed_config_adapter::GeneralLimits {
+        max_udp_destinations_per_session: 1,
+        ..Default::default()
+    };
+    let budgets = CoreResourceBudgets::from_limits(limits);
+    let (pool, mut rx) = AdaptiveUdpNatPool::new(AdaptiveUdpNatConfig::new(
+        Arc::clone(&dispatcher) as Arc<dyn UdpDispatcher>,
+        Some(Arc::clone(&budgets)),
+        None,
+        None,
+        None,
+        InboundPrincipal::default(),
+        NativeTunUdpNatPlan::default(),
+        CancellationToken::new(),
+    ));
+
+    let dest_one = domain_dest("raw-one.test", 5001);
+    let dest_two = domain_dest("raw-two.test", 5002);
+    let dest_three = domain_dest("raw-three.test", 5003);
+
+    let out1 = pool
+        .send_to(dest_one.clone(), b"pkt-1".to_vec())
+        .await
+        .expect("send raw-one");
+    assert!(!out1.blocked);
+    let rep1 = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("reply raw-one");
+    assert_eq!(rep1.source, dest_one);
+    assert_eq!(rep1.payload, b"pkt-1");
+
+    let out2 = pool
+        .send_to(dest_two.clone(), b"pkt-2".to_vec())
+        .await
+        .expect("send raw-two rewritten to same effective target");
+    assert!(
+        !out2.blocked,
+        "two raw destinations rewritten to one effective target must consume only 1 destination slot"
+    );
+    let rep2 = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("reply raw-two");
+    assert_eq!(rep2.source, dest_two);
+    assert_eq!(rep2.payload, b"pkt-2");
+
+    let out3 = pool
+        .send_to(dest_three, b"pkt-3".to_vec())
+        .await
+        .expect("send raw-three to distinct effective target");
+    assert!(
+        out3.blocked,
+        "second distinct effective destination must be blocked when maxUdpDestinationsPerSession = 1"
+    );
+    assert_eq!(pool.stats_snapshot().filtered_drops, 1);
+
+    let out1_again = pool
+        .send_to(dest_one.clone(), b"pkt-1b".to_vec())
+        .await
+        .expect("re-send raw-one after blocked excess target");
+    assert!(!out1_again.blocked);
+    let rep1_again = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("reply raw-one after blocked target");
+    assert_eq!(rep1_again.source, dest_one);
+    assert_eq!(rep1_again.payload, b"pkt-1b");
+
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preopened_seed_claims_once_isolates_apdm_and_closes_when_unclaimed() {
+    let dispatcher = LocalAdaptiveTestDispatcher::new();
+    let seed_closes = Arc::new(AtomicU64::new(0));
+    let (seed_tx, seed_rx) = mpsc::channel(32);
+    let planner = Arc::new(TestPreopenedPlanner {
+        outbound_index: 3,
+        override_port: None,
+        plan_calls: AtomicU64::new(0),
+    });
+    let preopened = PreopenedMultiTargetUdp {
+        outbound_index: 3,
+        reader: Box::new(ChannelMultiReader(seed_rx)),
+        writer: Box::new(EchoMultiWriter {
+            replies: Some(seed_tx),
+            closes: Arc::clone(&seed_closes),
+        }),
+        stream: None,
+        session_permit: None,
+        route_cancel: None,
+        route_planner: Arc::clone(&planner) as Arc<dyn PreopenedUdpRoutePlanner>,
+    };
+    let limits = weneed_config_adapter::GeneralLimits {
+        max_udp_destinations_per_session: 2,
+        ..Default::default()
+    };
+    let budgets = CoreResourceBudgets::from_limits(limits);
+    let nat_plan = NativeTunUdpNatPlan {
+        mapping: NativeTunUdpNatPolicy::AddressAndPortDependent,
+        filtering: NativeTunUdpNatPolicy::EndpointIndependent,
+        max_sessions: None,
+    };
+    let (pool, mut rx) = AdaptiveUdpNatPool::new(
+        AdaptiveUdpNatConfig::new(
+            Arc::clone(&dispatcher) as Arc<dyn UdpDispatcher>,
+            Some(budgets),
+            None,
+            None,
+            None,
+            InboundPrincipal::default(),
+            nat_plan,
+            CancellationToken::new(),
+        )
+        .with_preopened(Some(preopened)),
+    );
+
+    let target_a = ip_dest(IpAddr::V4(Ipv4Addr::LOCALHOST), 9101);
+    let target_b = ip_dest(IpAddr::V4(Ipv4Addr::LOCALHOST), 9102);
+    let target_c = ip_dest(IpAddr::V4(Ipv4Addr::LOCALHOST), 9103);
+
+    let out_a = pool
+        .send_to(target_a.clone(), b"seed-a1".to_vec())
+        .await
+        .expect("send target A via preopened seed");
+    assert!(!out_a.blocked);
+    let rep_a = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("reply target A");
+    assert_eq!(rep_a.source, target_a);
+    assert_eq!(rep_a.payload, b"seed-a1");
+    assert!(
+        dispatcher.proxy_open_modes.lock().unwrap().is_empty(),
+        "first APDM target must claim preopened seed without calling open_server_proxy_udp_association"
+    );
+
+    let out_b = pool
+        .send_to(target_b.clone(), b"fresh-b1".to_vec())
+        .await
+        .expect("send target B via second APDM association");
+    assert!(!out_b.blocked);
+    let rep_b = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("reply target B");
+    assert_eq!(rep_b.source, target_b);
+    assert_eq!(rep_b.payload, b"fresh-b1");
+    assert_eq!(
+        *dispatcher.proxy_open_modes.lock().unwrap(),
+        vec![false],
+        "second APDM target must open a dedicated per-target association"
+    );
+
+    let out_c = pool
+        .send_to(target_c, b"blocked-c".to_vec())
+        .await
+        .expect("send target C beyond maxUdpDestinationsPerSession = 2");
+    assert!(out_c.blocked);
+    assert_eq!(dispatcher.proxy_open_modes.lock().unwrap().len(), 1);
+
+    let out_a2 = pool
+        .send_to(target_a.clone(), b"seed-a2".to_vec())
+        .await
+        .expect("re-send target A on original preopened APDM association");
+    assert!(!out_a2.blocked);
+    let rep_a2 = recv_reply_timeout(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("second reply target A");
+    assert_eq!(rep_a2.source, target_a);
+    assert_eq!(rep_a2.payload, b"seed-a2");
+    assert_eq!(planner.plan_calls.load(Ordering::Acquire), 4);
+
+    pool.close().await;
+    assert_eq!(seed_closes.load(Ordering::Acquire), 1);
+    assert_eq!(dispatcher.proxy_closes.load(Ordering::Acquire), 1);
+
+    // Zero-packet flow close must also close an unclaimed preopened writer cleanly.
+    let unclaimed_closes = Arc::new(AtomicU64::new(0));
+    let (u_tx, u_rx) = mpsc::channel(4);
+    let unclaimed = PreopenedMultiTargetUdp {
+        outbound_index: 3,
+        reader: Box::new(ChannelMultiReader(u_rx)),
+        writer: Box::new(EchoMultiWriter {
+            replies: Some(u_tx),
+            closes: Arc::clone(&unclaimed_closes),
+        }),
+        stream: None,
+        session_permit: None,
+        route_cancel: None,
+        route_planner: planner,
+    };
+    let (idle_pool, _idle_rx) = AdaptiveUdpNatPool::new(
+        AdaptiveUdpNatConfig::new(
+            dispatcher as Arc<dyn UdpDispatcher>,
+            None,
+            None,
+            None,
+            None,
+            InboundPrincipal::default(),
+            NativeTunUdpNatPlan::default(),
+            CancellationToken::new(),
+        )
+        .with_preopened(Some(unclaimed)),
+    );
+    idle_pool.close().await;
+    assert_eq!(
+        unclaimed_closes.load(Ordering::Acquire),
+        1,
+        "closing a pool with zero UDP packets sent must close the unclaimed preopened writer"
+    );
+}
+
+struct CancellableTestPreopenedPlanner {
+    outbound_index: usize,
+    force_cancelled: std::sync::atomic::AtomicBool,
+}
+
+impl PreopenedUdpRoutePlanner for CancellableTestPreopenedPlanner {
+    fn plan_preopened_packet(
+        &self,
+        logical: &Destination,
+        base_mapping: NativeTunUdpNatPolicy,
+        base_filtering: NativeTunUdpNatPolicy,
+    ) -> Result<ServerUdpRoutePlan, UdpDispatchError> {
+        if self.force_cancelled.load(Ordering::Acquire) {
+            return Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::Cancelled));
+        }
+        Ok(ServerUdpRoutePlan {
+            bucket: UdpRouteBucket {
+                outbound_index: self.outbound_index,
+                mapping: base_mapping,
+                filtering: base_filtering,
+            },
+            effective_target: logical.clone(),
+            outbound_kind: ServerUdpOutboundKind::Proxy {
+                supports_multi_target: true,
+                assoc_mode: UdpAssociationMode::Auto,
+            },
+            resolver_scope: None,
+            udp_timeout_secs_override: None,
+            udp_disable_domain_unmapping: false,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preopened_route_cancellation_signals_pool_while_standard_pool_switches_outbound_on_epoch_advance() {
+    let dispatcher = LocalAdaptiveTestDispatcher::new();
+    let limits = weneed_config_adapter::GeneralLimits {
+        max_udp_sessions: 1,
+        ..Default::default()
+    };
+    let budgets = CoreResourceBudgets::from_limits(limits);
+    let single_slot_nat = NativeTunUdpNatPlan {
+        mapping: NativeTunUdpNatPolicy::EndpointIndependent,
+        filtering: NativeTunUdpNatPolicy::EndpointIndependent,
+        max_sessions: Some(1),
+    };
+
+    // 1. Claimed preopened session cancelled via route_cancel releases single-slot permits on close.
+    let permit_claimed =
+        reserve_inbound_udp_nat_session(Some(&budgets), "in-selector", single_slot_nat)
+            .expect("reserve claimed session permit");
+    assert!(
+        reserve_inbound_udp_nat_session(Some(&budgets), "in-selector", single_slot_nat).is_err(),
+        "second session must be blocked while single-slot permit is held"
+    );
+    let claimed_closes = Arc::new(AtomicU64::new(0));
+    let (c_tx, c_rx) = mpsc::channel(16);
+    let route_cancel_claimed = CancellationToken::new();
+    let planner_claimed = Arc::new(CancellableTestPreopenedPlanner {
+        outbound_index: 4,
+        force_cancelled: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (claimed_pool, mut claimed_replies) = AdaptiveUdpNatPool::new(
+        AdaptiveUdpNatConfig::new(
+            Arc::clone(&dispatcher) as Arc<dyn UdpDispatcher>,
+            Some(Arc::clone(&budgets)),
+            None,
+            None,
+            None,
+            InboundPrincipal::default(),
+            single_slot_nat,
+            CancellationToken::new(),
+        )
+        .with_session_permit(permit_claimed)
+        .with_preopened(Some(PreopenedMultiTargetUdp {
+            outbound_index: 4,
+            reader: Box::new(ChannelMultiReader(c_rx)),
+            writer: Box::new(EchoMultiWriter {
+                replies: Some(c_tx),
+                closes: Arc::clone(&claimed_closes),
+            }),
+            stream: None,
+            session_permit: None,
+            route_cancel: Some(PreopenedRouteCancel::new(route_cancel_claimed.clone())),
+            route_planner: planner_claimed,
+        })),
+    );
+    assert!(!claimed_pool.is_cancelled());
+    let dest_a = ip_dest(IpAddr::V4(Ipv4Addr::LOCALHOST), 9201);
+    let out = claimed_pool
+        .send_to(dest_a.clone(), b"before-switch".to_vec())
+        .await
+        .expect("send before route_cancel");
+    assert!(!out.blocked);
+    let rep = recv_reply_timeout(&mut claimed_replies, Duration::from_secs(2))
+        .await
+        .expect("reply before route_cancel");
+    assert_eq!(rep.payload, b"before-switch");
+
+    route_cancel_claimed.cancel();
+    route_cancel_claimed.cancel();
+    tokio::time::timeout(Duration::from_secs(2), claimed_pool.cancelled())
+        .await
+        .expect("claimed pool must observe route_cancel promptly");
+    assert!(claimed_pool.is_cancelled());
+    assert!(matches!(
+        claimed_pool.send_to(dest_a.clone(), b"after-switch".to_vec()).await,
+        Err(UdpDispatchError::Platform(crate::PlatformNetworkError::Cancelled))
+    ));
+    claimed_pool.close().await;
+    assert_eq!(claimed_closes.load(Ordering::Acquire), 1);
+    assert_eq!(budgets.inbound_udp_session_occupied("in-selector"), 0);
+
+    // 2. Unclaimed preopened session (0 datagrams sent) cancelled via route_cancel closes seed and frees permit.
+    let permit_unclaimed =
+        reserve_inbound_udp_nat_session(Some(&budgets), "in-selector", single_slot_nat)
+            .expect("reserve unclaimed session permit after claimed close");
+    let unclaimed_closes = Arc::new(AtomicU64::new(0));
+    let (u_tx, u_rx) = mpsc::channel(16);
+    let route_cancel_unclaimed = CancellationToken::new();
+    let planner_unclaimed = Arc::new(CancellableTestPreopenedPlanner {
+        outbound_index: 4,
+        force_cancelled: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (unclaimed_pool, _unclaimed_replies) = AdaptiveUdpNatPool::new(
+        AdaptiveUdpNatConfig::new(
+            Arc::clone(&dispatcher) as Arc<dyn UdpDispatcher>,
+            Some(Arc::clone(&budgets)),
+            None,
+            None,
+            None,
+            InboundPrincipal::default(),
+            single_slot_nat,
+            CancellationToken::new(),
+        )
+        .with_session_permit(permit_unclaimed)
+        .with_preopened(Some(PreopenedMultiTargetUdp {
+            outbound_index: 4,
+            reader: Box::new(ChannelMultiReader(u_rx)),
+            writer: Box::new(EchoMultiWriter {
+                replies: Some(u_tx),
+                closes: Arc::clone(&unclaimed_closes),
+            }),
+            stream: None,
+            session_permit: None,
+            route_cancel: Some(PreopenedRouteCancel::new(route_cancel_unclaimed.clone())),
+            route_planner: planner_unclaimed,
+        })),
+    );
+    route_cancel_unclaimed.cancel();
+    tokio::time::timeout(Duration::from_secs(2), unclaimed_pool.cancelled())
+        .await
+        .expect("unclaimed pool must observe route_cancel promptly");
+    assert!(unclaimed_pool.is_cancelled());
+    unclaimed_pool.close().await;
+    assert_eq!(unclaimed_closes.load(Ordering::Acquire), 1);
+    assert_eq!(budgets.inbound_udp_session_occupied("in-selector"), 0);
+
+    // 3. Synchronous TcpDispatchError::Cancelled from route_planner marks pool cancelled immediately.
+    let sync_closes = Arc::new(AtomicU64::new(0));
+    let (s_tx, s_rx) = mpsc::channel(4);
+    let sync_planner = Arc::new(CancellableTestPreopenedPlanner {
+        outbound_index: 4,
+        force_cancelled: std::sync::atomic::AtomicBool::new(true),
+    });
+    let (sync_pool, _sync_replies) = AdaptiveUdpNatPool::new(
+        AdaptiveUdpNatConfig::new(
+            Arc::clone(&dispatcher) as Arc<dyn UdpDispatcher>,
+            None,
+            None,
+            None,
+            None,
+            InboundPrincipal::default(),
+            NativeTunUdpNatPlan::default(),
+            CancellationToken::new(),
+        )
+        .with_preopened(Some(PreopenedMultiTargetUdp {
+            outbound_index: 4,
+            reader: Box::new(ChannelMultiReader(s_rx)),
+            writer: Box::new(EchoMultiWriter {
+                replies: Some(s_tx),
+                closes: Arc::clone(&sync_closes),
+            }),
+            stream: None,
+            session_permit: None,
+            route_cancel: None,
+            route_planner: sync_planner,
+        })),
+    );
+    assert!(matches!(
+        sync_pool.send_to(dest_a, b"race-pkt".to_vec()).await,
+        Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::Cancelled))
+    ));
+    assert!(sync_pool.is_cancelled());
+    sync_pool.close().await;
+    assert_eq!(sync_closes.load(Ordering::Acquire), 1);
+
+    // 4. Non-preopened standard AdaptiveUdpNatPool stays alive and switches outbound on epoch advance.
+    let target_alpha = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind alpha UDP echo socket");
+    let target_beta = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind beta UDP echo socket");
+    let alpha_addr = target_alpha.local_addr().expect("alpha local_addr");
+    let beta_addr = target_beta.local_addr().expect("beta local_addr");
+    dispatcher.set_override(
+        "dynamic-switch.test",
+        RouteOverrideRule {
+            outbound_index: 1,
+            override_dest: Some(ip_dest(alpha_addr.ip(), alpha_addr.port())),
+            ..Default::default()
+        },
+    );
+    let (std_pool, mut std_rx) = AdaptiveUdpNatPool::new(AdaptiveUdpNatConfig::new(
+        Arc::clone(&dispatcher) as Arc<dyn UdpDispatcher>,
+        None,
+        None,
+        None,
+        None,
+        InboundPrincipal::default(),
+        NativeTunUdpNatPlan::default(),
+        CancellationToken::new(),
+    ));
+    let logical_dest = domain_dest("dynamic-switch.test", 5300);
+    let out_alpha = std_pool
+        .send_to(logical_dest.clone(), b"via-alpha".to_vec())
+        .await
+        .expect("send via alpha");
+    assert_eq!(out_alpha.outbound_index, 1);
+    let mut buf = [0u8; 64];
+    let (na, peer_a) =
+        tokio::time::timeout(Duration::from_secs(2), target_alpha.recv_from(&mut buf))
+            .await
+            .expect("timeout waiting for alpha packet")
+            .expect("recv from alpha");
+    assert_eq!(&buf[..na], b"via-alpha");
+    target_alpha
+        .send_to(b"ack-alpha", peer_a)
+        .await
+        .expect("send alpha reply");
+    let rep_alpha = recv_reply_timeout(&mut std_rx, Duration::from_secs(2))
+        .await
+        .expect("reply from alpha");
+    assert_eq!(rep_alpha.payload, b"ack-alpha");
+
+    dispatcher.set_override(
+        "dynamic-switch.test",
+        RouteOverrideRule {
+            outbound_index: 2,
+            override_dest: Some(ip_dest(beta_addr.ip(), beta_addr.port())),
+            ..Default::default()
+        },
+    );
+    dispatcher.bump_epoch();
+    assert!(
+        !std_pool.is_cancelled(),
+        "standard non-preopened pool must stay alive across outbound group epoch advance"
+    );
+    let out_beta = std_pool
+        .send_to(logical_dest, b"via-beta".to_vec())
+        .await
+        .expect("send via beta after epoch advance");
+    assert_eq!(out_beta.outbound_index, 2);
+    let (nb, peer_b) =
+        tokio::time::timeout(Duration::from_secs(2), target_beta.recv_from(&mut buf))
+            .await
+            .expect("timeout waiting for beta packet")
+            .expect("recv from beta");
+    assert_eq!(&buf[..nb], b"via-beta");
+    target_beta
+        .send_to(b"ack-beta", peer_b)
+        .await
+        .expect("send beta reply");
+    let rep_beta = recv_reply_timeout(&mut std_rx, Duration::from_secs(2))
+        .await
+        .expect("reply from beta");
+    assert_eq!(rep_beta.payload, b"ack-beta");
+
+    std_pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preopened_route_cancel_exits_bridge_on_normal_close_early_drop_and_saturated_tracker_avoids_cache_pollution() {
+    let dispatcher = LocalAdaptiveTestDispatcher::new();
+
+    // 1. Normal pool.close() must cancel preopened_route_cancel so its bridge task exits promptly
+    //    even while both parent session and group cancellation remain uncancelled.
+    let parent_cancel = CancellationToken::new();
+    let group_cancel = CancellationToken::new();
+    let bridge_token = CancellationToken::new();
+    let bridge_task = {
+        let g = group_cancel.clone();
+        let c = bridge_token.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = g.cancelled() => c.cancel(),
+                () = c.cancelled() => {}
+            }
+        })
+    };
+    let (tx1, rx1) = mpsc::channel(4);
+    let (pool, _replies) = AdaptiveUdpNatPool::new(
+        AdaptiveUdpNatConfig::new(
+            Arc::clone(&dispatcher) as Arc<dyn UdpDispatcher>,
+            None,
+            None,
+            None,
+            None,
+            InboundPrincipal::default(),
+            NativeTunUdpNatPlan::default(),
+            parent_cancel.clone(),
+        )
+        .with_preopened(Some(PreopenedMultiTargetUdp {
+            outbound_index: 4,
+            reader: Box::new(ChannelMultiReader(rx1)),
+            writer: Box::new(EchoMultiWriter {
+                replies: Some(tx1),
+                closes: Arc::new(AtomicU64::new(0)),
+            }),
+            stream: None,
+            session_permit: None,
+            route_cancel: Some(PreopenedRouteCancel::new(bridge_token)),
+            route_planner: Arc::new(CancellableTestPreopenedPlanner {
+                outbound_index: 4,
+                force_cancelled: std::sync::atomic::AtomicBool::new(false),
+            }),
+        })),
+    );
+    pool.close().await;
+    tokio::time::timeout(Duration::from_secs(2), bridge_task)
+        .await
+        .expect("bridge task must exit on normal pool.close()")
+        .expect("bridge task join");
+    assert!(!parent_cancel.is_cancelled());
+    assert!(!group_cancel.is_cancelled());
+
+    // 2. Dropping PreopenedMultiTargetUdp before AdaptiveUdpNatPool::new must also cancel route_cancel.
+    let early_token = CancellationToken::new();
+    let early_bridge = {
+        let g = group_cancel.clone();
+        let c = early_token.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = g.cancelled() => c.cancel(),
+                () = c.cancelled() => {}
+            }
+        })
+    };
+    let (tx2, rx2) = mpsc::channel(4);
+    let pre = PreopenedMultiTargetUdp {
+        outbound_index: 4,
+        reader: Box::new(ChannelMultiReader(rx2)),
+        writer: Box::new(EchoMultiWriter {
+            replies: Some(tx2),
+            closes: Arc::new(AtomicU64::new(0)),
+        }),
+        stream: None,
+        session_permit: None,
+        route_cancel: Some(PreopenedRouteCancel::new(early_token)),
+        route_planner: Arc::new(CancellableTestPreopenedPlanner {
+            outbound_index: 4,
+            force_cancelled: std::sync::atomic::AtomicBool::new(false),
+        }),
+    };
+    drop(pre);
+    tokio::time::timeout(Duration::from_secs(2), early_bridge)
+        .await
+        .expect("bridge task must exit on early PreopenedMultiTargetUdp drop")
+        .expect("early bridge join");
+
+    // 3. Non-preopened pool with saturated maxUdpDestinationsPerSession must not pollute route_cache.
+    let target_a = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind target_a");
+    let addr_a = target_a.local_addr().expect("addr_a");
+    let target_b = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind target_b");
+    let addr_b = target_b.local_addr().expect("addr_b");
+    let cap_one_limits = weneed_config_adapter::GeneralLimits {
+        max_udp_destinations_per_session: 1,
+        ..Default::default()
+    };
+    let cap_one_budgets = CoreResourceBudgets::from_limits(cap_one_limits);
+    let (std_pool, _std_replies) = AdaptiveUdpNatPool::new(AdaptiveUdpNatConfig::new(
+        Arc::clone(&dispatcher) as Arc<dyn UdpDispatcher>,
+        Some(cap_one_budgets),
+        None,
+        None,
+        None,
+        InboundPrincipal::default(),
+        NativeTunUdpNatPlan::default(),
+        CancellationToken::new(),
+    ));
+    let out1 = std_pool
+        .send_to(ip_dest(addr_a.ip(), addr_a.port()), b"first".to_vec())
+        .await
+        .expect("first dest allowed");
+    assert!(!out1.blocked);
+    let out2 = std_pool
+        .send_to(ip_dest(addr_b.ip(), addr_b.port()), b"second".to_vec())
+        .await
+        .expect("second dest filtered");
+    assert!(out2.blocked);
+    let cache_len = std_pool
+        .route_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entries
+        .len();
+    assert_eq!(
+        cache_len, 1,
+        "rejected destination beyond maxUdpDestinationsPerSession must not be inserted into route_cache"
+    );
+    std_pool.close().await;
 }

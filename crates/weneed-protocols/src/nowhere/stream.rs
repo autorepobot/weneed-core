@@ -51,7 +51,24 @@ pub(super) fn ready(
     carrier: NowhereCarrier,
     guard: impl Clone + Send + 'static,
 ) -> RawUploadReady {
-    let abort = CancellationToken::new();
+    ready_with_abort(
+        read,
+        write,
+        lease_id,
+        carrier,
+        guard,
+        CancellationToken::new(),
+    )
+}
+
+pub(in crate::nowhere) fn ready_with_abort(
+    read: impl AsyncRead + Unpin + Send + 'static,
+    write: impl AsyncWrite + Unpin + Send + 'static,
+    lease_id: Option<u64>,
+    carrier: NowhereCarrier,
+    guard: impl Clone + Send + 'static,
+    abort: CancellationToken,
+) -> RawUploadReady {
     RawUploadReady::External(Box::new(ReadyStream {
         read: BoxedNativeRead(Box::new(StreamReader {
             inner: read,

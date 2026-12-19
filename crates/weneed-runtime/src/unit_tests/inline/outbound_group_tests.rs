@@ -2473,3 +2473,71 @@ fn parse_probe_url_enforces_scheme_userinfo_ipv6_and_ports() {
         );
     }
 }
+
+#[cfg(feature = "udp-relay")]
+#[test]
+fn unaddressed_udp_preopen_check_is_zero_side_effect_and_rejects_mixed_or_dst_hashed_groups() {
+    let cfg = serde_json::json!({
+        "general": {"schema": {"major": 1, "minor": 0}},
+        "inbound": [{
+            "tag": "in-socks",
+            "protocol": "socks",
+            "listen": {"address": "127.0.0.1", "port": 19190},
+            "settings": {"versions": ["5"], "udpRelay": true}
+        }],
+        "outbound": [
+            {"tag": "pre-a", "protocol": "direct"},
+            {"tag": "pre-b", "protocol": "direct"},
+            {"tag": "non-pre", "protocol": "direct"},
+            {"tag": "lb-pure", "group": "loadBalance", "settings": {"members": ["pre-a", "pre-b"], "strategy": "roundRobin"}},
+            {"tag": "lb-mixed", "group": "loadBalance", "settings": {"members": ["pre-a", "non-pre"], "strategy": "roundRobin"}},
+            {"tag": "fb-bad-fallback", "group": "fallback", "settings": {"members": ["pre-a", "pre-b"], "fallbackOutbound": "non-pre"}},
+            {"tag": "lb-nested-ok", "group": "loadBalance", "settings": {"members": ["lb-pure", "pre-b"], "strategy": "roundRobin"}},
+            {"tag": "lb-dst-hash", "group": "loadBalance", "settings": {"members": ["pre-a", "pre-b"], "strategy": "consistentHashing", "hashKey": "dst"}},
+            {"tag": "lb-src-hash", "group": "loadBalance", "settings": {"members": ["pre-a", "pre-b"], "strategy": "consistentHashing", "hashKey": "srcIp"}}
+        ],
+        "route": {"final": "lb-mixed"}
+    });
+    let plan = weneed_config_adapter::parse_native_config_json(&cfg.to_string())
+        .expect("parse unaddressed preopen group config");
+    let reg = OutboundGroupRegistry::from_config(&plan);
+    let ingress = IngressContext {
+        route_network: Some(RouteNetwork::Udp),
+        ..Default::default()
+    };
+    let leaf_supports = |idx: usize| idx == 0 || idx == 1;
+
+    assert!(reg.group_supports_unaddressed_udp_preopen(3, &ingress, &leaf_supports));
+    assert!(!reg.group_supports_unaddressed_udp_preopen(4, &ingress, &leaf_supports));
+    assert!(!reg.group_supports_unaddressed_udp_preopen(5, &ingress, &leaf_supports));
+    assert!(reg.group_supports_unaddressed_udp_preopen(6, &ingress, &leaf_supports));
+    assert!(!reg.group_supports_unaddressed_udp_preopen(7, &ingress, &leaf_supports));
+    assert!(reg.group_supports_unaddressed_udp_preopen(8, &ingress, &leaf_supports));
+
+    // Repeated failed preopen checks on `lb-mixed` (index 4) and succeeded checks on `lb-pure`
+    // (index 3) must NEVER advance the round-robin cursor before an actual selection commit!
+    for _ in 0..5 {
+        assert!(!reg.group_supports_unaddressed_udp_preopen(4, &ingress, &leaf_supports));
+        assert!(reg.group_supports_unaddressed_udp_preopen(3, &ingress, &leaf_supports));
+    }
+    let dst = Destination::new(
+        Network::Udp,
+        weneed_routing_core::Host::Ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        5353,
+    );
+    let mut mixed_picks = Vec::new();
+    let mut pure_picks = Vec::new();
+    for _ in 0..4 {
+        let (m_idx, _) = reg
+            .resolve_outbound(4, &dst, &ingress)
+            .expect("resolve lb-mixed");
+        mixed_picks.push(m_idx);
+        let (p_idx, _) = reg
+            .resolve_unaddressed_udp_outbound(3, &ingress)
+            .expect("resolve lb-pure")
+            .expect("lb-pure unaddressed eligible");
+        pure_picks.push(p_idx);
+    }
+    assert_eq!(mixed_picks, vec![0, 2, 0, 2]);
+    assert_eq!(pure_picks, vec![0, 1, 0, 1]);
+}

@@ -111,7 +111,14 @@ pub(crate) async fn serve_trojan_direct_listener(
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     let PendingStream {
         stream: InboundStream {
-            socket, endpoint, admitted_at, policy, cancellation, observer, streams,
+            socket,
+            endpoint,
+            admitted_at,
+            policy,
+            cancellation,
+            observer,
+            streams,
+            outer_permit: _outer_permit,
         },
         prefix: wire_buf,
         guard: handshake_guard,

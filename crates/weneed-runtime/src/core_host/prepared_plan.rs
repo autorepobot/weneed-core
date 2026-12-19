@@ -631,7 +631,7 @@ impl PreparedCorePlan {
             let service = match native.start_with_io(
                 self.shared.service_cancellation.clone(),
                 owned.startup_io.take(),
-                crate::vless_reverse::current_reverse_handoff(),
+                weneed_protocols::reverse::current_reverse_handoff(),
             ) {
                 Ok(service) => {
                     #[cfg(target_os = "linux")]

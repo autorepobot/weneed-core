@@ -22,7 +22,9 @@ pub mod transport;
 use std::sync::Arc;
 use std::time::Instant;
 use weneed_config_adapter::{CoreConfigPlan, InboundHandlerPlan, ProxyProtocolKind};
-use weneed_platform_net::connection_budget::{ConnectionBudget, CoreResourceBudgets, StreamBudget};
+use weneed_platform_net::connection_budget::{
+    ConnectionBudget, CoreResourceBudgets, InboundSessionPermit, StreamBudget,
+};
 use weneed_platform_net::listener_socket::InboundStreamIo;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::AddressSelector;
@@ -87,6 +89,8 @@ pub enum PreparedInboundSlot {
     Tuic(Arc<crate::tuic::PreparedTuicInbound>),
     #[cfg(feature = "transport-nowhere")]
     Nowhere(Arc<crate::nowhere::Portal>),
+    #[cfg(feature = "transport-nowhere")]
+    NowhereEgress(Arc<crate::nowhere::PreparedNowhereEgressInbound>),
     #[cfg(feature = "transport-hysteria2")]
     HysteriaRealm(Arc<crate::hysteria_realm::PreparedHysteriaRealmInbound>),
     Trojan(Arc<crate::trojan_inbound::PreparedTrojanInbound>),
@@ -142,10 +146,13 @@ pub struct InboundServices {
     pub selector: Arc<dyn AddressSelector>,
     pub log_runtime: Arc<LogRuntime>,
     pub portal_registry: Arc<crate::vless_reverse::PortalRegistry>,
+    #[cfg(feature = "transport-nowhere")]
+    pub nowhere_egress_registry: Arc<crate::nowhere::PortalEgressRegistry>,
     #[cfg(feature = "udp-relay")]
     pub udp_dispatcher: Option<Arc<dyn UdpDispatcher>>,
     pub tcp_dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
     pub registry: Arc<crate::vless_raw_state::RawRegistry>,
+    pub io_counters: Arc<crate::vless_raw_state::RawCounters>,
     pub stats: crate::stats_hooks::DynStatsCollector,
     pub outbound_tags: Arc<[Box<str>]>,
     pub establishment_timeout: std::time::Duration,
@@ -160,7 +167,14 @@ impl InboundServices {
     #[must_use]
     pub fn accepted_stream_driver(&self, index: usize) -> Option<tokio::runtime::Handle> {
         let plan = self.table.config().inbounds().get(index)?;
-        self.portal_registry.accept_driver(plan)
+        if let Some(driver) = self.portal_registry.accept_driver(plan) {
+            return Some(driver);
+        }
+        #[cfg(feature = "transport-nowhere")]
+        if let Some(driver) = self.nowhere_egress_registry.accept_driver(plan) {
+            return Some(driver);
+        }
+        None
     }
 }
 
@@ -173,6 +187,7 @@ pub struct InboundStream<'a> {
     pub cancellation: &'a CancellationToken,
     pub observer: &'a dyn AsyncSocksSessionObserver,
     pub streams: &'a StreamBudget,
+    pub outer_permit: Option<InboundSessionPermit>,
 }
 
 /// Sniffing can move a pending stream to a target once. The prefix and

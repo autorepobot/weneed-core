@@ -28,7 +28,7 @@ const QUIC_MIN_INITIAL_MTU: u16 = 1200;
 #[cfg(feature = "udp-relay")]
 const BASE_MTU_MAX_DATAGRAM_THRESHOLD: usize = 1180;
 
-pub(super) fn effective_stream_limit(node_max: u32, global_max: u32) -> u32 {
+pub(in crate::nowhere) fn effective_stream_limit(node_max: u32, global_max: u32) -> u32 {
     let raw = if global_max == 0 {
         node_max
     } else {
@@ -140,12 +140,13 @@ pub(super) fn build_server_transport_config(
     Ok((transport, cost, post_auth_streams))
 }
 
-/// Builds the Vector client [`quinn::TransportConfig`] and exact per-connection
+/// Builds the Vector or Egress client [`quinn::TransportConfig`] and exact per-connection
 /// `QuicMemoryBudget` reservation cost.
-pub(super) fn build_client_transport_config(
+pub(in crate::nowhere) fn build_client_transport_config(
     plan: &NativeNowhereOutboundPlan,
     general_quic: NativeQuicGeneralPlan,
     limits: GeneralQuicLimits,
+    max_incoming_bidi_streams: u32,
 ) -> Option<(quinn::TransportConfig, u64)> {
     let q = plan.quic()?;
     let congestion = normalize_quic_congestion(plan.congestion());
@@ -172,7 +173,7 @@ pub(super) fn build_client_transport_config(
         limits,
         window_defaults: QuicWindowDefaults::client(),
         default_send_window: DEFAULT_QUIC_PROXY_SEND_WINDOW,
-        max_concurrent_bidi_streams: Some(0),
+        max_concurrent_bidi_streams: Some(max_incoming_bidi_streams),
         max_concurrent_uni_streams: Some(0),
         congestion_override: None,
     });

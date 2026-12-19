@@ -90,7 +90,8 @@ impl InboundAccountManager {
                 | InboundProtocolPlan::Tproxy(_)
                 | InboundProtocolPlan::SniRouter(_)
                 | InboundProtocolPlan::VlessReverse(_)
-                | InboundProtocolPlan::Nowhere(_) => None,
+                | InboundProtocolPlan::Nowhere(_)
+                | InboundProtocolPlan::NowhereEgress(_) => None,
                 InboundProtocolPlan::Http(plan) => Some(ManagedInbound::Proxy {
                     tag: tag_box.clone(),
                     protocol: ProxyProtocolKind::Http,

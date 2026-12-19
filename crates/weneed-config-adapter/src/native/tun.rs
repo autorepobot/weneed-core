@@ -1228,6 +1228,25 @@ pub(super) fn parse_udp_association_mode(
     is_reverse_bound: bool,
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<UdpAssociationMode, ConfigError> {
+    parse_udp_association_mode_with_reverse_warning(
+        settings,
+        udp_relay,
+        extra_disallow_reason,
+        is_reverse_bound
+            .then_some("udpAssociationMode is ignored on vless outbounds bound by vlessReverse"),
+        warnings,
+    )
+}
+
+/// Parses forward proxy outbound `settings.udpAssociationMode` with an explicit
+/// protocol-specific reverse-bound warning message when applicable.
+pub(super) fn parse_udp_association_mode_with_reverse_warning(
+    settings: &mut JsonObject,
+    udp_relay: bool,
+    extra_disallow_reason: Option<&'static str>,
+    reverse_bound_warning: Option<&'static str>,
+    warnings: &mut Vec<ConfigWarning>,
+) -> Result<UdpAssociationMode, ConfigError> {
     let path = settings.field_path("udpAssociationMode");
     let Some(raw) = optional_string(settings, "udpAssociationMode")? else {
         return Ok(UdpAssociationMode::Auto);
@@ -1243,10 +1262,10 @@ pub(super) fn parse_udp_association_mode(
             ));
         }
     };
-    if is_reverse_bound {
+    if let Some(warning_msg) = reverse_bound_warning {
         warnings.push(ConfigWarning {
             path,
-            message: "udpAssociationMode is ignored on vless outbounds bound by vlessReverse".into(),
+            message: warning_msg.into(),
         });
         return Ok(UdpAssociationMode::Auto);
     }

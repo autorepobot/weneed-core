@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Server-side QUIC UDP control stream binding one [`FlowId`] route to a Portal [`Outlet`].
+//! Responder-side QUIC UDP control stream binding one [`FlowId`] route to an [`Outlet`].
 
 use std::future::Future;
 use std::io;
@@ -17,7 +17,9 @@ use super::super::flow::{Flow, FlowResult};
 use super::super::outlet::{Outlet, PacketRead, PacketWrite};
 use super::routes::{Read, Table, Write};
 use crate::connection_policy::AdmittedPolicySession;
-use crate::socks_raw_async_session::AsyncRawSocksSessionTermination as End;
+use crate::socks_raw_async_session::{
+    AsyncRawSocksSessionReport as Report, AsyncRawSocksSessionTermination as End,
+};
 use crate::socks_session::{
     SocksRelayDirection as Direction, SocksRelayOperation as Operation, SocksSessionError,
 };
@@ -42,7 +44,7 @@ pub(in crate::nowhere) struct Channel {
 }
 
 impl Channel {
-    pub(super) fn new(
+    pub(in crate::nowhere) fn new(
         conn: &quinn::Connection,
         table: &Arc<Table>,
         id: FlowId,
@@ -68,6 +70,7 @@ impl Channel {
         mut read: impl AsyncRead + Unpin + Send,
         mut write: impl AsyncWrite + Unpin + Send,
         policy: Option<&AdmittedPolicySession>,
+        report: &mut Report,
     ) -> FlowResult {
         if self.conn.max_datagram_size().is_none() {
             return flow.reject(&mut write, SetupResult::InternalError).await;
@@ -75,7 +78,7 @@ impl Channel {
         let Some(reservation) = self.table.reserve(self.id) else {
             return flow.reject(&mut write, SetupResult::FlowLimit).await;
         };
-        let mut outlet = match Outlet::prepare(flow, policy) {
+        let mut outlet = match Outlet::prepare(flow, policy).await {
             Ok(outlet) => outlet,
             Err(status) => return flow.reject(&mut write, status).await,
         };
@@ -112,7 +115,7 @@ impl Channel {
                     kind: err.kind(),
                 }.into()),
             },
-            outcome = outlet.transfer(flow, incoming, &mut outgoing) => outcome,
+            outcome = outlet.transfer(flow, incoming, &mut outgoing, report) => outcome,
         };
         drop(control);
         outlet.close().await;

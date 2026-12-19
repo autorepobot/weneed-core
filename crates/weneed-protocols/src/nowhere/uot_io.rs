@@ -8,6 +8,7 @@ use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use weneed_nowhere_wire::uot::{UotDecoder, UotError, encode_uot_datagram_vec};
+use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, Network};
 
 use super::address::{destination_to_nowhere_address, nowhere_address_to_destination};
@@ -117,15 +118,21 @@ impl<W: AsyncWrite + Unpin> UotWriter<W> {
     }
 }
 
-pub(super) struct ClientUotReader<R, G> {
+pub(in crate::nowhere) struct ClientUotReader<R, G> {
     inner: UotReader<R>,
+    abort: CancellationToken,
     _guard: G,
 }
 
 impl<R: AsyncRead + Unpin, G> ClientUotReader<R, G> {
     pub(super) fn new(io: R, guard: G) -> Self {
+        Self::with_abort(io, guard, CancellationToken::new())
+    }
+
+    pub(in crate::nowhere) fn with_abort(io: R, guard: G, abort: CancellationToken) -> Self {
         Self {
             inner: UotReader::new(io),
+            abort,
             _guard: guard,
         }
     }
@@ -136,23 +143,33 @@ impl<R: AsyncRead + Unpin + Send, G: Send> ProtocolMultiTargetUdpReader for Clie
         &mut self,
     ) -> NativeFuture<'_, Result<(Destination, Vec<u8>), UdpDispatchError>> {
         Box::pin(async move {
-            self.inner
-                .recv()
-                .await?
-                .ok_or(UdpDispatchError::Io(io::ErrorKind::UnexpectedEof))
+            let next = tokio::select! {
+                biased;
+                () = self.abort.cancelled() => {
+                    return Err(UdpDispatchError::Io(io::ErrorKind::ConnectionAborted));
+                }
+                res = self.inner.recv() => res?,
+            };
+            next.ok_or(UdpDispatchError::Io(io::ErrorKind::UnexpectedEof))
         })
     }
 }
 
-pub(super) struct ClientUotWriter<W, G> {
+pub(in crate::nowhere) struct ClientUotWriter<W, G> {
     inner: UotWriter<W>,
+    abort: CancellationToken,
     _guard: G,
 }
 
 impl<W: AsyncWrite + Unpin, G> ClientUotWriter<W, G> {
     pub(super) fn new(io: W, guard: G) -> Self {
+        Self::with_abort(io, guard, CancellationToken::new())
+    }
+
+    pub(in crate::nowhere) fn with_abort(io: W, guard: G, abort: CancellationToken) -> Self {
         Self {
             inner: UotWriter::new(io),
+            abort,
             _guard: guard,
         }
     }
@@ -164,10 +181,23 @@ impl<W: AsyncWrite + Unpin + Send, G: Send> ProtocolMultiTargetUdpWriter for Cli
         target: &'a Destination,
         payload: &'a [u8],
     ) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
-        Box::pin(async move { self.inner.send(target, payload).await.map_err(Into::into) })
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = self.abort.cancelled() => {
+                    Err(UdpDispatchError::Io(io::ErrorKind::ConnectionAborted))
+                }
+                res = self.inner.send(target, payload) => res.map_err(Into::into),
+            }
+        })
     }
 
     fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
-        Box::pin(async move { self.inner.finish().await.map_err(Into::into) })
+        Box::pin(async move {
+            if self.abort.is_cancelled() {
+                return Ok(());
+            }
+            self.inner.finish().await.map_err(Into::into)
+        })
     }
 }

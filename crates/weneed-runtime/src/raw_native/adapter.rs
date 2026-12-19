@@ -46,11 +46,28 @@ pub(crate) trait StreamAdapter: Send + Sync + 'static {
 pub(crate) trait DatagramAdapter: Send + Sync + 'static {
     fn supports_multiple_targets(&self) -> bool;
 
+    fn supports_unaddressed_preopen(&self) -> bool {
+        false
+    }
+
     fn associate<'a>(
         &'a self,
         request: RelayRequest<'a>,
         allow_multi_target: bool,
     ) -> NativeFuture<'a, Result<UdpConnection, UdpDispatchError>>;
+
+    fn open_unaddressed_multi_target<'a>(
+        &'a self,
+        _deadline: Instant,
+        _cancel: &'a CancellationToken,
+    ) -> Option<
+        NativeFuture<
+            'a,
+            Result<weneed_protocols::udp_hooks::MultiTargetUdpPair, UdpDispatchError>,
+        >,
+    > {
+        None
+    }
 }
 
 #[derive(Clone)]

@@ -97,6 +97,7 @@ pub(crate) struct Dispatcher<R, S> {
     outbound_netns: Arc<[Option<Box<str>>]>,
     inbound_capture_domains: HashMap<Box<str>, Box<str>>,
     streams: StreamBudget,
+    resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
     log_runtime: Arc<crate::LogRuntime>,
     recent_server_group_cancels: ServerGroupCancelCache,
     connection_policy: Arc<weneed_config_adapter::NativeConnectionPolicyPlan>,
@@ -118,6 +119,14 @@ impl<R, S> Dispatcher<R, S> {
 
     pub(crate) fn with_stream_budget(mut self, streams: StreamBudget) -> Self {
         self.streams = streams;
+        self
+    }
+
+    pub(crate) fn with_resource_budgets(
+        mut self,
+        resource_budgets: Arc<crate::connection_budget::CoreResourceBudgets>,
+    ) -> Self {
+        self.resource_budgets = resource_budgets;
         self
     }
 
@@ -317,6 +326,9 @@ impl<R, S> Dispatcher<R, S> {
             outbound_netns,
             inbound_capture_domains,
             streams: StreamBudget::default(),
+            resource_budgets: crate::connection_budget::CoreResourceBudgets::from_limits(
+                config.limits(),
+            ),
             log_runtime: crate::LogRuntime::disabled(),
             recent_server_group_cancels: Mutex::new(HashMap::new()),
             connection_policy,
@@ -331,6 +343,7 @@ mod connections;
 mod dispatcher_open;
 mod dispatcher_trait;
 mod io_codecs;
+mod unaddressed;
 #[cfg(feature = "transport-ws")]
 mod vmess_ws;
 

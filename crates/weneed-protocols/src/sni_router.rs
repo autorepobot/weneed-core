@@ -300,6 +300,7 @@ pub(crate) async fn route<'a>(
                 cancellation,
                 observer,
                 streams,
+                outer_permit: _outer_permit,
             } = request.stream;
             serve_external_dest(
                 socket,

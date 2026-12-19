@@ -377,8 +377,6 @@ pub(super) fn build_portal_and_services_with_udp_log(
         PlatformNetworkCoverage::all(),
     );
     let budgets = CoreResourceBudgets::from_limits(parsed.limits());
-    let (portal_registry, _) =
-        crate::vless_reverse::PortalRegistry::from_config(&parsed, None).expect("portal registry");
     let table = InboundTable::prepare(
         Arc::clone(&parsed),
         vec![PreparedInboundSlot::Nowhere(Arc::clone(&portal))],
@@ -397,13 +395,15 @@ pub(super) fn build_portal_and_services_with_udp_log(
         )),
         selector: Arc::new(FirstAddress),
         log_runtime: LogRuntime::new_prepared(parsed.log()),
-        portal_registry: Arc::new(portal_registry),
+        portal_registry: Arc::default(),
+        nowhere_egress_registry: Arc::default(),
         #[cfg(feature = "udp-relay")]
         udp_dispatcher: Some(Arc::new(udp_echo::EchoUdpDispatcher {
             arrived_u32_be: udp_log.clone(),
         })),
         tcp_dispatcher: Arc::new(EchoTcpDispatcher),
         registry: Arc::new(crate::vless_raw_state::RawRegistry::default()),
+        io_counters: Arc::new(RawCounters::default()),
         stats: Arc::new(crate::stats_hooks::NoopStatsSink),
         outbound_tags: Arc::from(vec![Box::from("nw-out")]),
         establishment_timeout,

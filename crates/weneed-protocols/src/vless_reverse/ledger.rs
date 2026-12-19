@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use weneed_config_adapter::{
     CoreConfigPlan, NativeVlessReverseInboundPlan, NativeVlessReverseOutboundPlan,
 };
 use weneed_routing_core::InboundProtocol;
 
+pub use crate::reverse::{DrainTrigger, effective_drain_timeout};
 use super::wire::MAX_SUBSTREAMS_PER_WORKER;
 
 /// 4-state reverse worker lifecycle (`Connecting` -> `Active` -> `DrainPending` -> `Draining`).
@@ -17,43 +18,6 @@ pub enum WorkerState {
     Active,
     DrainPending,
     Draining,
-}
-
-/// Layered drain timeout trigger.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DrainTrigger {
-    Runtime,
-    Reload { reload_drain_secs: u64 },
-    Shutdown { shutdown_drain_secs: u64 },
-}
-
-/// Computes the effective drain timeout for a pool's `drainTimeoutSecs`.
-///
-/// `drainTimeoutSecs == 0` means `+∞` (no per-pool hard runtime
-/// deadline), so reload and shutdown triggers use `reloadDrainSecs` /
-/// `shutdownDrainSecs` directly instead of collapsing to `Duration::ZERO`.
-#[must_use]
-pub const fn effective_drain_timeout(drain_timeout_secs: u64, trigger: DrainTrigger) -> Duration {
-    let secs = match trigger {
-        DrainTrigger::Runtime => drain_timeout_secs,
-        DrainTrigger::Reload { reload_drain_secs } => {
-            if drain_timeout_secs == 0 || reload_drain_secs < drain_timeout_secs {
-                reload_drain_secs
-            } else {
-                drain_timeout_secs
-            }
-        }
-        DrainTrigger::Shutdown {
-            shutdown_drain_secs,
-        } => {
-            if drain_timeout_secs == 0 || shutdown_drain_secs < drain_timeout_secs {
-                shutdown_drain_secs
-            } else {
-                drain_timeout_secs
-            }
-        }
-    };
-    Duration::from_secs(secs)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -480,6 +444,8 @@ pub fn bridge_pool_digest(tag: &str, plan: &NativeVlessReverseInboundPlan) -> [u
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]

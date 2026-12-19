@@ -239,6 +239,7 @@ pub enum OutboundProtocolPlan {
     Blackhole,
     Group(crate::native::NativeOutboundGroupPlan),
     VlessReverse(crate::native::NativeVlessReverseOutboundPlan),
+    NowhereEgress(crate::native::NativeNowhereEgressOutboundPlan),
     Wireguard(Arc<crate::native::NativeWireguardEndpointPlan>),
 }
 
@@ -261,6 +262,7 @@ impl OutboundProtocolPlan {
             | Self::Blackhole
             | Self::Group(_)
             | Self::VlessReverse(_)
+            | Self::NowhereEgress(_)
             | Self::Wireguard(_) => crate::UdpAssociationMode::Auto,
         }
     }
@@ -299,6 +301,8 @@ pub enum InboundProtocolPlan {
     SniRouter(crate::native::SniRouterInboundPlan),
     /// Native VLESS reverse bridge inbound settings.
     VlessReverse(crate::native::NativeVlessReverseInboundPlan),
+    /// Native Nowhere Protocol (NW3) reverse Egress responder inbound settings.
+    NowhereEgress(crate::native::NativeNowhereEgressInboundPlan),
     /// Native transparent REDIRECT TCP inbound settings.
     Redirect(crate::native::RedirectInboundPlan),
     /// Native transparent TPROXY TCP/UDP inbound settings.
@@ -326,6 +330,7 @@ impl InboundProtocolPlan {
             | Self::Direct(_)
             | Self::SniRouter(_)
             | Self::VlessReverse(_)
+            | Self::NowhereEgress(_)
             | Self::Redirect(_)
             | Self::HysteriaRealm(_) => None,
         }
@@ -938,6 +943,13 @@ impl InboundHandlerPlan {
         }
     }
 
+    pub(crate) fn nowhere_mut(&mut self) -> Option<&mut crate::native::NativeNowhereInboundPlan> {
+        match &mut self.protocol {
+            InboundProtocolPlan::Nowhere(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
     /// Returns native `hysteriaRealm` coordinator inbound settings when applicable.
     #[must_use]
     pub const fn hysteria_realm(
@@ -1049,6 +1061,24 @@ impl InboundHandlerPlan {
     ) -> Option<&mut crate::native::NativeVlessReverseInboundPlan> {
         match &mut self.protocol {
             InboundProtocolPlan::VlessReverse(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    /// Returns native `nowhereEgress` inbound settings when applicable.
+    #[must_use]
+    pub const fn nowhere_egress(&self) -> Option<&crate::native::NativeNowhereEgressInboundPlan> {
+        match &self.protocol {
+            InboundProtocolPlan::NowhereEgress(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn nowhere_egress_mut(
+        &mut self,
+    ) -> Option<&mut crate::native::NativeNowhereEgressInboundPlan> {
+        match &mut self.protocol {
+            InboundProtocolPlan::NowhereEgress(plan) => Some(plan),
             _ => None,
         }
     }
@@ -1309,6 +1339,24 @@ impl OutboundHandlerPlan {
     ) -> Option<&mut crate::native::NativeVlessReverseOutboundPlan> {
         match &mut self.protocol {
             OutboundProtocolPlan::VlessReverse(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    /// Returns native `nowhereEgress` outbound settings when applicable.
+    #[must_use]
+    pub const fn nowhere_egress(&self) -> Option<&crate::native::NativeNowhereEgressOutboundPlan> {
+        match &self.protocol {
+            OutboundProtocolPlan::NowhereEgress(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn nowhere_egress_mut(
+        &mut self,
+    ) -> Option<&mut crate::native::NativeNowhereEgressOutboundPlan> {
+        match &mut self.protocol {
+            OutboundProtocolPlan::NowhereEgress(plan) => Some(plan),
             _ => None,
         }
     }

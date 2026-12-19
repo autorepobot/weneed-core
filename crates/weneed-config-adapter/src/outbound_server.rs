@@ -85,6 +85,7 @@ impl OutboundProtocolPlan {
             | Self::Tuic(_)
             | Self::Nowhere(_)
             | Self::VlessReverse(_)
+            | Self::NowhereEgress(_)
             | Self::Wireguard(_)
             | Self::Group(_)
             | Self::Freedom(_)

@@ -60,7 +60,7 @@ struct TableState {
     reassembly: ReassemblyPool,
 }
 
-pub(super) struct Table {
+pub(in crate::nowhere) struct Table {
     state: Mutex<TableState>,
     budget: Arc<UdpByteBudget>,
     authenticated: AtomicBool,
@@ -70,7 +70,7 @@ pub(super) struct Table {
 
 impl Table {
     #[must_use]
-    pub(super) fn new(
+    pub(in crate::nowhere) fn new(
         udp_queue_bytes: u64,
         initially_authenticated: bool,
         morph_enabled: bool,
@@ -93,7 +93,7 @@ impl Table {
         })
     }
 
-    pub(super) fn mark_authenticated(&self) {
+    pub(in crate::nowhere) fn mark_authenticated(&self) {
         self.authenticated.store(true, Ordering::Release);
     }
 
@@ -103,7 +103,7 @@ impl Table {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn reserve(self: &Arc<Self>, id: FlowId) -> Option<Registration> {
+    pub(in crate::nowhere) fn reserve(self: &Arc<Self>, id: FlowId) -> Option<Registration> {
         let mut st = self.lock_state();
         if st.entries.len() >= MAX_ACTIVE_ROUTES || st.entries.contains_key(&id) {
             return None;
@@ -203,7 +203,7 @@ impl Table {
         }
     }
 
-    pub(super) async fn receive(&self, conn: &quinn::Connection) {
+    pub(in crate::nowhere) async fn receive(&self, conn: &quinn::Connection) {
         let mut next_sweep: Option<Instant> = None;
         loop {
             tokio::select! {
@@ -230,7 +230,7 @@ impl Table {
         self.close();
     }
 
-    pub(super) fn close(&self) {
+    pub(in crate::nowhere) fn close(&self) {
         let removed_entries = {
             let mut st = self.lock_state();
             st.reassembly.clear();
@@ -240,14 +240,14 @@ impl Table {
     }
 }
 
-pub(super) struct Registration {
+pub(in crate::nowhere) struct Registration {
     table: Arc<Table>,
     id: FlowId,
     signal: Arc<RouteSignal>,
 }
 
 impl Registration {
-    pub(super) fn activate(self, conn: &quinn::Connection) -> io::Result<(Read, Write, Control)> {
+    pub(in crate::nowhere) fn activate(self, conn: &quinn::Connection) -> io::Result<(Read, Write, Control)> {
         {
             let mut st = self.table.lock_state();
             let slot = st
@@ -293,22 +293,22 @@ impl Drop for Registration {
     }
 }
 
-pub(super) struct Control(Registration);
+pub(in crate::nowhere) struct Control(Registration);
 
 impl Control {
-    pub(super) async fn ended(&self) {
+    pub(in crate::nowhere) async fn ended(&self) {
         self.0.signal.stop.cancelled().await;
     }
 }
 
-pub(super) struct Read {
+pub(in crate::nowhere) struct Read {
     table: Arc<Table>,
     id: FlowId,
     signal: Arc<RouteSignal>,
 }
 
 impl Read {
-    pub(super) async fn recv(&mut self) -> io::Result<Option<(Destination, Vec<u8>)>> {
+    pub(in crate::nowhere) async fn recv(&mut self) -> io::Result<Option<(Destination, Vec<u8>)>> {
         loop {
             if self.signal.stop.is_cancelled() {
                 return Ok(None);
@@ -340,7 +340,7 @@ impl Read {
     }
 }
 
-pub(super) struct Write {
+pub(in crate::nowhere) struct Write {
     conn: quinn::Connection,
     id: FlowId,
     packet_ids: NextPacketId,
@@ -350,7 +350,7 @@ pub(super) struct Write {
 }
 
 impl Write {
-    pub(super) async fn send(&mut self, target: &Destination, payload: &[u8]) -> io::Result<()> {
+    pub(in crate::nowhere) async fn send(&mut self, target: &Destination, payload: &[u8]) -> io::Result<()> {
         if target.network() != Network::Udp {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
@@ -384,7 +384,7 @@ impl Write {
         Ok(())
     }
 
-    pub(super) fn stop(&self) {
+    pub(in crate::nowhere) fn stop(&self) {
         if !self.stop.is_cancelled() {
             if let Ok(close_bytes) = (QuicUdpFrame::Close { flow_id: self.id }).encode_to_bytes()
                 && self.conn.send_datagram(close_bytes).is_err()

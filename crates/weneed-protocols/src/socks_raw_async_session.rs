@@ -39,6 +39,8 @@ use crate::{SocksRelayDirection, SocksSessionError};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RawAcknowledgement {
     NotApplicable,
+    /// Accepted inbound connection authenticated and detached into a background carrier pool.
+    DetachedCarrier,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AsyncRawSocksSessionTermination {
@@ -110,6 +112,10 @@ impl AsyncRawSocksSessionReport {
         self.apply_first_failure(io.first_failure);
         self.io = io;
     }
+
+    pub fn mark_detached_carrier(&mut self) {
+        self.acknowledgement = RawAcknowledgement::DetachedCarrier;
+    }
 }
 impl NativeFrontendReport for AsyncRawSocksSessionReport {
     type End = AsyncRawSocksSessionTermination;
@@ -132,6 +138,9 @@ impl NativeFrontendReport for AsyncRawSocksSessionReport {
     }
     fn counters_mut(&mut self) -> &mut AsyncSocksSessionCounters {
         &mut self.counters
+    }
+    fn is_detached_carrier(&self) -> bool {
+        self.acknowledgement == RawAcknowledgement::DetachedCarrier
     }
     fn observe(
         &mut self,

@@ -92,6 +92,25 @@ impl<R, S> NativeRoutePlanner<R, S> {
     pub(crate) fn outbound_groups(&self) -> Option<&crate::OutboundGroupRegistry> {
         self.routes.outbound_groups()
     }
+
+    pub(crate) fn dispatcher_arc(&self) -> Arc<TcpDispatcher<R, S>> {
+        Arc::clone(&self.routes)
+    }
+}
+
+#[cfg(feature = "udp-relay")]
+impl<R, S> NativeRoutePlanner<R, S>
+where
+    R: Resolver,
+    S: AddressSelector,
+{
+    pub(crate) fn try_plan_unaddressed_udp(
+        &self,
+        req: &weneed_protocols::udp_hooks::UnaddressedMultiTargetUdpRequest<'_>,
+        leaf_supports: impl Fn(usize) -> bool,
+    ) -> Result<Option<crate::tcp_dispatcher::UnaddressedUdpRoutePlan>, TcpDispatchError> {
+        self.routes.try_plan_unaddressed_udp(req, leaf_supports)
+    }
 }
 
 impl<R, S> NativeRoutePlanner<R, S>

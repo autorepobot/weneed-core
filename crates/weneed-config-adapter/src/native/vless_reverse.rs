@@ -403,7 +403,7 @@ fn condition_may_match_inbound(cond: &Condition, tag: &str, proto: InboundProtoc
     }
 }
 
-fn collect_reachable_route_tags<'a>(
+pub(super) fn collect_reachable_route_tags<'a>(
     rules: &'a [NativeRouteRule],
     tag: &str,
     proto: InboundProtocol,

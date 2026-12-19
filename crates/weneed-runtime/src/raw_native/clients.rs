@@ -267,3 +267,63 @@ impl DatagramAdapter for weneed_protocols::nowhere::Vector {
         ))
     }
 }
+
+#[cfg(feature = "transport-nowhere")]
+impl StreamAdapter for weneed_protocols::nowhere::PortalEgressOutbound {
+    fn connect<'a>(
+        &'a self,
+        request: RelayRequest<'a>,
+        facts: Arc<RawSessionFacts>,
+    ) -> NativeFuture<'a, Result<RawUploadReady, VlessRawFailure>> {
+        Box::pin(self.connect(
+            request.target,
+            request.deadline,
+            request.cancel,
+            facts,
+            request.scope,
+        ))
+    }
+
+    #[cfg(feature = "udp-relay")]
+    fn datagrams(self: Arc<Self>) -> Option<Arc<dyn DatagramAdapter>> {
+        Some(self)
+    }
+}
+
+#[cfg(all(feature = "udp-relay", feature = "transport-nowhere"))]
+impl DatagramAdapter for weneed_protocols::nowhere::PortalEgressOutbound {
+    fn supports_multiple_targets(&self) -> bool {
+        true
+    }
+
+    fn supports_unaddressed_preopen(&self) -> bool {
+        true
+    }
+
+    fn associate<'a>(
+        &'a self,
+        request: RelayRequest<'a>,
+        allow_multi_target: bool,
+    ) -> NativeFuture<'a, Result<UdpConnection, UdpDispatchError>> {
+        Box::pin(self.associate(
+            request.target,
+            allow_multi_target,
+            request.deadline,
+            request.cancel,
+            request.scope,
+        ))
+    }
+
+    fn open_unaddressed_multi_target<'a>(
+        &'a self,
+        deadline: std::time::Instant,
+        cancel: &'a weneed_reality_server_flight::CancellationToken,
+    ) -> Option<
+        NativeFuture<
+            'a,
+            Result<weneed_protocols::udp_hooks::MultiTargetUdpPair, UdpDispatchError>,
+        >,
+    > {
+        Some(Box::pin(self.open_multi_target_pair(deadline, cancel)))
+    }
+}

@@ -31,8 +31,10 @@ pub(crate) use async_engine::PortalSession;
 pub use async_engine::{
     ActiveReversePools, BridgeDispatchTargets, BridgePool, BridgeStartup, PortalOutboundEndpoint,
     PortalPool, PortalRegistry, ReverseIoRuntime, ReverseReloadHandoffGuard,
-    ReverseReloadHandoffHandle, ReverseShutdown, ReverseStreamReader, ReverseStreamWriter, ReverseUdpReader,
-    ReverseUdpWriter, ReverseUploadReady, current_reverse_handoff, enter_reverse_reload_handoff,
+    ReverseReloadHandoffHandle, ReverseShutdown, ReverseStreamReader, ReverseStreamWriter,
+    ReverseTransaction, ReverseUdpReader, ReverseUdpWriter, ReverseUploadReady,
+    current_reverse_handoff, enter_reverse_reload_handoff, prepare_vless_reverse_pools,
+    stage_vless_reverse,
 };
 
 #[cfg(test)]

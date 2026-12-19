@@ -149,6 +149,15 @@ pub use native::{
     NativeXhttpQuicPlan, NativeXmuxCapacity, NativeXmuxPlan, NativeXmuxRange, XhttpHttpVersion,
     XhttpVersions,
 };
+pub use native::{
+    DEFAULT_NOWHERE_EGRESS_MAX_PENDING_TLS, DEFAULT_NOWHERE_EGRESS_RECONNECT_INTERVAL_SECS,
+    DEFAULT_NOWHERE_EGRESS_TLS_POOL_MAX, DEFAULT_NOWHERE_EGRESS_TLS_STANDBY_TTL_SECS,
+    MAX_NOWHERE_EGRESS_MAX_PENDING_TLS, MAX_NOWHERE_EGRESS_RECONNECT_INTERVAL_SECS,
+    MAX_NOWHERE_EGRESS_TLS_POOL_MAX, MAX_NOWHERE_EGRESS_TLS_STANDBY_TTL_SECS,
+    MIN_NOWHERE_EGRESS_MAX_PENDING_TLS, MIN_NOWHERE_EGRESS_RECONNECT_INTERVAL_SECS,
+    MIN_NOWHERE_EGRESS_TLS_POOL_MAX, MIN_NOWHERE_EGRESS_TLS_STANDBY_TTL_SECS,
+    NativeNowhereEgressInboundPlan, NativeNowhereEgressOutboundPlan,
+};
 pub use native::{NativeVlessReverseInboundPlan, NativeVlessReverseOutboundPlan};
 pub use native::{
     AcmeAccountWire, AcmeAuthorizationWire, AcmeChallengeWire, AcmeDirectoryMetaWire,

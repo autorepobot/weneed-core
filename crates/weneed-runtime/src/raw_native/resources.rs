@@ -12,6 +12,8 @@ pub(crate) struct RelayOwners {
     pub(super) quic: weneed_quic_transport::runtime::SessionOwners,
     #[cfg(feature = "transport-hysteria2")]
     pub(super) pending_dispatchers: Vec<crate::hysteria2::Hysteria2OutboundEndpoint>,
+    #[cfg(feature = "transport-nowhere")]
+    pub(crate) nowhere_egress: Vec<weneed_protocols::nowhere::PortalEgressOutbound>,
     pub(super) http: Vec<crate::proxy_outbound::HttpOutboundEndpoint>,
 }
 

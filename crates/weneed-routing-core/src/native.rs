@@ -583,6 +583,7 @@ pub struct MatchTarget<'a> {
     source_hostname: Option<&'a str>,
     host_env: Option<&'a HostNetworkSnapshot>,
     route_time: Option<RouteTime>,
+    unaddressed_target: bool,
     matched_asn: std::sync::OnceLock<Box<str>>,
 }
 
@@ -626,6 +627,53 @@ impl<'a> MatchTarget<'a> {
             source_hostname: None,
             host_env: None,
             route_time: None,
+            unaddressed_target: false,
+            matched_asn: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Adapts an ingress flow before its first addressed packet arrives so
+    /// 3-valued Kleene evaluation reports [`Truth::Unknown`] on any destination
+    /// host, IP, port, payload-sniff, or `HasDomain` predicate.
+    #[must_use]
+    pub const fn unaddressed_flow(network: Network) -> Self {
+        let route_network = match network {
+            Network::Tcp => RouteNetwork::Tcp,
+            Network::Udp => RouteNetwork::Udp,
+        };
+        Self {
+            domain: None,
+            ip: None,
+            port: None,
+            network: Some(network),
+            route_network: Some(route_network),
+            resolved_ips: &[],
+            source: None,
+            inbound: None,
+            user: None,
+            route_id: None,
+            query_type: None,
+            query_client_subnet: None,
+            query_dnssec: false,
+            preferred_resolvers: None,
+            dns_response: None,
+            inbound_domain: None,
+            process_name: None,
+            process_path: None,
+            package_name: None,
+            os_user: None,
+            os_uid: None,
+            source_rewritten: false,
+            local_addr: None,
+            dscp: None,
+            sniff_protocol: None,
+            sniff_client: None,
+            http_attrs: None,
+            source_mac: None,
+            source_hostname: None,
+            host_env: None,
+            route_time: None,
+            unaddressed_target: true,
             matched_asn: std::sync::OnceLock::new(),
         }
     }
@@ -665,6 +713,7 @@ impl<'a> MatchTarget<'a> {
             source_hostname: None,
             host_env: None,
             route_time: None,
+            unaddressed_target: false,
             matched_asn: std::sync::OnceLock::new(),
         }
     }
@@ -708,6 +757,7 @@ impl<'a> MatchTarget<'a> {
             source_hostname: None,
             host_env: None,
             route_time: None,
+            unaddressed_target: false,
             matched_asn: std::sync::OnceLock::new(),
         }
     }
@@ -737,7 +787,7 @@ impl<'a> MatchTarget<'a> {
     pub fn with_ingress(mut self, ingress: IngressContext<'a>) -> Self {
         self.user = ingress.user;
         self.route_id = ingress.route_id;
-        if ingress.inbound_target_unknown {
+        if self.unaddressed_target || ingress.inbound_target_unknown {
             self.inbound_domain = None;
         } else if let Some(inbound_domain) = ingress.inbound_domain {
             self.inbound_domain = Some(inbound_domain);
@@ -791,7 +841,8 @@ impl<'a> MatchTarget<'a> {
         if ingress.route_time.is_some() {
             self.route_time = ingress.route_time;
         }
-        if self.domain.is_none()
+        if !self.unaddressed_target
+            && self.domain.is_none()
             && let Some(mapped) = ingress.mapped_domain
         {
             self.domain = Some(mapped);
@@ -1256,7 +1307,13 @@ impl Condition {
             Self::TargetIpVersion { ipv4, ipv6 } => {
                 target.effective_ip_matches(|ip| if ip.is_ipv4() { *ipv4 } else { *ipv6 })
             }
-            Self::HasDomain(expected) => Truth::from(target.domain.is_some() == *expected),
+            Self::HasDomain(expected) => {
+                if target.unaddressed_target {
+                    Truth::Unknown
+                } else {
+                    Truth::from(target.domain.is_some() == *expected)
+                }
+            }
             Self::InboundTargetType { domain, ip } => {
                 optional(target.inbound_domain, |was_domain| {
                     if was_domain { *domain } else { *ip }
@@ -1758,7 +1815,7 @@ pub struct RouteOptions {
 }
 
 impl RouteOptions {
-    pub(crate) fn apply(&mut self, options: &Self) {
+    pub fn apply(&mut self, options: &Self) {
         if let Some(address) = &options.address {
             self.address = Some(address.clone());
         }
@@ -2242,5 +2299,66 @@ mod anytls_tests {
             ..Default::default()
         });
         assert_eq!(cond_user.evaluate(&wrong_case), Truth::False);
+    }
+
+    #[test]
+    fn unaddressed_flow_yields_unknown_on_destination_predicates() {
+        let id = InboundIdentity::new("portal-in", InboundProtocol::Nowhere);
+        let peer: SocketAddr = "127.0.0.1:54000".parse().expect("valid peer socket");
+        let target = MatchTarget::unaddressed_flow(Network::Udp).with_ingress(IngressContext {
+            inbound: Some(&id),
+            source: Some(peer),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            Condition::Network(Box::new([Network::Udp])).evaluate(&target),
+            Truth::True
+        );
+        assert_eq!(
+            Condition::Network(Box::new([Network::Tcp])).evaluate(&target),
+            Truth::False
+        );
+        assert_eq!(
+            Condition::Inbound(Box::new([Box::from("portal-in")])).evaluate(&target),
+            Truth::True
+        );
+        assert_eq!(
+            Condition::Inbound(Box::new([Box::from("other-in")])).evaluate(&target),
+            Truth::False
+        );
+        assert_eq!(Condition::HasDomain(true).evaluate(&target), Truth::Unknown);
+        assert_eq!(
+            Condition::HasDomain(false).evaluate(&target),
+            Truth::Unknown
+        );
+        assert_eq!(
+            Condition::Not(Box::new(Condition::HasDomain(false))).evaluate(&target),
+            Truth::Unknown
+        );
+        assert_eq!(
+            Condition::TargetIpIsPrivate(true).evaluate(&target),
+            Truth::Unknown
+        );
+        assert_eq!(
+            Condition::TargetPort(Box::new([PortRange::single(53)])).evaluate(&target),
+            Truth::Unknown
+        );
+        assert_eq!(
+            Condition::All(Box::new([
+                Condition::Network(Box::new([Network::Tcp])),
+                Condition::TargetPort(Box::new([PortRange::single(53)])),
+            ]))
+            .evaluate(&target),
+            Truth::False
+        );
+        assert_eq!(
+            Condition::All(Box::new([
+                Condition::Network(Box::new([Network::Udp])),
+                Condition::TargetPort(Box::new([PortRange::single(53)])),
+            ]))
+            .evaluate(&target),
+            Truth::Unknown
+        );
     }
 }

@@ -93,6 +93,7 @@ fn prepare(
                 udp,
                 icmp: false,
             },
+            forbids_detour: false,
         },
         EndpointTransport::Relay(Binding::new(adapter)),
     );
@@ -325,6 +326,7 @@ async fn configured_capabilities_control_a_fixed_target_adapter() {
                     udp,
                     icmp,
                 },
+                forbids_detour: false,
             },
             EndpointTransport::Relay(Binding::new(Fixed)),
         )

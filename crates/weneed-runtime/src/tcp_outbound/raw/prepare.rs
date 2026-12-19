@@ -78,6 +78,7 @@ where
         || config.outbounds().iter().any(|outbound| {
             outbound.dial_options().detour_index.is_some()
                 || matches!(outbound.protocol(), OutboundProtocolPlan::VlessReverse(rev) if rev.udp_relay())
+                || matches!(outbound.protocol(), OutboundProtocolPlan::NowhereEgress(eg) if eg.udp_relay())
         })
         || config.dns().and_then(weneed_config_adapter::DnsPlan::native).is_some_and(|dns| {
             dns.resolvers().any(|r| r.server().is_some_and(|s| s.detour_index.is_some()))
@@ -361,7 +362,7 @@ where
     }
     let (portal_registry, _) = crate::vless_reverse::PortalRegistry::from_config(
         config,
-        crate::vless_reverse::current_reverse_handoff().as_ref(),
+        weneed_protocols::reverse::current_reverse_handoff().as_ref(),
     )
     .map_err(|_| unsupported("vlessReverse runtime initialization failed"))?;
     let portal_registry = Arc::new(portal_registry);
@@ -373,6 +374,18 @@ where
         })
         .collect();
     portal_registry.bind_endpoints(&portal_ref_slice);
+    #[cfg(feature = "transport-nowhere")]
+    let nowhere_egress_registry = {
+        let reg = weneed_protocols::nowhere::PortalEgressRegistry::from_config(
+            config,
+            weneed_protocols::reverse::current_reverse_handoff().as_ref(),
+        )
+        .map_err(|_| unsupported("nowhereEgress runtime initialization failed"))?;
+        let refs: Vec<&weneed_protocols::nowhere::PortalEgressOutbound> =
+            relays.nowhere_egress.iter().collect();
+        reg.bind_endpoints(&refs);
+        Arc::new(reg)
+    };
     #[cfg(feature = "transport-grpc")]
     let grpc = (!grpc.is_empty()).then_some(grpc);
     let counters = Arc::new(DispatcherCounters::default());
@@ -473,6 +486,7 @@ where
         .with_outbound_platforms(Arc::clone(&outbound_platforms))
         .with_active_tun_subnets(active_tun_subnets.clone(), Arc::clone(&outbound_netns))
         .with_stream_budget(streams.clone())
+        .with_resource_budgets(Arc::clone(&resource_budgets))
         .with_log_runtime(Arc::clone(&log_runtime));
         Some(Arc::new(udp) as Arc<dyn weneed_protocols::udp_hooks::UdpDispatcher>)
     } else {
@@ -640,6 +654,8 @@ where
         selector: bundle_selector,
         outbound_tags: bundle_outbound_tags,
         portal_registry,
+        #[cfg(feature = "transport-nowhere")]
+        nowhere_egress_registry,
         #[cfg(feature = "tun-tcp")]
         active_tun_subnets,
         wireguard_endpoints,

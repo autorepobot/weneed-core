@@ -7,19 +7,20 @@
 use crate::api_runtime::{ApiHandoffGuard, ReloadReservation, enter_api_handoff};
 use crate::config_driven_dns::{fake_ip, state_store};
 use crate::inbound_accounts::InboundAccountManager;
-use crate::{CoreControl, CoreInstance, netns_runtime, system_proxy, vless_reverse};
+use crate::{CoreControl, CoreInstance, netns_runtime, system_proxy};
+use weneed_protocols::reverse;
 
 use super::CoreReloadOptions;
 
 pub(super) struct Preparation {
-    reverse: vless_reverse::ReverseReloadHandoffGuard,
+    reverse: reverse::ReverseReloadHandoffGuard,
     netns: netns_runtime::LinuxNetnsHandoffGuard,
 }
 
 impl Preparation {
     pub(super) fn enter(previous: &CoreControl) -> Self {
         Self {
-            reverse: vless_reverse::enter_reverse_reload_handoff(
+            reverse: reverse::enter_reverse_reload_handoff(
                 previous.reverse_handoff_handle().as_ref(),
             ),
             netns: netns_runtime::enter_linux_netns_handoff(

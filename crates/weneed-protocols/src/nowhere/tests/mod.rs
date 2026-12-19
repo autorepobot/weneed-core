@@ -3,6 +3,7 @@
 
 //! Unit and loopback integration tests for the Nowhere (`NW3`) protocol engine.
 
+mod egress_loopback;
 mod fixture;
 #[cfg(all(feature = "quic", feature = "udp-relay"))]
 mod quic_loopback;

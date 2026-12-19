@@ -18,7 +18,7 @@ use crate::udp_hooks::{
 struct NowhereUdpAssociation {
     pair: MultiTargetUdpPair,
     target: Destination,
-    lease: PathLease,
+    lease: Option<PathLease>,
     multi: bool,
 }
 
@@ -29,7 +29,7 @@ struct FixedTargetWriter(Box<dyn ProtocolMultiTargetUdpWriter>, Destination);
 pub(super) fn association(
     pair: MultiTargetUdpPair,
     target: &Destination,
-    lease: PathLease,
+    lease: Option<PathLease>,
     multi: bool,
 ) -> UdpConnection {
     UdpConnection::from_boxed(Box::new(NowhereUdpAssociation {
@@ -69,7 +69,7 @@ impl ProtocolUdpWriter for FixedTargetWriter {
 
 impl ProtocolUdpConnection for NowhereUdpAssociation {
     fn lease(&self) -> Option<PathLease> {
-        Some(self.lease.clone())
+        self.lease.clone()
     }
 
     fn split_boxed(self: Box<Self>) -> (UdpReader, UdpWriter) {

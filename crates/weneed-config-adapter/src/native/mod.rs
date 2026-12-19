@@ -45,6 +45,7 @@ mod hysteria_realm;
 mod lifecycle;
 mod log;
 mod nowhere;
+mod nowhere_egress;
 mod ntp;
 mod proxy_outbound;
 mod quic;
@@ -277,6 +278,15 @@ pub use xhttp::{
     NativeXhttpHeaderLimits, NativeXhttpInboundLimits, NativeXhttpPlan, NativeXmuxCapacity,
     NativeXmuxPlan, NativeXmuxRange, XhttpHttpVersion, XhttpVersions,
 };
+pub use nowhere_egress::{
+    DEFAULT_NOWHERE_EGRESS_MAX_PENDING_TLS, DEFAULT_NOWHERE_EGRESS_RECONNECT_INTERVAL_SECS,
+    DEFAULT_NOWHERE_EGRESS_TLS_POOL_MAX, DEFAULT_NOWHERE_EGRESS_TLS_STANDBY_TTL_SECS,
+    MAX_NOWHERE_EGRESS_MAX_PENDING_TLS, MAX_NOWHERE_EGRESS_RECONNECT_INTERVAL_SECS,
+    MAX_NOWHERE_EGRESS_TLS_POOL_MAX, MAX_NOWHERE_EGRESS_TLS_STANDBY_TTL_SECS,
+    MIN_NOWHERE_EGRESS_MAX_PENDING_TLS, MIN_NOWHERE_EGRESS_RECONNECT_INTERVAL_SECS,
+    MIN_NOWHERE_EGRESS_TLS_POOL_MAX, MIN_NOWHERE_EGRESS_TLS_STANDBY_TTL_SECS,
+    NativeNowhereEgressInboundPlan, NativeNowhereEgressOutboundPlan,
+};
 pub use vless_reverse::{NativeVlessReverseInboundPlan, NativeVlessReverseOutboundPlan};
 
 use dial::{
@@ -362,6 +372,7 @@ pub(crate) fn compile_for_platform(
     }
     root.validate_allowed_fields(&ROOT_FIELDS)?;
     let reverse_identities = vless_reverse::identity::Inputs::collect(&root);
+    let nowhere_egress_identities = nowhere_egress::identity::Inputs::collect(&root);
     let mut warnings = Vec::new();
     optional_string(&mut root, "$schema")?;
     let general = parse_general(
@@ -454,6 +465,14 @@ pub(crate) fn compile_for_platform(
         .iter()
         .filter_map(|inbound| inbound.vless_reverse().map(|rev| rev.outbound_tag().to_owned()))
         .collect();
+    let nowhere_egress_bound_tags: HashSet<String> = inbounds
+        .iter()
+        .filter_map(|inbound| {
+            inbound
+                .nowhere_egress()
+                .map(|eg| eg.outbound_tag().to_owned())
+        })
+        .collect();
     certificates.apply_sni_router_acme_ip_mappings(&mut inbounds, &dns_inbounds);
     let has_route_consuming_inbound = tuns.iter().any(|tun| tun.detour().is_none())
         || pending_endpoints.iter().any(|ep| ep.settings.accept_inbound)
@@ -462,6 +481,9 @@ pub(crate) fn compile_for_platform(
                 || inbound
                     .vless_reverse()
                     .is_some_and(|r| r.detour_tag().is_some())
+                || inbound
+                    .nowhere_egress()
+                    .is_some_and(|eg| eg.detour_tag().is_some())
             {
                 return false;
             }
@@ -497,6 +519,9 @@ pub(crate) fn compile_for_platform(
                 || inb
                     .vless_reverse()
                     .is_some_and(|r| r.detour_tag().is_some())
+                || inb
+                    .nowhere_egress()
+                    .is_some_and(|eg| eg.detour_tag().is_some())
                 || matches!(inb.protocol(), InboundProtocolPlan::SniRouter(_))
         })
         .map(|inb| inb.tag().to_owned())
@@ -663,8 +688,9 @@ pub(crate) fn compile_for_platform(
         parse_outbounds(
             outbound_values,
             &OutboundTagRefs {
-                inbound_only_tags: &inbound_only_tags,
-                reverse_bound_outbound_tags: &reverse_bound_outbound_tags,
+                inbound_only: &inbound_only_tags,
+                vless_reverse_bound: &reverse_bound_outbound_tags,
+                nowhere_egress_bound: &nowhere_egress_bound_tags,
             },
             &OutboundCompileDefaults {
                 limits: general.limits,
@@ -700,6 +726,7 @@ pub(crate) fn compile_for_platform(
         &mut wg_plans,
         &mut dns,
         &reverse_bound_outbound_tags,
+        &nowhere_egress_bound_tags,
     )?;
     let mut endpoints = Vec::with_capacity(wg_plans.len());
     for (wg_plan, connect_timeout_secs) in wg_plans {
@@ -1013,6 +1040,21 @@ pub(crate) fn compile_for_platform(
             certificates: &certificate_providers,
             rule_sets: runtime_rule_sets.as_ref(),
             limits: general.limits,
+        },
+        &mut warnings,
+    )?;
+    nowhere_egress::finalize_and_validate(
+        &mut inbounds,
+        &mut outbounds,
+        &nowhere_egress::NowhereEgressValidationContext {
+            peer_inputs: &nowhere_egress_identities,
+            outbound_digests: &outbound_digests,
+            routing: routing.as_ref(),
+            dns: &dns,
+            ntp: &ntp,
+            api: &api,
+            certificates: &certificate_providers,
+            rule_sets: runtime_rule_sets.as_ref(),
         },
         &mut warnings,
     )?;

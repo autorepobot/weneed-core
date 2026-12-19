@@ -28,7 +28,7 @@ pub(super) struct RunOwnerArgs<'a> {
     pub(super) prepared: PreparedNativeRawCore,
     pub(super) startup: Option<super::StartupIo>,
     pub(super) live_reload: Option<&'a Arc<crate::live_reload::LiveReloadRegistry>>,
-    pub(super) caller_reverse_handoff: Option<&'a crate::vless_reverse::ActiveReversePools>,
+    pub(super) caller_reverse_handoff: Option<&'a weneed_protocols::reverse::ActiveReversePools>,
     pub(super) parent: &'a CancellationToken,
     pub(super) stop: &'a CancellationToken,
     pub(super) session_stop: &'a CancellationToken,
@@ -107,16 +107,27 @@ impl RunOwnerArgs<'_> {
             let _context = runtime.enter();
             super::unix::Listeners::bind(&services, self.accept_stop)?
         };
-        self.prepared.reverse_handoff.pools.prepare(
-            &crate::vless_reverse::BridgeStartup {
+        let mut reverse_tx = weneed_protocols::reverse::ReverseTransaction::default();
+        {
+            let reverse_startup = weneed_protocols::reverse::ReverseStartupContext {
                 services: &services,
                 platform: &self.prepared.bundle.platform,
                 client: self.prepared.client_config.as_ref(),
                 enforcer: &self.prepared.bundle.policy_enforcer,
                 policy: policy.listener().session(),
-            },
-            self.caller_reverse_handoff,
-        )?;
+            };
+            crate::vless_reverse::stage_vless_reverse(
+                &mut reverse_tx,
+                &reverse_startup,
+                self.caller_reverse_handoff,
+            )?;
+            #[cfg(feature = "transport-nowhere")]
+            weneed_protocols::nowhere::stage_nowhere_egress(
+                &reverse_startup,
+                self.caller_reverse_handoff,
+                &mut reverse_tx,
+            )?;
+        }
         runtime.block_on(async {
             #[cfg(feature = "transport-xhttp")]
             super::xhttp_listeners::start(
@@ -156,6 +167,10 @@ impl RunOwnerArgs<'_> {
             self.start_endpoints(endpoints, &services).await?;
             listeners.check()?;
             self.check_running()?;
+            self.prepared
+                .reverse_handoff
+                .pools
+                .commit_transaction(reverse_tx, self.caller_reverse_handoff)?;
             let control = super::admission::Control {
                 session_stop: self.session_stop,
                 accept_stop: self.accept_stop,
@@ -328,6 +343,14 @@ pub(super) fn run_owner(mut args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport 
         _ => None,
     };
     drop(runtime);
+    if closed.is_some() {
+        prepared.bundle.platform.network_authority().stop();
+    }
+    while observer.has_active_ingress()
+        && shutdown_started.elapsed() < policy.shutdown_timeout()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     report.dispatcher = prepared.bundle.counters.snapshot();
     #[cfg(target_os = "linux")]
     prepared

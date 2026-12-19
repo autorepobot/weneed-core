@@ -1448,11 +1448,25 @@ fn still_authorized_rejects_cancelled_auth_revoke_before_state_swap() {
 fn clash_summary_and_catalog_project_nowhere_outbound() {
     let raw = serde_json::json!({
         "general": {"schema": {"major": 1, "minor": 0}},
-        "inbound": [{
-            "tag": "socks-in",
-            "protocol": "socks",
-            "listen": {"address": "127.0.0.1", "port": 19190}
-        }],
+        "inbound": [
+            {
+                "tag": "socks-in",
+                "protocol": "socks",
+                "listen": {"address": "127.0.0.1", "port": 19190}
+            },
+            {
+                "tag": "nw-portal",
+                "protocol": "nowhere",
+                "listen": {"address": "127.0.0.1", "port": 19191},
+                "settings": {"key": "0123456789abcdef0123456789abcdef"},
+                "security": {
+                    "type": "tls",
+                    "settings": {
+                        "certificates": [{"cert": "/tmp/nw.crt", "key": "/tmp/nw.key"}]
+                    }
+                }
+            }
+        ],
         "outbound": [
             {
                 "tag": "nw-quic",
@@ -1481,6 +1495,11 @@ fn clash_summary_and_catalog_project_nowhere_outbound() {
                     "type": "tls",
                     "settings": {"serverName": "nowhere.example"}
                 }
+            },
+            {
+                "tag": "nw-egress",
+                "protocol": "nowhereEgress",
+                "settings": {"inbound": "nw-portal", "udpRelay": true}
             }
         ],
         "route": {"final": "nw-quic"}
@@ -1488,11 +1507,14 @@ fn clash_summary_and_catalog_project_nowhere_outbound() {
     let plan = weneed_config_adapter::parse_native_config_json(&raw.to_string())
         .expect("parse Nowhere outbound config");
     let summary = ApiClashConfigSummary::from_config(&plan);
-    assert_eq!(summary.leaf_outbounds.len(), 2);
+    assert_eq!(summary.leaf_outbounds.len(), 3);
     assert_eq!(summary.leaf_outbounds[0].tag.as_ref(), "nw-quic");
     assert_eq!(summary.leaf_outbounds[0].clash_type, "Nowhere");
     assert!(summary.leaf_outbounds[0].udp);
     assert_eq!(summary.leaf_outbounds[1].tag.as_ref(), "nw-tls-tcp-only");
     assert_eq!(summary.leaf_outbounds[1].clash_type, "Nowhere");
     assert!(!summary.leaf_outbounds[1].udp);
+    assert_eq!(summary.leaf_outbounds[2].tag.as_ref(), "nw-egress");
+    assert_eq!(summary.leaf_outbounds[2].clash_type, "NowhereEgress");
+    assert!(summary.leaf_outbounds[2].udp);
 }

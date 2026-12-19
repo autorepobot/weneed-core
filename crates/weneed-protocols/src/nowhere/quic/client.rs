@@ -8,10 +8,10 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use weneed_config_adapter::{NativeNowhereOutboundPlan, NowhereCarrier, OutboundHandlerPlan};
-use weneed_nowhere_wire::auth::AuthKeys;
+use weneed_nowhere_wire::auth::{AuthKeys, AuthRole};
 use weneed_nowhere_wire::morph::MorphKeys;
 use weneed_nowhere_wire::quic_frames::{FlowId, QuicStreamInitiator};
 use weneed_quic_transport::runtime::{
@@ -25,7 +25,8 @@ use super::super::stream;
 use super::super::vector::{Attempt, AttemptKind, Open};
 #[cfg(feature = "udp-relay")]
 use super::{datagram, routes::Table};
-use super::establish::{Peer, cancelled_failure, platform_failure};
+use super::establish::{Peer, PeerRoleParams, cancelled_failure, platform_failure};
+use super::transport;
 use crate::vless_raw_native::{
     RawEndpointPrepareContext, VlessRawPrepareError as PrepareError,
 };
@@ -41,7 +42,12 @@ pub(in crate::nowhere) struct Client {
     peer: Arc<Peer>,
 }
 
-pub(super) struct Session {
+pub(in crate::nowhere) struct QuicEgressClient {
+    pool: Arc<SessionPool<Session>>,
+    peer: Arc<Peer>,
+}
+
+pub(in crate::nowhere) struct Session {
     conn: quinn::Connection,
     lease: PathLease,
     scope: Option<ResolverScope>,
@@ -76,6 +82,32 @@ impl Session {
             routes,
             tasks,
         })
+    }
+
+    #[must_use]
+    pub(in crate::nowhere) const fn connection(&self) -> &quinn::Connection {
+        &self.conn
+    }
+
+    #[must_use]
+    pub(in crate::nowhere) const fn lease(&self) -> &PathLease {
+        &self.lease
+    }
+
+    #[cfg(feature = "udp-relay")]
+    #[must_use]
+    pub(in crate::nowhere) const fn routes(&self) -> Option<&Arc<Table>> {
+        self.routes.as_ref()
+    }
+
+    pub(in crate::nowhere) fn retire_now(&self, close_code: u32) {
+        self.retired.store(true, Ordering::Release);
+        #[cfg(feature = "udp-relay")]
+        if let Some(ref table) = self.routes {
+            table.close();
+        }
+        self.conn.close(close_code.into(), b"");
+        self.release.cancel();
     }
 
     fn available(&self) -> bool {
@@ -151,6 +183,73 @@ impl ActiveFlowGuard {
     }
 }
 
+impl QuicEgressClient {
+    pub(in crate::nowhere) fn prepare(
+        outbound: &OutboundHandlerPlan,
+        plan: &NativeNowhereOutboundPlan,
+        ctx: &RawEndpointPrepareContext<'_>,
+        auth_keys: AuthKeys,
+        morph_keys: MorphKeys,
+        global_max_streams_per_conn: u32,
+    ) -> Result<Arc<Self>, PrepareError> {
+        let pool = SessionPool::new();
+        let node_max = plan
+            .quic()
+            .map_or(256, |cfg| if cfg.max_open_streams == 0 { 256 } else { cfg.max_open_streams });
+        let max_incoming_bidi_streams =
+            transport::effective_stream_limit(node_max, global_max_streams_per_conn);
+        let peer = Peer::prepare_with_role(
+            outbound,
+            plan,
+            ctx,
+            auth_keys,
+            morph_keys,
+            PeerRoleParams {
+                role: AuthRole::Egress,
+                max_incoming_bidi_streams,
+                stop: pool.stop_signal().clone(),
+            },
+        )?;
+        Ok(Arc::new(Self { pool, peer }))
+    }
+
+    #[must_use]
+    pub(in crate::nowhere) fn handshake_timeout(&self) -> Duration {
+        self.peer.handshake_timeout()
+    }
+
+    pub(in crate::nowhere) async fn connect_fresh(
+        &self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<Session>, Failure> {
+        let cancel_c = cancel.clone();
+        let peer = Arc::clone(&self.peer);
+        self.pool
+            .acquire(
+                deadline,
+                cancel,
+                |sessions| {
+                    sessions.retain(|s| s.available());
+                    None
+                },
+                move |drivers, resources| async move {
+                    peer.establish(deadline, &cancel_c, None, drivers, resources)
+                        .await
+                },
+            )
+            .await
+    }
+
+    pub(in crate::nowhere) fn request_stop(&self, deadline: Instant) {
+        self.pool.request_stop(deadline);
+    }
+
+    pub(in crate::nowhere) async fn shutdown(&self, deadline: Instant) {
+        self.pool.shutdown(deadline).await;
+    }
+}
+
 impl Client {
     pub(in crate::nowhere) fn prepare(
         outbound: &OutboundHandlerPlan,
@@ -160,13 +259,17 @@ impl Client {
         morph_keys: MorphKeys,
     ) -> Result<Arc<Self>, PrepareError> {
         let pool = SessionPool::new();
-        let peer = Peer::prepare(
+        let peer = Peer::prepare_with_role(
             outbound,
             plan,
             ctx,
             auth_keys,
             morph_keys,
-            pool.stop_signal().clone(),
+            PeerRoleParams {
+                role: AuthRole::Vector,
+                max_incoming_bidi_streams: 0,
+                stop: pool.stop_signal().clone(),
+            },
         )?;
         Ok(Arc::new(Self { pool, peer }))
     }

@@ -767,6 +767,13 @@ pub trait NativeFrontendReport: Sized + Send {
     fn set_close_duration(&mut self, duration: Duration);
     fn finish_session_time(&mut self, duration: Duration);
     fn finish_relay(&mut self, downlink_eof_at: Option<Instant>, at: Instant, admitted_at: Instant);
+
+    /// Returns `true` when the accepted connection detached into a long-lived background carrier
+    /// pool rather than completing a foreground business session.
+    #[must_use]
+    fn is_detached_carrier(&self) -> bool {
+        false
+    }
 }
 
 pub trait CaptureNativeWrite<W: NativeSocksWrite>: NativeFrontendReport {

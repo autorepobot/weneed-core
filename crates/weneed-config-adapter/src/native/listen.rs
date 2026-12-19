@@ -40,7 +40,10 @@ pub(super) fn listener_networks(
     match protocol {
         Plan::Hysteria2(_) | Plan::Tuic(_) => &[Network::Udp],
         Plan::Nowhere(nw) => nw.listener_networks(),
-        Plan::Redirect(_) | Plan::Tproxy(_) | Plan::VlessReverse(_) => &[],
+        Plan::Redirect(_)
+        | Plan::Tproxy(_)
+        | Plan::VlessReverse(_)
+        | Plan::NowhereEgress(_) => &[],
         Plan::Direct(d) => match (d.owns_tcp(), d.owns_udp()) {
             (true, true) => &[Network::Tcp, Network::Udp],
             (true, false) => &[Network::Tcp],

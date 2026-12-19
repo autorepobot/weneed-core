@@ -207,6 +207,24 @@ impl RawNativeEndpoint {
             OutboundProtocolPlan::Nowhere(_) => {
                 Err(RawNativePrepareError::Unsupported("Nowhere disabled"))
             }
+            #[cfg(feature = "transport-nowhere")]
+            OutboundProtocolPlan::NowhereEgress(plan) => {
+                let endpoint_index = registration.as_ref().map_or(0, |(_, idx)| *idx);
+                let endpoint = weneed_protocols::nowhere::PortalEgressOutbound::new(
+                    outbound.tag(),
+                    endpoint_index,
+                    plan,
+                    Arc::clone(&inputs.counters),
+                );
+                if let Some((owners, _)) = registration {
+                    owners.nowhere_egress.push(endpoint.clone());
+                }
+                Ok(EndpointTransport::Relay(adapter::Binding::new(endpoint)))
+            }
+            #[cfg(not(feature = "transport-nowhere"))]
+            OutboundProtocolPlan::NowhereEgress(_) => {
+                Err(RawNativePrepareError::Unsupported("Nowhere disabled"))
+            }
             OutboundProtocolPlan::Blackhole
             | OutboundProtocolPlan::Freedom(_)
             | OutboundProtocolPlan::Wireguard(_)

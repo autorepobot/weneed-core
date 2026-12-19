@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Client-side QUIC UDP control stream and `MultiTargetUdpPair` lifetime coupling.
+//! Initiator-side QUIC UDP control stream and `MultiTargetUdpPair` lifetime coupling
+//! shared by Vector outbound streams and Portal server-initiated Egress streams.
 
+use std::future::Future;
 use std::io;
 use std::sync::Arc;
 
@@ -18,28 +20,32 @@ use crate::udp_hooks::{
     UdpDispatchError,
 };
 
-struct ClientRead {
+struct ClientRead<G> {
     read: routes::Read,
-    _guard: Arc<ActiveFlowGuard>,
+    _guard: Arc<G>,
 }
 
-struct ClientWrite {
+struct ClientWrite<G> {
     write: routes::Write,
-    _guard: Arc<ActiveFlowGuard>,
+    _guard: Arc<G>,
     done: Option<oneshot::Receiver<io::Result<()>>>,
 }
 
-pub(super) fn client_pair(
+pub(in crate::nowhere) fn pair_with_spawner<F, G>(
     registration: routes::Registration,
     conn: &quinn::Connection,
     mut reader: quinn::RecvStream,
     mut writer: quinn::SendStream,
-    tasks: &SessionTasks,
-    guard: Arc<ActiveFlowGuard>,
-) -> io::Result<MultiTargetUdpPair> {
+    spawn: F,
+    guard: Arc<G>,
+) -> io::Result<MultiTargetUdpPair>
+where
+    F: FnOnce(std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>),
+    G: Send + Sync + 'static,
+{
     let (read, write, control) = registration.activate(conn)?;
     let (receipt, done) = oneshot::channel();
-    tasks.spawn(async move {
+    spawn(Box::pin(async move {
         let mut byte = [0u8; 1];
         let result = tokio::select! {
             biased;
@@ -56,7 +62,7 @@ pub(super) fn client_pair(
         if receipt.send(outcome).is_err() {
             // Receiver half was already dropped without awaiting explicit close().
         }
-    });
+    }));
     Ok((
         Box::new(ClientRead {
             read,
@@ -70,7 +76,27 @@ pub(super) fn client_pair(
     ))
 }
 
-impl ProtocolMultiTargetUdpReader for ClientRead {
+pub(super) fn client_pair(
+    registration: routes::Registration,
+    conn: &quinn::Connection,
+    reader: quinn::RecvStream,
+    writer: quinn::SendStream,
+    tasks: &SessionTasks,
+    guard: Arc<ActiveFlowGuard>,
+) -> io::Result<MultiTargetUdpPair> {
+    pair_with_spawner(
+        registration,
+        conn,
+        reader,
+        writer,
+        |fut| {
+            tasks.spawn(fut);
+        },
+        guard,
+    )
+}
+
+impl<G: Send + Sync + 'static> ProtocolMultiTargetUdpReader for ClientRead<G> {
     fn recv_with_addr(
         &mut self,
     ) -> NativeFuture<'_, Result<(Destination, Vec<u8>), UdpDispatchError>> {
@@ -83,7 +109,7 @@ impl ProtocolMultiTargetUdpReader for ClientRead {
     }
 }
 
-impl ProtocolMultiTargetUdpWriter for ClientWrite {
+impl<G: Send + Sync + 'static> ProtocolMultiTargetUdpWriter for ClientWrite<G> {
     fn send_to<'a>(
         &'a mut self,
         target: &'a Destination,

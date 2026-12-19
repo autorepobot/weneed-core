@@ -135,6 +135,7 @@ async fn serve(
         Slot::Direct(direct) => {
             request.guard.delegate();
             let stream = request.stream;
+            let _outer_permit = stream.outer_permit;
             let client = InboundClientIo::from_plain_with_context(
                 stream.socket,
                 request.prefix,
@@ -197,6 +198,8 @@ async fn serve(
             }
             Box::pin(portal.serve(request, services, &mut report)).await
         }
+        #[cfg(feature = "transport-nowhere")]
+        Slot::NowhereEgress(_) => return internal(at),
         Slot::VlessReverse | Slot::SniRouter => return internal(at),
         #[cfg(feature = "transport-tuic")]
         Slot::Tuic(_) => return internal(at),

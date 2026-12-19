@@ -624,9 +624,12 @@ pub(super) fn prepare_leaf_detour(
         OutboundProtocolPlan::Wireguard(wg_plan) => {
             prepare_wireguard_detour(source, outbound, wg_plan, env)
         }
-        OutboundProtocolPlan::VlessReverse(_)
-        | OutboundProtocolPlan::Blackhole
-        | OutboundProtocolPlan::Group(_) => Err(RuleSetStartupError::DetourUnavailable),
+        OutboundProtocolPlan::Blackhole | OutboundProtocolPlan::Group(_) => {
+            Err(RuleSetStartupError::DetourUnavailable)
+        }
+        protocol if protocol.descriptor().forbids_detour => {
+            Err(RuleSetStartupError::DetourUnavailable)
+        }
         _ => prepare_raw_native_detour(source, idx, outbound, client, env),
     }
 }

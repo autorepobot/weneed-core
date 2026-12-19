@@ -135,6 +135,7 @@ impl ApiClashConfigSummary {
                 OutboundProtocolPlan::Http(_) => "Http",
                 OutboundProtocolPlan::AnyTls(_) => "AnyTLS",
                 OutboundProtocolPlan::Nowhere(_) => "Nowhere",
+                OutboundProtocolPlan::NowhereEgress(_) => "NowhereEgress",
                 OutboundProtocolPlan::VlessReverse(_) => "VlessReverse",
             };
             leaf_outbounds.push(ApiClashLeafProxy {

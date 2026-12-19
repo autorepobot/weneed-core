@@ -732,6 +732,138 @@ impl OutboundGroupRegistry {
         Err(TcpDispatchError::Internal)
     }
 
+    #[cfg(feature = "udp-relay")]
+    pub(crate) fn group_supports_unaddressed_udp_preopen(
+        &self,
+        start_index: usize,
+        ingress: &IngressContext<'_>,
+        leaf_supports: &impl Fn(usize) -> bool,
+    ) -> bool {
+        let len = self.outbounds.len();
+        let mut memo = vec![None; len];
+        let mut in_stack = vec![false; len];
+        self.node_supports_unaddressed_udp_preopen(
+            start_index,
+            ingress,
+            leaf_supports,
+            &mut memo,
+            &mut in_stack,
+        )
+    }
+
+    #[cfg(feature = "udp-relay")]
+    fn node_supports_unaddressed_udp_preopen(
+        &self,
+        index: usize,
+        ingress: &IngressContext<'_>,
+        leaf_supports: &impl Fn(usize) -> bool,
+        memo: &mut [Option<bool>],
+        in_stack: &mut [bool],
+    ) -> bool {
+        if let Some(Some(cached)) = memo.get(index) {
+            return *cached;
+        }
+        let Some(meta) = self.outbounds.get(index) else {
+            return false;
+        };
+        if !meta.caps.udp {
+            if let Some(slot_memo) = memo.get_mut(index) {
+                *slot_memo = Some(false);
+            }
+            return false;
+        }
+        if !meta.is_group {
+            let ok = leaf_supports(index);
+            if let Some(slot_memo) = memo.get_mut(index) {
+                *slot_memo = Some(ok);
+            }
+            return ok;
+        }
+        if in_stack.get(index).copied().unwrap_or(true) {
+            return false;
+        }
+        if let Some(flag) = in_stack.get_mut(index) {
+            *flag = true;
+        }
+        let ok = self
+            .slots
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(|slot| {
+                !selection_and_psl::slot_requires_destination(slot, ingress)
+                    && !slot.plan.member_indices().is_empty()
+                    && slot.plan.member_indices().iter().all(|&member_idx| {
+                        self.node_supports_unaddressed_udp_preopen(
+                            member_idx,
+                            ingress,
+                            leaf_supports,
+                            memo,
+                            in_stack,
+                        )
+                    })
+                    && slot.plan.fallback_outbound_index().is_none_or(|fb_idx| {
+                        self.node_supports_unaddressed_udp_preopen(
+                            fb_idx,
+                            ingress,
+                            leaf_supports,
+                            memo,
+                            in_stack,
+                        )
+                    })
+            });
+        if let Some(flag) = in_stack.get_mut(index) {
+            *flag = false;
+        }
+        if let Some(slot_memo) = memo.get_mut(index) {
+            *slot_memo = Some(ok);
+        }
+        ok
+    }
+
+    #[cfg(feature = "udp-relay")]
+    pub(crate) fn resolve_unaddressed_udp_outbound(
+        &self,
+        start_index: usize,
+        ingress: &IngressContext<'_>,
+    ) -> Result<Option<(usize, Option<GroupCancellation>)>, TcpDispatchError> {
+        let mut current = start_index;
+        let mut cancels = Vec::new();
+        let placeholder = Destination::new(
+            Network::Udp,
+            weneed_routing_core::Host::Ip(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+            0,
+        );
+        for _ in 0..=self.outbounds.len() {
+            let Some(meta) = self.outbounds.get(current) else {
+                return Err(TcpDispatchError::UnknownOutbound);
+            };
+            if !meta.caps.udp {
+                return Err(TcpDispatchError::RouteRejected);
+            }
+            if !meta.is_group {
+                return Ok(Some((current, GroupCancellation::from_tokens(cancels))));
+            }
+            let Some(slot) = self.slots.get(current).and_then(|s| s.as_ref()) else {
+                return Err(TcpDispatchError::Internal);
+            };
+            if selection_and_psl::slot_requires_destination(slot, ingress) {
+                return Ok(None);
+            }
+            let (next_idx, token_opt, all_unhealthy, resumed_from_idle) =
+                select_step(slot, RouteNetwork::Udp, &placeholder, ingress);
+            if let Some(tok) = token_opt {
+                cancels.push(tok);
+            }
+            if resumed_from_idle {
+                self.wake_idle_resumed_health_checks();
+            } else if all_unhealthy {
+                self.maybe_wake_health_checks();
+            }
+            current = next_idx;
+        }
+        Err(TcpDispatchError::Internal)
+    }
+
     /// Trigger an immediate health-check pass (e.g., on OS network change or cooldown recovery).
     pub fn wake_health_checks(&self) {
         self.force_all_wake.store(true, Ordering::Release);

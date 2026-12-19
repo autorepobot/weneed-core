@@ -57,6 +57,8 @@ pub(super) enum PreSlot {
     Tuic,
     #[cfg(feature = "transport-nowhere")]
     Nowhere,
+    #[cfg(feature = "transport-nowhere")]
+    NowhereEgress,
     Trojan,
     Vmess,
     Shadowsocks,
@@ -75,7 +77,7 @@ pub(crate) struct PreparedNativeRawCore {
     #[cfg(feature = "udp-relay")]
     pub(super) migrations: crate::outbound_mux_pool::MigrationOwner,
     pub(super) dns_hijack: Option<crate::tun_dns::SocketDnsHijack>,
-    pub(super) reverse_handoff: crate::vless_reverse::ReverseReloadHandoffHandle,
+    pub(super) reverse_handoff: weneed_protocols::reverse::ReverseReloadHandoffHandle,
     pub(super) live_reload: Option<Arc<crate::live_reload::LiveReloadRegistry>>,
     /// Owner lease for standalone raw cores; `Shared` lease of the Linux TUN runtime's
     /// map for co-hosted inbounds (which then never materialize or clean it).
@@ -459,6 +461,13 @@ impl PreparedNativeRawCore {
                 )
                 .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
             )),
+            #[cfg(feature = "transport-nowhere")]
+            PreSlot::NowhereEgress => {
+                weneed_protocols::inbound::PreparedInboundSlot::NowhereEgress(Arc::new(
+                    weneed_protocols::nowhere::PreparedNowhereEgressInbound::prepare(handler)
+                        .map_err(CoreNativeRawSocksPrepareError::Unsupported)?,
+                ))
+            }
             PreSlot::Trojan => weneed_protocols::inbound::PreparedInboundSlot::Trojan(Arc::new(
                 crate::trojan_inbound::PreparedTrojanInbound::prepare(
                     handler,
@@ -611,7 +620,7 @@ impl PreparedNativeRawCore {
             #[cfg(feature = "udp-relay")]
             migrations: crate::outbound_mux_pool::MigrationOwner::default(),
             dns_hijack,
-            reverse_handoff: crate::vless_reverse::ReverseReloadHandoffHandle::default(),
+            reverse_handoff: weneed_protocols::reverse::ReverseReloadHandoffHandle::default(),
             live_reload: crate::live_reload::current_registry(),
             #[cfg(target_os = "linux")]
             netns_map,
@@ -620,7 +629,7 @@ impl PreparedNativeRawCore {
 
     pub(crate) fn reverse_handoff_handle(
         &self,
-    ) -> crate::vless_reverse::ReverseReloadHandoffHandle {
+    ) -> weneed_protocols::reverse::ReverseReloadHandoffHandle {
         self.reverse_handoff.clone()
     }
 
@@ -705,10 +714,13 @@ impl PreparedNativeRawCore {
             selector: Arc::clone(&self.bundle.selector),
             log_runtime: Arc::clone(&self.bundle.log_runtime),
             portal_registry: Arc::clone(&self.bundle.portal_registry),
+            #[cfg(feature = "transport-nowhere")]
+            nowhere_egress_registry: Arc::clone(&self.bundle.nowhere_egress_registry),
             #[cfg(feature = "udp-relay")]
             udp_dispatcher: self.bundle.udp.clone(),
             tcp_dispatcher: Arc::clone(&self.bundle.dispatcher),
             registry: Arc::clone(&self.bundle.registry),
+            io_counters: Arc::clone(&self.bundle.io_counters),
             stats: Arc::clone(&self.bundle.stats) as crate::stats_runtime::DynStatsCollector,
             outbound_tags: Arc::clone(&self.bundle.outbound_tags),
             establishment_timeout: self.policy.listener().session().establishment_timeout(),
@@ -787,7 +799,7 @@ impl PreparedNativeRawCore {
         mut self,
         parent: CancellationToken,
         startup: Option<super::StartupIo>,
-        caller_reverse_handoff: Option<crate::vless_reverse::ActiveReversePools>,
+        caller_reverse_handoff: Option<weneed_protocols::reverse::ActiveReversePools>,
     ) -> Result<NativeRawCoreService, CoreNativeRawSocksStartError> {
         let observer = startup
             .as_ref()

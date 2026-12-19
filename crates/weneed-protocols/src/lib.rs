@@ -90,6 +90,7 @@ pub mod inbound_listener;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod plain_tcp;
 pub mod policy_types;
+pub mod reverse;
 #[cfg(any(
     feature = "transport-quic",
     feature = "transport-xhttp-h3",

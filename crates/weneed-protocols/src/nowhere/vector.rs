@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use weneed_config_adapter::{
     DirectDialSources, NativeNowhereOutboundPlan, NowhereCarrier, OutboundHandlerPlan,
@@ -76,7 +76,7 @@ struct TlsMorphPlan {
     sequence: Arc<MorphSequence>,
 }
 
-struct TlsVectorCarrier {
+pub(in crate::nowhere) struct TlsVectorCarrier {
     server: PhysicalServer,
     platform: PlatformNetwork,
     legacy_source: Option<IpAddr>,
@@ -85,6 +85,15 @@ struct TlsVectorCarrier {
     handshake_timeout: Duration,
     auth_keys: AuthKeys,
     morph: Option<TlsMorphPlan>,
+    egress_keepalive: bool,
+}
+
+pub(in crate::nowhere) struct EstablishedTlsEgress {
+    pub stream: crate::raw_tls_async::RawTlsAsyncStream<ClientSocketLayer>,
+    pub lease: PathLease,
+    pub permit: Option<ConnectionPermit>,
+    pub local_addr: SocketAddr,
+    pub peer_addr: SocketAddr,
 }
 
 #[derive(Clone, Copy)]
@@ -108,7 +117,7 @@ pub(super) enum Open {
     Udp(MultiTargetUdpPair, PathLease),
 }
 
-enum ClientSocketLayer {
+pub(in crate::nowhere) enum ClientSocketLayer {
     Plain(TcpStream),
     Tfo(Box<weneed_platform_net::DeferredTfoTcpStream>),
     AntiDpi(AntiDpiTcpStream),
@@ -326,7 +335,9 @@ impl Vector {
             .map_err(UdpDispatchError::from_carrier_failure)?
         {
             Open::Tcp(_) => Err(UdpDispatchError::Wire),
-            Open::Udp(pair, lease) => Ok(super::datagrams::association(pair, target, lease, multi)),
+            Open::Udp(pair, lease) => {
+                Ok(super::datagrams::association(pair, target, Some(lease), multi))
+            }
         }
     }
 
@@ -409,7 +420,25 @@ impl TlsVectorCarrier {
             handshake_timeout: plan.handshake_timeout(),
             auth_keys,
             morph,
+            egress_keepalive: false,
         })
+    }
+
+    pub(in crate::nowhere) fn prepare_for_egress(
+        outbound: &OutboundHandlerPlan,
+        plan: &NativeNowhereOutboundPlan,
+        ctx: &RawEndpointPrepareContext<'_>,
+        auth_keys: AuthKeys,
+        morph_keys: MorphKeys,
+    ) -> Result<Self, PrepareError> {
+        let mut carrier = Self::prepare(outbound, plan, ctx, auth_keys, morph_keys)?;
+        carrier.egress_keepalive = true;
+        Ok(carrier)
+    }
+
+    #[must_use]
+    pub(in crate::nowhere) const fn handshake_timeout(&self) -> Duration {
+        self.handshake_timeout
     }
 
     fn source_for(&self, remote: SocketAddr) -> Option<IpAddr> {
@@ -422,6 +451,19 @@ impl TlsVectorCarrier {
         socket: weneed_platform_net::PlatformTcpStream,
         anti_dpi: Option<AntiDpiTcpConfig>,
     ) -> Result<ClientSocketLayer, Failure> {
+        if self.egress_keepalive
+            && let weneed_platform_net::PlatformTcpStream::Connected(ref tcp) = socket
+        {
+            let keepalive = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(15))
+                .with_interval(Duration::from_secs(15));
+            if socket2::SockRef::from(tcp)
+                .set_tcp_keepalive(&keepalive)
+                .is_err()
+            {
+                // Best-effort kernel TCP keepalive on platforms restricting socket option tuning.
+            }
+        }
         if let Some(morph) = &self.morph {
             let (header, nonce, _id, _counter) =
                 generate_tcp_client_header(morph.prelude, &morph.sequence, &morph.keys)
@@ -485,11 +527,14 @@ impl TlsVectorCarrier {
             crate::raw_tls_async::RawTlsAsyncStream<ClientSocketLayer>,
             PathLease,
             Option<ConnectionPermit>,
+            SocketAddr,
+            SocketAddr,
         ),
         Failure,
     > {
+        let fallback_addr = SocketAddr::from(([127, 0, 0, 1], 0));
         let anti_dpi = self.platform.effective_tcp_anti_dpi(false, None, None);
-        let (layered, lease, permit) = match resolved {
+        let (layered, lease, permit, local_addr, peer_addr) = match resolved {
             ResolvedServerTarget::Socket { candidates, .. } => {
                 let pairs: Vec<(SocketAddr, Option<IpAddr>)> = candidates
                     .iter()
@@ -507,7 +552,23 @@ impl TlsVectorCarrier {
                         anti_dpi.is_some(),
                     )
                     .await?;
-                (self.wrap_platform_socket(socket, anti_dpi)?, lease, permit)
+                let (local_addr, peer_addr) = match &socket {
+                    weneed_platform_net::PlatformTcpStream::Connected(tcp) => (
+                        tcp.local_addr().unwrap_or(fallback_addr),
+                        tcp.peer_addr().unwrap_or(fallback_addr),
+                    ),
+                    weneed_platform_net::PlatformTcpStream::DeferredTfo(_) => (
+                        fallback_addr,
+                        candidates.first().copied().unwrap_or(fallback_addr),
+                    ),
+                };
+                (
+                    self.wrap_platform_socket(socket, anti_dpi)?,
+                    lease,
+                    permit,
+                    local_addr,
+                    peer_addr,
+                )
             }
             ResolvedServerTarget::DetourDomain { domain, port, .. } => {
                 let dest = Destination::new(
@@ -524,11 +585,13 @@ impl TlsVectorCarrier {
                     attempt.facts,
                 )
                 .await?;
+                let local_addr = tcp.local_addr().unwrap_or(fallback_addr);
+                let peer_addr = tcp.peer_addr().unwrap_or(fallback_addr);
                 let wrapped = self.wrap_platform_socket(
                     weneed_platform_net::PlatformTcpStream::Connected(tcp),
                     None,
                 )?;
-                (wrapped, lease, permit)
+                (wrapped, lease, permit, local_addr, peer_addr)
             }
         };
 
@@ -556,7 +619,7 @@ impl TlsVectorCarrier {
                     Kind::Platform(PlatformNetworkError::NetworkAdmission(err)),
                 )
             })?;
-        Ok((tls_stream, lease, permit))
+        Ok((tls_stream, lease, permit, local_addr, peer_addr))
     }
 
     async fn open(&self, attempt: &Attempt<'_>, counters: &RawCounters) -> Result<Open, Failure> {
@@ -577,7 +640,7 @@ impl TlsVectorCarrier {
         )
         .await?;
 
-        let (mut tls_stream, lease, permit) = self
+        let (mut tls_stream, lease, permit, _local_addr, _peer_addr) = self
             .tls
             .with_ech_retry(attempt.deadline, attempt.cancel, |config| {
                 let target_ref = &resolved;
@@ -656,5 +719,133 @@ impl TlsVectorCarrier {
                 lease,
             ),
         })
+    }
+
+    pub(in crate::nowhere) async fn dial_egress_registration(
+        &self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        facts: &Arc<RawSessionFacts>,
+        counters: &RawCounters,
+    ) -> Result<
+        (
+            weneed_nowhere_wire::wire::RegistrationResult,
+            Option<EstablishedTlsEgress>,
+        ),
+        Failure,
+    > {
+        use weneed_nowhere_wire::wire::RegistrationResult;
+
+        let dummy_target = Destination::new(
+            weneed_routing_core::Network::Tcp,
+            weneed_routing_core::Host::Ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            1,
+        );
+        let attempt = Attempt {
+            kind: AttemptKind::Tcp(&dummy_target),
+            facts,
+            deadline,
+            cancel,
+            scope: None,
+        };
+        let resolved = crate::plain_tcp::resolve_server_target(
+            &self.server,
+            &self.platform,
+            deadline,
+            cancel,
+            None,
+        )
+        .await?;
+        let (mut tls_stream, lease, permit, local_addr, peer_addr) = self
+            .tls
+            .with_ech_retry(deadline, cancel, |config| {
+                let target_ref = &resolved;
+                let attempt_ref = &attempt;
+                async move {
+                    self.dial_and_handshake_once(&config, target_ref, attempt_ref, counters)
+                        .await
+                }
+            })
+            .await?;
+
+        if tls_stream.negotiated_alpn() != Some(&b"nw3"[..])
+            || tls_stream.negotiated_protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
+        {
+            return Err(Failure::new(Phase::Authentication, Kind::ProtocolVersion));
+        }
+
+        let mut exporter = Zeroizing::new([0u8; EXPORTER_LEN]);
+        tls_stream
+            .inner_ref()
+            .export_keying_material(&mut exporter[..], EXPORTER_LABEL, b"")
+            .map_err(|e| Failure::io(Phase::Authentication, &e))?;
+        let auth_frame =
+            self.auth_keys
+                .compute_frame(AuthRole::Egress, AuthTransport::Tls, &exporter);
+
+        let admission = EstablishmentAdmission::new(
+            self.platform.network_authority().clone(),
+            resolved.scope(),
+            Some(lease.clone()),
+            true,
+        );
+
+        let reg_deadline = weneed_stream_transport::deadline::constrain_deadline(
+            deadline,
+            Instant::now(),
+            self.handshake_timeout,
+        );
+        let reg_fut = async {
+            tls_stream
+                .write_all(auth_frame.as_bytes())
+                .await
+                .map_err(|e| Failure::io(Phase::Authentication, &e))?;
+            tls_stream
+                .flush()
+                .await
+                .map_err(|e| Failure::io(Phase::Authentication, &e))?;
+            let raw_res = tls_stream
+                .read_u8()
+                .await
+                .map_err(|e| Failure::io(Phase::Authentication, &e))?;
+            RegistrationResult::decode(raw_res)
+                .map_err(|e| Failure::io(Phase::Authentication, &super::address::wire_error_to_io(e)))
+        };
+        let reg_result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(Failure::new(Phase::Authentication, Kind::Cancelled));
+            }
+            () = tokio::time::sleep_until(reg_deadline.into()) => {
+                return Err(Failure::new(Phase::Authentication, Kind::Deadline));
+            }
+            res = reg_fut => res?,
+        };
+
+        admission.commit().map_err(|err| {
+            Failure::new(
+                Phase::Authentication,
+                Kind::Platform(PlatformNetworkError::NetworkAdmission(err)),
+            )
+        })?;
+
+        match reg_result {
+            RegistrationResult::Busy => {
+                if tls_stream.shutdown().await.is_err() {
+                    // Best-effort close_notify after BUSY.
+                }
+                Ok((RegistrationResult::Busy, None))
+            }
+            RegistrationResult::Accepted => Ok((
+                RegistrationResult::Accepted,
+                Some(EstablishedTlsEgress {
+                    stream: tls_stream,
+                    lease,
+                    permit,
+                    local_addr,
+                    peer_addr,
+                }),
+            )),
+        }
     }
 }

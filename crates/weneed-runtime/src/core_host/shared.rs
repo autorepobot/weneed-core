@@ -117,7 +117,7 @@ pub(super) struct CoreShared {
     pub(super) api_addrs: Mutex<Box<[SocketAddr]>>,
     pub(super) system_proxy_handoff: Mutex<Option<crate::system_proxy::SystemProxyHandoffHandle>>,
     pub(super) linux_netns_handoff: Mutex<Option<crate::netns_runtime::LinuxNetnsHandoffHandle>>,
-    pub(super) reverse_handoff: Mutex<Option<crate::vless_reverse::ReverseReloadHandoffHandle>>,
+    pub(super) reverse_handoff: Mutex<Option<weneed_protocols::reverse::ReverseReloadHandoffHandle>>,
     pub(super) startup_timed_out: Mutex<Option<Duration>>,
     pub(super) listeners: super::stream_listeners::StreamListeners,
     pub(super) state: Mutex<CoreSharedState>,
@@ -250,12 +250,14 @@ impl CoreShared {
 
     pub(super) fn install_reverse_handoff(
         &self,
-        handoff: Option<crate::vless_reverse::ReverseReloadHandoffHandle>,
+        handoff: Option<weneed_protocols::reverse::ReverseReloadHandoffHandle>,
     ) {
         *lock_recover(&self.reverse_handoff) = handoff;
     }
 
-    pub(super) fn reverse_handoff(&self) -> Option<crate::vless_reverse::ReverseReloadHandoffHandle> {
+    pub(super) fn reverse_handoff(
+        &self,
+    ) -> Option<weneed_protocols::reverse::ReverseReloadHandoffHandle> {
         lock_recover(&self.reverse_handoff).clone()
     }
 

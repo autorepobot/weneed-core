@@ -923,11 +923,15 @@ fn outbound_depends_on_cert_provider(
     provider_tag: &str,
     inbounds: &[InboundHandlerPlan],
 ) -> bool {
-    if let OutboundProtocolPlan::VlessReverse(rev) = outbound.protocol() {
+    if let Some(bound_inbound_tag) = match outbound.protocol() {
+        OutboundProtocolPlan::VlessReverse(rev) => Some(rev.inbound_tag()),
+        OutboundProtocolPlan::NowhereEgress(eg) => Some(eg.inbound_tag()),
+        _ => None,
+    } {
         return inbounds
             .iter()
-            .find(|i| i.tag() == rev.inbound_tag())
-            .and_then(|vless_in| inbound_server_tls(vless_in))
+            .find(|i| i.tag() == bound_inbound_tag)
+            .and_then(inbound_server_tls)
             .is_some_and(|raw_tls| {
                 raw_tls.entries().iter().any(|entry| {
                     matches!(entry, ServerCertEntryPlan::ProviderRef { tag } if tag.as_ref() == provider_tag)
@@ -1361,10 +1365,13 @@ fn inbound_supports_tcp_tls(inbound: &InboundHandlerPlan) -> bool {
 }
 
 fn inbound_server_tls(inbound: &InboundHandlerPlan) -> Option<&crate::RawTlsServerPlan> {
-    inbound.stream().and_then(|s| match s.security() {
-        StreamSecurityPlan::Tls(tls) => tls.raw_server(),
-        _ => None,
-    })
+    inbound
+        .stream()
+        .and_then(|s| match s.security() {
+            StreamSecurityPlan::Tls(tls) => tls.raw_server(),
+            _ => None,
+        })
+        .or_else(|| inbound.nowhere().map(crate::NativeNowhereInboundPlan::tls))
 }
 
 fn tcp_addrs_collide(a: SocketAddr, b: SocketAddr) -> bool {

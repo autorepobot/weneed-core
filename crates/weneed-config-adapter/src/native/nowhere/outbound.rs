@@ -235,6 +235,7 @@ impl NativeNowhereOutboundPlan {
 
 pub(in crate::native) fn parse_outbound(
     object: &mut JsonObject,
+    is_egress_bound: bool,
     ctx: &mut super::super::outbounds::OutboundSecurityCtx<'_, '_>,
 ) -> Result<(NativeNowhereOutboundPlan, StreamPlan), ConfigError> {
     reject_forbidden_tunnel_fields(object, "outbound")?;
@@ -280,13 +281,16 @@ pub(in crate::native) fn parse_outbound(
             "Nowhere outbound cannot disable both tcpRelay and udpRelay",
         ));
     }
-    let udp_association_mode = super::super::tun::parse_udp_association_mode(
-        &mut settings,
-        udp_relay,
-        None,
-        false,
-        ctx.warnings,
-    )?;
+    let udp_association_mode =
+        super::super::tun::parse_udp_association_mode_with_reverse_warning(
+            &mut settings,
+            udp_relay,
+            None,
+            is_egress_bound.then_some(
+                "udpAssociationMode is ignored on nowhere outbounds bound by nowhereEgress",
+            ),
+            ctx.warnings,
+        )?;
     let morph = parse_outbound_morph(&mut settings, ctx.warnings)?;
 
     let (congestion, hopping, quic) = if carrier == NowhereCarrier::Quic {

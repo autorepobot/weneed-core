@@ -160,6 +160,7 @@ impl DetouringTcpDispatcher {
                 cancellation: &cancel_for_task,
                 observer: &observer,
                 streams: &streams,
+                outer_permit: None,
             }
             .serve_detour(target_idx, &root_services);
             tokio::pin!(fut);
@@ -1299,12 +1300,15 @@ mod udp_detour_source_tests {
                 selector: Arc::new(weneed_routing_core::FirstAddress),
                 log_runtime: crate::LogRuntime::new_prepared(parsed.log()),
                 portal_registry: Arc::new(portal_registry),
+                #[cfg(feature = "transport-nowhere")]
+                nowhere_egress_registry: Arc::default(),
                 udp_dispatcher: Some(Arc::clone(&udp_disp)),
                 tcp_dispatcher: Arc::new(MockTcpDispatcher {
                     enforcer: Arc::clone(&enforcer),
                     udp_idle,
                 }),
                 registry: Arc::new(crate::vless_raw_state::RawRegistry::default()),
+                io_counters: Arc::new(crate::vless_raw_state::RawCounters::default()),
                 stats: Arc::new(crate::stats_hooks::NoopStatsSink),
                 outbound_tags: Arc::from(vec![Box::from("direct")]),
                 establishment_timeout: Duration::from_secs(2),

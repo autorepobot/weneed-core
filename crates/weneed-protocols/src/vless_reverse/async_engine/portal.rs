@@ -827,14 +827,20 @@ impl PortalRegistry {
         config: &CoreConfigPlan,
         handoff: Option<&ActiveReversePools>,
     ) -> io::Result<(Self, Vec<PortalPool>)> {
+        if handoff.is_some_and(ActiveReversePools::is_retired) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
         let mut pools = Vec::new();
         let mut created = Vec::new();
-        let mut executor = handoff.and_then(ActiveReversePools::portal_executor);
+        let mut executor = handoff.and_then(ActiveReversePools::portal_executor_of::<PortalPool>);
         for outbound in config.outbounds() {
             if let OutboundProtocolPlan::VlessReverse(rev) = outbound.protocol() {
                 let digest = portal_pool_digest(outbound.tag(), rev);
-                let reused = handoff.and_then(|h| h.portal(&digest));
+                let reused = handoff.and_then(|h| h.get::<PortalPool>(&digest));
                 let pool = if let Some(p) = reused {
+                    if executor.is_none() {
+                        executor = Some(Arc::clone(&p.0.io_runtime));
+                    }
                     p
                 } else {
                     let io_rt = if let Some(root) = &executor {

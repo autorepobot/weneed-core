@@ -942,6 +942,29 @@ impl ProtocolMultiTargetUdpWriter for MultiTargetProxyWriter {
     }
 }
 
+/// Bridges an `outbound[].group` `interruptExisting: true` cancellation handle into
+/// a per-flow child [`CancellationToken`] without duplicating a parent session link.
+///
+/// Callers must wrap the returned token in [`weneed_protocols::udp_hooks::PreopenedRouteCancel`]
+/// (or cancel it explicitly on flow teardown) so the bridge task exits on normal completion.
+pub(super) fn link_group_cancellation_only(
+    group_cancel: crate::outbound_group::GroupCancellation,
+) -> CancellationToken {
+    let child = CancellationToken::new();
+    if group_cancel.is_cancelled() {
+        child.cancel();
+        return child;
+    }
+    let child_tx = child.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = group_cancel.cancelled() => child_tx.cancel(),
+            () = child_tx.cancelled() => {}
+        }
+    });
+    child
+}
+
 /// Links a parent session cancellation token with an optional `outbound[].group`
 /// `interruptExisting: true` cancellation handle.
 pub(super) fn link_group_cancellation(

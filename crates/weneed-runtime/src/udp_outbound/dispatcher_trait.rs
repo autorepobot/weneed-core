@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 
 use weneed_config_adapter::InboundAccessControl;
 use weneed_protocols::udp_hooks::{
-    BoundServerDirectUdpSocket, ServerDirectUdpBindRequest, ServerProxyUdpAssociation,
-    ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest, IcmpEchoRequest,
-    UdpDispatcher, UdpDispatchError, UdpFullConeOpen, UdpOpen, UdpDestinationOpenRequest,
-    UdpDirectTargetsRequest, UdpFullConeOpenRequest, UdpOutboundOpenRequest, UdpRouteBucket,
-    UdpRouteBucketRequest,
+    BoundServerDirectUdpSocket, PreopenedMultiTargetUdp, ServerDirectUdpBindRequest,
+    ServerProxyUdpAssociation, ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest,
+    IcmpEchoRequest, UdpDispatcher, UdpDispatchError, UdpFullConeOpen, UdpOpen,
+    UdpDestinationOpenRequest, UdpDirectTargetsRequest, UdpFullConeOpenRequest,
+    UdpOutboundOpenRequest, UdpRouteBucket, UdpRouteBucketRequest,
+    UnaddressedMultiTargetUdpRequest,
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{
@@ -1042,6 +1043,14 @@ where
                 })
             }
         })
+    }
+
+    fn try_open_unaddressed_multi_target_udp<'a>(
+        &'a self,
+        req: UnaddressedMultiTargetUdpRequest<'a>,
+        cancel: &'a CancellationToken,
+    ) -> NativeFuture<'a, Result<Option<PreopenedMultiTargetUdp>, UdpDispatchError>> {
+        self.try_open_unaddressed_inner(req, cancel)
     }
 
     fn effective_udp_idle_timeout(

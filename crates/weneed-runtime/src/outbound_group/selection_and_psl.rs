@@ -177,6 +177,41 @@ fn select_load_balance_step(
     (member_outbound_index(slot, chosen_pos), cancel_token, false)
 }
 
+#[cfg(feature = "udp-relay")]
+pub(super) fn slot_requires_destination(slot: &GroupSlot, ingress: &IngressContext<'_>) -> bool {
+    let NativeOutboundGroupVariant::LoadBalance {
+        strategy, hash_key, ..
+    } = slot.plan.variant()
+    else {
+        return false;
+    };
+    match strategy {
+        NativeLoadBalanceStrategy::RoundRobin | NativeLoadBalanceStrategy::Random => false,
+        NativeLoadBalanceStrategy::ConsistentHashing => {
+            let key = hash_key.unwrap_or(NativeLoadBalanceHashKey::Dst);
+            hash_key_requires_destination(key, ingress)
+        }
+        NativeLoadBalanceStrategy::StickySessions => {
+            let key = hash_key.unwrap_or(NativeLoadBalanceHashKey::SrcAndDst);
+            hash_key_requires_destination(key, ingress)
+        }
+    }
+}
+
+#[cfg(feature = "udp-relay")]
+fn hash_key_requires_destination(
+    key: NativeLoadBalanceHashKey,
+    ingress: &IngressContext<'_>,
+) -> bool {
+    match key {
+        NativeLoadBalanceHashKey::SrcIp => false,
+        NativeLoadBalanceHashKey::InboundUser => {
+            matches!(ingress.user, None | Some(InboundUser::Username("")))
+        }
+        NativeLoadBalanceHashKey::Dst | NativeLoadBalanceHashKey::SrcAndDst => true,
+    }
+}
+
 pub(super) fn select_step(
     slot: &GroupSlot,
     network: RouteNetwork,
