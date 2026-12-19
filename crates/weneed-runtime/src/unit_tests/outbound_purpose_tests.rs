@@ -245,11 +245,6 @@ fn proxy_pair(protocol: &str, port: u16, account: &Value) -> (Value, Value) {
     (server, client)
 }
 
-#[cfg(any(
-    feature = "transport-anytls",
-    feature = "transport-tuic",
-    feature = "transport-hysteria2"
-))]
 fn secure(server: &mut Value, client: &mut Value, quic: bool) {
     let tls = rcgen::generate_simple_self_signed(vec!["loopback.test".to_owned()])
         .expect("ephemeral loopback certificate");
@@ -409,4 +404,116 @@ fn failed_cold_download_retires_the_prepared_wireguard_executor() {
     assert_eq!(result.report().cleanup_failures(), &[]);
     assert!(!result.report().shutdown_bound_exceeded());
     clean_shutdown(upstream);
+}
+
+fn assert_health_probe_closes_upstream_cleanly(mut server: Value, mut client: Value) {
+    let http_srv = super::LoopbackHttpServer::spawn(None, |_| ScriptedHttpResponse {
+        status: 204,
+        reason: "No Content",
+        headers: Vec::new(),
+        body: Vec::new(),
+    });
+    server["general"] = json!({"schema": {"major": 1, "minor": 0}});
+    server["outbound"] = json!([{"tag": "direct", "protocol": "direct"}]);
+    server["route"] = json!({"final": "direct"});
+    let upstream = start(&server);
+
+    client["general"] = json!({"schema": {"major": 1, "minor": 0}});
+    client["inbound"] = json!([socks_inbound("socks-in", free_loopback_port(), None)]);
+    client["outbound"]
+        .as_array_mut()
+        .expect("outbound array")
+        .push(json!({
+            "tag": "checked",
+            "group": "urlTest",
+            "settings": {
+                "members": ["pilot"],
+                "healthCheck": {
+                    "url": format!("http://{}/generate_204", http_srv.addr),
+                    "intervalSecs": 300,
+                    "timeoutSecs": 20
+                }
+            }
+        }));
+    client["route"] = json!({"final": "checked"});
+    let downstream = start(&client);
+    wait_for_measurement(&downstream);
+
+    let deadline = Instant::now() + BOUND;
+    let snapshot = loop {
+        if let Some(snap) = upstream.control().native_raw_socks_snapshot()
+            && snap.reports_completed >= 1
+        {
+            break snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "upstream proxy server did not record completed health probe session"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        snapshot.directions_closed >= 1,
+        "expected upstream health probe to end with DirectionsClosed, got {snapshot:?}"
+    );
+    assert_eq!(
+        snapshot.session_errors, 0,
+        "upstream health probe must not record ConnectionReset/UnexpectedEof, got {snapshot:?}"
+    );
+    assert_eq!(
+        snapshot.close_errors, 0,
+        "upstream health probe must close without close_errors, got {snapshot:?}"
+    );
+    clean_shutdown(downstream);
+    clean_shutdown(upstream);
+}
+
+#[test]
+fn vless_tls_health_probe_closes_upstream_session_cleanly() {
+    let (mut server, mut client) = proxy_pair("vless", free_loopback_port(), &json!({"uuid": UUID}));
+    secure(&mut server, &mut client, false);
+    assert_health_probe_closes_upstream_cleanly(server, client);
+}
+
+#[cfg(feature = "transport-nowhere")]
+#[test]
+fn nowhere_tls_health_probe_closes_upstream_session_cleanly() {
+    let tls = rcgen::generate_simple_self_signed(vec!["loopback.test".to_owned()])
+        .expect("ephemeral loopback certificate");
+    let cert = super::pem_encode("CERTIFICATE", tls.cert.der());
+    let key = super::pem_encode("PRIVATE KEY", &tls.signing_key.serialize_der());
+    let port = free_loopback_port();
+    let shared_key = "00112233445566778899aabbccddeeff";
+    let server = json!({
+        "inbound": [{
+            "tag": "peer",
+            "protocol": "nowhere",
+            "listen": [{"address": "127.0.0.1", "port": port, "networks": ["tcp"]}],
+            "settings": {
+                "carriers": ["tls"],
+                "key": shared_key,
+                "udpRelay": false,
+                "morph": {"enabled": false}
+            },
+            "security": {"type": "tls", "settings": {"certificates": [{"cert": cert, "key": key}]}}
+        }]
+    });
+    let client = json!({
+        "outbound": [{
+            "tag": "pilot",
+            "protocol": "nowhere",
+            "server": {"address": "127.0.0.1", "port": port},
+            "settings": {
+                "carrier": "tls",
+                "key": shared_key,
+                "udpRelay": false,
+                "morph": {"enabled": false}
+            },
+            "security": {
+                "type": "tls",
+                "settings": {"serverName": "loopback.test", "trust": {"caCerts": [cert]}}
+            }
+        }]
+    });
+    assert_health_probe_closes_upstream_cleanly(server, client);
 }

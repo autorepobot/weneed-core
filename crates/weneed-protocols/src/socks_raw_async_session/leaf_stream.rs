@@ -6,13 +6,15 @@
 use std::io;
 
 use super::RawUploadReady;
-use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite};
+use crate::native_socks_transport::{NativeSocksRead, NativeStreamingWrite};
 
 /// One borrowed I/O operation on a prepared stream. Runtime-owned adapters use
 /// the same checks and do not have to consume the stream to expose its halves.
 pub enum StreamOperation<'a> {
     Read(&'a mut [u8]),
     Write(&'a [u8]),
+    FinishUpload,
+    CloseSession,
 }
 
 impl StreamOperation<'_> {
@@ -20,7 +22,7 @@ impl StreamOperation<'_> {
     ///
     /// # Errors
     /// Propagates the stream's error, including cancellation and closure.
-    pub async fn execute<R: NativeSocksRead, W: NativeSocksWrite>(
+    pub async fn execute<R: NativeSocksRead, W: NativeStreamingWrite>(
         self,
         reader: &mut R,
         writer: &mut W,
@@ -28,12 +30,20 @@ impl StreamOperation<'_> {
         match self {
             Self::Read(bytes) => reader.read(bytes).await,
             Self::Write(bytes) => writer.write(bytes).await,
+            Self::FinishUpload => {
+                writer.finish_upload().await?;
+                Ok(0)
+            }
+            Self::CloseSession => {
+                writer.close_session().await?;
+                Ok(0)
+            }
         }
     }
 
     // Probes do not run the relay loop. Drive the same lazy WS maintenance
     // future while a read or write is pending, with no detached carrier task.
-    async fn on_carrier<R: NativeSocksRead, W: NativeSocksWrite>(
+    async fn on_carrier<R: NativeSocksRead, W: NativeStreamingWrite>(
         self,
         reader: &mut R,
         writer: &mut W,
@@ -150,6 +160,33 @@ impl LeafStream {
         }
         Ok(())
     }
+
+    /// Half-closes the outbound write direction (flushing any buffered protocol
+    /// terminal, TLS `close_notify`, or stream FIN) while preserving downlink reads.
+    ///
+    /// # Errors
+    /// Propagates write-shutdown errors from the underlying carrier.
+    pub async fn finish_write(&mut self) -> io::Result<()> {
+        self.transfer(StreamOperation::FinishUpload).await.map(|_| ())
+    }
+
+    /// Retires the underlying carrier session after payload exchange completes.
+    ///
+    /// # Errors
+    /// Propagates carrier retirement errors.
+    pub async fn close_session(&mut self) -> io::Result<()> {
+        self.transfer(StreamOperation::CloseSession).await.map(|_| ())
+    }
+
+    /// Gracefully finishes the write side and retires the carrier session.
+    ///
+    /// # Errors
+    /// Returns the first error from finishing the upload or retiring the session.
+    pub async fn close_gracefully(&mut self) -> io::Result<()> {
+        let upload = self.finish_write().await;
+        let close = self.close_session().await;
+        upload.and(close)
+    }
 }
 
 #[cfg(test)]
@@ -210,5 +247,38 @@ mod tests {
         assert!(
             matches!(LeafStream::try_from(guarded), Err(e) if e.kind() == io::ErrorKind::InvalidInput)
         );
+    }
+
+    #[tokio::test]
+    async fn graceful_close_propagates_write_eof_before_session_retirement() {
+        let (ready, mut peer) = exchange();
+        let mut stream = LeafStream::try_from(ready).expect("standalone carrier");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let client = async {
+                stream.write_all_bytes(b"ping").await?;
+                stream.finish_write().await?;
+                let mut reply = Vec::new();
+                let mut buf = [0u8; 8];
+                loop {
+                    let n = stream.read_bytes(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    reply.extend_from_slice(&buf[..n]);
+                }
+                assert_eq!(reply, b"pong");
+                stream.close_session().await
+            };
+            let server = async {
+                let mut received = Vec::new();
+                peer.read_to_end(&mut received).await?;
+                assert_eq!(received, b"ping");
+                peer.write_all(b"pong").await?;
+                peer.shutdown().await
+            };
+            tokio::try_join!(client, server).expect("graceful half-close exchange");
+        })
+        .await
+        .expect("graceful close must complete promptly");
     }
 }
