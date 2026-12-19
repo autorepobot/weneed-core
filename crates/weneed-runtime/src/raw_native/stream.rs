@@ -115,13 +115,12 @@ impl RawNativeEndpoint {
                             deadline,
                             cancel,
                             scope,
+                            source,
+                            local,
                         },
                         session,
                     )
                     .await
-            }
-            EndpointTransport::VlessReverse(ep) => {
-                Box::pin(ep.begin_scoped(target, deadline, cancel, session, source, local)).await
             }
             EndpointTransport::Wireguard(ep) => {
                 let private;

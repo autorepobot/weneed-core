@@ -44,7 +44,6 @@ pub(crate) struct RawNativeEndpoint {
 pub(crate) enum EndpointTransport {
     Stream(Arc<RawEndpoint>),
     Relay(adapter::Binding),
-    VlessReverse(Arc<crate::vless_reverse::PortalOutboundEndpoint>),
     Wireguard(Arc<crate::wireguard::WireguardEndpointRuntime>),
 }
 
@@ -187,9 +186,12 @@ impl RawNativeEndpoint {
                 .map_err(RawNativePrepareError::Transport)
             }
             OutboundProtocolPlan::VlessReverse(rev) => {
-                Ok(EndpointTransport::VlessReverse(Arc::new(
-                    crate::vless_reverse::PortalOutboundEndpoint::prepare(outbound.tag(), rev),
-                )))
+                let endpoint =
+                    crate::vless_reverse::PortalOutboundEndpoint::prepare(outbound.tag(), rev);
+                if let Some((owners, _)) = registration {
+                    owners.vless_reverse.push(endpoint.clone());
+                }
+                Ok(EndpointTransport::Relay(adapter::Binding::new(endpoint)))
             }
             #[cfg(not(feature = "transport-anytls"))]
             OutboundProtocolPlan::AnyTls(_) => {

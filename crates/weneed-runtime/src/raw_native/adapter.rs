@@ -4,6 +4,7 @@
 //! Opening a relay is a control operation. The returned native stream and
 //! datagram halves still own all payload I/O and terminal semantics.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,6 +23,8 @@ pub(crate) struct RelayRequest<'a> {
     pub deadline: Instant,
     pub cancel: &'a CancellationToken,
     pub scope: Option<ResolverScope>,
+    pub source: Option<SocketAddr>,
+    pub local: Option<SocketAddr>,
 }
 
 pub(crate) trait StreamAdapter: Send + Sync + 'static {

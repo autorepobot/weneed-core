@@ -24,7 +24,6 @@ pub(super) enum Endpoint {
         endpoint: Arc<RawEndpoint>,
     },
     Relay(Arc<dyn crate::raw_native::DatagramAdapter>),
-    VlessReverse(Arc<crate::vless_reverse::PortalOutboundEndpoint>),
     Mux(Arc<crate::outbound_mux_pool::OutboundMuxPool>),
     Vmess {
         endpoint: Arc<RawEndpoint>,
@@ -73,7 +72,6 @@ impl Endpoint {
                 .datagrams
                 .as_ref()
                 .map_or(Self::Unsupported, |udp| Self::Relay(Arc::clone(udp))),
-            EndpointTransport::VlessReverse(ep) => Self::VlessReverse(Arc::clone(ep)),
         }
     }
 
@@ -107,7 +105,7 @@ impl Endpoint {
     /// can still require isolation for a particular request.
     pub(super) fn multi_target_candidate(&self) -> bool {
         match self {
-            Self::Direct | Self::Blackhole | Self::VlessReverse(_) | Self::Unsupported => false,
+            Self::Direct | Self::Blackhole | Self::Unsupported => false,
             Self::Vless { packet_addr, .. } | Self::Vmess { packet_addr, .. } => *packet_addr,
             Self::Wireguard { udp_relay, .. } => *udp_relay,
             Self::Trojan { .. } | Self::Shadowsocks { .. } | Self::Mux(_) => true,

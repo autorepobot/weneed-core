@@ -327,3 +327,46 @@ impl DatagramAdapter for weneed_protocols::nowhere::PortalEgressOutbound {
         Some(Box::pin(self.open_multi_target_pair(deadline, cancel)))
     }
 }
+
+impl StreamAdapter for crate::vless_reverse::PortalOutboundEndpoint {
+    fn connect<'a>(
+        &'a self,
+        request: RelayRequest<'a>,
+        facts: Arc<RawSessionFacts>,
+    ) -> NativeFuture<'a, Result<RawUploadReady, VlessRawFailure>> {
+        Box::pin(self.begin_scoped(
+            request.target,
+            request.deadline,
+            request.cancel,
+            facts,
+            request.source,
+            request.local,
+        ))
+    }
+
+    #[cfg(feature = "udp-relay")]
+    fn datagrams(self: Arc<Self>) -> Option<Arc<dyn DatagramAdapter>> {
+        Some(self)
+    }
+}
+
+#[cfg(feature = "udp-relay")]
+impl DatagramAdapter for crate::vless_reverse::PortalOutboundEndpoint {
+    fn supports_multiple_targets(&self) -> bool {
+        false
+    }
+
+    fn associate<'a>(
+        &'a self,
+        request: RelayRequest<'a>,
+        _allow_multi_target: bool,
+    ) -> NativeFuture<'a, Result<UdpConnection, UdpDispatchError>> {
+        Box::pin(self.open_udp(
+            request.target,
+            request.deadline,
+            request.cancel,
+            request.source,
+            request.local,
+        ))
+    }
+}

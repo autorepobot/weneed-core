@@ -944,15 +944,21 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 }
                 .into())
             }
-            Endpoint::Relay(adapter) => adapter.associate(
-                crate::raw_native::RelayRequest {
-                    target: ctx.logical,
-                    deadline: ctx.deadline,
-                    cancel: ctx.cancel,
-                    scope: ctx.plan.resolver_scope,
-                },
-                use_multi && adapter.supports_multiple_targets(),
-            ).await,
+            Endpoint::Relay(adapter) => {
+                adapter
+                    .associate(
+                        crate::raw_native::RelayRequest {
+                            target: ctx.logical,
+                            deadline: ctx.deadline,
+                            cancel: ctx.cancel,
+                            scope: ctx.plan.resolver_scope,
+                            source: ctx.source,
+                            local: None,
+                        },
+                        use_multi && adapter.supports_multiple_targets(),
+                    )
+                    .await
+            }
             Endpoint::Vmess {
                 endpoint,
                 packet_addr,
@@ -965,10 +971,6 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 packet_addr,
             } => {
                 self.open_native_vless_udp_endpoint(endpoint, *packet_addr, use_multi, ctx)
-                    .await
-            }
-            Endpoint::VlessReverse(endpoint) => {
-                Box::pin(endpoint.open_udp(ctx.logical, ctx.deadline, ctx.cancel, ctx.source, None))
                     .await
             }
             Endpoint::Mux(pool) => {

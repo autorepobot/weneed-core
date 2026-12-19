@@ -366,14 +366,9 @@ where
     )
     .map_err(|_| unsupported("vlessReverse runtime initialization failed"))?;
     let portal_registry = Arc::new(portal_registry);
-    let portal_ref_slice: Vec<_> = endpoints
-        .values()
-        .filter_map(|endpoint| match endpoint.transport() {
-            EndpointTransport::VlessReverse(portal) => Some(portal.as_ref()),
-            _ => None,
-        })
-        .collect();
-    portal_registry.bind_endpoints(&portal_ref_slice);
+    let portal_refs: Vec<&crate::vless_reverse::PortalOutboundEndpoint> =
+        relays.vless_reverse.iter().collect();
+    portal_registry.bind_endpoints(&portal_refs);
     #[cfg(feature = "transport-nowhere")]
     let nowhere_egress_registry = {
         let reg = weneed_protocols::nowhere::PortalEgressRegistry::from_config(

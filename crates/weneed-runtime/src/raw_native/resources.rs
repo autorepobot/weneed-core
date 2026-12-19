@@ -14,6 +14,7 @@ pub(crate) struct RelayOwners {
     pub(super) pending_dispatchers: Vec<crate::hysteria2::Hysteria2OutboundEndpoint>,
     #[cfg(feature = "transport-nowhere")]
     pub(crate) nowhere_egress: Vec<weneed_protocols::nowhere::PortalEgressOutbound>,
+    pub(crate) vless_reverse: Vec<crate::vless_reverse::PortalOutboundEndpoint>,
     pub(super) http: Vec<crate::proxy_outbound::HttpOutboundEndpoint>,
 }
 

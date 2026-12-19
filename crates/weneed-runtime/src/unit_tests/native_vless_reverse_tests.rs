@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #[path = "reverse_handoff_tests.rs"]
 mod reverse_handoff_tests;
+#[cfg(feature = "transport-nowhere")]
+#[path = "reverse_nowhere_coexistence_reload_tests.rs"]
+mod reverse_nowhere_coexistence_reload_tests;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
