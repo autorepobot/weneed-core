@@ -1764,6 +1764,9 @@ async fn supervise_established_parent(
         () = wait_for_unexpected_dns_stream(&parent.conn, protocol) => (true, false),
         () = parent.retire_idle() => (true, false),
     };
+    let graceful = graceful && !parent.lease.is_cancelled() && !parent.aborted.is_cancelled();
+    #[cfg(feature = "transport-xhttp-h3")]
+    let driver_failed = driver_failed && !stop.is_cancelled();
     #[cfg(feature = "transport-xhttp-h3")]
     if graceful && protocol == Protocol::Http3 {
         // The QUIC close and the HTTP/3 driver may become ready together.

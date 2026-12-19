@@ -884,7 +884,13 @@ fn vless_h2_reality_split_upload_download_dial_and_h3_e2e() {
         let core = start_core(&client.to_string(), &dir.0);
         let echoed = socks5_tcp_echo(socks_port, echo.port, b"vless-h2-reality-native-split").unwrap();
         assert_eq!(echoed, b"vless-h2-reality-native-split");
-        assert!(core.shutdown().unwrap().is_clean());
+        let report = core
+            .shutdown()
+            .expect("H2 REALITY client shutdown must return a report");
+        assert!(
+            report.is_clean(),
+            "H2 REALITY client shutdown was not clean for httpVersion={version}: {report:?}"
+        );
     }
 
     // 2. XHTTP/H3 loopback over 127.0.0.1 with trusted CA cert & multi-value custom headers
@@ -966,7 +972,13 @@ fn vless_h2_reality_split_upload_download_dial_and_h3_e2e() {
     stream.read_exact(&mut reply).unwrap();
     assert_eq!(&reply, payload);
     drop(stream);
-    assert!(h3_cli.shutdown().unwrap().is_clean());
+    let h3_report = h3_cli
+        .shutdown()
+        .expect("H3 client shutdown must return a report");
+    assert!(
+        h3_report.is_clean(),
+        "H3 client shutdown was not clean: {h3_report:?}"
+    );
     let _ = pki.ca_der;
 }
 

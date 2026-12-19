@@ -260,6 +260,7 @@ struct NativeClient {
     endpoint: RawEndpoint,
     registry: Arc<ClientRegistry>,
     counters: Arc<RawCounters>,
+    platform: PlatformNetwork,
 }
 
 impl NativeClient {
@@ -307,13 +308,14 @@ impl NativeClient {
         .unwrap();
         let security =
             crate::CoreVlessClientConfig::new(deadlines, [26, 6, 27], provider, verifier);
+        let platform = PlatformNetwork::new(
+            Arc::new(AllowAllSocketPolicy),
+            PlatformNetworkCoverage::all(),
+        );
         let mut endpoint = RawEndpoint::prepare(
             &cfg.outbounds()[0],
             crate::vless_raw_native::RawEndpointPrepareContext {
-                platform: PlatformNetwork::new(
-                    Arc::new(AllowAllSocketPolicy),
-                    PlatformNetworkCoverage::all(),
-                ),
+                platform: platform.clone(),
                 download_platform: None,
                 client: Some(&security),
                 counters: Arc::clone(&counters),
@@ -332,6 +334,7 @@ impl NativeClient {
             endpoint,
             registry,
             counters,
+            platform,
         }
     }
 
@@ -588,6 +591,43 @@ async fn h3_pool_preserves_local_h3_protocol_violation_driver_failure() {
         !terminal.clean(),
         "local H3 protocol violation was lost: {terminal:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_pool_path_lease_revocation_during_active_parent_stays_clean() {
+    for iteration in 0..8 {
+        let server = TestServer::start(None, None);
+        let client = NativeClient::new(&server);
+        let id = client.send(&[b"marker"]).await;
+        client.platform.network_authority().stop();
+        client.wait_parent_end().await;
+        client.shutdown().await;
+        let terminal = client.registry.snapshot();
+        assert_eq!(terminal.connections, 0, "iteration={iteration} {terminal:?}");
+        assert_eq!(terminal.streams, 0, "iteration={iteration} {terminal:?}");
+        assert_eq!(
+            terminal.tasks_started, terminal.tasks_joined,
+            "iteration={iteration} {terminal:?}"
+        );
+        assert_eq!(
+            terminal.workers_started, terminal.workers_joined,
+            "iteration={iteration} {terminal:?}"
+        );
+        assert_eq!(
+            terminal.h3_driver_failures, 0,
+            "iteration={iteration} unexpected H3 driver failure on path revocation: {terminal:?}"
+        );
+        assert_eq!(
+            terminal.task_failures, 0,
+            "iteration={iteration} {terminal:?}"
+        );
+        assert!(
+            terminal.clean(),
+            "iteration={iteration} H3 pool terminal must stay clean after path revocation: {terminal:?}"
+        );
+        verify_packets(&server, 1, &[(&id, "1", b"marker")]);
+        server.stop();
+    }
 }
 
 fn prepare_split_h3_plans(
