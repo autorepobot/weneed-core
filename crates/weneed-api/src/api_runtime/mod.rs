@@ -169,6 +169,10 @@ pub(super) struct EndpointTransportFlags {
 struct AuthFingerprint {
     secret_digest: Option<[u8; 32]>,
     client_auth: ClientAuthPolicy,
+    /// Digest of the effective mTLS trust anchors, pins, and `required` policy.
+    client_trust_digest: Option<[u8; 32]>,
+    /// Sorted, deduplicated management protocols reachable through this listener.
+    protocols: Box<[NativeApiProtocol]>,
     server_client_auth_gen: u64,
     read_only: bool,
 }

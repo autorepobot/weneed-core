@@ -145,6 +145,145 @@ fn retiring_api_authority_is_fenced_before_host_publication() {
     assert!(replacement.shutdown());
 }
 
+fn start_api_on_free_port<F>(build: F) -> (std::net::SocketAddr, ApiServerOwner)
+where
+    F: Fn(std::net::SocketAddr) -> weneed_config_adapter::CoreConfigPlan,
+{
+    use std::net::{Ipv4Addr, TcpListener};
+
+    for attempt in 0..8 {
+        let reservation =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve local API socket");
+        let address = reservation.local_addr().expect("reservation address");
+        let plan = build(address);
+        let bridge = Arc::clone(&test_state(false, Some("fixture-reload"), &[]).bridge);
+        let prepared = PreparedApiServer::prepare(&plan, bridge).expect("prepare listener");
+        drop(reservation);
+        match prepared.start(CancellationToken::new()) {
+            Ok(owner) => return (address, owner),
+            Err(ApiStartError::BindFailed(std::io::ErrorKind::AddrInUse)) if attempt < 7 => {}
+            Err(err) => panic!("start listener failed on {address}: {err:?}"),
+        }
+    }
+    unreachable!("port reservation retries exhausted")
+}
+
+#[test]
+fn reload_that_narrows_protocols_revokes_existing_sessions() {
+    let config = |address: std::net::SocketAddr, protocols: &[&str]| {
+        load_core_config_json(
+            &serde_json::json!({"general":{
+                "schema":{"major":1,"minor":0},
+                "api":{"enabled":true,"secret":"fixture-protocols","protocols":protocols,
+                    "listen":[{"address":address.ip(),"port":address.port()}]}
+            }})
+            .to_string(),
+        )
+        .expect("parse protocols fixture")
+    };
+    let (address, original) =
+        start_api_on_free_port(|addr| config(addr, &["weneedHttp", "grpc"]));
+    let reload = |protocols: &[&str]| {
+        let bridge = Arc::clone(&test_state(false, Some("fixture-protocols"), &[]).bridge);
+        PreparedApiServer::prepare(&config(address, protocols), bridge)
+            .expect("prepare listener")
+            .start(CancellationToken::new())
+            .expect("start listener")
+    };
+    let before = original.authority_snapshot().expect("original authority");
+
+    let handoff = enter_api_handoff(Some(&original.handoff_handle()));
+    let reordered = reload(&["grpc", "weneedHttp"]);
+    drop(handoff.commit());
+    let unchanged = reordered.authority_snapshot().expect("reordered authority");
+    assert_eq!(unchanged.auth_gen, before.auth_gen, "reordered protocols keep sessions");
+    assert!(!before.auth_revoke.is_cancelled(), "unchanged policy must not revoke");
+
+    let handoff = enter_api_handoff(Some(&reordered.handoff_handle()));
+    let narrowed = reload(&["weneedHttp"]);
+    drop(handoff.commit());
+    let after = narrowed.authority_snapshot().expect("narrowed authority");
+    assert_eq!(after.auth_gen, unchanged.auth_gen + 1);
+    assert!(
+        unchanged.auth_revoke.is_cancelled(),
+        "sessions admitted under the wider protocol set must be revoked"
+    );
+    assert!(original.shutdown());
+    assert!(reordered.shutdown());
+    assert!(narrowed.shutdown());
+}
+
+#[test]
+fn reload_that_replaces_mtls_pin_revokes_existing_sessions() {
+    use base64ct::{Base64, Encoding as _};
+
+    let server_cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("server cert");
+    let pem = |label: &str, der: &[u8]| {
+        format!(
+            "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+            Base64::encode_string(der)
+        )
+    };
+    let cert_pem = pem("CERTIFICATE", server_cert.cert.der());
+    let key_pem = pem("PRIVATE KEY", &server_cert.signing_key.serialize_der());
+    let pin_a = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let pin_b = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+    let config = |address: std::net::SocketAddr, pin: &str| {
+        load_core_config_json(
+            &serde_json::json!({"general":{
+                "schema":{"major":1,"minor":0},
+                "api":{"enabled":true,"protocols":["weneedHttp"],
+                    "listen":[{
+                        "address": address.ip(),
+                        "port": address.port(),
+                        "tls": {
+                            "certificates": [{"cert": cert_pem, "key": key_pem}],
+                            "clientAuth": {
+                                "enabled": true,
+                                "required": true,
+                                "verify": true,
+                                "trust": {"pinnedCertSha256": [pin]}
+                            }
+                        }
+                    }]}
+            }})
+            .to_string(),
+        )
+        .expect("parse mTLS fixture")
+    };
+    let (address, original) = start_api_on_free_port(|addr| config(addr, pin_a));
+    let reload = |pin: &str| {
+        let bridge = Arc::clone(&test_state(true, None, &[]).bridge);
+        PreparedApiServer::prepare(&config(address, pin), bridge)
+            .expect("prepare mTLS listener")
+            .start(CancellationToken::new())
+            .expect("start mTLS listener")
+    };
+    let before = original.authority_snapshot().expect("original mTLS authority");
+
+    let handoff = enter_api_handoff(Some(&original.handoff_handle()));
+    let identical = reload(pin_a);
+    drop(handoff.commit());
+    let unchanged = identical.authority_snapshot().expect("unchanged mTLS authority");
+    assert_eq!(unchanged.auth_gen, before.auth_gen, "identical mTLS pin keeps sessions");
+    assert!(!before.auth_revoke.is_cancelled(), "identical mTLS pin must not revoke");
+
+    let handoff = enter_api_handoff(Some(&identical.handoff_handle()));
+    let rotated = reload(pin_b);
+    drop(handoff.commit());
+    let after = rotated.authority_snapshot().expect("rotated mTLS authority");
+    assert_eq!(after.auth_gen, unchanged.auth_gen + 1);
+    assert!(
+        unchanged.auth_revoke.is_cancelled(),
+        "replacing mTLS pin material must revoke existing sessions"
+    );
+    assert!(original.shutdown());
+    assert!(identical.shutdown());
+    assert!(rotated.shutdown());
+}
+
 #[test]
 fn authenticated_reload_receives_its_reply_after_the_api_socket_is_rebound() {
     use std::io::{Read as _, Write as _};
@@ -488,6 +627,8 @@ fn test_state(read_only: bool, secret: Option<&str>, allow_origins: &[&str]) -> 
                 configured: false,
 
             },
+            client_trust_digest: None,
+            protocols: Box::default(),
             server_client_auth_gen: 1,
             read_only,
         },
@@ -908,6 +1049,8 @@ fn clash_compat_live_fields_and_prometheus_metrics_and_unix_acl() {
                 configured: false,
 
             },
+            client_trust_digest: None,
+            protocols: Box::default(),
             server_client_auth_gen: 1,
             read_only: true,
         },
@@ -1100,6 +1243,8 @@ fn prometheus_active_streams_tracks_live_stream_budget_independently_of_connecti
         auth_fingerprint: AuthFingerprint {
             secret_digest: None,
             client_auth: ClientAuthPolicy::default(),
+            client_trust_digest: None,
+            protocols: Box::default(),
             server_client_auth_gen: 1,
             read_only: true,
         },
@@ -1249,6 +1394,8 @@ fn outbound_group_ui_hidden_and_icon_exposed_in_weneed_and_clash_api() {
                 configured: false,
 
             },
+            client_trust_digest: None,
+            protocols: Box::default(),
             server_client_auth_gen: 1,
             read_only: true,
         },
@@ -1362,6 +1509,8 @@ async fn idle_clash_logs_http_and_ws_streams_disconnect_on_live_auth_gen_revocat
                     configured: false,
 
                 },
+                client_trust_digest: None,
+                protocols: Box::default(),
                 server_client_auth_gen: 7,
                 read_only: true,
             },

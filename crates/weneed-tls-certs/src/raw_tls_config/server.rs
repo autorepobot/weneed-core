@@ -43,6 +43,17 @@ pub enum PreparedClientAuth {
     Live(Arc<crate::live_reload::LiveClientCertVerifier>),
 }
 
+impl PreparedClientAuth {
+    /// Digest of the currently effective client certificate admission policy.
+    #[must_use]
+    pub fn policy_digest(&self) -> [u8; 32] {
+        match self {
+            Self::Static(verifier) => verifier.policy_digest(),
+            Self::Live(verifier) => verifier.current_verifier().policy_digest(),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum PreparedLeafEntry {
     Fixed(Arc<rustls::sign::CertifiedKey>),

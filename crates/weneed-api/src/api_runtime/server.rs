@@ -74,9 +74,13 @@ impl StartContext<'_> {
         }
     }
 
-    fn build_auth_fingerprint(&self, endpoint_plan: &NativeApiListenPlan) -> AuthFingerprint {
+    fn build_auth_fingerprint(&self, item: &StagedListener) -> AuthFingerprint {
+        let endpoint_plan = &item.endpoint_plan;
         let (_, _, _, _, is_strong_client_auth, client_auth_configured, client_auth_required) =
             Self::endpoint_transport_meta(&endpoint_plan.endpoint);
+        let mut protocols = endpoint_plan.protocols.to_vec();
+        protocols.sort_unstable();
+        protocols.dedup();
         AuthFingerprint {
             secret_digest: self
                 .plan
@@ -88,6 +92,14 @@ impl StartContext<'_> {
                 required: client_auth_required,
                 configured: client_auth_configured,
             },
+            // Generation counters restart with each configuration, so replaced CA, pin, or
+            // client-certificate requirement policy is detected by content rather than by counter.
+            client_trust_digest: item
+                .tls
+                .as_ref()
+                .and_then(|tls| tls.client_auth.as_ref())
+                .map(weneed_tls_certs::raw_tls_config::PreparedClientAuth::policy_digest),
+            protocols: protocols.into_boxed_slice(),
             server_client_auth_gen: self.current_client_auth_gen,
             read_only: endpoint_plan.read_only,
         }
@@ -427,7 +439,7 @@ impl PreparedApiServer {
         let mut pending_swaps = Vec::new();
 
         for item in self.staged {
-            let auth_fp = ctx.build_auth_fingerprint(&item.endpoint_plan);
+            let auth_fp = ctx.build_auth_fingerprint(&item);
             if let Some(reused) = handoff::with_previous(|active| {
                 active.and_then(|bindings| bindings.find(&item.key))
             }) {

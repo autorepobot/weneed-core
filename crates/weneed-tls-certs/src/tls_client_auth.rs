@@ -247,6 +247,58 @@ impl Trust {
         }
     }
 
+    /// Feeds a canonical, unambiguous encoding of this trust expression into `context`.
+    /// Every variable-length field is length-prefixed with an explicit big-endian `u64`.
+    fn digest_into(&self, context: &mut aws_lc_rs::digest::Context) {
+        fn field(context: &mut aws_lc_rs::digest::Context, bytes: &[u8]) {
+            context.update(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+            context.update(bytes);
+        }
+        fn count(context: &mut aws_lc_rs::digest::Context, len: usize) {
+            context.update(&u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes());
+        }
+        fn pins(context: &mut aws_lc_rs::digest::Context, tag: u8, pins: &[[u8; 32]]) {
+            context.update(&[tag]);
+            count(context, pins.len());
+            for pin in pins {
+                context.update(pin);
+            }
+        }
+        match self {
+            Self::Authorities(authorities) => {
+                context.update(&[1]);
+                count(context, authorities.len());
+                for authority in authorities {
+                    field(context, authority.anchor.subject.as_ref());
+                    field(context, authority.anchor.subject_public_key_info.as_ref());
+                    match &authority.anchor.name_constraints {
+                        None => context.update(&[0]),
+                        Some(constraints) => {
+                            context.update(&[1]);
+                            field(context, constraints.as_ref());
+                        }
+                    }
+                    context.update(&authority.validity.start.to_be_bytes());
+                    context.update(&authority.validity.end.to_be_bytes());
+                }
+            }
+            Self::Leaf(items) => pins(context, 2, items),
+            Self::Ca(items) => pins(context, 3, items),
+            Self::PublicKey(items) => pins(context, 4, items),
+            Self::All(items) | Self::Any(items) => {
+                context.update(&[if matches!(self, Self::All(_)) { 5 } else { 6 }]);
+                count(context, items.len());
+                for item in items {
+                    item.digest_into(context);
+                }
+            }
+            Self::Not(inner) => {
+                context.update(&[7]);
+                inner.digest_into(context);
+            }
+        }
+    }
+
     fn valid_until(&self, identity: &Identity<'_>) -> Option<u64> {
         match self {
             Self::Authorities(authorities) => authorities
@@ -345,6 +397,26 @@ impl ClientCertificateVerifier {
     #[must_use]
     pub const fn scope_id(&self) -> u64 {
         self.scope_id
+    }
+
+    /// SHA-256 digest of the effective admission policy: the `required` flag and the loaded
+    /// trust expression, including every trust anchor and pin. Two verifiers with equal
+    /// digests admit exactly the same client certificates; scope IDs, clocks, and file paths
+    /// are excluded so the digest only changes when trust material or policy changes.
+    #[must_use]
+    pub fn policy_digest(&self) -> [u8; 32] {
+        let mut context = aws_lc_rs::digest::Context::new(&SHA256);
+        context.update(b"weneed-client-auth-policy-v1");
+        context.update(&[u8::from(self.required)]);
+        match &self.trust {
+            None => context.update(&[0]),
+            Some(trust) => trust.digest_into(&mut context),
+        }
+        let mut out = [0u8; 32];
+        for (dst, &src) in out.iter_mut().zip(context.finish().as_ref()) {
+            *dst = src;
+        }
+        out
     }
 
     pub(crate) const fn with_scope_id(mut self, scope_id: u64) -> Self {
@@ -876,4 +948,49 @@ pub fn bind_mtls_cancellation(
             handle: Some(handle),
         },
     )
+}
+
+#[cfg(test)]
+mod policy_digest_tests {
+    use super::*;
+
+    fn verifier(required: bool, trust: Option<TlsClientTrust>) -> ClientCertificateVerifier {
+        let plan = TlsClientAuthPlan {
+            required,
+            trust,
+            auto_reload: false,
+        };
+        ClientCertificateVerifier::new(
+            &plan,
+            rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
+        .expect("pin-only client auth plan loads without files")
+    }
+
+    fn pins(seed: u8) -> TlsClientTrust {
+        TlsClientTrust::PinnedCertificate(Box::new([[seed; 32]]))
+    }
+
+    #[test]
+    fn policy_digest_tracks_trust_material_and_policy_but_not_scope() {
+        let base = verifier(true, Some(pins(1))).policy_digest();
+        assert_eq!(
+            verifier(true, Some(pins(1))).policy_digest(),
+            base,
+            "identical policy must digest identically across verifier instances"
+        );
+        assert_ne!(verifier(true, Some(pins(2))).policy_digest(), base, "replaced pin");
+        assert_ne!(verifier(false, Some(pins(1))).policy_digest(), base, "relaxed requirement");
+        assert_ne!(verifier(true, None).policy_digest(), base, "removed trust");
+        let leaf_pin = Some(TlsClientTrust::PinnedPublicKey(Box::new([[1; 32]])));
+        assert_ne!(
+            verifier(true, leaf_pin).policy_digest(),
+            base,
+            "same bytes under a different pin kind"
+        );
+        let negated = Some(TlsClientTrust::Not(Box::new(TlsClientTrust::PinnedCertificate(
+            Box::new([[1; 32]]),
+        ))));
+        assert_ne!(verifier(true, negated).policy_digest(), base, "negated trust");
+    }
 }
