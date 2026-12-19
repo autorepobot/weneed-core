@@ -147,7 +147,14 @@ pub fn validate_reality_transport_alpn(
             Ok(())
         }
         #[cfg(feature = "transport-httpupgrade")]
-        InboundTransport::HttpUpgrade(_) => Ok(()),
+        InboundTransport::HttpUpgrade(_) => {
+            // Mirrors the dedicated HTTPUpgrade REALITY listener: no ALPN is accepted,
+            // a negotiated ALPN must be HTTP/1.1.
+            if negotiated_alpn.is_some_and(|a| a != b"http/1.1") {
+                return Err("HTTPUpgrade REALITY requires HTTP/1.1 when ALPN is negotiated");
+            }
+            Ok(())
+        }
         #[cfg(feature = "transport-legacy-http")]
         InboundTransport::Http1(_) => Ok(()),
         #[cfg(feature = "transport-legacy-http")]

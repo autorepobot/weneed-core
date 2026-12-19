@@ -1129,6 +1129,56 @@ mod reality_xhttp_h1;
 mod reality_grpc;
 
 #[test]
+fn httpupgrade_reality_carrier_accepts_only_absent_or_http1_alpn() {
+    use weneed_protocols::inbound::transport::{
+        PreparedTransport, TransportRequirements, validate_reality_transport_alpn,
+    };
+
+    let dir = TempDirGuard::new("httpupgrade-reality-alpn");
+    let sni = "hu-alpn.test";
+    let (private, _) = generate_reality_keypair(sni, TEST_SHORT_ID);
+    for protocol in ["vless", "vmess", "trojan"] {
+        let account = if protocol == "trojan" {
+            json!({"password": "fixture"})
+        } else {
+            json!({"uuid": TEST_UUID})
+        };
+        let server = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": "in",
+                "protocol": protocol,
+                "listen": {"address": "127.0.0.1", "port": free_v4_port()},
+                "settings": {"users": [account]},
+                "transport": {"type": "httpupgrade", "settings": {"path": "/hu-alpn"}},
+                "security": server_reality(443, sni, &private, json!({})),
+            }],
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {"final": "direct"}
+        });
+        let parsed =
+            load_core_config_json_at(&server.to_string(), &dir.0).expect("parse HTTPUpgrade server");
+        let prepared = PreparedTransport::prepare(
+            &parsed.inbounds()[0],
+            test_policy(),
+            parsed.quic(),
+            parsed.quic_limits(),
+            TransportRequirements::default(),
+        )
+        .expect("prepare REALITY HTTPUpgrade carrier");
+        assert!(validate_reality_transport_alpn(&prepared.transport, None).is_ok(), "{protocol}");
+        assert!(
+            validate_reality_transport_alpn(&prepared.transport, Some(b"http/1.1")).is_ok(),
+            "{protocol}"
+        );
+        assert!(
+            validate_reality_transport_alpn(&prepared.transport, Some(b"h2")).is_err(),
+            "{protocol} must not accept h2 on an HTTP/1.1-only carrier"
+        );
+    }
+}
+
+#[test]
 fn reality_proxy_protocol_v1_and_v2_e2e() {
     let dir = TempDirGuard::new("proxy-proto");
     let sni = "pp.d32b.test";
