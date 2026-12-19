@@ -1560,7 +1560,7 @@ mod tests {
         assert_eq!(tun.linux_tun_name_template(), Some(false));
         for name in [
             "", ".", "..", "a\0b", "office tunnel", "tun/0", "tun:0", "tun\t0",
-            "tun\n0", "tun\x0b0", "tun\x0c0", "tun\r0", "tun你", "1234567890123456",
+            "tun\n0", "tun\x0b0", "tun\x0c0", "tun\r0", "tun\u{4f60}", "1234567890123456",
         ] {
             tun.interface_name = Some(name.to_owned());
             assert_eq!(tun.linux_tun_name_template(), None, "{name:?}");
