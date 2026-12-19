@@ -61,13 +61,13 @@ Official support for new platforms in this repository requires the following:\
 1. Testing via GitHub Actions, QEMU, or official system emulators.
    支持通过 GitHub Actions、QEMU 或官方系统模拟器进行测试。
 
-2. Publicly available and independently reproducible test environments.
+2. Publicly available and independently reproducible native test environments.
    SDK availability alone is insufficient.
-   测试环境须公开可获取，且能够独立复现。
+   原生测试环境须公开可获取，且能够独立复现。
    仅提供 SDK 不满足要求。
 
-3. Test environments must be globally accessible without regional restrictions.
-   测试环境须面向全球开放，不得存在国家或地区访问限制。
+3. Native test environments must be globally accessible without regional restrictions.
+   原生测试环境须面向全球开放，不得存在国家或地区访问限制。
 
 4. Testing on the target system or its official testing environment.
    Substitute systems and compatibility layers are not accepted.
