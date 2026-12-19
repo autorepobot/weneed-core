@@ -421,7 +421,7 @@ impl Client {
     ) -> Result<ParsedDnsResponse, LookupFailure> {
         let unix_gen = self.resolve_direct_h2_generation(endpoint, scope, io).await?;
         let key = (scope, unix_gen, endpoint);
-        let (sender, local_tcp_addr, trusted_peer_authed, lease) = {
+        let (sender, local_tcp_addr, trusted_peer_authed, lease, active_key) = {
             let mut map = self.direct_h2.lock().await;
             let stale = map.get(&key).is_some_and(|slot| {
                 slot.tls_guard
@@ -437,18 +437,22 @@ impl Client {
                     slot.local_tcp_addr,
                     slot.trusted_peer_authed,
                     slot.lease.clone(),
+                    key,
                 )
             } else {
                 drop(map);
                 match self.open_direct_h2(endpoint, scope, io).await? {
                     DirectOpened::H2(slot, actual_gen) => {
+                        // The dial may observe a newer Unix peer or detour generation than
+                        // the lookup key; the connection is pooled and evicted under the
+                        // generation it was actually opened with.
                         let actual_key = (scope, actual_gen, endpoint);
                         let sender = slot.sender.clone();
                         let local_tcp_addr = slot.local_tcp_addr;
                         let authed = slot.trusted_peer_authed;
                         let lease = slot.lease.clone();
                         self.direct_h2.lock().await.insert(actual_key, *slot);
-                        (sender, local_tcp_addr, authed, lease)
+                        (sender, local_tcp_addr, authed, lease, actual_key)
                     }
                     DirectOpened::Http1Fallback(fallback) => {
                         return self.exchange_direct_http1(*fallback, wire, endpoint, scope, io).await;
@@ -507,7 +511,7 @@ impl Client {
         let res = with_dns_path_admission(io.platform, lease.as_ref(), Some(scope), do_send).await;
         drop(in_flight);
         if matches!(res, Err(LookupFailure::Network)) {
-            self.direct_h2.lock().await.remove(&key);
+            self.direct_h2.lock().await.remove(&active_key);
         }
         res
     }
