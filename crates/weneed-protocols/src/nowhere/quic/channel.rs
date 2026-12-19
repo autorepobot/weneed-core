@@ -82,14 +82,17 @@ impl Channel {
             Ok(outlet) => outlet,
             Err(status) => return flow.reject(&mut write, status).await,
         };
-        if let Err(error) = flow.ready(&mut write).await {
-            outlet.close().await;
-            return Err(error);
-        }
+        // Activate the flow's datagram route BEFORE flushing `SetupResult::Ready` so the
+        // client's first immediately sent UDP datagram is queued rather than dropped as inactive.
         let Ok((incoming, mut outgoing, control)) = reservation.activate(&self.conn) else {
             outlet.close().await;
             return Ok(End::Cancelled);
         };
+        if let Err(error) = flow.ready(&mut write).await {
+            drop((incoming, outgoing, control));
+            outlet.close().await;
+            return Err(error);
+        }
         let mut byte = [0u8; 1];
         let result = tokio::select! {
             biased;

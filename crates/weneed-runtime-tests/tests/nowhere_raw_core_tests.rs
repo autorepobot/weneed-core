@@ -432,7 +432,23 @@ fn nowhere_dual_carrier_portal_and_vector_e2e_tcp_half_close_and_multi_target_fr
     shutdown_cleanly(server_core);
 }
 
+/// Cap raw SOCKS5 UDP test payloads to fit within BSD/Darwin's default
+/// `net.inet.udp.maxdgram` (9,216 B, minus 10 B SOCKS5 UDP header and 2 B echo prefix)
+/// while still exceeding QUIC path MTU (~1,200 B) by ~7x to exercise multi-fragment
+/// QUIC UDP fragmentation and reassembly on every OS.
+const fn os_safe_udp_test_payload_len(requested: usize) -> usize {
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    {
+        if requested > 8_192 { 8_192 } else { requested }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    {
+        requested
+    }
+}
+
 fn exercise_multi_target_udp(socks_addr: SocketAddr, large_len: usize) {
+    let large_len = os_safe_udp_test_payload_len(large_len);
     let (target_a, join_a) = spawn_udp_echo_server(2, b"A:");
     let (target_b, join_b) = spawn_udp_echo_server(1, b"B:");
     let (_control, client_udp, relay_addr) = open_socks5_udp_associate(socks_addr);

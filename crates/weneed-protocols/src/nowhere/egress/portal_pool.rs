@@ -128,7 +128,7 @@ impl ClaimedTlsCarrier {
 struct TlsStandbyHandle {
     expires_at: Instant,
     alive: Arc<AtomicBool>,
-    io_guard: Mutex<Option<LiveGuard>>,
+    io_guard: Arc<Mutex<Option<LiveGuard>>>,
     claim_tx: oneshot::Sender<oneshot::Sender<ClaimedTlsCarrier>>,
 }
 
@@ -220,9 +220,30 @@ struct IndexedFifo {
     next_id: u64,
     order: VecDeque<u64>,
     entries: HashMap<u64, FifoEntry>,
+    active_io_counters: Option<Arc<RawCounters>>,
+    in_flight_tls_guards: HashMap<u64, Arc<Mutex<Option<LiveGuard>>>>,
 }
 
 impl IndexedFifo {
+    fn allocate_in_flight_tls_guard(
+        &mut self,
+        fallback_counters: &RawCounters,
+    ) -> (u64, Arc<Mutex<Option<LiveGuard>>>) {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let target = self
+            .active_io_counters
+            .as_deref()
+            .unwrap_or(fallback_counters);
+        let guard = Arc::new(Mutex::new(Some(LiveGuard::new(&target.io))));
+        self.in_flight_tls_guards.insert(id, Arc::clone(&guard));
+        (id, guard)
+    }
+
+    fn take_in_flight_tls_guard(&mut self, id: u64) {
+        self.in_flight_tls_guards.remove(&id);
+    }
+
     fn insert(&mut self, entry: FifoEntry) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
@@ -263,7 +284,8 @@ impl IndexedFifo {
         None
     }
 
-    fn rehome_tls_io_guards(&mut self, counters: &RawCounters) {
+    fn rehome_tls_io_guards(&mut self, counters: &Arc<RawCounters>) {
+        self.active_io_counters = Some(Arc::clone(counters));
         for entry in self.entries.values() {
             match entry {
                 FifoEntry::Tls(tls) => {
@@ -279,11 +301,42 @@ impl IndexedFifo {
                 FifoEntry::Quic(_) => {}
             }
         }
+        for guard in self.in_flight_tls_guards.values() {
+            let mut slot = guard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_some() {
+                *slot = Some(LiveGuard::new(&counters.io));
+            }
+        }
     }
 
     fn clear(&mut self) -> HashMap<u64, FifoEntry> {
         self.order.clear();
         std::mem::take(&mut self.entries)
+    }
+}
+
+struct InFlightTlsIoGuard {
+    pool: PortalEgressPool,
+    id: Option<u64>,
+}
+
+impl InFlightTlsIoGuard {
+    fn new(pool: PortalEgressPool, id: u64) -> Self {
+        Self { pool, id: Some(id) }
+    }
+
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for InFlightTlsIoGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.pool.lock_fifo().take_in_flight_tls_guard(id);
+        }
     }
 }
 
@@ -374,7 +427,7 @@ impl PortalEgressPool {
     pub(super) fn commit_generation_metadata(
         &self,
         next_config: PortalPoolConfig,
-        next_io_counters: &RawCounters,
+        next_io_counters: &Arc<RawCounters>,
     ) {
         *self
             .0
@@ -491,7 +544,10 @@ impl PortalEgressPool {
 
         let pool = self.clone();
         let standby_ttl = cfg.tls_standby_ttl;
-        let initial_io_guard = LiveGuard::new(&io_counters.io);
+        let (in_flight_id, io_guard_slot) = self
+            .lock_fifo()
+            .allocate_in_flight_tls_guard(io_counters);
+        let mut in_flight_guard = InFlightTlsIoGuard::new(pool.clone(), in_flight_id);
         self.0.io_runtime.spawn_tracked(async move {
             let (mtls_cancel, mtls_guard) = bind_mtls_cancellation(&pool.0.shutdown, &admission);
             let accepted_res = select_establishment(
@@ -511,11 +567,12 @@ impl PortalEgressPool {
 
             let expires_at = Instant::now() + standby_ttl;
             let alive = Arc::new(AtomicBool::new(true));
-            let io_guard_slot = Mutex::new(Some(initial_io_guard));
             let (claim_tx, mut claim_rx) =
                 oneshot::channel::<oneshot::Sender<ClaimedTlsCarrier>>();
             let entry_id = {
                 let mut fifo = pool.lock_fifo();
+                fifo.take_in_flight_tls_guard(in_flight_id);
+                in_flight_guard.disarm();
                 if pool.0.shutdown.is_cancelled() {
                     return;
                 }
@@ -1104,9 +1161,10 @@ mod tests {
         );
 
         let wait_ready = Instant::now() + Duration::from_secs(2);
-        while pool.pending_tls_count() < 2 && Instant::now() < wait_ready {
+        while pool.fifo_len() < 2 && Instant::now() < wait_ready {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert_eq!(pool.fifo_len(), 2);
         assert_eq!(pool.pending_tls_count(), 2);
 
         // Case 1: pop standby 1 and drop reply_rx immediately so standby's reply_tx.send fails.
@@ -1149,5 +1207,174 @@ mod tests {
         .await
         .expect("join finish_shutdown");
         assert!(shutdown.clean(), "expected clean shutdown: {shutdown:?}");
+    }
+
+    struct GatedFlushIo {
+        inner: tokio::io::DuplexStream,
+        on_flush_entered: Option<oneshot::Sender<()>>,
+        release_flush: oneshot::Receiver<()>,
+        released: bool,
+    }
+
+    impl AsyncRead for GatedFlushIo {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for GatedFlushIo {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            if !self.released {
+                if let Some(entered) = self.on_flush_entered.take() {
+                    let _ = entered.send(());
+                }
+                match std::pin::Pin::new(&mut self.release_flush).poll(cx) {
+                    std::task::Poll::Ready(_) => self.released = true,
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                }
+            }
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn in_flight_tls_standby_rehomes_io_guard_across_generation_commit_before_fifo_insert() {
+        let io_runtime = ReverseIoRuntime::new("portal-pool-rehome-inflight-test")
+            .expect("create ReverseIoRuntime");
+        let cfg = PortalPoolConfig {
+            max_pending_tls: 4,
+            tls_standby_ttl: Duration::from_secs(60),
+        };
+        let pool = PortalEgressPool::new([0x6b; 32], cfg, Arc::clone(&io_runtime));
+        let gen1_counters = Arc::new(RawCounters::default());
+        let gen2_counters = Arc::new(RawCounters::default());
+        let cancel = CancellationToken::new();
+        let auth_gen = Arc::new(AtomicU64::new(1));
+        let (watch_tx, _watch_rx) = tokio::sync::watch::channel(1_u64);
+        let make_admission = || {
+            ClientCertificateAdmission::from_watch_for_test(
+                1,
+                Arc::clone(&auth_gen),
+                watch_tx.clone(),
+                false,
+                None,
+                None,
+                None,
+            )
+        };
+
+        let (server1, mut client1) = tokio::io::duplex(256);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let gated = GatedFlushIo {
+            inner: server1,
+            on_flush_entered: Some(entered_tx),
+            release_flush: release_rx,
+            released: false,
+        };
+        let detached1 = pool
+            .register_tls_standby(
+                gated,
+                make_admission(),
+                None,
+                None,
+                &gen1_counters,
+                Instant::now() + Duration::from_secs(5),
+                &cancel,
+            )
+            .await
+            .expect("register in-flight standby 1");
+        assert!(detached1);
+
+        // Wait until standby 1 is actively flushing `Accepted` and NOT yet inserted into FIFO.
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("standby 1 flush entered timeout")
+            .expect("standby 1 flush entered");
+        assert_eq!(pool.fifo_len(), 0);
+        assert_eq!(gen1_counters.io.values().0, 1);
+        assert_eq!(gen2_counters.io.values().0, 0);
+
+        // Hot-reload adopts the pool into gen2 while standby 1 is still in flight.
+        pool.commit_generation_metadata(cfg, &gen2_counters);
+        assert_eq!(
+            gen1_counters.io.values().0,
+            0,
+            "gen1 raw_io must drop to 0 immediately when in-flight standby is re-homed to gen2"
+        );
+        assert_eq!(gen2_counters.io.values().0, 1);
+
+        // A late standby arriving via a retiring gen1 listener after commit also binds to gen2.
+        let (server2, mut client2) = tokio::io::duplex(256);
+        let detached2 = pool
+            .register_tls_standby(
+                server2,
+                make_admission(),
+                None,
+                None,
+                &gen1_counters,
+                Instant::now() + Duration::from_secs(5),
+                &cancel,
+            )
+            .await
+            .expect("register post-commit standby 2");
+        assert!(detached2);
+        assert_eq!(
+            client2.read_u8().await.expect("read ack 2"),
+            RegistrationResult::Accepted.encode()
+        );
+        assert_eq!(gen1_counters.io.values().0, 0);
+        assert_eq!(gen2_counters.io.values().0, 2);
+
+        // Release standby 1 flush so it completes FIFO insertion.
+        let _ = release_tx.send(());
+        assert_eq!(
+            client1.read_u8().await.expect("read ack 1"),
+            RegistrationResult::Accepted.encode()
+        );
+        let wait_ready = Instant::now() + Duration::from_secs(2);
+        while pool.fifo_len() < 2 && Instant::now() < wait_ready {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(pool.fifo_len(), 2);
+        assert_eq!(gen1_counters.io.values().0, 0);
+        assert_eq!(gen2_counters.io.values().0, 2);
+
+        let shutdown = tokio::task::spawn_blocking(move || {
+            pool.finish_shutdown(CloseBudget {
+                start: Instant::now(),
+                limit: Duration::from_secs(2),
+                trigger: crate::reverse::DrainTrigger::Shutdown {
+                    shutdown_drain_secs: 1,
+                },
+            })
+        })
+        .await
+        .expect("join finish_shutdown");
+        assert!(shutdown.clean(), "expected clean shutdown: {shutdown:?}");
+        assert_eq!(gen1_counters.io.values().0, 0);
+        assert_eq!(gen2_counters.io.values().0, 0);
     }
 }
