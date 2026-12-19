@@ -7,11 +7,12 @@
 //! QUIC hopping, UDP fragmentation, `overridePort` routing, hot-reload rollback
 //! and convergence, and `vlessReverse + nowhereEgress` co-existence.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{
-    Arc,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::thread;
@@ -53,20 +54,72 @@ fn host_policy(max_inbounds: usize) -> CoreHostPolicy {
         .expect("valid test CoreHostPolicy")
 }
 
+fn reserved_test_ports() -> &'static Mutex<HashSet<u16>> {
+    static RESERVED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    RESERVED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn claim_unique_port<T>(mut try_bind: impl FnMut(u16) -> io::Result<(u16, T)>) -> u16 {
+    const NON_EPHEMERAL_BASE: u16 = 24_000;
+    const NON_EPHEMERAL_SPAN: u16 = 6_000;
+    static NEXT_STEP: AtomicUsize = AtomicUsize::new(0);
+
+    let pid_offset = u16::try_from(std::process::id() % 40).unwrap_or(0) * 128;
+    let reserved = reserved_test_ports();
+
+    // First probe non-ephemeral loopback ports so concurrent `bind(0)` sockets in sibling
+    // tests cannot reclaim a reserved port between release and Core startup, and every port
+    // handed out inside this test binary is globally unique.
+    for _ in 0..256 {
+        let step = NEXT_STEP.fetch_add(1, Ordering::Relaxed);
+        if step >= usize::from(NON_EPHEMERAL_SPAN) {
+            break;
+        }
+        let step_u16 = u16::try_from(step).unwrap_or(0);
+        let candidate = NON_EPHEMERAL_BASE + ((pid_offset + step_u16) % NON_EPHEMERAL_SPAN);
+        let Ok((port, _probe)) = try_bind(candidate) else {
+            continue;
+        };
+        if reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(port)
+        {
+            return port;
+        }
+    }
+
+    // Fallback to OS ephemeral allocation while holding collided probes until a unique port
+    // is found, preventing Windows from immediately recycling the same ephemeral port.
+    let mut held_collisions = Vec::new();
+    for _ in 0..256 {
+        let (port, probe) = try_bind(0).expect("bind ephemeral fallback port");
+        if reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(port)
+        {
+            return port;
+        }
+        held_collisions.push(probe);
+    }
+    panic!("exhausted unique loopback test port reservation attempts");
+}
+
 fn reserve_tcp_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind ephemeral TCP port")
-        .local_addr()
-        .expect("ephemeral TCP local_addr")
-        .port()
+    claim_unique_port(|port| {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+        let bound = listener.local_addr()?.port();
+        Ok((bound, listener))
+    })
 }
 
 fn reserve_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind ephemeral UDP port")
-        .local_addr()
-        .expect("ephemeral UDP local_addr")
-        .port()
+    claim_unique_port(|port| {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, port))?;
+        let bound = socket.local_addr()?.port();
+        Ok((bound, socket))
+    })
 }
 
 fn sha256_hex(der: &[u8]) -> String {

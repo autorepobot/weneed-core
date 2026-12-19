@@ -676,13 +676,25 @@ async fn tls_egress_hydra_seed_scale_up_busy_cap_and_unbound_rejection() {
         }
     };
     assert!(saw_busy, "Portal must return BUSY once maxPendingTls=2 is reached");
-    drop(extra_keepalive);
 
-    assert_eq!(
-        portal_node.services.registry.len(),
-        0,
-        "Idle Egress TLS standbys must contribute 0 active business sessions"
+    let pool = portal_node
+        .services
+        .nowhere_egress_registry
+        .pool_for_inbound_tag("nw-portal-in")
+        .expect("bound nowhereEgress pool");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            pool.fifo_len() >= 1
+                && pool.pending_tls_count() >= 1
+                && portal_node.services.registry.is_empty()
+        })
+        .await,
+        "Idle Egress TLS standbys must contribute 0 active business sessions (fifo={}, pending_tls={}, registry={})",
+        pool.fifo_len(),
+        pool.pending_tls_count(),
+        portal_node.services.registry.len()
     );
+    drop(extra_keepalive);
 
     let unbound_listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
