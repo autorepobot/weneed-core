@@ -1,0 +1,139 @@
+name: Rust beta compatibility
+
+on:
+  push:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: "3"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  rust-beta:
+    name: Beta / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-26.04
+          - windows-latest
+          - macos-15
+
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+
+      - name: Install Rust beta
+        run: rustup toolchain install beta --profile minimal --component clippy
+
+      - name: Show compiler
+        run: rustc +beta --version
+
+      - name: Configure macOS loopback
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # BSD loopback tests require additional local IPv4 aliases.
+          for ip in 127.0.0.2 127.0.0.3; do
+            if ! ifconfig lo0 | grep -Fq "inet $ip "; then
+              sudo ifconfig lo0 inet "$ip" netmask 255.255.255.255 alias
+            fi
+          done
+
+      - name: Check workspace
+        id: check
+        run: cargo +beta check --locked --workspace --all-targets --keep-going
+
+      - name: Clippy
+        if: ${{ !cancelled() && steps.check.outcome != 'skipped' }}
+        run: cargo +beta clippy --locked --workspace --all-targets --keep-going -- -D warnings
+
+      - name: Test workspace
+        if: ${{ !cancelled() && steps.check.outcome != 'skipped' }}
+        run: cargo +beta test --locked --workspace --lib --tests --no-fail-fast --features weneed-runtime/production
+
+  rust-beta-freebsd:
+    name: Beta / FreeBSD 15.2 amd64
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+
+      - name: Enable amd64v3 packages for QEMU
+        shell: bash
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          echo 'APT::Architecture-Variants "amd64v3";' | sudo tee /etc/apt/apt.conf.d/99enable-amd64v3
+          sudo apt-get update
+          sudo apt-get install -y --reinstall qemu-system-x86 qemu-utils
+
+      - name: Rust beta in FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          arch: x86_64
+          release: "15.2"
+          usesh: true
+          sync: scp
+          copyback: false
+          mem: 12288
+          cpu: 3
+          envs: CARGO_BUILD_JOBS CARGO_INCREMENTAL CARGO_PROFILE_TEST_DEBUG
+
+          prepare: |
+            pkg install -y curl cmake ninja pkgconf python3 git perl5
+
+          run: |
+            set -eu
+
+            fetch -qo /tmp/rustup.sh https://sh.rustup.rs
+            sh /tmp/rustup.sh -y --profile minimal --default-toolchain beta
+            . "$HOME/.cargo/env"
+
+            rustup component add clippy --toolchain beta
+
+            if ! pkg install -y rust-bindgen-cli; then
+              pkg install -y llvm
+              cargo +beta install --locked --version 0.73.2 bindgen-cli
+            fi
+
+            freebsd-version
+            rustc +beta --version
+            bindgen --version
+
+            for ip in 127.0.0.2 127.0.0.3; do
+              if ! ifconfig lo0 | grep -Fq "inet $ip "; then
+                ifconfig lo0 inet "$ip/32" alias
+              fi
+            done
+
+            status=0
+
+            cargo +beta check --locked --workspace --all-targets --keep-going || status=1
+            printf '\n=== Cargo Check completed ===\n\n'
+
+            cargo +beta clippy --locked --workspace --all-targets --keep-going -- -D warnings || status=1
+            printf '\n=== Cargo Clippy completed ===\n\n'
+
+            CARGO_BUILD_JOBS=1 cargo +beta test --locked --workspace --lib --tests --no-fail-fast --features weneed-runtime/production || status=1
+            printf '\n=== Cargo Test completed ===\n\n'
+
+            exit "$status"
