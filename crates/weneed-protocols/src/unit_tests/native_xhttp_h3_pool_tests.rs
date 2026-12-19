@@ -51,10 +51,17 @@ struct ControlledClose {
     release: Arc<Notify>,
 }
 
+struct ServerState {
+    stop: CancellationToken,
+    response_finished: Arc<Notify>,
+    observations: Arc<Mutex<ServerObservations>>,
+}
+
 struct TestServer {
     address: SocketAddr,
     ca_pem: String,
     stop: CancellationToken,
+    response_finished: Arc<Notify>,
     observations: Arc<Mutex<ServerObservations>>,
     terminal: Arc<Mutex<Option<Result<(), String>>>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -73,12 +80,16 @@ impl TestServer {
         let certificate = CertificateDer::from(certified.cert);
         let private_key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
         let stop = CancellationToken::new();
+        let response_finished = Arc::new(Notify::new());
         let observations = Arc::new(Mutex::new(ServerObservations::default()));
         let terminal = Arc::new(Mutex::new(None));
         let (address_tx, address_rx) = mpsc::channel();
-        let (thread_stop, thread_observations, thread_terminal) = (
-            stop.clone(),
-            Arc::clone(&observations),
+        let (thread_state, thread_terminal) = (
+            ServerState {
+                stop: stop.clone(),
+                response_finished: Arc::clone(&response_finished),
+                observations: Arc::clone(&observations),
+            },
             Arc::clone(&terminal),
         );
         let thread = thread::spawn(move || {
@@ -91,8 +102,7 @@ impl TestServer {
                     address_tx,
                     certificate,
                     private_key,
-                    thread_stop,
-                    thread_observations,
+                    thread_state,
                     expected_peer_close,
                     final_payload,
                 ))
@@ -104,10 +114,17 @@ impl TestServer {
             address,
             ca_pem,
             stop,
+            response_finished,
             observations,
             terminal,
             thread: Some(thread),
         }
+    }
+
+    async fn wait_response_finished(&self) {
+        tokio::time::timeout(STEP_TIMEOUT, self.response_finished.notified())
+            .await
+            .expect("server must finish acknowledging response before path revocation");
     }
 
     fn observed(&self) -> (usize, Vec<ObservedRequest>) {
@@ -152,11 +169,15 @@ async fn server_main(
     address_tx: mpsc::Sender<SocketAddr>,
     certificate: CertificateDer<'static>,
     private_key: PrivatePkcs8KeyDer<'static>,
-    stop: CancellationToken,
-    observations: Arc<Mutex<ServerObservations>>,
+    state: ServerState,
     expected_peer_close: Option<ControlledClose>,
     final_payload: Option<&'static [u8]>,
 ) -> Result<(), H3Error> {
+    let ServerState {
+        stop,
+        response_finished,
+        observations,
+    } = state;
     let counts = Arc::new(LiveCounts::default());
     let tracked = Arc::new(TrackedRuntime::new(Arc::clone(&counts.tasks)));
     let owner = H3EndpointOwner::server(
@@ -223,6 +244,7 @@ async fn server_main(
                 .body(())
                 .map_err(|error| H3Error::Protocol(format!("response build: {error}")))?;
             request.respond(response, Bytes::new()).await?;
+            response_finished.notify_one();
             if final_request {
                 let reason = bounded("client H3 close", connection.quic_handle().closed()).await?;
                 assert!(matches!(reason, quinn::ConnectionError::ApplicationClosed(ref close)
@@ -599,6 +621,7 @@ async fn h3_pool_path_lease_revocation_during_active_parent_stays_clean() {
         let server = TestServer::start(None, None);
         let client = NativeClient::new(&server);
         let id = client.send(&[b"marker"]).await;
+        server.wait_response_finished().await;
         client.platform.network_authority().stop();
         client.wait_parent_end().await;
         client.shutdown().await;
