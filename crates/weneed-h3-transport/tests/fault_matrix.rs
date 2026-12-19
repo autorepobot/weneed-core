@@ -278,9 +278,14 @@ async fn run_abrupt_close() -> Result<(), H3Error> {
         &server_runtime,
     )?;
     let server_address = server_owner.local_addr()?;
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
     let server_counts_task = Arc::clone(&server_counts);
     let server_task = tokio::spawn(async move {
         let mut connection = H3ServerConnection::accept(&server_owner, &server_counts_task).await?;
+        if accepted_tx.send(()).is_err() {
+            drop(connection);
+            return drain_and_assert_zero(server_owner, &server_counts_task).await;
+        }
         let Err(error) = connection.recv_request(&server_counts_task).await else { panic!("abruptly closed connection must not yield a request") };
         assert!(
             matches!(error, H3Error::H3Connection(_)),
@@ -300,7 +305,15 @@ async fn run_abrupt_close() -> Result<(), H3Error> {
     )?;
     let connection =
         H3ClientConnection::connect(&client_owner, server_address, SERVER_NAME, &client_counts).await?;
-    connection.close_abrupt(0x100, b"phase2-fault-parent-loss");
+    if accepted_rx.await.is_err() {
+        connection.close().await?;
+        drain_and_assert_zero(client_owner, &client_counts).await?;
+        join_task("abrupt-close server task", server_task).await?;
+        return Err(H3Error::Protocol(
+            "server exited before completing H3 accept".to_owned(),
+        ));
+    }
+    connection.close_abrupt(0x100, b"abrupt-close-fault-parent-loss");
     // A locally initiated abrupt close appears normal to the h3 driver; the key invariant
     // is that the driver joins within budget without hanging and the server observes a typed error.
     connection.close().await?;
