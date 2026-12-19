@@ -983,16 +983,6 @@ fn tls(
                             ));
                         }
                     }
-                    StreamNetwork::H2 => {
-                        if alpn.is_empty() {
-                            alpn = Box::new(["h2".into()]);
-                        } else if !matches!(alpn.as_ref(), [one] if one.as_ref() == "h2") {
-                            return Err(invalid(
-                                &alpn_path,
-                                "legacy HTTP/2 TLS ALPN must be exactly h2",
-                            ));
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -1414,10 +1404,8 @@ fn prepare_alpn(
     if provided.as_ref().is_some_and(Value::is_null)
         || (no_alpn
             && legacy_http_versions.is_none()
-            && (matches!(
-                network,
-                StreamNetwork::Grpc | StreamNetwork::H2 | StreamNetwork::Quic
-            ) || (network == StreamNetwork::Xhttp && !fixed_h1)))
+            && (matches!(network, StreamNetwork::Grpc | StreamNetwork::Quic)
+                || (network == StreamNetwork::Xhttp && !fixed_h1)))
         || (no_alpn
             && matches!(
                 (legacy_http_versions, role),
@@ -1639,7 +1627,7 @@ fn server_alpn(
     }
     let expected = match network {
         StreamNetwork::Ws | StreamNetwork::HttpUpgrade if !no_alpn => Some("http/1.1"),
-        StreamNetwork::Grpc | StreamNetwork::H2 => Some("h2"),
+        StreamNetwork::Grpc => Some("h2"),
         _ => None,
     };
     if let Some(protocol) = expected {

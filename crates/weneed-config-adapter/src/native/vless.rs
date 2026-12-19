@@ -100,6 +100,7 @@ pub(super) fn inbound(
                 "vless fallbacks[] is only supported with pure tcp transport",
             ));
         }
+        super::anytls::warn_unmatched_fallback_alpn(&fallbacks, &fb_path, Some(&stream), warnings);
     }
     if values.is_empty() {
         warnings.push(ConfigWarning {

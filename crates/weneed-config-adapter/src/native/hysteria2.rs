@@ -1061,6 +1061,7 @@ fn parse_masquerade(
                         cert_dir.as_deref(),
                         None,
                         ClientTlsParseOptions {
+                            default_alpn: Some(&["http/1.1"]),
                             default_server_name: default_host.as_deref(),
                             flags: ClientTlsPolicyFlags::default()
                                 .with(ClientTlsPolicyFlags::ALLOW_ECH, false),
@@ -1068,6 +1069,15 @@ fn parse_masquerade(
                         },
                         warnings,
                     )?;
+                    if let Some(alpn) = parsed.tls.alpn.as_deref()
+                        && !alpn.is_empty()
+                        && !alpn.iter().any(|token| token.as_ref() == "http/1.1")
+                    {
+                        return Err(invalid(
+                            format!("{tls_path}.alpn"),
+                            "Hysteria 2 masquerade proxy TLS ALPN must include \"http/1.1\" or be []",
+                        ));
+                    }
                     if parsed.tls.insecure {
                         warnings.push(ConfigWarning {
                             path: format!("{tls_path}.insecure"),

@@ -1054,6 +1054,7 @@ pub(super) fn parse_inbound(
                 "trojan fallbacks[] cannot be combined with settings.shadowsocks",
             ));
         }
+        super::anytls::warn_unmatched_fallback_alpn(&fallbacks, &fb_path, Some(&stream), warnings);
     }
     if default_flow == Some(VlessFlow::Vision)
         || parsed_users

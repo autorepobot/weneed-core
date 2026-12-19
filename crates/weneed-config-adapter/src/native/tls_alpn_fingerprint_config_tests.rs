@@ -861,3 +861,152 @@ fn off_state_rejects_h3_alpn_at_config_ingest() {
     );
     assert!(result.is_err());
 }
+
+#[test]
+fn hysteria2_masquerade_proxy_tls_alpn_defaults_and_enforces_http1() {
+    use crate::{Hysteria2Masquerade, InboundProtocolPlan};
+
+    let build = |tls_obj: serde_json::Value| {
+        json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": "hy-masq",
+                "protocol": "hysteria2",
+                "listen": {"address": "127.0.0.1", "port": 14480},
+                "security": {"type": "tls", "settings": {"certificates": [{"cert": CERT_PEM, "key": KEY_PEM}]}},
+                "settings": {
+                    "users": [{"name": "u1", "password": "pw"}],
+                    "masquerade": {
+                        "type": "proxy",
+                        "settings": {
+                            "url": "https://origin.example",
+                            "tls": tls_obj
+                        }
+                    }
+                }
+            }],
+            "outbound": min_direct(),
+            "route": {"final": "d"}
+        })
+    };
+
+    let extract_alpn = |doc: serde_json::Value| -> Vec<String> {
+        let parsed = parse_native_config_json(&doc.to_string()).expect("valid masquerade proxy");
+        let InboundProtocolPlan::Hysteria2(hy2) = parsed.inbounds()[0].protocol() else {
+            panic!("expected hysteria2 inbound");
+        };
+        let Hysteria2Masquerade::Proxy(proxy) = hy2.masquerade() else {
+            panic!("expected proxy masquerade");
+        };
+        proxy
+            .tls
+            .as_ref()
+            .expect("tls plan")
+            .alpn
+            .as_deref()
+            .expect("alpn slice")
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+
+    assert_eq!(extract_alpn(build(json!({}))), vec!["http/1.1"]);
+    assert_eq!(
+        extract_alpn(build(json!({"alpn": []}))),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        extract_alpn(build(json!({"alpn": ["http/1.1", "h2"]}))),
+        vec!["http/1.1", "h2"]
+    );
+
+    for bad_alpn in [json!(["h2"]), json!(["h3"]), json!(["h2", "h3"])] {
+        let err = parse_native_config_json(&build(json!({"alpn": bad_alpn})).to_string())
+            .expect_err("non-http/1.1 masquerade proxy alpn must fail");
+        assert!(
+            err.to_string().contains("http/1.1"),
+            "unexpected error for {bad_alpn}: {err}"
+        );
+    }
+}
+
+#[test]
+fn bare_tcp_tls_inbound_warns_when_fallback_alpn_is_missing_from_server_alpn() {
+    let build = |protocol: &str, tls_alpn: Option<serde_json::Value>, fb_alpn: Option<&str>| {
+        let mut tls_settings = json!({"certificates": [{"cert": CERT_PEM, "key": KEY_PEM}]});
+        if let Some(alpn) = tls_alpn {
+            tls_settings["alpn"] = alpn;
+        }
+        let mut fb = json!({"dest": "127.0.0.1:8080"});
+        if let Some(alpn) = fb_alpn {
+            fb["alpn"] = json!(alpn);
+        }
+        let settings = match protocol {
+            "vless" => json!({"users": [{"uuid": UUID}], "fallbacks": [fb]}),
+            _ => json!({"users": [{"password": "secret"}], "fallbacks": [fb]}),
+        };
+        json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": format!("{protocol}-in"),
+                "protocol": protocol,
+                "listen": {"address": "127.0.0.1", "port": 14481},
+                "security": {"type": "tls", "settings": tls_settings},
+                "settings": settings
+            }],
+            "outbound": min_direct(),
+            "route": {"final": "d"}
+        })
+    };
+
+    for protocol in ["vless", "trojan", "anytls"] {
+        let omitted_server_alpn =
+            parse_native_config_json(&build(protocol, None, Some("h2")).to_string())
+                .expect("omitted server alpn with fallback alpn parses with warning");
+        assert!(
+            omitted_server_alpn.warnings().iter().any(|w| {
+                w.path == "$.inbound[0].settings.fallbacks[0].alpn"
+                    && w.message.contains("security.settings.alpn")
+            }),
+            "{protocol}: expected fallback alpn warning, got {:?}",
+            omitted_server_alpn.warnings()
+        );
+
+        let mismatched_server_alpn = parse_native_config_json(
+            &build(protocol, Some(json!(["http/1.1"])), Some("h2")).to_string(),
+        )
+        .expect("mismatched server alpn parses with warning");
+        assert!(
+            mismatched_server_alpn.warnings().iter().any(|w| {
+                w.path == "$.inbound[0].settings.fallbacks[0].alpn"
+                    && w.message.contains("security.settings.alpn")
+            }),
+            "{protocol}: expected mismatch warning, got {:?}",
+            mismatched_server_alpn.warnings()
+        );
+
+        let matched = parse_native_config_json(
+            &build(protocol, Some(json!(["h2", "http/1.1"])), Some("H2")).to_string(),
+        )
+        .expect("matched server alpn parses");
+        assert!(
+            !matched
+                .warnings()
+                .iter()
+                .any(|w| w.path.contains(".fallbacks[")),
+            "{protocol}: matched alpn must not warn, got {:?}",
+            matched.warnings()
+        );
+
+        let wildcard_fb = parse_native_config_json(&build(protocol, None, None).to_string())
+            .expect("wildcard fallback parses");
+        assert!(
+            !wildcard_fb
+                .warnings()
+                .iter()
+                .any(|w| w.path.contains(".fallbacks[")),
+            "{protocol}: wildcard fallback without alpn must not warn, got {:?}",
+            wildcard_fb.warnings()
+        );
+    }
+}

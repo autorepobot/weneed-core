@@ -463,6 +463,12 @@ async fn proxy_upstream_request(
                             "masquerade proxy TLS version below required TLS 1.3",
                         ));
                     }
+                    if !matches!(tls_stream.negotiated_alpn(), None | Some(b"http/1.1")) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "masquerade proxy negotiated unsupported ALPN for HTTP/1.1 upstream",
+                        ));
+                    }
                     exchange_http1(&mut tls_stream, req, &host_hdr, x_forwarded).await
                 } else {
                     let mut tcp = tcp;
@@ -906,5 +912,151 @@ mod tests {
             .await;
         assert_eq!(resp_bad.status, StatusCode::BAD_GATEWAY);
         let _ = srv2.await;
+    }
+
+    fn build_test_tls_server_cfg(
+        cert_der: &[u8],
+        key_der: &[u8],
+        alpn: Vec<Vec<u8>>,
+    ) -> Arc<rustls::ServerConfig> {
+        let certs = vec![rustls::pki_types::CertificateDer::from(cert_der.to_vec())];
+        let key = PrivateKeyDer::try_from(key_der.to_vec()).expect("server key");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server cert");
+        cfg.alpn_protocols = alpn;
+        Arc::new(cfg)
+    }
+
+    fn prepare_test_masquerade_proxy(
+        port: u16,
+        upstream_port: u16,
+        cert_pem: &str,
+        key_pem: &str,
+        alpn: &serde_json::Value,
+    ) -> PreparedMasquerade {
+        let cfg = serde_json::json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": "hy",
+                "protocol": "hysteria2",
+                "listen": {"address": "127.0.0.1", "port": port},
+                "security": {"type": "tls", "settings": {"certificates": [{"cert": cert_pem, "key": key_pem}]}},
+                "settings": {
+                    "masquerade": {
+                        "type": "proxy",
+                        "settings": {
+                            "url": format!("https://127.0.0.1:{upstream_port}"),
+                            "tls": {
+                                "serverName": "masq-alpn.example",
+                                "alpn": alpn,
+                                "trust": {"caCerts": [cert_pem]}
+                            }
+                        }
+                    }
+                }
+            }],
+            "outbound": [{"tag": "d", "protocol": "direct"}],
+            "route": {"final": "d"}
+        });
+        let parsed = parse_native_config_json(&cfg.to_string()).expect("valid masquerade config");
+        let InboundProtocolPlan::Hysteria2(hy2) = parsed.inbounds()[0].protocol() else {
+            panic!("expected hysteria2 inbound");
+        };
+        PreparedMasquerade::from_plan(hy2.masquerade()).expect("prepare masquerade")
+    }
+
+    #[tokio::test]
+    async fn masquerade_https_proxy_rejects_non_http1_negotiated_alpn() {
+        let (cert_pem, key_pem, cert_der, key_der) = make_self_signed("masq-alpn.example");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h2");
+        let addr = listener.local_addr().expect("h2 addr");
+        let server_cfg = build_test_tls_server_cfg(&cert_der, &key_der, vec![b"h2".to_vec()]);
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel::<usize>();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept h2");
+            let conn = rustls::ServerConnection::new(server_cfg).expect("h2 server conn");
+            let mut tls = RustlsAsyncStream::new(tcp, conn);
+            tls.complete_server_handshake().await.expect("h2 handshake");
+            assert_eq!(tls.negotiated_server_alpn(), Some(b"h2".as_slice()));
+            let mut buf = [0u8; 64];
+            let bytes_read = tls.read(&mut buf).await.unwrap_or(0);
+            let _ = read_tx.send(bytes_read);
+        });
+
+        let prepared = prepare_test_masquerade_proxy(
+            14453,
+            addr.port(),
+            &cert_pem,
+            &key_pem,
+            &serde_json::json!(["http/1.1", "h2"]),
+        );
+        let resp = prepared
+            .respond(
+                &Method::GET,
+                &Uri::from_static("/hello"),
+                &HeaderMap::new(),
+                &[],
+                "127.0.0.1:50000".parse().expect("peer addr"),
+                None,
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            read_rx.await.expect("h2 read count"),
+            0,
+            "HTTP/1.1 bytes must not be written after negotiating h2"
+        );
+        server_task.await.expect("h2 server exit");
+    }
+
+    #[tokio::test]
+    async fn masquerade_https_proxy_allows_explicit_empty_alpn() {
+        let (cert_pem, key_pem, cert_der, key_der) = make_self_signed("masq-alpn.example");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind empty");
+        let addr = listener.local_addr().expect("empty addr");
+        let server_cfg = build_test_tls_server_cfg(&cert_der, &key_der, vec![b"http/1.1".to_vec()]);
+        let (alpn_tx, alpn_rx) = tokio::sync::oneshot::channel::<Option<Vec<u8>>>();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept empty");
+            let conn = rustls::ServerConnection::new(server_cfg).expect("empty server conn");
+            let mut tls = RustlsAsyncStream::new(tcp, conn);
+            tls.complete_server_handshake()
+                .await
+                .expect("empty handshake");
+            let _ = alpn_tx.send(tls.negotiated_server_alpn().map(<[u8]>::to_vec));
+            let mut req_buf = [0u8; 1024];
+            let _ = tls.read(&mut req_buf).await;
+            let _ = tls
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = tls.flush().await;
+        });
+
+        let prepared = prepare_test_masquerade_proxy(
+            14454,
+            addr.port(),
+            &cert_pem,
+            &key_pem,
+            &serde_json::json!([]),
+        );
+        let resp = prepared
+            .respond(
+                &Method::GET,
+                &Uri::from_static("/hello"),
+                &HeaderMap::new(),
+                &[],
+                "127.0.0.1:50000".parse().expect("peer addr"),
+                None,
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(resp.body.as_ref(), b"ok");
+        assert_eq!(alpn_rx.await.expect("observed alpn"), None);
+        server_task.await.expect("empty server exit");
     }
 }

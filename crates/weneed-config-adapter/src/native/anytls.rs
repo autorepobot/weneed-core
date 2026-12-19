@@ -834,6 +834,39 @@ pub(super) fn parse_inbound_fallbacks_with_label(
     Ok((fallbacks.into_boxed_slice(), fb_path))
 }
 
+pub(super) fn warn_unmatched_fallback_alpn(
+    fallbacks: &[AnyTlsFallbackPlan],
+    fb_path: &str,
+    stream: Option<&StreamPlan>,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    let Some(tls) = stream.and_then(|s| match s.security() {
+        StreamSecurityPlan::Tls(tls) => tls.raw_server(),
+        StreamSecurityPlan::None | StreamSecurityPlan::Reality(_) => None,
+    }) else {
+        return;
+    };
+    let server_alpn = tls.alpn();
+    for (idx, fb) in fallbacks.iter().enumerate() {
+        if fb.alpn.is_empty() {
+            continue;
+        }
+        if !server_alpn
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case(fb.alpn.as_ref()))
+        {
+            warnings.push(ConfigWarning {
+                path: format!("{fb_path}[{idx}].alpn"),
+                message: format!(
+                    "fallback alpn \"{}\" is not listed in security.settings.alpn and will never match unless the TLS server advertises it",
+                    fb.alpn
+                )
+                .into(),
+            });
+        }
+    }
+}
+
 /// Parses one native JSON `protocol: "anytls"` inbound.
 pub(super) fn parse_inbound(
     inbound: &mut JsonObject,
@@ -886,7 +919,7 @@ pub(super) fn parse_inbound(
         default_udp_nat,
         warnings,
     )?;
-    let (fallbacks, _) =
+    let (fallbacks, fb_path) =
         parse_inbound_fallbacks_with_label(&mut settings, tun_platform, "AnyTLS")?;
     settings.finish()?;
 
@@ -896,6 +929,7 @@ pub(super) fn parse_inbound(
         certificates,
         warnings,
     )?;
+    warn_unmatched_fallback_alpn(&fallbacks, &fb_path, stream.as_ref(), warnings);
 
     Ok((
         NativeAnyTlsInboundPlan {
