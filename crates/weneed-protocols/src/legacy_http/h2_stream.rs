@@ -31,15 +31,21 @@ pub struct BodyIo {
     recv_closed: bool,
     send_closed: bool,
     reads_response: bool,
+    lease: Option<crate::PathLease>,
 }
 
 impl BodyIo {
     #[must_use]
     pub const fn server(recv: h2::RecvStream, send: h2::SendStream<Bytes>) -> Self {
-        Self::new(recv, send, false)
+        Self::new(recv, send, false, None)
     }
 
-    const fn new(recv: h2::RecvStream, send: h2::SendStream<Bytes>, reads_response: bool) -> Self {
+    const fn new(
+        recv: h2::RecvStream,
+        send: h2::SendStream<Bytes>,
+        reads_response: bool,
+        lease: Option<crate::PathLease>,
+    ) -> Self {
         Self {
             recv,
             send,
@@ -47,7 +53,12 @@ impl BodyIo {
             recv_closed: false,
             send_closed: false,
             reads_response,
+            lease,
         }
+    }
+
+    fn map_h2_error(&self, error: h2::Error) -> io::Error {
+        map_h2_error_with_lease(self.lease.as_ref(), error)
     }
 
     fn peer_finished_response(&self, error: &h2::Error) -> bool {
@@ -83,7 +94,7 @@ impl AsyncRead for BodyIo {
                     self.recv
                         .flow_control()
                         .release_capacity(n)
-                        .map_err(h2_error)?;
+                        .map_err(|error| self.map_h2_error(error))?;
                     if let Some(prefix) = self.current.get(..n) {
                         output.put_slice(prefix);
                     }
@@ -94,7 +105,7 @@ impl AsyncRead for BodyIo {
             match ready!(self.recv.poll_data(cx)) {
                 Some(Ok(data)) => self.current = data,
                 Some(Err(error)) if !self.peer_finished_response(&error) => {
-                    return Poll::Ready(Err(h2_error(error)));
+                    return Poll::Ready(Err(self.map_h2_error(error)));
                 }
                 Some(Err(_)) | None => {
                     self.recv_closed = true;
@@ -120,7 +131,7 @@ impl AsyncWrite for BodyIo {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if let Some(error) = self.send.send_error() {
-            return Poll::Ready(Err(h2_error(error)));
+            return Poll::Ready(Err(self.map_h2_error(error)));
         }
         let requested = data.len().min(MAX_DATA);
         self.send.reserve_capacity(requested);
@@ -128,8 +139,10 @@ impl AsyncWrite for BodyIo {
         if capacity == 0 {
             capacity = match ready!(self.send.poll_capacity(cx)) {
                 Some(Ok(capacity)) => capacity,
-                Some(Err(error)) => return Poll::Ready(Err(h2_error(error))),
-                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                Some(Err(error)) => return Poll::Ready(Err(self.map_h2_error(error))),
+                None => {
+                    return Poll::Ready(Err(map_send_closed_with_lease(self.lease.as_ref())));
+                }
             };
             if capacity == 0 {
                 cx.waker().wake_by_ref();
@@ -142,7 +155,7 @@ impl AsyncWrite for BodyIo {
         };
         self.send
             .send_data(Bytes::copy_from_slice(chunk), false)
-            .map_err(h2_error)?;
+            .map_err(|error| self.map_h2_error(error))?;
         Poll::Ready(Ok(n))
     }
 
@@ -154,7 +167,7 @@ impl AsyncWrite for BodyIo {
                 || state.codec_pending_data_bytes != 0
                 || state.discarded_data_bytes != 0)
         {
-            return Poll::Ready(Err(h2_error(error)));
+            return Poll::Ready(Err(self.map_h2_error(error)));
         }
         if state.discarded_data_bytes != 0 {
             return Poll::Ready(Err(io::Error::new(
@@ -171,7 +184,9 @@ impl AsyncWrite for BodyIo {
         }
         ready!(self.as_mut().poll_flush(cx))?;
         if self.send.send_error().is_none() {
-            self.send.send_data(Bytes::new(), true).map_err(h2_error)?;
+            self.send
+                .send_data(Bytes::new(), true)
+                .map_err(|error| self.map_h2_error(error))?;
         }
         self.send_closed = true;
         Poll::Ready(Ok(()))
@@ -203,7 +218,7 @@ impl ClientIo {
             .max_header_list_size(16 * 1024)
             .handshake(io)
             .await
-            .map_err(h2_error)?;
+            .map_err(|error| map_h2_error_with_lease(lease.as_ref(), error))?;
         let keepalive = if plan.idle_timeout_secs() > 0 {
             let ping = driver
                 .ping_pong()
@@ -219,8 +234,10 @@ impl ClientIo {
         };
         tokio::select! {
             biased;
-            result = poll_fn(|cx| sender.poll_ready(cx)) => result.map_err(h2_error)?,
-            result = &mut driver => return Err(early_client_close(result)),
+            result = poll_fn(|cx| sender.poll_ready(cx)) => {
+                result.map_err(|error| map_h2_error_with_lease(lease.as_ref(), error))?;
+            }
+            result = &mut driver => return Err(early_client_close(lease.as_ref(), result)),
         }
         let authority = super::pick_outbound_authority(plan);
         let uri = Uri::builder()
@@ -244,11 +261,15 @@ impl ClientIo {
             builder = builder.header(hdr_name, hdr_val);
         }
         let request = builder.body(()).map_err(io::Error::other)?;
-        let (response, send) = sender.send_request(request, false).map_err(h2_error)?;
+        let (response, send) = sender
+            .send_request(request, false)
+            .map_err(|error| map_h2_error_with_lease(lease.as_ref(), error))?;
         let response = tokio::select! {
             biased;
-            result = response => result.map_err(h2_error)?,
-            result = &mut driver => return Err(early_client_close(result)),
+            result = response => {
+                result.map_err(|error| map_h2_error_with_lease(lease.as_ref(), error))?
+            }
+            result = &mut driver => return Err(early_client_close(lease.as_ref(), result)),
         };
         if response.status() != StatusCode::OK || response.body().is_end_stream() {
             return Err(io::Error::new(
@@ -259,7 +280,7 @@ impl ClientIo {
         Ok(Self {
             driver: Some(driver),
             keepalive,
-            body: BodyIo::new(response.into_body(), send, true),
+            body: BodyIo::new(response.into_body(), send, true, lease.clone()),
             lease,
             driver_failure: None,
         })
@@ -275,7 +296,9 @@ impl ClientIo {
         {
             self.driver = None;
             self.keepalive = None;
-            self.driver_failure = result.err().map(|error| Arc::new(h2_error(error)));
+            self.driver_failure = result
+                .err()
+                .map(|error| Arc::new(map_h2_error_with_lease(self.lease.as_ref(), error)));
         }
         if self.driver.is_some()
             && let Some(keepalive) = &mut self.keepalive
@@ -354,10 +377,41 @@ impl AsyncWrite for ClientIo {
     }
 }
 
-fn early_client_close(result: Result<(), h2::Error>) -> io::Error {
-    result
-        .err()
-        .map_or_else(|| io::ErrorKind::UnexpectedEof.into(), h2_error)
+fn early_client_close(
+    lease: Option<&crate::PathLease>,
+    result: Result<(), h2::Error>,
+) -> io::Error {
+    result.err().map_or_else(
+        || io::ErrorKind::UnexpectedEof.into(),
+        |error| map_h2_error_with_lease(lease, error),
+    )
+}
+
+fn map_h2_error_with_lease(lease: Option<&crate::PathLease>, error: h2::Error) -> io::Error {
+    if error.is_io()
+        && let Some(lease) = lease
+        && lease.is_cancelled()
+    {
+        lease.observe_cancellation(crate::NetworkOwnerKind::RawIo);
+        return io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            crate::vless_raw_state::NetworkPathLeaseInvalidated,
+        );
+    }
+    h2_error(error)
+}
+
+fn map_send_closed_with_lease(lease: Option<&crate::PathLease>) -> io::Error {
+    if let Some(lease) = lease
+        && lease.is_cancelled()
+    {
+        lease.observe_cancellation(crate::NetworkOwnerKind::RawIo);
+        return io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            crate::vless_raw_state::NetworkPathLeaseInvalidated,
+        );
+    }
+    io::ErrorKind::BrokenPipe.into()
 }
 
 pub fn h2_error(error: h2::Error) -> io::Error {
@@ -482,5 +536,101 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn path_lease_invalidation_preserves_typed_cancellation() {
+        let authority = crate::NetworkAuthority::from_snapshot(
+            weneed_platform_net::network_authority::NetworkSourceSnapshot {
+                source_epoch: 1,
+                accepted_sequence: 1,
+                default_ipv4: Some(weneed_platform_net::network_authority::PathId(1)),
+                paths: vec![weneed_platform_net::network_authority::NetworkPath::new(
+                    weneed_platform_net::network_authority::PathId(1),
+                    Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                )],
+                resolver_view: 1,
+            },
+        )
+        .expect("initial network snapshot should succeed");
+        let candidate = authority
+            .begin_candidate()
+            .expect("candidate should be issued");
+        let lease = authority
+            .commit_candidate(candidate)
+            .expect("candidate path lease should commit");
+        authority
+            .publish_candidate(&lease)
+            .expect("candidate path lease should publish");
+        let (client, server) = tokio::io::duplex(4096);
+        let leased_client = RawIo::with_network_lease(RawIo::TestStream(client), lease);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let peer = async move {
+            let mut conn = h2::server::handshake(server)
+                .await
+                .expect("server h2 handshake should succeed");
+            let (request, mut response) = conn
+                .accept()
+                .await
+                .expect("server should accept stream")
+                .expect("accepted stream should be valid");
+            let mut request = request.into_body();
+            let mut send = response
+                .send_response(http::Response::new(()), false)
+                .expect("server should send response headers");
+            let stream = async {
+                let first = request
+                    .data()
+                    .await
+                    .expect("server should read ping")
+                    .expect("ping data should be valid");
+                request
+                    .flow_control()
+                    .release_capacity(first.len())
+                    .expect("capacity release should succeed");
+                send.send_data(Bytes::from_static(b"ok"), false)
+                    .expect("server should send ack");
+                let _ = ready_tx.send(());
+                let _ = request.data().await;
+            };
+            tokio::join!(stream, async { while conn.accept().await.is_some() {} });
+        };
+        let plan = plan();
+        let business = async {
+            let mut io = ClientIo::open(leased_client, true, &plan)
+                .await
+                .expect("legacy H2 stream should open");
+            io.write_all(b"hi")
+                .await
+                .expect("client ping write should succeed");
+            io.flush().await.expect("client ping flush should succeed");
+            ready_rx.await.expect("peer should acknowledge ping");
+            let mut ack = [0u8; 2];
+            io.read_exact(&mut ack)
+                .await
+                .expect("client should receive ack");
+            assert_eq!(&ack, b"ok");
+
+            authority.stop();
+            let error = io
+                .read_u8()
+                .await
+                .expect_err("stopped path lease must abort legacy H2 read");
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+            let failure = crate::vless_raw_state::VlessRawFailure::io(
+                crate::vless_raw_state::VlessRawPhase::Read,
+                &error,
+            );
+            assert_eq!(
+                failure.kind,
+                crate::vless_raw_state::VlessRawFailureKind::Cancelled
+            );
+            drop(io);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(business, peer);
+        })
+        .await
+        .expect("legacy H2 path-lease test should complete within bound");
     }
 }

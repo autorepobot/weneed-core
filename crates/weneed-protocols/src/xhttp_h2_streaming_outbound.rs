@@ -21,8 +21,8 @@ use weneed_config_adapter::{
 };
 
 use super::{
-    PacketRedial, ParentPool, Reservation, ResponseReader, Security, SlotKind, materialize,
-    open_download, prepare_template,
+    PacketRedial, ParentPool, Reservation, ResponseReader, Security, SlotKind, map_h2_io_error,
+    map_h2_send_closed, materialize, open_download, prepare_template,
 };
 use crate::vless_raw_native::VlessRawPrepareError;
 use crate::vless_raw_state::{VlessRawFailure, VlessRawPhase};
@@ -208,10 +208,11 @@ impl UploadPlan {
             closed: false,
             duplex: true,
             response: PostResponse::Done,
+            path: path.clone(),
         };
         Ok(StreamingIo {
             session: crate::vless_raw_io::XhttpSessionMetadata::new(XhttpClientMode::StreamOne, "", None),
-            download: Box::new(ResponseReader::new(response)),
+            download: Box::new(ResponseReader::with_path(response, path.clone())),
             upload: Upload::Stream {
                 stream,
                 _slot: slot,
@@ -296,6 +297,7 @@ impl UploadPlan {
                     closed: false,
                     duplex: false,
                     response: PostResponse::Headers(response),
+                    path: path.clone(),
                 };
                 (
                     download,
@@ -445,6 +447,7 @@ struct StreamingUpload {
     closed: bool,
     duplex: bool,
     response: PostResponse,
+    path: Option<PathLease>,
 }
 
 // A peer can stop receiving after ending its response. The reset and
@@ -463,7 +466,8 @@ fn peer_finished_response(stream: &SendStream<Bytes>, error: &h2::Error) -> bool
 
 impl StreamingUpload {
     fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.response.poll_with_upload(cx, Some(&self.stream))
+        self.response
+            .poll_with_upload(cx, Some(&self.stream), self.path.as_ref())
     }
 
     fn poll_completed_reset(
@@ -472,7 +476,7 @@ impl StreamingUpload {
         error: h2::Error,
     ) -> Poll<io::Result<()>> {
         if !peer_finished_response(&self.stream, &error) {
-            return Poll::Ready(Err(io::Error::other(error)));
+            return Poll::Ready(Err(map_h2_io_error(self.path.as_ref(), error)));
         }
         // A split POST must also have a valid status and bounded response.
         // The duplex response is read separately by the download reader.
@@ -507,13 +511,14 @@ impl PostResponse {
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_with_upload(cx, None)
+        self.poll_with_upload(cx, None, None)
     }
 
     fn poll_with_upload(
         &mut self,
         cx: &mut Context<'_>,
         upload: Option<&SendStream<Bytes>>,
+        path: Option<&PathLease>,
     ) -> Poll<io::Result<()>> {
         loop {
             match self {
@@ -522,7 +527,7 @@ impl PostResponse {
                         Ok(body) => *self = body,
                         Err(error) => return self.fail(error),
                     },
-                    Err(error) => return self.fail(io::Error::other(error)),
+                    Err(error) => return self.fail(map_h2_io_error(path, error)),
                 },
                 PostResponse::Body { stream, remaining } => match ready!(stream.poll_data(cx)) {
                     Some(Ok(bytes)) => {
@@ -534,13 +539,13 @@ impl PostResponse {
                         };
                         *remaining = left;
                         if let Err(error) = stream.flow_control().release_capacity(bytes.len()) {
-                            return self.fail(io::Error::other(error));
+                            return self.fail(map_h2_io_error(path, error));
                         }
                     }
-                    Some(Err(error)) => return self.finish_reset(upload, error),
+                    Some(Err(error)) => return self.finish_reset(upload, path, error),
                     None => match ready!(stream.poll_trailers(cx)) {
                         Ok(_) => *self = Self::Done,
-                        Err(error) => return self.finish_reset(upload, error),
+                        Err(error) => return self.finish_reset(upload, path, error),
                     },
                 },
                 PostResponse::Done | PostResponse::Failed(_) => {
@@ -553,31 +558,33 @@ impl PostResponse {
     fn finish_reset(
         &mut self,
         upload: Option<&SendStream<Bytes>>,
+        path: Option<&PathLease>,
         error: h2::Error,
     ) -> Poll<io::Result<()>> {
         if upload.is_some_and(|send| peer_finished_response(send, &error)) {
             *self = Self::Done;
             Poll::Ready(Ok(()))
         } else {
-            self.fail(io::Error::other(error))
+            self.fail(map_h2_io_error(path, error))
         }
     }
 }
 
 impl AsyncWrite for StreamingUpload {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        self.response.check()?;
-        if self.closed {
+        this.response.check()?;
+        if this.closed {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        poll_h2_send(&mut self.stream, cx, data)
+        poll_h2_send(&mut this.stream, cx, data, this.path.as_ref())
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -588,7 +595,7 @@ impl AsyncWrite for StreamingUpload {
                 || drained.codec_pending_data_bytes != 0
                 || drained.discarded_data_bytes != 0
             {
-                return Poll::Ready(Err(io::Error::other(error)));
+                return Poll::Ready(Err(map_h2_io_error(self.path.as_ref(), error)));
             }
             return self.poll_completed_reset(cx, error);
         }
@@ -618,9 +625,10 @@ fn poll_h2_send(
     stream: &mut SendStream<Bytes>,
     cx: &mut Context<'_>,
     data: &[u8],
+    path: Option<&PathLease>,
 ) -> Poll<io::Result<usize>> {
     if let Some(error) = stream.send_error() {
-        return Poll::Ready(Err(io::Error::other(error)));
+        return Poll::Ready(Err(map_h2_io_error(path, error)));
     }
     let requested = data.len().min(UPLOAD_CHUNK);
     stream.reserve_capacity(requested);
@@ -628,8 +636,8 @@ fn poll_h2_send(
     if capacity == 0 {
         capacity = match ready!(stream.poll_capacity(cx)) {
             Some(Ok(capacity)) => capacity,
-            Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
-            None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            Some(Err(error)) => return Poll::Ready(Err(map_h2_io_error(path, error))),
+            None => return Poll::Ready(Err(map_h2_send_closed(path))),
         };
         if capacity == 0 {
             cx.waker().wake_by_ref();
@@ -642,6 +650,6 @@ fn poll_h2_send(
     };
     stream
         .send_data(Bytes::copy_from_slice(chunk), false)
-        .map_err(io::Error::other)?;
+        .map_err(|error| map_h2_io_error(path, error))?;
     Poll::Ready(Ok(written))
 }

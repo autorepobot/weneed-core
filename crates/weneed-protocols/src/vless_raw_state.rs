@@ -141,6 +141,9 @@ impl VlessRawFailure {
     }
     #[cfg(feature = "transport-grpc")]
     fn from_grpc_source(phase: VlessRawPhase, grpc: &crate::grpc_transport::GrpcIoError) -> Self {
+        if matches!(grpc, crate::grpc_transport::GrpcIoError::PathLeaseInvalidated) {
+            return Self::new(phase, VlessRawFailureKind::Cancelled);
+        }
         let mut failure = Self::new(phase, VlessRawFailureKind::Grpc(grpc.category()));
         if let crate::grpc_transport::GrpcIoError::H2(error) = grpc {
             failure.raw_os_error = error.get_io().and_then(io::Error::raw_os_error);

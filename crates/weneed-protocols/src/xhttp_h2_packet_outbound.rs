@@ -363,15 +363,17 @@ async fn submit_packet(
     if let Some(flight) = flight { flight.handoff(); }
     start.submitted();
     if let Some(body) = body {
+        let path = slot.parent().path.clone();
         tokio::time::timeout_at(write_deadline, async {
             let mut body = Bytes::from_owner(Arc::clone(body));
             while !body.is_empty() {
-                let sent = poll_fn(|cx| poll_h2_send(&mut stream, cx, &body)).await?;
+                let sent =
+                    poll_fn(|cx| poll_h2_send(&mut stream, cx, &body, path.as_ref())).await?;
                 body.advance(sent);
             }
             stream
                 .send_data(Bytes::new(), true)
-                .map_err(io::Error::other)
+                .map_err(|error| super::super::map_h2_io_error(path.as_ref(), error))
         })
         .await
         .map_err(|_| classify(io::ErrorKind::TimedOut.into(), &stream, slot))?

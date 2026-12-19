@@ -88,6 +88,7 @@ async fn check_reset(end: End) {
             closed: false,
             duplex: false,
             response: PostResponse::Headers(headers),
+            path: None,
         };
         if matches!(end, End::Discarded) {
             upload

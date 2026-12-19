@@ -35,6 +35,7 @@ pub enum GrpcIoError {
     RpcDeadline,
     EstablishmentDeadline,
     Cancelled,
+    PathLeaseInvalidated,
     LocalReadDeadline,
     LocalWriteDeadline,
     SendClosed,
@@ -51,6 +52,9 @@ impl fmt::Display for GrpcIoError {
                 f.write_str("gRPC absolute establishment deadline expired")
             }
             Self::Cancelled => f.write_str("gRPC RPC cancelled"),
+            Self::PathLeaseInvalidated => {
+                f.write_str("gRPC parent network path lease invalidated")
+            }
             Self::LocalReadDeadline => f.write_str("gRPC local read deadline expired"),
             Self::LocalWriteDeadline => f.write_str("gRPC local write deadline expired"),
             Self::SendClosed => {
@@ -64,10 +68,13 @@ impl fmt::Display for GrpcIoError {
 }
 impl Error for GrpcIoError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
+        static PATH_LEASE_INVALIDATED: crate::vless_raw_state::NetworkPathLeaseInvalidated =
+            crate::vless_raw_state::NetworkPathLeaseInvalidated;
         match self {
             Self::H2(e) => Some(e),
             Self::Wire(e) => Some(e),
             Self::Response(e) => Some(e),
+            Self::PathLeaseInvalidated => Some(&PATH_LEASE_INVALIDATED),
             Self::RpcDeadline
             | Self::EstablishmentDeadline
             | Self::Cancelled
@@ -94,7 +101,7 @@ impl GrpcIoError {
             Self::Response(_) => K::InvalidResponse,
             Self::RpcDeadline => K::RpcDeadline,
             Self::EstablishmentDeadline => K::EstablishmentDeadline,
-            Self::Cancelled => K::Cancelled,
+            Self::Cancelled | Self::PathLeaseInvalidated => K::Cancelled,
             Self::LocalReadDeadline => K::LocalReadDeadline,
             Self::LocalWriteDeadline => K::LocalWriteDeadline,
             Self::SendClosed => K::StreamClosed,
@@ -107,7 +114,7 @@ impl GrpcIoError {
             | Self::EstablishmentDeadline
             | Self::LocalReadDeadline
             | Self::LocalWriteDeadline => io::ErrorKind::TimedOut,
-            Self::Cancelled => io::ErrorKind::ConnectionAborted,
+            Self::Cancelled | Self::PathLeaseInvalidated => io::ErrorKind::ConnectionAborted,
             Self::H2(error) if error.is_user() => io::ErrorKind::InvalidInput,
             Self::H2(error) => error
                 .get_io()
@@ -394,6 +401,33 @@ impl GrpcStream {
         self.lease.as_ref().and_then(|lease| lease.network_lease())
     }
 
+    fn observe_path_lease_cancellation(&self) -> bool {
+        let Some(lease) = self.network_lease() else {
+            return false;
+        };
+        if !lease.is_cancelled() {
+            return false;
+        }
+        lease.observe_cancellation(crate::NetworkOwnerKind::GrpcStream);
+        true
+    }
+
+    fn map_h2_error(&self, error: h2::Error) -> GrpcIoError {
+        if error.is_io() && self.observe_path_lease_cancellation() {
+            GrpcIoError::PathLeaseInvalidated
+        } else {
+            GrpcIoError::H2(error)
+        }
+    }
+
+    fn map_send_closed(&self) -> GrpcIoError {
+        if self.observe_path_lease_cancellation() {
+            GrpcIoError::PathLeaseInvalidated
+        } else {
+            GrpcIoError::SendClosed
+        }
+    }
+
     fn observe_buffers(&self) {
         if let Some(facts) = &self.session_facts {
             let snapshot = self.send_snapshot();
@@ -578,7 +612,8 @@ impl GrpcStream {
         if let Some(error) = self.send.send_error()
             && !normal_remote_stop
         {
-            return Poll::Ready(Err(self.remember(GrpcIoError::H2(error))));
+            let error = self.map_h2_error(error);
+            return Poll::Ready(Err(self.remember(error)));
         }
         if state.queued_data_bytes != 0
             || state.codec_pending_data_bytes != 0
@@ -621,7 +656,9 @@ impl GrpcStream {
                 GrpcIoError::Wire(error) => ResponseError::Wire(error.clone()),
                 GrpcIoError::Response(error) => error.clone(),
                 GrpcIoError::RpcDeadline => ResponseError::RpcDeadline,
-                GrpcIoError::Cancelled => ResponseError::Cancelled,
+                GrpcIoError::Cancelled | GrpcIoError::PathLeaseInvalidated => {
+                    ResponseError::Cancelled
+                }
                 GrpcIoError::SendClosed | GrpcIoError::PendingUpload => {
                     ResponseError::Transport(io::ErrorKind::BrokenPipe)
                 }
@@ -689,6 +726,10 @@ impl GrpcStream {
                 GrpcIoError::RpcDeadline
             }));
         }
+        if self.observe_path_lease_cancellation() {
+            self.send.send_reset(h2::Reason::CANCEL);
+            return Err(self.remember(GrpcIoError::PathLeaseInvalidated));
+        }
         let timer = if read {
             &mut self.read_timer
         } else {
@@ -733,13 +774,14 @@ impl GrpcStream {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Some(Ok(n))) => n,
                     Poll::Ready(Some(Err(error))) => {
-                        return Poll::Ready(Err(self.remember(GrpcIoError::H2(error))));
+                        let error = self.map_h2_error(error);
+                        return Poll::Ready(Err(self.remember(error)));
                     }
                     Poll::Ready(None) => {
-                        let error = self
-                            .send
-                            .send_error()
-                            .map_or(GrpcIoError::SendClosed, GrpcIoError::H2);
+                        let error = self.send.send_error().map_or_else(
+                            || self.map_send_closed(),
+                            |error| self.map_h2_error(error),
+                        );
                         return Poll::Ready(Err(self.remember(error)));
                     }
                 }
@@ -755,7 +797,8 @@ impl GrpcStream {
             if let Err(error) = self.send.send_data(bytes, false) {
                 // Preserve the accepted prefix locally when H2 rejected it.
                 let error = self.send.send_error().unwrap_or(error);
-                return Poll::Ready(Err(self.remember(GrpcIoError::H2(error))));
+                let error = self.map_h2_error(error);
+                return Poll::Ready(Err(self.remember(error)));
             }
             self.output.advance(count);
         }
@@ -790,7 +833,8 @@ impl GrpcStream {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => {
                 self.deadlines.wake_waiters();
-                return Poll::Ready(Err(self.remember(GrpcIoError::H2(error))));
+                let error = self.map_h2_error(error);
+                return Poll::Ready(Err(self.remember(error)));
             }
             Poll::Ready(Ok(response)) => response,
         };
@@ -840,7 +884,8 @@ impl GrpcStream {
                     if let Err(error) = recv.flow_control().release_capacity(consumed) {
                         // The decoded message already belongs to this RPC. Save
                         // the capacity error without hiding that valid data.
-                        self.remember(GrpcIoError::H2(error));
+                        let error = self.map_h2_error(error);
+                        self.remember(error);
                     }
                 } else {
                     self.remember(GrpcIoError::SendClosed);
@@ -888,7 +933,8 @@ impl GrpcStream {
                     self.input = data;
                 }
                 Poll::Ready(Some(Err(error))) => {
-                    return Poll::Ready(Err(self.remember(GrpcIoError::H2(error))));
+                    let error = self.map_h2_error(error);
+                    return Poll::Ready(Err(self.remember(error)));
                 }
                 Poll::Ready(None) => {
                     if let Err(error) = self.decoder.finish() {
@@ -897,7 +943,8 @@ impl GrpcStream {
                     let trailers = match recv.poll_trailers(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(error)) => {
-                            return Poll::Ready(Err(self.remember(GrpcIoError::H2(error))));
+                            let error = self.map_h2_error(error);
+                            return Poll::Ready(Err(self.remember(error)));
                         }
                         Poll::Ready(Ok(trailers)) => trailers,
                     };
@@ -1062,7 +1109,7 @@ impl AsyncWrite for GrpcStream {
             let error = this
                 .send
                 .send_error()
-                .map_or(GrpcIoError::SendClosed, GrpcIoError::H2);
+                .map_or_else(|| this.map_send_closed(), |error| this.map_h2_error(error));
             return Poll::Ready(Err(this.remember(error)));
         }
         let result = if this.role.is_server() {
@@ -1082,7 +1129,8 @@ impl AsyncWrite for GrpcStream {
             if !this.role.is_server() && this.send.send_state().remote_reset.is_some() {
                 return Pin::new(this).poll_shutdown(cx);
             }
-            return Poll::Ready(Err(this.remember(GrpcIoError::H2(error))));
+            let error = this.map_h2_error(error);
+            return Poll::Ready(Err(this.remember(error)));
         }
         if this.role.is_server() {
             this.write_done = true;

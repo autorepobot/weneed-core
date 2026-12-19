@@ -192,8 +192,9 @@ async fn open_download(
         return Err(failure(Kind::Io(io::ErrorKind::InvalidInput)));
     }
     let (response, _) = reservation.submit(request, true, deadline, cancel).await?;
+    let path = reservation.parent().path.clone();
     Ok(DownloadIo {
-        reader: ResponseReader::new(response),
+        reader: ResponseReader::with_path(response, path),
         _slot: reservation,
     })
 }
@@ -1058,11 +1059,12 @@ impl Reservation {
             .parent()
             .sender()
             .ok_or_else(|| failure(Kind::Cancelled))?;
+        let path = self.parent().path.clone();
         let sender = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(failure(Kind::Cancelled)),
             () = tokio::time::sleep_until(deadline.into()) => return Err(failure(Kind::Deadline)),
-            sender = candidate.ready() => sender.map_err(h2_failure)?,
+            sender = candidate.ready() => sender.map_err(|error| h2_failure_with_path(path.as_ref(), error))?,
         };
         if cancel.is_cancelled()
             || self
@@ -1085,13 +1087,14 @@ impl Reservation {
         end: bool,
     ) -> Result<(ResponseFuture, SendStream<Bytes>), VlessRawFailure> {
         debug_assert!(self.kind == SlotKind::Packet && self.held && !self.sent);
+        let path = self.parent().path.clone();
         let sender = self
             .parent()
             .sender()
             .ok_or_else(|| failure(Kind::Cancelled))?
             .ready()
             .await
-            .map_err(h2_failure)?;
+            .map_err(|error| h2_failure_with_path(path.as_ref(), error))?;
         self.submit_ready(sender, request, end)
     }
 
@@ -1141,16 +1144,14 @@ impl Reservation {
         request: Request<()>,
         end: bool,
     ) -> Result<(ResponseFuture, SendStream<Bytes>), VlessRawFailure> {
-        if self
-            .parent()
-            .path
-            .as_ref()
-            .is_some_and(PathLease::is_cancelled)
-        {
+        let path = self.parent().path.as_ref();
+        if path.is_some_and(PathLease::is_cancelled) {
             return Err(failure(Kind::Cancelled));
         }
         debug_assert!(self.held && !self.sent);
-        let streams = sender.send_request(request, end).map_err(h2_failure)?;
+        let streams = sender
+            .send_request(request, end)
+            .map_err(|error| h2_failure_with_path(path, error))?;
         self.sent = true;
         self.flow.submitted.store(true, Ordering::Release);
         Ok(streams)
@@ -1202,15 +1203,22 @@ impl AsyncRead for DownloadIo {
 struct ResponseReader {
     state: ReadState,
     buffered: Bytes,
+    path: Option<PathLease>,
     #[cfg(test)]
     trailers: Option<http::HeaderMap>,
 }
 
 impl ResponseReader {
+    #[cfg(test)]
     fn new(response: ResponseFuture) -> Self {
+        Self::with_path(response, None)
+    }
+
+    fn with_path(response: ResponseFuture, path: Option<PathLease>) -> Self {
         Self {
             state: ReadState::Headers(response),
             buffered: Bytes::new(),
+            path,
             #[cfg(test)]
             trailers: None,
         }
@@ -1219,18 +1227,21 @@ impl ResponseReader {
 
 impl AsyncRead for ResponseReader {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        while self.buffered.is_empty() {
-            match &mut self.state {
+        while this.buffered.is_empty() {
+            let path = this.path.as_ref();
+            match &mut this.state {
                 ReadState::Headers(headers) => {
-                    let result = ready!(Pin::new(headers).poll(cx)).map_err(io::Error::other);
-                    self.state = ReadState::End;
+                    let result = ready!(Pin::new(headers).poll(cx))
+                        .map_err(|error| map_h2_io_error(path, error));
+                    this.state = ReadState::End;
                     let response = result?;
                     if response.status() != StatusCode::OK {
                         return Poll::Ready(Err(io::Error::other(
@@ -1239,26 +1250,26 @@ impl AsyncRead for ResponseReader {
                             ),
                         )));
                     }
-                    self.state = ReadState::Body(response.into_body());
+                    this.state = ReadState::Body(response.into_body());
                 }
                 ReadState::Body(body) => match ready!(body.poll_data(cx)) {
                     Some(Ok(bytes)) => {
                         body.flow_control()
                             .release_capacity(bytes.len())
-                            .map_err(io::Error::other)?;
-                        self.buffered = bytes;
+                            .map_err(|error| map_h2_io_error(path, error))?;
+                        this.buffered = bytes;
                     }
                     Some(Err(error)) => {
-                        self.state = ReadState::End;
-                        return Poll::Ready(Err(io::Error::other(error)));
+                        this.state = ReadState::End;
+                        return Poll::Ready(Err(map_h2_io_error(path, error)));
                     }
                     None => {
                         let trailers = ready!(body.poll_trailers(cx));
-                        self.state = ReadState::End;
-                        let trailers = trailers.map_err(io::Error::other)?;
+                        this.state = ReadState::End;
+                        let trailers = trailers.map_err(|error| map_h2_io_error(path, error))?;
                         #[cfg(test)]
                         {
-                            self.trailers = trailers;
+                            this.trailers = trailers;
                         }
                         #[cfg(not(test))]
                         {
@@ -1269,10 +1280,48 @@ impl AsyncRead for ResponseReader {
                 ReadState::End => return Poll::Ready(Ok(())),
             }
         }
-        let count = output.remaining().min(self.buffered.len());
-        output.put_slice(&self.buffered.split_to(count));
+        let count = output.remaining().min(this.buffered.len());
+        output.put_slice(&this.buffered.split_to(count));
         Poll::Ready(Ok(()))
     }
+}
+
+pub(super) fn map_h2_io_error(path: Option<&PathLease>, error: h2::Error) -> io::Error {
+    if error.is_io()
+        && let Some(path) = path
+        && path.is_cancelled()
+    {
+        path.observe_cancellation(crate::NetworkOwnerKind::RawIo);
+        return io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            crate::vless_raw_state::NetworkPathLeaseInvalidated,
+        );
+    }
+    io::Error::other(error)
+}
+
+pub(super) fn map_h2_send_closed(path: Option<&PathLease>) -> io::Error {
+    if let Some(path) = path
+        && path.is_cancelled()
+    {
+        path.observe_cancellation(crate::NetworkOwnerKind::RawIo);
+        return io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            crate::vless_raw_state::NetworkPathLeaseInvalidated,
+        );
+    }
+    io::ErrorKind::BrokenPipe.into()
+}
+
+fn h2_failure_with_path(path: Option<&PathLease>, error: h2::Error) -> VlessRawFailure {
+    if error.is_io()
+        && let Some(path) = path
+        && path.is_cancelled()
+    {
+        path.observe_cancellation(crate::NetworkOwnerKind::RawIo);
+        return failure(Kind::Cancelled);
+    }
+    h2_failure(error)
 }
 
 async fn wait_for_path(path: Option<&PathLease>) {
@@ -1297,7 +1346,8 @@ mod pool_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::Security;
+    use super::{ResponseReader, Security};
+    use tokio::io::AsyncRead;
 
     #[test]
     fn xhttp_h2_security_accepts_alpn_skips_post_auth_rejection_on_reality() {
@@ -1312,5 +1362,104 @@ mod tests {
             assert_eq!(Security::Tls.accepts_alpn(alpn), tls);
             assert_eq!(Security::Reality.accepts_alpn(alpn), reality);
         }
+    }
+
+    #[tokio::test]
+    async fn xhttp_h2_response_reader_preserves_path_lease_cancellation() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let authority = crate::NetworkAuthority::from_snapshot(
+                weneed_platform_net::network_authority::NetworkSourceSnapshot {
+                    source_epoch: 1,
+                    accepted_sequence: 1,
+                    default_ipv4: Some(weneed_platform_net::network_authority::PathId(1)),
+                    paths: vec![weneed_platform_net::network_authority::NetworkPath::new(
+                        weneed_platform_net::network_authority::PathId(1),
+                        Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                    )],
+                    resolver_view: 1,
+                },
+            )
+            .expect("initial network snapshot should succeed");
+            let candidate = authority
+                .begin_candidate()
+                .expect("candidate should be issued");
+            let lease = authority
+                .commit_candidate(candidate)
+                .expect("candidate path lease should commit");
+            authority
+                .publish_candidate(&lease)
+                .expect("candidate path lease should publish");
+            let (client, server) = tokio::io::duplex(4096);
+            let peer = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(server)
+                    .await
+                    .expect("server h2 handshake should succeed");
+                let (_req, mut respond) = conn
+                    .accept()
+                    .await
+                    .expect("server should accept stream")
+                    .expect("accepted stream should be valid");
+                let _send = respond
+                    .send_response(http::Response::new(()), false)
+                    .expect("server should send response headers");
+                while conn.accept().await.is_some() {}
+            });
+            let (mut sender, driver) = h2::client::Builder::new()
+                .handshake::<_, bytes::Bytes>(client)
+                .await
+                .expect("client h2 handshake should succeed");
+            let driver_task = tokio::spawn(async move {
+                let _ = driver.await;
+            });
+            let request = http::Request::builder()
+                .method("GET")
+                .uri("https://xhttp.test/down")
+                .body(())
+                .expect("request should build");
+            let (response, send) = sender
+                .send_request(request, true)
+                .expect("client should send request");
+            let mut reader = ResponseReader::with_path(response, Some(lease));
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let reading = tokio::spawn(async move {
+                let mut byte = [0u8; 1];
+                let mut ready = Some(ready_tx);
+                let result = std::future::poll_fn(|cx| {
+                    let mut buf = tokio::io::ReadBuf::new(&mut byte);
+                    match std::pin::Pin::new(&mut reader).poll_read(cx, &mut buf) {
+                        std::task::Poll::Pending => {
+                            if let Some(tx) = ready.take() {
+                                let _ = tx.send(());
+                            }
+                            std::task::Poll::Pending
+                        }
+                        std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+                    }
+                })
+                .await;
+                (reader, result)
+            });
+            ready_rx
+                .await
+                .expect("xhttp H2 reader must park before lease stop");
+            authority.stop();
+            driver_task.abort();
+            let _ = driver_task.await;
+            let (reader, result) = reading.await.expect("reader task should finish cleanly");
+            let error = result.expect_err("stopped path lease must abort xhttp H2 read");
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+            let failure = crate::vless_raw_state::VlessRawFailure::io(
+                crate::vless_raw_state::VlessRawPhase::Read,
+                &error,
+            );
+            assert_eq!(
+                failure.kind,
+                crate::vless_raw_state::VlessRawFailureKind::Cancelled
+            );
+            drop((reader, sender, send));
+            let _ = peer.await;
+        })
+        .await
+        .expect("xhttp H2 path-lease test should complete within bound");
     }
 }

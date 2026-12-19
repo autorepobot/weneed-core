@@ -701,3 +701,228 @@ async fn saturated_local_permit_rejects_waiter_on_network_change_without_old_hea
     })
     .await;
 }
+
+fn error_has_path_lease_invalidation(error: &io::Error) -> bool {
+    let mut source: &(dyn std::error::Error + 'static) = error;
+    for _ in 0..16 {
+        if source.is::<crate::vless_raw_state::NetworkPathLeaseInvalidated>() {
+            return true;
+        }
+        let Some(next) = source
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| {
+                source
+                    .downcast_ref::<Arc<io::Error>>()
+                    .map(|inner| inner.as_ref() as &(dyn std::error::Error + 'static))
+            })
+            .or_else(|| source.source())
+        else {
+            return false;
+        };
+        source = next;
+    }
+    false
+}
+
+#[tokio::test]
+async fn invalidated_path_lease_preserves_typed_cancellation_on_active_grpc_stream() {
+    bounded(async {
+        let mut server = Server::new().await;
+        let authority = NetworkAuthority::from_snapshot(network_snapshot(1, 1, &[1]))
+            .expect("initial snapshot should be accepted");
+        let platform = PlatformNetwork::default().with_network_authority(authority.clone());
+        let pool = network_pool(
+            &authority,
+            &platform,
+            BTreeMap::from([(PathId(1), server.address)]),
+            GrpcCorePolicy::strict(),
+        );
+        let mut client = pool
+            .open(Instant::now() + BOUND, &CancellationToken::new())
+            .await
+            .expect("initial gRPC stream should open");
+        let mut server_stream = server.request().await.stream();
+        client
+            .write_all(b"ready")
+            .await
+            .expect("client ping write should succeed");
+        client.flush().await.expect("client ping flush should succeed");
+        let mut ping = [0u8; 5];
+        server_stream
+            .read_exact(&mut ping)
+            .await
+            .expect("server should receive initial ping");
+        assert_eq!(&ping, b"ready");
+        server_stream
+            .write_all(b"ack")
+            .await
+            .expect("server ack write should succeed");
+        server_stream
+            .flush()
+            .await
+            .expect("server ack flush should succeed");
+        let mut ack = [0u8; 3];
+        client
+            .read_exact(&mut ack)
+            .await
+            .expect("client should receive response headers and ack");
+        assert_eq!(&ack, b"ack");
+
+        let (pending, observed) = oneshot::channel();
+        let reading = tokio::spawn(async move {
+            let result = observed_pending(client.read_u8(), pending).await;
+            (client, result)
+        });
+        observed
+            .await
+            .expect("active gRPC read must park before lease stop");
+        authority.stop();
+
+        let (client, result) = reading.await.expect("reader task should finish cleanly");
+        let error = result.expect_err("stopped path lease must abort active gRPC read");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(
+            matches!(
+                error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<Arc<GrpcIoError>>())
+                    .map(Arc::as_ref),
+                Some(GrpcIoError::PathLeaseInvalidated)
+            ),
+            "expected GrpcIoError::PathLeaseInvalidated, got {error:?}"
+        );
+        assert!(
+            error_has_path_lease_invalidation(&error),
+            "error source chain must retain NetworkPathLeaseInvalidated: {error:?}"
+        );
+        let classified = crate::vless_raw_state::VlessRawFailure::io(
+            crate::vless_raw_state::VlessRawPhase::Read,
+            &error,
+        );
+        assert_eq!(
+            classified.kind,
+            crate::vless_raw_state::VlessRawFailureKind::Cancelled
+        );
+
+        drop(client);
+        drop(server_stream);
+        let finished = pool.shutdown().await;
+        assert_joined(finished);
+        assert_eq!(finished.physical_connections, 0);
+        assert_eq!(authority.snapshot().active_leases, 0);
+        server.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn active_path_lease_preserves_connection_and_reset_errors_on_grpc_stream() {
+    bounded(async {
+        let mut server = Server::new().await;
+        let authority = NetworkAuthority::from_snapshot(network_snapshot(1, 1, &[1]))
+            .expect("initial snapshot should be accepted");
+        let platform = PlatformNetwork::default().with_network_authority(authority.clone());
+        let pool = network_pool(
+            &authority,
+            &platform,
+            BTreeMap::from([(PathId(1), server.address)]),
+            GrpcCorePolicy::strict(),
+        );
+
+        // Case 1: genuine peer RST_STREAM with an active path lease must stay Reset.
+        let mut reset_client = pool
+            .open(Instant::now() + BOUND, &CancellationToken::new())
+            .await
+            .expect("first gRPC stream should open");
+        let parent_notice = server
+            .parents
+            .recv()
+            .await
+            .expect("server should report parent connection");
+        let mut reset_rpc = server.request().await;
+        let (pending, observed) = oneshot::channel();
+        let reset_reading = tokio::spawn(async move {
+            let result = observed_pending(reset_client.read_u8(), pending).await;
+            (reset_client, result)
+        });
+        observed
+            .await
+            .expect("reset stream read must park before peer reset");
+        reset_rpc.respond.send_reset(h2::Reason::INTERNAL_ERROR);
+        let (reset_client, reset_result) = reset_reading
+            .await
+            .expect("reset reader task should finish cleanly");
+        let reset_error = reset_result.expect_err("peer RST_STREAM must fail gRPC read");
+        assert!(!error_has_path_lease_invalidation(&reset_error));
+        let reset_failure = crate::vless_raw_state::VlessRawFailure::io(
+            crate::vless_raw_state::VlessRawPhase::Read,
+            &reset_error,
+        );
+        assert_eq!(
+            reset_failure.kind,
+            crate::vless_raw_state::VlessRawFailureKind::Grpc(crate::GrpcFailureKind::Reset(
+                u32::from(h2::Reason::INTERNAL_ERROR),
+            ))
+        );
+        drop((reset_client, reset_rpc));
+
+        // Case 2: genuine peer TCP drop with an active path lease must stay Connection.
+        let mut conn_client = pool
+            .open(Instant::now() + BOUND, &CancellationToken::new())
+            .await
+            .expect("second gRPC stream should open on same parent");
+        let mut conn_server = server.request().await.stream();
+        conn_client
+            .write_all(b"hi")
+            .await
+            .expect("client write should succeed");
+        conn_client.flush().await.expect("client flush should succeed");
+        let mut req = [0u8; 2];
+        conn_server
+            .read_exact(&mut req)
+            .await
+            .expect("server should receive request");
+        conn_server
+            .write_all(b"ok")
+            .await
+            .expect("server write should succeed");
+        conn_server.flush().await.expect("server flush should succeed");
+        let mut resp = [0u8; 2];
+        conn_client
+            .read_exact(&mut resp)
+            .await
+            .expect("client should receive response");
+        let (pending, observed) = oneshot::channel();
+        let conn_reading = tokio::spawn(async move {
+            let result = observed_pending(conn_client.read_u8(), pending).await;
+            (conn_client, result)
+        });
+        observed
+            .await
+            .expect("connection stream read must park before peer TCP reset");
+        let _ = parent_notice.reset_tcp().await;
+        let (conn_client, conn_result) = conn_reading
+            .await
+            .expect("connection reader task should finish cleanly");
+        let conn_error = conn_result.expect_err("peer TCP drop must fail gRPC read");
+        assert!(!error_has_path_lease_invalidation(&conn_error));
+        let conn_failure = crate::vless_raw_state::VlessRawFailure::io(
+            crate::vless_raw_state::VlessRawPhase::Read,
+            &conn_error,
+        );
+        assert_eq!(
+            conn_failure.kind,
+            crate::vless_raw_state::VlessRawFailureKind::Grpc(crate::GrpcFailureKind::Connection)
+        );
+
+        drop((conn_client, conn_server));
+        let finished = pool.shutdown().await;
+        assert_joined(finished);
+        assert_eq!(finished.physical_connections, 0);
+        assert_eq!(authority.snapshot().active_leases, 0);
+        server.close().await;
+    })
+    .await;
+}
