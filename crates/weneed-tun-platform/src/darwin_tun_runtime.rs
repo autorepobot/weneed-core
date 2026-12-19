@@ -1218,8 +1218,8 @@ mod tests {
         assert!(d0_routes.v4_if.contains(&"192.0.0.0/2".to_owned()));
         assert!(d0_routes.v6_if.contains(&"::/2".to_owned()));
         assert!(d0_routes.v6_if.contains(&"c000::/2".to_owned()));
-        assert!(d0_routes.v4_reject.is_empty());
-        assert!(d0_routes.v6_reject.is_empty());
+        assert_eq!(d0_routes.v4_reject, [] as [String; 0]);
+        assert_eq!(d0_routes.v6_reject, [] as [String; 0]);
 
         let d1_routes = plan_darwin_routes(
             &prep.prepared.devices[1].tun,
@@ -1323,7 +1323,7 @@ mod tests {
         let (io_match, m_v4, m_v6) =
             resolve_ios_packet_flow_device(plan_match.tun().unwrap()).unwrap();
         assert_eq!(m_v4, host_v4);
-        assert!(m_v6.is_empty());
+        assert_eq!(m_v6, [] as [(Ipv6Addr, u8); 0]);
         drop(io_match);
         close_ios_packet_flow(tag_match);
 

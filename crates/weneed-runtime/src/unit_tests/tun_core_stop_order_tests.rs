@@ -150,7 +150,7 @@ async fn request_stop_signals_active_lease_before_generic_owner_wakeup() {
     let (core, _peer) = core().await;
     let wake = watch_generic(&core.stop);
     let token = core.stop.cancellation.clone();
-    let mut pending = Box::pin(token.cancelled());
+    let mut pending = std::pin::pin!(token.cancelled());
     let waker = Waker::from(wake.clone());
     assert!(matches!(
         pending.as_mut().poll(&mut Context::from_waker(&waker)),
@@ -166,7 +166,7 @@ async fn stop_signals_active_lease_before_generic_owner_wakeup() {
     let (core, _peer) = core().await;
     let wake = watch_generic(&core.stop);
     let token = core.stop.cancellation.clone();
-    let mut pending = Box::pin(token.cancelled());
+    let mut pending = std::pin::pin!(token.cancelled());
     let waker = Waker::from(wake.clone());
     assert!(matches!(
         pending.as_mut().poll(&mut Context::from_waker(&waker)),
@@ -182,7 +182,7 @@ async fn drop_signals_active_lease_before_generic_owner_wakeup() {
     let owner = core.owner.take().unwrap();
     let wake = watch_generic(&core.stop);
     let token = core.stop.cancellation.clone();
-    let mut pending = Box::pin(token.cancelled());
+    let mut pending = std::pin::pin!(token.cancelled());
     let waker = Waker::from(wake.clone());
     assert!(matches!(
         pending.as_mut().poll(&mut Context::from_waker(&waker)),
@@ -202,7 +202,7 @@ fn packet_backend_close_signals_active_lease_before_generic_owner_wakeup() {
         stop: stop.clone(),
     };
     let wake = watch_generic(&stop);
-    let mut pending = Box::pin(stop.cancellation.cancelled());
+    let mut pending = std::pin::pin!(stop.cancellation.cancelled());
     let waker = Waker::from(wake.clone());
     assert!(matches!(
         pending.as_mut().poll(&mut Context::from_waker(&waker)),
@@ -242,7 +242,7 @@ fn synchronous_lease_wakeup_cannot_reenter_and_broadcast_generic_stop_early() {
         premature: AtomicBool::new(false),
     });
     let token = first.cancellation_token();
-    let mut pending = Box::pin(token.cancelled());
+    let mut pending = std::pin::pin!(token.cancelled());
     let waker = Waker::from(wake.clone());
     assert!(matches!(
         pending.as_mut().poll(&mut Context::from_waker(&waker)),

@@ -1235,7 +1235,7 @@ mod consecutive_waiters_at_wrap {
         let wa=Waker::from(a.clone());
         let wb=Waker::from(b.clone());
         let mut first=Box::pin(pool.wait_for_release());
-        let mut second=Box::pin(pool.wait_for_release());
+        let mut second = std::pin::pin!(pool.wait_for_release());
         assert!(first.as_mut().poll(&mut Context::from_waker(&wa)).is_pending());
         assert!(second.as_mut().poll(&mut Context::from_waker(&wb)).is_pending());
         if cancel_first {drop(first);}

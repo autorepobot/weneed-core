@@ -791,8 +791,8 @@ impl PaddingPolicy {
                 .get(REFERER)
                 .filter(|value| !value.is_empty())
             {
-                return urlish_query(referer.as_bytes()).map_or_else(
-                    || Cow::Borrowed(&[] as &[u8]),
+                return urlish_query(referer.as_bytes()).map_or(
+                    Cow::Borrowed(&[] as &[u8]),
                     |query| query_value(query, b"x_padding"),
                 );
             }

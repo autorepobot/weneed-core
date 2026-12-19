@@ -326,7 +326,7 @@ fn permit_release_order(handshake: bool, drop_session: bool) {
     });
     let waker = Waker::from(Arc::clone(&wake));
     let mut context = Context::from_waker(&waker);
-    let mut acquire = Box::pin(Arc::clone(if handshake { &handshakes } else { &active }).acquire_owned());
+    let mut acquire = std::pin::pin!(Arc::clone(if handshake { &handshakes } else { &active }).acquire_owned());
     assert!(acquire.as_mut().poll(&mut context).is_pending());
     if drop_session {
         drop(permits);

@@ -994,14 +994,11 @@ impl ConfiguredNetworkOwner {
             }
         };
 
-        let result = join.map_or_else(
-            || Err(ConfiguredNetworkOwnerFailure::OwnerPanicked),
-            |join| {
-                join.join()
-                    .map(|_| self.control.shared.counters.snapshot())
-                    .map_err(|_| ConfiguredNetworkOwnerFailure::OwnerPanicked)
-            },
-        );
+        let result = join.map_or(Err(ConfiguredNetworkOwnerFailure::OwnerPanicked), |join| {
+            join.join()
+                .map(|_| self.control.shared.counters.snapshot())
+                .map_err(|_| ConfiguredNetworkOwnerFailure::OwnerPanicked)
+        });
         let mut state = lock_recover(&self.control.finish);
         *state = FinishState::Done(Box::new(result.clone()));
         self.control.finished.notify_all();

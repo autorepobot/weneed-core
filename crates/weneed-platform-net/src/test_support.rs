@@ -334,6 +334,7 @@ mod tests {
             io::ErrorKind::ConnectionRefused,
             "expected ConnectionRefused for {addr}, got {err:?}"
         );
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
         drop(reserved);
     }
 }

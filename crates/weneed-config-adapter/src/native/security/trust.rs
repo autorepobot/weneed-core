@@ -179,11 +179,8 @@ pub(in crate::native) fn parse_client_verification_fields(
     }
 
     let disable_sni_path = settings.field_path("disableSni");
-    let disable_sni = if allow_disable_sni {
-        optional_bool(settings, "disableSni")?.unwrap_or(false)
-    } else {
-        false
-    };
+    let disable_sni =
+        allow_disable_sni && optional_bool(settings, "disableSni")?.unwrap_or(false);
     let sni_path = settings.field_path("serverName");
     let explicit_server_name = optional_string(settings, "serverName")?
         .map(|s| hostname(&s, &sni_path).map(String::into_boxed_str))

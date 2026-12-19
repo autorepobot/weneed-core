@@ -65,10 +65,8 @@ use connect_attempt::check_lifetime_with_lease;
 
 #[cfg(test)]
 use connect_attempt::check_lifetime;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-#[cfg(all(test, unix))]
-use std::os::fd::AsRawFd;
 #[cfg(all(test, windows))]
 use std::os::windows::io::AsRawSocket;
 #[cfg(all(test, feature = "experimental-h1-async"))]

@@ -314,6 +314,34 @@ pub async fn connect_unix_stream(path: &str) -> io::Result<tokio::net::UnixStrea
     tokio::net::UnixStream::connect(path).await
 }
 
+fn apply_unix_buf_sizes(
+    listener: &std::os::unix::net::UnixListener,
+    rx_buffer_bytes: Option<u64>,
+    tx_buffer_bytes: Option<u64>,
+) {
+    let sock = SockRef::from(listener);
+    for (size, receive) in [(rx_buffer_bytes, true), (tx_buffer_bytes, false)] {
+        let Some(bytes) = size.filter(|&v| v > 0) else {
+            continue;
+        };
+        let bytes = usize::try_from(bytes).unwrap_or(i32::MAX as usize);
+        let result = if receive {
+            sock.set_recv_buffer_size(bytes)
+        } else {
+            sock.set_send_buffer_size(bytes)
+        };
+        if let Err(error) = result {
+            crate::log_runtime::emit_global_runtime_warn(
+                "inbound",
+                &format!(
+                    "unable to configure a Unix listener buffer ({:?})",
+                    error.kind()
+                ),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,33 +377,5 @@ mod tests {
         );
         std::fs::remove_file(link).expect("remove symlink fixture");
         std::fs::remove_dir(base).expect("remove socket directory");
-    }
-}
-
-fn apply_unix_buf_sizes(
-    listener: &std::os::unix::net::UnixListener,
-    rx_buffer_bytes: Option<u64>,
-    tx_buffer_bytes: Option<u64>,
-) {
-    let sock = SockRef::from(listener);
-    for (size, receive) in [(rx_buffer_bytes, true), (tx_buffer_bytes, false)] {
-        let Some(bytes) = size.filter(|&v| v > 0) else {
-            continue;
-        };
-        let bytes = usize::try_from(bytes).unwrap_or(i32::MAX as usize);
-        let result = if receive {
-            sock.set_recv_buffer_size(bytes)
-        } else {
-            sock.set_send_buffer_size(bytes)
-        };
-        if let Err(error) = result {
-            crate::log_runtime::emit_global_runtime_warn(
-                "inbound",
-                &format!(
-                    "unable to configure a Unix listener buffer ({:?})",
-                    error.kind()
-                ),
-            );
-        }
     }
 }

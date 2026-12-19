@@ -1040,10 +1040,8 @@ pub(super) fn parse_inbounds(
                 .iter()
                 .filter(|h| h.networks.contains(&Network::Tcp))
                 .any(|h| !h.terms.iter().all(|t| t.interval.is_loopback_subset()));
-            let fallback_ip = first_ip_entry.map_or_else(
-                || IpAddr::V4(Ipv4Addr::LOCALHOST),
-                |s| s.address.ip(),
-            );
+            let fallback_ip =
+                first_ip_entry.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |s| s.address.ip());
             let bind_listen = socks_settings.bind().listen_address.unwrap_or(fallback_ip);
             let exposed = host_sel_exposed
                 || first_ip_entry.is_some_and(|s| !s.address.ip().is_loopback())

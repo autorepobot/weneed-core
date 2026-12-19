@@ -14,7 +14,7 @@ async fn close_observation_distinguishes_queue_complete_write_and_flush() {
     state.lock().unwrap().write_allowance = Some(1);
     let mut ws = stream(io, WsRole::Client);
     {
-        let mut shutdown = Box::pin(ws.shutdown());
+        let mut shutdown = std::pin::pin!(ws.shutdown());
         assert_pending(shutdown.as_mut()).await;
     }
     let partial = ws.closure_snapshot();
@@ -25,7 +25,7 @@ async fn close_observation_distinguishes_queue_complete_write_and_flush() {
     state.lock().unwrap().flush_blocked = true;
     allow_writes(&state, None);
     {
-        let mut shutdown = Box::pin(ws.shutdown());
+        let mut shutdown = std::pin::pin!(ws.shutdown());
         assert_pending(shutdown.as_mut()).await;
     }
     let written = ws.closure_snapshot();
@@ -51,7 +51,7 @@ async fn close_observation_cancel_before_protocol_keeps_only_actual_events() {
     let (io, state) = scripted(vec![Input::Barrier]);
     let mut ws = stream(io, WsRole::Client);
     {
-        let mut shutdown = Box::pin(ws.shutdown());
+        let mut shutdown = std::pin::pin!(ws.shutdown());
         assert_pending(shutdown.as_mut()).await;
     }
     let before = ws.closure_snapshot();
@@ -203,7 +203,7 @@ async fn close_observation_inprogress_lazy_cancel_is_recorded_without_upgrade_re
     );
     {
         let mut bytes = [0; 1];
-        let mut read = Box::pin(lazy.read(&mut bytes));
+        let mut read = std::pin::pin!(lazy.read(&mut bytes));
         assert_pending(read.as_mut()).await;
     }
     let before = state.lock().unwrap().output.clone();

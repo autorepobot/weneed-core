@@ -436,7 +436,8 @@ mod tests {
                     #[cfg(any(target_os = "linux", target_os = "android"))]
                     msg_controllen: std::mem::size_of_val(&cbuf),
                     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-                    msg_controllen: std::mem::size_of_val(&cbuf) as u32,
+                    msg_controllen: u32::try_from(std::mem::size_of_val(&cbuf))
+                        .expect("test control buffer fits in u32"),
                     msg_flags: 0,
                 };
                 // SAFETY: `stream` is live and `msg` points to valid `iov` and `cbuf` storage.

@@ -186,8 +186,8 @@ mod tests {
         let token = CancellationToken::new();
         let first_token = token.clone();
         let second_token = token.clone();
-        let mut first = Box::pin(first_token.cancelled());
-        let mut second = Box::pin(second_token.cancelled());
+        let mut first = std::pin::pin!(first_token.cancelled());
+        let mut second = std::pin::pin!(second_token.cancelled());
         let first_counter = Arc::new(WakeCounter::default());
         let second_counter = Arc::new(WakeCounter::default());
         let waker_one = Waker::from(Arc::clone(&first_counter));
@@ -209,7 +209,7 @@ mod tests {
     fn cancellation_observed_before_registration_is_immediately_ready() {
         let token = CancellationToken::new();
         token.cancel();
-        let mut cancelled = Box::pin(token.cancelled());
+        let mut cancelled = std::pin::pin!(token.cancelled());
         let counter = Arc::new(WakeCounter::default());
         let waker = Waker::from(counter);
 
@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn cancellation_bookkeeping_panic_still_notifies_waiters() {
         let token = CancellationToken::new();
-        let mut future = Box::pin(token.cancelled());
+        let mut future = std::pin::pin!(token.cancelled());
         let counter = Arc::new(WakeCounter::default());
         let waker = Waker::from(Arc::clone(&counter));
         assert!(poll_cancelled(future.as_mut(), &waker).is_pending());

@@ -244,7 +244,7 @@ async fn close_budget_waiter_is_woken_when_first_close_begins_without_other_io_w
     let wake = Arc::new(WakeCounter::default());
     let waker = std::task::Waker::from(wake.clone());
     let mut context = Context::from_waker(&waker);
-    let mut expired = Box::pin(budget.expired());
+    let mut expired = std::pin::pin!(budget.expired());
     assert!(expired.as_mut().poll(&mut context).is_pending());
     assert!(
         facade

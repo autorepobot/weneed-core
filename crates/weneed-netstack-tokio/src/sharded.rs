@@ -3180,7 +3180,7 @@ mod tests {
             let _held = governor.try_charge(governor.available()).unwrap();
             let obs = Arc::new(Observer { stream: Arc::clone(&state), observed: AtomicU8::new(0) });
             let waker = Waker::from(Arc::clone(&obs));
-            let mut wait = Box::pin(governor.wait_for_release());
+            let mut wait = std::pin::pin!(governor.wait_for_release());
             assert!(wait.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
             worker.peer_close_pending.insert(flow);
             worker.pump_stream(flow, 60, false);

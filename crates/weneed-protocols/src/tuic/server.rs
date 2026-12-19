@@ -2319,8 +2319,8 @@ async fn relay_server_udp_assoc(args: TuicUdpAssocRelayArgs) {
                 };
                 let pid = packet_id_gen.fetch_add(1, Ordering::Relaxed);
                 let mode = *reply_mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let sent_native = if mode == UdpReplyMode::NativeDatagram {
-                    if let Some(max_dg) = conn.max_datagram_size() {
+                let sent_native = mode == UdpReplyMode::NativeDatagram
+                    && if let Some(max_dg) = conn.max_datagram_size() {
                         let eff_dg = max_dg.max(1);
                         if let Ok(chunks) = encode_packet_datagrams(
                             assoc_id,
@@ -2343,10 +2343,7 @@ async fn relay_server_udp_assoc(args: TuicUdpAssocRelayArgs) {
                         }
                     } else {
                         false
-                    }
-                } else {
-                    false
-                };
+                    };
                 if !sent_native {
                     let Ok(uni_frame) =
                         encode_packet_uni(assoc_id, pid, &reply_addr, &reply.payload)

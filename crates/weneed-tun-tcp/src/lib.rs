@@ -335,11 +335,8 @@ pub fn reflect_loopback_ipv4_packet(
     let proto = ip.next_header();
     let new_src = dst_orig;
     let new_dst = src_orig;
-    let udp_had_checksum = if proto == IpProtocol::Udp {
-        UdpPacket::new_checked(ip.payload()).ok()?.checksum() != 0
-    } else {
-        false
-    };
+    let udp_had_checksum = proto == IpProtocol::Udp
+        && UdpPacket::new_checked(ip.payload()).ok()?.checksum() != 0;
     if proto == IpProtocol::Tcp && TcpPacket::new_checked(ip.payload()).is_err() {
         return None;
     }

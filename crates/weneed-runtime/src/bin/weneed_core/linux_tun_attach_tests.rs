@@ -117,7 +117,7 @@ fn check_start(
     .map_err(CliLoadError::into_message)?;
     let failure = match prepared.start() {
         Ok(core) => {
-            assert!(core.shutdown()?.cleanup_failures().is_empty());
+            assert_eq!(core.shutdown()?.cleanup_failures(), []);
             None
         }
         Err(err) => {

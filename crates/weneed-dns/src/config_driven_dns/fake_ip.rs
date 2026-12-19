@@ -683,13 +683,13 @@ impl FakeIpRegistry {
 }
 
 thread_local! {
-    /// FakeIP registries handed over by the `CoreReloadHost::reload_with` frames that
+    /// `FakeIP` registries handed over by the `CoreReloadHost::reload_with` frames that
     /// are in progress on this thread (innermost last). Like the `StateStore`, API,
     /// system-proxy, reverse-pool and Linux netns handoffs, this is strictly scoped to
     /// one reload transaction on one thread: concurrent reloads of independent
     /// `CoreReloadHost`/FFI instances can never observe or overwrite each other's
     /// registry. `None` frames deliberately mask an outer frame so that a nested
-    /// reload of a host without FakeIP never inherits a foreign lease table.
+    /// reload of a host without `FakeIP` never inherits a foreign lease table.
     static HANDOFF_STACK: RefCell<Vec<Option<Arc<FakeIpRegistry>>>> =
         const { RefCell::new(Vec::new()) };
 }

@@ -415,11 +415,8 @@ pub(super) fn parse_xhttp_quic(
     let initial_packet_size_bytes = parse_initial_packet_size(&mut quic)?;
     let disable_path_mtu_discovery =
         optional_bool(&mut quic, "disablePathMtuDiscovery")?.unwrap_or(false);
-    let disable_stateless_reset = if inbound {
-        optional_bool(&mut quic, "disableStatelessReset")?.unwrap_or(false)
-    } else {
-        false
-    };
+    let disable_stateless_reset =
+        inbound && optional_bool(&mut quic, "disableStatelessReset")?.unwrap_or(false);
     let gso = parse_node_gso(&mut quic, general_quic)?;
     let hopping = if inbound {
         None

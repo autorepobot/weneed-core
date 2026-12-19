@@ -365,39 +365,6 @@ impl EndpointQuarantine {
     }
 }
 
-#[cfg(test)]
-mod in_flight_table_tests {
-    use super::*;
-
-    fn endpoints() -> (SocketAddr, SocketAddr) {
-        ("127.0.0.1:53000".parse().unwrap(), "192.0.2.1:53".parse().unwrap())
-    }
-
-    #[test]
-    fn older_guard_drop_does_not_remove_new_generation() {
-        let now = Instant::now();
-        let (local, upstream) = endpoints();
-        let mut table = InFlightFourTupleTable::default();
-        let (first_id, _) = table.insert("example.com", true, local, upstream, None, now);
-        let (second_id, _) = table.insert("example.com", true, local, upstream, None, now);
-        assert_ne!(first_id, second_id);
-        table.remove("example.com", true, local, upstream, first_id);
-        assert_eq!(table.entries.values().next().map(|entry| entry.id), Some(second_id));
-    }
-
-    #[test]
-    fn expired_generations_leave_no_live_or_fifo_entries() {
-        let now = Instant::now();
-        let (local, upstream) = endpoints();
-        let mut table = InFlightFourTupleTable::default();
-        table.insert("example.com", true, local, upstream, None, now);
-        table.insert("example.com", true, local, upstream, None, now);
-        table.prune(now + INFLIGHT_FOUR_TUPLE_TTL);
-        assert!(table.entries.is_empty());
-        assert!(table.order.is_empty());
-    }
-}
-
 /// RAII guard removing an active outbound 4-tuple on drop.
 pub struct InFlightFourTupleGuard {
     id: u64,
@@ -1219,4 +1186,37 @@ fn parse_dns_question_span(message: &[u8]) -> Option<(usize, String, usize)> {
         cursor = next;
     }
     None
+}
+
+#[cfg(test)]
+mod in_flight_table_tests {
+    use super::*;
+
+    fn endpoints() -> (SocketAddr, SocketAddr) {
+        ("127.0.0.1:53000".parse().unwrap(), "192.0.2.1:53".parse().unwrap())
+    }
+
+    #[test]
+    fn older_guard_drop_does_not_remove_new_generation() {
+        let now = Instant::now();
+        let (local, upstream) = endpoints();
+        let mut table = InFlightFourTupleTable::default();
+        let (first_id, _) = table.insert("example.com", true, local, upstream, None, now);
+        let (second_id, _) = table.insert("example.com", true, local, upstream, None, now);
+        assert_ne!(first_id, second_id);
+        table.remove("example.com", true, local, upstream, first_id);
+        assert_eq!(table.entries.values().next().map(|entry| entry.id), Some(second_id));
+    }
+
+    #[test]
+    fn expired_generations_leave_no_live_or_fifo_entries() {
+        let now = Instant::now();
+        let (local, upstream) = endpoints();
+        let mut table = InFlightFourTupleTable::default();
+        table.insert("example.com", true, local, upstream, None, now);
+        table.insert("example.com", true, local, upstream, None, now);
+        table.prune(now + INFLIGHT_FOUR_TUPLE_TTL);
+        assert!(table.entries.is_empty());
+        assert!(table.order.is_empty());
+    }
 }

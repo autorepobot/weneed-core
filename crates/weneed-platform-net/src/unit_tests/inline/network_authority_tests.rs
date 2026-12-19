@@ -720,7 +720,7 @@ fn cancellation_waker_can_synchronously_register_a_late_abort() {
         lease: lease.clone(),
         aborts: Arc::clone(&aborts),
     }));
-    let mut future = Box::pin(token.cancelled());
+    let mut future = std::pin::pin!(token.cancelled());
     assert!(
         future
             .as_mut()

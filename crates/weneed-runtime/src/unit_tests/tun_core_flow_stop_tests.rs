@@ -288,7 +288,7 @@ fn generic_waker_can_reenter_without_locking_or_repeating_owner_observation() {
         facts: facts.clone(),
         calls: AtomicUsize::new(0),
     });
-    let mut pending = Box::pin(facts.cancellation.cancelled());
+    let mut pending = std::pin::pin!(facts.cancellation.cancelled());
     let waker = Waker::from(wake.clone());
     assert!(matches!(
         pending.as_mut().poll(&mut Context::from_waker(&waker)),

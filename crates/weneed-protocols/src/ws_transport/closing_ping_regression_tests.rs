@@ -5,7 +5,7 @@
 use super::*;
 
 async fn poll_pending_shutdown(ws: &mut WsStream<ScriptIo>) {
-    let mut closing = Box::pin(ws.shutdown());
+    let mut closing = std::pin::pin!(ws.shutdown());
     assert_pending(closing.as_mut()).await;
 }
 

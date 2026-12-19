@@ -886,8 +886,11 @@ mod multi_ip_happy_eyeballs_tests {
         )
         .await;
         assert!(err.is_err(), "all dead candidates must fail");
-        drop(refused_secondary);
-        drop(dead);
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+        {
+            drop(refused_secondary);
+            drop(dead);
+        }
     }
 
     #[test]
@@ -1104,6 +1107,7 @@ mod multi_ip_happy_eyeballs_tests {
             "multi-candidate race must suppress deferred TFO"
         );
         assert_eq!(he_stream.peer_addr().unwrap(), live_addr);
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
         drop(dead);
     }
 }

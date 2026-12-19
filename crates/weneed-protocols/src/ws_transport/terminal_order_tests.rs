@@ -37,7 +37,7 @@ async fn responder_waits_for_peer_then_uses_the_same_deadline_if_it_must_initiat
         drop(shutdown);
         if peer_silent {
             tokio::time::advance(Duration::from_secs(120)).await;
-            let mut shutdown = Box::pin(ws.shutdown());
+            let mut shutdown = std::pin::pin!(ws.shutdown());
             assert_pending(shutdown.as_mut()).await;
             assert_eq!(
                 decode_frames(&state.lock().expect("script").output),

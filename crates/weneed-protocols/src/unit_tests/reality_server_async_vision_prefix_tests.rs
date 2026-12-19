@@ -281,7 +281,7 @@ fn actual_server_cancel_drops_pending_frame_without_losing_partial_content_count
             .await?;
             Ok(AuthenticatedRelayTermination::EndOfStream)
         };
-        let mut owner = Box::pin(with_cancellation(directions, &cancellation));
+        let mut owner = std::pin::pin!(with_cancellation(directions, &cancellation));
         assert!(owner.as_mut().poll(&mut context).is_pending());
         assert_eq!(observer.snapshot().application_bytes_accepted, 7);
         cancellation.cancel();

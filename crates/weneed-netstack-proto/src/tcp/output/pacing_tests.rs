@@ -791,7 +791,7 @@ fn flow_event_overflow_keeps_order_and_the_next_drain_starts_empty() {
     assert_eq!(output.len(), events.len() + 1);
     flow.queue_event(TcpEvent::WriteReady);
     flow.drain_events_into(&mut output);
-    assert_eq!(output.as_slice().last(), Some(&TcpEvent::WriteReady));
+    assert_eq!(output.last(), Some(&TcpEvent::WriteReady));
 }
 
 #[test]

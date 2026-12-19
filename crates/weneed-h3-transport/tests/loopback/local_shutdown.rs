@@ -183,16 +183,13 @@ async fn run_close_case(delay_response: bool) -> Result<CloseObservation, H3Erro
 
     gate.holding.store(delay_response, Ordering::Release);
     let _ = response_send.send(());
-    let response_finished_while_held = if delay_response {
-        release_response(
+    let response_finished_while_held = delay_response
+        && release_response(
             &gate,
             &mut finished_receive,
             stop_send.take().expect("one local stop trigger"),
         )
-        .await?
-    } else {
-        false
-    };
+        .await?;
     let head = bounded("regression response HEADERS", stream.recv_response()).await??;
     assert_eq!(head.status(), http::StatusCode::OK);
     assert_eq!(recv_full_body(&mut stream).await?, response.as_ref());

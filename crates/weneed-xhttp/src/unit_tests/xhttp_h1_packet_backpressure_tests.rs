@@ -184,7 +184,7 @@ impl Post {
         assert!(!self.observation.dropped.load(Ordering::SeqCst));
         assert!(self.observation.deadline.lock().unwrap().is_some());
         let mut byte = [0_u8; 1];
-        let mut read = Box::pin(self.client.read(&mut byte));
+        let mut read = std::pin::pin!(self.client.read(&mut byte));
         let read_wake = Arc::new(CapacityWake::default());
         assert!(poll_once(read.as_mut(), &read_wake).is_pending());
         self.wake.0.store(0, Ordering::SeqCst);
@@ -719,7 +719,7 @@ async fn h1_packet_backpressure_does_not_evict_out_of_order_packets_to_fill_a_ga
     missing_first.assert_waiting_without_ack();
     let retained_capacity = fixture.assert_one_retained_wait();
     let registry = fixture.router.application.registry();
-    let mut original_entry = Box::pin(registry.admit_packet_up(SESSION, 0, payload(0)));
+    let mut original_entry = std::pin::pin!(registry.admit_packet_up(SESSION, 0, payload(0)));
     assert!(matches!(
         poll_once(original_entry.as_mut(), &Arc::new(CapacityWake::default())),
         Poll::Ready(Err(crate::xhttp_session_registry::XhttpSessionRegistryError::PacketUp(
@@ -740,7 +740,7 @@ async fn h1_packet_backpressure_preserves_the_original_h2_h3_registry_admission_
     let registry = fixture.router.application.registry();
     for sequence in [PACKETS, PACKETS + 1] {
         let mut admission =
-            Box::pin(registry.admit_packet_up(SESSION, sequence, payload(sequence)));
+            std::pin::pin!(registry.admit_packet_up(SESSION, sequence, payload(sequence)));
         assert!(matches!(
             poll_once(admission.as_mut(), &Arc::new(CapacityWake::default())),
             Poll::Ready(Err(crate::xhttp_session_registry::XhttpSessionRegistryError::PacketUp(
@@ -748,14 +748,14 @@ async fn h1_packet_backpressure_preserves_the_original_h2_h3_registry_admission_
             )))
         ));
     }
-    let mut duplicate = Box::pin(registry.admit_packet_up(SESSION, 0, payload(0)));
+    let mut duplicate = std::pin::pin!(registry.admit_packet_up(SESSION, 0, payload(0)));
     let Poll::Ready(Ok(accepted)) =
         poll_once(duplicate.as_mut(), &Arc::new(CapacityWake::default()))
     else {
         panic!("the unchanged registry entry must resolve duplicate admission immediately");
     };
     assert_eq!(accepted, PacketUpAccept::Duplicate);
-    let mut conflict = Box::pin(registry.admit_packet_up(SESSION, 0, payload(100)));
+    let mut conflict = std::pin::pin!(registry.admit_packet_up(SESSION, 0, payload(100)));
     assert!(matches!(
         poll_once(conflict.as_mut(), &Arc::new(CapacityWake::default())),
         Poll::Ready(Err(crate::xhttp_session_registry::XhttpSessionRegistryError::PacketUp(

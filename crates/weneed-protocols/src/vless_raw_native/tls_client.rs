@@ -798,7 +798,7 @@ mod tests {
         let identity = SharedMainEchIdentity::new();
         let client = client.with_ech_role(EchPairRole::DownloadGate(identity));
         let cancel = CancellationToken::new();
-        let mut attempt = Box::pin(client.with_ech_retry(
+        let mut attempt = std::pin::pin!(client.with_ech_retry(
             Instant::now() + Duration::from_secs(60),
             &cancel,
             |_| std::future::ready(Ok(())),

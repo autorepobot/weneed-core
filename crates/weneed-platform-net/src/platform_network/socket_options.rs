@@ -453,14 +453,11 @@ impl PlatformNetwork {
         if let Some(fib) = cfg.routing_table {
             let is_loopback_target =
                 ctx.target_ip.is_some_and(|ip| ip.to_canonical().is_loopback());
-            let skip_redundant = if cfg.routing_table_inherited_escape {
-                weneed_network_source::freebsd::query_freebsd_fib_sysctls().is_ok_and(|s| {
+            let skip_redundant = cfg.routing_table_inherited_escape
+                && weneed_network_source::freebsd::query_freebsd_fib_sysctls().is_ok_and(|s| {
                     i64::from(s.my_fibnum) == i64::from(fib)
                         || (is_loopback_target && s.my_fibnum == 0)
-                })
-            } else {
-                false
-            };
+                });
             if !skip_redundant {
                 weneed_network_source::freebsd::set_socket_fib(socket.as_raw_fd(), fib)
                     .map_err(|error| self.counted_bind_error(&error))?;

@@ -76,12 +76,12 @@ impl NetworkFactReducer {
         Ok(())
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(super) fn selection_knowledge_required(&self) -> bool {
         self.follow.is_some()
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(super) fn selected_path(&self) -> Option<NetworkPath> {
         self.follow.as_ref().and_then(|follow| {
             follow

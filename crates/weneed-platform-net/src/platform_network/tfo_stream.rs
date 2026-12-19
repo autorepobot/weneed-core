@@ -1478,20 +1478,24 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(windows)]
     use std::task::{Context, Poll, Waker};
+    #[cfg(windows)]
     use std::time::{Duration, Instant};
 
     #[cfg(windows)]
-    use tokio::io::{AsyncRead as _, AsyncWrite as _, ReadBuf};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
-    use tokio::sync::watch;
+    use tokio::{
+        io::{AsyncRead as _, AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _, ReadBuf},
+        net::TcpListener,
+        sync::watch,
+    };
+    #[cfg(windows)]
     use weneed_reality_server_flight::CancellationToken;
     use weneed_routing_core::{NetworkSelectionPlan, NetworkSelectionStrategy};
 
+    #[cfg(windows)]
     use crate::anti_dpi::MaybeAntiDpiTcpStream;
-    use crate::platform_network::{
-        OutboundDialConfig, PlatformNetwork, PlatformNetworkPurpose, PlatformTcpStream,
-    };
+    use crate::platform_network::{OutboundDialConfig, PlatformNetwork};
+    #[cfg(windows)]
+    use crate::platform_network::{PlatformNetworkPurpose, PlatformTcpStream};
 
     fn tfo_platform_network() -> PlatformNetwork {
         PlatformNetwork::default().with_outbound_dial(OutboundDialConfig {

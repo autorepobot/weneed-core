@@ -3905,7 +3905,7 @@ fn dns_doh_h2_direct_validates_status_content_type_and_encoding() {
         };
 
         // 1. Positive: 201 Created + application/dns-message; charset=utf-8 + identity -> OK!
-        let ok = client.query(&query, addr, &io).await.unwrap();
+        let ok = Box::pin(client.query(&query, addr, &io)).await.unwrap();
         assert_eq!(ok.addresses, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
 
         // 2. Negative: 200 OK + wrong Content-Type (text/html) -> MalformedResponse!
@@ -3915,7 +3915,7 @@ fn dns_doh_h2_direct_validates_status_content_type_and_encoding() {
             content_encoding: None,
         };
         assert_eq!(
-            client.query(&query, addr, &io).await.unwrap_err(),
+            Box::pin(client.query(&query, addr, &io)).await.unwrap_err(),
             LookupFailure::MalformedResponse
         );
 
@@ -3926,7 +3926,7 @@ fn dns_doh_h2_direct_validates_status_content_type_and_encoding() {
             content_encoding: None,
         };
         assert_eq!(
-            client.query(&query, addr, &io).await.unwrap_err(),
+            Box::pin(client.query(&query, addr, &io)).await.unwrap_err(),
             LookupFailure::MalformedResponse
         );
 
@@ -3937,7 +3937,7 @@ fn dns_doh_h2_direct_validates_status_content_type_and_encoding() {
             content_encoding: Some("gzip"),
         };
         assert_eq!(
-            client.query(&query, addr, &io).await.unwrap_err(),
+            Box::pin(client.query(&query, addr, &io)).await.unwrap_err(),
             LookupFailure::MalformedResponse
         );
 
@@ -3948,7 +3948,7 @@ fn dns_doh_h2_direct_validates_status_content_type_and_encoding() {
             content_encoding: None,
         };
         assert_eq!(
-            client.query(&query, addr, &io).await.unwrap_err(),
+            Box::pin(client.query(&query, addr, &io)).await.unwrap_err(),
             LookupFailure::ResponseCode(2)
         );
 
@@ -4631,7 +4631,7 @@ fn direct_detour_https_supports_http1_alpn_fallback_and_ech_retry_configs() {
             resolver_scope: Some(scope),
             extra: Some(&extra),
         };
-        let resp = client.query(&query, addr, &io).await.unwrap();
+        let resp = Box::pin(client.query(&query, addr, &io)).await.unwrap();
         assert_eq!(resp.addresses, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 43))]);
         assert!(
             accepted_ech_hits.load(Ordering::SeqCst) >= 1,
@@ -4659,7 +4659,7 @@ fn direct_detour_https_supports_http1_alpn_fallback_and_ech_retry_configs() {
             extra: Some(&extra),
         };
         assert_eq!(
-            client_h2.query(&query, addr, &io2).await.unwrap_err(),
+            Box::pin(client_h2.query(&query, addr, &io2)).await.unwrap_err(),
             LookupFailure::Network
         );
 

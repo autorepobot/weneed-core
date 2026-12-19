@@ -250,7 +250,7 @@ fn validate_single_folded_optional_token(
     if value.is_empty()
         || allowed
             .iter()
-            .any(|allowed| value.as_slice().eq_ignore_ascii_case(allowed))
+            .any(|allowed| value.eq_ignore_ascii_case(allowed))
     {
         return Ok(());
     }

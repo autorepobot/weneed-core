@@ -1783,10 +1783,10 @@ fn find_matching_ocsp_single_response(
             false
         } else if hash_oid == OID_SHA1 {
             cid_name_hash == expected_name_sha1.as_ref() && cid_key_hash == expected_key_sha1.as_ref()
-        } else if hash_oid == OID_SHA256 {
-            cid_name_hash == expected_name_sha256.as_ref() && cid_key_hash == expected_key_sha256.as_ref()
         } else {
-            false
+            hash_oid == OID_SHA256
+                && cid_name_hash == expected_name_sha256.as_ref()
+                && cid_key_hash == expected_key_sha256.as_ref()
         };
 
         let (st_tag, _st_body) = sr.read_tlv()?;

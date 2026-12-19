@@ -364,7 +364,7 @@ async fn cancellation_of_read_future_preserves_each_header_and_mask_prefix() {
         let mut ws = stream(io, WsRole::Server);
         let mut received = vec![0; payload.len()];
         {
-            let mut read = Box::pin(ws.read(&mut received));
+            let mut read = std::pin::pin!(ws.read(&mut received));
             assert_pending(read.as_mut()).await;
         }
         release_input(&state);
@@ -393,7 +393,7 @@ async fn payload_pending_and_local_read_timeout_resume_without_duplicate_bytes()
     );
     handle.set_read_deadline(None);
     {
-        let mut read = Box::pin(ws.read(&mut first));
+        let mut read = std::pin::pin!(ws.read(&mut first));
         assert_pending(read.as_mut()).await;
     }
     release_input(&state);
@@ -412,7 +412,7 @@ async fn partial_data_frame_is_atomic_against_pong_and_flush() {
     let data = vec![b'B'; 4096];
     assert_eq!(ws.write(&data).await.unwrap(), data.len());
     {
-        let mut flush = Box::pin(ws.flush());
+        let mut flush = std::pin::pin!(ws.flush());
         assert_pending(flush.as_mut()).await;
     }
     assert_eq!(state.lock().unwrap().output.len(), 8);
@@ -505,12 +505,12 @@ async fn pending_read_deadline_updates_shorten_extend_clear_and_wake() {
     let handle = ws.deadline_handle();
     let mut output = [0];
     {
-        let mut read = Box::pin(ws.read(&mut output));
+        let mut read = std::pin::pin!(ws.read(&mut output));
         assert_pending(read.as_mut()).await;
     }
     handle.set_read_deadline(Some(Instant::now() + Duration::from_secs(1)));
     {
-        let mut read = Box::pin(ws.read(&mut output));
+        let mut read = std::pin::pin!(ws.read(&mut output));
         assert_pending(read.as_mut()).await;
     }
     handle.set_read_deadline(Some(Instant::now()));
@@ -521,7 +521,7 @@ async fn pending_read_deadline_updates_shorten_extend_clear_and_wake() {
     let original = Instant::now() + PENDING_WINDOW;
     handle.set_read_deadline(Some(original));
     {
-        let mut read = Box::pin(ws.read(&mut output));
+        let mut read = std::pin::pin!(ws.read(&mut output));
         assert_pending(read.as_mut()).await;
     }
     handle.set_read_deadline(Some(Instant::now() + Duration::from_secs(5)));
@@ -529,7 +529,7 @@ async fn pending_read_deadline_updates_shorten_extend_clear_and_wake() {
     tokio::time::sleep_until(original.into()).await;
     assert!(Instant::now() >= original);
     {
-        let mut read = Box::pin(ws.read(&mut output));
+        let mut read = std::pin::pin!(ws.read(&mut output));
         assert_pending(read.as_mut()).await;
     }
     handle.set_read_deadline(None);
@@ -545,7 +545,7 @@ async fn partial_write_timeout_keeps_owned_frame_until_deadline_cleared() {
     let mut ws = stream(io, WsRole::Client);
     ws.write_all(b"payload").await.unwrap();
     {
-        let mut flush = Box::pin(ws.flush());
+        let mut flush = std::pin::pin!(ws.flush());
         assert_pending(flush.as_mut()).await;
     }
     let handle = ws.deadline_handle();
@@ -579,7 +579,7 @@ async fn parent_cancel_is_permanent_even_after_local_deadlines_clear() {
     .unwrap();
     let mut byte = [0];
     {
-        let mut read = Box::pin(ws.read(&mut byte));
+        let mut read = std::pin::pin!(ws.read(&mut byte));
         assert_pending(read.as_mut()).await;
     }
     token.cancel();
@@ -700,7 +700,7 @@ async fn shutdown_is_whole_close_and_preserves_data_received_before_ack() {
     assert!(!ws.supports_half_close());
     // The shutdown call stores business bytes while finding the peer Close.
     {
-        let mut shutdown = Box::pin(ws.shutdown());
+        let mut shutdown = std::pin::pin!(ws.shutdown());
         assert_pending(shutdown.as_mut()).await;
     }
     let mut tail = [0; 4];
@@ -1068,7 +1068,7 @@ async fn lazy_logical_read_timeout_resumes_partially_written_http_request() {
     );
     let mut bytes = [0; 7];
     {
-        let mut read = Box::pin(client.read(&mut bytes));
+        let mut read = std::pin::pin!(client.read(&mut bytes));
         assert_pending(read.as_mut()).await;
     }
     assert_eq!(state.lock().unwrap().output.len(), 5);
@@ -1082,7 +1082,7 @@ async fn lazy_logical_read_timeout_resumes_partially_written_http_request() {
     handle.set_read_deadline(None);
     allow_writes(&state, None);
     {
-        let mut read = Box::pin(client.read(&mut bytes));
+        let mut read = std::pin::pin!(client.read(&mut bytes));
         assert_pending(read.as_mut()).await;
     }
     release_upgrade_response(&state, b"resumed");
@@ -1109,7 +1109,7 @@ async fn lazy_logical_flush_timeout_preserves_accepted_early_data_and_http_respo
     );
     assert_eq!(client.write(b"early").await.unwrap(), 5);
     {
-        let mut flush = Box::pin(client.flush());
+        let mut flush = std::pin::pin!(client.flush());
         assert_pending(flush.as_mut()).await;
     }
     let response = upgrade_response(&state, b"");
@@ -1125,7 +1125,7 @@ async fn lazy_logical_flush_timeout_preserves_accepted_early_data_and_http_respo
     }
     release_input(&state);
     {
-        let mut flush = Box::pin(client.flush());
+        let mut flush = std::pin::pin!(client.flush());
         assert_pending(flush.as_mut()).await;
     }
     let handle = client.deadline_handle();
@@ -1164,7 +1164,7 @@ async fn expired_physical_read_budget_pauses_but_does_not_fail_an_accepted_write
     let handle = client.deadline_handle();
     handle.set_read_deadline(Some(Instant::now()));
     {
-        let mut flush = Box::pin(client.flush());
+        let mut flush = std::pin::pin!(client.flush());
         assert_pending(flush.as_mut()).await;
     }
     assert!(!state.lock().unwrap().dropped);
@@ -1195,7 +1195,7 @@ async fn clearing_lazy_local_timeout_cannot_revoke_parent_or_absolute_budget() {
         let mut client = WsClientIo::new(io, options(), deadline, token.clone());
         let mut byte = [0];
         {
-            let mut read = Box::pin(client.read(&mut byte));
+            let mut read = std::pin::pin!(client.read(&mut byte));
             assert_pending(read.as_mut()).await;
         }
         let handle = client.deadline_handle();
@@ -1650,20 +1650,20 @@ async fn maintenance_preserves_first_typed_error_and_independent_deadline_pause(
     let handle = shared.deadline_handle();
     handle.set_read_deadline(Some(Instant::now()));
     {
-        let mut waiting = Box::pin(&mut maintenance);
+        let mut waiting = std::pin::pin!(&mut maintenance);
         assert_pending(waiting.as_mut()).await;
     }
     assert_eq!(state.lock().unwrap().output, [] as [u8; 0]);
     handle.set_read_deadline(None);
     handle.set_write_deadline(Some(Instant::now()));
     {
-        let mut waiting = Box::pin(&mut maintenance);
+        let mut waiting = std::pin::pin!(&mut maintenance);
         assert_pending(waiting.as_mut()).await;
     }
     assert_eq!(state.lock().unwrap().output, [] as [u8; 0]);
     handle.set_write_deadline(None);
     {
-        let mut waiting = Box::pin(&mut maintenance);
+        let mut waiting = std::pin::pin!(&mut maintenance);
         assert_pending(waiting.as_mut()).await;
     }
     assert_eq!(
@@ -1680,7 +1680,7 @@ async fn maintenance_preserves_first_typed_error_and_independent_deadline_pause(
     }
     shared.write_all(b"owned").await.unwrap();
     {
-        let mut waiting = Box::pin(&mut maintenance);
+        let mut waiting = std::pin::pin!(&mut maintenance);
         assert_pending(waiting.as_mut()).await;
     }
     let mut byte = [0];
@@ -2039,7 +2039,7 @@ async fn carrier_shutdown_pending_uses_the_original_bounded_close_deadline() {
     // A 10ms end-to-end clock could expire before the carrier phase under
     // parallel TLS scheduling and only prove the earlier handshake timeout.
     {
-        let mut close = Box::pin(ws.shutdown());
+        let mut close = std::pin::pin!(ws.shutdown());
         assert_pending(close.as_mut()).await;
     }
     let original = ws.close_deadline.expect("Close starts one absolute budget");
@@ -2050,7 +2050,7 @@ async fn carrier_shutdown_pending_uses_the_original_bounded_close_deadline() {
         // Repeated polls of one future, then cancellation and a fresh future,
         // must keep the first deadline while the local carrier shutdown waits.
         {
-            let mut close = Box::pin(ws.shutdown());
+            let mut close = std::pin::pin!(ws.shutdown());
             assert_pending(close.as_mut()).await;
             assert_pending(close.as_mut()).await;
         }
@@ -2099,7 +2099,7 @@ async fn carrier_shutdown_resumes_after_wait_cancellation_without_replaying_clos
         ws.close_deadline.unwrap()
     };
     {
-        let mut close = Box::pin(ws.shutdown());
+        let mut close = std::pin::pin!(ws.shutdown());
         assert_pending(close.as_mut()).await;
     }
     assert_eq!(ws.close_deadline, Some(original));
@@ -2806,7 +2806,7 @@ async fn scoped_close_budget_does_not_request_close_or_refresh_at_shutdown() {
         vec![(2, b"owned before close intent".to_vec())]
     );
     {
-        let mut close = Box::pin(shared.shutdown());
+        let mut close = std::pin::pin!(shared.shutdown());
         assert_pending(close.as_mut()).await;
     }
     assert_eq!(shared.inner.lock().unwrap().close_deadline, Some(original));

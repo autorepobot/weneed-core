@@ -159,11 +159,9 @@ pub(crate) fn build_escape_platform(
     let excluded_ifnames = tun_excluded_ifnames(config.tuns(), dial.netns.as_deref());
     let suppressed = dial_suppresses_tun_auto_detect(dial);
     let inherit_tun_auto_detect = !suppressed && matching_tun.is_some();
-    let auto_detect_interface = dial.auto_detect_interface.unwrap_or(if inherit_tun_auto_detect {
-        tun_auto_detect
-    } else {
-        false
-    });
+    let auto_detect_interface = dial
+        .auto_detect_interface
+        .unwrap_or(inherit_tun_auto_detect && tun_auto_detect);
     let protect_path = dial
         .protect_path
         .as_deref()
