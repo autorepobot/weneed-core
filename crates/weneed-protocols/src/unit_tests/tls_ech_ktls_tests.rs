@@ -1852,6 +1852,14 @@ async fn assert_dynamic_vision_override_keeps_rustls() {
         tls.write_all(&buf).await.expect("write pong");
         tls.flush().await.expect("flush pong");
         tls.shutdown().await.expect("shutdown server TLS");
+        let mut eof = [0u8; 16];
+        assert_eq!(
+            tls.read(&mut eof)
+                .await
+                .expect("drain client close_notify to EOF"),
+            0,
+            "expected clean client TLS EOF"
+        );
     });
 
     let cli_meta = prepared_client_meta(&cli_plan).expect("prepare client TLS");
@@ -1869,6 +1877,15 @@ async fn assert_dynamic_vision_override_keeps_rustls() {
         let mut got = [0u8; 4];
         io.read_exact(&mut got).expect("read pong");
         assert_eq!(&got, b"ping");
+        io.conn.send_close_notify();
+        io.flush().expect("flush client close_notify");
+        let mut eof = [0u8; 16];
+        assert_eq!(
+            io.read(&mut eof)
+                .expect("drain server close_notify to EOF"),
+            0,
+            "expected clean server TLS EOF"
+        );
     })
     .await
     .expect("client task joined");

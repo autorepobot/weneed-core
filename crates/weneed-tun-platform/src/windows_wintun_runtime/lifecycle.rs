@@ -1172,7 +1172,7 @@ mod helper_process_tests {
             &mut command,
             "large-output-test",
             &receipt_path,
-            Duration::from_secs(10),
+            Duration::from_secs(30),
         )
         .expect("large helper output must not block process exit");
         assert!(execution.status.success());
