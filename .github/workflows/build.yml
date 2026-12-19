@@ -463,7 +463,7 @@ jobs:
           arch: x86_64
           release: '15.2'
           usesh: true
-          sync: scp
+          sync: rsync
           mem: 12288
           cpu: 3
           envs: RUST_VERSION CARGO_TERM_COLOR CARGO_BUILD_JOBS CARGO_INCREMENTAL CARGO_PROFILE_TEST_DEBUG TARGET CPU LAYOUT RELEASE MACHINE
