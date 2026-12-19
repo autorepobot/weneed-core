@@ -670,12 +670,12 @@ impl ParentPool {
             weneed_stream_transport::grpc_activity::H2ReadRole::Client,
         );
         let (io, settings) = FirstServerSettingsIo::new(io);
-        let (sender, mut driver) = h2::client::Builder::new()
-            .max_header_list_size(self.max_header_list_size)
-            .enable_push(false)
-            .handshake(io)
-            .await
-            .map_err(h2_failure)?;
+        let (sender, mut driver) =
+            crate::h2_receive_windows::configure_data_plane_client(&mut h2::client::Builder::new())
+                .max_header_list_size(self.max_header_list_size)
+                .handshake(io)
+                .await
+                .map_err(h2_failure)?;
         tokio::select! {
             settings = settings => settings.map_err(|_| failure(Kind::ProtocolVersion))?,
             _ = &mut driver => return Err(failure(Kind::Io(io::ErrorKind::UnexpectedEof))),

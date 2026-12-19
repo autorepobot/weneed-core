@@ -619,7 +619,14 @@ async fn native_h2_slow_download_releases_window_credit_and_delivers_every_byte(
         let mut peer = opened.recv().await.unwrap();
         let (_request, mut reply) = peer.requests.recv().await.unwrap();
         let mut body = reply.send_response(http::Response::new(()), false).unwrap();
-        let expected: Vec<_> = (0u8..=250).cycle().take(512 * 1024 + 17).collect();
+        let initial_stream_window = usize::try_from(
+            crate::h2_receive_windows::DATA_PLANE_CLIENT_INITIAL_STREAM_WINDOW_BYTES,
+        )
+        .expect("client initial stream window fits usize");
+        let expected: Vec<_> = (0u8..=250)
+            .cycle()
+            .take(initial_stream_window + 256 * 1024 + 17)
+            .collect();
         let payload = Bytes::copy_from_slice(&expected);
         let (pending, observed) = tokio::sync::oneshot::channel();
         let send = tokio::spawn(async move {
@@ -631,28 +638,32 @@ async fn native_h2_slow_download_releases_window_credit_and_delivers_every_byte(
                 let granted = poll_fn(|cx| {
                     let granted = body.poll_capacity(cx);
                     if granted.is_pending()
-                        && sent >= 65_535
+                        && sent >= initial_stream_window
                         && let Some(signal) = pending.take()
                     {
-                        signal.send(sent).unwrap();
+                        signal
+                            .send(sent)
+                            .expect("slow download observer should await blocked offset");
                     }
                     granted
                 })
                 .await
-                .unwrap()
-                .unwrap();
+                .expect("HTTP/2 stream capacity poll should succeed")
+                .expect("HTTP/2 stream capacity should not fail");
                 let end = sent + wanted.min(granted);
                 if end == sent {
                     continue;
                 }
                 body.send_data(payload.slice(sent..end), end == payload.len())
-                    .unwrap();
+                    .expect("HTTP/2 server DATA frame send should succeed");
                 sent = end;
             }
             sent
         });
-        let blocked = observed.await.unwrap();
-        assert!(blocked >= 65_535 && blocked < expected.len());
+        let blocked = observed
+            .await
+            .expect("HTTP/2 response sender should block once initial stream window is filled");
+        assert!(blocked >= initial_stream_window && blocked < expected.len());
         assert!(!send.is_finished());
         let mut received = Vec::new();
         let mut small = [0; 919];

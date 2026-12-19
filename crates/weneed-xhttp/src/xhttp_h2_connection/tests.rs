@@ -18,6 +18,8 @@ use weneed_config_adapter::{XhttpPlan, parse_native_config_json};
 
 use super::*;
 
+mod receive_window;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_CONNECTION_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const EMPTY_SETTINGS_FRAME: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
@@ -642,7 +644,10 @@ async fn advertised_h2_limits_match_defaults_and_honor_server_header_bytes() {
     assert_eq!(defaults.get(&5), Some(&(1 << 20)));
     assert_eq!(defaults.get(&6), Some(&16_384));
     assert_eq!(defaults.get(&8), Some(&1));
-    assert_eq!(default_window_increment, (1 << 20) - 65_535);
+    assert_eq!(
+        default_window_increment,
+        DEFAULT_H2_CONNECTION_RECEIVE_WINDOW_SIZE - 65_535
+    );
 
     let configured = native_inbound_xhttp(
         r#"{

@@ -75,7 +75,7 @@ where
         64
     };
     let handshake = async {
-        h2::server::Builder::new()
+        crate::h2_receive_windows::configure_data_plane_server(&mut h2::server::Builder::new())
             .max_concurrent_streams(max_streams)
             .max_header_list_size(16 * 1024)
             .handshake::<_, Bytes>(carrier)
@@ -292,7 +292,7 @@ where
         options.max_streams_per_parent
     };
     let mut builder = h2::server::Builder::new();
-    builder
+    crate::h2_receive_windows::configure_data_plane_server(&mut builder)
         .max_concurrent_streams(max_streams.max(1))
         .max_header_list_size(16 * 1024)
         .max_send_buffer_size(64 * 1024);

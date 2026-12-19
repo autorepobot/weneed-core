@@ -304,6 +304,12 @@ mod socks_relay_error_observation;
 pub mod socks_session;
 
 // Upper Transports: WebSocket, gRPC, Legacy HTTP, HTTPUpgrade, mKCP, XHTTP application/server/outbounds
+#[cfg(any(
+    feature = "transport-xhttp",
+    feature = "transport-legacy-http",
+    feature = "transport-grpc"
+))]
+pub(crate) mod h2_receive_windows;
 #[cfg(feature = "transport-grpc")]
 pub mod grpc_client;
 pub mod grpc_policy;
@@ -629,6 +635,17 @@ mod raw_server_async_tls_tests;
 #[cfg(all(test, feature = "experimental-vless-raw-async"))]
 #[path = "unit_tests/tls_ech_ktls_tests.rs"]
 mod tls_ech_ktls_tests;
+
+#[cfg(all(
+    test,
+    any(
+        feature = "transport-xhttp",
+        feature = "transport-legacy-http",
+        feature = "transport-grpc"
+    )
+))]
+#[path = "unit_tests/h2_receive_window_wire_tests.rs"]
+mod h2_receive_window_wire_tests;
 
 #[cfg(test)]
 mod seam_tests;

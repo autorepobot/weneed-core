@@ -43,8 +43,7 @@ pub(super) async fn run_shadowsocks_legacy_http_h2<IO>(
         return;
     };
     let mut builder = h2::server::Builder::new();
-    builder.initial_window_size(256 * 1024);
-    builder.initial_connection_window_size(512 * 1024);
+    crate::h2_receive_windows::configure_data_plane_server(&mut builder);
     let Ok(mut connection) = builder.handshake::<_, Bytes>(io).await else {
         return;
     };
@@ -164,8 +163,7 @@ pub(super) async fn run_shadowsocks_grpc_h2<IO>(
     };
     let mut builder = h2::server::Builder::new();
     builder.max_concurrent_streams(max_streams.max(1));
-    builder.initial_window_size(256 * 1024);
-    builder.initial_connection_window_size(512 * 1024);
+    crate::h2_receive_windows::configure_data_plane_server(&mut builder);
     let Ok(mut connection) = builder.handshake::<_, Bytes>(act_io).await else {
         return;
     };

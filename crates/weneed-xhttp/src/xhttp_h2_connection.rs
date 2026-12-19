@@ -40,7 +40,28 @@ const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_H2_HEADER_TABLE_SIZE: u32 = 4_096;
 const DEFAULT_H2_MAX_READ_FRAME_SIZE: u32 = 1 << 20;
-const DEFAULT_H2_RECEIVE_WINDOW_SIZE: u32 = 1 << 20;
+/// Per-stream receive window advertised through `SETTINGS_INITIAL_WINDOW_SIZE`.
+pub const DEFAULT_H2_STREAM_RECEIVE_WINDOW_SIZE: u32 = 1 << 20;
+/// Connection-level receive window raised through the handshake `WINDOW_UPDATE`.
+///
+/// It must stay strictly larger than the per-stream window so that one stream
+/// whose body is not yet consumed cannot exhaust the shared connection credit
+/// and starve sibling streams. It is also the hard per-connection bound on
+/// received-but-unreleased request body bytes, independent of the number of
+/// concurrent streams.
+pub const DEFAULT_H2_CONNECTION_RECEIVE_WINDOW_SIZE: u32 = 4 << 20;
+const _: () = assert!(
+    DEFAULT_H2_CONNECTION_RECEIVE_WINDOW_SIZE > DEFAULT_H2_STREAM_RECEIVE_WINDOW_SIZE
+);
+
+/// Applies the default XHTTP HTTP/2 server stream and connection receive windows.
+pub fn configure_default_server_receive_windows(
+    builder: &mut h2::server::Builder,
+) -> &mut h2::server::Builder {
+    builder
+        .initial_window_size(DEFAULT_H2_STREAM_RECEIVE_WINDOW_SIZE)
+        .initial_connection_window_size(DEFAULT_H2_CONNECTION_RECEIVE_WINDOW_SIZE)
+}
 const DEFAULT_SERVER_MAX_HEADER_BYTES: u32 = 8_192;
 const H2_HEADER_FIELD_OVERHEAD: u32 = 32;
 const TYPICAL_H2_HEADER_COUNT: u32 = 10;
@@ -1290,8 +1311,7 @@ async fn handshake_h2(
     let mut builder = h2::server::Builder::new();
     builder.header_table_size(DEFAULT_H2_HEADER_TABLE_SIZE);
     builder.max_concurrent_streams(policy.max_concurrent_streams());
-    builder.initial_window_size(DEFAULT_H2_RECEIVE_WINDOW_SIZE);
-    builder.initial_connection_window_size(DEFAULT_H2_RECEIVE_WINDOW_SIZE);
+    configure_default_server_receive_windows(&mut builder);
     builder.max_frame_size(DEFAULT_H2_MAX_READ_FRAME_SIZE);
     builder.max_header_list_size(max_header_list_size);
     builder.enable_connect_protocol();

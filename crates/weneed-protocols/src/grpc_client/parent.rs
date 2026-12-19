@@ -106,7 +106,12 @@ pub(super) fn spawn(
             let mut builder = h2::client::Builder::new();
             builder
                 .initial_window_size(options.window)
-                .initial_connection_window_size(options.window.max(1024 * 1024))
+                .initial_connection_window_size(
+                    crate::h2_receive_windows::client_connection_window_for_stream_window(
+                        options.window,
+                    ),
+                )
+                .enable_push(false)
                 .max_send_buffer_size(32 * 1024)
                 .max_concurrent_streams(0);
             let (sender, mut connection) = builder.handshake(io).await.map_err(io::Error::other)?;

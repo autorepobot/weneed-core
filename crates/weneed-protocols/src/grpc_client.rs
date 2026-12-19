@@ -56,8 +56,10 @@ impl GrpcClientOptions {
     pub fn from_plan(plan: &GrpcPlan, host: &str, secure: bool) -> Self {
         let keepalive =
             (plan.idle_timeout() > 0).then(|| Duration::from_secs(u64::from(plan.idle_timeout())));
+        // Native JSON `initialWindowBytes = 0` selects the data-plane client default window;
+        // explicit positive values (validated up to `2^31 - 1`) are preserved unchanged.
         let window = match plan.initial_windows_size() {
-            0 => 65_535,
+            0 => crate::h2_receive_windows::DATA_PLANE_CLIENT_INITIAL_STREAM_WINDOW_BYTES,
             size => size,
         };
         Self {

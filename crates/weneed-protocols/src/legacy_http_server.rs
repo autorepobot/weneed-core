@@ -526,7 +526,7 @@ where
     let streams = u32::try_from(server.limits.max_active_connections())
         .unwrap_or(u32::MAX)
         .min(64);
-    h2::server::Builder::new()
+    crate::h2_receive_windows::configure_data_plane_server(&mut h2::server::Builder::new())
         .max_concurrent_streams(streams)
         .max_header_list_size(16 * 1024)
         .handshake(io)

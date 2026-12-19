@@ -18,6 +18,7 @@ use weneed_config_adapter::{
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{AddressSelector, Destination};
 
+use crate::h2_client_receive_windows::apply_client_receive_windows;
 use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_raw_async_session::RawUploadReady;
 use crate::tcp_dispatcher::check_dispatch_lifetime;
@@ -38,6 +39,8 @@ use super::{
     ProxyStreamWriter, ProxyTargetDial, ProxyUploadReady, format_target_authority, h2_to_io_error,
     prepare_legacy_source,
 };
+
+const H2_PROXY_MAX_HEADER_LIST_BYTES: u32 = 16 * 1024;
 
 struct ReadyH2Client {
     sender: h2::client::SendRequest<Bytes>,
@@ -365,7 +368,8 @@ impl HttpOutboundEndpoint {
             .with_establishment_admission(admission);
 
         let mut builder = h2::client::Builder::new();
-        builder.max_header_list_size(16 * 1024);
+        apply_client_receive_windows(&mut builder)
+            .max_header_list_size(H2_PROXY_MAX_HEADER_LIST_BYTES);
         let handshake = builder.handshake(owned);
         let (mut sender, conn) = tokio::select! {
             biased;
@@ -767,5 +771,171 @@ mod http_outbound_alpn_tests {
                 tls_h2
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod http_outbound_wire_window_tests {
+    use tokio::sync::oneshot;
+    use weneed_routing_core::{FirstAddress, Host, Network};
+
+    use super::*;
+    use crate::h2_client_receive_windows::test_support::{
+        H2_FRAME_SETTINGS, H2_SETTING_ENABLE_PUSH, H2_SETTING_INITIAL_WINDOW_SIZE,
+        H2_SETTING_MAX_CONCURRENT_STREAMS, H2_SETTING_MAX_HEADER_LIST_SIZE,
+        RFC9113_DEFAULT_WINDOW_BYTES, WIRE_TEST_TIMEOUT, build_in_memory_h2_tls_fixture,
+        serve_raw_h2_first_flight_inspector,
+    };
+    use crate::native_socks_transport::NativeSocksRead;
+
+    #[tokio::test]
+    async fn http_outbound_h2_connect_first_flight_advertises_receive_windows_and_disables_push() {
+        let server_name = "h2connect.window.test";
+        let (ca_pem, server_tls) = build_in_memory_h2_tls_fixture(
+            "HTTP2-Proxy-Window-Test-CA",
+            server_name,
+            vec![b"h2".to_vec()],
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let port = listener
+            .local_addr()
+            .expect("query listener address")
+            .port();
+        let (client_done_tx, client_done_rx) = oneshot::channel();
+        let server_task = tokio::spawn(serve_raw_h2_first_flight_inspector(
+            listener,
+            server_tls,
+            b"tunnel-ready",
+            client_done_rx,
+        ));
+
+        let config_json = serde_json::json!({
+            "general": { "schema": { "major": 1, "minor": 0 } },
+            "inbound": [{
+                "tag": "socks-in",
+                "protocol": "socks",
+                "listen": { "address": "127.0.0.1", "port": 1080 },
+                "settings": { "udpRelay": false }
+            }],
+            "outbound": [{
+                "tag": "h2-proxy-out",
+                "protocol": "http",
+                "server": { "address": "127.0.0.1", "port": port },
+                "settings": { "httpVersion": "h2" },
+                "security": {
+                    "type": "tls",
+                    "settings": {
+                        "serverName": server_name,
+                        "alpn": ["h2"],
+                        "trust": { "caCerts": [ca_pem] },
+                        "trustAutoReload": false
+                    }
+                }
+            }],
+            "route": { "final": "h2-proxy-out" }
+        });
+        let plan = weneed_config_adapter::parse_native_config_json(
+            &serde_json::to_string(&config_json).expect("serialize HTTP/2 outbound config"),
+        )
+        .expect("parse HTTP/2 outbound config");
+
+        let platform = PlatformNetwork::new(
+            Arc::new(crate::AllowAllSocketPolicy),
+            crate::PlatformNetworkCoverage::all(),
+        );
+        let endpoint = HttpOutboundEndpoint::prepare(
+            &plan.outbounds()[0],
+            platform,
+            None,
+            Arc::new(RawCounters::default()),
+            None,
+            Arc::new(FirstAddress),
+        )
+        .expect("prepare HTTP/2 outbound endpoint");
+
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + WIRE_TEST_TIMEOUT;
+        let target = Destination::new(
+            Network::Tcp,
+            Host::Ip("198.51.100.42".parse().expect("parse destination IPv4")),
+            443,
+        );
+
+        let mut tunnel = tokio::time::timeout(
+            WIRE_TEST_TIMEOUT,
+            endpoint.begin_h2_pooled(
+                &target,
+                deadline,
+                &cancel,
+                Arc::new(RawSessionFacts::new()),
+                None,
+            ),
+        )
+        .await
+        .expect("HTTP/2 CONNECT handshake must finish within timeout")
+        .expect("HTTP/2 CONNECT handshake must succeed");
+
+        let mut received = [0_u8; 12];
+        let read_len = tokio::time::timeout(
+            WIRE_TEST_TIMEOUT,
+            NativeSocksRead::read(&mut tunnel.reader, &mut received),
+        )
+        .await
+        .expect("tunnel read within timeout")
+        .expect("read tunnel greeting from raw HTTP/2 peer");
+        assert_eq!(&received[..read_len], b"tunnel-ready");
+        drop(tunnel);
+        endpoint.shutdown_pool().await;
+        client_done_tx
+            .send(())
+            .expect("signal raw HTTP/2 peer after client completion");
+
+        let capture = tokio::time::timeout(WIRE_TEST_TIMEOUT, server_task)
+            .await
+            .expect("raw HTTP/2 peer must finish within timeout")
+            .expect("join raw HTTP/2 peer task");
+
+        assert_eq!(
+            capture.first_frame_kind, H2_FRAME_SETTINGS,
+            "client connection preface must immediately start with SETTINGS"
+        );
+        assert_eq!(capture.request_stream_id, 1);
+        assert_eq!(
+            capture
+                .settings
+                .get(&H2_SETTING_INITIAL_WINDOW_SIZE)
+                .copied(),
+            Some(2_097_152),
+            "HTTP/2 CONNECT outbound must advertise 2 MiB SETTINGS_INITIAL_WINDOW_SIZE"
+        );
+        assert_eq!(
+            capture.settings.get(&H2_SETTING_ENABLE_PUSH).copied(),
+            Some(0),
+            "HTTP/2 CONNECT outbound must advertise SETTINGS_ENABLE_PUSH = 0"
+        );
+        assert_eq!(
+            capture
+                .settings
+                .get(&H2_SETTING_MAX_CONCURRENT_STREAMS)
+                .copied(),
+            Some(0),
+            "HTTP/2 CONNECT outbound must advertise SETTINGS_MAX_CONCURRENT_STREAMS = 0"
+        );
+        assert_eq!(
+            capture
+                .settings
+                .get(&H2_SETTING_MAX_HEADER_LIST_SIZE)
+                .copied(),
+            Some(H2_PROXY_MAX_HEADER_LIST_BYTES),
+            "HTTP/2 CONNECT outbound must preserve 16 KiB SETTINGS_MAX_HEADER_LIST_SIZE"
+        );
+        assert_eq!(
+            capture.connection_window_increment,
+            4_194_304 - RFC9113_DEFAULT_WINDOW_BYTES,
+            "HTTP/2 CONNECT outbound must send Stream 0 WINDOW_UPDATE increment 4_128_769 (4 MiB - 65,535)"
+        );
+        assert_eq!(capture.connection_window_increment, 4_128_769);
     }
 }

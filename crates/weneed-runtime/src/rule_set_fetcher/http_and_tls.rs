@@ -12,6 +12,7 @@ use weneed_config_adapter::{NativeRemoteGroupPlan, NativeRemoteTlsPlan, TlsVersi
 use weneed_reality_server_flight::CancellationToken;
 
 use crate::config_driven_dns::ConfiguredDnsResolver;
+use crate::h2_client_receive_windows::apply_client_receive_windows;
 use crate::reality_async::RustlsAsyncStream;
 use crate::PlatformNetwork;
 
@@ -153,11 +154,13 @@ pub(super) async fn execute_h2_exchange(
     stream: RustlsAsyncStream<ClientConnection, ConnectedStream>,
     ctx: &HttpExchangeCtx<'_>,
 ) -> Result<Http1Response, FetchError> {
+    let mut h2_builder = h2::client::Builder::new();
+    apply_client_receive_windows(&mut h2_builder);
     let (sender, conn) = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return Err(FetchError::Cancelled),
         () = tokio::time::sleep_until(ctx.deadline.into()) => return Err(FetchError::TimedOut),
-        res = h2::client::Builder::new().handshake::<_, bytes::Bytes>(stream) => {
+        res = h2_builder.handshake::<_, bytes::Bytes>(stream) => {
             res.map_err(|e| FetchError::dial_message(format!("HTTP/2 handshake failed: {e}")))?
         }
     };
@@ -947,4 +950,146 @@ fn build_tls_client_config(
             apply_http1_browser_profile: !offers_h2,
         },
     )
+}
+
+#[cfg(test)]
+mod rule_set_h2_wire_window_tests {
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::h2_client_receive_windows::test_support::{
+        H2_FRAME_SETTINGS, H2_SETTING_ENABLE_PUSH, H2_SETTING_INITIAL_WINDOW_SIZE,
+        H2_SETTING_MAX_CONCURRENT_STREAMS, RFC9113_DEFAULT_WINDOW_BYTES, WIRE_TEST_TIMEOUT,
+        build_in_memory_h2_tls_fixture, serve_raw_h2_first_flight_inspector,
+    };
+    use crate::rule_set_fetcher::{FetchOutcome, fetch_group};
+
+    const RULE_SET_BODY: &[u8] = b"198.51.100.0/24\n";
+
+    #[tokio::test]
+    async fn rule_set_fetcher_h2_first_flight_advertises_receive_windows_and_disables_push() {
+        let (ca_pem, server_tls) = build_in_memory_h2_tls_fixture(
+            "RuleSet-H2-Window-Test-CA",
+            "127.0.0.1",
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let port = listener
+            .local_addr()
+            .expect("query listener address")
+            .port();
+        let (client_done_tx, client_done_rx) = oneshot::channel();
+        let server_task = tokio::spawn(serve_raw_h2_first_flight_inspector(
+            listener,
+            server_tls,
+            RULE_SET_BODY,
+            client_done_rx,
+        ));
+
+        let url = format!("https://127.0.0.1:{port}/rules.txt");
+        let config_json = serde_json::json!({
+            "general": { "schema": { "major": 1, "minor": 0 } },
+            "ruleSets": [{
+                "tag": "remote-ip-rules",
+                "type": "remote",
+                "settings": {
+                    "url": url,
+                    "format": "textIp",
+                    "maxSizeBytes": 65_536,
+                    "tls": {
+                        "alpn": ["h2", "http/1.1"],
+                        "trust": { "caCerts": [ca_pem] }
+                    }
+                }
+            }],
+            "inbound": [{
+                "tag": "socks-in",
+                "protocol": "socks",
+                "listen": { "address": "127.0.0.1", "port": 1080 },
+                "settings": { "udpRelay": false }
+            }],
+            "outbound": [{ "tag": "direct", "protocol": "direct" }],
+            "route": {
+                "final": "direct",
+                "rules": [{
+                    "when": { "ruleSet": ["remote-ip-rules"] },
+                    "action": { "type": "route", "outbound": "direct" }
+                }]
+            }
+        });
+        let plan = weneed_config_adapter::parse_native_config_json(
+            &serde_json::to_string(&config_json).expect("serialize rule-set config"),
+        )
+        .expect("parse rule-set config");
+        let group = plan
+            .rule_sets()
+            .expect("rule-set plan present")
+            .remote_groups
+            .first()
+            .expect("remote rule-set group present")
+            .clone();
+
+        let platform = PlatformNetwork::new(
+            Arc::new(crate::AllowAllSocketPolicy),
+            crate::PlatformNetworkCoverage::all(),
+        );
+        let cancel = CancellationToken::new();
+
+        let outcome = tokio::time::timeout(
+            WIRE_TEST_TIMEOUT,
+            fetch_group(&group, None, None, &platform, None, &cancel),
+        )
+        .await
+        .expect("HTTP/2 rule-set fetch must finish within timeout")
+        .expect("HTTP/2 rule-set fetch must succeed");
+
+        let FetchOutcome::Fetched { payload, .. } = outcome else {
+            panic!("expected FetchOutcome::Fetched from remote HTTP/2 rule-set exchange");
+        };
+        assert_eq!(payload, RULE_SET_BODY);
+
+        client_done_tx
+            .send(())
+            .expect("signal raw HTTP/2 peer after fetch completion");
+
+        let capture = tokio::time::timeout(WIRE_TEST_TIMEOUT, server_task)
+            .await
+            .expect("raw HTTP/2 peer must finish within timeout")
+            .expect("join raw HTTP/2 peer task");
+
+        assert_eq!(
+            capture.first_frame_kind, H2_FRAME_SETTINGS,
+            "client connection preface must immediately start with SETTINGS"
+        );
+        assert_eq!(capture.request_stream_id, 1);
+        assert_eq!(
+            capture
+                .settings
+                .get(&H2_SETTING_INITIAL_WINDOW_SIZE)
+                .copied(),
+            Some(2_097_152),
+            "Rule-set HTTP/2 fetcher must advertise 2 MiB SETTINGS_INITIAL_WINDOW_SIZE"
+        );
+        assert_eq!(
+            capture.settings.get(&H2_SETTING_ENABLE_PUSH).copied(),
+            Some(0),
+            "Rule-set HTTP/2 fetcher must advertise SETTINGS_ENABLE_PUSH = 0"
+        );
+        assert_eq!(
+            capture
+                .settings
+                .get(&H2_SETTING_MAX_CONCURRENT_STREAMS)
+                .copied(),
+            Some(0),
+            "Rule-set HTTP/2 fetcher must advertise SETTINGS_MAX_CONCURRENT_STREAMS = 0"
+        );
+        assert_eq!(
+            capture.connection_window_increment,
+            4_194_304 - RFC9113_DEFAULT_WINDOW_BYTES,
+            "Rule-set HTTP/2 fetcher must send Stream 0 WINDOW_UPDATE increment 4_128_769 (4 MiB - 65,535)"
+        );
+        assert_eq!(capture.connection_window_increment, 4_128_769);
+    }
 }

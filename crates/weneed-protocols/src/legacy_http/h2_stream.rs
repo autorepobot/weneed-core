@@ -214,11 +214,12 @@ impl ClientIo {
     ) -> io::Result<Self> {
         let lease = io.network_lease().cloned();
         let (io, activity) = H2ActivityIo::new(io, H2ReadRole::Client);
-        let (mut sender, mut driver) = h2::client::Builder::new()
-            .max_header_list_size(16 * 1024)
-            .handshake(io)
-            .await
-            .map_err(|error| map_h2_error_with_lease(lease.as_ref(), error))?;
+        let (mut sender, mut driver) =
+            crate::h2_receive_windows::configure_data_plane_client(&mut h2::client::Builder::new())
+                .max_header_list_size(16 * 1024)
+                .handshake(io)
+                .await
+                .map_err(|error| map_h2_error_with_lease(lease.as_ref(), error))?;
         let keepalive = if plan.idle_timeout_secs() > 0 {
             let ping = driver
                 .ping_pong()

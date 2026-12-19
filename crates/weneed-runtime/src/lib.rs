@@ -112,6 +112,7 @@ pub(crate) mod config_driven_dns {
     };
 }
 mod file_change;
+mod h2_client_receive_windows;
 mod rule_set_fetcher;
 mod rule_set_manager;
 #[cfg(test)]
