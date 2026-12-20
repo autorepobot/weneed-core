@@ -8121,5 +8121,127 @@ fn remote_ruleset_fetch_identity_tracks_general_trust_and_ca_dir_contents() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn anytls_server_padding_scheme_warns_only_above_single_tls_record_when_pushed() {
+    fn build_valid_padding_scheme(target_bytes: usize) -> Vec<String> {
+        let mut rule_entry = String::from("1=1-1");
+        let base_overhead = "stop=2".len() + 1 + "0=30-30".len() + 1;
+        let target_entry = target_bytes
+            .checked_sub(base_overhead)
+            .expect("target_bytes must exceed prefix");
+        while target_entry.saturating_sub(rule_entry.len()) >= 4 {
+            rule_entry.push_str(",1-1");
+        }
+        match target_entry - rule_entry.len() {
+            0 => {}
+            1 => rule_entry.replace_range(0..5, "1=1-10"),
+            2 => rule_entry.push_str(",c"),
+            3 => rule_entry.replace_range(0..5, "1=10-100"),
+            rem => panic!("unexpected remainder {rem}"),
+        }
+        let lines = vec!["stop=2".to_owned(), "0=30-30".to_owned(), rule_entry];
+        assert_eq!(lines.join("\n").len(), target_bytes);
+        lines
+    }
+
+    let make_cfg = |push: bool, in_scheme: Vec<String>, out_scheme: Option<Vec<String>>| {
+        let mut out_settings = json!({"password": "pw"});
+        if let Some(scheme) = out_scheme {
+            out_settings["paddingScheme"] = json!(scheme);
+        }
+        json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": "in-anytls",
+                "protocol": "anytls",
+                "listen": {"address": "127.0.0.1", "port": 18445},
+                "settings": {
+                    "users": [{"password": "pw"}],
+                    "pushPaddingScheme": push,
+                    "paddingScheme": in_scheme
+                }
+            }],
+            "outbound": [{
+                "tag": "out-anytls",
+                "protocol": "anytls",
+                "server": {"address": "127.0.0.1", "port": 443},
+                "security": {"type": "none"},
+                "settings": out_settings
+            }],
+            "route": {"final": "out-anytls"}
+        })
+    };
+
+    // 1. Exact single-record limit (16,377 B) on pushed server scheme emits no fragmentation warning.
+    let exact_plan = parse_native_config_json(
+        &make_cfg(true, build_valid_padding_scheme(16_377), None).to_string(),
+    )
+    .expect("16,377 B paddingScheme must parse");
+    assert!(
+        !exact_plan
+            .warnings()
+            .iter()
+            .any(|w| w.message.contains("UpdatePaddingScheme")),
+        "exact 16,377 B paddingScheme must not warn: {:?}",
+        exact_plan.warnings()
+    );
+
+    // 2. 16,378 B (> 16,377 B) on pushed server scheme still parses Ok and warns clearly.
+    let over_plan = parse_native_config_json(
+        &make_cfg(true, build_valid_padding_scheme(16_378), None).to_string(),
+    )
+    .expect("16,378 B paddingScheme must remain valid");
+    assert!(
+        over_plan.warnings().iter().any(|w| {
+            w.path.ends_with("paddingScheme")
+                && w.message.contains("16378 bytes")
+                && w.message.contains("16377 bytes")
+                && w.message.contains("If sent over TLS to a client with a different scheme digest")
+                && w.message.contains("UpdatePaddingScheme will span multiple")
+        }),
+        "16,378 B pushed server paddingScheme must emit fragmentation warning: {:?}",
+        over_plan.warnings()
+    );
+
+    // 3. pushPaddingScheme: false with 16,378 B emits only the ignored warning (no duplicate wire warning).
+    let no_push_plan = parse_native_config_json(
+        &make_cfg(false, build_valid_padding_scheme(16_378), None).to_string(),
+    )
+    .expect("non-pushed 16,378 B paddingScheme must parse");
+    assert!(
+        no_push_plan
+            .warnings()
+            .iter()
+            .any(|w| w.message.contains("pushPaddingScheme is false"))
+    );
+    assert!(
+        !no_push_plan
+            .warnings()
+            .iter()
+            .any(|w| w.message.contains("UpdatePaddingScheme")),
+        "non-pushed server paddingScheme must not emit wire fragmentation warning: {:?}",
+        no_push_plan.warnings()
+    );
+
+    // 4. Outbound client paddingScheme > 16,377 B is local-only (not sent on wire) and does not warn.
+    let out_over_plan = parse_native_config_json(
+        &make_cfg(
+            true,
+            build_valid_padding_scheme(128),
+            Some(build_valid_padding_scheme(16_378)),
+        )
+        .to_string(),
+    )
+    .expect("outbound 16,378 B paddingScheme must parse");
+    assert!(
+        !out_over_plan
+            .warnings()
+            .iter()
+            .any(|w| w.message.contains("UpdatePaddingScheme")),
+        "outbound local paddingScheme must not emit server wire warning: {:?}",
+        out_over_plan.warnings()
+    );
+}
+
 #[path = "tests/quic_window_tests.rs"]
 mod quic_window_tests;

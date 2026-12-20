@@ -32,6 +32,9 @@ use crate::{AddressPlan, ConfigError, ConfigWarning, StreamPlan, StreamSecurityP
 const MAX_PADDING_STOP: u32 = 256;
 const MAX_PADDING_RANGE_VALUE: u32 = 1_048_576;
 const MAX_PADDING_RAW_BYTES: usize = u16::MAX as usize;
+/// Largest `paddingScheme` payload that fits alongside the 7-byte `AnyTLS` frame header
+/// inside one standard 16 KiB TLS plaintext record (`16_384 - 7 = 16_377`).
+const MAX_SINGLE_TLS_RECORD_PADDING_RAW_BYTES: usize = 16_384 - 7;
 const MAX_CLIENT_METADATA_BYTES: usize = 255;
 
 /// Default 8-packet `AnyTLS` padding scheme (`stop=8`, packets `0..=7`), byte-identical to
@@ -566,6 +569,14 @@ fn validate_padding_line(line: &str, seen_keys: &mut HashSet<String>) -> Result<
     Ok(false)
 }
 
+fn joined_padding_scheme_len(lines: &[Box<str>]) -> usize {
+    lines
+        .iter()
+        .map(|line| line.len())
+        .sum::<usize>()
+        .saturating_add(lines.len().saturating_sub(1))
+}
+
 fn parse_padding_scheme_array(
     value: Value,
     path: &str,
@@ -901,7 +912,18 @@ pub(super) fn parse_inbound(
         None => default_padding_scheme_lines(),
         Some(val) => {
             let parsed = parse_padding_scheme_array(val, &pad_path)?;
-            if !push_padding_scheme {
+            if push_padding_scheme {
+                let raw_bytes = joined_padding_scheme_len(&parsed);
+                if raw_bytes > MAX_SINGLE_TLS_RECORD_PADDING_RAW_BYTES {
+                    warnings.push(ConfigWarning {
+                        path: pad_path,
+                        message: format!(
+                            "The joined paddingScheme is {raw_bytes} bytes, exceeding {MAX_SINGLE_TLS_RECORD_PADDING_RAW_BYTES} bytes. If sent over TLS to a client with a different scheme digest, UpdatePaddingScheme will span multiple standard 16 KiB TLS records."
+                        )
+                        .into(),
+                    });
+                }
+            } else {
                 warnings.push(ConfigWarning {
                     path: pad_path,
                     message: "paddingScheme is ignored because pushPaddingScheme is false".into(),
