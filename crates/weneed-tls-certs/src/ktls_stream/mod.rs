@@ -308,8 +308,11 @@ impl ActiveKtlsState {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let max_plaintext = self.meta.effective_max_plaintext;
         match &mut self.tx {
-            TxBackend::Userspace(writer) => writer.poll_write_plaintext(io, cx, buf),
+            TxBackend::Userspace(writer) => {
+                writer.poll_write_plaintext(io, cx, buf, max_plaintext)
+            }
             #[cfg(target_os = "linux")]
             TxBackend::Kernel { .. } => Pin::new(io).poll_write(cx, buf),
         }
@@ -774,6 +777,71 @@ struct KtlsPrecheckState {
     ready: bool,
     version: Option<ProtocolVersion>,
     suite: Option<SupportedCipherSuite>,
+    effective_max_plaintext: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinuxKtlsDirections {
+    can_tx: bool,
+    can_rx: bool,
+}
+
+/// Decides which kTLS directions are safe to offload on Linux before attaching
+/// `TCP_ULP` or consuming the `rustls` connection via secret extraction.
+///
+/// Linux kernel TX offload does not honor reduced negotiated RFC 8449 record
+/// limits unless `TLS_TX_MAX_PAYLOAD_LEN` is programmed after an irreversible
+/// `TLS_TX` install. When `effective_max_plaintext < MAX_TLS_PLAINTEXT_LEN`,
+/// kernel TX is declined up front: TX-only plans remain in `rustls` untouched,
+/// while RX-capable plans offload RX only and keep TX on the userspace writer
+/// that strictly enforces `effective_max_plaintext`.
+#[cfg(any(target_os = "linux", test))]
+fn select_linux_ktls_directions(
+    ktls: KtlsPlan,
+    proto: TlsProtoVersion,
+    aead: TlsAeadKind,
+    kernel: (u32, u32),
+    effective_max_plaintext: usize,
+) -> Option<LinuxKtlsDirections> {
+    let min_tx = match (proto, aead) {
+        (_, TlsAeadKind::Chacha20Poly1305) => (5, 11),
+        (TlsProtoVersion::Tls13, _) => (4, 17),
+        (TlsProtoVersion::Tls12, _) => (4, 13),
+    };
+    let mut can_tx = ktls.tx && kernel >= min_tx;
+    if ktls.tx && !can_tx {
+        warn_ktls_fallback_once(
+            "kernel_tx_too_old",
+            &format!(
+                "Linux kernel {}.{} is below TX kTLS minimum {}.{}",
+                kernel.0, kernel.1, min_tx.0, min_tx.1
+            ),
+        );
+    }
+    if can_tx && effective_max_plaintext < MAX_TLS_PLAINTEXT_LEN {
+        warn_ktls_fallback_once(
+            "reduced_record_size_limit",
+            &format!(
+                "negotiated TLS record plaintext limit {effective_max_plaintext} is below {MAX_TLS_PLAINTEXT_LEN}; declining kernel TX offload"
+            ),
+        );
+        can_tx = false;
+    }
+    let can_rx = ktls.rx && kernel >= (6, 0);
+    if ktls.rx && !can_rx {
+        warn_ktls_fallback_once(
+            "kernel_rx_too_old",
+            &format!(
+                "Linux kernel {}.{} is below RX kTLS minimum 6.0",
+                kernel.0, kernel.1
+            ),
+        );
+    }
+    if !can_tx && !can_rx {
+        return None;
+    }
+    Some(LinuxKtlsDirections { can_tx, can_rx })
 }
 
 fn precheck_ktls<IO: 'static>(
@@ -819,7 +887,7 @@ fn precheck_ktls<IO: 'static>(
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (tcp, aead, proto);
+        let _ = (tcp, aead, proto, state.effective_max_plaintext);
         warn_ktls_fallback_once(
             "unsupported_platform",
             &format!("kernel TLS offload is unsupported on {}", std::env::consts::OS),
@@ -839,28 +907,13 @@ fn precheck_ktls<IO: 'static>(
                 return None;
             }
         };
-        let min_tx = match (proto, aead) {
-            (_, TlsAeadKind::Chacha20Poly1305) => (5, 11),
-            (TlsProtoVersion::Tls13, _) => (4, 17),
-            (TlsProtoVersion::Tls12, _) => (4, 13),
-        };
-        let can_tx = state.ktls.tx && kernel >= min_tx;
-        if state.ktls.tx && !can_tx {
-            warn_ktls_fallback_once(
-                "kernel_tx_too_old",
-                &format!("Linux kernel {}.{} is below TX kTLS minimum {}.{}", kernel.0, kernel.1, min_tx.0, min_tx.1),
-            );
-        }
-        let can_rx = state.ktls.rx && kernel >= (6, 0);
-        if state.ktls.rx && !can_rx {
-            warn_ktls_fallback_once(
-                "kernel_rx_too_old",
-                &format!("Linux kernel {}.{} is below RX kTLS minimum 6.0", kernel.0, kernel.1),
-            );
-        }
-        if !can_tx && !can_rx {
-            return None;
-        }
+        let directions = select_linux_ktls_directions(
+            state.ktls,
+            proto,
+            aead,
+            kernel,
+            state.effective_max_plaintext,
+        )?;
         if let Err(err) = enable_tcp_ulp_tls(tcp.as_fd()) {
             warn_ktls_fallback_once(
                 "tcp_ulp_tls_unavailable",
@@ -870,8 +923,8 @@ fn precheck_ktls<IO: 'static>(
         }
         Some(ActivationPrecheck {
             proto,
-            can_tx,
-            can_rx,
+            can_tx: directions.can_tx,
+            can_rx: directions.can_rx,
         })
     }
 }
@@ -940,7 +993,7 @@ fn finish_activation<IO: 'static>(
             .map(|(tcp, _)| tcp)
             .ok_or_else(|| io::Error::other("probed TcpStream disappeared during kTLS setup"))?;
         let mut kernel_tx = false;
-        if precheck.can_tx {
+        if precheck.can_tx && meta.effective_max_plaintext >= MAX_TLS_PLAINTEXT_LEN {
             let tx_info =
                 build_kernel_cipher_info(precheck.proto, secrets.tx.0, &secrets.tx.1, true)?;
             match set_ktls_crypto_info(tcp.as_fd(), true, &tx_info) {
@@ -1038,12 +1091,14 @@ pub fn try_activate_client_ktls_with_probe<IO: 'static>(
     vision_flow: bool,
     at_record_boundary: bool,
 ) -> io::Result<KtlsActivation<ClientConnection>> {
+    let effective_max_plaintext = conn.effective_max_plaintext();
     let precheck_state = KtlsPrecheckState {
         ktls,
         eligible: !vision_flow,
         ready: !conn.is_handshaking() && !conn.wants_write() && at_record_boundary,
         version: conn.protocol_version(),
         suite: conn.negotiated_cipher_suite(),
+        effective_max_plaintext,
     };
     let Some(precheck) = precheck_ktls(io, probe, &precheck_state) else {
         return Ok(KtlsActivation::LeaveInRustls(conn));
@@ -1054,7 +1109,7 @@ pub fn try_activate_client_ktls_with_probe<IO: 'static>(
         peer_certificates: conn.peer_certificates().map(<[CertificateDer<'static>]>::to_vec),
         server_name: None,
         reality_verification: None,
-        effective_max_plaintext: conn.effective_max_plaintext(),
+        effective_max_plaintext,
     };
     let pending_plaintext = drain_rustls_plaintext(conn.reader())?;
     let secrets = conn.dangerous_extract_secrets().map_err(|err| {
@@ -1107,12 +1162,14 @@ pub fn try_activate_server_ktls_with_probe<IO: 'static>(
     has_direct_control: bool,
     at_record_boundary: bool,
 ) -> io::Result<KtlsActivation<ServerConnection>> {
+    let effective_max_plaintext = conn.effective_max_plaintext();
     let precheck_state = KtlsPrecheckState {
         ktls,
         eligible: !vision_flow && !has_direct_control,
         ready: !conn.is_handshaking() && !conn.wants_write() && at_record_boundary,
         version: conn.protocol_version(),
         suite: conn.negotiated_cipher_suite(),
+        effective_max_plaintext,
     };
     let Some(precheck) = precheck_ktls(io, probe, &precheck_state) else {
         return Ok(KtlsActivation::LeaveInRustls(conn));
@@ -1123,7 +1180,7 @@ pub fn try_activate_server_ktls_with_probe<IO: 'static>(
         peer_certificates: conn.peer_certificates().map(<[CertificateDer<'static>]>::to_vec),
         server_name: conn.server_name().map(str::to_owned),
         reality_verification: None,
-        effective_max_plaintext: conn.effective_max_plaintext(),
+        effective_max_plaintext,
     };
     let pending_plaintext = drain_rustls_plaintext(conn.reader())?;
     let secrets = conn.dangerous_extract_secrets().map_err(|err| {
@@ -1179,6 +1236,7 @@ pub fn try_activate_reality_client_ktls_with_probe<IO: 'static>(
     if conn.verification_outcome() != RealityCertificateVerification::RealityAuthenticated {
         return Ok(KtlsActivation::LeaveInRustls(conn));
     }
+    let effective_max_plaintext = conn.connection().effective_max_plaintext();
     let precheck_state = KtlsPrecheckState {
         ktls,
         eligible: !vision_flow && !has_direct_control,
@@ -1187,6 +1245,7 @@ pub fn try_activate_reality_client_ktls_with_probe<IO: 'static>(
             && at_record_boundary,
         version: conn.connection().protocol_version(),
         suite: conn.connection().negotiated_cipher_suite(),
+        effective_max_plaintext,
     };
     let Some(precheck) = precheck_ktls(io, probe, &precheck_state) else {
         return Ok(KtlsActivation::LeaveInRustls(conn));
@@ -1200,7 +1259,7 @@ pub fn try_activate_reality_client_ktls_with_probe<IO: 'static>(
             .map(<[CertificateDer<'static>]>::to_vec),
         server_name: None,
         reality_verification: Some(conn.verification_outcome()),
-        effective_max_plaintext: conn.connection().effective_max_plaintext(),
+        effective_max_plaintext,
     };
     let pending_plaintext = drain_rustls_plaintext(conn.connection_mut().reader())?;
     let inner = conn.into_inner();
@@ -1225,7 +1284,8 @@ pub struct KtlsStream<IO> {
 }
 
 impl<IO> KtlsStream<IO> {
-    /// Creates a userspace-backed [`KtlsStream`] from extracted `rustls` secrets.
+    /// Creates a userspace-backed [`KtlsStream`] from extracted `rustls` secrets
+    /// using the standard 16 KiB maximum TLS record plaintext size.
     ///
     /// # Errors
     ///
@@ -1235,6 +1295,28 @@ impl<IO> KtlsStream<IO> {
         version: ProtocolVersion,
         secrets: ExtractedSecrets,
         kernel_conn: Option<KernelConnection<ClientConnectionData>>,
+    ) -> io::Result<Self> {
+        Self::from_extracted_userspace_with_max_plaintext(
+            io,
+            version,
+            secrets,
+            kernel_conn,
+            MAX_TLS_PLAINTEXT_LEN,
+        )
+    }
+
+    /// Creates a userspace-backed [`KtlsStream`] from extracted `rustls` secrets
+    /// with an explicit negotiated `effective_max_plaintext` upper bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `io::Error` if `version` or the extracted traffic secrets are unsupported.
+    pub fn from_extracted_userspace_with_max_plaintext(
+        io: IO,
+        version: ProtocolVersion,
+        secrets: ExtractedSecrets,
+        kernel_conn: Option<KernelConnection<ClientConnectionData>>,
+        effective_max_plaintext: usize,
     ) -> io::Result<Self> {
         let proto = match version {
             ProtocolVersion::TLSv1_2 => TlsProtoVersion::Tls12,
@@ -1252,7 +1334,7 @@ impl<IO> KtlsStream<IO> {
             peer_certificates: None,
             server_name: None,
             reality_verification: None,
-            effective_max_plaintext: MAX_TLS_PLAINTEXT_LEN,
+            effective_max_plaintext: effective_max_plaintext.clamp(1, MAX_TLS_PLAINTEXT_LEN),
         };
         let active = ActiveKtlsState::from_extracted_userspace(
             proto,

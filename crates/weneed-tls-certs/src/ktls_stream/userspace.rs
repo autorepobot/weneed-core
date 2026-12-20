@@ -16,6 +16,8 @@ use zeroize::Zeroize;
 
 pub(super) const MAX_TLS_PLAINTEXT_LEN: usize = 16 * 1024;
 const MAX_TLS_CIPHERTEXT_EXPANSION: usize = 2048;
+const MAX_TLS13_CIPHERTEXT_LEN: usize = MAX_TLS_PLAINTEXT_LEN + 256;
+const MAX_TLS13_INNER_PLAINTEXT_LEN: usize = MAX_TLS_PLAINTEXT_LEN + 1;
 pub(super) const MAX_TLS13_NST_BUFFER: usize = 64 * 1024;
 const AEAD_TAG_LEN: usize = 16;
 const TLS12_EXPLICIT_NONCE_LEN: usize = 8;
@@ -402,6 +404,7 @@ impl UserspaceTlsRecordWriter {
         io: &mut IO,
         cx: &mut Context<'_>,
         buf: &[u8],
+        max_plaintext: usize,
     ) -> Poll<io::Result<usize>> {
         if self.has_pending() {
             match self.flush_pending(io, cx) {
@@ -413,7 +416,8 @@ impl UserspaceTlsRecordWriter {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let chunk_len = buf.len().min(MAX_TLS_PLAINTEXT_LEN);
+        let limit = max_plaintext.clamp(1, MAX_TLS_PLAINTEXT_LEN);
+        let chunk_len = buf.len().min(limit);
         let chunk = buf.get(..chunk_len).unwrap_or(buf);
         self.encrypt_into_pending(CONTENT_APPLICATION_DATA, chunk)?;
         match self.flush_pending(io, cx) {
@@ -651,6 +655,12 @@ impl UserspaceTlsRecordReader {
                 "TLS 1.3 record shorter than AEAD overhead",
             ));
         }
+        if record_len > MAX_TLS13_CIPHERTEXT_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS 1.3 ciphertext length exceeds RFC 8446 maximum",
+            ));
+        }
         let seq = self.next_seq()?;
         let mut nonce_bytes = xor_iv_seq(&self.iv, seq);
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
@@ -662,6 +672,12 @@ impl UserspaceTlsRecordReader {
         let decrypted = res.map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "TLS 1.3 AEAD authentication failed")
         })?;
+        if decrypted.len() > MAX_TLS13_INNER_PLAINTEXT_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS 1.3 inner plaintext exceeds 16,385-byte RFC 8446 maximum",
+            ));
+        }
         let inner_pos = decrypted
             .iter()
             .rposition(|&b| b != 0)
@@ -853,7 +869,11 @@ impl UserspaceTlsRecordReader {
             ));
         }
         let record_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
-        if record_len > MAX_TLS_PLAINTEXT_LEN + MAX_TLS_CIPHERTEXT_EXPANSION {
+        let max_record_len = match self.version {
+            TlsProtoVersion::Tls13 => MAX_TLS13_CIPHERTEXT_LEN,
+            TlsProtoVersion::Tls12 => MAX_TLS_PLAINTEXT_LEN + MAX_TLS_CIPHERTEXT_EXPANSION,
+        };
+        if record_len > max_record_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "TLS record length exceeds protocol maximum",
@@ -1023,5 +1043,211 @@ mod vectored_record_tests {
         assert_eq!(wire.bytes[0], 0x17);
         assert_eq!(wire.bytes[1..3], [0x03, 0x03]);
         assert_eq!(u16::from_be_bytes([wire.bytes[3], wire.bytes[4]]), 16_401);
+    }
+
+    fn encrypt_raw_tls13_inner_plaintext(
+        key_bytes: &[u8; 16],
+        iv: [u8; 12],
+        seq: u64,
+        inner_plaintext: &[u8],
+    ) -> Vec<u8> {
+        let unbound = UnboundKey::new(&AES_128_GCM, key_bytes).expect("aes-128-gcm key");
+        let key = LessSafeKey::new(unbound);
+        let record_len = u16::try_from(inner_plaintext.len() + AEAD_TAG_LEN)
+            .expect("record length fits u16");
+        let header = [
+            CONTENT_APPLICATION_DATA,
+            0x03,
+            0x03,
+            (record_len >> 8) as u8,
+            (record_len & 0xff) as u8,
+        ];
+        let mut buf = inner_plaintext.to_vec();
+        let nonce = Nonce::assume_unique_for_key(xor_iv_seq(&iv, seq));
+        key.seal_in_place_append_tag(nonce, Aad::from(header), &mut buf)
+            .expect("seal raw TLS 1.3 record");
+        let mut record = Vec::with_capacity(5 + buf.len());
+        record.extend_from_slice(&header);
+        record.extend_from_slice(&buf);
+        record
+    }
+
+    #[test]
+    fn userspace_tls_writer_plain_and_vectored_enforce_reduced_max_plaintext() {
+        let key_bytes = [0x33_u8; 16];
+        let make_writer = || UserspaceTlsRecordWriter {
+            version: TlsProtoVersion::Tls13,
+            aead: TlsAeadKind::Aes128Gcm,
+            key: LessSafeKey::new(
+                UnboundKey::new(&AES_128_GCM, &key_bytes).expect("aes-128-gcm key"),
+            ),
+            iv: [0x44_u8; 12],
+            seq: 0,
+            pending_wire: Vec::new(),
+            pending_offset: 0,
+        };
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let payload = vec![0x7c_u8; 16_384];
+        for limit in [4_096_usize, 16_383_usize] {
+            let mut plain_writer = make_writer();
+            let mut plain_wire = CaptureWire {
+                bytes: Vec::new(),
+                max_write: 64 * 1024,
+                yield_after_first: false,
+                writes_completed: 0,
+            };
+            let plain_written =
+                plain_writer.poll_write_plaintext(&mut plain_wire, &mut cx, &payload, limit);
+            assert!(
+                matches!(plain_written, Poll::Ready(Ok(n)) if n == limit),
+                "plain write must clamp to effective_max_plaintext={limit}"
+            );
+            assert_eq!(plain_wire.bytes.len(), 5 + limit + 1 + AEAD_TAG_LEN);
+            assert_eq!(
+                usize::from(u16::from_be_bytes([plain_wire.bytes[3], plain_wire.bytes[4]])),
+                limit + 1 + AEAD_TAG_LEN
+            );
+
+            let mut vec_writer = make_writer();
+            let mut vec_wire = CaptureWire {
+                bytes: Vec::new(),
+                max_write: 64 * 1024,
+                yield_after_first: false,
+                writes_completed: 0,
+            };
+            let slices = [
+                io::IoSlice::new(&payload[..1_000]),
+                io::IoSlice::new(&payload[1_000..]),
+            ];
+            let vec_written =
+                vec_writer.poll_write_plaintext_vectored(&mut vec_wire, &mut cx, &slices, limit);
+            assert!(
+                matches!(vec_written, Poll::Ready(Ok(n)) if n == limit),
+                "vectored write must clamp to effective_max_plaintext={limit}"
+            );
+            assert_eq!(vec_wire.bytes, plain_wire.bytes);
+        }
+    }
+
+    #[test]
+    fn userspace_tls13_reader_enforces_pre_unpadding_inner_plaintext_bound() {
+        let key_bytes = [0x55_u8; 16];
+        let iv = [0x66_u8; 12];
+        let make_reader = || UserspaceTlsRecordReader {
+            version: TlsProtoVersion::Tls13,
+            aead: TlsAeadKind::Aes128Gcm,
+            key: LessSafeKey::new(
+                UnboundKey::new(&AES_128_GCM, &key_bytes).expect("aes-128-gcm key"),
+            ),
+            iv,
+            seq: 0,
+            wire_buf: Vec::new(),
+            wire_pos: 0,
+            read_scratch: Vec::new(),
+            plain_buf: Vec::new(),
+            plain_pos: 0,
+            hs_frag_buf: Vec::new(),
+            peer_close_notify: false,
+            kernel_conn: None,
+        };
+
+        // 16,300 payload + 1 content_type + 84 zero-padding = 16,385 B (exact RFC 8446 max).
+        let mut max_valid_inner = vec![0xab_u8; 16_300];
+        max_valid_inner.push(CONTENT_APPLICATION_DATA);
+        max_valid_inner.resize(MAX_TLS13_INNER_PLAINTEXT_LEN, 0);
+        let valid_rec = encrypt_raw_tls13_inner_plaintext(&key_bytes, iv, 0, &max_valid_inner);
+
+        let mut reader = make_reader();
+        reader.wire_buf.extend_from_slice(&valid_rec);
+        assert!(
+            reader
+                .process_one_wire_record()
+                .expect("16,385-byte TLSInnerPlaintext must be accepted")
+        );
+        assert_eq!(reader.plain_buf.len(), 16_300);
+        assert!(reader.plain_buf.iter().all(|&b| b == 0xab));
+
+        // 16,300 payload + 1 content_type + 85 zero-padding = 16,386 B (> 16,385 B pre-unpadding).
+        let mut oversized_inner = vec![0xcd_u8; 16_300];
+        oversized_inner.push(CONTENT_APPLICATION_DATA);
+        oversized_inner.resize(MAX_TLS13_INNER_PLAINTEXT_LEN + 1, 0);
+        let invalid_rec = encrypt_raw_tls13_inner_plaintext(&key_bytes, iv, 0, &oversized_inner);
+
+        let mut strict_reader = make_reader();
+        strict_reader.wire_buf.extend_from_slice(&invalid_rec);
+        let err = strict_reader
+            .process_one_wire_record()
+            .expect_err("16,386-byte padded TLSInnerPlaintext must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // TLS 1.3 ciphertext length above RFC 8446 16,640 B must fail immediately upon
+        // reading the 5-byte record header, without waiting for the oversized body.
+        let bad_len = u16::try_from(MAX_TLS13_CIPHERTEXT_LEN + 1).expect("len fits u16");
+        let bad_len_bytes = bad_len.to_be_bytes();
+        let mut header_only_reader = make_reader();
+        header_only_reader.wire_buf.extend_from_slice(&[
+            CONTENT_APPLICATION_DATA,
+            0x03,
+            0x03,
+            bad_len_bytes[0],
+            bad_len_bytes[1],
+        ]);
+        let header_err = header_only_reader
+            .process_one_wire_record()
+            .expect_err("TLS 1.3 header advertising > 16,640 B must fail immediately");
+        assert_eq!(header_err.kind(), io::ErrorKind::InvalidData);
+
+        // With the full oversized body also buffered, TLS 1.3 still rejects before decryption.
+        let mut too_long_cipher = make_reader();
+        too_long_cipher.wire_buf.extend_from_slice(&[
+            CONTENT_APPLICATION_DATA,
+            0x03,
+            0x03,
+            bad_len_bytes[0],
+            bad_len_bytes[1],
+        ]);
+        too_long_cipher
+            .wire_buf
+            .resize(5 + usize::from(bad_len), 0);
+        let cipher_err = too_long_cipher
+            .process_one_wire_record()
+            .expect_err("TLS 1.3 ciphertext above 16,640 B must be rejected");
+        assert_eq!(cipher_err.kind(), io::ErrorKind::InvalidData);
+
+        // TLS 1.2 keeps the RFC 5246 18,432 B header ceiling (so 16,641 B waits for body,
+        // while 18,433 B fails immediately on header alone).
+        let mut tls12_reader = make_reader();
+        tls12_reader.version = TlsProtoVersion::Tls12;
+        tls12_reader.wire_buf.extend_from_slice(&[
+            CONTENT_APPLICATION_DATA,
+            0x03,
+            0x03,
+            bad_len_bytes[0],
+            bad_len_bytes[1],
+        ]);
+        assert!(
+            !tls12_reader
+                .process_one_wire_record()
+                .expect("TLS 1.2 16,641 B header must wait for body"),
+            "incomplete TLS 1.2 record within 18,432 B should return Ok(false)"
+        );
+        let tls12_over =
+            u16::try_from(MAX_TLS_PLAINTEXT_LEN + MAX_TLS_CIPHERTEXT_EXPANSION + 1)
+                .expect("tls12 over fits u16")
+                .to_be_bytes();
+        tls12_reader.wire_buf.clear();
+        tls12_reader.wire_buf.extend_from_slice(&[
+            CONTENT_APPLICATION_DATA,
+            0x03,
+            0x03,
+            tls12_over[0],
+            tls12_over[1],
+        ]);
+        let tls12_err = tls12_reader
+            .process_one_wire_record()
+            .expect_err("TLS 1.2 header advertising > 18,432 B must fail immediately");
+        assert_eq!(tls12_err.kind(), io::ErrorKind::InvalidData);
     }
 }
