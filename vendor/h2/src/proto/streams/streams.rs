@@ -239,7 +239,10 @@ where
 
             match status {
                 BufferStatus::Complete => {}
-                BufferStatus::CodecFull => continue,
+                BufferStatus::CodecFull => {
+                    ready!(dst.flush(cx))?;
+                    continue;
+                }
             }
 
             // Flush any frames staged by `buffer_pending` without holding the

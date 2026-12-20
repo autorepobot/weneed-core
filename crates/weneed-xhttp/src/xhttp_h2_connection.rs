@@ -40,6 +40,23 @@ const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_H2_HEADER_TABLE_SIZE: u32 = 4_096;
 const DEFAULT_H2_MAX_READ_FRAME_SIZE: u32 = 1 << 20;
+const MIN_ALIGNED_H2_DATA_FRAME_BYTES: usize = 256;
+
+/// Computes the aligned HTTP/2 `DATA` payload budget shared by the encoder and
+/// downlink producer, disabling alignment for plaintext or tiny outer record
+/// limits below `MIN_ALIGNED_H2_DATA_FRAME_BYTES + 9`.
+const fn aligned_h2_data_frame_bytes(effective_max_plaintext: Option<usize>) -> Option<usize> {
+    let Some(limit) = effective_max_plaintext else {
+        return None;
+    };
+    let Some(payload) = limit.checked_sub(H2_FRAME_HEADER_BYTES) else {
+        return None;
+    };
+    if payload < MIN_ALIGNED_H2_DATA_FRAME_BYTES {
+        return None;
+    }
+    Some(payload)
+}
 /// Per-stream receive window advertised through `SETTINGS_INITIAL_WINDOW_SIZE`.
 pub const DEFAULT_H2_STREAM_RECEIVE_WINDOW_SIZE: u32 = 1 << 20;
 /// Connection-level receive window raised through the handshake `WINDOW_UPDATE`.
@@ -1277,9 +1294,7 @@ impl XhttpH2ConnectionService {
         let mut report = XhttpH2ConnectionReport::default();
         #[cfg(any(test, feature = "test-support"))]
         self.initialize_connection_trace(&mut report);
-        let aligned_data_frame = effective_max_plaintext
-            .and_then(|limit| limit.checked_sub(9))
-            .filter(|&v| v > 0);
+        let aligned_data_frame = aligned_h2_data_frame_bytes(effective_max_plaintext);
         let result = self.serve_connection_loop(
             &mut connection,
             &mut requests,
@@ -1381,9 +1396,7 @@ async fn handshake_h2(
     builder.max_frame_size(DEFAULT_H2_MAX_READ_FRAME_SIZE);
     builder.max_header_list_size(max_header_list_size);
     builder.enable_connect_protocol();
-    if let Some(cap) = effective_max_plaintext
-        .and_then(|limit| limit.checked_sub(9))
-        .filter(|&v| v >= 256)
+    if let Some(cap) = aligned_h2_data_frame_bytes(effective_max_plaintext)
         .and_then(|v| u32::try_from(v).ok())
     {
         builder.max_send_frame_size(cap);

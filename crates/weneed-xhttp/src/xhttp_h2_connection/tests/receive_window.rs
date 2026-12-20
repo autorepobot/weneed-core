@@ -285,3 +285,14 @@ async fn unconsumed_full_stream_window_does_not_starve_a_sibling_upload() {
     assert_eq!(report.legacy_requests(), 2);
     assert_eq!(report.legacy_failures(), 0);
 }
+
+#[test]
+fn aligned_h2_data_frame_floor_matches_encoder_and_producer_consistently() {
+    assert_eq!(aligned_h2_data_frame_bytes(None), None);
+    assert_eq!(aligned_h2_data_frame_bytes(Some(0)), None);
+    assert_eq!(aligned_h2_data_frame_bytes(Some(64)), None);
+    assert_eq!(aligned_h2_data_frame_bytes(Some(264)), None);
+    assert_eq!(aligned_h2_data_frame_bytes(Some(265)), Some(256));
+    assert_eq!(aligned_h2_data_frame_bytes(Some(16_383)), Some(16_374));
+    assert_eq!(aligned_h2_data_frame_bytes(Some(16_384)), Some(16_375));
+}

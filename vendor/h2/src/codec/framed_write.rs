@@ -11,15 +11,13 @@ use tokio_util::io::poll_write_buf;
 
 use std::io::{self, Cursor};
 
-// A macro to get around a method needing to borrow &mut self
+// A macro to get around a method needing to borrow &mut self.
+// HEADERS / PUSH_PROMISE / CONTINUATION always frame against the peer's
+// negotiated SETTINGS_MAX_FRAME_SIZE so small local DATA alignment caps do not
+// split header blocks into excessive CONTINUATION frames.
 macro_rules! limited_write_buf {
     ($self:expr) => {{
-        let frame_limit = $self.max_frame_size() + frame::HEADER_LEN;
-        let pending = $self.buf.get_ref().len();
-        let limit = match $self.record_budget() {
-            Some(budget) if pending > 0 => frame_limit.min(budget.saturating_sub(pending)),
-            _ => frame_limit,
-        };
+        let limit = $self.max_peer_frame_size() + frame::HEADER_LEN;
         $self.buf.get_mut().limit(limit)
     }};
 }
@@ -79,9 +77,9 @@ enum Next<B> {
 /// frame that big.
 const DEFAULT_BUFFER_CAPACITY: usize = 16 * 1_024;
 
-/// Minimum safe local outgoing frame payload cap. Kept at `CHAIN_THRESHOLD` (256)
-/// so `record_budget = local + HEADER_LEN >= 265` always leaves enough room in
-/// `limited_write_buf!` for `HEADERS` / `PUSH_PROMISE` / `CONTINUATION` headers.
+/// Minimum safe local outgoing DATA frame payload cap, kept at
+/// `CHAIN_THRESHOLD` (256) so `record_budget = local + HEADER_LEN >= 265`
+/// remains compatible with `min_buffer_capacity` under vectored I/O.
 pub(crate) const MIN_LOCAL_MAX_FRAME_SIZE: FrameSize = CHAIN_THRESHOLD as FrameSize;
 
 /// Chain payloads bigger than this when vectored I/O is enabled. The remote
@@ -354,6 +352,10 @@ where
 }
 
 impl<B> Encoder<B> {
+    fn max_peer_frame_size(&self) -> usize {
+        self.peer_max_frame_size as usize
+    }
+
     fn max_frame_size(&self) -> usize {
         match self.local_max_frame_size {
             Some(local) => (self.peer_max_frame_size.min(local)) as usize,
@@ -380,6 +382,10 @@ impl<B> Encoder<B> {
             ),
             None => max,
         }
+    }
+
+    fn needs_flush_before_headers(&self) -> bool {
+        self.record_budget().is_some() && !self.buf.get_ref().is_empty()
     }
 
     fn can_buffer_frame_len(&self, encoded_len: usize) -> bool {
@@ -412,6 +418,12 @@ impl<T, B> FramedWrite<T, B> {
     /// Returns whether an already-sized encoded frame fits within the remaining record budget.
     pub(crate) fn can_buffer_frame_len(&self, encoded_len: usize) -> bool {
         self.encoder.can_buffer_frame_len(encoded_len)
+    }
+
+    /// Returns whether uncommitted bytes must be flushed before encoding an unsized
+    /// `HEADERS` / `PUSH_PROMISE` block under an active local record budget.
+    pub(crate) fn needs_flush_before_headers(&self) -> bool {
+        self.encoder.needs_flush_before_headers()
     }
 
     /// Set the peer's max frame size.
@@ -512,10 +524,11 @@ mod frame_budget_tests {
         assert_eq!(fw.max_next_data_frame_size(), 0);
         assert!(!fw.can_buffer_frame_len(9));
 
-        // Tiny local caps are clamped to MIN_LOCAL_MAX_FRAME_SIZE (256) so HEADERS/CONTINUATION
-        // encoding always has >= 265 bytes of EncodeBuf headroom.
+        // Tiny local caps are clamped to MIN_LOCAL_MAX_FRAME_SIZE (256) for DATA,
+        // while peer_max_frame_size used by HEADERS/CONTINUATION remains intact.
         fw.set_local_max_frame_size(Some(1));
         assert_eq!(fw.max_frame_size(), MIN_LOCAL_MAX_FRAME_SIZE as usize);
+        assert_eq!(fw.encoder.max_peer_frame_size(), 32_768);
         assert_eq!(
             fw.encoder.record_budget(),
             Some(MIN_LOCAL_MAX_FRAME_SIZE as usize + frame::HEADER_LEN)

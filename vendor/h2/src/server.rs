@@ -797,9 +797,10 @@ impl Builder {
         self
     }
 
-    /// Caps locally sent outgoing frame payloads without changing the
-    /// `SETTINGS_MAX_FRAME_SIZE` advertised to the peer or allowing remote
-    /// `SETTINGS` frames to raise the local cap.
+    /// Caps locally sent outgoing `DATA` frame payloads (and control+`DATA` mixed
+    /// write budgets) without changing the `SETTINGS_MAX_FRAME_SIZE` advertised to
+    /// the peer, shrinking `HEADERS`/`CONTINUATION` framing below the peer limit,
+    /// or allowing remote `SETTINGS` frames to raise the local `DATA` cap.
     pub fn max_send_frame_size(&mut self, max: u32) -> &mut Self {
         self.local_max_send_frame_size = Some(max.clamp(
             crate::codec::MIN_LOCAL_MAX_FRAME_SIZE,

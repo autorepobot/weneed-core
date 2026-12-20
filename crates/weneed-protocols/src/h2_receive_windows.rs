@@ -119,6 +119,10 @@ pub(crate) fn h2_aligned_data_payload(effective_max_plaintext: Option<usize>) ->
 }
 
 #[cfg(test)]
+#[path = "h2_receive_windows/open_order.rs"]
+mod open_order;
+
+#[cfg(test)]
 mod frame_budget_tests {
     use std::io;
     use std::pin::Pin;
@@ -396,9 +400,19 @@ mod frame_budget_tests {
             .expect("response timeout")
             .expect("response result");
         assert_eq!(resp.status(), http::StatusCode::OK);
+        drop(resp);
+        drop(stream);
+        drop(ping_pong);
         drop(sender);
-        let _ = tokio::time::timeout(Duration::from_secs(10), conn_task).await;
-        let _ = tokio::time::timeout(Duration::from_secs(10), server_task).await;
+        tokio::time::timeout(Duration::from_secs(10), conn_task)
+            .await
+            .expect("client conn join timeout")
+            .expect("client conn join")
+            .expect("client conn clean exit");
+        tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .expect("server join timeout")
+            .expect("server join");
 
         let sizes = write_sizes.lock().expect("lock sizes").clone();
         assert!(!sizes.is_empty(), "expected recorded client writes");
@@ -442,6 +456,346 @@ mod frame_budget_tests {
         assert_eq!(
             super::h2_max_send_frame_for_record_budget(Some(16_384)),
             Some(16_375)
+        );
+    }
+
+    #[tokio::test]
+    async fn large_headers_bypass_small_local_data_cap_without_continuations() {
+        fn parse_h2_wire_frames(wire: &[u8], skip_preface: bool) -> (Vec<usize>, usize, Vec<usize>) {
+            let mut off = if skip_preface {
+                assert!(wire.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"));
+                24_usize
+            } else {
+                0_usize
+            };
+            let mut headers_lens = Vec::new();
+            let mut continuation_count = 0_usize;
+            let mut data_lens = Vec::new();
+            while off + 9 <= wire.len() {
+                let len = ((usize::from(wire[off])) << 16)
+                    | ((usize::from(wire[off + 1])) << 8)
+                    | usize::from(wire[off + 2]);
+                let kind = wire[off + 3];
+                match kind {
+                    0x00 => data_lens.push(len),
+                    0x01 => headers_lens.push(len),
+                    0x09 => continuation_count += 1,
+                    _ => {}
+                }
+                off += 9 + len;
+            }
+            assert_eq!(off, wire.len(), "captured HTTP/2 frames must parse cleanly");
+            (headers_lens, continuation_count, data_lens)
+        }
+
+        let (client_raw, server_raw) = tokio::io::duplex(256 * 1024);
+        let client_write_sizes = Arc::new(Mutex::new(Vec::new()));
+        let client_captured = Arc::new(Mutex::new(Vec::new()));
+        let client_io = RecordingVectoredIo {
+            inner: client_raw,
+            write_sizes: Arc::clone(&client_write_sizes),
+            captured_bytes: Arc::clone(&client_captured),
+        };
+        let server_write_sizes = Arc::new(Mutex::new(Vec::new()));
+        let server_captured = Arc::new(Mutex::new(Vec::new()));
+        let server_io = RecordingVectoredIo {
+            inner: server_raw,
+            write_sizes: Arc::clone(&server_write_sizes),
+            captured_bytes: Arc::clone(&server_captured),
+        };
+
+        let server_task = tokio::spawn(async move {
+            let mut srv_builder = h2::server::Builder::new();
+            srv_builder.max_header_list_size(16_384);
+            srv_builder.max_send_frame_size(256);
+            let mut conn = srv_builder
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .expect("server handshake");
+            let (req, mut respond) = conn
+                .accept()
+                .await
+                .expect("accept option")
+                .expect("accept request");
+            let mut body = req.into_body();
+            let serve = async {
+                let mut received = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.expect("data chunk");
+                    received.extend_from_slice(&chunk);
+                    body.flow_control()
+                        .release_capacity(chunk.len())
+                        .expect("release capacity");
+                }
+                assert_eq!(received.len(), 1_000);
+                let mut resp_builder = http::Response::builder().status(http::StatusCode::OK);
+                for idx in 0..40_usize {
+                    let name = format!("x-server-header-{idx:02}");
+                    let value = format!("s{idx:02}-{}", "fedcba9876543210".repeat(4));
+                    resp_builder = resp_builder.header(name, value);
+                }
+                let resp = resp_builder.body(()).expect("response");
+                let mut send_body = respond.send_response(resp, false).expect("send response");
+                send_body
+                    .send_data(Bytes::from(vec![0xa5_u8; 1_000]), true)
+                    .expect("send response data");
+            };
+            tokio::join!(serve, async {
+                while let Some(next) = conn.accept().await {
+                    next.expect("connection ok");
+                }
+            });
+        });
+
+        let mut cli_builder = h2::client::Builder::new();
+        cli_builder.max_header_list_size(16_384);
+        cli_builder.max_send_frame_size(256);
+        let (mut sender, conn) = cli_builder
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .expect("client handshake");
+        let conn_task = tokio::spawn(conn);
+
+        // > 2.5 KiB of distinct custom headers would require > 8 CONTINUATION frames
+        // (and trip peer too_many_continuations) if the 256 B local DATA cap were applied to HEADERS.
+        let mut req_builder = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://loopback.test/large-headers");
+        for idx in 0..40_usize {
+            let name = format!("x-custom-header-{idx:02}");
+            let value = format!("v{idx:02}-{}", "abcdef0123456789".repeat(4));
+            req_builder = req_builder.header(name, value);
+        }
+        let req = req_builder.body(()).expect("request");
+        sender = sender.ready().await.expect("sender ready");
+        let (resp_fut, mut stream) = sender.send_request(req, false).expect("send request");
+        stream
+            .send_data(Bytes::from(vec![0x5a_u8; 1_000]), true)
+            .expect("send data");
+        let resp = tokio::time::timeout(Duration::from_secs(10), resp_fut)
+            .await
+            .expect("response timeout")
+            .expect("response result");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let mut resp_body = resp.into_body();
+        let mut received_resp = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(10), resp_body.data())
+            .await
+            .expect("response body timeout")
+        {
+            let chunk = chunk.expect("response body chunk");
+            received_resp.extend_from_slice(&chunk);
+            resp_body
+                .flow_control()
+                .release_capacity(chunk.len())
+                .expect("release response capacity");
+        }
+        assert_eq!(received_resp.len(), 1_000);
+        drop(resp_body);
+        drop(stream);
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(10), conn_task)
+            .await
+            .expect("client conn join timeout")
+            .expect("client conn join")
+            .expect("client conn clean exit");
+        tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .expect("server join timeout")
+            .expect("server join");
+
+        for (label, captured, skip_preface) in [
+            ("client", &client_captured, true),
+            ("server", &server_captured, false),
+        ] {
+            let wire = captured.lock().expect("lock captured").clone();
+            let (headers_lens, continuation_count, data_lens) =
+                parse_h2_wire_frames(&wire, skip_preface);
+            assert_eq!(
+                continuation_count, 0,
+                "{label} large HEADERS must not be split into CONTINUATION frames by local DATA cap"
+            );
+            assert_eq!(headers_lens.len(), 1, "{label} expected one HEADERS frame");
+            assert!(
+                headers_lens[0] > 256,
+                "{label} expected compressed HEADERS > 256 B, got {}",
+                headers_lens[0]
+            );
+            assert!(
+                !data_lens.is_empty() && data_lens.iter().all(|&n| n <= 256),
+                "{label} every DATA frame must still obey the 256 B local DATA cap: {data_lens:?}"
+            );
+            assert_eq!(data_lens.iter().sum::<usize>(), 1_000);
+        }
+    }
+
+    #[tokio::test]
+    async fn small_data_followed_by_trailers_and_headers_respects_record_budget() {
+        let (client_raw, server_raw) = tokio::io::duplex(256 * 1024);
+        let write_sizes = Arc::new(Mutex::new(Vec::new()));
+        let captured_bytes = Arc::new(Mutex::new(Vec::new()));
+        let client_io = RecordingVectoredIo {
+            inner: client_raw,
+            write_sizes: Arc::clone(&write_sizes),
+            captured_bytes: Arc::clone(&captured_bytes),
+        };
+
+        let server_task = tokio::spawn(async move {
+            let mut srv_builder = h2::server::Builder::new();
+            srv_builder.max_header_list_size(16_384);
+            let mut conn = srv_builder
+                .handshake::<_, Bytes>(server_raw)
+                .await
+                .expect("server handshake");
+            let mut tasks = Vec::new();
+            while let Some(next) = conn.accept().await {
+                let (req, mut respond) = next.expect("accept request");
+                tasks.push(tokio::spawn(async move {
+                    let path = req.uri().path().to_owned();
+                    let mut body = req.into_body();
+                    let mut data = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        let chunk = chunk.expect("data chunk");
+                        data.extend_from_slice(&chunk);
+                        body.flow_control()
+                            .release_capacity(chunk.len())
+                            .expect("release capacity");
+                    }
+                    if path == "/with-trailers" {
+                        assert_eq!(data.len(), 200);
+                        let trailers = body
+                            .trailers()
+                            .await
+                            .expect("trailers result")
+                            .expect("expected trailers");
+                        assert_eq!(trailers.len(), 8);
+                    } else {
+                        assert_eq!(path, "/sibling-headers");
+                        assert_eq!(data, [] as [u8; 0]);
+                    }
+                    let resp = http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .body(())
+                        .expect("response");
+                    respond.send_response(resp, true).expect("send response");
+                }));
+            }
+            assert_eq!(tasks.len(), 2);
+            for t in tasks {
+                t.await.expect("handler join");
+            }
+        });
+
+        // 512 B local DATA cap -> 521 B TLS record budget.
+        let mut cli_builder = h2::client::Builder::new();
+        cli_builder.max_send_frame_size(512);
+        let (mut sender, mut conn) = cli_builder
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .expect("client handshake");
+        let mut ping_pong = conn.ping_pong().expect("ping_pong");
+        let conn_task = tokio::spawn(conn);
+        ping_pong
+            .ping(h2::Ping::opaque())
+            .await
+            .expect("handshake ping");
+
+        sender = sender.ready().await.expect("sender ready 1");
+        let req1 = http::Request::post("https://loopback.test/with-trailers")
+            .body(())
+            .expect("req1");
+        let (resp1_fut, mut stream1) = sender.send_request(req1, false).expect("send req1");
+
+        // Queue a 200 B DATA frame (< 256 B chain threshold, so copied into FramedWrite::buf)
+        // immediately followed by ~360 B of Trailers AND a sibling ~360 B HEADERS frame.
+        // Without flushing buffered bytes before HEADERS, 209 B + ~370 B would exceed 521 B.
+        let mut trailers = http::HeaderMap::new();
+        for idx in 0..8_usize {
+            let name = http::header::HeaderName::from_bytes(
+                format!("x-trailer-key-{idx:02}").as_bytes(),
+            )
+            .expect("trailer name");
+            let val = http::header::HeaderValue::from_str(&format!(
+                "tv{idx:02}-{}",
+                "0123456789abcdef".repeat(2)
+            ))
+            .expect("trailer value");
+            trailers.insert(name, val);
+        }
+        stream1
+            .send_data(Bytes::from(vec![0x33_u8; 200]), false)
+            .expect("send small data");
+        stream1.send_trailers(trailers).expect("send trailers");
+
+        sender = sender.ready().await.expect("sender ready 2");
+        let mut req2_builder = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://loopback.test/sibling-headers");
+        for idx in 0..8_usize {
+            req2_builder = req2_builder.header(
+                format!("x-sibling-hdr-{idx:02}"),
+                format!("sv{idx:02}-{}", "fedcba9876543210".repeat(2)),
+            );
+        }
+        let req2 = req2_builder.body(()).expect("req2");
+        let (resp2_fut, stream2) = sender.send_request(req2, true).expect("send req2");
+
+        let resp1 = tokio::time::timeout(Duration::from_secs(10), resp1_fut)
+            .await
+            .expect("resp1 timeout")
+            .expect("resp1 result");
+        assert_eq!(resp1.status(), http::StatusCode::OK);
+        let resp2 = tokio::time::timeout(Duration::from_secs(10), resp2_fut)
+            .await
+            .expect("resp2 timeout")
+            .expect("resp2 result");
+        assert_eq!(resp2.status(), http::StatusCode::OK);
+
+        drop(resp1);
+        drop(resp2);
+        drop(stream1);
+        drop(stream2);
+        drop(ping_pong);
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(10), conn_task)
+            .await
+            .expect("client conn join timeout")
+            .expect("client conn join")
+            .expect("client conn exit");
+        tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .expect("server join timeout")
+            .expect("server join");
+
+        let sizes = write_sizes.lock().expect("lock sizes").clone();
+        assert_ne!(sizes, [] as [usize; 0]);
+        for size in &sizes {
+            assert!(
+                *size <= 521,
+                "small DATA + Trailers/HEADERS write exceeded 521-byte record budget: {size} (all={sizes:?})"
+            );
+        }
+        let wire = captured_bytes.lock().expect("lock wire").clone();
+        assert!(wire.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"));
+        let mut off = 24_usize;
+        let mut continuations = 0_usize;
+        let mut headers_max = 0_usize;
+        while off + 9 <= wire.len() {
+            let len = ((usize::from(wire[off])) << 16)
+                | ((usize::from(wire[off + 1])) << 8)
+                | usize::from(wire[off + 2]);
+            match wire[off + 3] {
+                0x01 => headers_max = headers_max.max(len),
+                0x09 => continuations += 1,
+                _ => {}
+            }
+            off += 9 + len;
+        }
+        assert_eq!(off, wire.len());
+        assert_eq!(continuations, 0, "headers/trailers must not fragment into CONTINUATION");
+        assert!(
+            headers_max > 256 && headers_max <= 512,
+            "expected > 256 B trailers/headers within 512 B budget, got max={headers_max}"
         );
     }
 }

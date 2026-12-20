@@ -13,15 +13,15 @@ use std::{
     task::{Context, Waker},
 };
 
-/// # Warning
-///
-/// Queued streams are ordered by stream ID, as we need to ensure that
-/// lower-numbered streams are sent headers before higher-numbered ones.
-/// This is because "idle" stream IDs – those which have been initiated but
-/// have yet to receive frames – will be implicitly closed on receipt of a
-/// frame on a higher stream ID. If these queues was not ordered by stream
-/// IDs, some mechanism would be necessary to ensure that the lowest-numbered]
-/// idle stream is opened first.
+#[derive(Debug)]
+enum PopFrame<B> {
+    Frame(Frame<B>),
+    FlushFirst,
+    Empty,
+}
+
+/// Initial HEADERS must go to the encoder in increasing stream ID order.
+/// Sending a higher stream ID implicitly closes any skipped idle streams.
 #[derive(Debug)]
 pub(super) struct Prioritize {
     /// Queue of streams waiting for socket capacity to send a frame.
@@ -571,13 +571,24 @@ impl Prioritize {
                 return Ok(BufferStatus::CodecFull);
             }
 
+            // Keep the opening reservation, including is_pending_open, intact across
+            // a pending flush. A later stream must not overtake the first HEADERS,
+            // and a concurrent reset must not discard them before they are encoded.
+            let flush_before_headers = dst.needs_flush_before_headers();
+            if flush_before_headers
+                && !self.pending_open.is_empty()
+                && counts.can_inc_num_send_streams()
+            {
+                return Ok(BufferStatus::CodecFull);
+            }
+
             if let Some(mut stream) = self.pop_pending_open(store, counts) {
                 self.pending_send.push_front(&mut stream);
                 self.try_assign_capacity(&mut stream);
             }
 
-            match self.pop_frame(buffer, store, max_frame_len, counts) {
-                Some(frame) => {
+            match self.pop_frame(buffer, store, max_frame_len, flush_before_headers, counts) {
+                PopFrame::Frame(frame) => {
                     tracing::trace!(?frame, "writing");
 
                     debug_assert_eq!(self.in_flight_data_frame, InFlightData::Nothing);
@@ -592,7 +603,10 @@ impl Prioritize {
                     // overwritten.
                     self.reclaim_frame(buffer, store, dst);
                 }
-                None => {
+                PopFrame::FlushFirst => {
+                    return Ok(BufferStatus::CodecFull);
+                }
+                PopFrame::Empty => {
                     return Ok(BufferStatus::Complete);
                 }
             }
@@ -751,8 +765,9 @@ impl Prioritize {
         buffer: &mut Buffer<Frame<B>>,
         store: &mut Store,
         max_len: usize,
+        flush_before_headers: bool,
         counts: &mut Counts,
-    ) -> Option<Frame<Prioritized<B>>>
+    ) -> PopFrame<Prioritized<B>>
     where
         B: Buf,
     {
@@ -760,7 +775,9 @@ impl Prioritize {
         let _e = span.enter();
 
         loop {
-            let mut stream = self.pending_send.pop(store)?;
+            let Some(mut stream) = self.pending_send.pop(store) else {
+                return PopFrame::Empty;
+            };
             let span = tracing::trace_span!("popped", ?stream.id, ?stream.state);
             let _e = span.enter();
 
@@ -883,6 +900,13 @@ impl Prioritize {
                         stream: stream.key(),
                     }))
                 }
+                Some(frame @ (Frame::Headers(_) | Frame::PushPromise(_)))
+                    if flush_before_headers =>
+                {
+                    stream.pending_send.push_front(buffer, frame);
+                    self.pending_send.push_front(&mut stream);
+                    return PopFrame::FlushFirst;
+                }
                 Some(Frame::PushPromise(pp)) => {
                     let mut pushed = stream.store_mut().find_mut(&pp.promised_id()).unwrap();
                     pushed.is_pending_push = false;
@@ -942,7 +966,7 @@ impl Prioritize {
 
             counts.transition_after(stream);
 
-            return Some(frame);
+            return PopFrame::Frame(frame);
         }
     }
 
