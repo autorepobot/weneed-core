@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: Cloud-V RISC-V
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  linux-gnu:
+    name: Linux GNU / riscv64gc-unknown-linux-gnu
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, milkv-jupiter2]
+    timeout-minutes: 120
+    env:
+      TARGET: riscv64gc-unknown-linux-gnu
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build in Debian 13 (native)
+        shell: bash
+        run: |
+          # Cloud-V's Docker daemon may not share the runner workspace.
+          cid=$(docker run -d -w /src \
+            -e RUST_VERSION -e TARGET -e CARGO_BUILD_JOBS \
+            -e CARGO_INCREMENTAL -e CARGO_PROFILE_TEST_DEBUG \
+            -e CARGO_TERM_COLOR -e DEBIAN_FRONTEND \
+            debian:13 sleep infinity)
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          docker cp "$PWD/." "$cid:/src/"
+          docker exec -i "$cid" bash -se -o pipefail <<'BUILD'
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential cmake ninja-build \
+            clang llvm pkg-config perl python3 binutils tar gzip \
+            bindgen libclang-dev
+          bindgen --version
+          git config --global --add safe.directory /src
+          curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path
+          . "$HOME/.cargo/env"
+          rustup target add "$TARGET"
+          rustup component add clippy
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
+          cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
+          cargo test --locked --workspace --lib --tests --features weneed-runtime/production --target "$TARGET"
+          cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target "$TARGET"
+          binary="target/$TARGET/release/weneed-core"
+          readelf -h "$binary" | grep -iE 'Machine:.*RISC-V'
+          "$binary" --version
+          tar -czf "Weneed-Core-$TARGET.tar.gz" -C "$(dirname "$binary")" weneed-core -C "$PWD" LICENSE THIRD_PARTY_LICENSES
+          BUILD
+          docker cp "$cid:/src/Weneed-Core-$TARGET.tar.gz" "$PWD/"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Weneed-Core-${{ env.TARGET }}
+          path: Weneed-Core-*.tar.gz
+          if-no-files-found: error
