@@ -38,6 +38,7 @@ rcgen.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
 weneed-config-adapter = { path = "../weneed-config-adapter" }
+weneed-platform-net = { path = "../weneed-platform-net" }
 weneed-reality-server-flight = { path = "../weneed-reality-server-flight" }
 weneed-reality-server-runtime = { path = "../weneed-reality-server-runtime" }
 weneed-routing-core = { path = "../weneed-routing-core" }

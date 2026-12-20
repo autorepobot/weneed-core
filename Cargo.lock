@@ -2351,6 +2351,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "weneed-config-adapter",
+ "weneed-platform-net",
  "weneed-reality-server-flight",
  "weneed-reality-server-runtime",
  "weneed-routing-core",

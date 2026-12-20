@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use weneed_config_adapter::{
     CoreConfigPlan, NativeLifecyclePlan, NativeLogLevel, parse_native_config_json,
 };
+use weneed_platform_net::connection_budget::{CoreResourceBudgets, enter_resource_budget_scope};
 use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
@@ -2678,23 +2679,107 @@ fn send_and_expect_tagged_socks5_udp(
     target_addr: SocketAddr,
     expected_tag: u8,
     payload: &[u8],
+    describe_context: impl FnOnce() -> String,
 ) {
-    client_udp
-        .send_to(&encode_socks5_udp_datagram(target_addr, payload), relay_addr)
-        .expect("send SOCKS5 UDP datagram");
+    let payload_text = String::from_utf8_lossy(payload);
+    if let Err(err) = client_udp.send_to(&encode_socks5_udp_datagram(target_addr, payload), relay_addr)
+    {
+        panic!(
+            "send SOCKS5 UDP datagram failed (payload={payload_text:?}, expected_tag={:?}, {}): {err:?}",
+            char::from(expected_tag),
+            describe_context()
+        );
+    }
     let mut rx = [0_u8; 256];
-    let (len, _) = client_udp
-        .recv_from(&mut rx)
-        .expect("receive SOCKS5 UDP reply");
+    let (len, _) = match client_udp.recv_from(&mut rx) {
+        Ok(res) => res,
+        Err(err) => panic!(
+            "receive SOCKS5 UDP reply failed (payload={payload_text:?}, expected_tag={:?}, {}): {err:?}",
+            char::from(expected_tag),
+            describe_context()
+        ),
+    };
     let (source, body) = decode_socks5_udp_datagram(&rx[..len]);
-    assert_eq!(source, target_addr, "SOCKS5 UDP reply source mismatch");
     assert_eq!(
-        body[0], expected_tag,
-        "expected exit responder tag {:?}, got {:?}",
-        char::from(expected_tag),
-        char::from(body[0])
+        source,
+        target_addr,
+        "SOCKS5 UDP reply source mismatch (payload={payload_text:?}, {})",
+        describe_context()
     );
-    assert_eq!(&body[3..], payload, "SOCKS5 UDP echoed payload mismatch");
+    assert_eq!(
+        body[0],
+        expected_tag,
+        "expected exit responder tag {:?}, got {:?} (payload={payload_text:?}, {})",
+        char::from(expected_tag),
+        char::from(body[0]),
+        describe_context()
+    );
+    assert_eq!(
+        &body[3..],
+        payload,
+        "SOCKS5 UDP echoed payload mismatch (payload={payload_text:?}, {})",
+        describe_context()
+    );
+}
+
+fn portal_udp_slot_summary(
+    budgets: &CoreResourceBudgets,
+    portal_core: &CoreInstance,
+    entry_core: &CoreInstance,
+) -> String {
+    let portal_snap = portal_core.control().native_raw_socks_snapshot();
+    let entry_snap = entry_core.control().native_raw_socks_snapshot();
+    format!(
+        "portal_udp_occupied={}, in_dual_udp_occupied={}, portal_snap={portal_snap:?}, entry_snap={entry_snap:?}",
+        budgets.udp_sessions.occupied(),
+        budgets.inbound_udp_session_occupied("in-dual"),
+    )
+}
+
+fn assert_portal_udp_slots_occupied(
+    budgets: &CoreResourceBudgets,
+    inbound_max_sessions: Option<usize>,
+    stage: &str,
+    entry_carrier: &str,
+    global_max_udp_sessions: usize,
+) {
+    assert_eq!(
+        budgets.udp_sessions.occupied(),
+        1,
+        "{stage} ({entry_carrier}, global={global_max_udp_sessions}, inbound={inbound_max_sessions:?}) must hold 1 global UDP session permit"
+    );
+    if inbound_max_sessions.is_some() {
+        assert_eq!(
+            budgets.inbound_udp_session_occupied("in-dual"),
+            1,
+            "{stage} ({entry_carrier}, global={global_max_udp_sessions}, inbound={inbound_max_sessions:?}) must hold 1 in-dual UDP session permit"
+        );
+    }
+}
+
+fn wait_portal_udp_slots_released(
+    budgets: &CoreResourceBudgets,
+    inbound_max_sessions: Option<usize>,
+    stage: &str,
+    entry_carrier: &str,
+    global_max_udp_sessions: usize,
+    portal_core: &CoreInstance,
+    entry_core: &CoreInstance,
+) {
+    let deadline = Instant::now() + IO_BOUND;
+    while Instant::now() < deadline {
+        let global_free = budgets.udp_sessions.occupied() == 0;
+        let inbound_free = inbound_max_sessions.is_none()
+            || budgets.inbound_udp_session_occupied("in-dual") == 0;
+        if global_free && inbound_free {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!(
+        "timed out waiting for Portal UDP permits to release at {stage} ({entry_carrier}, global={global_max_udp_sessions}, inbound={inbound_max_sessions:?}, {})",
+        portal_udp_slot_summary(budgets, portal_core, entry_core)
+    );
 }
 
 fn start_tagged_egress_responder(
@@ -2733,24 +2818,21 @@ fn start_tagged_egress_responder(
     .expect("start tagged egress responder Core")
 }
 
-fn verify_portal_selector_preopened_single_slot_release(
+struct SelectorSingleSlotPorts {
+    portal_tls: u16,
+    portal_quic: u16,
+    eg_alpha: u16,
+    eg_beta: u16,
+    socks_entry: u16,
+}
+
+fn build_selector_single_slot_configs(
+    ports: &SelectorSingleSlotPorts,
     entry_carrier: &str,
     global_max_udp_sessions: usize,
     inbound_max_sessions: Option<usize>,
-    server_dns: &str,
     identity: &GeneratedIdentityWithDer,
-    echo_alpha: &PeerRecordingUdpEchoServer,
-    echo_beta: &PeerRecordingUdpEchoServer,
-) {
-    let portal_tls_port = reserve_tcp_port();
-    let portal_quic_port = reserve_udp_port();
-    let eg_alpha_port = reserve_tcp_port();
-    let eg_beta_port = reserve_tcp_port();
-    let counter_alpha = TcpPassThroughCounter::start(eg_alpha_port);
-    let counter_beta = TcpPassThroughCounter::start(eg_beta_port);
-    let socks_entry_port = reserve_tcp_port();
-    let logical_probe_target = SocketAddr::from((Ipv4Addr::LOCALHOST, echo_alpha.addr.port()));
-
+) -> (Value, Value) {
     let mut dual_settings = json!({
         "carriers": ["tls", "quic"],
         "key": SHARED_KEY_A,
@@ -2771,8 +2853,8 @@ fn verify_portal_selector_preopened_single_slot_release(
                 "tag": "in-dual",
                 "protocol": "nowhere",
                 "listen": [
-                    {"address": "127.0.0.1", "port": portal_tls_port, "networks": ["tcp"]},
-                    {"address": "127.0.0.1", "port": portal_quic_port, "networks": ["udp"]}
+                    {"address": "127.0.0.1", "port": ports.portal_tls, "networks": ["tcp"]},
+                    {"address": "127.0.0.1", "port": ports.portal_quic, "networks": ["udp"]}
                 ],
                 "settings": dual_settings,
                 "security": {
@@ -2780,8 +2862,8 @@ fn verify_portal_selector_preopened_single_slot_release(
                     "settings": {"certificates": [{"cert": identity.cert_pem, "key": identity.key_pem}]}
                 }
             },
-            build_nowhere_portal_inbound_json("eg-portal-a", eg_alpha_port, "tls", SHARED_KEY_B, &identity.cert_pem, &identity.key_pem),
-            build_nowhere_portal_inbound_json("eg-portal-b", eg_beta_port, "tls", SHARED_KEY_B, &identity.cert_pem, &identity.key_pem)
+            build_nowhere_portal_inbound_json("eg-portal-a", ports.eg_alpha, "tls", SHARED_KEY_B, &identity.cert_pem, &identity.key_pem),
+            build_nowhere_portal_inbound_json("eg-portal-b", ports.eg_beta, "tls", SHARED_KEY_B, &identity.cert_pem, &identity.key_pem)
         ],
         "outbound": [
             {"tag": "eg-out-a", "protocol": "nowhereEgress", "settings": {"inbound": "eg-portal-a", "tcpRelay": true, "udpRelay": true}},
@@ -2800,16 +2882,16 @@ fn verify_portal_selector_preopened_single_slot_release(
     });
 
     let entry_target_port = if entry_carrier == "quic" {
-        portal_quic_port
+        ports.portal_quic
     } else {
-        portal_tls_port
+        ports.portal_tls
     };
     let entry_doc = json!({
         "general": {"schema": {"major": 1, "minor": 0}},
         "inbound": [{
             "tag": "socks-in",
             "protocol": "socks",
-            "listen": {"address": "127.0.0.1", "port": socks_entry_port},
+            "listen": {"address": "127.0.0.1", "port": ports.socks_entry},
             "settings": {"versions": ["5"], "udpRelay": true}
         }],
         "outbound": [{
@@ -2829,11 +2911,43 @@ fn verify_portal_selector_preopened_single_slot_release(
         }],
         "route": {"final": "vec-out"}
     });
+    (portal_doc, entry_doc)
+}
 
-    let portal_core = prepare_core(
-        parse_native_config_json(&portal_doc.to_string()).expect("parse selector portal config"),
-        6,
-    )
+fn verify_portal_selector_preopened_single_slot_release(
+    entry_carrier: &str,
+    global_max_udp_sessions: usize,
+    inbound_max_sessions: Option<usize>,
+    server_dns: &str,
+    identity: &GeneratedIdentityWithDer,
+    echo_alpha: &PeerRecordingUdpEchoServer,
+    echo_beta: &PeerRecordingUdpEchoServer,
+) {
+    let ports = SelectorSingleSlotPorts {
+        portal_tls: reserve_tcp_port(),
+        portal_quic: reserve_udp_port(),
+        eg_alpha: reserve_tcp_port(),
+        eg_beta: reserve_tcp_port(),
+        socks_entry: reserve_tcp_port(),
+    };
+    let counter_alpha = TcpPassThroughCounter::start(ports.eg_alpha);
+    let counter_beta = TcpPassThroughCounter::start(ports.eg_beta);
+    let logical_probe_target = SocketAddr::from((Ipv4Addr::LOCALHOST, echo_alpha.addr.port()));
+    let (portal_doc, entry_doc) = build_selector_single_slot_configs(
+        &ports,
+        entry_carrier,
+        global_max_udp_sessions,
+        inbound_max_sessions,
+        identity,
+    );
+
+    let portal_plan =
+        parse_native_config_json(&portal_doc.to_string()).expect("parse selector portal config");
+    let portal_budgets = CoreResourceBudgets::from_limits(portal_plan.limits());
+    let portal_core = {
+        let _budget_scope = enter_resource_budget_scope(Arc::clone(&portal_budgets));
+        prepare_core(portal_plan, 6)
+    }
     .start()
     .expect("start selector portal Core");
     let responder_alpha =
@@ -2850,12 +2964,24 @@ fn verify_portal_selector_preopened_single_slot_release(
     .start()
     .expect("start selector entry Core");
 
-    let socks_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_entry_port));
-    let portal_tls_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, portal_tls_port));
+    let socks_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ports.socks_entry));
+    let portal_tls_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ports.portal_tls));
+    let describe_stage = |stage: &'static str| {
+        let budgets = Arc::clone(&portal_budgets);
+        let portal = &portal_core;
+        let entry = &entry_core;
+        move || {
+            format!(
+                "stage={stage}, carrier={entry_carrier}, global={global_max_udp_sessions}, inbound={inbound_max_sessions:?}, {}",
+                portal_udp_slot_summary(&budgets, portal, entry)
+            )
+        }
+    };
 
     // 1. Claimed active UDP session: echo via A, prove single-slot saturation (SetupResult::FlowLimit = 0x02),
     // keep old SOCKS5 TCP control socket open, switch choose -> eg-out-b (+ repeated idempotent switch),
-    // and verify a fresh SOCKS5 UDP association immediately acquires the freed slot and echoes via B.
+    // wait for Portal's actual UDP budget permits to release, and verify a fresh SOCKS5 UDP association
+    // acquires the freed slot and echoes via B.
     let (held_old_ctrl, held_old_udp, held_old_relay) = open_socks5_udp_associate(socks_addr);
     send_and_expect_tagged_socks5_udp(
         &held_old_udp,
@@ -2863,6 +2989,14 @@ fn verify_portal_selector_preopened_single_slot_release(
         logical_probe_target,
         b'A',
         b"claimed-before-switch",
+        describe_stage("claimed-before-switch"),
+    );
+    assert_portal_udp_slots_occupied(
+        &portal_budgets,
+        inbound_max_sessions,
+        "claimed-before-switch",
+        entry_carrier,
+        global_max_udp_sessions,
     );
     let (saturated_code, saturated_probe) = dial_raw_tls_uot_stream(
         portal_tls_addr,
@@ -2891,6 +3025,15 @@ fn verify_portal_selector_preopened_single_slot_release(
         "repeated selector selection to eg-out-b must be idempotent"
     );
 
+    wait_portal_udp_slots_released(
+        &portal_budgets,
+        inbound_max_sessions,
+        "after-claimed-switch",
+        entry_carrier,
+        global_max_udp_sessions,
+        &portal_core,
+        &entry_core,
+    );
     wait_until("Responder B standby replenished if needed", IO_BOUND, || {
         counter_beta.open_count() >= 1
     });
@@ -2901,33 +3044,43 @@ fn verify_portal_selector_preopened_single_slot_release(
         logical_probe_target,
         b'B',
         b"fresh-after-claimed-cancel",
+        describe_stage("fresh-after-claimed-cancel"),
     );
     drop((fresh_ctrl, fresh_udp));
     drop((held_old_ctrl, held_old_udp));
 
-    // 2. Unclaimed 0-packet UDP session: open raw TLS UoT stream (SetupResult::Ready = 0x00), send 0 datagrams,
-    // prove single-slot saturation (0x02), switch choose -> eg-out-a while unclaimed stream stays open,
-    // and verify a fresh SOCKS5 UDP association over `entry_carrier` immediately echoes via A.
-    let held_unclaimed_tls = {
-        let deadline = Instant::now() + IO_BOUND;
-        loop {
-            let (code, stream) = dial_raw_tls_uot_stream(
-                portal_tls_addr,
-                server_dns,
-                &identity.cert_der,
-                SHARED_KEY_A,
-            );
-            if code == 0x00 {
-                break stream;
-            }
-            assert_eq!(code, 0x02);
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for closed association to free single-slot before unclaimed test"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-    };
+    // 2. Unclaimed 0-packet UDP session: wait for prior association permits to release, open raw TLS UoT
+    // stream (SetupResult::Ready = 0x00), send 0 datagrams, prove single-slot saturation (0x02), switch
+    // choose -> eg-out-a while unclaimed stream stays open, wait for Portal's UDP permits to release, and
+    // verify a fresh SOCKS5 UDP association over `entry_carrier` echoes via A.
+    wait_portal_udp_slots_released(
+        &portal_budgets,
+        inbound_max_sessions,
+        "before-unclaimed-open",
+        entry_carrier,
+        global_max_udp_sessions,
+        &portal_core,
+        &entry_core,
+    );
+    let (unclaimed_code, held_unclaimed_tls) = dial_raw_tls_uot_stream(
+        portal_tls_addr,
+        server_dns,
+        &identity.cert_der,
+        SHARED_KEY_A,
+    );
+    assert_eq!(
+        unclaimed_code,
+        0x00,
+        "unclaimed UoT open must succeed after Portal UDP permits dropped to 0 ({})",
+        describe_stage("unclaimed-open")()
+    );
+    assert_portal_udp_slots_occupied(
+        &portal_budgets,
+        inbound_max_sessions,
+        "unclaimed-before-switch",
+        entry_carrier,
+        global_max_udp_sessions,
+    );
     let (blocked_by_unclaimed, blocked_stream) = dial_raw_tls_uot_stream(
         portal_tls_addr,
         server_dns,
@@ -2947,6 +3100,15 @@ fn verify_portal_selector_preopened_single_slot_release(
         Ok(true),
         "switching selector choose -> eg-out-a must cancel unclaimed pre-opened UoT session"
     );
+    wait_portal_udp_slots_released(
+        &portal_budgets,
+        inbound_max_sessions,
+        "after-unclaimed-switch",
+        entry_carrier,
+        global_max_udp_sessions,
+        &portal_core,
+        &entry_core,
+    );
     wait_until("Responder A standby ready after switch", IO_BOUND, || {
         counter_alpha.open_count() >= 1
     });
@@ -2958,10 +3120,17 @@ fn verify_portal_selector_preopened_single_slot_release(
         logical_probe_target,
         b'A',
         b"fresh-after-unclaimed-cancel",
+        describe_stage("fresh-after-unclaimed-cancel"),
     );
     drop((after_unclaimed_ctrl, after_unclaimed_udp));
     drop(held_unclaimed_tls);
 
+    wait_until("Portal recorded cancelled UoT session", IO_BOUND, || {
+        portal_core
+            .control()
+            .native_raw_socks_snapshot()
+            .is_some_and(|snap| snap.cancelled >= 1)
+    });
     let portal_snap = portal_core
         .control()
         .native_raw_socks_snapshot()
@@ -3121,6 +3290,7 @@ fn verify_selector_non_interrupt_and_non_preopened_controls(
         logical_target,
         b'A',
         b"keep-existing-before-switch",
+        || "control=non-interrupt-before-switch".to_owned(),
     );
     assert_eq!(
         router_core
@@ -3136,6 +3306,7 @@ fn verify_selector_non_interrupt_and_non_preopened_controls(
         logical_target,
         b'B',
         b"new-session-after-non-interrupt-switch",
+        || "control=non-interrupt-new-session".to_owned(),
     );
     send_and_expect_tagged_socks5_udp(
         &keep_first_udp,
@@ -3143,6 +3314,7 @@ fn verify_selector_non_interrupt_and_non_preopened_controls(
         logical_target,
         b'A',
         b"existing-session-stays-on-alpha",
+        || "control=non-interrupt-existing-session".to_owned(),
     );
     drop((keep_second_ctrl, keep_second_udp));
     drop((keep_first_ctrl, keep_first_udp));
@@ -3158,6 +3330,7 @@ fn verify_selector_non_interrupt_and_non_preopened_controls(
         logical_target,
         b'A',
         b"same-assoc-before-switch",
+        || "control=non-preopened-before-switch".to_owned(),
     );
     assert_eq!(
         router_core
@@ -3171,6 +3344,7 @@ fn verify_selector_non_interrupt_and_non_preopened_controls(
         logical_target,
         b'B',
         b"same-assoc-after-switch",
+        || "control=non-preopened-after-switch".to_owned(),
     );
     drop((direct_ctrl, direct_udp));
 
