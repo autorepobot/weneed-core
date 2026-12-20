@@ -365,6 +365,16 @@ impl WorkerPoolLedger {
         })
     }
 
+    /// Returns `true` while any worker in `DrainPending` or `Draining` remains in
+    /// the ledger (either serving active substreams or flushing queued Mux frames
+    /// before removing itself).
+    #[must_use]
+    pub fn has_any_draining(&self) -> bool {
+        self.workers
+            .iter()
+            .any(|w| matches!(w.state, WorkerState::DrainPending | WorkerState::Draining))
+    }
+
     #[must_use]
     pub fn is_draining_idle(&self, worker_id: u64) -> bool {
         self.workers

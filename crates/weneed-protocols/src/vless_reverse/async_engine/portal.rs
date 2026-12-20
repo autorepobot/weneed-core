@@ -38,9 +38,8 @@ use super::runtime::{CloseBudget, DrainSignal, ReverseIoRuntime, ReverseShutdown
 use super::streams::{ReverseUdpReader, ReverseUdpWriter};
 use super::streams::{
     BoxedReadHalf, BoxedWriteHalf, ReverseStreamReader, ReverseStreamWriter,
+    ReverseUploadReady, WRITER_CMD_CAP, WorkerReadHalf, WorkerWriteHalf, WriteLoopExit,
     reverse_pair_payload_cap,
-    ReverseUploadReady, WRITER_CMD_CAP, WorkerReadHalf,
-    WorkerWriteHalf,
 };
 
 mod session;
@@ -182,14 +181,22 @@ impl PortalPool {
     ) -> WorkerFuture {
         if self.0.shutdown_flag.load(Ordering::Acquire) {
             drop(admitted_policy);
-            return Box::pin(async move { write_half.shutdown().await });
+            return Box::pin(async move {
+                write_half
+                    .shutdown_bounded(WorkerWriteHalf::GRACEFUL_SHUTDOWN_BOUND)
+                    .await;
+            });
         }
         if admitted_policy
             .as_ref()
             .is_some_and(crate::connection_policy::AdmittedPolicySession::is_expired_or_cancelled)
         {
             drop(admitted_policy);
-            return Box::pin(async move { write_half.shutdown().await });
+            return Box::pin(async move {
+                write_half
+                    .shutdown_bounded(WorkerWriteHalf::GRACEFUL_SHUTDOWN_BOUND)
+                    .await;
+            });
         }
         let worker_cancel = CancellationToken::new();
         let (writer_tx, writer_rx) = mpsc::channel::<MuxFrame>(WRITER_CMD_CAP);
@@ -201,7 +208,11 @@ impl PortalPool {
                 weneed_platform_net::log_runtime::emit_global_runtime_warn(
                     "vlessReverse", &format!("reverse control channel setup failed: {error}"),
                 );
-                return Box::pin(async move { write_half.shutdown().await });
+                return Box::pin(async move {
+                    write_half
+                        .shutdown_bounded(WorkerWriteHalf::GRACEFUL_SHUTDOWN_BOUND)
+                        .await;
+                });
             }
         };
         let (worker_id, substreams) = {
@@ -211,7 +222,11 @@ impl PortalPool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.0.shutdown_flag.load(Ordering::Acquire) {
-                return Box::pin(async move { write_half.shutdown().await });
+                return Box::pin(async move {
+                    write_half
+                        .shutdown_bounded(WorkerWriteHalf::GRACEFUL_SHUTDOWN_BOUND)
+                        .await;
+                });
             }
             let Some(id) = ledger.try_register_active(self.0.max_workers) else {
                 drop(ledger);
@@ -220,7 +235,11 @@ impl PortalPool {
                     "WARN [vlessReverse] portal `{}` rejected arriving worker: active workers reached maxWorkers ({})",
                     self.0.tag, self.0.max_workers
                 );
-                return Box::pin(async move { write_half.shutdown().await });
+                return Box::pin(async move {
+                    write_half
+                        .shutdown_bounded(WorkerWriteHalf::GRACEFUL_SHUTDOWN_BOUND)
+                        .await;
+                });
             };
             let pair_payload_cap = reverse_pair_payload_cap(write_half.carrier_write_budget());
             let substreams = Arc::new(Substreams::new(
@@ -597,6 +616,55 @@ async fn run_portal_worker_write(
     .await;
 }
 
+enum PortalWriteStep {
+    Completed(bool),
+    IoFailed,
+    Cancelled,
+}
+
+async fn send_portal_frame_or_cancel(
+    write_half: &mut WorkerWriteHalf,
+    frame: MuxFrame,
+    write_cancel: &CancellationToken,
+    inbound_cancel: &CancellationToken,
+) -> PortalWriteStep {
+    let is_ctrl_end = frame.session_id == CONTROL_SESSION_ID && frame.status == MuxStatus::End;
+    tokio::select! {
+        biased;
+        () = write_cancel.cancelled() => PortalWriteStep::Cancelled,
+        () = inbound_cancel.cancelled() => PortalWriteStep::Cancelled,
+        res = write_half.send_mux_frame(frame) => match res {
+            Ok(()) => PortalWriteStep::Completed(is_ctrl_end),
+            Err(_) => PortalWriteStep::IoFailed,
+        },
+    }
+}
+
+async fn send_portal_coalesced_or_cancel(
+    write_half: &mut WorkerWriteHalf,
+    frame: MuxFrame,
+    writer_rx: &mut mpsc::Receiver<MuxFrame>,
+    pending_frame: &mut Option<MuxFrame>,
+    allow_coalesce: bool,
+    write_cancel: &CancellationToken,
+    inbound_cancel: &CancellationToken,
+) -> PortalWriteStep {
+    tokio::select! {
+        biased;
+        () = write_cancel.cancelled() => PortalWriteStep::Cancelled,
+        () = inbound_cancel.cancelled() => PortalWriteStep::Cancelled,
+        res = write_half.send_mux_frames_coalesced(
+            frame,
+            writer_rx,
+            pending_frame,
+            allow_coalesce,
+        ) => match res {
+            Ok(saw_ctrl_end) => PortalWriteStep::Completed(saw_ctrl_end),
+            Err(_) => PortalWriteStep::IoFailed,
+        },
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "parameterized heartbeat interval enables deterministic unit tests without sleeping 10s"
@@ -617,88 +685,107 @@ async fn run_portal_worker_write_with_interval(
     heartbeat.tick().await;
     let mut control_closed = false;
     let mut pending_frame: Option<MuxFrame> = None;
-    loop {
+    let exit_reason = loop {
+        if write_cancel.is_cancelled() || inbound_cancel.is_cancelled() {
+            break WriteLoopExit::ForcedCancel;
+        }
         let drain_wait = drain_notify.wake.notified();
         tokio::pin!(drain_wait);
         drain_wait.as_mut().enable();
         let draining_signaled = control_closed || drain_enqueued.load(Ordering::Acquire);
         if draining_signaled {
-            let mut write_failed = false;
+            let mut stop_exit: Option<WriteLoopExit> = None;
             if let Some(frame) = pending_frame.take() {
-                let is_ctrl_end =
-                    frame.session_id == CONTROL_SESSION_ID && frame.status == MuxStatus::End;
-                if write_half.send_mux_frame(frame).await.is_err() {
-                    write_failed = true;
-                } else if is_ctrl_end {
-                    control_closed = true;
+                match send_portal_frame_or_cancel(
+                    &mut write_half,
+                    frame,
+                    &write_cancel,
+                    &inbound_cancel,
+                )
+                .await
+                {
+                    PortalWriteStep::Completed(saw_end) => control_closed |= saw_end,
+                    PortalWriteStep::IoFailed => stop_exit = Some(WriteLoopExit::IoError),
+                    PortalWriteStep::Cancelled => stop_exit = Some(WriteLoopExit::ForcedCancel),
                 }
             }
-            while !write_failed
-                && let Ok(frame) = writer_rx.try_recv()
-            {
-                let is_ctrl_end =
-                    frame.session_id == CONTROL_SESSION_ID && frame.status == MuxStatus::End;
-                if write_half.send_mux_frame(frame).await.is_err() {
-                    write_failed = true;
+            while stop_exit.is_none() {
+                if write_cancel.is_cancelled() || inbound_cancel.is_cancelled() {
+                    stop_exit = Some(WriteLoopExit::ForcedCancel);
                     break;
                 }
-                if is_ctrl_end {
-                    control_closed = true;
+                let Ok(frame) = writer_rx.try_recv() else {
+                    break;
+                };
+                match send_portal_frame_or_cancel(
+                    &mut write_half,
+                    frame,
+                    &write_cancel,
+                    &inbound_cancel,
+                )
+                .await
+                {
+                    PortalWriteStep::Completed(saw_end) => control_closed |= saw_end,
+                    PortalWriteStep::IoFailed => stop_exit = Some(WriteLoopExit::IoError),
+                    PortalWriteStep::Cancelled => stop_exit = Some(WriteLoopExit::ForcedCancel),
                 }
             }
-            if write_failed {
-                break;
+            if let Some(reason) = stop_exit {
+                break reason;
             }
             let idle = ledger
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_draining_idle(worker_id);
-            // End is enqueued before the ledger's final release. Check the
+            // End is enqueued before the ledger's final release. Re-check the
             // queue after observing idle to cover a concurrent last writer.
-            if idle && pending_frame.is_none() && writer_rx.is_empty() {
-                break;
+            if idle {
+                if pending_frame.is_none() && writer_rx.is_empty() {
+                    break WriteLoopExit::NormalDrain;
+                }
+                continue;
             }
         }
         if let Some(frame) = pending_frame.take() {
-            match write_half
-                .send_mux_frames_coalesced(
-                    frame,
-                    &mut writer_rx,
-                    &mut pending_frame,
-                    !draining_signaled && !control_closed,
-                )
-                .await
+            match send_portal_coalesced_or_cancel(
+                &mut write_half,
+                frame,
+                &mut writer_rx,
+                &mut pending_frame,
+                !draining_signaled && !control_closed,
+                &write_cancel,
+                &inbound_cancel,
+            )
+            .await
             {
-                Ok(saw_ctrl_end) => {
-                    if saw_ctrl_end {
-                        control_closed = true;
-                    }
-                }
-                Err(_) => break,
+                PortalWriteStep::Completed(saw_end) => control_closed |= saw_end,
+                PortalWriteStep::IoFailed => break WriteLoopExit::IoError,
+                PortalWriteStep::Cancelled => break WriteLoopExit::ForcedCancel,
             }
             continue;
         }
         tokio::select! {
             biased;
-            () = write_cancel.cancelled() => break,
-            () = inbound_cancel.cancelled() => break,
+            () = write_cancel.cancelled() => break WriteLoopExit::ForcedCancel,
+            () = inbound_cancel.cancelled() => break WriteLoopExit::ForcedCancel,
             maybe_frame = writer_rx.recv() => {
-                let Some(frame) = maybe_frame else { break };
-                match write_half
-                    .send_mux_frames_coalesced(
-                        frame,
-                        &mut writer_rx,
-                        &mut pending_frame,
-                        !draining_signaled && !control_closed,
-                    )
-                    .await
+                let Some(frame) = maybe_frame else {
+                    break WriteLoopExit::NormalDrain;
+                };
+                match send_portal_coalesced_or_cancel(
+                    &mut write_half,
+                    frame,
+                    &mut writer_rx,
+                    &mut pending_frame,
+                    !draining_signaled && !control_closed,
+                    &write_cancel,
+                    &inbound_cancel,
+                )
+                .await
                 {
-                    Ok(saw_ctrl_end) => {
-                        if saw_ctrl_end {
-                            control_closed = true;
-                        }
-                    }
-                    Err(_) => break,
+                    PortalWriteStep::Completed(saw_end) => control_closed |= saw_end,
+                    PortalWriteStep::IoFailed => break WriteLoopExit::IoError,
+                    PortalWriteStep::Cancelled => break WriteLoopExit::ForcedCancel,
                 }
             }
             () = &mut drain_wait, if draining_signaled => {
@@ -716,14 +803,29 @@ async fn run_portal_worker_write_with_interval(
                     endpoints: None,
                     payload: Some(ctrl),
                 };
-                if write_half.send_mux_frame(frame).await.is_err() {
-                    break;
+                match send_portal_frame_or_cancel(
+                    &mut write_half,
+                    frame,
+                    &write_cancel,
+                    &inbound_cancel,
+                )
+                .await
+                {
+                    PortalWriteStep::Completed(_) => {}
+                    PortalWriteStep::IoFailed => break WriteLoopExit::IoError,
+                    PortalWriteStep::Cancelled => break WriteLoopExit::ForcedCancel,
                 }
             }
         }
-    }
-    write_cancel.cancel();
-    write_half.shutdown().await;
+    };
+    write_half
+        .finish_write_loop(
+            exit_reason,
+            &write_cancel,
+            Some(&inbound_cancel),
+            WorkerWriteHalf::GRACEFUL_SHUTDOWN_BOUND,
+        )
+        .await;
 }
 
 #[derive(Clone)]
@@ -1565,6 +1667,692 @@ mod tests {
                     .unwrap()
             );
         }
+    }
+
+    struct PortalStallingWriteIo {
+        allow_first_bytes: usize,
+        written: Arc<std::sync::atomic::AtomicUsize>,
+        stalled: Arc<tokio::sync::Notify>,
+        flush_called: Arc<AtomicBool>,
+        shutdown_called: Arc<AtomicBool>,
+    }
+
+    impl tokio::io::AsyncWrite for PortalStallingWriteIo {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            if self.allow_first_bytes > 0 {
+                let take = buf.len().min(self.allow_first_bytes);
+                self.allow_first_bytes -= take;
+                self.written.fetch_add(take, Ordering::AcqRel);
+                return std::task::Poll::Ready(Ok(take));
+            }
+            self.stalled.notify_waiters();
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.flush_called.store(true, Ordering::Release);
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.shutdown_called.store(true, Ordering::Release);
+            std::task::Poll::Pending
+        }
+    }
+
+    struct PortalCancelAfterFirstWriteIo {
+        writes_completed: Arc<std::sync::atomic::AtomicUsize>,
+        cancel: CancellationToken,
+        flush_count: Arc<std::sync::atomic::AtomicUsize>,
+        shutdown_called: Arc<AtomicBool>,
+    }
+
+    impl tokio::io::AsyncWrite for PortalCancelAfterFirstWriteIo {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let prev = self.writes_completed.fetch_add(1, Ordering::AcqRel);
+            if prev == 0 {
+                self.cancel.cancel();
+            }
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let prev = self.flush_count.fetch_add(1, Ordering::AcqRel);
+            if prev == 0 {
+                // Allow frame 1's write_all_raw flush so control reaches loop top with pending_frame.
+                std::task::Poll::Ready(Ok(()))
+            } else {
+                std::task::Poll::Pending
+            }
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.shutdown_called.store(true, Ordering::Release);
+            std::task::Poll::Pending
+        }
+    }
+
+    struct PortalFailingWriteIo {
+        flush_called: Arc<AtomicBool>,
+        shutdown_called: Arc<AtomicBool>,
+    }
+
+    impl tokio::io::AsyncWrite for PortalFailingWriteIo {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated write failure",
+            )))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.flush_called.store(true, Ordering::Release);
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.shutdown_called.store(true, Ordering::Release);
+            std::task::Poll::Pending
+        }
+    }
+
+    struct PortalStallingShutdownIo {
+        shutdown_entered: Arc<Notify>,
+    }
+
+    impl tokio::io::AsyncWrite for PortalStallingShutdownIo {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.shutdown_entered.notify_waiters();
+            std::task::Poll::Pending
+        }
+    }
+
+    struct PortalWriteGate {
+        state: Mutex<(bool, Option<std::task::Waker>)>,
+        paused: Notify,
+    }
+
+    impl PortalWriteGate {
+        fn new(open: bool) -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new((open, None)),
+                paused: Notify::new(),
+            })
+        }
+
+        fn close(&self) {
+            self.state.lock().expect("gate").0 = false;
+        }
+
+        fn open(&self) {
+            let waker = {
+                let mut g = self.state.lock().expect("gate");
+                g.0 = true;
+                g.1.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+    }
+
+    struct PortalGatedWriteIo<W> {
+        inner: W,
+        gate: Arc<PortalWriteGate>,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for PortalGatedWriteIo<W> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            {
+                let mut g = self.gate.state.lock().expect("gate");
+                if !g.0 {
+                    g.1 = Some(cx.waker().clone());
+                    drop(g);
+                    self.gate.paused.notify_waiters();
+                    return std::task::Poll::Pending;
+                }
+            }
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    fn make_portal_large_frame(sid: u16, fill: u8) -> MuxFrame {
+        MuxFrame {
+            session_id: sid,
+            status: MuxStatus::Keep,
+            opt: MUX_OPT_DATA,
+            target: None,
+            endpoints: None,
+            payload: Some(vec![fill; 6_000]),
+        }
+    }
+
+    #[tokio::test]
+    async fn portal_write_loop_honors_cancel_with_pending_frames_backpressure_and_graceful_drain() {
+        // Sub-case A: continuous uncoalesceable frames keep `pending_frame` populated;
+        // inbound_cancel must stop immediately after the first write AND skip flush/shutdown.
+        let ledger = Arc::new(Mutex::new(WorkerPoolLedger::new(2, 2)));
+        let wid = ledger.lock().expect("ledger").register_connecting();
+        assert!(ledger.lock().expect("ledger").mark_active(wid));
+        let drain_notify = Arc::new(DrainSignal::default());
+        let drain_enqueued = Arc::new(AtomicBool::new(false));
+        let write_cancel = CancellationToken::new();
+        let inbound_cancel = CancellationToken::new();
+        let writes_completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flush_count_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shutdown_called_a = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<MuxFrame>(16);
+        for i in 1..=8_u8 {
+            tx.try_send(make_portal_large_frame(u16::from(i), i))
+                .expect("enqueue frame");
+        }
+        let write_half = WorkerWriteHalf::Plain {
+            io: Box::pin(PortalCancelAfterFirstWriteIo {
+                writes_completed: Arc::clone(&writes_completed),
+                cancel: inbound_cancel.clone(),
+                flush_count: Arc::clone(&flush_count_a),
+                shutdown_called: Arc::clone(&shutdown_called_a),
+            }),
+            carrier_write_budget: Some(10_000),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_portal_worker_write_with_interval(
+                wid,
+                Arc::clone(&ledger),
+                Arc::clone(&drain_notify),
+                Arc::clone(&drain_enqueued),
+                write_half,
+                rx,
+                write_cancel.clone(),
+                inbound_cancel.clone(),
+                Duration::from_secs(60),
+            ),
+        )
+        .await
+        .expect("portal write loop must exit promptly on inbound_cancel with pending_frame");
+        assert_eq!(
+            writes_completed.load(Ordering::Acquire),
+            1,
+            "portal write loop must stop before draining pending_frame after cancellation"
+        );
+        assert!(
+            flush_count_a.load(Ordering::Acquire) <= 1 && !shutdown_called_a.load(Ordering::Acquire),
+            "top-of-loop forced cancel must skip graceful shutdown flush/shutdown"
+        );
+        assert!(write_cancel.is_cancelled());
+
+        // Sub-case B: forced write_cancel during stalled mid-frame write aborts without flush/shutdown.
+        let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        let flush_called = Arc::new(AtomicBool::new(false));
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let stalled_wait = stalled.notified();
+        tokio::pin!(stalled_wait);
+        stalled_wait.as_mut().enable();
+
+        let write_cancel_b = CancellationToken::new();
+        let inbound_cancel_b = CancellationToken::new();
+        let (tx_b, rx_b) = mpsc::channel::<MuxFrame>(4);
+        tx_b.try_send(make_portal_large_frame(1, 0xaa))
+            .expect("enqueue frame");
+        let write_half_b = WorkerWriteHalf::Plain {
+            io: Box::pin(PortalStallingWriteIo {
+                allow_first_bytes: 24,
+                written: Arc::clone(&written),
+                stalled: Arc::clone(&stalled),
+                flush_called: Arc::clone(&flush_called),
+                shutdown_called: Arc::clone(&shutdown_called),
+            }),
+            carrier_write_budget: Some(16_384),
+        };
+        let handle_b = tokio::spawn(run_portal_worker_write_with_interval(
+            wid,
+            Arc::clone(&ledger),
+            Arc::clone(&drain_notify),
+            Arc::clone(&drain_enqueued),
+            write_half_b,
+            rx_b,
+            write_cancel_b.clone(),
+            inbound_cancel_b,
+            Duration::from_secs(60),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), stalled_wait)
+            .await
+            .expect("stalling portal IO must be reached");
+        assert_eq!(written.load(Ordering::Acquire), 24);
+        write_cancel_b.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle_b)
+            .await
+            .expect("stalled portal write must abort immediately on write_cancel")
+            .expect("portal write task join");
+        assert!(
+            !flush_called.load(Ordering::Acquire) && !shutdown_called.load(Ordering::Acquire),
+            "aborted mid-frame portal write must skip graceful flush/shutdown"
+        );
+
+        // Sub-case C: underlying I/O error skips flush/shutdown instead of flushing damaged stream.
+        let flush_called_err = Arc::new(AtomicBool::new(false));
+        let shutdown_called_err = Arc::new(AtomicBool::new(false));
+        let (tx_err, rx_err) = mpsc::channel::<MuxFrame>(4);
+        tx_err
+            .try_send(make_portal_large_frame(1, 0xee))
+            .expect("enqueue frame");
+        let write_half_err = WorkerWriteHalf::Plain {
+            io: Box::pin(PortalFailingWriteIo {
+                flush_called: Arc::clone(&flush_called_err),
+                shutdown_called: Arc::clone(&shutdown_called_err),
+            }),
+            carrier_write_budget: Some(16_384),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_portal_worker_write_with_interval(
+                wid,
+                Arc::clone(&ledger),
+                Arc::clone(&drain_notify),
+                Arc::clone(&drain_enqueued),
+                write_half_err,
+                rx_err,
+                CancellationToken::new(),
+                CancellationToken::new(),
+                Duration::from_secs(60),
+            ),
+        )
+        .await
+        .expect("portal write loop must exit promptly on write I/O error");
+        assert!(
+            !flush_called_err.load(Ordering::Acquire) && !shutdown_called_err.load(Ordering::Acquire),
+            "write I/O error must skip graceful flush/shutdown"
+        );
+
+        // Sub-case D: forced cancel interrupts a stalled graceful shutdown promptly.
+        let shutdown_entered = Arc::new(Notify::new());
+        let shutdown_wait = shutdown_entered.notified();
+        tokio::pin!(shutdown_wait);
+        shutdown_wait.as_mut().enable();
+        let write_cancel_d = CancellationToken::new();
+        let (tx_d, rx_d) = mpsc::channel::<MuxFrame>(4);
+        drop(tx_d);
+        let write_half_d = WorkerWriteHalf::Plain {
+            io: Box::pin(PortalStallingShutdownIo {
+                shutdown_entered: Arc::clone(&shutdown_entered),
+            }),
+            carrier_write_budget: None,
+        };
+        let handle_d = tokio::spawn(run_portal_worker_write_with_interval(
+            wid,
+            Arc::clone(&ledger),
+            Arc::clone(&drain_notify),
+            Arc::clone(&drain_enqueued),
+            write_half_d,
+            rx_d,
+            write_cancel_d.clone(),
+            CancellationToken::new(),
+            Duration::from_secs(60),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), shutdown_wait)
+            .await
+            .expect("normal drain must reach graceful shutdown");
+        write_cancel_d.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle_d)
+            .await
+            .expect("forced cancel must interrupt stalled graceful shutdown promptly")
+            .expect("stalled shutdown join");
+
+        // Sub-case E: graceful draining delivers all queued frames intact without truncation.
+        let ledger_c = Arc::new(Mutex::new(WorkerPoolLedger::new(2, 2)));
+        let wid_c = ledger_c.lock().expect("ledger").register_connecting();
+        assert!(ledger_c.lock().expect("ledger").mark_active(wid_c));
+        let transition = ledger_c.lock().expect("ledger").begin_drain(wid_c);
+        assert!(transition.transitioned);
+        assert!(ledger_c.lock().expect("ledger").is_draining_idle(wid_c));
+        let drain_notify_c = Arc::new(DrainSignal::default());
+        let drain_enqueued_c = Arc::new(AtomicBool::new(true));
+        let (portal_io, peer_io) = tokio::io::duplex(256 * 1024);
+        let (_, pw) = tokio::io::split(portal_io);
+        let (peer_r, _) = tokio::io::split(peer_io);
+        let mut peer_read = WorkerReadHalf::Plain {
+            prefix: Vec::new(),
+            prefix_off: 0,
+            io: Box::pin(peer_r),
+        };
+        let (tx_c, rx_c) = mpsc::channel::<MuxFrame>(8);
+        for i in 1..=3_u8 {
+            tx_c.try_send(make_portal_large_frame(u16::from(i), i * 10))
+                .expect("enqueue draining frame");
+        }
+        tx_c.try_send(MuxFrame {
+            session_id: CONTROL_SESSION_ID,
+            status: MuxStatus::End,
+            opt: 0,
+            target: None,
+            endpoints: None,
+            payload: None,
+        })
+        .expect("enqueue control end");
+        let write_half_c = WorkerWriteHalf::Plain {
+            io: Box::pin(pw),
+            carrier_write_budget: Some(10_000),
+        };
+        let writer_c = tokio::spawn(run_portal_worker_write_with_interval(
+            wid_c,
+            ledger_c,
+            drain_notify_c,
+            drain_enqueued_c,
+            write_half_c,
+            rx_c,
+            CancellationToken::new(),
+            CancellationToken::new(),
+            Duration::from_secs(60),
+        ));
+        let mut received_frames = Vec::new();
+        while let Ok(frame) =
+            tokio::time::timeout(Duration::from_secs(2), peer_read.read_mux_frame())
+                .await
+                .expect("read draining frame")
+        {
+            received_frames.push(frame);
+        }
+        writer_c.await.expect("graceful drain task join");
+        assert_eq!(received_frames.len(), 4);
+        for (idx, frame) in received_frames.iter().take(3).enumerate() {
+            let fill_idx = u8::try_from(idx + 1).expect("fill_idx");
+            assert_eq!(frame.session_id, u16::from(fill_idx));
+            assert_eq!(frame.payload.as_deref().map(<[u8]>::len), Some(6_000));
+            assert!(
+                frame
+                    .payload
+                    .as_deref()
+                    .expect("payload")
+                    .iter()
+                    .all(|&b| b == fill_idx * 10)
+            );
+        }
+        assert_eq!(received_frames[3].session_id, CONTROL_SESSION_ID);
+        assert_eq!(received_frames[3].status, MuxStatus::End);
+    }
+
+    #[tokio::test]
+    async fn portal_begin_finish_shutdown_drains_queued_frames_and_bounds_stalled_workers() {
+        // Part 1: real begin_shutdown -> finish_shutdown must wait for queued final business
+        // frames and substream End to flush after active_substreams drops to 0.
+        let pool = test_portal_pool(10);
+        let gate = PortalWriteGate::new(true);
+        let (portal_io, peer_io) = tokio::io::duplex(256 * 1024);
+        let (pr, pw) = tokio::io::split(portal_io);
+        let (peer_r, _peer_w) = tokio::io::split(peer_io);
+        let mut peer_read = WorkerReadHalf::Plain {
+            prefix: Vec::new(),
+            prefix_off: 0,
+            io: Box::pin(peer_r),
+        };
+        let inbound_cancel = CancellationToken::new();
+        pool.accept_worker(
+            [0x42u8; 16],
+            WorkerReadHalf::Plain {
+                prefix: Vec::new(),
+                prefix_off: 0,
+                io: Box::pin(pr),
+            },
+            WorkerWriteHalf::Plain {
+                io: Box::pin(PortalGatedWriteIo {
+                    inner: pw,
+                    gate: Arc::clone(&gate),
+                }),
+                carrier_write_budget: Some(16_384),
+            },
+            None,
+            inbound_cancel,
+        );
+
+        // Drain initial control New frame so worker is live.
+        let ctrl_new = tokio::time::timeout(Duration::from_secs(5), peer_read.read_mux_frame())
+            .await
+            .expect("ctrl new timeout")
+            .expect("ctrl new frame");
+        assert_eq!(ctrl_new.session_id, CONTROL_SESSION_ID);
+        assert_eq!(ctrl_new.status, MuxStatus::New);
+
+        let target = Destination::new(
+            weneed_routing_core::Network::Tcp,
+            weneed_routing_core::Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            8080,
+        );
+        let opened = pool
+            .open_substream(
+                &target,
+                None,
+                None,
+                Instant::now() + Duration::from_secs(5),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("open substream");
+        let sub_sid = opened.id;
+        let sub_new = tokio::time::timeout(Duration::from_secs(5), peer_read.read_mux_frame())
+            .await
+            .expect("sub new timeout")
+            .expect("sub new frame");
+        assert_eq!(sub_new.session_id, sub_sid);
+        assert_eq!(sub_new.status, MuxStatus::New);
+
+        // Pause the underlying writer, then enqueue final business payloads, initiate shutdown,
+        // and close the substream so active_substreams drops to 0 while frames remain queued.
+        let paused_wait = gate.paused.notified();
+        tokio::pin!(paused_wait);
+        paused_wait.as_mut().enable();
+        gate.close();
+
+        let payloads: [&[u8]; 3] = [b"final-chunk-1", b"final-chunk-2", b"final-chunk-3"];
+        for p in payloads {
+            opened
+                .writer
+                .send(MuxFrame {
+                    session_id: sub_sid,
+                    status: MuxStatus::Keep,
+                    opt: MUX_OPT_DATA,
+                    target: None,
+                    endpoints: None,
+                    payload: Some(p.to_vec()),
+                })
+                .await
+                .expect("enqueue business payload");
+        }
+        pool.begin_shutdown();
+        // Emitting substream End decrements active_substreams to 0 while writer is still gated.
+        opened.closer.emit_end();
+        drop(opened);
+
+        tokio::time::timeout(Duration::from_secs(5), paused_wait)
+            .await
+            .expect("gated writer must pause on queued drain frames");
+        assert!(
+            !pool
+                .0
+                .ledger
+                .lock()
+                .expect("ledger")
+                .has_any_draining_with_active(),
+            "active_substreams must already be 0 while queued frames are still blocked"
+        );
+        assert!(
+            pool.0.ledger.lock().expect("ledger").has_any_draining(),
+            "draining worker must remain tracked until queued writes finish"
+        );
+
+        let pool_finish = pool.clone();
+        let finish_task = tokio::task::spawn_blocking(move || {
+            pool_finish.finish_shutdown(CloseBudget {
+                start: Instant::now(),
+                limit: Duration::from_secs(30),
+                trigger: DrainTrigger::Reload {
+                    reload_drain_secs: 30,
+                },
+            })
+        });
+
+        pool.0.drain_notify.wait_for_drain_waiter().await;
+        assert!(!finish_task.is_finished(), "worker still has a gated write");
+        gate.open();
+
+        let mut received_data = Vec::new();
+        let mut saw_sub_end = false;
+        let mut saw_ctrl_end = false;
+        while let Ok(frame) =
+            tokio::time::timeout(Duration::from_secs(5), peer_read.read_mux_frame())
+                .await
+                .expect("peer read timeout")
+        {
+            if frame.session_id == sub_sid {
+                match frame.status {
+                    MuxStatus::Keep => {
+                        if let Some(p) = frame.payload {
+                            received_data.extend_from_slice(&p);
+                        }
+                    }
+                    MuxStatus::End => saw_sub_end = true,
+                    _ => {}
+                }
+            } else if frame.session_id == CONTROL_SESSION_ID && frame.status == MuxStatus::End {
+                saw_ctrl_end = true;
+            }
+        }
+        let report = tokio::time::timeout(Duration::from_secs(5), finish_task)
+            .await
+            .expect("finish_shutdown join timeout")
+            .expect("finish_shutdown join");
+        assert!(report.clean(), "expected clean shutdown report: {report:?}");
+        assert_eq!(
+            received_data,
+            b"final-chunk-1final-chunk-2final-chunk-3",
+            "normal begin_shutdown->finish_shutdown must not drop queued business frames"
+        );
+        assert!(saw_sub_end, "substream End must be delivered during normal drain");
+        assert!(saw_ctrl_end, "control End must be delivered during normal drain");
+
+        // Part 2: permanently backpressured writer exceeding close budget is force-cancelled and
+        // aborts promptly without stalling inside flush/shutdown.
+        let pool2 = test_portal_pool(1);
+        let written2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stalled2 = Arc::new(Notify::new());
+        let flush2 = Arc::new(AtomicBool::new(false));
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let stalled2_wait = stalled2.notified();
+        tokio::pin!(stalled2_wait);
+        stalled2_wait.as_mut().enable();
+        let (portal_r2, _peer_w2) = tokio::io::duplex(4096);
+        pool2.accept_worker(
+            [0x42u8; 16],
+            WorkerReadHalf::Plain {
+                prefix: Vec::new(),
+                prefix_off: 0,
+                io: Box::pin(portal_r2),
+            },
+            WorkerWriteHalf::Plain {
+                io: Box::pin(PortalStallingWriteIo {
+                    allow_first_bytes: 8,
+                    written: Arc::clone(&written2),
+                    stalled: Arc::clone(&stalled2),
+                    flush_called: Arc::clone(&flush2),
+                    shutdown_called: Arc::clone(&shutdown2),
+                }),
+                carrier_write_budget: Some(16_384),
+            },
+            None,
+            CancellationToken::new(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), stalled2_wait)
+            .await
+            .expect("stalled worker must block on backpressured write");
+
+        pool2.begin_shutdown();
+        let report2 = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio::task::spawn_blocking(move || {
+                pool2.finish_shutdown(CloseBudget {
+                    start: Instant::now(),
+                    limit: Duration::from_secs(5),
+                    trigger: DrainTrigger::Reload {
+                        reload_drain_secs: 1,
+                    },
+                })
+            }),
+        )
+        .await
+        .expect("budget-exhausted finish_shutdown must return promptly")
+        .expect("finish_shutdown join");
+        assert!(report2.clean(), "forced abort on exhausted budget must reap cleanly: {report2:?}");
+        assert!(
+            !flush2.load(Ordering::Acquire) && !shutdown2.load(Ordering::Acquire),
+            "forced cancellation on exhausted drain budget must skip flush/shutdown"
+        );
     }
 }
 

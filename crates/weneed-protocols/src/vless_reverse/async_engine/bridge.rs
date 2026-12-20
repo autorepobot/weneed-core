@@ -37,11 +37,13 @@ use super::super::wire::{
 };
 use super::runtime::{CloseBudget, DrainSignal, ReverseIoRuntime, ReverseShutdown};
 use super::streams::{
-    SUBSTREAM_CHANNEL_CAP, WRITER_CMD_CAP, WorkerReadHalf, WorkerWriteHalf,
+    SUBSTREAM_CHANNEL_CAP, WRITER_CMD_CAP, WorkerReadHalf, WorkerWriteHalf, WriteLoopExit,
     reverse_pair_payload_cap,
 };
 
 mod dial;
+#[cfg(test)]
+mod drain_read_tests;
 
 type ReadSubMap = Arc<Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>>;
 
@@ -390,6 +392,17 @@ impl BridgePool {
             .clear();
     }
 
+    fn is_worker_draining(&self, worker_id: u64) -> bool {
+        matches!(
+            self.0
+                .ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .state_of(worker_id),
+            Some(WorkerState::DrainPending | WorkerState::Draining)
+        )
+    }
+
     fn is_worker_draining_idle(&self, worker_id: u64) -> bool {
         self.0
             .ledger
@@ -429,43 +442,43 @@ impl BridgePool {
         let control_timeout = self.0.control_inactivity_timeout;
         let mut drain_deadline: Option<Instant> = None;
         let mut graceful_drain_complete = false;
-        loop {
-            let drain_notified = self.0.drain_notify.wake.notified();
-            tokio::pin!(drain_notified);
-            drain_notified.as_mut().enable();
-            let is_draining = drain_flag.load(Ordering::Acquire);
-            if is_draining && self.is_worker_draining_idle(worker_id) {
-                graceful_drain_complete = true;
-                break;
-            }
-            let sleep_until = *last_ctrl
+        'frames: loop {
+            let idle_deadline = *last_ctrl
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 + control_timeout;
-            let frame = tokio::select! {
-                biased;
-                () = read_cancel.cancelled() => break,
-                () = wait_optional_deadline(drain_deadline), if drain_deadline.is_some() => {
-                    eprintln!(
-                        "WARN [vlessReverse] bridge worker {} exceeded drainTimeoutSecs ({}s); forcing close",
-                        worker_id, self.0.drain_timeout_secs
-                    );
-                    break;
+            // A read owns the partially consumed length, metadata and payload. Rechecking
+            // pool state must keep that same read alive until we retire the connection.
+            let read = read_half.read_mux_frame();
+            tokio::pin!(read);
+            let frame = loop {
+                let drain_notified = self.0.drain_notify.wake.notified();
+                tokio::pin!(drain_notified);
+                drain_notified.as_mut().enable();
+                let is_draining = drain_flag.load(Ordering::Acquire)
+                    || self.0.shutdown.is_cancelled()
+                    || self.is_worker_draining(worker_id);
+                if is_draining && self.is_worker_draining_idle(worker_id) {
+                    graceful_drain_complete = true;
+                    break 'frames;
                 }
-                () = &mut drain_notified, if is_draining => {
-                    if self.is_worker_draining_idle(worker_id) {
-                        graceful_drain_complete = true;
-                        break;
+                tokio::select! {
+                    biased;
+                    () = read_cancel.cancelled() => break 'frames,
+                    () = wait_optional_deadline(drain_deadline), if drain_deadline.is_some() => {
+                        eprintln!(
+                            "WARN [vlessReverse] bridge worker {} exceeded drainTimeoutSecs ({}s); forcing close",
+                            worker_id, self.0.drain_timeout_secs
+                        );
+                        break 'frames;
                     }
-                    continue;
-                }
-                () = tokio::time::sleep_until(sleep_until.into()), if !is_draining => {
-                    // 60s inactivity without control heartbeat -> recycle worker.
-                    break;
-                }
-                res = read_half.read_mux_frame() => match res {
-                    Ok(f) => f,
-                    Err(_) => break,
+                    () = self.0.shutdown.cancelled(), if !is_draining => {}
+                    () = &mut drain_notified, if is_draining => {}
+                    () = tokio::time::sleep_until(idle_deadline.into()), if !is_draining => break 'frames,
+                    res = &mut read => match res {
+                        Ok(frame) => break frame,
+                        Err(_) => break 'frames,
+                    }
                 }
             };
             if frame.status == MuxStatus::KeepAlive {
@@ -843,6 +856,7 @@ impl BridgePool {
         self.0.dial_semaphore.close();
         self.0.ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retire_all();
         self.0.dial_notify.notify_waiters();
+        self.0.drain_notify.notify_waiters();
     }
 
     pub(super) fn finish_shutdown(&self, budget: CloseBudget) -> ReverseShutdown {
@@ -876,34 +890,46 @@ async fn run_bridge_write_loop(
     write_cancel: CancellationToken,
 ) {
     let mut pending_frame: Option<MuxFrame> = None;
-    loop {
-        if let Some(frame) = pending_frame.take() {
-            if write_half
-                .send_mux_frames_coalesced(frame, &mut writer_rx, &mut pending_frame, true)
-                .await
-                .is_err()
-            {
-                break;
-            }
-            continue;
+    let exit_reason = loop {
+        if write_cancel.is_cancelled() {
+            break WriteLoopExit::ForcedCancel;
         }
-        tokio::select! {
-            biased;
-            () = write_cancel.cancelled() => break,
-            frame = writer_rx.recv() => {
-                let Some(frame) = frame else { break };
-                if write_half
-                    .send_mux_frames_coalesced(frame, &mut writer_rx, &mut pending_frame, true)
-                    .await
-                    .is_err()
-                {
-                    break;
+        let frame = if let Some(frame) = pending_frame.take() {
+            frame
+        } else {
+            tokio::select! {
+                biased;
+                () = write_cancel.cancelled() => break WriteLoopExit::ForcedCancel,
+                maybe_frame = writer_rx.recv() => {
+                    let Some(frame) = maybe_frame else {
+                        break WriteLoopExit::NormalDrain;
+                    };
+                    frame
                 }
             }
+        };
+        let send_outcome = tokio::select! {
+            biased;
+            () = write_cancel.cancelled() => break WriteLoopExit::ForcedCancel,
+            res = write_half.send_mux_frames_coalesced(
+                frame,
+                &mut writer_rx,
+                &mut pending_frame,
+                true,
+            ) => res,
+        };
+        if send_outcome.is_err() {
+            break WriteLoopExit::IoError;
         }
-    }
-    write_cancel.cancel();
-    write_half.shutdown().await;
+    };
+    write_half
+        .finish_write_loop(
+            exit_reason,
+            &write_cancel,
+            None,
+            WorkerWriteHalf::GRACEFUL_SHUTDOWN_BOUND,
+        )
+        .await;
 }
 
 fn build_bridge_tcp_connect(
@@ -1549,6 +1575,659 @@ mod tests {
             .await
             .expect("bridge worker did not close after last substream ended")
             .unwrap();
+    }
+
+    struct StallingWriteIo {
+        allow_first_bytes: usize,
+        written: Arc<AtomicUsize>,
+        stalled: Arc<tokio::sync::Notify>,
+        flush_called: Arc<AtomicBool>,
+        shutdown_called: Arc<AtomicBool>,
+    }
+
+    impl tokio::io::AsyncWrite for StallingWriteIo {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            if self.allow_first_bytes > 0 {
+                let take = buf.len().min(self.allow_first_bytes);
+                self.allow_first_bytes -= take;
+                self.written.fetch_add(take, Ordering::AcqRel);
+                return std::task::Poll::Ready(Ok(take));
+            }
+            self.stalled.notify_waiters();
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.flush_called.store(true, Ordering::Release);
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.shutdown_called.store(true, Ordering::Release);
+            std::task::Poll::Pending
+        }
+    }
+
+    struct CancelAfterFirstWriteIo {
+        writes_completed: Arc<AtomicUsize>,
+        cancel: CancellationToken,
+        flush_count: Arc<AtomicUsize>,
+        shutdown_called: Arc<AtomicBool>,
+    }
+
+    impl tokio::io::AsyncWrite for CancelAfterFirstWriteIo {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let prev = self.writes_completed.fetch_add(1, Ordering::AcqRel);
+            if prev == 0 {
+                self.cancel.cancel();
+            }
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let prev = self.flush_count.fetch_add(1, Ordering::AcqRel);
+            if prev == 0 {
+                // Allow frame 1's write_all_raw flush so control reaches loop top with pending_frame.
+                std::task::Poll::Ready(Ok(()))
+            } else {
+                std::task::Poll::Pending
+            }
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.shutdown_called.store(true, Ordering::Release);
+            std::task::Poll::Pending
+        }
+    }
+
+    struct FailingWriteIo {
+        flush_called: Arc<AtomicBool>,
+        shutdown_called: Arc<AtomicBool>,
+    }
+
+    impl tokio::io::AsyncWrite for FailingWriteIo {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated bridge write error",
+            )))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.flush_called.store(true, Ordering::Release);
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.shutdown_called.store(true, Ordering::Release);
+            std::task::Poll::Pending
+        }
+    }
+
+    struct StallingShutdownIo {
+        shutdown_entered: Arc<Notify>,
+    }
+
+    impl tokio::io::AsyncWrite for StallingShutdownIo {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.shutdown_entered.notify_waiters();
+            std::task::Poll::Pending
+        }
+    }
+
+    struct BridgeWriteGate {
+        state: Mutex<(bool, Option<std::task::Waker>)>,
+        paused: Notify,
+    }
+
+    impl BridgeWriteGate {
+        fn new(open: bool) -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new((open, None)),
+                paused: Notify::new(),
+            })
+        }
+
+        fn open(&self) {
+            let waker = {
+                let mut g = self.state.lock().expect("gate");
+                g.0 = true;
+                g.1.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+    }
+
+    struct BridgeGatedWriteIo<W> {
+        inner: W,
+        gate: Arc<BridgeWriteGate>,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for BridgeGatedWriteIo<W> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            {
+                let mut g = self.gate.state.lock().expect("gate");
+                if !g.0 {
+                    g.1 = Some(cx.waker().clone());
+                    drop(g);
+                    self.gate.paused.notify_waiters();
+                    return std::task::Poll::Pending;
+                }
+            }
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    fn make_large_uncoalesceable_mux_frame(sid: u16) -> MuxFrame {
+        MuxFrame {
+            session_id: sid,
+            status: MuxStatus::Keep,
+            opt: MUX_OPT_DATA,
+            target: None,
+            endpoints: None,
+            payload: Some(vec![0x77_u8; 6_000]),
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_write_loop_honors_cancel_with_pending_frames_and_stalled_backpressure() {
+        // Sub-case A: continuous non-coalesceable frames keep `pending_frame` populated;
+        // cancellation must stop immediately AND skip flush/shutdown.
+        let cancel = CancellationToken::new();
+        let writes_completed = Arc::new(AtomicUsize::new(0));
+        let flush_count_a = Arc::new(AtomicUsize::new(0));
+        let shutdown_called_a = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<MuxFrame>(16);
+        for i in 1..=8_u16 {
+            tx.try_send(make_large_uncoalesceable_mux_frame(i))
+                .expect("enqueue frame");
+        }
+        let write_half = WorkerWriteHalf::Plain {
+            io: Box::pin(CancelAfterFirstWriteIo {
+                writes_completed: Arc::clone(&writes_completed),
+                cancel: cancel.clone(),
+                flush_count: Arc::clone(&flush_count_a),
+                shutdown_called: Arc::clone(&shutdown_called_a),
+            }),
+            // 10_000 B budget holds one ~6_008 B frame but not two, forcing `pending_frame`.
+            carrier_write_budget: Some(10_000),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_bridge_write_loop(write_half, rx, cancel.clone()),
+        )
+        .await
+        .expect("bridge write loop must exit promptly when cancelled with pending_frame");
+        assert_eq!(
+            writes_completed.load(Ordering::Acquire),
+            1,
+            "loop must exit on cancellation before draining pending_frame"
+        );
+        assert!(
+            flush_count_a.load(Ordering::Acquire) <= 1 && !shutdown_called_a.load(Ordering::Acquire),
+            "top-of-loop forced cancel must skip graceful shutdown flush/shutdown"
+        );
+
+        // Sub-case B: forced cancellation during a stalled mid-frame write aborts promptly
+        // without calling flush/shutdown (which would stall or flush a truncated frame).
+        let written = Arc::new(AtomicUsize::new(0));
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        let flush_called = Arc::new(AtomicBool::new(false));
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let stalled_wait = stalled.notified();
+        tokio::pin!(stalled_wait);
+        stalled_wait.as_mut().enable();
+
+        let stall_cancel = CancellationToken::new();
+        let (tx2, rx2) = mpsc::channel::<MuxFrame>(4);
+        tx2.try_send(make_large_uncoalesceable_mux_frame(1))
+            .expect("enqueue frame");
+        let write_half2 = WorkerWriteHalf::Plain {
+            io: Box::pin(StallingWriteIo {
+                allow_first_bytes: 32,
+                written: Arc::clone(&written),
+                stalled: Arc::clone(&stalled),
+                flush_called: Arc::clone(&flush_called),
+                shutdown_called: Arc::clone(&shutdown_called),
+            }),
+            carrier_write_budget: Some(16_384),
+        };
+        let handle = tokio::spawn(run_bridge_write_loop(
+            write_half2,
+            rx2,
+            stall_cancel.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), stalled_wait)
+            .await
+            .expect("stalling IO must be reached");
+        assert_eq!(written.load(Ordering::Acquire), 32);
+
+        stall_cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("stalled bridge write must abort immediately on cancellation")
+            .expect("bridge write task join");
+        assert!(
+            !flush_called.load(Ordering::Acquire) && !shutdown_called.load(Ordering::Acquire),
+            "aborted mid-frame write must skip graceful flush/shutdown"
+        );
+
+        // Sub-case C: write I/O error skips graceful flush/shutdown.
+        let flush_err = Arc::new(AtomicBool::new(false));
+        let shutdown_err = Arc::new(AtomicBool::new(false));
+        let (tx3, rx3) = mpsc::channel::<MuxFrame>(4);
+        tx3.try_send(make_large_uncoalesceable_mux_frame(1))
+            .expect("enqueue frame");
+        let write_half3 = WorkerWriteHalf::Plain {
+            io: Box::pin(FailingWriteIo {
+                flush_called: Arc::clone(&flush_err),
+                shutdown_called: Arc::clone(&shutdown_err),
+            }),
+            carrier_write_budget: Some(16_384),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_bridge_write_loop(write_half3, rx3, CancellationToken::new()),
+        )
+        .await
+        .expect("bridge write loop must exit promptly on write I/O error");
+        assert!(
+            !flush_err.load(Ordering::Acquire) && !shutdown_err.load(Ordering::Acquire),
+            "write I/O error must skip graceful flush/shutdown"
+        );
+
+        // Sub-case D: forced cancel interrupts a stalled graceful shutdown promptly.
+        let shutdown_entered = Arc::new(Notify::new());
+        let shutdown_wait = shutdown_entered.notified();
+        tokio::pin!(shutdown_wait);
+        shutdown_wait.as_mut().enable();
+        let cancel_d = CancellationToken::new();
+        let (tx4, rx4) = mpsc::channel::<MuxFrame>(4);
+        drop(tx4);
+        let write_half4 = WorkerWriteHalf::Plain {
+            io: Box::pin(StallingShutdownIo {
+                shutdown_entered: Arc::clone(&shutdown_entered),
+            }),
+            carrier_write_budget: None,
+        };
+        let handle4 = tokio::spawn(run_bridge_write_loop(write_half4, rx4, cancel_d.clone()));
+        tokio::time::timeout(Duration::from_secs(2), shutdown_wait)
+            .await
+            .expect("normal drain must reach graceful shutdown");
+        cancel_d.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle4)
+            .await
+            .expect("forced cancel must interrupt stalled graceful shutdown")
+            .expect("stalled shutdown join");
+    }
+
+    #[tokio::test]
+    async fn bridge_begin_finish_shutdown_drains_queued_frames_and_bounds_stalled_workers() {
+        // Part 1: real BridgePool begin_shutdown -> finish_shutdown waits for queued final
+        // business frames and End to flush after active_substreams drops to 0.
+        let pool = test_bridge_pool(10);
+        let worker_id = {
+            let mut ledger = pool.0.ledger.lock().expect("ledger");
+            let id = ledger.register_connecting();
+            assert!(ledger.mark_active(id));
+            assert!(ledger.record_incoming_substream(id));
+            id
+        };
+        let worker_cancel = CancellationToken::new();
+        pool.0.workers.lock().expect("workers").insert(
+            worker_id,
+            BridgeWorkerHandle {
+                cancel: worker_cancel.clone(),
+            },
+        );
+        let gate = BridgeWriteGate::new(false);
+        let paused_wait = gate.paused.notified();
+        tokio::pin!(paused_wait);
+        paused_wait.as_mut().enable();
+
+        let (bridge_io, peer_io) = tokio::io::duplex(256 * 1024);
+        let (br, bw) = tokio::io::split(bridge_io);
+        let (peer_r, _peer_w) = tokio::io::split(peer_io);
+        let mut peer_read = WorkerReadHalf::Plain {
+            prefix: Vec::new(),
+            prefix_off: 0,
+            io: Box::pin(peer_r),
+        };
+        let (writer_tx, writer_rx) = mpsc::channel::<MuxFrame>(16);
+        let sub_tx = writer_tx.clone();
+        let worker_pool = pool.clone();
+        let worker_gate = Arc::clone(&gate);
+        pool.0.io_runtime.spawn_tracked(async move {
+            let read_task = worker_pool.run_bridge_read_loop(
+                worker_id,
+                WorkerReadHalf::Plain {
+                    prefix: Vec::new(),
+                    prefix_off: 0,
+                    io: Box::pin(br),
+                },
+                Arc::new(Mutex::new(HashMap::new())),
+                writer_tx,
+                None,
+                worker_cancel.clone(),
+            );
+            let write_task = run_bridge_write_loop(
+                WorkerWriteHalf::Plain {
+                    io: Box::pin(BridgeGatedWriteIo {
+                        inner: bw,
+                        gate: worker_gate,
+                    }),
+                    carrier_write_budget: Some(16_384),
+                },
+                writer_rx,
+                worker_cancel,
+            );
+            tokio::join!(read_task, write_task);
+            worker_pool.0.workers.lock().expect("workers").remove(&worker_id);
+            worker_pool.0.ledger.lock().expect("ledger").remove_worker(worker_id);
+            worker_pool.0.drain_notify.notify_waiters();
+        });
+
+        // Enqueue final business data + substream End, initiate shutdown, then release substream
+        // so active_substreams drops to 0 while the gated writer has not flushed yet.
+        for payload in [b"bridge-last-1".as_slice(), b"bridge-last-2", b"bridge-last-3"] {
+            sub_tx
+                .send(MuxFrame {
+                    session_id: 2,
+                    status: MuxStatus::Keep,
+                    opt: MUX_OPT_DATA,
+                    target: None,
+                    endpoints: None,
+                    payload: Some(payload.to_vec()),
+                })
+                .await
+                .expect("enqueue bridge data");
+        }
+        sub_tx
+            .send(MuxFrame {
+                session_id: 2,
+                status: MuxStatus::End,
+                opt: 0,
+                target: None,
+                endpoints: None,
+                payload: None,
+            })
+            .await
+            .expect("enqueue bridge end");
+        drop(sub_tx);
+
+        pool.begin_shutdown();
+        assert!(pool.0.ledger.lock().expect("ledger").substream_ended(worker_id));
+        pool.0.drain_notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(5), paused_wait)
+            .await
+            .expect("gated bridge writer must pause on queued frames");
+
+        let pool_finish = pool.clone();
+        let finish_task = tokio::task::spawn_blocking(move || {
+            pool_finish.finish_shutdown(CloseBudget {
+                start: Instant::now(),
+                limit: Duration::from_secs(30),
+                trigger: DrainTrigger::Reload {
+                    reload_drain_secs: 30,
+                },
+            })
+        });
+
+        pool.0.drain_notify.wait_for_drain_waiter().await;
+        assert!(!finish_task.is_finished(), "worker still has a gated write");
+        gate.open();
+
+        let mut received = Vec::new();
+        let mut saw_end = false;
+        while let Ok(frame) =
+            tokio::time::timeout(Duration::from_secs(5), peer_read.read_mux_frame())
+                .await
+                .expect("peer read timeout")
+        {
+            if frame.session_id == 2 {
+                match frame.status {
+                    MuxStatus::Keep => {
+                        if let Some(p) = frame.payload {
+                            received.extend_from_slice(&p);
+                        }
+                    }
+                    MuxStatus::End => saw_end = true,
+                    _ => {}
+                }
+            }
+        }
+        let report = tokio::time::timeout(Duration::from_secs(5), finish_task)
+            .await
+            .expect("finish_shutdown join timeout")
+            .expect("finish_shutdown join");
+        assert!(report.clean(), "expected clean bridge shutdown: {report:?}");
+        assert_eq!(received, b"bridge-last-1bridge-last-2bridge-last-3");
+        assert!(saw_end, "bridge substream End must be delivered during normal drain");
+    }
+
+    #[tokio::test]
+    async fn bridge_begin_finish_shutdown_exits_idle_workers_and_aborts_stalled_workers() {
+        // Part 1: idle Bridge worker (0 active substreams, 30s drainTimeoutSecs) exits promptly
+        // on begin_shutdown -> finish_shutdown without waiting out the 30s drain timeout.
+        let pool_idle = test_bridge_pool(30);
+        let idle_wid = {
+            let mut ledger = pool_idle.0.ledger.lock().expect("ledger");
+            let id = ledger.register_connecting();
+            assert!(ledger.mark_active(id));
+            id
+        };
+        let idle_cancel = CancellationToken::new();
+        pool_idle.0.workers.lock().expect("workers").insert(
+            idle_wid,
+            BridgeWorkerHandle {
+                cancel: idle_cancel.clone(),
+            },
+        );
+        let (idle_io, _idle_peer) = tokio::io::duplex(4096);
+        let (ir, iw) = tokio::io::split(idle_io);
+        let (itx, irx) = mpsc::channel::<MuxFrame>(4);
+        let idle_pool_clone = pool_idle.clone();
+        pool_idle.0.io_runtime.spawn_tracked(async move {
+            let r = idle_pool_clone.run_bridge_read_loop(
+                idle_wid,
+                WorkerReadHalf::Plain {
+                    prefix: Vec::new(),
+                    prefix_off: 0,
+                    io: Box::pin(ir),
+                },
+                Arc::new(Mutex::new(HashMap::new())),
+                itx,
+                None,
+                idle_cancel.clone(),
+            );
+            let w = run_bridge_write_loop(
+                WorkerWriteHalf::Plain {
+                    io: Box::pin(iw),
+                    carrier_write_budget: None,
+                },
+                irx,
+                idle_cancel,
+            );
+            tokio::join!(r, w);
+            idle_pool_clone.0.workers.lock().expect("workers").remove(&idle_wid);
+            idle_pool_clone.0.ledger.lock().expect("ledger").remove_worker(idle_wid);
+            idle_pool_clone.0.drain_notify.notify_waiters();
+        });
+        pool_idle.begin_shutdown();
+        let idle_report = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                pool_idle.finish_shutdown(CloseBudget {
+                    start: Instant::now(),
+                    limit: Duration::from_secs(30),
+                    trigger: DrainTrigger::Reload {
+                        reload_drain_secs: 30,
+                    },
+                })
+            }),
+        )
+        .await
+        .expect("idle bridge worker must exit immediately on shutdown")
+        .expect("idle finish_shutdown join");
+        assert!(idle_report.clean(), "expected clean idle bridge shutdown: {idle_report:?}");
+
+        // Part 3: permanently stalled Bridge writer is force-cancelled on budget exhaustion
+        // and aborts without calling flush/shutdown.
+        let pool_stall = test_bridge_pool(1);
+        let stall_wid = {
+            let mut ledger = pool_stall.0.ledger.lock().expect("ledger");
+            let id = ledger.register_connecting();
+            assert!(ledger.mark_active(id));
+            id
+        };
+        let stall_cancel = CancellationToken::new();
+        pool_stall.0.workers.lock().expect("workers").insert(
+            stall_wid,
+            BridgeWorkerHandle {
+                cancel: stall_cancel.clone(),
+            },
+        );
+        let written3 = Arc::new(AtomicUsize::new(0));
+        let stalled3 = Arc::new(Notify::new());
+        let flush3 = Arc::new(AtomicBool::new(false));
+        let shutdown3 = Arc::new(AtomicBool::new(false));
+        let stalled3_wait = stalled3.notified();
+        tokio::pin!(stalled3_wait);
+        stalled3_wait.as_mut().enable();
+        let (sr, _sw_peer) = tokio::io::duplex(4096);
+        let (stx, srx) = mpsc::channel::<MuxFrame>(4);
+        stx.try_send(make_large_uncoalesceable_mux_frame(2))
+            .expect("enqueue stalled frame");
+        let stall_pool_clone = pool_stall.clone();
+        let stalled3_clone = Arc::clone(&stalled3);
+        let flush3_clone = Arc::clone(&flush3);
+        let shutdown3_clone = Arc::clone(&shutdown3);
+        pool_stall.0.io_runtime.spawn_tracked(async move {
+            let r = stall_pool_clone.run_bridge_read_loop(
+                stall_wid,
+                WorkerReadHalf::Plain {
+                    prefix: Vec::new(),
+                    prefix_off: 0,
+                    io: Box::pin(sr),
+                },
+                Arc::new(Mutex::new(HashMap::new())),
+                stx,
+                None,
+                stall_cancel.clone(),
+            );
+            let w = run_bridge_write_loop(
+                WorkerWriteHalf::Plain {
+                    io: Box::pin(StallingWriteIo {
+                        allow_first_bytes: 16,
+                        written: written3,
+                        stalled: stalled3_clone,
+                        flush_called: flush3_clone,
+                        shutdown_called: shutdown3_clone,
+                    }),
+                    carrier_write_budget: Some(16_384),
+                },
+                srx,
+                stall_cancel,
+            );
+            tokio::join!(r, w);
+            stall_pool_clone.0.workers.lock().expect("workers").remove(&stall_wid);
+            stall_pool_clone.0.ledger.lock().expect("ledger").remove_worker(stall_wid);
+            stall_pool_clone.0.drain_notify.notify_waiters();
+        });
+        tokio::time::timeout(Duration::from_secs(5), stalled3_wait)
+            .await
+            .expect("stalled bridge writer must block on backpressure");
+
+        pool_stall.begin_shutdown();
+        let stall_report = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio::task::spawn_blocking(move || {
+                pool_stall.finish_shutdown(CloseBudget {
+                    start: Instant::now(),
+                    limit: Duration::from_secs(5),
+                    trigger: DrainTrigger::Reload {
+                        reload_drain_secs: 1,
+                    },
+                })
+            }),
+        )
+        .await
+        .expect("budget-exhausted bridge finish_shutdown must abort promptly")
+        .expect("stalled finish_shutdown join");
+        assert!(stall_report.clean(), "expected clean forced bridge shutdown: {stall_report:?}");
+        assert!(
+            !flush3.load(Ordering::Acquire) && !shutdown3.load(Ordering::Acquire),
+            "budget-exhausted bridge abort must skip flush/shutdown"
+        );
     }
 }
 

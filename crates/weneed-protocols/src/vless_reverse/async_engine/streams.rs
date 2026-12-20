@@ -3,7 +3,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -312,6 +312,10 @@ impl WorkerWriteHalf {
         Ok(saw_ctrl_end)
     }
 
+    /// Maximum duration a normally drained worker writer may spend flushing
+    /// and sending a graceful transport FIN before falling back to abort.
+    pub(super) const GRACEFUL_SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
+
     pub(super) async fn shutdown(&mut self) {
         match self {
             Self::Plain { io, .. } | Self::Vision { io, .. } => {
@@ -324,6 +328,82 @@ impl WorkerWriteHalf {
             }
         }
     }
+
+    /// Runs graceful [`Self::shutdown`] within `bound`, falling back to
+    /// [`Self::abort`] if the peer stalls past the deadline.
+    pub(super) async fn shutdown_bounded(&mut self, bound: Duration) {
+        let completed = tokio::select! {
+            biased;
+            () = tokio::time::sleep(bound) => false,
+            () = self.shutdown() => true,
+        };
+        if !completed {
+            self.abort();
+        }
+    }
+
+    /// Concludes a worker write loop according to its exit reason:
+    /// - `NormalDrain`: performs graceful shutdown raced against external
+    ///   forced cancellation and `shutdown_bound`, aborting if interrupted or
+    ///   timed out, then cancels `write_cancel` to wake the sibling read loop.
+    /// - `ForcedCancel` / `IoError`: immediately cancels `write_cancel` and
+    ///   aborts without attempting a potentially stalling `flush`/`shutdown`
+    ///   or flushing a damaged/truncated Mux frame ahead of FIN.
+    pub(super) async fn finish_write_loop(
+        &mut self,
+        exit: WriteLoopExit,
+        write_cancel: &CancellationToken,
+        inbound_cancel: Option<&CancellationToken>,
+        shutdown_bound: Duration,
+    ) {
+        match exit {
+            WriteLoopExit::NormalDrain => {
+                let completed = tokio::select! {
+                    biased;
+                    () = write_cancel.cancelled() => false,
+                    () = async {
+                        match inbound_cancel {
+                            Some(token) => token.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    } => false,
+                    () = tokio::time::sleep(shutdown_bound) => false,
+                    () = self.shutdown() => true,
+                };
+                if !completed {
+                    self.abort();
+                }
+                write_cancel.cancel();
+            }
+            WriteLoopExit::ForcedCancel | WriteLoopExit::IoError => {
+                write_cancel.cancel();
+                self.abort();
+            }
+        }
+    }
+
+    /// Aborts the write half without flushing or sending a graceful FIN,
+    /// avoiding stalls on backpressured `flush()` and preventing a truncated
+    /// or damaged Mux frame from being flushed ahead of a graceful close.
+    pub(super) fn abort(&mut self) {
+        match self {
+            Self::Plain { .. } | Self::Vision { .. } => {}
+            Self::ClientRaw { writer, .. } => {
+                writer.abort_session();
+            }
+        }
+    }
+}
+
+/// Unified exit classification for Portal and Bridge worker write loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriteLoopExit {
+    /// All queued frames were delivered cleanly without cancellation or write error.
+    NormalDrain,
+    /// Forced cancellation interrupted the write loop before clean completion.
+    ForcedCancel,
+    /// Underlying transport write failed; stream framing may be truncated/damaged.
+    IoError,
 }
 
 // -----------------------------------------------------------------------
