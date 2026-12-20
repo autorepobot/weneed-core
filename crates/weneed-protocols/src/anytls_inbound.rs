@@ -26,7 +26,7 @@ use tokio::sync::mpsc::{self, OwnedPermit};
 use tokio::task::JoinSet;
 use weneed_anytls_session::{
     ClientHelloSettings, Command, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_LEN, PaddingScheme,
-    ServerSettings, TargetAddress, encode_frames_with_max_payload,
+    ServerSettings, TargetAddress, encode_frame, encode_frames_with_max_payload,
 };
 use weneed_config_adapter::{
     InboundHandlerPlan, NativeAnyTlsInboundPlan, StreamNetwork, StreamSecurityPlan,
@@ -944,14 +944,26 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
             }
         }
         for item in pending_batch {
-            let (cmd, sid, data) = match item {
-                ServerWireMsg::Data { sid, data } => (Command::Psh, sid, data),
-                ServerWireMsg::Control { cmd, sid, data } => (cmd, sid, data),
-            };
-            for encoded in encode_frames_with_max_payload(cmd, sid, &data, max_payload) {
-                if wire_wr.write_all(&encoded).await.is_err() {
-                    cancel.cancel();
-                    return;
+            match item {
+                ServerWireMsg::Data { sid, data } => {
+                    for encoded in
+                        encode_frames_with_max_payload(Command::Psh, sid, &data, max_payload)
+                    {
+                        if wire_wr.write_all(&encoded).await.is_err() {
+                            cancel.cancel();
+                            return;
+                        }
+                    }
+                }
+                ServerWireMsg::Control { cmd, sid, data } => {
+                    let Ok(encoded) = encode_frame(cmd, sid, &data) else {
+                        cancel.cancel();
+                        return;
+                    };
+                    if wire_wr.write_all(&encoded).await.is_err() {
+                        cancel.cancel();
+                        return;
+                    }
                 }
             }
         }
@@ -2070,6 +2082,131 @@ mod anytls_inbound_edge_tests {
         assert!(
             carrier.try_admit_substream(CancellationToken::new()).is_err(),
             "evicted carrier must reject new substreams"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_writer_keeps_large_control_frame_intact_while_splitting_psh_data() {
+        use std::fmt::Write as _;
+
+        let mut scheme_text = String::from("stop=8\n0=30-30\n");
+        let mut idx = 1usize;
+        while scheme_text.len() <= 20_000 {
+            writeln!(scheme_text, "{idx}=100-200,c,50-100").expect("append padding line");
+            idx += 1;
+        }
+        let parsed_scheme = PaddingScheme::from_wire_update(scheme_text.as_bytes())
+            .expect("constructed padding scheme above 20 KiB must be valid");
+        let scheme_bytes = parsed_scheme.raw_scheme().to_vec();
+        assert!(
+            scheme_bytes.len() > 20_000 && scheme_bytes.len() <= MAX_DATA_LEN,
+            "scheme length {} must exceed 16,377 B and stay within u16::MAX",
+            scheme_bytes.len()
+        );
+
+        let (wire_wr, mut wire_rd) = tokio::io::duplex(256 * 1024);
+        let (tx, rx) = mpsc::channel::<ServerWireMsg>(8);
+        let cancel = CancellationToken::new();
+        let writer_task = tokio::spawn(run_anytls_writer(
+            wire_wr,
+            rx,
+            cancel.clone(),
+            Some(16_377),
+        ));
+
+        let data_payload = vec![0x5a_u8; 20_000];
+        tx.send(ServerWireMsg::Control {
+            cmd: Command::UpdatePaddingScheme,
+            sid: 0,
+            data: scheme_bytes.clone(),
+        })
+        .await
+        .expect("enqueue UpdatePaddingScheme");
+        tx.send(ServerWireMsg::Data {
+            sid: 7,
+            data: data_payload.clone(),
+        })
+        .await
+        .expect("enqueue Psh data");
+        drop(tx);
+
+        // First wire frame must be the single intact UpdatePaddingScheme control message.
+        let mut hdr_buf = [0_u8; FRAME_HEADER_LEN];
+        wire_rd
+            .read_exact(&mut hdr_buf)
+            .await
+            .expect("read control frame header");
+        let ctrl_hdr = FrameHeader::decode(&hdr_buf).expect("decode control header");
+        assert_eq!(ctrl_hdr.command, Command::UpdatePaddingScheme);
+        assert_eq!(ctrl_hdr.stream_id, 0);
+        assert_eq!(usize::from(ctrl_hdr.data_len), scheme_bytes.len());
+        let mut ctrl_body = vec![0_u8; usize::from(ctrl_hdr.data_len)];
+        wire_rd
+            .read_exact(&mut ctrl_body)
+            .await
+            .expect("read control body");
+        assert_eq!(ctrl_body, scheme_bytes);
+        let round_tripped = PaddingScheme::from_wire_update(&ctrl_body)
+            .expect("client must parse full server UpdatePaddingScheme frame");
+        assert_eq!(round_tripped.md5_hex(), parsed_scheme.md5_hex());
+
+        // Following stream data must still split at the 16,377-byte aligned payload cap.
+        let mut rebuilt = Vec::new();
+        let mut psh_lens = Vec::new();
+        while rebuilt.len() < data_payload.len() {
+            wire_rd
+                .read_exact(&mut hdr_buf)
+                .await
+                .expect("read Psh frame header");
+            let hdr = FrameHeader::decode(&hdr_buf).expect("decode Psh header");
+            assert_eq!(hdr.command, Command::Psh);
+            assert_eq!(hdr.stream_id, 7);
+            let len = usize::from(hdr.data_len);
+            psh_lens.push(len);
+            let mut chunk = vec![0_u8; len];
+            wire_rd.read_exact(&mut chunk).await.expect("read Psh body");
+            rebuilt.extend_from_slice(&chunk);
+        }
+        assert_eq!(psh_lens, vec![16_377, 20_000 - 16_377]);
+        assert_eq!(rebuilt, data_payload);
+        assert!(!cancel.is_cancelled());
+        writer_task.await.expect("writer task join");
+    }
+
+    #[tokio::test]
+    async fn server_writer_fails_closed_on_oversized_control_message() {
+        let (wire_wr, mut wire_rd) = tokio::io::duplex(64 * 1024);
+        let (tx, rx) = mpsc::channel::<ServerWireMsg>(4);
+        let cancel = CancellationToken::new();
+        let writer_task = tokio::spawn(run_anytls_writer(
+            wire_wr,
+            rx,
+            cancel.clone(),
+            Some(16_377),
+        ));
+
+        tx.send(ServerWireMsg::Control {
+            cmd: Command::UpdatePaddingScheme,
+            sid: 0,
+            data: vec![b'a'; MAX_DATA_LEN + 1],
+        })
+        .await
+        .expect("enqueue oversized control message");
+        drop(tx);
+
+        writer_task.await.expect("writer task join");
+        assert!(
+            cancel.is_cancelled(),
+            "oversized control message must cancel session instead of splitting"
+        );
+        let mut leaked = Vec::new();
+        wire_rd
+            .read_to_end(&mut leaked)
+            .await
+            .expect("read remaining wire bytes");
+        assert!(
+            leaked.is_empty(),
+            "no partial or split control bytes may be written"
         );
     }
 }

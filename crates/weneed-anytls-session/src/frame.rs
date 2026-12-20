@@ -156,8 +156,10 @@ pub fn encode_frames(command: Command, stream_id: u32, data: &[u8]) -> Vec<Vec<u
 }
 
 /// Encodes data into consecutive frames whose payload does not exceed `max_payload`
-/// (clamped to `1..=MAX_DATA_LEN`).
+/// (clamped to `1..=MAX_DATA_LEN`) for stream-data `Command::Psh` frames.
 ///
+/// Control commands carry discrete protocol messages and are never sub-split
+/// below `MAX_DATA_LEN` even when `max_payload` is smaller than `MAX_DATA_LEN`.
 /// Empty data produces one empty frame so control-frame writes are preserved.
 #[must_use]
 pub fn encode_frames_with_max_payload(
@@ -178,7 +180,11 @@ pub fn encode_frames_with_max_payload(
         ];
     }
 
-    let chunk_limit = max_payload.clamp(1, MAX_DATA_LEN);
+    let chunk_limit = if command == Command::Psh {
+        max_payload.clamp(1, MAX_DATA_LEN)
+    } else {
+        MAX_DATA_LEN
+    };
     data.chunks(chunk_limit)
         .map(|chunk| {
             let data_len = u16::try_from(chunk.len()).unwrap_or(u16::MAX);
@@ -332,5 +338,28 @@ mod tests {
             .copied()
             .collect::<Vec<_>>();
         assert_eq!(rebuilt, data);
+    }
+
+    #[test]
+    fn encode_frames_with_max_payload_preserves_control_frame_boundaries() {
+        let control_payload = vec![b'x'; 20_000];
+        let frames = encode_frames_with_max_payload(
+            Command::UpdatePaddingScheme,
+            0,
+            &control_payload,
+            16_377,
+        );
+        assert_eq!(
+            frames.len(),
+            1,
+            "control commands must never be split below MAX_DATA_LEN"
+        );
+        assert_eq!(frames[0].len(), FRAME_HEADER_LEN + control_payload.len());
+        let hdr = FrameHeader::decode(&frames[0][..FRAME_HEADER_LEN])
+            .expect("decode control frame header");
+        assert_eq!(hdr.command, Command::UpdatePaddingScheme);
+        assert_eq!(hdr.stream_id, 0);
+        assert_eq!(usize::from(hdr.data_len), control_payload.len());
+        assert_eq!(&frames[0][FRAME_HEADER_LEN..], control_payload.as_slice());
     }
 }
