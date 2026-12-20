@@ -232,6 +232,9 @@ async fn server_main(
                 .and_then(|query| query.split('&').find_map(|pair| pair.strip_prefix("seq=")))
                 .map(str::to_owned);
             let body = request.recv_full_body().await?;
+            let marker_response = method == "POST"
+                && seq.as_deref() == Some("1")
+                && body.as_slice() == b"marker";
             let final_request = final_payload.is_some_and(|expected| expected == body.as_slice());
             observations.lock().unwrap().requests.push(ServerRequest {
                 method,
@@ -244,7 +247,9 @@ async fn server_main(
                 .body(())
                 .map_err(|error| H3Error::Protocol(format!("response build: {error}")))?;
             request.respond(response, Bytes::new()).await?;
-            response_finished.notify_one();
+            if marker_response {
+                response_finished.notify_one();
+            }
             if final_request {
                 let reason = bounded("client H3 close", connection.quic_handle().closed()).await?;
                 assert!(matches!(reason, quinn::ConnectionError::ApplicationClosed(ref close)
