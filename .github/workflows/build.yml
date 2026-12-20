@@ -141,11 +141,6 @@ jobs:
           if ($headers -notmatch '(?im)^\s*${{ matrix.machine }}\s+machine\b') { throw 'Incorrect PE architecture' }
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item $binary, LICENSE, THIRD_PARTY_LICENSES -Destination dist
-          if ($env:TARGET -eq 'x86_64-pc-windows-msvc') {
-            cargo clippy --locked -p weneed-core-ffi --target $env:TARGET -- -D warnings
-            cargo build --locked --release -p weneed-core-ffi --target $env:TARGET
-            Copy-Item "target/$env:TARGET/release/weneed_core_ffi.dll" dist/
-          }
           Compress-Archive -Path dist/* -DestinationPath "Weneed-Core-$env:TARGET.zip"
       - uses: actions/upload-artifact@v7
         with:
