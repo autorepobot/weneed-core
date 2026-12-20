@@ -255,7 +255,6 @@ check-cfg = [
 
 [dependencies.sha1]
 version = "=0.11.0"
-path = "../sha1-0.11.0"
 default-features = false
 features = ["zeroize"]
 optional = true
